@@ -1912,13 +1912,20 @@ impl UccdBackend for LiveUccdBackend {
         self.facade.get_capabilities_json()
     }
 
-    fn execute_action_json(&self, request_json: &str, caller: &str, is_privileged: bool) -> String {
+    fn execute_action_json(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: ucc_contracts::PrivilegeLevel,
+        is_named_pipe: bool,
+    ) -> String {
         self.facade
-            .execute_action_json(request_json, caller, is_privileged)
+            .execute_action_json(request_json, caller, uid, granted, is_named_pipe)
     }
 
-    fn get_active_leases_json(&self) -> String {
-        self.facade.get_active_leases_json()
+    fn get_active_leases_json(&self, viewer: &str, viewer_uid: Option<u32>) -> String {
+        self.facade.get_active_leases_json(viewer, viewer_uid)
     }
 
     fn get_diagnostics_json(&self) -> String {

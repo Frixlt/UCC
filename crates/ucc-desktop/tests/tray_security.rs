@@ -24,6 +24,8 @@ fn t_desk_02_session_reader_d3cold_safe_snapshot() {
     // Must never panic or wake sleeping NVIDIA GPUs (reads sysfs/proc only).
     let snap = reader.snapshot(false);
     assert!(!snap.gpu_state.is_empty());
+    assert!(!snap.processes_sampled);
+    assert!(snap.processes.is_empty());
 }
 
 #[tokio::test]

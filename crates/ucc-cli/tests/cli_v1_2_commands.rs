@@ -149,3 +149,83 @@ async fn ucc_cli_export_and_import_roundtrip_linux_and_windows_bundles() {
     assert!(!imported_text.contains("schemaVersion"));
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn ucc_cli_v1_2_negative_controls_duration_import_and_reset_safe() {
+    assert!(parse_duration_arg("+10s").is_err());
+    assert!(parse_duration_arg("999999999999999999999999999999999999h").is_err());
+    assert!(parse_duration_arg("9999999s").is_err());
+
+    // `reset` without `--safe` must fail locally with exit code 1 (without D-Bus).
+    let reset_no_safe = run_cli(["ucc-cli", "--json", "reset"]).await;
+    assert_eq!(reset_no_safe, 1);
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ucc-cli-neg-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    // Unknown bundle format must be rejected.
+    let bad_fmt = tmp_dir.join("bad_format.json");
+    std::fs::write(
+        &bad_fmt,
+        r#"{"format":"other-bundle","settings":{"fanControlEnabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bad_fmt.to_str().unwrap(),
+            "--dry-run"
+        ])
+        .await,
+        1
+    );
+
+    // Non-string schemaVersion must be rejected.
+    let bad_schema = tmp_dir.join("bad_schema.json");
+    std::fs::write(
+        &bad_schema,
+        r#"{"format":"ucc-portable-bundle","schemaVersion":123,"settings":{"fanControlEnabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bad_schema.to_str().unwrap(),
+            "--dry-run"
+        ])
+        .await,
+        1
+    );
+
+    // Invalid settings inside bundle must fail validation even under --dry-run.
+    let bad_val = tmp_dir.join("bad_val.json");
+    std::fs::write(
+        &bad_val,
+        r#"{"format":"ucc-portable-bundle","schemaVersion":"1.2","settings":{"chargeStartThreshold":90,"chargeEndThreshold":50}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bad_val.to_str().unwrap(),
+            "--dry-run"
+        ])
+        .await,
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

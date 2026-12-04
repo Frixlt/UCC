@@ -753,8 +753,11 @@ impl DaemonRuntime {
 
         // Always watch NameOwnerChanged to evict disconnected clients' power requests immediately
         // and offload any resulting hardware reconciliation away from Tokio (`M8-RECHECK-10`, `M8-LIFE-01`).
-        if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&connection).await {
-            if let Ok(noc_stream) = dbus_proxy.receive_name_owner_changed().await {
+        match zbus::fdo::DBusProxy::new(&connection).await {
+            Err(err) => warn!("Failed to create DBusProxy for NameOwnerChanged watcher: {err}"),
+            Ok(dbus_proxy) => match dbus_proxy.receive_name_owner_changed().await {
+                Err(err) => warn!("Failed to subscribe to NameOwnerChanged; session lease revocation may be degraded: {err}"),
+                Ok(noc_stream) => {
                 let disconnect_notify = Arc::new(tokio::sync::Notify::new());
                 let disconnect_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -815,6 +818,7 @@ impl DaemonRuntime {
                         }
                     }
                 }));
+                }
             }
         }
 
@@ -839,8 +843,7 @@ impl DaemonRuntime {
                             let (lock, cvar) = &*tel_backend.telemetry_wake;
                             let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
-                                if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
-                                    || tel_backend.is_shutting_down()
+                                if tel_backend.is_shutting_down()
                                     || tel_backend.get_sensor_data_collection_status()
                                 {
                                     break;
@@ -984,8 +987,7 @@ impl DaemonRuntime {
                                 let (lock, cvar) = &*lb_backend.lightbar_wake;
                                 let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
                                 loop {
-                                    if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
-                                        || lb_backend.is_shutting_down()
+                                    if lb_backend.is_shutting_down()
                                         || lb_backend.is_lightbar_animating()
                                     {
                                         break;
@@ -1115,10 +1117,7 @@ impl DaemonRuntime {
                                 let (lock, cvar) = &*action_q;
                                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                                 loop {
-                                    if guard.1
-                                        || *action_stop.0.lock().unwrap_or_else(|e| e.into_inner())
-                                        || action_backend.is_shutting_down()
-                                    {
+                                    if guard.1 || action_backend.is_shutting_down() {
                                         break None;
                                     }
                                     if let Some(ev) = guard.0.pop_front() {
@@ -1176,8 +1175,10 @@ impl DaemonRuntime {
                     Arc<nix::sys::eventfd::EventFd>,
                 )> = if backend.uses_real_sysfs_root() {
                     use std::os::unix::fs::OpenOptionsExt;
-                    let flags =
-                        (nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_CLOEXEC).bits();
+                    let flags = (nix::fcntl::OFlag::O_NONBLOCK
+                        | nix::fcntl::OFlag::O_CLOEXEC
+                        | nix::fcntl::OFlag::O_NOFOLLOW)
+                        .bits();
                     match (
                         std::fs::OpenOptions::new()
                             .read(true)
@@ -1220,10 +1221,19 @@ impl DaemonRuntime {
                             let mut suppressed_errs: u64 = 0;
                             let mut last_win_lock_trigger: Option<Instant> = None;
                             let mut last_dc_adapter_trigger: Option<Instant> = None;
+                            let mut more_pending = true;
 
                             'poll_loop: loop {
                                 #[cfg(target_os = "linux")]
-                                let waited_via_poll = if let Some((ref mut dev_file, ref efd)) =
+                                let waited_via_poll = if more_pending {
+                                    more_pending = false;
+                                    if *wmi_stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                        || wmi_backend.is_shutting_down()
+                                    {
+                                        break 'poll_loop;
+                                    }
+                                    true
+                                } else if let Some((ref mut dev_file, ref efd)) =
                                     wmi_poll_pair
                                 {
                                     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
@@ -1241,9 +1251,14 @@ impl DaemonRuntime {
                                     ];
                                     match poll(&mut pfds, PollTimeout::NONE) {
                                         Ok(_) => {
-                                            if pfds[1]
-                                                .revents()
-                                                .is_some_and(|r| r.contains(PollFlags::POLLIN))
+                                            if pfds[1].revents().is_some_and(|r| {
+                                                r.intersects(
+                                                    PollFlags::POLLIN
+                                                        | PollFlags::POLLERR
+                                                        | PollFlags::POLLHUP
+                                                        | PollFlags::POLLNVAL,
+                                                )
+                                            })
                                                 || *wmi_stop
                                                     .0
                                                     .lock()
@@ -1253,15 +1268,20 @@ impl DaemonRuntime {
                                                 break 'poll_loop;
                                             }
                                             if pfds[0].revents().is_some_and(|r| {
-                                                r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP)
+                                                r.intersects(
+                                                    PollFlags::POLLERR
+                                                        | PollFlags::POLLHUP
+                                                        | PollFlags::POLLNVAL,
+                                                )
                                             }) {
-                                                // Fall back to 50 ms Condvar polling if fd hangs up.
+                                                // Fall back to 50 ms Condvar polling if fd hangs up or becomes invalid.
                                                 wmi_poll_pair = None;
                                                 false
                                             } else {
                                                 // Advance this poll fd's per-file read_seq so poll(2)
                                                 // re-arms cleanly before draining via platform backend.
                                                 let mut scratch = [0u8; 64];
+                                                let mut read_failed = false;
                                                 loop {
                                                     match dev_file.read(&mut scratch) {
                                                         Ok(0) => break,
@@ -1272,10 +1292,18 @@ impl DaemonRuntime {
                                                         {
                                                             break
                                                         }
-                                                        Err(_) => break,
+                                                        Err(_) => {
+                                                            read_failed = true;
+                                                            break;
+                                                        }
                                                     }
                                                 }
-                                                true
+                                                if read_failed {
+                                                    wmi_poll_pair = None;
+                                                    false
+                                                } else {
+                                                    true
+                                                }
                                             }
                                         }
                                         Err(nix::errno::Errno::EINTR) => continue 'poll_loop,
@@ -1308,9 +1336,11 @@ impl DaemonRuntime {
                                 let Some(_op_guard) = wmi_backend.enter_worker_hw_op() else {
                                     break;
                                 };
+                                let mut drained_events = 0usize;
                                 for _ in 0..16 {
                                     match wmi_backend.poll_uwcc_wmi_event() {
                                         Ok(Some(evt)) => {
+                                            drained_events += 1;
                                             // Ignore pure keyboard-LED/background OSD notifications.
                                             if matches!(
                                                 evt.code,
@@ -1488,6 +1518,9 @@ impl DaemonRuntime {
                                         }
                                     }
                                 }
+                                if drained_events == 16 {
+                                    more_pending = true;
+                                }
                             }
                             let (lock, cvar) = &*action_queue;
                             {
@@ -1497,7 +1530,13 @@ impl DaemonRuntime {
                             cvar.notify_all();
                         }) {
                         Ok(handle) => os_workers.push(("uccd-worker-wmi", handle)),
-                        Err(err) => warn!("Failed to spawn WMI poller worker: {err}"),
+                        Err(err) => {
+                            #[cfg(target_os = "linux")]
+                            {
+                                wmi_shutdown_efd = None;
+                            }
+                            warn!("Failed to spawn WMI poller worker: {err}");
+                        }
                     }
                 }
                 if let Some(handle) = action_worker_handle {
@@ -1718,6 +1757,24 @@ async fn next_signal_opt(
         return std::future::pending().await;
     };
     std::future::poll_fn(|cx| s.as_mut().poll_next(cx)).await
+}
+
+fn has_invalidated_property(
+    msg: &zbus::Message,
+    expected_iface: &str,
+    expected_prop: &str,
+) -> bool {
+    let Ok((iface, _changed, invalidated)): Result<
+        (
+            String,
+            HashMap<String, zbus::zvariant::OwnedValue>,
+            Vec<String>,
+        ),
+        _,
+    > = msg.body().deserialize() else {
+        return false;
+    };
+    iface == expected_iface && invalidated.iter().any(|p| p == expected_prop)
 }
 
 fn extract_lid_closed_change(
@@ -2237,7 +2294,9 @@ async fn run_logind_monitor_session(
                 if let Some(closed) = extract_lid_closed_change(&msg, "org.freedesktop.UPower", "LidIsClosed") {
                     handle_lid_change(&login_proxy, backend, closed, inhibitor_fd.is_some(), stop_rx).await;
                 }
-                if extract_lid_closed_change(&msg, "org.freedesktop.UPower", "OnBattery").is_some() {
+                if extract_lid_closed_change(&msg, "org.freedesktop.UPower", "OnBattery").is_some()
+                    || has_invalidated_property(&msg, "org.freedesktop.UPower", "OnBattery")
+                {
                     backend.notify_power_event();
                 }
             }

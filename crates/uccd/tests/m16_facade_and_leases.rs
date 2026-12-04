@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Integration tests for Wave B (`M16.5`, `M16.IPC`, `M16.LEASES`):
+//! Integration tests for Wave B & C (`M16.5`, `M16.IPC`, `M16.LEASES`):
 //! - `UccdFacade` delegation via `LiveUccdBackend` (`GetCapabilitiesJSON`, `ExecuteActionJSON`,
 //!   `GetActiveLeasesJSON`, `GetDiagnosticsJSON`).
 //! - Automatic `SessionBound` lease revocation on D-Bus `NameOwnerChanged` disconnect AND
 //!   Windows Named Pipe EOF (`on_client_disconnected`).
-//! - `ExplicitOrProfileBound` leases survive session disconnect.
+//! - Reconnect with reused session key after disconnect succeeds (monotonic generation watermark).
+//! - Multi-session isolation, cross-principal redaction, unprivileged `ManageHardware` rejection,
+//!   and `ExplicitOrProfileBound` survival across disconnect.
 
 use serde_json::json;
 use std::path::Path;
@@ -14,10 +16,11 @@ use ucc_config::ConfigManager;
 use ucc_contracts::{
     ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand, ExecuteActionResponseDto,
     GetActiveLeasesResponseDto, GetCapabilitiesResponseDto, GetDiagnosticsResponseDto,
-    LeaseResource, LeaseScope, LeaseSpec, CONTRACT_VERSION,
+    LeaseResource, LeaseScope, LeaseSpec, LifecycleState, PrivilegeLevel, CONTRACT_VERSION,
 };
 use ucc_dbus::{
-    encode_frame, CallerIdentity, IpcRequest, MockNamedPipeTransport, NamedPipeServer, UccdBackend,
+    decode_frame_bounded, encode_frame, CallerIdentity, IpcRequest, IpcResponse,
+    MockNamedPipeTransport, NamedPipeServer, UccdBackend, MAX_IPC_FRAME_BYTES,
 };
 use ucc_hardware::{
     default_process_runner, MockClock, MockPlatformBackend, MockSysfs, PlatformCapabilities,
@@ -64,10 +67,12 @@ fn m16_facade_delegates_four_additive_methods_and_revokes_session_bound_leases_o
     let caps: GetCapabilitiesResponseDto =
         serde_json::from_str(&backend.get_capabilities_json()).expect("valid caps DTO");
     assert_eq!(caps.contract_version, CONTRACT_VERSION);
+    assert!(!caps.snapshot.entries.is_empty());
 
     let diag: GetDiagnosticsResponseDto =
         serde_json::from_str(&backend.get_diagnostics_json()).expect("valid diag DTO");
     assert_eq!(diag.contract_version, CONTRACT_VERSION);
+    assert_eq!(diag.lifecycle, LifecycleState::Running);
     assert_eq!(diag.active_lease_count, 0);
 
     // 2. Acquire a SessionBound TempProfile lease via ExecuteActionJSON for D-Bus sender `:1.99`.
@@ -88,6 +93,8 @@ fn m16_facade_delegates_four_additive_methods_and_revokes_session_bound_leases_o
     let resp_raw = backend.execute_action_json(
         &serde_json::to_string(&session_req).unwrap(),
         ":1.99",
+        Some(1000),
+        PrivilegeLevel::Control,
         false,
     );
     let resp: ExecuteActionResponseDto = serde_json::from_str(&resp_raw).unwrap();
@@ -111,28 +118,121 @@ fn m16_facade_delegates_four_additive_methods_and_revokes_session_bound_leases_o
     let resp2_raw = backend.execute_action_json(
         &serde_json::to_string(&explicit_req).unwrap(),
         ":1.99",
+        Some(1000),
+        PrivilegeLevel::Control,
         false,
     );
     let resp2: ExecuteActionResponseDto = serde_json::from_str(&resp2_raw).unwrap();
     assert!(matches!(resp2.outcome, ActionOutcome::Applied { .. }));
 
-    let active_before: GetActiveLeasesResponseDto =
-        serde_json::from_str(&backend.get_active_leases_json()).unwrap();
-    assert_eq!(active_before.leases.len(), 2);
+    // 4. Acquire a SessionBound lease for a second independent session `:1.88` (UID 1001).
+    let other_req = ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+            payload: json!({ "secret": "peer-only" }),
+        }),
+        lease: None,
+    };
+    let resp3_raw = backend.execute_action_json(
+        &serde_json::to_string(&other_req).unwrap(),
+        ":1.88",
+        Some(1001),
+        PrivilegeLevel::Control,
+        false,
+    );
+    let resp3: ExecuteActionResponseDto = serde_json::from_str(&resp3_raw).unwrap();
+    assert!(matches!(resp3.outcome, ActionOutcome::Applied { .. }));
 
-    // 4. Simulate D-Bus NameOwnerChanged disconnect for `:1.99`.
+    // Cross-principal redaction: `:1.99` (UID 1000) must see `:1.88`'s payload redacted.
+    let active_for_99: GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.99", Some(1000))).unwrap();
+    assert_eq!(active_for_99.leases.len(), 3);
+    let peer_lease = active_for_99
+        .leases
+        .iter()
+        .find(|l| l.resource == LeaseResource::TempFanCurves)
+        .expect("peer lease visible");
+    assert_eq!(peer_lease.payload, serde_json::Value::Null);
+    assert_eq!(peer_lease.principal, "<redacted>");
+
+    // 5. Simulate D-Bus NameOwnerChanged disconnect for `:1.99`.
     backend.on_dbus_client_disconnected(":1.99");
 
     let active_after: GetActiveLeasesResponseDto =
-        serde_json::from_str(&backend.get_active_leases_json()).unwrap();
+        serde_json::from_str(&backend.get_active_leases_json(":1.88", Some(1001))).unwrap();
     assert_eq!(
         active_after.leases.len(),
-        1,
-        "SessionBound lease must be revoked on disconnect while ExplicitOrProfileBound survives"
+        2,
+        "`:1.99` SessionBound lease revoked; ExplicitOrProfileBound and `:1.88` survive"
     );
-    assert_eq!(
-        active_after.leases[0].scope,
-        LeaseScope::ExplicitOrProfileBound
+    assert!(active_after
+        .leases
+        .iter()
+        .any(|l| l.scope == LeaseScope::ExplicitOrProfileBound));
+    assert!(active_after
+        .leases
+        .iter()
+        .any(|l| l.resource == LeaseResource::TempFanCurves));
+
+    // 6. P0-1 regression: reconnecting with the SAME sender `:1.99` must succeed (no permanent lockout).
+    let reconnect_req = ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("idem-session-2".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "quiet".to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+        }),
+    };
+    let reconn_raw = backend.execute_action_json(
+        &serde_json::to_string(&reconnect_req).unwrap(),
+        ":1.99",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    );
+    let reconn_resp: ExecuteActionResponseDto = serde_json::from_str(&reconn_raw).unwrap();
+    assert!(
+        matches!(reconn_resp.outcome, ActionOutcome::Applied { .. }),
+        "reconnecting client with reused session key must not be locked out: {:?}",
+        reconn_resp.outcome
+    );
+
+    // 7. Unprivileged caller requesting ManageHardware action must be rejected.
+    let priv_payload =
+        ActionPayload::Core(CoreCommand::SetWaterCoolerPumpVoltage { voltage_code: 2 });
+    let priv_req = ActionRequest {
+        id: priv_payload.action_id(),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: priv_payload,
+        lease: None,
+    };
+    let priv_raw = backend.execute_action_json(
+        &serde_json::to_string(&priv_req).unwrap(),
+        ":1.99",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    );
+    let priv_resp: ExecuteActionResponseDto = serde_json::from_str(&priv_raw).unwrap();
+    assert!(
+        matches!(priv_resp.outcome, ActionOutcome::Rejected(_)),
+        "ManageHardware command with Control privilege must be rejected"
     );
 }
 
@@ -157,7 +257,7 @@ fn m16_named_pipe_eof_auto_revokes_session_bound_lease_end_to_end() {
         lease: None,
     };
     let transport = MockNamedPipeTransport::default_secure();
-    let _rx = transport.enqueue_session(
+    let rx = transport.enqueue_session(
         CallerIdentity::interactive("IU:pid:7777"),
         vec![encode_frame(&IpcRequest {
             id: 1,
@@ -172,10 +272,33 @@ fn m16_named_pipe_eof_auto_revokes_session_bound_lease_end_to_end() {
     assert_eq!(stats.connections_served, 1);
     assert_eq!(stats.requests_served, 1);
 
+    // Decode the actual response frame to prove the lease was genuinely acquired before EOF.
+    let raw_resp = rx
+        .lock()
+        .unwrap()
+        .first()
+        .cloned()
+        .expect("expected IPC response frame");
+    let ipc_resp: IpcResponse =
+        decode_frame_bounded(&raw_resp, MAX_IPC_FRAME_BYTES).expect("decode IPC response");
+    assert!(ipc_resp.ok, "ExecuteActionJSON IPC response should be ok");
+    let dto_str = ipc_resp
+        .result
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .expect("ExecuteActionJSON result string");
+    let dto: ExecuteActionResponseDto =
+        serde_json::from_str(dto_str).expect("valid ExecuteActionResponseDto");
+    assert!(
+        matches!(dto.outcome, ActionOutcome::Applied { .. }),
+        "lease acquisition must have succeeded before EOF: {:?}",
+        dto.outcome
+    );
+
     // Once the Named Pipe session hits EOF, `on_client_disconnected("IU:pid:7777")` fires
     // automatically and revokes the SessionBound lease.
     let active: GetActiveLeasesResponseDto =
-        serde_json::from_str(&backend.get_active_leases_json()).unwrap();
+        serde_json::from_str(&backend.get_active_leases_json("IU:pid:7777", None)).unwrap();
     assert!(
         active.leases.is_empty(),
         "Named Pipe EOF must auto-revoke SessionBound leases, found: {:?}",

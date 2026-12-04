@@ -298,18 +298,21 @@ impl LiveUccdBackend {
     /// Reads `/sys/class/power_supply` directory entries with a 5-second TTL cache (`M15.9`).
     pub fn read_power_supply_entries_cached(&self) -> Option<Vec<PathBuf>> {
         const POWER_SUPPLY_DIR_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-        {
+        let start_epoch = {
             let guard = self.lock_mutex(&self.power_supply_dir_cache);
-            if let Some((cached_at, entries)) = guard.as_ref() {
+            if let Some((cached_at, entries)) = guard.1.as_ref() {
                 if self.clock.elapsed_since(*cached_at) < POWER_SUPPLY_DIR_CACHE_TTL {
                     return Some(entries.clone());
                 }
             }
-        }
+            guard.0
+        };
         let ps_dir = self.sys_root.join("sys/class/power_supply");
         let entries = self.sysfs.read_dir(&ps_dir).ok()?;
         let mut guard = self.lock_mutex(&self.power_supply_dir_cache);
-        *guard = Some((self.clock.now(), entries.clone()));
+        if guard.0 == start_epoch {
+            guard.1 = Some((self.clock.now(), entries.clone()));
+        }
         Some(entries)
     }
 

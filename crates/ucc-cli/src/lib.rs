@@ -109,17 +109,48 @@ where
     T: Into<OsString> + Clone,
 {
     let args_vec: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    let json_requested = args_vec.iter().skip(1).take_while(|a| *a != "--").any(|a| {
-        a.to_str().is_some_and(|s| {
-            s == "--json"
-                || (s.starts_with('-')
+    let json_requested = {
+        let mut found = false;
+        let mut skip_next = false;
+        for a in args_vec.iter().skip(1).take_while(|a| *a != "--") {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if let Some(s) = a.to_str() {
+                if s == "--json" {
+                    found = true;
+                    break;
+                }
+                if matches!(
+                    s,
+                    "-n" | "-i"
+                        | "-p"
+                        | "-o"
+                        | "--bus-name"
+                        | "--interface"
+                        | "--profile"
+                        | "--output"
+                        | "--config"
+                        | "--for"
+                ) {
+                    skip_next = true;
+                    continue;
+                }
+                if s.starts_with('-')
                     && !s.starts_with("--")
                     && s[1..]
                         .bytes()
-                        .take_while(|b| !matches!(b, b'n' | b'i'))
-                        .any(|b| b == b'j'))
-        })
-    });
+                        .take_while(|b| !matches!(b, b'n' | b'i' | b'p' | b'o'))
+                        .any(|b| b == b'j')
+                {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        found
+    };
 
     let cli = match Cli::try_parse_from(&args_vec) {
         Ok(c) => c,
@@ -197,6 +228,15 @@ where
     }
 
     // Validate cross-argument invariants locally before touching D-Bus.
+    if let Commands::Reset(args) = &command {
+        if !args.safe {
+            return format::err_json(
+                "Pass --safe to confirm reverting manual fan overrides and restoring the balanced safe profile",
+                cli.json,
+                1,
+            );
+        }
+    }
     if let Commands::Charging {
         action: Some(cli::ChargingAction::SetThresholds { start, end }),
     } = &command

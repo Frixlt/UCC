@@ -249,18 +249,49 @@ pub async fn run_profile(
                     .filter(|s| !s.is_empty());
 
                 client
-                    .run_write_rpc(client.proxy().set_active_profile(id), json_mode)
+                    .run_write_rpc_quiet(client.proxy().set_active_profile(id), json_mode)
                     .await?;
 
-                tokio::select! {
-                    _ = tokio::time::sleep(*dur) => {}
-                    _ = tokio::signal::ctrl_c() => {}
+                #[cfg(unix)]
+                {
+                    let mut sigterm =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .ok();
+                    tokio::select! {
+                        _ = tokio::time::sleep(*dur) => {}
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::select! {
+                        _ = tokio::time::sleep(*dur) => {}
+                        _ = tokio::signal::ctrl_c() => {}
+                    }
                 }
 
                 if let Some(prev) = prev_id.as_deref() {
-                    let _ = client.proxy().set_active_profile(prev).await;
+                    let _ = crate::client::with_write_rpc_timeout(
+                        client.proxy().set_active_profile(prev),
+                    )
+                    .await;
                 }
-                Ok(())
+                if json_mode {
+                    print_json(&serde_json::json!({
+                        "ok": true,
+                        "profileId": id,
+                        "restoredProfileId": prev_id,
+                    }))
+                } else {
+                    outln!("OK")
+                }
             } else {
                 client
                     .run_write_rpc(client.proxy().set_active_profile(id), json_mode)

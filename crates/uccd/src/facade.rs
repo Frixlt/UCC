@@ -2,25 +2,29 @@
 //! Thin M16 daemon facade (`UccdFacade`) delegating to `ucc-daemon-core` (`M16.5`).
 //!
 //! Strictly adheres to `xtask phase3-check` (`UCCD_FACADE_COMPLEXITY`):
-//! - `<= 12` fields (10 fields total)
+//! - `<= 12` fields (11 fields total)
 //! - `0` business `Mutex` / `RwLock` fields (all synchronization lives inside `ucc-daemon-core`)
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::UNIX_EPOCH;
 
 use ucc_contracts::{
-    ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionRequest,
-    AuthContext, CallerPrincipal, CapabilitySnapshot, ExecuteActionResponseDto, PrivilegeLevel,
-    SessionIdentity, TrustZone, CONTRACT_VERSION,
+    ActionEnvelope, ActionOrigin, ActionOutcome, ActionRequest, AuthContext, CallerPrincipal,
+    CapabilityAvailability, CapabilityConstraints, CapabilityDescriptor, CapabilityDomain,
+    CapabilityId, CapabilitySnapshot, ExecuteActionResponseDto, LeaseResource, PrivilegeLevel,
+    SessionIdentity, SystemEvent, TrustZone, CONTRACT_VERSION,
 };
 use ucc_core::clock::{AwakeInstant, BootTimestamp, CalendarTimestamp, DeterministicClock};
 use ucc_daemon_core::{
     ActionExecutor, ArbiterLimits, CapabilityRegistry, EventBus, HardwareArbiter, LeaseManager,
-    LeaseQuotas, LifecycleCoordinator, ProfileTxEngine, StateSnapshot, StateStore, TxJournal,
+    LeaseQuotas, LifecycleCoordinator, P0SafetyHardwarePort, ProfileTxEngine, StateSnapshot,
+    StateStore, TxJournal,
 };
 use ucc_hardware::traits::Clock as HardwareClock;
+use ucc_hardware::PlatformCapabilities;
 
 /// Adapts `ucc_hardware::Clock` (including `MockClock`) to `ucc_core::clock::DeterministicClock`
 /// without introducing any wall-clock `Instant::now()` calls (`CLOCK_HYGIENE`).
@@ -36,7 +40,94 @@ impl DeterministicClock for HardwareClockBridge {
     }
 
     fn calendar_now(&self) -> CalendarTimestamp {
-        CalendarTimestamp::from_nanos(0)
+        let now = self.0.system_time();
+        match now.duration_since(UNIX_EPOCH) {
+            Ok(dur) => {
+                let ns = i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX);
+                CalendarTimestamp::from_nanos(ns)
+            }
+            Err(err) => {
+                let ns = i64::try_from(err.duration().as_nanos()).unwrap_or(i64::MAX);
+                CalendarTimestamp::from_nanos(ns.saturating_neg())
+            }
+        }
+    }
+}
+
+/// No-op P0 safety port used when `LiveUccdBackend::shutdown()` already executes the live EC
+/// handoff and notifies `LifecycleCoordinator` to transition `StateStore` to `Stopped`.
+struct NoopP0SafetyPort;
+
+impl P0SafetyHardwarePort for NoopP0SafetyPort {
+    fn set_pwup(&self, _enable: bool, _level: u8) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_mode_enable(&self, _enable: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_fans_auto(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Builds an initial `CapabilitySnapshot` from detected `PlatformCapabilities`.
+#[must_use]
+pub fn capability_snapshot_from_platform(caps: &PlatformCapabilities) -> CapabilitySnapshot {
+    let mut entries = BTreeMap::new();
+    let mut insert = |id: &str, domain: CapabilityDomain, supported: bool| {
+        entries.insert(
+            id.to_string(),
+            CapabilityDescriptor {
+                id: CapabilityId::new(id),
+                version: CONTRACT_VERSION,
+                domain,
+                supported,
+                availability: if supported {
+                    CapabilityAvailability::Available
+                } else {
+                    CapabilityAvailability::Unavailable
+                },
+                constraints: CapabilityConstraints::Bool,
+                read_only: false,
+            },
+        );
+    };
+    insert(
+        "core.cooling.fans",
+        CapabilityDomain::Cooling,
+        caps.device.fan_control,
+    );
+    insert(
+        "core.power.tdp",
+        CapabilityDomain::Power,
+        caps.device.tdp_control,
+    );
+    insert(
+        "core.power.charging",
+        CapabilityDomain::Power,
+        caps.device.charging_thresholds,
+    );
+    insert(
+        "core.display.webcam",
+        CapabilityDomain::Display,
+        caps.device.webcam_switch,
+    );
+    insert(
+        "core.gpu.ctgp",
+        CapabilityDomain::Gpu,
+        caps.device.ctgp_supported,
+    );
+    insert(
+        "core.cooling.water_cooler",
+        CapabilityDomain::Cooling,
+        caps.device.water_cooler_supported,
+    );
+    CapabilitySnapshot {
+        contract_version: CONTRACT_VERSION,
+        generation: 1,
+        entries,
     }
 }
 
@@ -53,6 +144,7 @@ pub struct UccdFacade {
     tx_engine: Arc<ProfileTxEngine>,
     clock: Arc<dyn DeterministicClock>,
     next_correlation_id: AtomicU64,
+    session_epoch: AtomicU64,
 }
 
 impl UccdFacade {
@@ -61,13 +153,14 @@ impl UccdFacade {
     pub fn from_hardware_clock(
         hw_clock: Arc<dyn HardwareClock>,
         journal_path: PathBuf,
+        initial_capabilities: CapabilitySnapshot,
         read_only_preview: bool,
     ) -> Self {
         let clock: Arc<dyn DeterministicClock> = Arc::new(HardwareClockBridge(hw_clock));
         let state_store = Arc::new(StateStore::new(StateSnapshot::default()));
         let lease_manager = Arc::new(LeaseManager::new(LeaseQuotas::default()));
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
-        let capabilities = Arc::new(CapabilityRegistry::new(CapabilitySnapshot::default()));
+        let capabilities = Arc::new(CapabilityRegistry::new(initial_capabilities));
         let event_bus = Arc::new(EventBus::new());
         let executor = Arc::new(ActionExecutor::new(
             Arc::clone(&state_store),
@@ -81,7 +174,7 @@ impl UccdFacade {
         let lifecycle = Arc::new(LifecycleCoordinator::new(
             Arc::clone(&arbiter),
             Arc::clone(&state_store),
-            Duration::from_secs(2),
+            ucc_daemon_core::lifecycle::MAX_P0_TIMEOUT,
         ));
         let journal = Arc::new(TxJournal::new(journal_path));
         let tx_engine = Arc::new(ProfileTxEngine::new(Arc::clone(&state_store), journal));
@@ -96,6 +189,7 @@ impl UccdFacade {
             tx_engine,
             clock,
             next_correlation_id: AtomicU64::new(1),
+            session_epoch: AtomicU64::new(1),
         }
     }
 
@@ -106,10 +200,16 @@ impl UccdFacade {
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Lock-free `GetActiveLeasesJSON() -> s`.
+    /// Lock-free `GetActiveLeasesJSON() -> s`, redacting cross-principal fields (`M16 §4.3`).
     #[must_use]
-    pub fn get_active_leases_json(&self) -> String {
-        let dto = self.executor.get_active_leases_dto();
+    pub fn get_active_leases_json(&self, viewer: &str, viewer_uid: Option<u32>) -> String {
+        let mut dto = self.executor.get_active_leases_dto();
+        let viewer_principal = build_caller_principal(viewer, viewer_uid);
+        dto.leases = dto
+            .leases
+            .into_iter()
+            .map(|h| h.redacted_for(&viewer_principal))
+            .collect();
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
@@ -126,47 +226,47 @@ impl UccdFacade {
         &self,
         request_json: &str,
         caller: &str,
-        is_privileged: bool,
+        uid: Option<u32>,
+        granted: PrivilegeLevel,
+        is_named_pipe: bool,
     ) -> String {
         let correlation_id = self.next_correlation_id.fetch_add(1, Ordering::Relaxed);
-        let request: ActionRequest = match serde_json::from_str(request_json) {
+        self.executor
+            .set_read_only_preview(ucc_config::is_read_only_preview());
+        let request = match ActionRequest::parse_pre_auth(request_json) {
             Ok(req) => req,
             Err(err) => {
                 let dto = ExecuteActionResponseDto {
                     contract_version: CONTRACT_VERSION,
                     correlation_id,
-                    outcome: ActionOutcome::Rejected(ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        format!("invalid ActionRequest JSON: {err}"),
-                    )),
+                    outcome: ActionOutcome::Rejected(err),
                 };
                 return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
             }
         };
 
-        let granted = if is_privileged {
-            PrivilegeLevel::ManageHardware
+        let principal = build_caller_principal(caller, uid);
+        let origin = if is_named_pipe {
+            ActionOrigin::NamedPipe {
+                principal: caller.to_string(),
+                sid: principal.quota_key.clone(),
+            }
         } else {
-            PrivilegeLevel::Control
+            ActionOrigin::Dbus {
+                sender: caller.to_string(),
+                uid: uid.unwrap_or(u32::MAX),
+            }
         };
-        let principal = CallerPrincipal {
-            quota_key: caller.to_string(),
-            uid: None,
-            pid: None,
-            transport_id: Some(caller.to_string()),
-        };
+        let gen = self.session_epoch.load(Ordering::Acquire);
         let env = ActionEnvelope {
             correlation_id,
-            origin: ActionOrigin::Dbus {
-                sender: caller.to_string(),
-                uid: 0,
-            },
+            origin,
             auth: AuthContext {
-                principal,
+                principal: principal.clone(),
                 granted,
                 trust_zone: TrustZone::Zone3UserSession,
             },
-            session: Some(SessionIdentity::new(caller, 1, caller)),
+            session: Some(SessionIdentity::new(caller, gen, principal.quota_key)),
             request,
         };
         let dto = self.executor.execute(env);
@@ -174,19 +274,45 @@ impl UccdFacade {
     }
 
     /// Automatically revokes all `SessionBound` leases owned by a disconnected D-Bus unique name
-    /// (`NameOwnerChanged`) or Windows Named Pipe EOF session.
+    /// (`NameOwnerChanged`) or Windows Named Pipe EOF session using a monotonic generation
+    /// watermark so reconnecting clients with a reused connection ID are never locked out.
     #[must_use]
     pub fn revoke_session_leases(&self, session_key: &str) -> usize {
         if session_key.is_empty() {
             return 0;
         }
-        let session = SessionIdentity::new(session_key, 1, session_key);
-        self.lease_manager.revoke_session(&session).len()
+        let rev_gen = self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        let session = SessionIdentity::new(session_key, rev_gen, session_key);
+        let revoked = self.lease_manager.revoke_session(&session);
+        let had_temp_profile = revoked
+            .iter()
+            .any(|h| h.resource == LeaseResource::TempProfile);
+        if had_temp_profile {
+            let (rev, _) = self.state_store.commit_transition(|st| {
+                st.desired.active_profile_id.clear();
+                st.desired.revisions.profile_gen =
+                    st.desired.revisions.profile_gen.saturating_add(1);
+            });
+            self.event_bus.emit_state(SystemEvent::ProfileApplied {
+                profile_id: String::new(),
+                keyboard_profile_id: String::new(),
+                fan_profile_id: String::new(),
+                generation: rev,
+            });
+        }
+        revoked.len()
     }
 
     /// Marks the core lifecycle as running after startup hardware activation.
     pub fn mark_running(&self, degraded: bool) {
-        let _ = self.lifecycle.mark_running(degraded);
+        if let Err(err) = self.lifecycle.mark_running(degraded) {
+            tracing::debug!("UccdFacade::mark_running transition skipped: {err}");
+        }
+    }
+
+    /// Transitions the core lifecycle to `ShuttingDown` / `Stopped` so late M16 mutations reject.
+    pub fn mark_shutdown(&self) {
+        let _ = self.lifecycle.shutdown(Arc::new(NoopP0SafetyPort));
     }
 
     /// Returns a reference to the underlying `StateStore`.
@@ -229,5 +355,17 @@ impl UccdFacade {
     #[must_use]
     pub fn clock(&self) -> &Arc<dyn DeterministicClock> {
         &self.clock
+    }
+}
+
+fn build_caller_principal(caller: &str, uid: Option<u32>) -> CallerPrincipal {
+    match uid {
+        Some(u) => CallerPrincipal::unix_uid(u, Some(caller.to_string())),
+        None => CallerPrincipal {
+            quota_key: caller.to_string(),
+            uid: None,
+            pid: None,
+            transport_id: Some(caller.to_string()),
+        },
     }
 }

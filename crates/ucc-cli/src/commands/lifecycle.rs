@@ -105,7 +105,9 @@ pub fn run_export(args: &ExportArgs, json_mode: bool) -> Result<(), i32> {
     };
 
     if let Some(output_path) = &args.output {
-        if let Err(err) = std::fs::write(output_path, format!("{serialized}\n")) {
+        if let Err(err) =
+            ucc_config::write_atomic(output_path, format!("{serialized}\n").as_bytes())
+        {
             return Err(err_json(
                 &format!(
                     "Failed to write export bundle to '{}': {err}",
@@ -136,9 +138,72 @@ pub fn run_export(args: &ExportArgs, json_mode: bool) -> Result<(), i32> {
 }
 
 /// Executes `ucc-cli import` without requiring a live D-Bus connection.
+fn detect_torn_journal(custom_config: Option<&PathBuf>) -> bool {
+    let mut candidates = Vec::new();
+    if let Some(cfg) = custom_config {
+        if let Some(parent) = cfg.parent() {
+            candidates.push(parent.join("tx_journal.json"));
+        }
+    }
+    candidates.push(PathBuf::from("/run/ucc/tx_journal.json"));
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                let committed = val.get("state").and_then(Value::as_str).is_some_and(|st| {
+                    st.eq_ignore_ascii_case("committed") || st.eq_ignore_ascii_case("rolled_back")
+                });
+                if !committed {
+                    return true;
+                }
+            } else if !raw.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
-    let raw = match std::fs::read_to_string(&args.input) {
-        Ok(s) => s,
+    if let Ok(meta) = std::fs::metadata(&args.input) {
+        if meta.len() > ucc_config::MAX_CONFIG_FILE_BYTES as u64 {
+            return Err(err_json(
+                &format!(
+                    "Import file '{}' exceeds maximum allowed size of {} bytes",
+                    args.input.display(),
+                    ucc_config::MAX_CONFIG_FILE_BYTES
+                ),
+                json_mode,
+                1,
+            ));
+        }
+    }
+    let raw = match std::fs::read(&args.input) {
+        Ok(bytes) => {
+            if bytes.len() > ucc_config::MAX_CONFIG_FILE_BYTES {
+                return Err(err_json(
+                    &format!(
+                        "Import file '{}' exceeds maximum allowed size of {} bytes",
+                        args.input.display(),
+                        ucc_config::MAX_CONFIG_FILE_BYTES
+                    ),
+                    json_mode,
+                    1,
+                ));
+            }
+            match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(err) => {
+                    return Err(err_json(
+                        &format!(
+                            "Import file '{}' is not valid UTF-8: {err}",
+                            args.input.display()
+                        ),
+                        json_mode,
+                        1,
+                    ));
+                }
+            }
+        }
         Err(err) => {
             return Err(err_json(
                 &format!(
@@ -162,11 +227,21 @@ pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
         }
     };
 
-    let (source_platform, imported_settings) =
-        if parsed_val.get("format").and_then(Value::as_str) == Some(PORTABLE_BUNDLE_FORMAT) {
-            if let Some(schema_str) = parsed_val.get("schemaVersion").and_then(Value::as_str) {
-                if let Err(err) = ConfigSchemaVersion::parse(schema_str) {
-                    return Err(err_json(&err.to_string(), json_mode, 1));
+    let (source_platform, imported_settings) = match parsed_val.get("format") {
+        Some(Value::String(fmt)) if fmt == PORTABLE_BUNDLE_FORMAT => {
+            match parsed_val.get("schemaVersion") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(schema_str)) => {
+                    if let Err(err) = ConfigSchemaVersion::parse(schema_str) {
+                        return Err(err_json(&err.to_string(), json_mode, 1));
+                    }
+                }
+                Some(other) => {
+                    return Err(err_json(
+                        &format!("Unsupported configuration schema version '{other}'"),
+                        json_mode,
+                        1,
+                    ));
                 }
             }
             let platform = parsed_val
@@ -192,7 +267,15 @@ pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
                 }
             };
             (platform, settings)
-        } else {
+        }
+        Some(other) => {
+            return Err(err_json(
+                &format!("Unsupported bundle format {other} (expected '{PORTABLE_BUNDLE_FORMAT}')"),
+                json_mode,
+                1,
+            ));
+        }
+        None => {
             let settings: UccSettings = match serde_json::from_value(parsed_val) {
                 Ok(s) => s,
                 Err(err) => {
@@ -204,10 +287,13 @@ pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
                 }
             };
             ("raw".to_string(), settings)
-        };
+        }
+    };
 
     let final_settings = if args.downgrade_to_v1_0 {
-        match downgrade_settings_v1_2_to_v1_0(&imported_settings, &MigrationGuardState::clean(0)) {
+        let mut guard = MigrationGuardState::clean(0);
+        guard.has_torn_journal = detect_torn_journal(args.config.as_ref());
+        match downgrade_settings_v1_2_to_v1_0(&imported_settings, &guard) {
             Ok((s, _)) => s,
             Err(err) => return Err(err_json(&err.to_string(), json_mode, 1)),
         }
@@ -217,6 +303,14 @@ pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
             Err(err) => return Err(err_json(&err.to_string(), json_mode, 1)),
         }
     };
+
+    if let Err(err) = ConfigManager::validate_settings(&final_settings) {
+        return Err(err_json(
+            &format!("Imported configuration failed validation: {err}"),
+            json_mode,
+            1,
+        ));
+    }
 
     let target_schema = if args.downgrade_to_v1_0 { "1.0" } else { "1.2" };
 
@@ -285,7 +379,7 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
             }
         }
         if let Err(code) = client
-            .run_write_rpc(client.proxy().set_active_profile(target_profile), json_mode)
+            .run_write_rpc_quiet(client.proxy().set_active_profile(target_profile), json_mode)
             .await
         {
             return code;
@@ -293,21 +387,85 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
         active_client = Some(client);
     }
 
-    let status = std::process::Command::new(&args.command[0])
+    let mut child = match tokio::process::Command::new(&args.command[0])
         .args(&args.command[1..])
-        .status();
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            if let (Some(client), Some(prev_id)) =
+                (active_client.as_ref(), previous_profile_id.as_deref())
+            {
+                let _ = crate::client::with_write_rpc_timeout(
+                    client.proxy().set_active_profile(prev_id),
+                )
+                .await;
+            }
+            return err_json(
+                &format!("Failed to spawn '{}': {err}", args.command[0]),
+                json_mode,
+                127,
+            );
+        }
+    };
+
+    #[cfg(unix)]
+    let status = {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            res = child.wait() => res,
+            _ = tokio::signal::ctrl_c() => {
+                let _ = child.start_kill();
+                child.wait().await
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let _ = child.start_kill();
+                child.wait().await
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let status = tokio::select! {
+        res = child.wait() => res,
+        _ = tokio::signal::ctrl_c() => {
+            let _ = child.start_kill();
+            child.wait().await
+        }
+    };
 
     if let (Some(client), Some(prev_id)) = (active_client.as_ref(), previous_profile_id.as_deref())
     {
-        let _ = client.proxy().set_active_profile(prev_id).await;
+        let _ =
+            crate::client::with_write_rpc_timeout(client.proxy().set_active_profile(prev_id)).await;
     }
 
     match status {
-        Ok(exit) => exit.code().unwrap_or(1),
+        Ok(exit) => {
+            if let Some(code) = exit.code() {
+                code
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    exit.signal().map_or(1, |sig| 128 + sig)
+                }
+                #[cfg(not(unix))]
+                {
+                    1
+                }
+            }
+        }
         Err(err) => err_json(
-            &format!("Failed to spawn '{}': {err}", args.command[0]),
+            &format!("Failed waiting on '{}': {err}", args.command[0]),
             json_mode,
-            127,
+            1,
         ),
     }
 }
@@ -326,11 +484,11 @@ pub async fn run_reset(client: &CliClient, args: &ResetArgs, json_mode: bool) ->
     client.ensure_writable(json_mode)?;
 
     client
-        .run_write_rpc(client.proxy().revert_fan_profiles(), json_mode)
+        .run_write_rpc_quiet(client.proxy().revert_fan_profiles(), json_mode)
         .await?;
 
     client
-        .run_write_rpc(
+        .run_write_rpc_quiet(
             client.proxy().set_active_profile(PROFILE_ID_OFFICE),
             json_mode,
         )

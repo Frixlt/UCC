@@ -705,11 +705,27 @@ fn install_shutdown_watch() -> (watch::Receiver<bool>, tokio::task::JoinHandle<(
     (rx, task)
 }
 
+#[derive(Debug)]
+enum RpcCallError<E> {
+    Timeout,
+    Call(E),
+}
+
+impl RpcCallError<zbus::Error> {
+    fn is_access_denied(&self) -> bool {
+        matches!(
+            self,
+            Self::Call(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied"
+        )
+    }
+}
+
 async fn run_rpc_with_timeout_or_shutdown<F, T, E>(
     shutdown_rx: &watch::Receiver<bool>,
     timeout: Duration,
     fut: F,
-) -> Option<Result<T, ()>>
+) -> Option<Result<T, RpcCallError<E>>>
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
@@ -722,7 +738,8 @@ where
         _ = stop_rx.wait_for(|&stop| stop) => None,
         res = tokio::time::timeout(timeout, fut) => match res {
             Ok(Ok(v)) => Some(Ok(v)),
-            _ => Some(Err(())),
+            Ok(Err(e)) => Some(Err(RpcCallError::Call(e))),
+            Err(_) => Some(Err(RpcCallError::Timeout)),
         }
     }
 }
@@ -730,7 +747,7 @@ where
 async fn run_rpc_or_shutdown<F, T, E>(
     shutdown_rx: &watch::Receiver<bool>,
     fut: F,
-) -> Option<Result<T, ()>>
+) -> Option<Result<T, RpcCallError<E>>>
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
@@ -773,12 +790,12 @@ async fn resolve_bus_name_owner(
     {
         None => return None,
         Some(Ok(p)) => p,
-        Some(Err(())) => return Some(Err(())),
+        Some(Err(_)) => return Some(Err(())),
     };
     match run_rpc_or_shutdown(shutdown_rx, dbus_proxy.get_name_owner(dest)).await {
         None => None,
         Some(Ok(owner)) => Some(Ok(owner.as_str().to_string())),
-        Some(Err(())) => Some(Err(())),
+        Some(Err(_)) => Some(Err(())),
     }
 }
 
@@ -833,7 +850,7 @@ async fn hydrate_uccd_state(
                 }
             }
         }
-        Some(Err(())) => {}
+        Some(Err(_)) => {}
     }
     match dev_settings_res {
         None => return None,
@@ -842,7 +859,7 @@ async fn hydrate_uccd_state(
             result.dev_settings_ok = true;
             lid_handler.device_settings_changed(&dev_settings_raw);
         }
-        Some(Err(())) => {}
+        Some(Err(_)) => {}
     }
     match prof_res {
         None => return None,
@@ -855,7 +872,7 @@ async fn hydrate_uccd_state(
                 result.refresh_invalidated = true;
             }
         }
-        Some(Err(())) => {}
+        Some(Err(_)) => {}
     }
     match lightbar_res {
         None => return None,
@@ -868,7 +885,7 @@ async fn hydrate_uccd_state(
                 state.lightbar_notify = None;
             }
         }
-        Some(Err(())) => {}
+        Some(Err(_)) => {}
     }
     Some(result)
 }
@@ -919,7 +936,7 @@ async fn main() {
             return;
         }
         Some(Ok(c)) => Some(c),
-        Some(Err(())) => None,
+        Some(Err(_)) => None,
     };
     let own_bus_name = session_conn
         .as_ref()
@@ -936,7 +953,7 @@ async fn main() {
                 return;
             }
             Some(Ok(c)) => Some(c),
-            Some(Err(())) => None,
+            Some(Err(_)) => None,
         }
     };
 
@@ -986,7 +1003,7 @@ async fn main() {
                         parser.set_own_bus_name(c.unique_name().map(|n| n.as_str().to_string()));
                         session_conn = Some(c);
                     }
-                    Some(Err(())) => {}
+                    Some(Err(_)) => {}
                 }
             }
             let mut connected = false;
@@ -1010,17 +1027,17 @@ async fn main() {
                         let a_stream = match action_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         let c_stream = match closed_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         if a_stream.is_some() && c_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -1040,14 +1057,16 @@ async fn main() {
                                     notif_connected_at = Some(Instant::now());
                                     connected = true;
                                 }
-                                Some(Err(())) => {}
+                                Some(Err(_)) => {}
                             }
                         } else {
                             drop_conn = true;
                         }
                     }
-                    Some(Err(())) => {
-                        drop_conn = true;
+                    Some(Err(err)) => {
+                        if !err.is_access_denied() {
+                            drop_conn = true;
+                        }
                     }
                 }
             }
@@ -1130,7 +1149,7 @@ async fn main() {
                                 );
                                 session_conn = Some(c);
                             }
-                            Some(Err(())) => {}
+                            Some(Err(_)) => {}
                         }
                     }
                     lid_conn = session_conn.clone();
@@ -1140,7 +1159,7 @@ async fn main() {
                         Some(Ok(c)) => {
                             lid_conn = Some(c);
                         }
-                        Some(Err(())) => {}
+                        Some(Err(_)) => {}
                     }
                 }
             }
@@ -1164,17 +1183,17 @@ async fn main() {
                         let l_stream = match lid_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         let s_stream = match slp_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         if l_stream.is_some() && s_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -1198,7 +1217,7 @@ async fn main() {
                                                 state.schedule_lid_check(closed, &comp_tx);
                                             }
                                         }
-                                        Some(Err(())) => {}
+                                        Some(Err(_)) => {}
                                     }
                                     login_proxy = Some(lp);
                                     lid_closed_stream = l_stream;
@@ -1208,14 +1227,16 @@ async fn main() {
                                     login_connected_at = Some(Instant::now());
                                     connected = true;
                                 }
-                                Some(Err(())) => {}
+                                Some(Err(_)) => {}
                             }
                         } else {
                             drop_conn = true;
                         }
                     }
-                    Some(Err(())) => {
-                        drop_conn = true;
+                    Some(Err(err)) => {
+                        if !err.is_access_denied() {
+                            drop_conn = true;
+                        }
                     }
                 }
             }
@@ -1282,12 +1303,12 @@ async fn main() {
                         let l_stream = match lid_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(())) => None,
+                            Some(Err(_)) => None,
                         };
                         if l_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -1313,7 +1334,7 @@ async fn main() {
                                                     state.schedule_lid_check(closed, &comp_tx);
                                                 }
                                             }
-                                            Some(Err(())) => {}
+                                            Some(Err(_)) => {}
                                         }
                                     }
                                     upower_proxy = Some(up);
@@ -1323,14 +1344,16 @@ async fn main() {
                                     upower_connected_at = Some(Instant::now());
                                     connected = true;
                                 }
-                                Some(Err(())) => {}
+                                Some(Err(_)) => {}
                             }
                         } else {
                             drop_conn = true;
                         }
                     }
-                    Some(Err(())) => {
-                        drop_conn = true;
+                    Some(Err(err)) => {
+                        if !err.is_access_denied() {
+                            drop_conn = true;
+                        }
                     }
                 }
             }
@@ -1437,7 +1460,7 @@ async fn main() {
             let p_stream = match p_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(())) => {
+                Some(Err(_)) => {
                     warn!("Failed or timed out subscribing to ProfileChanged");
                     sub_ok = false;
                     None
@@ -1446,7 +1469,7 @@ async fn main() {
             let pol_stream = match pol_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(())) => {
+                Some(Err(_)) => {
                     warn!("Failed or timed out subscribing to PowerPolicyChanged");
                     sub_ok = false;
                     None
@@ -1455,7 +1478,7 @@ async fn main() {
             let dev_stream = match dev_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(())) => {
+                Some(Err(_)) => {
                     warn!("Failed or timed out subscribing to PowerDeviceStatusChanged");
                     sub_ok = false;
                     None
@@ -1464,7 +1487,7 @@ async fn main() {
             let lb_stream = match lb_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(())) => {
+                Some(Err(_)) => {
                     warn!("Failed or timed out subscribing to LightbarSettingsChanged");
                     sub_ok = false;
                     None
@@ -1473,7 +1496,7 @@ async fn main() {
             let own_stream = match own_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(())) => {
+                Some(Err(_)) => {
                     warn!("Failed or timed out subscribing to uccd owner changes");
                     sub_ok = false;
                     None
@@ -1498,7 +1521,7 @@ async fn main() {
                         own_stream,
                         Some(owner),
                     )),
-                    Some(Err(())) => {
+                    Some(Err(_)) => {
                         warn!("Failed or timed out resolving uccd D-Bus owner");
                         Err(false)
                     }
@@ -1588,7 +1611,7 @@ async fn main() {
                 }
             }
         }
-        Some(Err(())) => {
+        Some(Err(_)) => {
             drop_shared_uccd_conn!();
             let delay = uccd_backoff.next_delay();
             warn!(
@@ -1802,7 +1825,7 @@ async fn main() {
                             }
                         }
                     }
-                    Some(Err(())) => {
+                    Some(Err(_)) => {
                         drop_shared_uccd_conn!();
                         let delay = uccd_backoff.next_delay();
                         uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
@@ -1985,7 +2008,7 @@ async fn main() {
                         consecutive_rpc_errors = 0;
                         r
                     }
-                    Some(Err(())) => {
+                    Some(Err(_)) => {
                         consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
                         if consecutive_rpc_errors >= 2 {
                             disconnect_uccd!("consecutive uccd RPC failures on health poll", true);
@@ -2191,7 +2214,7 @@ async fn main() {
                                 }
                             }
                         }
-                        Err(()) => any_err = true,
+                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
                     }
                 }
                 if let Some(Some(res)) = profile_res {
@@ -2212,7 +2235,7 @@ async fn main() {
                             }
                             state.schedule_refresh_check(&comp_tx);
                         }
-                        Err(()) => any_err = true,
+                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
                     }
                 }
                 if let Some(Some(res)) = dev_res {
@@ -2222,7 +2245,7 @@ async fn main() {
                             dev_settings_dirty = false;
                             lid_handler.device_settings_changed(&settings_raw);
                         }
-                        Err(()) => any_err = true,
+                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
                     }
                 }
                 if let Some(Some(res)) = lb_res {
@@ -2236,7 +2259,7 @@ async fn main() {
                                 state.lightbar_notify = None;
                             }
                         }
-                        Err(()) => any_err = true,
+                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
                     }
                 }
 
@@ -2292,7 +2315,7 @@ async fn main() {
                         state.requested_hz = parse_requested_hz(&prof_raw);
                         state.schedule_refresh_check(&comp_tx);
                     }
-                    Some(Err(())) => {
+                    Some(Err(_)) => {
                         profile_dirty = true;
                         state_tick.reset();
                     }
@@ -2312,7 +2335,7 @@ async fn main() {
                         dev_settings_dirty = false;
                         lid_handler.device_settings_changed(&settings_raw);
                     }
-                    Some(Err(())) => {
+                    Some(Err(_)) => {
                         dev_settings_dirty = true;
                         state_tick.reset();
                     }
@@ -2392,7 +2415,7 @@ async fn main() {
                         lid_seeded = true;
                         state.schedule_lid_check(closed, &comp_tx);
                     }
-                    Some(Err(())) => {}
+                    Some(Err(_)) => {}
                 }
             }
             prop_opt = next_optional_status(&mut upower_lid_stream) => {
@@ -2407,7 +2430,7 @@ async fn main() {
                             lid_seeded = true;
                             state.schedule_lid_check(closed, &comp_tx);
                         }
-                        Some(Err(())) => {}
+                        Some(Err(_)) => {}
                     }
                 }
             }
@@ -2491,7 +2514,7 @@ async fn main() {
                                             lightbar_proxy.trigger_lightbar_animation(false),
                                         )
                                         .await,
-                                        Some(Err(()))
+                                        Some(Err(_))
                                     ) {
                                         warn!("Failed or timed out triggering lightbar notification animation");
                                     }
@@ -2513,14 +2536,14 @@ async fn main() {
                                         Some(Ok(s)) => {
                                             serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
                                         }
-                                        Some(Err(())) => Value::Null,
+                                        Some(Err(_)) => Value::Null,
                                     };
                                     let policy = match policy_res {
                                         None => return,
                                         Some(Ok(s)) => {
                                             serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
                                         }
-                                        Some(Err(())) => Value::Null,
+                                        Some(Err(_)) => Value::Null,
                                     };
                                     if lightbar_notify_enabled(&settings, &policy)
                                         && matches!(
@@ -2530,7 +2553,7 @@ async fn main() {
                                                 lightbar_proxy.trigger_lightbar_animation(false),
                                             )
                                             .await,
-                                            Some(Err(()))
+                                            Some(Err(_))
                                         )
                                     {
                                         warn!("Failed or timed out triggering lightbar notification animation");

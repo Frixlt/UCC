@@ -57,7 +57,7 @@ impl ConfigSchemaVersion {
 }
 
 /// Durable safety state checked before allowing an explicit `v1.2 -> v1.0` downgrade (`C05`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationGuardState {
     /// True when an incomplete or torn transaction journal has not been recovered yet.
     pub has_torn_journal: bool,
@@ -65,6 +65,18 @@ pub struct MigrationGuardState {
     pub durable_revocation_floor: u64,
     /// Revocation floor that would remain after downgrading.
     pub target_revocation_floor: u64,
+}
+
+impl Default for MigrationGuardState {
+    /// Fail-closed default: assumes an unverified/torn journal until explicitly proven clean via
+    /// [`MigrationGuardState::clean`].
+    fn default() -> Self {
+        Self {
+            has_torn_journal: true,
+            durable_revocation_floor: 0,
+            target_revocation_floor: 0,
+        }
+    }
 }
 
 impl MigrationGuardState {
@@ -164,14 +176,20 @@ pub fn upgrade_settings_v1_0_to_v1_2(
 ) -> Result<(UccSettings, MigrationReport), ConfigMigrationError> {
     let current = detect_settings_schema_version(settings)?;
     let mut upgraded = settings.clone();
-    let changed = current != ConfigSchemaVersion::V1_2;
+    let raw_schema = settings.extra.get(CONFIG_SCHEMA_VERSION_KEY).cloned();
+    let needs_v1_2_normalization = current == ConfigSchemaVersion::V1_2
+        && raw_schema.as_ref().and_then(Value::as_str) != Some(ConfigSchemaVersion::V1_2.as_str());
+    let changed = current != ConfigSchemaVersion::V1_2 || needs_v1_2_normalization;
 
-    if changed {
+    if current != ConfigSchemaVersion::V1_2 {
         let mut meta = Map::new();
         meta.insert(
             "migratedFrom".to_string(),
             Value::String(current.as_str().to_string()),
         );
+        if let Some(orig) = raw_schema {
+            meta.insert("originalSchemaVersion".to_string(), orig);
+        }
         upgraded.extra.insert(
             CONFIG_SCHEMA_VERSION_KEY.to_string(),
             Value::String(ConfigSchemaVersion::V1_2.as_str().to_string()),
@@ -179,6 +197,11 @@ pub fn upgrade_settings_v1_0_to_v1_2(
         upgraded
             .extra
             .insert(CONFIG_V1_2_META_KEY.to_string(), Value::Object(meta));
+    } else if needs_v1_2_normalization {
+        upgraded.extra.insert(
+            CONFIG_SCHEMA_VERSION_KEY.to_string(),
+            Value::String(ConfigSchemaVersion::V1_2.as_str().to_string()),
+        );
     }
 
     let preserved_extra_keys = upgraded
@@ -210,8 +233,19 @@ pub fn downgrade_settings_v1_2_to_v1_0(
     guard.validate_downgrade()?;
 
     let mut downgraded = settings.clone();
+    let original_schema = downgraded
+        .extra
+        .get(CONFIG_V1_2_META_KEY)
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("originalSchemaVersion"))
+        .cloned();
     let had_v1_2_fields = downgraded.extra.remove(CONFIG_SCHEMA_VERSION_KEY).is_some()
         | downgraded.extra.remove(CONFIG_V1_2_META_KEY).is_some();
+    if let Some(orig) = original_schema {
+        downgraded
+            .extra
+            .insert(CONFIG_SCHEMA_VERSION_KEY.to_string(), orig);
+    }
 
     let preserved_extra_keys = downgraded.extra.len();
     Ok((

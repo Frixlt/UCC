@@ -433,7 +433,9 @@ pub trait UccdBackend: Send + Sync + 'static {
         &self,
         _request_json: &str,
         _caller: &str,
-        _is_privileged: bool,
+        _uid: Option<u32>,
+        _granted: ucc_contracts::PrivilegeLevel,
+        _is_named_pipe: bool,
     ) -> String {
         let dto = ucc_contracts::ExecuteActionResponseDto {
             contract_version: ucc_contracts::CONTRACT_VERSION,
@@ -448,8 +450,8 @@ pub trait UccdBackend: Send + Sync + 'static {
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Additive M16 method (`GetActiveLeasesJSON`): active leases DTO.
-    fn get_active_leases_json(&self) -> String {
+    /// Additive M16 method (`GetActiveLeasesJSON`): active leases DTO redacted for `viewer`.
+    fn get_active_leases_json(&self, _viewer: &str, _viewer_uid: Option<u32>) -> String {
         let dto = ucc_contracts::GetActiveLeasesResponseDto {
             contract_version: ucc_contracts::CONTRACT_VERSION,
             generation: 0,

@@ -351,6 +351,15 @@ impl ConfigManager {
                 )));
             }
         }
+        crate::migration::detect_settings_schema_version(settings)
+            .map_err(|err| ConfigError::Validation(format!("Invalid schemaVersion: {err}")))?;
+        if let Some(meta) = settings.extra.get(crate::migration::CONFIG_V1_2_META_KEY) {
+            if !meta.is_object() {
+                return Err(ConfigError::Validation(
+                    "Invalid v12MigrationMeta: expected JSON object".to_string(),
+                ));
+            }
+        }
         if let Some(ref backend) = settings.platform_backend {
             if !matches!(
                 backend.trim().to_ascii_lowercase().as_str(),

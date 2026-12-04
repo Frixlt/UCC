@@ -141,6 +141,67 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
     let diag: GetDiagnosticsResponseDto =
         serde_json::from_str(&primary.get_diagnostics_json().await.unwrap()).unwrap();
     assert_eq!(diag.contract_version, CONTRACT_VERSION);
+
+    let ctrl_payload = ActionPayload::Core(CoreCommand::SetTempProfile {
+        profile_id: "quiet".to_string(),
+    });
+    let ctrl_req_json = serde_json::to_string(&ActionRequest {
+        id: ctrl_payload.action_id(),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ctrl_payload,
+        lease: None,
+    })
+    .unwrap();
+    let p_exec = primary.execute_action_json(&ctrl_req_json).await.unwrap();
+    assert!(!p_exec.is_empty());
+    let l_exec = legacy.execute_action_json(&ctrl_req_json).await.unwrap();
+    assert!(!l_exec.is_empty());
+
+    // Negative control: DenyAllAuthorizer rejects all 4 M16 methods with AccessDenied.
+    let deny_name = format!("com.uniwill.uccd.m16_deny_{}", std::process::id());
+    let deny_conn = Builder::session()
+        .unwrap()
+        .name(deny_name.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    register_uccd_service(
+        &deny_conn,
+        Arc::new(DefaultUccdBackend),
+        Arc::new(ucc_dbus::DenyAllAuthorizer),
+    )
+    .await
+    .unwrap();
+    let deny_proxy = UccdProxy::builder(&client)
+        .destination(deny_name.as_str())
+        .unwrap()
+        .path("/com/uniwill/uccd")
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    assert!(deny_proxy.get_capabilities_json().await.is_err());
+    assert!(deny_proxy.get_active_leases_json().await.is_err());
+    assert!(deny_proxy.get_diagnostics_json().await.is_err());
+    let denied_exec_raw = deny_proxy
+        .execute_action_json(&ctrl_req_json)
+        .await
+        .unwrap();
+    let denied_exec: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(&denied_exec_raw).expect("structured rejection DTO");
+    assert!(
+        matches!(
+            denied_exec.outcome,
+            ucc_contracts::ActionOutcome::Rejected(ref err)
+                if err.code == ucc_contracts::ActionErrorCode::AuthDenied
+        ),
+        "expected AccessDenied rejection DTO, got {:?}",
+        denied_exec.outcome
+    );
 }
 
 #[test]
@@ -183,15 +244,22 @@ fn ipc_execute_action_json_enforces_privilege_tiers_and_named_pipe_eof_revokes_s
         required_access_level(&ctrl_req),
         Some(IpcAccessLevel::Control)
     );
+    let ctrl_resp = dispatch_json_rpc_authorized(&backend, &ctrl_req, false);
+    assert!(
+        ctrl_resp.ok,
+        "Control ExecuteActionJSON should succeed for interactive callers"
+    );
 
     // ManageHardware action request (pump voltage) must fail-closed for unprivileged callers.
+    let priv_payload =
+        ActionPayload::Core(CoreCommand::SetWaterCoolerPumpVoltage { voltage_code: 2 });
     let priv_action = ActionRequest {
-        id: ActionId::new("core.cooler.set_pump_voltage"),
+        id: priv_payload.action_id(),
         schema_version: CONTRACT_VERSION,
         idempotency_key: None,
         expected_revision: None,
         deadline_ms: None,
-        payload: ActionPayload::Core(CoreCommand::SetWaterCoolerPumpVoltage { voltage_code: 2 }),
+        payload: priv_payload,
         lease: None,
     };
     let priv_req = IpcRequest {
@@ -205,6 +273,19 @@ fn ipc_execute_action_json_enforces_privilege_tiers_and_named_pipe_eof_revokes_s
     );
     let denied = dispatch_json_rpc_authorized(&backend, &priv_req, false);
     assert!(!denied.ok, "unprivileged ExecuteActionJSON must be denied");
+    let allowed = dispatch_json_rpc_authorized(&backend, &priv_req, true);
+    assert!(allowed.ok, "privileged ExecuteActionJSON must be allowed");
+
+    // Malformed ExecuteActionJSON must fail-closed to ManageHardware.
+    let bad_req = IpcRequest {
+        id: 4,
+        method: "ExecuteActionJSON".to_string(),
+        params: json!({ "requestJson": "{not-json" }),
+    };
+    assert_eq!(
+        required_access_level(&bad_req),
+        Some(IpcAccessLevel::ManageHardware)
+    );
 
     // Named Pipe EOF triggers on_client_disconnected for session lease revocation.
     struct DisconnectSpy {

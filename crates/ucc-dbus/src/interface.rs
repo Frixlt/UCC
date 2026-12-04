@@ -33,6 +33,88 @@ pub enum OffloadLane {
     Misc,
 }
 
+/// Defense-in-depth privilege classification ensuring parity with legacy D-Bus/IPC gates.
+pub(crate) fn effective_required_privilege(
+    payload: &ucc_contracts::ActionPayload,
+) -> ucc_contracts::PrivilegeLevel {
+    use ucc_contracts::{ActionPayload, CoreCommand, PrivilegeLevel};
+    match payload {
+        ActionPayload::Core(CoreCommand::SetModeButtonAction { .. })
+        | ActionPayload::Core(CoreCommand::EnableWaterCooler { enabled: false }) => {
+            PrivilegeLevel::ManageHardware
+        }
+        other => other.required_privilege(),
+    }
+}
+
+/// Maps typed M16 `ActionPayload` to its isolated `OffloadLane` (`DEEP-02`).
+fn offload_lane_for_action(payload: &ucc_contracts::ActionPayload) -> OffloadLane {
+    use ucc_contracts::{ActionPayload, CoreCommand};
+    match payload {
+        ActionPayload::Core(
+            CoreCommand::SetActiveProfile { .. }
+            | CoreCommand::ApplyProfile { .. }
+            | CoreCommand::SetTempProfile { .. }
+            | CoreCommand::ClearTempProfile
+            | CoreCommand::AddCustomProfile { .. }
+            | CoreCommand::SaveCustomProfile { .. }
+            | CoreCommand::UpdateCustomProfile { .. }
+            | CoreCommand::DeleteCustomProfile { .. }
+            | CoreCommand::SetStateMap { .. }
+            | CoreCommand::SetBatchStateMap { .. }
+            | CoreCommand::ApplyFanProfiles { .. }
+            | CoreCommand::RevertFanProfiles,
+        ) => OffloadLane::Profile,
+        ActionPayload::Core(
+            CoreCommand::SetChargeThresholds { .. } | CoreCommand::SetChargeProfile { .. },
+        ) => OffloadLane::Charging,
+        ActionPayload::Core(
+            CoreCommand::SetKeyboardBacklightStates { .. }
+            | CoreCommand::SetLightbarSettings { .. },
+        ) => OffloadLane::Lighting,
+        ActionPayload::Core(
+            CoreCommand::SetManualPowerMode { .. }
+            | CoreCommand::SetNvidiaPowerOffset { .. }
+            | CoreCommand::SetPowerDeviceSettings { .. }
+            | CoreCommand::RegisterPowerRequest { .. }
+            | CoreCommand::UnregisterPowerRequest { .. },
+        ) => OffloadLane::PowerGpu,
+        ActionPayload::Core(
+            CoreCommand::SetWaterCoolerFanSpeed { .. }
+            | CoreCommand::SetWaterCoolerPumpVoltage { .. }
+            | CoreCommand::SetWaterCoolerAutoControl { .. }
+            | CoreCommand::EnableWaterCooler { .. },
+        ) => OffloadLane::Cooler,
+        ActionPayload::Core(
+            CoreCommand::SetDisplayBrightness { .. }
+            | CoreCommand::SetWebcam { .. }
+            | CoreCommand::SetMuxBootMode { .. },
+        ) => OffloadLane::Display,
+        ActionPayload::Core(
+            CoreCommand::SetModeButtonAction { .. }
+            | CoreCommand::SetFnLockStatus { .. }
+            | CoreCommand::SetSensorDataCollectionStatus { .. }
+            | CoreCommand::AcquireLease { .. }
+            | CoreCommand::ReleaseLease { .. }
+            | CoreCommand::ManagePluginReserved { .. },
+        ) => OffloadLane::Misc,
+    }
+}
+
+/// Best-effort lookup of the caller's Unix UID from `org.freedesktop.DBus`.
+async fn resolve_caller_unix_uid(conn: &zbus::Connection, sender: Option<&str>) -> Option<u32> {
+    let sender = sender?;
+    let bus_name = zbus::names::BusName::try_from(sender).ok()?;
+    let proxy = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    tokio::time::timeout(
+        Duration::from_millis(250),
+        proxy.get_connection_unix_user(bus_name),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
 fn offload_queue_timeout() -> Duration {
     if let Ok(raw) = std::env::var("UCC_OFFLOAD_QUEUE_TIMEOUT_MS") {
         if let Ok(ms) = raw.trim().parse::<u64>() {
@@ -354,6 +436,37 @@ where
     }
 }
 
+async fn offload_try_impl<B, F, R>(
+    backend: &Arc<B>,
+    lanes: &OffloadLanes,
+    lane: OffloadLane,
+    label: &'static str,
+    live_check: Option<(&zbus::Connection, Option<&str>)>,
+    f: F,
+) -> Result<R, String>
+where
+    B: UccdBackend + 'static,
+    F: FnOnce(&B) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let permit = acquire_lane_permit(lanes, lane, label, live_check).await?;
+    let backend = Arc::clone(backend);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    lanes
+        .pool
+        .execute(Box::new(move || {
+            let _permit = permit;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)));
+            let _ = tx.send(res);
+        }))
+        .map_err(|err| format!("{label} offload queue rejected ({lane:?}): {err}"))?;
+    match rx.await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(_)) => Err(format!("{label} offload worker panicked ({lane:?})")),
+        Err(_) => Err(format!("{label} offload worker dropped channel ({lane:?})")),
+    }
+}
+
 async fn offload_result_impl<B, F>(
     backend: &Arc<B>,
     lanes: &OffloadLanes,
@@ -547,6 +660,27 @@ impl<B: UccdBackend> UccdInterface<B> {
         .await
     }
 
+    async fn offload_try<F, R>(
+        &self,
+        lane: OffloadLane,
+        live_check: Option<(&zbus::Connection, Option<&str>)>,
+        f: F,
+    ) -> Result<R, String>
+    where
+        F: FnOnce(&B) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        offload_try_impl(
+            &self.backend,
+            &self.lanes,
+            lane,
+            "UccdInterface",
+            live_check,
+            f,
+        )
+        .await
+    }
+
     async fn offload_result<F>(
         &self,
         lane: OffloadLane,
@@ -678,6 +812,27 @@ impl<B: UccdBackend> UccdLegacyInterface<B> {
             "UccdLegacyInterface",
             Some((conn, sender)),
             fallback,
+            f,
+        )
+        .await
+    }
+
+    async fn offload_try<F, R>(
+        &self,
+        lane: OffloadLane,
+        live_check: Option<(&zbus::Connection, Option<&str>)>,
+        f: F,
+    ) -> Result<R, String>
+    where
+        F: FnOnce(&B) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        offload_try_impl(
+            &self.backend,
+            &self.lanes,
+            lane,
+            "UccdLegacyInterface",
+            live_check,
             f,
         )
         .await
@@ -3466,11 +3621,12 @@ macro_rules! impl_uccd_methods {
                 enabled: bool,
             ) -> bool {
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if enabled {
+                    AuthAction::Control
+                } else {
+                    AuthAction::ManageHardware
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 self.offload_or_checked(
@@ -3737,19 +3893,20 @@ macro_rules! impl_uccd_methods {
                 &self,
                 #[zbus(header)] header: zbus::message::Header<'_>,
                 #[zbus(connection)] conn: &zbus::Connection,
-            ) -> String {
+            ) -> zbus::fdo::Result<String> {
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
                     .check_auth(conn, sender, AuthAction::Read)
                     .await
                 {
-                    return "{}".to_string();
+                    return Err(zbus::fdo::Error::AccessDenied(
+                        "Polkit authorization denied for GetCapabilitiesJSON".to_string(),
+                    ));
                 }
-                self.offload_or(OffloadLane::Read, || "{}".to_string(), |b| {
-                    b.get_capabilities_json()
-                })
-                .await
+                self.offload_try(OffloadLane::Read, None, |b| b.get_capabilities_json())
+                    .await
+                    .map_err(zbus::fdo::Error::Failed)
             }
 
             #[zbus(name = "ExecuteActionJSON")]
@@ -3759,83 +3916,77 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 request_json: &str,
             ) -> String {
-                let reject_json = |code: ucc_contracts::ActionErrorCode, msg: &str| {
-                    let dto = ucc_contracts::ExecuteActionResponseDto {
-                        contract_version: ucc_contracts::CONTRACT_VERSION,
-                        correlation_id: 0,
-                        outcome: ucc_contracts::ActionOutcome::Rejected(
-                            ucc_contracts::ActionError::non_retryable(code, msg),
-                        ),
-                    };
-                    serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
-                };
-                if !payload_within_limit("ExecuteActionJSON", request_json) {
-                    return reject_json(
-                        ucc_contracts::ActionErrorCode::ValidationError,
-                        "requestJson exceeds 256 KiB payload limit",
-                    );
-                }
-                let parsed: ucc_contracts::ActionRequest = match serde_json::from_str(request_json)
-                {
-                    Ok(req) => req,
-                    Err(err) => {
-                        return reject_json(
-                            ucc_contracts::ActionErrorCode::ValidationError,
-                            &format!("invalid ActionRequest JSON: {err}"),
-                        );
-                    }
-                };
-                if let Err(err) = parsed.validate_pre_auth() {
+                let reject_json = |err: ucc_contracts::ActionError| {
                     let dto = ucc_contracts::ExecuteActionResponseDto {
                         contract_version: ucc_contracts::CONTRACT_VERSION,
                         correlation_id: 0,
                         outcome: ucc_contracts::ActionOutcome::Rejected(err),
                     };
-                    return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                    serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+                };
+                if !payload_within_limit("ExecuteActionJSON", request_json) {
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::ValidationError,
+                        "requestJson exceeds 256 KiB payload limit",
+                    ));
                 }
-                let required = parsed.payload.required_privilege();
-                let (auth_action, is_privileged) = match required {
-                    ucc_contracts::PrivilegeLevel::Read => (AuthAction::Read, false),
-                    ucc_contracts::PrivilegeLevel::Control => (AuthAction::Control, false),
-                    ucc_contracts::PrivilegeLevel::ManageHardware => {
-                        (AuthAction::ManageHardware, true)
+                let parsed = match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
+                    Ok(req) => req,
+                    Err(mut err) => {
+                        if err.message.len() > 256 {
+                            err.message.truncate(256);
+                        }
+                        return reject_json(err);
                     }
+                };
+                let required = effective_required_privilege(&parsed.payload);
+                let (auth_action, granted) = match required {
+                    ucc_contracts::PrivilegeLevel::Read => {
+                        (AuthAction::Read, ucc_contracts::PrivilegeLevel::Read)
+                    }
+                    ucc_contracts::PrivilegeLevel::Control => {
+                        (AuthAction::Control, ucc_contracts::PrivilegeLevel::Control)
+                    }
+                    ucc_contracts::PrivilegeLevel::ManageHardware => (
+                        AuthAction::ManageHardware,
+                        ucc_contracts::PrivilegeLevel::ManageHardware,
+                    ),
                     ucc_contracts::PrivilegeLevel::ManagePlugins => {
-                        return reject_json(
+                        return reject_json(ucc_contracts::ActionError::non_retryable(
                             ucc_contracts::ActionErrorCode::UnsupportedInVersion,
                             "ManagePlugins is unsupported in v1.2",
-                        );
+                        ));
                     }
                 };
                 let sender = header.sender().map(|s| s.as_str());
                 if !self.authorizer.check_auth(conn, sender, auth_action).await {
-                    return reject_json(
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
                         ucc_contracts::ActionErrorCode::AuthDenied,
                         "Polkit authorization denied for ExecuteActionJSON",
-                    );
+                    ));
                 }
+                let caller_uid = resolve_caller_unix_uid(conn, sender).await;
+                let lane = offload_lane_for_action(&parsed.payload);
                 let req_owned = request_json.to_owned();
                 let caller = sender.unwrap_or("dbus:anonymous").to_owned();
-                self.offload_or_checked(
-                    OffloadLane::Misc,
-                    conn,
-                    sender,
-                    || {
-                        let dto = ucc_contracts::ExecuteActionResponseDto {
-                            contract_version: ucc_contracts::CONTRACT_VERSION,
-                            correlation_id: 0,
-                            outcome: ucc_contracts::ActionOutcome::Rejected(
-                                ucc_contracts::ActionError::retryable(
-                                    ucc_contracts::ActionErrorCode::QueueFull,
-                                    "ExecuteActionJSON offload lane busy",
-                                ),
-                            ),
-                        };
-                        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
-                    },
-                    move |b| b.execute_action_json(&req_owned, &caller, is_privileged),
-                )
-                .await
+                match self
+                    .offload_try(lane, Some((conn, sender)), move |b| {
+                        b.execute_action_json(&req_owned, &caller, caller_uid, granted, false)
+                    })
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(msg) if msg.contains("busy") => {
+                        reject_json(ucc_contracts::ActionError::retryable(
+                            ucc_contracts::ActionErrorCode::QueueFull,
+                            "ExecuteActionJSON offload lane busy",
+                        ))
+                    }
+                    Err(msg) => reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                        msg,
+                    )),
+                }
             }
 
             #[zbus(name = "GetActiveLeasesJSON")]
@@ -3843,19 +3994,24 @@ macro_rules! impl_uccd_methods {
                 &self,
                 #[zbus(header)] header: zbus::message::Header<'_>,
                 #[zbus(connection)] conn: &zbus::Connection,
-            ) -> String {
+            ) -> zbus::fdo::Result<String> {
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
                     .check_auth(conn, sender, AuthAction::Read)
                     .await
                 {
-                    return "{}".to_string();
+                    return Err(zbus::fdo::Error::AccessDenied(
+                        "Polkit authorization denied for GetActiveLeasesJSON".to_string(),
+                    ));
                 }
-                self.offload_or(OffloadLane::Read, || "{}".to_string(), |b| {
-                    b.get_active_leases_json()
+                let viewer = sender.unwrap_or("dbus:anonymous").to_owned();
+                let viewer_uid = resolve_caller_unix_uid(conn, sender).await;
+                self.offload_try(OffloadLane::Read, None, move |b| {
+                    b.get_active_leases_json(&viewer, viewer_uid)
                 })
                 .await
+                .map_err(zbus::fdo::Error::Failed)
             }
 
             #[zbus(name = "GetDiagnosticsJSON")]
@@ -3863,19 +4019,20 @@ macro_rules! impl_uccd_methods {
                 &self,
                 #[zbus(header)] header: zbus::message::Header<'_>,
                 #[zbus(connection)] conn: &zbus::Connection,
-            ) -> String {
+            ) -> zbus::fdo::Result<String> {
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
                     .check_auth(conn, sender, AuthAction::Read)
                     .await
                 {
-                    return "{}".to_string();
+                    return Err(zbus::fdo::Error::AccessDenied(
+                        "Polkit authorization denied for GetDiagnosticsJSON".to_string(),
+                    ));
                 }
-                self.offload_or(OffloadLane::Read, || "{}".to_string(), |b| {
-                    b.get_diagnostics_json()
-                })
-                .await
+                self.offload_try(OffloadLane::Read, None, |b| b.get_diagnostics_json())
+                    .await
+                    .map_err(zbus::fdo::Error::Failed)
             }
         }
     };

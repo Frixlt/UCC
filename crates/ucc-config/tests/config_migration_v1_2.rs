@@ -122,3 +122,61 @@ fn json_roundtrip_and_unknown_schema_rejection() {
         ))
     );
 }
+
+#[test]
+fn migration_guard_default_is_fail_closed_and_explicit_versions_roundtrip() {
+    let (v1_2, _) = upgrade_settings_v1_0_to_v1_2(&UccSettings::default()).unwrap();
+    // Default guard MUST fail closed (has_torn_journal == true).
+    assert_eq!(
+        downgrade_settings_v1_2_to_v1_0(&v1_2, &MigrationGuardState::default()),
+        Err(ConfigMigrationError::DowngradeBlockedTornJournal)
+    );
+
+    // Explicit "1.0" schemaVersion is preserved losslessly across v1.0 -> v1.2 -> v1.0.
+    let raw_explicit = r#"{"schemaVersion": "1.0", "fanControlEnabled": true}"#;
+    let (up_json, up_rep) = upgrade_settings_json_v1_0_to_v1_2(raw_explicit).unwrap();
+    assert!(up_rep.changed);
+    assert!(up_json.contains(r#""schemaVersion": "1.2""#));
+    let (down_json, down_rep) =
+        downgrade_settings_json_v1_2_to_v1_0(&up_json, &MigrationGuardState::clean(0)).unwrap();
+    assert!(down_rep.changed);
+    assert!(down_json.contains(r#""schemaVersion": "1.0""#));
+
+    // "1.2.0" normalizes to canonical "1.2".
+    let raw_120 = r#"{"schemaVersion": "1.2.0", "fanControlEnabled": true}"#;
+    let (norm_json, norm_rep) = upgrade_settings_json_v1_0_to_v1_2(raw_120).unwrap();
+    assert!(norm_rep.changed);
+    assert!(norm_json.contains(r#""schemaVersion": "1.2""#));
+
+    // Negative controls: ExpectedJsonObject, InvalidJson, numeric schemaVersion.
+    assert_eq!(
+        upgrade_settings_json_v1_0_to_v1_2("[1, 2, 3]"),
+        Err(ConfigMigrationError::ExpectedJsonObject)
+    );
+    assert!(matches!(
+        upgrade_settings_json_v1_0_to_v1_2("{bad"),
+        Err(ConfigMigrationError::InvalidJson(_))
+    ));
+    assert_eq!(
+        upgrade_settings_json_v1_0_to_v1_2(r#"{"schemaVersion": 12}"#),
+        Err(ConfigMigrationError::UnsupportedSchemaVersion(
+            "12".to_string()
+        ))
+    );
+
+    // ConfigManager atomic save/load round-trip + invalid schemaVersion rejection.
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ucc_config::ConfigManager::with_custom_path(tmp.path().join("settings.json"));
+    mgr.save(&v1_2).expect("save v1.2 settings");
+    let loaded = mgr.load().expect("load v1.2 settings");
+    assert_eq!(
+        detect_settings_schema_version(&loaded).unwrap(),
+        ConfigSchemaVersion::V1_2
+    );
+
+    let mut invalid = UccSettings::default();
+    invalid
+        .extra
+        .insert(CONFIG_SCHEMA_VERSION_KEY.to_string(), json!("99.0"));
+    assert!(ucc_config::ConfigManager::validate_settings(&invalid).is_err());
+}

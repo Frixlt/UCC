@@ -495,6 +495,8 @@ pub struct UccdDependencies {
 
 /// Live backend orchestrating UCC hardware controllers, telemetry history, settings persistence,
 /// cooling fail-safe control, lighting, and lid/wakeup policy (`M8.1`, `M8.3`, `M8.9`).
+pub(super) type PowerSupplyDirCache = (u64, Option<(Instant, Vec<PathBuf>)>);
+
 pub struct LiveUccdBackend {
     pub(super) device_name: String,
     pub(super) platform: Arc<dyn PlatformBackend>,
@@ -539,7 +541,7 @@ pub struct LiveUccdBackend {
     pub(super) lightbar_wake: Arc<(Mutex<u64>, Condvar)>,
     pub(super) telemetry_wake: Arc<(Mutex<u64>, Condvar)>,
     pub(super) power_wake: Arc<(Mutex<u64>, Condvar)>,
-    pub(super) power_supply_dir_cache: Mutex<Option<(Instant, Vec<PathBuf>)>>,
+    pub(super) power_supply_dir_cache: Mutex<PowerSupplyDirCache>,
     pub(super) lid_closed: AtomicBool,
     pub(super) lid_saved_keyboard_states: Mutex<Option<Vec<ucc_core::KeyboardBacklightState>>>,
     pub(super) lid_saved_wc_rgb: Mutex<Option<ucc_hardware::RgbTarget>>,
@@ -631,7 +633,8 @@ impl LiveUccdBackend {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.facade = Arc::new(crate::facade::UccdFacade::from_hardware_clock(
             Arc::clone(&clock),
-            self.sys_root.join("tx_journal.json"),
+            self.sys_root.join("run/ucc/tx_journal.json"),
+            crate::facade::capability_snapshot_from_platform(&self.capabilities),
             ucc_config::is_read_only_preview(),
         ));
         self.clock = clock;
@@ -813,7 +816,8 @@ impl LiveUccdBackend {
             clock: Arc::new(RealClock),
             facade: Arc::new(crate::facade::UccdFacade::from_hardware_clock(
                 Arc::new(RealClock),
-                deps.sys_root.join("tx_journal.json"),
+                deps.sys_root.join("run/ucc/tx_journal.json"),
+                crate::facade::capability_snapshot_from_platform(&capabilities),
                 ucc_config::is_read_only_preview(),
             )),
             sysfs: deps.sysfs,
@@ -849,7 +853,7 @@ impl LiveUccdBackend {
             lightbar_wake: Arc::new((Mutex::new(0), Condvar::new())),
             telemetry_wake: Arc::new((Mutex::new(0), Condvar::new())),
             power_wake: Arc::new((Mutex::new(0), Condvar::new())),
-            power_supply_dir_cache: Mutex::new(None),
+            power_supply_dir_cache: Mutex::new((0, None)),
             lid_closed: AtomicBool::new(false),
             lid_saved_keyboard_states: Mutex::new(None),
             lid_saved_wc_rgb: Mutex::new(None),
@@ -1709,7 +1713,9 @@ impl LiveUccdBackend {
 
     /// Invalidates the 5-second `/sys/class/power_supply` directory cache (`M15.9`).
     pub fn invalidate_power_supply_cache(&self) {
-        *self.lock_mutex(&self.power_supply_dir_cache) = None;
+        let mut guard = self.lock_mutex(&self.power_supply_dir_cache);
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = None;
     }
 
     /// Invalidates the power_supply directory cache and wakes `uccd-worker-pow` (`M15.9`).
@@ -1998,6 +2004,8 @@ impl LiveUccdBackend {
             }
             if !self.shutting_down.load(Ordering::SeqCst) {
                 self.set_activation_pending(false);
+                self.facade
+                    .mark_running(self.startup_degraded.load(Ordering::SeqCst));
             }
             return;
         }
@@ -2091,6 +2099,7 @@ impl LiveUccdBackend {
             self.sync_mode_button_ec_enable(true);
             self.mark_startup_degraded(false);
             self.set_activation_pending(false);
+            self.facade.mark_running(false);
         }
         tracing::info!(
             prime_ms,
@@ -2213,9 +2222,9 @@ impl LiveUccdBackend {
     pub fn on_system_resume(&self) {
         self.platform.reset_deadman_lease();
         self.invalidate_nvml_power_caches();
-        self.notify_power_event();
         self.lock_mutex(&self.telemetry).reset_energy_baselines();
         self.cooler_suspending.store(false, Ordering::SeqCst);
+        self.notify_power_event();
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(false);
         if self.water_cooler_enabled.load(Ordering::SeqCst) {
@@ -2297,6 +2306,7 @@ impl LiveUccdBackend {
     /// Minimal non-blocking EC handoff fallback when the shutdown worker thread cannot be spawned.
     pub fn emergency_ec_handoff(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.facade.mark_shutdown();
         self.fan_control_enabled.store(false, Ordering::SeqCst);
         if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
             return;
@@ -2312,6 +2322,7 @@ impl LiveUccdBackend {
     /// Bounded hardware cleanup on shutdown (`M8.3`).
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.facade.mark_shutdown();
         self.fan_control_enabled.store(false, Ordering::SeqCst);
         if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
             *self.lock_mutex(&self.temporary_fan_curves) = None;

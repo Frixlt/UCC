@@ -1158,7 +1158,7 @@ fn win32_named_pipe_overlapped_shutdown_unblocks_under_100ms() {
     // Give the accept thread time to block in WaitForMultipleObjects on ConnectNamedPipe.
     thread::sleep(Duration::from_millis(25));
     let stop_started = Instant::now();
-    server.transport().shutdown();
+    server.transport().signal_shutdown();
     let accept_res = handle.join().expect("accept thread should join cleanly");
     let elapsed = stop_started.elapsed();
     assert!(

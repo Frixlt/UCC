@@ -441,22 +441,29 @@ impl BoundedWorkerPool {
         &self,
         timeout: Duration,
         clock: &dyn MonotonicClock,
+        shutdown: &AtomicBool,
     ) -> Option<WorkerPermit<'_>> {
+        const SHUTDOWN_SLICE: Duration = Duration::from_millis(25);
         let deadline = clock.now() + timeout;
         let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
         while *avail == 0 {
+            if shutdown.load(Ordering::SeqCst) {
+                return None;
+            }
             let now = clock.now();
             if now >= deadline {
                 return None;
             }
-            let (guard, res) = self
+            let remaining = deadline.saturating_duration_since(now);
+            let wait_for = remaining.min(SHUTDOWN_SLICE);
+            let (guard, _) = self
                 .cvar
-                .wait_timeout(avail, deadline.saturating_duration_since(now))
+                .wait_timeout(avail, wait_for)
                 .unwrap_or_else(|e| e.into_inner());
             avail = guard;
-            if res.timed_out() && *avail == 0 {
-                return None;
-            }
+        }
+        if shutdown.load(Ordering::SeqCst) {
+            return None;
         }
         *avail -= 1;
         Some(WorkerPermit { pool: self })
@@ -674,9 +681,15 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                         break;
                     }
                 };
-                let Some(permit) =
-                    pool.acquire_timeout(self.worker_acquire_timeout, self.clock.as_ref())
-                else {
+                let Some(permit) = pool.acquire_timeout(
+                    self.worker_acquire_timeout,
+                    self.clock.as_ref(),
+                    self.shutdown.as_ref(),
+                ) else {
+                    if self.is_shutdown() {
+                        drop(conn);
+                        break;
+                    }
                     tracing::warn!(
                         "Dropping Named Pipe connection: bounded worker pool ({}) saturated after {:?}",
                         self.max_workers,
@@ -896,7 +909,7 @@ mod win32 {
         Error(u32),
     }
 
-    const ACCEPT_POLL_INTERVAL_MS: u32 = 250;
+    const ACCEPT_POLL_INTERVAL_MS: u32 = 25;
 
     fn wait_overlapped_io(
         handle: *mut c_void,
@@ -1440,6 +1453,9 @@ mod win32 {
                     )));
                 }
             }
+            if written == 0 {
+                return Err(NamedPipeError::Disconnected);
+            }
             offset += written as usize;
         }
         Ok(())
@@ -1452,6 +1468,14 @@ mod win32 {
         caller: Mutex<Option<CallerIdentity>>,
         pending: Vec<u8>,
         io_timeout_ms: u32,
+    }
+
+    impl Drop for Win32NamedPipeConnection {
+        fn drop(&mut self) {
+            unsafe {
+                DisconnectNamedPipe(self.handle.as_raw());
+            }
+        }
     }
 
     impl NamedPipeConnection for Win32NamedPipeConnection {
@@ -1717,6 +1741,8 @@ mod win32 {
             unsafe {
                 SetEvent(self.shutdown_event.as_raw());
             }
+            let mut slot = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = None;
         }
 
         fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {

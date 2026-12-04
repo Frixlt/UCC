@@ -668,7 +668,7 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
                     raw_target.display()
                 ))
             })?;
-            if !canonical.starts_with(&canon_parent) || canonical == canon_parent {
+            if canonical.parent() != Some(canon_parent.as_path()) || canonical == canon_parent {
                 return Err(ConfigError::PermissionDenied(format!(
                     "Refusing to write through symlink {} escaping directory {}",
                     raw_target.display(),
@@ -1190,9 +1190,9 @@ pub(crate) fn write_atomic_restore(
 /// Extracts the creator PID from a temporary file name (`.*.tmp.<pid>.*` or `.*.tmp_restore.<pid>.*`).
 fn extract_temp_pid(name: &str) -> Option<u32> {
     let rest = name
-        .split_once(".tmp_restore.")
+        .rsplit_once(".tmp_restore.")
         .map(|(_, r)| r)
-        .or_else(|| name.split_once(".tmp.").map(|(_, r)| r))?;
+        .or_else(|| name.rsplit_once(".tmp.").map(|(_, r)| r))?;
     let pid_str = rest.split('.').next()?;
     let pid = pid_str.parse::<u32>().ok()?;
     if pid == 0 {
@@ -1276,10 +1276,11 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
             {
                 continue;
             }
-            if let Some(pid) = extract_temp_pid(&name_str) {
-                if is_pid_alive(pid) {
-                    continue;
-                }
+            let Some(pid) = extract_temp_pid(&name_str) else {
+                continue;
+            };
+            if is_pid_alive(pid) {
+                continue;
             }
             candidates.push(name.to_os_string());
         }
@@ -1317,20 +1318,21 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
             if !meta.file_type().is_file() {
                 continue;
             }
-            if let Some(pid) = extract_temp_pid(&name_str) {
-                if is_pid_alive(pid) {
-                    continue;
-                }
-                const FOREIGN_PID_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
-                let is_stale = meta
-                    .modified()
-                    .ok()
-                    .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
-                    .map(|age| age >= FOREIGN_PID_GRACE)
-                    .unwrap_or(false);
-                if !is_stale {
-                    continue;
-                }
+            let Some(pid) = extract_temp_pid(&name_str) else {
+                continue;
+            };
+            if is_pid_alive(pid) {
+                continue;
+            }
+            const FOREIGN_PID_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
+            let is_stale = meta
+                .modified()
+                .ok()
+                .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
+                .map(|age| age >= FOREIGN_PID_GRACE)
+                .unwrap_or(false);
+            if !is_stale {
+                continue;
             }
             if fs::remove_file(&entry_path).is_ok() {
                 count += 1;

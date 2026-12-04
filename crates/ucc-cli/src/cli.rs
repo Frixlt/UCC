@@ -9,14 +9,28 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Parse a human-friendly positive duration (`30s`, `5m`, `1h30m`, `500ms`, or plain seconds).
+/// Maximum duration accepted by `--for` (30 days).
+pub const MAX_PROFILE_DURATION_SECS: u64 = 30 * 86_400;
+
 pub fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("duration cannot be empty".to_string());
     }
-    if let Ok(secs) = s.parse::<u64>() {
+    if !s.as_bytes()[0].is_ascii_digit() {
+        return Err(format!("invalid duration '{raw}'"));
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = s
+            .parse::<u64>()
+            .map_err(|_| format!("duration '{raw}' too large"))?;
         if secs == 0 {
             return Err("duration must be > 0".to_string());
+        }
+        if secs > MAX_PROFILE_DURATION_SECS {
+            return Err(format!(
+                "duration '{raw}' exceeds maximum of {MAX_PROFILE_DURATION_SECS}s (30 days)"
+            ));
         }
         return Ok(Duration::from_secs(secs));
     }
@@ -46,15 +60,23 @@ pub fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
             "h" => 3_600_000,
             _ => return Err(format!("unsupported duration unit '{unit}' in '{raw}'")),
         };
+        let part_ms = val
+            .checked_mul(mult_ms)
+            .ok_or_else(|| format!("duration '{raw}' overflows"))?;
         total_ms = total_ms
-            .checked_add(val.saturating_mul(mult_ms))
+            .checked_add(part_ms)
             .ok_or_else(|| format!("duration '{raw}' overflows"))?;
     }
     if total_ms == 0 {
         return Err("duration must be > 0".to_string());
     }
-    let secs =
-        u64::try_from(total_ms / 1_000).map_err(|_| format!("duration '{raw}' too large"))?;
+    let max_ms = u128::from(MAX_PROFILE_DURATION_SECS) * 1_000;
+    if total_ms > max_ms {
+        return Err(format!(
+            "duration '{raw}' exceeds maximum of {MAX_PROFILE_DURATION_SECS}s (30 days)"
+        ));
+    }
+    let secs = (total_ms / 1_000) as u64;
     let sub_ms = (total_ms % 1_000) as u32;
     Ok(Duration::new(secs, sub_ms * 1_000_000))
 }

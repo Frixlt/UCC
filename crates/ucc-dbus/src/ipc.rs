@@ -434,7 +434,7 @@ fn pump_table_value_is_valid(val: &Value) -> Result<(), String> {
                                 .to_string());
                         }
                     } else if let Some(f) = speed_val.as_f64() {
-                        if !f.is_finite() || f < 0.0 || f.round() > 3.0 {
+                        if !f.is_finite() || !(0.0..=3.0).contains(&f) {
                             return Err("PumpVoltage::V12 (pump speed > 3) is strictly forbidden"
                                 .to_string());
                         }
@@ -759,10 +759,14 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "UnregisterPowerRequest"
         | "SetWaterCoolerLEDColor"
         | "TurnOffWaterCoolerLED"
-        | "SetWaterCoolerAutoControl"
         | "SetSensorDataCollectionStatus"
         | "SetDGpuD0Metrics"
         | "SetMonitorHistoryHorizon" => Some(IpcAccessLevel::Control),
+
+        "SetWaterCoolerAutoControl" => match bool_param(&req.params, "enabled") {
+            Some(true) => Some(IpcAccessLevel::Control),
+            _ => Some(IpcAccessLevel::ManageHardware),
+        },
 
         "ApplyFanProfiles" => {
             let fan_json = str_param(&req.params, "fanProfilesJson")
@@ -877,15 +881,22 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         "ExecuteActionJSON" => {
             let raw = str_param(&req.params, "requestJson")
                 .or_else(|| str_param(&req.params, "request_json"));
-            match raw.and_then(|s| serde_json::from_str::<ucc_contracts::ActionRequest>(s).ok()) {
-                Some(parsed) => match parsed.payload.required_privilege() {
-                    ucc_contracts::PrivilegeLevel::Read => Some(IpcAccessLevel::Read),
-                    ucc_contracts::PrivilegeLevel::Control => Some(IpcAccessLevel::Control),
-                    ucc_contracts::PrivilegeLevel::ManageHardware
-                    | ucc_contracts::PrivilegeLevel::ManagePlugins => {
-                        Some(IpcAccessLevel::ManageHardware)
+            match raw.and_then(|s| {
+                if s.len() > MAX_IPC_FRAME_BYTES {
+                    return None;
+                }
+                ucc_contracts::ActionRequest::parse_pre_auth(s).ok()
+            }) {
+                Some(parsed) => {
+                    match crate::interface::effective_required_privilege(&parsed.payload) {
+                        ucc_contracts::PrivilegeLevel::Read => Some(IpcAccessLevel::Read),
+                        ucc_contracts::PrivilegeLevel::Control => Some(IpcAccessLevel::Control),
+                        ucc_contracts::PrivilegeLevel::ManageHardware
+                        | ucc_contracts::PrivilegeLevel::ManagePlugins => {
+                            Some(IpcAccessLevel::ManageHardware)
+                        }
                     }
-                },
+                }
                 None => Some(IpcAccessLevel::ManageHardware),
             }
         }
@@ -1296,9 +1307,10 @@ fn dispatch_inner(
         "GetCapabilitiesJSON" => {
             IpcResponse::success(req.id, Value::String(backend.get_capabilities_json()))
         }
-        "GetActiveLeasesJSON" => {
-            IpcResponse::success(req.id, Value::String(backend.get_active_leases_json()))
-        }
+        "GetActiveLeasesJSON" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_active_leases_json(&caller.principal, None)),
+        ),
         "GetDiagnosticsJSON" => {
             IpcResponse::success(req.id, Value::String(backend.get_diagnostics_json()))
         }
@@ -1311,12 +1323,55 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "requestJson", request_json) {
                 return resp;
             }
+            let parsed = match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let dto = ucc_contracts::ExecuteActionResponseDto {
+                        contract_version: ucc_contracts::CONTRACT_VERSION,
+                        correlation_id: 0,
+                        outcome: ucc_contracts::ActionOutcome::Rejected(err),
+                    };
+                    return IpcResponse::success(
+                        req.id,
+                        Value::String(
+                            serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string()),
+                        ),
+                    );
+                }
+            };
+            let required = crate::interface::effective_required_privilege(&parsed.payload);
+            if required == ucc_contracts::PrivilegeLevel::ManagePlugins {
+                let dto = ucc_contracts::ExecuteActionResponseDto {
+                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                    correlation_id: 0,
+                    outcome: ucc_contracts::ActionOutcome::Rejected(
+                        ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::UnsupportedInVersion,
+                            "ManagePlugins is unsupported in v1.2",
+                        ),
+                    ),
+                };
+                return IpcResponse::success(
+                    req.id,
+                    Value::String(serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())),
+                );
+            }
+            let granted = if caller.is_privileged {
+                ucc_contracts::PrivilegeLevel::ManageHardware
+            } else {
+                match required {
+                    ucc_contracts::PrivilegeLevel::Read => ucc_contracts::PrivilegeLevel::Read,
+                    _ => ucc_contracts::PrivilegeLevel::Control,
+                }
+            };
             IpcResponse::success(
                 req.id,
                 Value::String(backend.execute_action_json(
                     request_json,
                     &caller.principal,
-                    caller.is_privileged,
+                    None,
+                    granted,
+                    true,
                 )),
             )
         }

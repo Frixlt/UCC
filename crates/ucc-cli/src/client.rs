@@ -223,6 +223,20 @@ pub fn finish_write_rpc(res: zbus::Result<bool>, json_mode: bool) -> Result<(), 
     }
 }
 
+/// Complete a write D-Bus RPC silently on success (for composite commands that emit their own
+/// single JSON or text summary).
+pub fn finish_write_rpc_quiet(res: zbus::Result<bool>, json_mode: bool) -> Result<(), i32> {
+    match res {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(crate::format::err_json(
+            "Daemon rejected the requested operation",
+            json_mode,
+            1,
+        )),
+        Err(err) => Err(emit_rpc_error(&err, "D-Bus call failed", json_mode)),
+    }
+}
+
 /// Execute a read RPC with timeout and uniform error reporting.
 pub async fn rpc_read<T>(
     fut: impl Future<Output = zbus::Result<T>>,
@@ -637,6 +651,17 @@ impl CliClient {
     ) -> Result<(), i32> {
         self.ensure_writable(json_mode)?;
         finish_write_rpc(with_write_rpc_timeout(fut).await, json_mode)
+    }
+
+    /// Guard writability and execute a mutating D-Bus RPC without printing `"OK"` / `{"ok":true}`
+    /// on success.
+    pub async fn run_write_rpc_quiet(
+        &self,
+        fut: impl Future<Output = zbus::Result<bool>>,
+        json_mode: bool,
+    ) -> Result<(), i32> {
+        self.ensure_writable(json_mode)?;
+        finish_write_rpc_quiet(with_write_rpc_timeout(fut).await, json_mode)
     }
 
     async fn try_fetch_json(
