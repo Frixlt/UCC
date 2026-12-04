@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Exhaustive BFS Model Checker (equivalent to `stateright`) for the combined
 //! `ProfileTx + Lifecycle + Ownership + Deadman` FSM.
 //!

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
 //! `ucc-sim-verify`: Phase 0a-Clock & Phase 1 deterministic verification stack.
 //!

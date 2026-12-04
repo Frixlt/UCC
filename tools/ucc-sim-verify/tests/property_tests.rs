@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Phase 0a-Clock & Phase 1 Property-Based Tests (`>= 512` cases per property)
 //! with deterministic shrinking and regression replay.
 

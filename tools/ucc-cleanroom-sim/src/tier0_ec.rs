@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Tier 0 functional behavioral EC model (`Tier0EcModel`) for Phase 2 (`v1.1.3`).
 //!
 //! Provides a high-level, register-independent behavioral model of the Uniwill/MECHREVO

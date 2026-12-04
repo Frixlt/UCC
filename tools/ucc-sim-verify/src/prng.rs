@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Deterministic PRNG (SplitMix64 + Xorshift64*), property-test runner with shrinking,
 //! and regression-seed parsing/recording.
 

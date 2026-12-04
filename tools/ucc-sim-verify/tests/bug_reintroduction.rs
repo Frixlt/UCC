@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! `bug-reintroduction` corpus integration tests (`BUG-01` .. `BUG-16`).
 //!
 //! For each of the 16 historical v1.0 defects:

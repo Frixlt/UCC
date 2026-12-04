@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Clean-room `Inou0000AcpiBridge` (`P3`) layered over an [`EcBridgeBackend`] (`Xram` or `Tier1EcModel`).
 //!
 //! Models the ACPI/AML interface of `INOU0000` without vendor AML dumps:

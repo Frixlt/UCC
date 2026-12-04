@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal clean-room 8051/IT5571 interpreter with EC XRAM (`0x0400..=0x0FFF`).
 //!
 //! Designed for Phase 0b Public CI feasibility verification:

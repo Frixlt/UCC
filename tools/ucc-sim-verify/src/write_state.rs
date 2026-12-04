@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! 11-state `WriteState` transaction machine and stateful `10..=50` operation sequence runner.
 //!
 //! Enforces:

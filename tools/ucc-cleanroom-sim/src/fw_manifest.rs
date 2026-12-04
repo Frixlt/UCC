@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Fail-closed parser and validator for `UCC_LOCAL_FW_MANIFEST` (`B5`, `P1-11`).
 //!
 //! Supports both JSON and TOML-like manifest formats declaring local firmware

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Reusable domain safety guard validators and models exercised by the v1.0
 //! bug-reintroduction corpus (`BUG-06`, `BUG-08`..`BUG-12`).
 

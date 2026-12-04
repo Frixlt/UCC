@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Tier 1 register-accurate behavioral EC model (`Tier1EcModel`) over XRAM `0x0400..=0x0FFF`.
 //!
 //! Models exact XRAM register bitmasks, force-clear safety invariants, RamFan 1.5 table memory

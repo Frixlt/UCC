@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Uniwill EC register and GPU power validation model (Phase 0a-Clock / Phase 1).
 //!
 //! Enforces hardware safety invariants for:

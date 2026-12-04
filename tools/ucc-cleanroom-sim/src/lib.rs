@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Clean-Room EC Digital Twin & ACPI Bridge for UCC v1.1 (`Phase 0b` + `Phase 2`):
 //! - [`tier0_ec`]: High-level functional behavioral EC model (`Tier0EcModel`).
 //! - [`tier1_ec`]: Register-accurate EC behavioral model (`Tier1EcModel`) over XRAM
