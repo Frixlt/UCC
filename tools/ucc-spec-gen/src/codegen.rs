@@ -670,9 +670,9 @@ fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        const LINUX_O_NOFOLLOW: i32 = 0x20000;
-        const LINUX_O_NONBLOCK: i32 = 0x0800;
-        open_opts.custom_flags(LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK);
+        if let Some(flags) = crate::spec::linux_nofollow_nonblock_flags() {
+            open_opts.custom_flags(flags);
+        }
     }
     let file = open_opts.open(path).map_err(|e| format!("failed to open: {e}"))?;
     let fd_meta = file.metadata().map_err(|e| format!("failed to fstat: {e}"))?;

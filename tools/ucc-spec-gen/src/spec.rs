@@ -12,6 +12,64 @@ use std::path::Path;
 /// Hard upper bound on `HardwareSpec` TOML input size (1 MiB) to prevent OOM.
 const MAX_SPEC_BYTES: u64 = 1024 * 1024;
 
+/// Returns architecture-correct Linux UAPI `O_NOFOLLOW | O_NONBLOCK` open(2) flags.
+///
+/// Linux `asm/fcntl.h` defines different bit positions across architectures (e.g. `O_NOFOLLOW`
+/// is `0x20000` on x86_64/riscv64/s390x/loongarch64, but `0x8000` on arm/aarch64/powerpc/m68k;
+/// `O_NONBLOCK` is `0x0800` on most arches, `0x0080` on mips, and `0x4000` on sparc).
+#[cfg(target_os = "linux")]
+pub(crate) const fn linux_nofollow_nonblock_flags() -> Option<i32> {
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    ))]
+    {
+        Some(0x20000 | 0x0800)
+    }
+    #[cfg(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    ))]
+    {
+        Some(0x8000 | 0x0800)
+    }
+    #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+    {
+        Some(0x20000 | 0x0080)
+    }
+    #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+    {
+        Some(0x20000 | 0x4000)
+    }
+    #[cfg(not(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )))]
+    {
+        None
+    }
+}
+
 fn is_disallowed_spec_control_char(c: char) -> bool {
     c != '\t' && c != '\n' && c != '\r' && c.is_control()
 }
@@ -241,11 +299,9 @@ pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, SpecError> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW (0x20000) | O_NONBLOCK (0x800) on Linux x86_64/aarch64: atomically
-        // reject symlinks (ELOOP) and avoid blocking indefinitely on FIFOs/devices.
-        const LINUX_O_NOFOLLOW: i32 = 0x20000;
-        const LINUX_O_NONBLOCK: i32 = 0x0800;
-        open_opts.custom_flags(LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK);
+        if let Some(flags) = linux_nofollow_nonblock_flags() {
+            open_opts.custom_flags(flags);
+        }
     }
     let file = open_opts
         .open(path)

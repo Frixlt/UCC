@@ -2054,10 +2054,12 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
-		uwcc_deadman.restore_pending = true;
-		uwcc_deadman.restore_only_if_idle = false;
-		uwcc_deadman.restore_epoch++;
-		uwcc_deadman.backoff_step = 0;
+		if (!uwcc_deadman.restore_pending || uwcc_deadman.restore_only_if_idle) {
+			uwcc_deadman.restore_pending = true;
+			uwcc_deadman.restore_only_if_idle = false;
+			uwcc_deadman.restore_epoch++;
+			uwcc_deadman.backoff_step = 0;
+		}
 		spin_unlock(&uwcc_deadman_lock);
 
 		cancel_delayed_work(&uwcc_deadman_work);
@@ -2108,10 +2110,12 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
-		uwcc_deadman.restore_pending = true;
-		uwcc_deadman.restore_only_if_idle = false;
-		uwcc_deadman.restore_epoch++;
-		uwcc_deadman.backoff_step = 0;
+		if (!uwcc_deadman.restore_pending || uwcc_deadman.restore_only_if_idle) {
+			uwcc_deadman.restore_pending = true;
+			uwcc_deadman.restore_only_if_idle = false;
+			uwcc_deadman.restore_epoch++;
+			uwcc_deadman.backoff_step = 0;
+		}
 		spin_unlock(&uwcc_deadman_lock);
 
 		cancel_delayed_work(&uwcc_deadman_work);
