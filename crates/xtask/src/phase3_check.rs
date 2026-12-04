@@ -49,6 +49,7 @@ pub struct Phase3CheckReport {
     pub daemon_core_file_loc_limit: Phase3GateReport,
     pub uccd_facade_complexity: Phase3GateReport,
     pub tools_workspace_hygiene: Phase3GateReport,
+    pub requirements_traceability_present: Phase3GateReport,
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -304,22 +305,54 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
     }
 }
 
-/// Runs all 4 Phase 3 (`v1.2.0`) architectural gates.
+fn check_requirements_traceability_present(repo_root: &Path) -> Phase3GateReport {
+    let path = repo_root.join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml");
+    let mut violations = Vec::new();
+    let mut count_v12 = 0usize;
+    match fs::read_to_string(&path) {
+        Ok(content) => {
+            for line in content.lines() {
+                if line.trim() == r#"release = "1.2.0""# {
+                    count_v12 += 1;
+                }
+            }
+            if count_v12 < 47 {
+                violations.push(format!(
+                    "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: expected >= 47 v1.2.0 requirements, found {count_v12}"
+                ));
+            }
+        }
+        Err(err) => violations.push(format!(
+            "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: failed reading file: {err}"
+        )),
+    }
+    Phase3GateReport {
+        rule: "REQUIREMENTS_TRACEABILITY_PRESENT",
+        passed: violations.is_empty(),
+        items_checked: count_v12,
+        violations,
+    }
+}
+
+/// Runs all 5 Phase 3 (`v1.2.0`) architectural gates.
 pub fn run_phase3_check(repo_root: &Path) -> Phase3CheckReport {
     let prod_lock_no_sim_or_ui_deps = check_prod_lock_no_sim_or_ui_deps(repo_root);
     let daemon_core_file_loc_limit = check_daemon_core_loc(repo_root);
     let uccd_facade_complexity = check_uccd_facade_complexity(repo_root);
     let tools_workspace_hygiene = check_tools_workspace_hygiene(repo_root);
+    let requirements_traceability_present = check_requirements_traceability_present(repo_root);
     let passed = prod_lock_no_sim_or_ui_deps.passed
         && daemon_core_file_loc_limit.passed
         && uccd_facade_complexity.passed
-        && tools_workspace_hygiene.passed;
+        && tools_workspace_hygiene.passed
+        && requirements_traceability_present.passed;
     Phase3CheckReport {
         passed,
         prod_lock_no_sim_or_ui_deps,
         daemon_core_file_loc_limit,
         uccd_facade_complexity,
         tools_workspace_hygiene,
+        requirements_traceability_present,
     }
 }
 

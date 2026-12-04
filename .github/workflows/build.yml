@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [main, rust/migration, 'feat/**', 'fix/**', 'phase2/**']
+    branches: [main, rust/migration, 'feat/**', 'fix/**', 'phase2/**', 'phase3/**']
   pull_request:
   workflow_dispatch:
 
@@ -222,8 +222,10 @@ jobs:
           cargo run -p xtask --locked -- baseline-check
           cargo fetch --manifest-path tools/Cargo.toml --locked
           cargo run -p xtask --locked -- phase2-check
-      - name: Phase 2 simulation workspace (sim-mode-a clippy & tests)
+          cargo run -p xtask --locked -- phase3-check
+      - name: Phase 2/3 simulation workspace (fmt, sim-mode-a clippy & tests)
         run: |
+          cargo fmt --manifest-path tools/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast
       - name: Clippy

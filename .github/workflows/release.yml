@@ -72,9 +72,11 @@ jobs:
           cargo run -p xtask --locked -- baseline-check
           cargo fetch --manifest-path tools/Cargo.toml --locked
           cargo run -p xtask --locked -- phase2-check
+          cargo run -p xtask --locked -- phase3-check
           python3 scripts/check_arch_docs.py --repo-root .
       - name: Run Phase 2 simulation workspace (sim-mode-a clippy & tests)
         run: |
+          cargo fmt --manifest-path tools/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast
 
@@ -260,10 +262,18 @@ jobs:
             if [[ "$VERSION" == *-* ]]; then
               extra+=(--prerelease)
             fi
-            gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
-              --title "$GITHUB_REF_NAME" \
-              --generate-notes \
-              "${extra[@]}"
+            NOTES_FILE="docs/releases/${VERSION}.md"
+            if [ -s "$NOTES_FILE" ]; then
+              gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
+                --title "$GITHUB_REF_NAME" \
+                --notes-file "$NOTES_FILE" \
+                "${extra[@]}"
+            else
+              gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
+                --title "$GITHUB_REF_NAME" \
+                --generate-notes \
+                "${extra[@]}"
+            fi
           fi
 
       - name: Sync PKGBUILD _release_sha256 on main via PR
