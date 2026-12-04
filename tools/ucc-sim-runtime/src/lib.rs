@@ -19,6 +19,7 @@ pub mod clock;
 pub mod controller;
 pub mod diff_runner;
 pub mod fault;
+pub mod m16_integration;
 pub mod math;
 pub mod mode_b;
 pub mod plant;
@@ -40,6 +41,10 @@ pub use diff_runner::{
     ScenarioRunSummary, ScopedDiffAllowlistEntry,
 };
 pub use fault::{FaultEngine, FaultKind, FaultPoint, FaultRule, FaultState, FiredFault};
+pub use m16_integration::{
+    normalize_m16_outcome, run_baseline_vs_m16_differential, run_mode_b_m16_concurrent,
+    M16StandHarness,
+};
 pub use math::{
     canonicalize_f64, det_exp, det_ln, det_pow, digest_to_hex, sha256, sha256_hex, DetRng,
     Sha256Hasher,
