@@ -24,16 +24,6 @@ use crate::solver::{BackwardEulerSolver, SolverError};
 /// inside `WorldSnapshot::hardware_state.resources` for bit-exact `C09` checkpoint/restore.
 pub const PLANT_SNAPSHOT_RESOURCE_KEY: &str = "__plant_envelope_state";
 
-fn serialize_canonical_opt_f64<S>(v: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match v {
-        Some(x) => serializer.serialize_some(&canonicalize_f64(*x)),
-        None => serializer.serialize_none(),
-    }
-}
-
 fn serialize_canonical_opt_f64_pair<S>(
     v: &Option<(f64, f64)>,
     serializer: S,
@@ -42,9 +32,22 @@ where
     S: serde::Serializer,
 {
     match v {
-        Some((a, b)) => serializer.serialize_some(&(canonicalize_f64(*a), canonicalize_f64(*b))),
+        Some((a, b)) => serializer
+            .serialize_some(&(crate::math::CanonicalF64(*a), crate::math::CanonicalF64(*b))),
         None => serializer.serialize_none(),
     }
+}
+
+fn deserialize_canonical_opt_f64_pair<'de, D>(
+    deserializer: D,
+) -> Result<Option<(f64, f64)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<(crate::math::CanonicalF64, crate::math::CanonicalF64)>::deserialize(
+        deserializer,
+    )?;
+    Ok(opt.map(|(a, b)| (a.0, b.0)))
 }
 
 /// Thermal node identifier for critical margin reporting.
@@ -421,9 +424,17 @@ pub struct AdversarialPlantEnvelope {
     )]
     pub dust_resistance_multiplier: f64,
     pub active_profiles: BTreeMap<String, AdversarialProfile>,
-    #[serde(default, serialize_with = "serialize_canonical_opt_f64")]
+    #[serde(
+        default,
+        serialize_with = "crate::math::serialize_canonical_opt_f64",
+        deserialize_with = "crate::math::deserialize_canonical_opt_f64"
+    )]
     pub nominal_ambient_temp_c: Option<f64>,
-    #[serde(default, serialize_with = "serialize_canonical_opt_f64_pair")]
+    #[serde(
+        default,
+        serialize_with = "serialize_canonical_opt_f64_pair",
+        deserialize_with = "deserialize_canonical_opt_f64_pair"
+    )]
     pub nominal_power_w: Option<(f64, f64)>,
     pub last_boot_ns: u64,
     pub total_substeps: u64,

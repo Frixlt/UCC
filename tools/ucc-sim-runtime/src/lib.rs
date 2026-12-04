@@ -1108,6 +1108,37 @@ mod tests {
             }
         ));
 
+        // Directly exercise exit_degraded_reconcile while has_compensation_conflict == false:
+        // a second AfterAckBeforeDurability Enospc must return Err (not Ok(Degraded)).
+        faults.add_rule(
+            Some("fan_duty_0".to_owned()),
+            FaultPoint::AfterAckBeforeDurability,
+            FaultKind::Enospc,
+            Some(1),
+        );
+        let rec_err = ctrl
+            .exit_degraded_reconcile(
+                &auth,
+                OpDeadline::Awake(AwakeInstant(5_500_000_000)),
+                &mut ports,
+                &clock,
+                &mut faults,
+            )
+            .expect_err("reconcile with AppliedDurabilityUnknown must not return Ok(Degraded)");
+        assert!(rec_err.contains("reconcile did not restore Healthy state"));
+
+        // WorldSnapshot round-trip with non-finite AdversarialPlantEnvelope nominal_power_w & nominal_ambient_temp_c.
+        let mut rt_plant_nan = SimRuntime::new(902, "plant-nan-opt");
+        rt_plant_nan.plant.cpu_power_w = f64::NAN;
+        rt_plant_nan
+            .plant
+            .apply_profile(AdversarialProfile::SuddenLoadStep {
+                cpu_power_w: 100.0,
+                gpu_power_w: 100.0,
+            });
+        let snap_plant = rt_plant_nan.snapshot();
+        assert!(SimRuntime::try_restore(&snap_plant).is_ok());
+
         // AfterAckBeforeDurability EcThermalOverride must latch has_compensation_conflict=true.
         let mut faults2 = FaultEngine::default();
         faults2.add_rule(

@@ -584,6 +584,11 @@ impl ProfileTxController {
             slot.thermal_override_active = false;
             self.state.desired_state.insert(key, val);
         }
+        for (key, slot) in &mut ports.hardware.resources {
+            if matches!(key, ResourceKey::FanDuty(_)) {
+                slot.thermal_override_active = false;
+            }
+        }
 
         self.state.thermal_state = ThermalSafetyState::AutoVerified;
         self.state.health = ControllerHealth::Healthy;

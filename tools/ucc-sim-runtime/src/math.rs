@@ -80,15 +80,35 @@ where
     deserializer.deserialize_any(CanonicalF64Visitor)
 }
 
-/// Serde serializer helper that canonicalizes finite `Option<f64>` and encodes non-finite as `null`.
+/// Transparent wrapper providing canonical `f64` serde (`-0.0 -> +0.0`, `NaN`/`Infinity`/`-Infinity`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CanonicalF64(
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
+    pub f64,
+);
+
+/// Serde serializer helper that canonicalizes `Option<f64>` without collapsing `Some(NaN/±Inf)` into `null`.
 pub fn serialize_canonical_opt_f64<S>(x: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
     match x {
-        Some(v) if v.is_finite() => serializer.serialize_some(&canonicalize_f64(*v)),
-        _ => serializer.serialize_none(),
+        Some(v) => serializer.serialize_some(&CanonicalF64(*v)),
+        None => serializer.serialize_none(),
     }
+}
+
+/// Paired serde deserializer for [`serialize_canonical_opt_f64`].
+pub fn deserialize_canonical_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<CanonicalF64>::deserialize(deserializer)?;
+    Ok(opt.map(|c| c.0))
 }
 
 /// Exact multiplication by `2^k` using IEEE-754 exponent bit construction.

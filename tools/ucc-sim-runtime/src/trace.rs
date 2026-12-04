@@ -18,6 +18,17 @@ use serde::{Deserialize, Serialize};
 pub const SIM_TRACE_SCHEMA_VERSION: u32 = 1;
 
 /// Hard upper bound for the opt-in Black-Box ring buffer (256 KiB per `STAND.TRACE`).
+/// Estimated memory footprint of a single [`TraceGapRecord`] in bytes.
+pub const GAP_RECORD_EST_BYTES: usize = 64;
+
+/// Maximum number of retained gap metadata records for a given `max_bytes` budget.
+/// Reserves at most 1/4 of `max_bytes` (capped at `256`, minimum `1` when `max_bytes >= 64`)
+/// so `records + gaps` strictly fits inside `max_bytes <= BLACK_BOX_MAX_BYTES`.
+#[must_use]
+pub fn max_gaps_for(max_bytes: usize) -> usize {
+    (max_bytes / (GAP_RECORD_EST_BYTES * 4)).clamp(1, 256)
+}
+
 pub const BLACK_BOX_MAX_BYTES: usize = 256 * 1024;
 
 /// Privacy classification for trace records (`STAND.TRACE-AC01`, `C07`).
@@ -210,9 +221,24 @@ impl BlackBoxRingBuffer {
             }
             self.records = retained;
         }
+        // Compact retained gaps down to the new max_bytes cap before computing record budget.
+        let max_gaps = max_gaps_for(self.config.max_bytes);
+        if self.gaps.len() > max_gaps {
+            let excess = self.gaps.split_off(max_gaps);
+            if let Some(last) = self.gaps.last_mut() {
+                for g in excess {
+                    last.seq = g.seq;
+                    last.boot_ns = g.boot_ns;
+                    last.dropped_records = last.dropped_records.saturating_add(g.dropped_records);
+                    last.dropped_bytes = last.dropped_bytes.saturating_add(g.dropped_bytes);
+                    last.kind = g.kind;
+                }
+            }
+        }
+        let record_budget = self.record_budget_bytes();
         let mut evicted_count = 0u64;
         let mut evicted_bytes = 0usize;
-        while self.used_bytes > self.config.max_bytes {
+        while self.used_bytes > record_budget {
             if let Some(old) = self.records.pop_front() {
                 self.used_bytes = self.used_bytes.saturating_sub(old.approx_bytes);
                 evicted_count = evicted_count.saturating_add(1);
@@ -256,7 +282,8 @@ impl BlackBoxRingBuffer {
         }
         let approx_bytes = SimTraceRecord::estimate_bytes(&category, &payload_json);
 
-        if approx_bytes > self.config.max_bytes {
+        let record_budget = self.record_budget_bytes();
+        if approx_bytes > record_budget {
             self.record_gap(
                 boot_ns,
                 1,
@@ -268,7 +295,7 @@ impl BlackBoxRingBuffer {
 
         let mut evicted_count = 0u64;
         let mut evicted_bytes = 0usize;
-        while self.used_bytes.saturating_add(approx_bytes) > self.config.max_bytes {
+        while self.used_bytes.saturating_add(approx_bytes) > record_budget {
             if let Some(old) = self.records.pop_front() {
                 self.used_bytes = self.used_bytes.saturating_sub(old.approx_bytes);
                 evicted_count = evicted_count.saturating_add(1);
@@ -301,6 +328,13 @@ impl BlackBoxRingBuffer {
         true
     }
 
+    /// Remaining byte budget for `records` after reserving space for current `gaps` metadata.
+    #[must_use]
+    fn record_budget_bytes(&self) -> usize {
+        let gap_bytes = self.gaps.len().saturating_mul(GAP_RECORD_EST_BYTES);
+        self.config.max_bytes.saturating_sub(gap_bytes)
+    }
+
     /// Explicitly records a non-eviction trace gap (e.g., clock jump or collector drop).
     pub fn record_gap(
         &mut self,
@@ -317,9 +351,7 @@ impl BlackBoxRingBuffer {
         self.total_dropped_records = self.total_dropped_records.saturating_add(dropped_records);
         self.total_dropped_bytes = self.total_dropped_bytes.saturating_add(dropped_bytes);
         // Hard-cap gap metadata log regardless of alternating TraceGapKind to uphold <= 256 KiB ceiling.
-        const MAX_GAP_RECORDS: usize = 256;
-        const GAP_RECORD_EST_BYTES: usize = 64;
-        let max_gaps = (self.config.max_bytes / GAP_RECORD_EST_BYTES).clamp(1, MAX_GAP_RECORDS);
+        let max_gaps = max_gaps_for(self.config.max_bytes);
         if self.gaps.len() >= max_gaps {
             if let Some(last) = self.gaps.last_mut() {
                 last.seq = seq;
@@ -337,6 +369,19 @@ impl BlackBoxRingBuffer {
             dropped_bytes,
             kind,
         });
+        // Re-enforce combined records + gaps <= max_bytes after pushing a new gap entry.
+        let record_budget = self.record_budget_bytes();
+        while self.used_bytes > record_budget {
+            if let Some(old) = self.records.pop_front() {
+                self.used_bytes = self.used_bytes.saturating_sub(old.approx_bytes);
+                self.total_dropped_records = self.total_dropped_records.saturating_add(1);
+                self.total_dropped_bytes =
+                    self.total_dropped_bytes.saturating_add(old.approx_bytes);
+            } else {
+                self.used_bytes = 0;
+                break;
+            }
+        }
     }
 
     /// Exports an immutable, versioned [`SimTrace`] snapshot of the current ring buffer.
@@ -413,10 +458,12 @@ impl SimTrace {
                 trace.used_bytes, trace.max_bytes
             ));
         }
-        if trace.gaps.len() > 256 {
+        let max_gaps = max_gaps_for(trace.max_bytes);
+        if trace.gaps.len() > max_gaps {
             return Err(format!(
-                "SimTrace gaps count {} exceeds hard cap 256",
-                trace.gaps.len()
+                "SimTrace gaps count {} exceeds hard cap {max_gaps} for max_bytes {}",
+                trace.gaps.len(),
+                trace.max_bytes
             ));
         }
         if !trace.include_private
@@ -447,9 +494,12 @@ impl SimTrace {
             }
             computed_bytes = computed_bytes.saturating_add(expected);
         }
-        if computed_bytes != trace.used_bytes || computed_bytes > trace.max_bytes {
+        let gap_bytes = trace.gaps.len().saturating_mul(GAP_RECORD_EST_BYTES);
+        if computed_bytes != trace.used_bytes
+            || computed_bytes.saturating_add(gap_bytes) > trace.max_bytes
+        {
             return Err(format!(
-                "SimTrace computed record bytes {computed_bytes} inconsistent with used_bytes {} / max_bytes {}",
+                "SimTrace computed bytes {computed_bytes} + gap_bytes {gap_bytes} inconsistent with used_bytes {} / max_bytes {}",
                 trace.used_bytes, trace.max_bytes
             ));
         }
@@ -566,7 +616,21 @@ mod tests {
                 big_payload.clone(),
             );
         }
-        assert!(bb_small.gaps().len() <= 256);
+        let expected_small_cap = max_gaps_for(512);
+        assert!(bb_small.gaps().len() <= expected_small_cap);
+        assert!(bb_small.used_bytes() + bb_small.gaps().len() * GAP_RECORD_EST_BYTES <= 512);
+
+        // Shrinking a large buffer with many gaps must compact gaps down to new cap.
+        let mut bb_shrink =
+            BlackBoxRingBuffer::new(BlackBoxConfig::enabled(BLACK_BOX_MAX_BYTES, false));
+        for i in 0..300u64 {
+            bb_shrink.record_gap(i, 1, 64, TraceGapKind::CollectorDropped);
+        }
+        assert_eq!(bb_shrink.gaps().len(), 256);
+        bb_shrink.reconfigure(BlackBoxConfig::enabled(512, false), 999);
+        assert!(bb_shrink.gaps().len() <= max_gaps_for(512));
+        let shrunk_trace = bb_shrink.export_trace("shrunk");
+        assert!(SimTrace::from_json(&shrunk_trace.to_canonical_json().unwrap()).is_ok());
 
         let mut forged = exported.clone();
         forged.used_bytes = 0;

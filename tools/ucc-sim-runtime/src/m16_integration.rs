@@ -270,8 +270,11 @@ pub fn run_baseline_vs_m16_differential() -> DifferentialReport {
         ScenarioRunSummary {
             scenario_id: "m16-clear-temp-profile".to_owned(),
             outcome: normalize_m16_outcome(&r_clear.outcome),
-            positive_witness: matches!(r_clear.outcome, ActionOutcome::Applied { .. })
-                && clear_revoked_all,
+            positive_witness: matches!(
+                &r_clear.outcome,
+                ActionOutcome::Applied { data, .. }
+                    if data.get("revoked_count").and_then(serde_json::Value::as_u64).unwrap_or(0) >= 1
+            ) && clear_revoked_all,
             observed_violations: Vec::new(),
         },
     ];
@@ -304,6 +307,10 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
     let lease_manager = Arc::clone(&harness.lease_manager);
     let clock = Arc::clone(&harness.clock);
 
+    let lease_ttl_ms = (workers.saturating_mul(ops) as u64)
+        .saturating_mul(2)
+        .saturating_add(10_000)
+        .min(ucc_contracts::MAX_LEASE_TTL_MS);
     let barrier = Arc::new(Barrier::new(workers));
     let committed_ops = AtomicUsize::new(0);
     let rejected_or_degraded_ops = AtomicUsize::new(0);
@@ -344,7 +351,7 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                             payload: action_payload,
                             lease: Some(LeaseSpec {
                                 scope: LeaseScope::SessionBound,
-                                ttl_ms: Some(10_000),
+                                ttl_ms: Some(lease_ttl_ms),
                             }),
                         },
                         origin: ActionOrigin::Internal {
@@ -355,9 +362,7 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                     };
                     let resp = exec.execute(env);
                     match resp.outcome {
-                        ActionOutcome::Applied { .. }
-                        | ActionOutcome::Coalesced { .. }
-                        | ActionOutcome::Superseded { .. } => {
+                        ActionOutcome::Applied { .. } => {
                             committed.fetch_add(1, Ordering::Relaxed);
                         }
                         _ => {
@@ -394,7 +399,7 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                                 payload: post_payload,
                                 lease: Some(LeaseSpec {
                                     scope: LeaseScope::SessionBound,
-                                    ttl_ms: Some(10_000),
+                                    ttl_ms: Some(lease_ttl_ms),
                                 }),
                             },
                             origin: ActionOrigin::Internal {
@@ -404,8 +409,15 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                             session: Some(session.clone()),
                         };
                         let post_resp = exec.execute(post_env);
-                        let fenced = matches!(post_resp.outcome, ActionOutcome::Rejected(_));
-                        if fenced {
+                        let fenced = matches!(
+                            &post_resp.outcome,
+                            ActionOutcome::Rejected(err)
+                                if err.code == ActionErrorCode::ValidationError
+                                    && err.message.contains("already revoked")
+                        );
+                        if matches!(post_resp.outcome, ActionOutcome::Applied { .. }) {
+                            committed.fetch_add(1, Ordering::Relaxed);
+                        } else {
                             rejected.fetch_add(1, Ordering::Relaxed);
                         }
                         if !revoked.is_empty() && none_remaining && fenced {
@@ -463,6 +475,22 @@ mod tests {
         );
         assert!(!harness.active_leases_dto().leases.is_empty());
         assert!(harness.diagnostics_dto().published_revision >= 1);
+
+        // Verify read_only_preview=true rejects mutations fail-closed.
+        let mut ro = M16StandHarness::new(true);
+        let ro_resp = ro.execute_core_command(
+            CoreCommand::SetTempProfile {
+                profile_id: "Balanced".to_owned(),
+            },
+            AuthContext::core_internal("stand-ro"),
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(
+            ro_resp.outcome,
+            ActionOutcome::Rejected(err) if err.code == ActionErrorCode::ReadOnlyPreview
+        ));
     }
 
     #[test]

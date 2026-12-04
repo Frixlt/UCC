@@ -27,12 +27,32 @@ use ucc_sim_runtime::solver::BackwardEulerSolver;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ThermalObservation {
     pub boot_ns: u64,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub cpu_power_w: f64,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub gpu_power_w: f64,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub ambient_temp_c: f64,
     pub fan_duty_pct: u8,
     pub pump_duty_pct: u8,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub observed_cpu_temp_c: f64,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub observed_gpu_temp_c: f64,
 }
 
@@ -80,10 +100,26 @@ impl Default for ParameterBounds {
 /// Acceptance thresholds for calibration and holdout validation (`STAND.CAL-AC01`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CalibrationThresholds {
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub max_train_rmse_c: f64,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub max_holdout_rmse_c: f64,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub max_holdout_abs_err_c: f64,
     /// Minimum required L2 sensitivity norm (deg C per relative parameter step) to consider a parameter identifiable.
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub min_parameter_sensitivity: f64,
 }
 
@@ -101,9 +137,25 @@ impl Default for CalibrationThresholds {
 /// Error metrics computed on a trajectory.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TrajectoryMetrics {
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub rmse_cpu_c: f64,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub rmse_gpu_c: f64,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub combined_rmse_c: f64,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub max_abs_err_c: f64,
     pub sample_count: usize,
 }
@@ -113,7 +165,15 @@ pub struct TrajectoryMetrics {
 pub struct IdentifiabilityReport {
     pub sensitivities: BTreeMap<String, f64>,
     pub unidentifiable_params: Vec<String>,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub min_sensitivity: f64,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub max_sensitivity: f64,
     pub identifiable: bool,
 }
@@ -125,6 +185,10 @@ pub struct CalibrationReport {
     pub train_metrics: TrajectoryMetrics,
     pub holdout_metrics: TrajectoryMetrics,
     pub identifiability: IdentifiabilityReport,
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
     pub declared_uncertainty_c: f64,
     pub thresholds_met: bool,
     pub iterations: usize,
@@ -641,13 +705,13 @@ pub fn generate_synthetic_trajectory(
             .map_err(|e| CalibrationError::SolverFailure(format!("{e:?}")))?;
         out.push(ThermalObservation {
             boot_ns: cur_t,
-            cpu_power_w: p_cpu,
-            gpu_power_w: p_gpu,
-            ambient_temp_c: amb,
+            cpu_power_w: canonicalize_f64(p_cpu),
+            gpu_power_w: canonicalize_f64(p_gpu),
+            ambient_temp_c: canonicalize_f64(amb),
             fan_duty_pct: fan,
             pump_duty_pct: pump,
-            observed_cpu_temp_c: step.cpu_temp_c,
-            observed_gpu_temp_c: step.gpu_temp_c,
+            observed_cpu_temp_c: canonicalize_f64(step.cpu_temp_c),
+            observed_gpu_temp_c: canonicalize_f64(step.gpu_temp_c),
         });
     }
     Ok(out)

@@ -834,10 +834,12 @@ impl FourWayOracle {
                     );
                 }
             }
-            if !tx.transitions.is_empty() && !tx.entry_states.is_empty() {
+            if !tx.transitions.is_empty() {
                 let mut counts: std::collections::BTreeMap<ContractWriteState, usize> =
                     std::collections::BTreeMap::new();
-                counts.insert(ContractWriteState::NotStarted, tx.entry_states.len());
+                if !tx.entry_states.is_empty() {
+                    counts.insert(ContractWriteState::NotStarted, tx.entry_states.len());
+                }
                 for &(from, to) in &tx.transitions {
                     let from_cnt = counts.get(&from).copied().unwrap_or(0);
                     if from_cnt == 0 {

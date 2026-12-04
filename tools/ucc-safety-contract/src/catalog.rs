@@ -267,6 +267,54 @@ pub fn validate_catalog(catalog: &[SafetyInvariant]) -> Result<(), CatalogValida
     Ok(())
 }
 
+fn serialize_canonical_f64<S>(x: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if x.is_nan() {
+        serializer.serialize_str("NaN")
+    } else if x.is_infinite() {
+        if x.is_sign_positive() {
+            serializer.serialize_str("Infinity")
+        } else {
+            serializer.serialize_str("-Infinity")
+        }
+    } else {
+        serializer.serialize_f64(if *x == 0.0 { 0.0 } else { *x })
+    }
+}
+
+fn deserialize_canonical_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct F64Visitor;
+    impl<'de> serde::de::Visitor<'de> for F64Visitor {
+        type Value = f64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a finite f64 or NaN/Infinity/-Infinity string")
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<f64, E> {
+            Ok(if v == 0.0 { 0.0 } else { v })
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<f64, E> {
+            Ok(if v == 0 { 0.0 } else { v as f64 })
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<f64, E> {
+            Ok(if v == 0 { 0.0 } else { v as f64 })
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<f64, E> {
+            match v {
+                "NaN" => Ok(f64::from_bits(0x7ff8_0000_0000_0000)),
+                "Infinity" => Ok(f64::INFINITY),
+                "-Infinity" => Ok(f64::NEG_INFINITY),
+                _ => Err(E::custom(format!("unexpected f64 token: {v}"))),
+            }
+        }
+    }
+    deserializer.deserialize_any(F64Visitor)
+}
+
 /// Physical, boardview, and public-spec safety thresholds independent of `HardwareSpec` (B6).
 ///
 /// Used both by [`crate::FourWayOracle`] and by Phase 2 CI gates (`xtask phase2-check`) to verify
@@ -274,14 +322,34 @@ pub fn validate_catalog(catalog: &[SafetyInvariant]) -> Result<(), CatalogValida
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SafetyLimits {
     /// Maximum permissible CPU junction temperature in degrees Celsius.
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub cpu_temp_max_c: f64,
     /// Maximum permissible dGPU junction temperature in degrees Celsius.
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub gpu_temp_max_c: f64,
     /// Temperature threshold at or above which 0% manual fan duty is forbidden.
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub critical_fan_temp_c: f64,
     /// Minimum plausible silicon thermistor reading in degrees Celsius (strictly > 0 C).
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub sensor_min_valid_temp_c: f64,
     /// Maximum plausible silicon thermistor reading in degrees Celsius.
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub sensor_max_valid_temp_c: f64,
     /// Maximum safe discrete water-cooler pump step (`3` = V11; `4` = V12 is forbidden).
     pub max_safe_pump_step: u8,

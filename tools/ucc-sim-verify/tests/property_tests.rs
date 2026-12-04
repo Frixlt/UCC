@@ -412,12 +412,7 @@ fn prop_regression_file_replays_all_recorded_seeds() {
                         let prev = sm.state;
                         let next = sm.apply(op);
                         sm.check_invariants()?;
-                        if matches!(
-                            next,
-                            WriteState::OutcomeUnknown
-                                | WriteState::CompensationUnknown
-                                | WriteState::CompensationConflict
-                        ) {
+                        if next.is_uncertain_or_failed_compensation() {
                             tainted_in_epoch = true;
                         }
                         if tainted_in_epoch && next == WriteState::RolledBack {

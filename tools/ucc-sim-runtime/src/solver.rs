@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::math::{canonicalize_f64, det_exp, serialize_canonical_opt_f64};
+use crate::math::{canonicalize_f64, det_exp};
 
 static FAN_COOLING_EXP_LUT: OnceLock<[f64; 101]> = OnceLock::new();
 
@@ -46,7 +46,11 @@ pub enum SolverError {
     SolverNonConvergence {
         reason: String,
         iter: usize,
-        #[serde(serialize_with = "serialize_canonical_opt_f64")]
+        #[serde(
+            default,
+            serialize_with = "crate::math::serialize_canonical_opt_f64",
+            deserialize_with = "crate::math::deserialize_canonical_opt_f64"
+        )]
         residual: Option<f64>,
     },
 }
@@ -57,7 +61,11 @@ pub enum InfraErrorReason {
     SolverNonConvergence {
         reason: String,
         iter: usize,
-        #[serde(serialize_with = "serialize_canonical_opt_f64")]
+        #[serde(
+            default,
+            serialize_with = "crate::math::serialize_canonical_opt_f64",
+            deserialize_with = "crate::math::deserialize_canonical_opt_f64"
+        )]
         residual: Option<f64>,
     },
     SameTimeMicrostepLimitExceeded {

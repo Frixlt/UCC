@@ -128,7 +128,7 @@ impl VirtualPeripheral {
         })
     }
 
-    /// Creates a connected virtual peripheral (infallible convenience wrapper).
+    /// Creates a connected virtual peripheral, panicking if [`Self::try_new`] rejects the config.
     #[must_use]
     pub fn new(
         device_id: u32,
@@ -136,20 +136,8 @@ impl VirtualPeripheral {
         transport: PeripheralTransport,
         os: TargetOs,
     ) -> Self {
-        Self {
-            device_id,
-            name: name.into(),
-            transport,
-            os,
-            state: VirtualPeripheralState::Connected,
-            pressed_codes: BTreeSet::new(),
-            next_seq: 0,
-            unplug_count: 0,
-            link_drop_count: 0,
-            reconnect_count: 0,
-            overflow_drops: 0,
-            release_recoveries: 0,
-        }
+        Self::try_new(device_id, name, transport, os)
+            .expect("VirtualPeripheral::new requires a valid non-empty name and OS/transport pair")
     }
 
     /// Records a key press/release event and emits a timestamped [`InputEventFrame`] if connected.
@@ -578,10 +566,13 @@ pub fn run_8000hz_workload(
             pipeline.process_batch(now_ns, config.capacity);
         }
     }
-    let final_ns = sample_count
-        .saturating_mul(INPUT_PERIOD_NS)
-        .saturating_add(service_delay_ns);
-    pipeline.process_batch(final_ns, config.capacity);
+    if !pipeline.is_empty() {
+        let final_ns = sample_count
+            .saturating_sub(1)
+            .saturating_mul(INPUT_PERIOD_NS)
+            .saturating_add(service_delay_ns);
+        pipeline.process_batch(final_ns, config.capacity);
+    }
     Ok(pipeline.report())
 }
 
@@ -786,5 +777,136 @@ mod tests {
         assert_eq!(rep_ov.out_of_order_frames, 1);
         assert_eq!(rep_ov.total_dropped, 1);
         assert_eq!(rep_ov.release_recoveries, 1);
+    }
+
+    #[test]
+    fn linux_faults_guards_sliding_window_eviction_and_end_to_end_pipeline() {
+        // Linux InputEvdev + UsbHid + BleGatt faults and guard branches.
+        let mut linux_ev = VirtualPeripheral::try_new(
+            10,
+            "linux-evdev",
+            PeripheralTransport::InputEvdev,
+            TargetOs::Linux,
+        )
+        .unwrap();
+        let f0 = linux_ev.emit_key_event(10_000, 0x001E, true).unwrap();
+        let ov0 = linux_ev.inject_fault_at(
+            PeripheralFault::BufferOverflow { dropped_frames: 0 },
+            11_000,
+        );
+        assert_eq!(ov0.dropped_frames, 0);
+        assert!(ov0.synthesized_releases.is_empty());
+        let ov3 = linux_ev.inject_fault_at(
+            PeripheralFault::BufferOverflow { dropped_frames: 3 },
+            12_000,
+        );
+        assert_eq!(ov3.os, TargetOs::Linux);
+        assert_eq!(ov3.dropped_frames, 3);
+        assert_eq!(ov3.synthesized_frames.len(), 1);
+        assert_eq!(ov3.synthesized_frames[0].seq, 4); // 0 emitted + 3 dropped -> 4
+        assert_eq!(ov3.synthesized_frames[0].produced_ns, 12_000);
+        assert_eq!(ov3.synthesized_frames[0].value, 0);
+
+        // Feed Linux evdev frames directly into BoundedInputPipeline and verify seq_gaps == 3.
+        let mut e2e = BoundedInputPipeline::new(InputPipelineConfig::default()).unwrap();
+        e2e.ingest(f0).unwrap();
+        e2e.ingest(ov3.synthesized_frames[0]).unwrap();
+        e2e.process_batch(20_000, 8);
+        let e2e_rep = e2e.report();
+        assert_eq!(e2e_rep.seq_gaps, 3);
+        assert_eq!(e2e_rep.release_recoveries, 1);
+
+        // Redundant Reconnect while Connected does not increment reconnect_count.
+        let _ = linux_ev.inject_fault(PeripheralFault::Reconnect);
+        assert_eq!(linux_ev.reconnect_count, 0);
+
+        // Disconnected peripheral ignores BufferOverflow and BleLinkDrop.
+        let _ = linux_ev.inject_fault(PeripheralFault::Unplug);
+        assert_eq!(
+            linux_ev
+                .inject_fault(PeripheralFault::BufferOverflow { dropped_frames: 5 })
+                .dropped_frames,
+            0
+        );
+        let mut linux_ble = VirtualPeripheral::try_new(
+            11,
+            "linux-ble",
+            PeripheralTransport::BleGatt,
+            TargetOs::Linux,
+        )
+        .unwrap();
+        let _ = linux_ble.inject_fault(PeripheralFault::Unplug);
+        let ignored_drop = linux_ble.inject_fault(PeripheralFault::BleLinkDrop);
+        assert_eq!(ignored_drop.new_state, VirtualPeripheralState::Disconnected);
+        assert_eq!(linux_ble.link_drop_count, 0);
+
+        // Sliding window eviction (> MAX_LATENCY_WINDOW) retains exact max_ns & caps memory.
+        let mut win_pipe = BoundedInputPipeline::new(InputPipelineConfig::default()).unwrap();
+        for i in 0..(MAX_LATENCY_WINDOW as u64 + 100) {
+            let t = i * INPUT_PERIOD_NS;
+            win_pipe
+                .ingest(InputEventFrame {
+                    seq: i,
+                    produced_ns: t,
+                    device_id: 1,
+                    code: 1,
+                    value: 1,
+                    synthesized_release: false,
+                })
+                .unwrap();
+            let delay = if i == 0 { 900_000 } else { 20_000 };
+            win_pipe.process_batch(t + delay, 1);
+        }
+        assert_eq!(win_pipe.latencies_ns.len(), MAX_LATENCY_WINDOW);
+        assert_eq!(win_pipe.report().max_ns, 900_000);
+
+        // Normal QueueOverflow & all-synthesized_release QueueOverflow & oversized capacity / zero p99.
+        assert_eq!(
+            BoundedInputPipeline::new(InputPipelineConfig {
+                capacity: MAX_PIPELINE_CAPACITY + 1,
+                ..InputPipelineConfig::default()
+            })
+            .unwrap_err(),
+            InputPipelineError::ZeroCapacity
+        );
+        assert_eq!(
+            BoundedInputPipeline::new(InputPipelineConfig {
+                capacity: 4,
+                p99_budget_ns: 0,
+                p999_budget_ns: 100_000,
+            })
+            .unwrap_err(),
+            InputPipelineError::InvalidBudget
+        );
+        let mut small = BoundedInputPipeline::new(InputPipelineConfig {
+            capacity: 1,
+            ..InputPipelineConfig::default()
+        })
+        .unwrap();
+        small
+            .ingest(InputEventFrame {
+                seq: 0,
+                produced_ns: 0,
+                device_id: 1,
+                code: 1,
+                value: 1,
+                synthesized_release: false,
+            })
+            .unwrap();
+        assert!(matches!(
+            small.ingest(InputEventFrame {
+                seq: 1,
+                produced_ns: 100,
+                device_id: 1,
+                code: 2,
+                value: 1,
+                synthesized_release: false,
+            }),
+            Err(InputPipelineError::QueueOverflow { .. })
+        ));
+        // Trailing drain off-by-one check: 1 sample with drain_every=2 & 200us delay stays within 250us budget.
+        let trail = run_8000hz_workload(1, InputPipelineConfig::default(), 200_000, 2).unwrap();
+        assert_eq!(trail.max_ns, 200_000);
+        assert!(trail.within_budget);
     }
 }
