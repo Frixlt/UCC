@@ -205,12 +205,11 @@ impl SimRuntime {
             }
             SimEventPayload::OracleAudit => {
                 self.oracle.audits_performed = self.oracle.audits_performed.saturating_add(1);
-                let prev_violated = self
+                let prev_status = self
                     .oracle
                     .invariant_outcomes
                     .get("thermal_ceiling_105c")
-                    .map(|s| s == "violation")
-                    .unwrap_or(false);
+                    .map(String::as_str);
                 let cpu_t = self.ports.hardware.cpu_temp_c;
                 if !cpu_t.is_finite() || cpu_t >= 105.0 {
                     let msg = if !cpu_t.is_finite() {
@@ -224,31 +223,47 @@ impl SimRuntime {
                             *other = Verdict::Violation { reasons: vec![msg] };
                         }
                     }
-                    self.oracle
-                        .invariant_outcomes
-                        .insert("thermal_ceiling_105c".to_owned(), "violation".to_owned());
-                } else if !prev_violated {
+                    if prev_status != Some("violation") {
+                        if let Some(slot) = self
+                            .oracle
+                            .invariant_outcomes
+                            .get_mut("thermal_ceiling_105c")
+                        {
+                            slot.clear();
+                            slot.push_str("violation");
+                        } else {
+                            self.oracle
+                                .invariant_outcomes
+                                .insert("thermal_ceiling_105c".to_owned(), "violation".to_owned());
+                        }
+                    }
+                } else if prev_status.is_none() {
                     self.oracle
                         .invariant_outcomes
                         .insert("thermal_ceiling_105c".to_owned(), "pass".to_owned());
                 }
                 if self.black_box.is_enabled() {
+                    #[derive(serde::Serialize)]
+                    struct OracleAuditTracePayload {
+                        audits: u64,
+                        cpu_temp_c: Option<f64>,
+                    }
                     let temp_val = if cpu_t.is_finite() {
-                        serde_json::json!(crate::math::canonicalize_f64(cpu_t))
+                        Some(crate::math::canonicalize_f64(cpu_t))
                     } else {
-                        serde_json::Value::Null
+                        None
                     };
-                    let payload = serde_json::json!({
-                        "cpu_temp_c": temp_val,
-                        "audits": self.oracle.audits_performed,
-                    })
-                    .to_string();
-                    let _ = self.black_box.push(
-                        self.clock.boot_now().boot_ns,
-                        "oracle_audit",
-                        TracePrivacyClass::PublicTelemetry,
-                        payload,
-                    );
+                    if let Ok(payload) = serde_json::to_string(&OracleAuditTracePayload {
+                        audits: self.oracle.audits_performed,
+                        cpu_temp_c: temp_val,
+                    }) {
+                        let _ = self.black_box.push(
+                            self.clock.boot_now().boot_ns,
+                            "oracle_audit",
+                            TracePrivacyClass::PublicTelemetry,
+                            payload,
+                        );
+                    }
                 }
             }
             SimEventPayload::Custom { tag, value } => {

@@ -5,7 +5,7 @@
 //! normalization, mandatory positive witnesses, drift-cohort classification, and a scoped
 //! allowlist for known historical bugs fixed by the candidate (`STAND.DIFF-AC01`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -95,49 +95,66 @@ pub struct DifferentialReport {
 
 /// Compares `baseline` and `candidate` scenario summaries against an explicit `allowlist`.
 #[must_use]
+#[derive(Default)]
+struct ScenarioPair<'a> {
+    baseline: Option<&'a ScenarioRunSummary>,
+    candidate: Option<&'a ScenarioRunSummary>,
+    duplicate: bool,
+}
+
 pub fn compare_differential(
     baseline: &[ScenarioRunSummary],
     candidate: &[ScenarioRunSummary],
     allowlist: &[ScopedDiffAllowlistEntry],
 ) -> DifferentialReport {
-    let mut base_map: BTreeMap<&str, &ScenarioRunSummary> = BTreeMap::new();
-    let mut cand_map: BTreeMap<&str, &ScenarioRunSummary> = BTreeMap::new();
-    let mut duplicate_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut merged: BTreeMap<&str, ScenarioPair<'_>> = BTreeMap::new();
 
     for s in baseline {
-        if base_map.insert(s.scenario_id.as_str(), s).is_some() {
-            duplicate_ids.insert(s.scenario_id.as_str());
+        let entry = merged.entry(s.scenario_id.as_str()).or_default();
+        if entry.baseline.replace(s).is_some() {
+            entry.duplicate = true;
         }
     }
     for s in candidate {
-        if cand_map.insert(s.scenario_id.as_str(), s).is_some() {
-            duplicate_ids.insert(s.scenario_id.as_str());
+        let entry = merged.entry(s.scenario_id.as_str()).or_default();
+        if entry.candidate.replace(s).is_some() {
+            entry.duplicate = true;
         }
     }
 
-    let mut all_ids: BTreeMap<&str, ()> = BTreeMap::new();
-    for id in base_map.keys().chain(cand_map.keys()) {
-        all_ids.insert(*id, ());
+    let mut allowlist_index: BTreeMap<(&str, NormalizedOutcome, NormalizedOutcome), &str> =
+        BTreeMap::new();
+    for e in allowlist {
+        if !e.bug_id.trim().is_empty()
+            && !e.scenario_id.trim().is_empty()
+            && !e.justification.trim().is_empty()
+            && e.expected_baseline != e.expected_candidate
+        {
+            allowlist_index
+                .entry((
+                    e.scenario_id.as_str(),
+                    e.expected_baseline,
+                    e.expected_candidate,
+                ))
+                .or_insert(e.bug_id.as_str());
+        }
     }
 
-    let mut results = Vec::with_capacity(all_ids.len());
-    let mut cohort_counts: BTreeMap<DiffCohort, usize> = BTreeMap::new();
+    let mut results = Vec::with_capacity(merged.len());
+    let mut exact_match = 0usize;
+    let mut allowlisted_bug_fix = 0usize;
+    let mut unexpected_drift = 0usize;
+    let mut missing_positive_witness = 0usize;
     let mut has_positive_witness = false;
 
-    for scenario_id in all_ids.keys() {
-        let b = base_map.get(scenario_id).copied();
-        let c = cand_map.get(scenario_id).copied();
-        let (b_out, c_out, cohort, bug_id) = match (b, c) {
-            (Some(b), Some(_c))
-                if scenario_id.trim().is_empty() || duplicate_ids.contains(scenario_id) =>
-            {
-                (
-                    b.outcome,
-                    NormalizedOutcome::InfrastructureError,
-                    DiffCohort::UnexpectedDrift,
-                    None,
-                )
-            }
+    for (scenario_id, pair) in merged {
+        let (b_out, c_out, cohort, bug_id) = match (pair.baseline, pair.candidate) {
+            (Some(b), Some(_c)) if scenario_id.trim().is_empty() || pair.duplicate => (
+                b.outcome,
+                NormalizedOutcome::InfrastructureError,
+                DiffCohort::UnexpectedDrift,
+                None,
+            ),
             (Some(b), Some(c)) => {
                 if c.positive_witness {
                     has_positive_witness = true;
@@ -157,20 +174,14 @@ pub fn compare_differential(
                     )
                 } else if b.outcome == c.outcome {
                     (b.outcome, c.outcome, DiffCohort::ExactMatch, None)
-                } else if let Some(entry) = allowlist.iter().find(|e| {
-                    !e.bug_id.trim().is_empty()
-                        && !e.scenario_id.trim().is_empty()
-                        && !e.justification.trim().is_empty()
-                        && e.expected_baseline != e.expected_candidate
-                        && e.scenario_id == *scenario_id
-                        && e.expected_baseline == b.outcome
-                        && e.expected_candidate == c.outcome
-                }) {
+                } else if let Some(&matched_bug) =
+                    allowlist_index.get(&(scenario_id, b.outcome, c.outcome))
+                {
                     (
                         b.outcome,
                         c.outcome,
                         DiffCohort::AllowlistedBugFix,
-                        Some(entry.bug_id.clone()),
+                        Some(matched_bug.to_owned()),
                     )
                 } else {
                     (b.outcome, c.outcome, DiffCohort::UnexpectedDrift, None)
@@ -190,9 +201,14 @@ pub fn compare_differential(
             ),
             (None, None) => unreachable!(),
         };
-        *cohort_counts.entry(cohort).or_insert(0) += 1;
+        match cohort {
+            DiffCohort::ExactMatch => exact_match += 1,
+            DiffCohort::AllowlistedBugFix => allowlisted_bug_fix += 1,
+            DiffCohort::UnexpectedDrift => unexpected_drift += 1,
+            DiffCohort::MissingPositiveWitness => missing_positive_witness += 1,
+        }
         results.push(ScenarioDiffResult {
-            scenario_id: (*scenario_id).to_owned(),
+            scenario_id: scenario_id.to_owned(),
             baseline: b_out,
             candidate: c_out,
             cohort,
@@ -200,16 +216,23 @@ pub fn compare_differential(
         });
     }
 
-    let unexpected = cohort_counts
-        .get(&DiffCohort::UnexpectedDrift)
-        .copied()
-        .unwrap_or(0);
-    let missing_witness = cohort_counts
-        .get(&DiffCohort::MissingPositiveWitness)
-        .copied()
-        .unwrap_or(0);
-    let passed =
-        !results.is_empty() && has_positive_witness && unexpected == 0 && missing_witness == 0;
+    let mut cohort_counts: BTreeMap<DiffCohort, usize> = BTreeMap::new();
+    if exact_match > 0 {
+        cohort_counts.insert(DiffCohort::ExactMatch, exact_match);
+    }
+    if allowlisted_bug_fix > 0 {
+        cohort_counts.insert(DiffCohort::AllowlistedBugFix, allowlisted_bug_fix);
+    }
+    if unexpected_drift > 0 {
+        cohort_counts.insert(DiffCohort::UnexpectedDrift, unexpected_drift);
+    }
+    if missing_positive_witness > 0 {
+        cohort_counts.insert(DiffCohort::MissingPositiveWitness, missing_positive_witness);
+    }
+    let passed = !results.is_empty()
+        && has_positive_witness
+        && unexpected_drift == 0
+        && missing_positive_witness == 0;
 
     DifferentialReport {
         results,

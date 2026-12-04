@@ -237,23 +237,23 @@ impl ProfileTxController {
                 lane: "profile".to_owned(),
             };
 
-            match ports.dispatch(cmd, auth) {
-                Ok(receipt) => {
-                    entry.op_id = receipt.op_id;
-                    entry.state = WriteState::Dispatched;
-                }
-                Err(reject) => {
-                    entry.state = WriteState::ConfirmedNotApplied;
-                    diagnostics.push(TxDiagnostic::OutcomeUnknown {
-                        resource: entry.resource.clone(),
-                        reason: format!("dispatch rejected: {reject}"),
-                    });
-                    need_compensation = true;
-                    break;
-                }
-            }
-
-            let (exec_outcome, persist_outcome) = ports.execute_op(entry.op_id, clock, faults);
+            let (exec_outcome, persist_outcome) =
+                match ports.dispatch_and_execute(cmd, auth, clock, faults) {
+                    Ok((receipt, exec_outcome, persist_outcome)) => {
+                        entry.op_id = receipt.op_id;
+                        entry.state = WriteState::Dispatched;
+                        (exec_outcome, persist_outcome)
+                    }
+                    Err(reject) => {
+                        entry.state = WriteState::ConfirmedNotApplied;
+                        diagnostics.push(TxDiagnostic::OutcomeUnknown {
+                            resource: entry.resource.clone(),
+                            reason: format!("dispatch rejected: {reject}"),
+                        });
+                        need_compensation = true;
+                        break;
+                    }
+                };
             match exec_outcome {
                 ExecutionOutcome::ConfirmedApplied { new_rev } => {
                     entry.state = WriteState::ConfirmedApplied;
@@ -291,9 +291,15 @@ impl ProfileTxController {
 
         if !need_compensation {
             for entry in &entries {
-                self.state
-                    .desired_state
-                    .insert(entry.resource.clone(), entry.target_value.clone());
+                if let Some(slot) = self.state.desired_state.get_mut(&entry.resource) {
+                    if *slot != entry.target_value {
+                        slot.clone_from(&entry.target_value);
+                    }
+                } else {
+                    self.state
+                        .desired_state
+                        .insert(entry.resource.clone(), entry.target_value.clone());
+                }
             }
             let has_durability_unknown = diagnostics
                 .iter()
@@ -322,7 +328,7 @@ impl ProfileTxController {
                     }
                 }
             }
-            self.state.last_tx_entries = entries.clone();
+            self.state.last_tx_entries.clone_from(&entries);
             self.state.last_tx_outcome = Some(TxOutcome::Committed);
             return ProfileTxReport {
                 tx_id,
@@ -448,7 +454,7 @@ impl ProfileTxController {
             }
         };
 
-        self.state.last_tx_entries = entries.clone();
+        self.state.last_tx_entries.clone_from(&entries);
         self.state.last_tx_outcome = Some(outcome);
         ProfileTxReport {
             tx_id,

@@ -18,9 +18,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ucc_sim_runtime::math::canonicalize_f64;
-use ucc_sim_runtime::plant::{
-    ActuatorChange, AdversarialPlantEnvelope, ThermalPlantParams, TimestampedActuatorEvent,
-};
+use ucc_sim_runtime::plant::{AdversarialPlantEnvelope, ThermalPlantParams};
 use ucc_sim_runtime::solver::BackwardEulerSolver;
 
 /// Single time-ordered thermal observation sample (`C08` monotonic `boot_ns`).
@@ -167,20 +165,38 @@ fn serialize_canonical_f64_map<S>(
 where
     S: serde::Serializer,
 {
-    let wrapped: BTreeMap<&String, ucc_sim_runtime::math::CanonicalF64> = map
-        .iter()
-        .map(|(k, &v)| (k, ucc_sim_runtime::math::CanonicalF64(v)))
-        .collect();
-    wrapped.serialize(serializer)
+    serializer.collect_map(
+        map.iter()
+            .map(|(k, &v)| (k, ucc_sim_runtime::math::CanonicalF64(v))),
+    )
 }
 
 fn deserialize_canonical_f64_map<'de, D>(deserializer: D) -> Result<BTreeMap<String, f64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let wrapped =
-        BTreeMap::<String, ucc_sim_runtime::math::CanonicalF64>::deserialize(deserializer)?;
-    Ok(wrapped.into_iter().map(|(k, v)| (k, v.0)).collect())
+    struct CanonicalF64MapVisitor;
+    impl<'de> serde::de::Visitor<'de> for CanonicalF64MapVisitor {
+        type Value = BTreeMap<String, f64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of string keys to finite f64 values")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) =
+                access.next_entry::<String, ucc_sim_runtime::math::CanonicalF64>()?
+            {
+                out.insert(k, v.0);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_map(CanonicalF64MapVisitor)
 }
 
 /// Parametric identifiability report derived from finite-difference sensitivities.
@@ -372,12 +388,12 @@ fn validate_thresholds(thresholds: &CalibrationThresholds) -> Result<(), Calibra
     Ok(())
 }
 
-/// Evaluates `params` over a time-ordered trajectory using `AdversarialPlantEnvelope` + `BackwardEulerSolver`.
-pub fn evaluate_trajectory(
+fn evaluate_trajectory_into(
     params: &ThermalPlantParams,
     samples: &[ThermalObservation],
-) -> Result<(TrajectoryMetrics, Vec<(f64, f64)>), CalibrationError> {
-    validate_split("trajectory", samples)?;
+    mut preds_out: Option<&mut Vec<(f64, f64)>>,
+    mut errs_scratch: Option<&mut Vec<(f64, f64)>>,
+) -> Result<Option<TrajectoryMetrics>, CalibrationError> {
     let solver = BackwardEulerSolver::default();
     let first = samples[0];
     let mut plant = AdversarialPlantEnvelope::new(*params, first.ambient_temp_c);
@@ -389,63 +405,64 @@ pub fn evaluate_trajectory(
     plant.gpu_power_w = first.gpu_power_w;
     plant.fan_duty_pct = first.fan_duty_pct;
     plant.pump_duty_pct = first.pump_duty_pct;
+    plant
+        .validate_state(&solver)
+        .map_err(|e| CalibrationError::SolverFailure(format!("{e:?}")))?;
 
-    let mut preds = Vec::with_capacity(samples.len());
-    preds.push((plant.cpu_temp_c, plant.gpu_temp_c));
-
-    let mut errs_cpu = Vec::with_capacity(samples.len() - 1);
-    let mut errs_gpu = Vec::with_capacity(samples.len() - 1);
+    if let Some(preds) = preds_out.as_deref_mut() {
+        preds.clear();
+        preds.reserve(samples.len());
+        preds.push((plant.cpu_temp_c, plant.gpu_temp_c));
+    }
+    let compute_metrics = errs_scratch.is_some();
+    if let Some(errs) = errs_scratch.as_deref_mut() {
+        errs.clear();
+        errs.reserve(samples.len() - 1);
+    }
     let mut max_abs = 0.0f64;
 
     for win in samples.windows(2) {
         let prev = win[0];
         let cur = win[1];
-        let events = [
-            TimestampedActuatorEvent {
-                boot_ns: prev.boot_ns,
-                change: ActuatorChange::CpuPowerW(cur.cpu_power_w),
-            },
-            TimestampedActuatorEvent {
-                boot_ns: prev.boot_ns,
-                change: ActuatorChange::GpuPowerW(cur.gpu_power_w),
-            },
-            TimestampedActuatorEvent {
-                boot_ns: prev.boot_ns,
-                change: ActuatorChange::AmbientTempC(cur.ambient_temp_c),
-            },
-            TimestampedActuatorEvent {
-                boot_ns: prev.boot_ns,
-                change: ActuatorChange::FanDutyPct(cur.fan_duty_pct),
-            },
-            TimestampedActuatorEvent {
-                boot_ns: prev.boot_ns,
-                change: ActuatorChange::PumpDutyPct(cur.pump_duty_pct),
-            },
-        ];
+        plant.cpu_power_w = canonicalize_f64(cur.cpu_power_w);
+        plant.gpu_power_w = canonicalize_f64(cur.gpu_power_w);
+        plant.ambient_temp_c = canonicalize_f64(cur.ambient_temp_c);
+        plant.fan_duty_pct = cur.fan_duty_pct;
+        plant.pump_duty_pct = cur.pump_duty_pct;
+        let dt_s = ((cur.boot_ns - prev.boot_ns) as f64) * 1e-9;
         let out = plant
-            .step_multi_rate(&solver, prev.boot_ns, cur.boot_ns, &events)
+            .step_dt(&solver, dt_s)
             .map_err(|e| CalibrationError::SolverFailure(format!("{e:?}")))?;
-        preds.push((out.cpu_temp_c, out.gpu_temp_c));
-
-        let err_cpu = (out.cpu_temp_c - cur.observed_cpu_temp_c).abs();
-        let err_gpu = (out.gpu_temp_c - cur.observed_gpu_temp_c).abs();
-        if !err_cpu.is_finite() || !err_gpu.is_finite() {
-            return Err(CalibrationError::SolverFailure(
-                "non-finite trajectory residual".to_owned(),
-            ));
+        let pred_cpu = canonicalize_f64(out.cpu_temp_c);
+        let pred_gpu = canonicalize_f64(out.gpu_temp_c);
+        if let Some(preds) = preds_out.as_deref_mut() {
+            preds.push((pred_cpu, pred_gpu));
         }
-        errs_cpu.push(err_cpu);
-        errs_gpu.push(err_gpu);
-        max_abs = max_abs.max(err_cpu).max(err_gpu);
+
+        if let Some(errs) = errs_scratch.as_deref_mut() {
+            let err_cpu = (pred_cpu - cur.observed_cpu_temp_c).abs();
+            let err_gpu = (pred_gpu - cur.observed_gpu_temp_c).abs();
+            if !err_cpu.is_finite() || !err_gpu.is_finite() {
+                return Err(CalibrationError::SolverFailure(
+                    "non-finite trajectory residual".to_owned(),
+                ));
+            }
+            errs.push((err_cpu, err_gpu));
+            max_abs = max_abs.max(err_cpu).max(err_gpu);
+        }
     }
 
+    if !compute_metrics {
+        return Ok(None);
+    }
+    let errs = errs_scratch.as_deref().map_or(&[][..], Vec::as_slice);
     let n = (samples.len() - 1) as f64;
     let (rmse_cpu_c, rmse_gpu_c, combined_rmse_c) = if max_abs == 0.0 {
         (0.0, 0.0, 0.0)
     } else {
         let mut sq_cpu = 0.0f64;
         let mut sq_gpu = 0.0f64;
-        for (&ec, &eg) in errs_cpu.iter().zip(errs_gpu.iter()) {
+        for &(ec, eg) in errs {
             let sc = ec / max_abs;
             let sg = eg / max_abs;
             sq_cpu += sc * sc;
@@ -462,32 +479,37 @@ pub fn evaluate_trajectory(
             "non-finite RMSE metric".to_owned(),
         ));
     }
-    Ok((
-        TrajectoryMetrics {
-            rmse_cpu_c,
-            rmse_gpu_c,
-            combined_rmse_c,
-            max_abs_err_c: canonicalize_f64(max_abs),
-            sample_count: samples.len(),
-        },
-        preds,
-    ))
+    Ok(Some(TrajectoryMetrics {
+        rmse_cpu_c,
+        rmse_gpu_c,
+        combined_rmse_c,
+        max_abs_err_c: canonicalize_f64(max_abs),
+        sample_count: samples.len(),
+    }))
 }
 
-/// Computes finite-difference sensitivity for every `ThermalPlantParams` parameter on `samples`.
-pub fn assess_identifiability(
+/// Evaluates `params` over a time-ordered trajectory using `AdversarialPlantEnvelope` + `BackwardEulerSolver`.
+pub fn evaluate_trajectory(
+    params: &ThermalPlantParams,
+    samples: &[ThermalObservation],
+) -> Result<(TrajectoryMetrics, Vec<(f64, f64)>), CalibrationError> {
+    validate_split("trajectory", samples)?;
+    let mut preds = Vec::with_capacity(samples.len());
+    let mut errs = Vec::with_capacity(samples.len() - 1);
+    let metrics = evaluate_trajectory_into(params, samples, Some(&mut preds), Some(&mut errs))?
+        .expect("metrics requested");
+    Ok((metrics, preds))
+}
+
+fn assess_identifiability_validated(
     params: &ThermalPlantParams,
     bounds: &ParameterBounds,
     samples: &[ThermalObservation],
     min_sensitivity: f64,
 ) -> Result<IdentifiabilityReport, CalibrationError> {
-    if !min_sensitivity.is_finite() || min_sensitivity <= 0.0 {
-        return Err(CalibrationError::InvalidThresholds(
-            "min_sensitivity must be finite and > 0.0",
-        ));
-    }
-    validate_bounds_and_params(params, bounds, true)?;
-    let (_, base_preds) = evaluate_trajectory(params, samples)?;
+    let mut base_preds = Vec::with_capacity(samples.len());
+    let _ = evaluate_trajectory_into(params, samples, Some(&mut base_preds), None)?;
+    let mut pert_preds = Vec::with_capacity(samples.len());
     let base_arr = params_to_array(params);
     let min_arr = params_to_array(&bounds.min);
     let max_arr = params_to_array(&bounds.max);
@@ -513,7 +535,7 @@ pub fn assess_identifiability(
             0.0
         } else {
             let p_params = array_to_params(perturbed);
-            let (_, pert_preds) = evaluate_trajectory(&p_params, samples)?;
+            let _ = evaluate_trajectory_into(&p_params, samples, Some(&mut pert_preds), None)?;
             let mut max_d = 0.0f64;
             for ((bc, bg), (pc, pg)) in base_preds.iter().zip(pert_preds.iter()).skip(1) {
                 let dc = (pc - bc).abs();
@@ -561,6 +583,23 @@ pub fn assess_identifiability(
     })
 }
 
+/// Computes finite-difference sensitivity for every `ThermalPlantParams` parameter on `samples`.
+pub fn assess_identifiability(
+    params: &ThermalPlantParams,
+    bounds: &ParameterBounds,
+    samples: &[ThermalObservation],
+    min_sensitivity: f64,
+) -> Result<IdentifiabilityReport, CalibrationError> {
+    if !min_sensitivity.is_finite() || min_sensitivity <= 0.0 {
+        return Err(CalibrationError::InvalidThresholds(
+            "min_sensitivity must be finite and > 0.0",
+        ));
+    }
+    validate_bounds_and_params(params, bounds, true)?;
+    validate_split("trajectory", samples)?;
+    assess_identifiability_validated(params, bounds, samples, min_sensitivity)
+}
+
 /// Runs deterministic coordinate-descent calibration on `dataset.train`, evaluates parameter
 /// identifiability, and verifies generalization on the independent `dataset.holdout` split.
 pub fn calibrate_thermal_plant(
@@ -582,7 +621,14 @@ pub fn calibrate_thermal_plant(
         cur[i] = cur[i].clamp(min_arr[i], max_arr[i]);
     }
 
-    let (mut best_train, _) = evaluate_trajectory(&array_to_params(cur), &dataset.train)?;
+    let mut errs_scratch = Vec::with_capacity(dataset.train.len().max(dataset.holdout.len()));
+    let mut best_train = evaluate_trajectory_into(
+        &array_to_params(cur),
+        &dataset.train,
+        None,
+        Some(&mut errs_scratch),
+    )?
+    .expect("metrics requested");
     let mut step_frac = 0.20f64;
     let mut iterations = 0usize;
 
@@ -591,14 +637,24 @@ pub fn calibrate_thermal_plant(
         let mut improved = false;
         for i in 0..8 {
             let delta = (cur[i] * step_frac).max(1e-4);
+            let orig_bits = canonicalize_f64(cur[i]).to_bits();
             for dir in [-1.0f64, 1.0f64] {
                 let cand_val = (cur[i] + dir * delta).clamp(min_arr[i], max_arr[i]);
                 if (cand_val - cur[i]).abs() <= 1e-12 {
                     continue;
                 }
+                if dir > 0.0 && canonicalize_f64(cand_val).to_bits() == orig_bits {
+                    continue;
+                }
                 let mut cand = cur;
                 cand[i] = cand_val;
-                let (metrics, _) = evaluate_trajectory(&array_to_params(cand), &dataset.train)?;
+                let metrics = evaluate_trajectory_into(
+                    &array_to_params(cand),
+                    &dataset.train,
+                    None,
+                    Some(&mut errs_scratch),
+                )?
+                .expect("metrics requested");
                 if metrics.combined_rmse_c + 1e-9 < best_train.combined_rmse_c {
                     cur = cand;
                     best_train = metrics;
@@ -615,8 +671,14 @@ pub fn calibrate_thermal_plant(
     }
 
     let calibrated_params = array_to_params(cur);
-    let (holdout_metrics, _) = evaluate_trajectory(&calibrated_params, &dataset.holdout)?;
-    let identifiability = assess_identifiability(
+    let holdout_metrics = evaluate_trajectory_into(
+        &calibrated_params,
+        &dataset.holdout,
+        None,
+        Some(&mut errs_scratch),
+    )?
+    .expect("metrics requested");
+    let identifiability = assess_identifiability_validated(
         &calibrated_params,
         &bounds,
         &dataset.train,
@@ -689,6 +751,9 @@ pub fn generate_synthetic_trajectory(
     plant.gpu_power_w = p_gpu0;
     plant.fan_duty_pct = fan0;
     plant.pump_duty_pct = pump0;
+    plant
+        .validate_state(&solver)
+        .map_err(|e| CalibrationError::SolverFailure(format!("{e:?}")))?;
 
     let mut out = Vec::with_capacity(schedule.len());
     out.push(ThermalObservation {
@@ -705,30 +770,14 @@ pub fn generate_synthetic_trajectory(
     for win in schedule.windows(2) {
         let prev_t = win[0].0;
         let (cur_t, p_cpu, p_gpu, amb, fan, pump) = win[1];
-        let events = [
-            TimestampedActuatorEvent {
-                boot_ns: prev_t,
-                change: ActuatorChange::CpuPowerW(p_cpu),
-            },
-            TimestampedActuatorEvent {
-                boot_ns: prev_t,
-                change: ActuatorChange::GpuPowerW(p_gpu),
-            },
-            TimestampedActuatorEvent {
-                boot_ns: prev_t,
-                change: ActuatorChange::AmbientTempC(amb),
-            },
-            TimestampedActuatorEvent {
-                boot_ns: prev_t,
-                change: ActuatorChange::FanDutyPct(fan),
-            },
-            TimestampedActuatorEvent {
-                boot_ns: prev_t,
-                change: ActuatorChange::PumpDutyPct(pump),
-            },
-        ];
+        plant.cpu_power_w = canonicalize_f64(p_cpu);
+        plant.gpu_power_w = canonicalize_f64(p_gpu);
+        plant.ambient_temp_c = canonicalize_f64(amb);
+        plant.fan_duty_pct = fan;
+        plant.pump_duty_pct = pump;
+        let dt_s = ((cur_t - prev_t) as f64) * 1e-9;
         let step = plant
-            .step_multi_rate(&solver, prev_t, cur_t, &events)
+            .step_dt(&solver, dt_s)
             .map_err(|e| CalibrationError::SolverFailure(format!("{e:?}")))?;
         out.push(ThermalObservation {
             boot_ns: cur_t,

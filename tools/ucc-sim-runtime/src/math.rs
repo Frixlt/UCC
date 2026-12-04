@@ -418,18 +418,18 @@ impl Sha256Hasher {
     pub fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
 
+        let avail = 64 - self.buf_len;
+        if data.len() < avail {
+            self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+            self.buf_len += data.len();
+            return;
+        }
+
         if self.buf_len > 0 {
-            let need = 64 - self.buf_len;
-            if data.len() < need {
-                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
-                self.buf_len += data.len();
-                return;
-            }
-            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
-            let block = self.buf;
-            sha256_compress(&mut self.state, &block);
+            self.buf[self.buf_len..64].copy_from_slice(&data[..avail]);
+            sha256_compress(&mut self.state, &self.buf);
             self.buf_len = 0;
-            data = &data[need..];
+            data = &data[avail..];
         }
 
         let (chunks, rem) = data.as_chunks::<64>();
@@ -450,15 +450,13 @@ impl Sha256Hasher {
 
         if self.buf_len > 56 {
             self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            sha256_compress(&mut self.state, &block);
+            sha256_compress(&mut self.state, &self.buf);
             self.buf.fill(0);
         } else {
             self.buf[self.buf_len..56].fill(0);
         }
         self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
-        let final_block = self.buf;
-        sha256_compress(&mut self.state, &final_block);
+        sha256_compress(&mut self.state, &self.buf);
 
         let mut out = [0u8; 32];
         for (i, word) in self.state.iter().enumerate() {
@@ -469,9 +467,16 @@ impl Sha256Hasher {
 }
 
 impl io::Write for Sha256Hasher {
+    #[inline]
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.update(buf);
         Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.update(buf);
+        Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {

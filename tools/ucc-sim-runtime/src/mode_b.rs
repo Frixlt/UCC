@@ -5,7 +5,7 @@
 //! `ProfileTxController` + `SimExecutionPorts`, including interleaving and abrupt client
 //! disconnect (`SIGKILL` / safe-auto fan triad recovery + ownership generation fencing).
 
-use std::sync::{mpsc, Arc, Barrier};
+use std::sync::{mpsc, Barrier};
 use std::thread;
 
 use crate::clock::{AwakeInstant, OpDeadline, SimClock};
@@ -50,13 +50,10 @@ enum IpcRequest {
     ApplyProfile {
         worker_id: usize,
         seq: usize,
-        auth: AuthToken,
         arm_manual_triad: bool,
-        reply: mpsc::Sender<TxOutcome>,
     },
     AbruptDisconnect {
-        stale_auth: AuthToken,
-        reply: mpsc::Sender<bool>,
+        worker_id: usize,
     },
 }
 
@@ -77,35 +74,41 @@ pub fn run_mode_b_concurrent(config: ModeBConfig) -> ModeBReport {
     );
     let mut faults = FaultEngine::default();
 
-    let (tx, rx) = mpsc::channel::<IpcRequest>();
-    let barrier = Arc::new(Barrier::new(workers));
+    let (tx, rx) = mpsc::sync_channel::<IpcRequest>(workers);
+    let barrier = Barrier::new(workers);
+    let mut reply_txs = Vec::with_capacity(workers);
+    let mut reply_rxs = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let (rtx, rrx) = mpsc::sync_channel::<()>(1);
+        reply_txs.push(rtx);
+        reply_rxs.push(rrx);
+    }
+    let mut worker_auths: Vec<AuthToken> = (0..workers)
+        .map(|worker_id| AuthToken {
+            principal: format!("mode-b-worker-{worker_id}"),
+            owner_generation: 1,
+            authorized: true,
+        })
+        .collect();
 
     let mut committed_ops = 0usize;
     let mut rejected_or_degraded_ops = 0usize;
     let mut abrupt_disconnects_handled = 0usize;
 
     thread::scope(|s| {
-        for worker_id in 0..workers {
+        for (worker_id, rrx) in reply_rxs.into_iter().enumerate() {
             let worker_tx = tx.clone();
-            let b = Arc::clone(&barrier);
+            let b = &barrier;
             s.spawn(move || {
                 b.wait();
-                let auth = AuthToken {
-                    principal: format!("mode-b-worker-{worker_id}"),
-                    owner_generation: 1,
-                    authorized: true,
-                };
                 let disconnect_after_seq = if ops >= 2 { ops / 2 } else { 1 };
                 for seq in 0..ops {
-                    let (rtx, rrx) = mpsc::channel();
                     let arm_manual_triad = worker_id == 0 && seq == 0;
                     if worker_tx
                         .send(IpcRequest::ApplyProfile {
                             worker_id,
                             seq,
-                            auth: auth.clone(),
                             arm_manual_triad,
-                            reply: rtx,
                         })
                         .is_ok()
                     {
@@ -115,15 +118,11 @@ pub fn run_mode_b_concurrent(config: ModeBConfig) -> ModeBReport {
                         && worker_id == 0
                         && seq + 1 == disconnect_after_seq
                     {
-                        let (dtx, drx) = mpsc::channel();
                         if worker_tx
-                            .send(IpcRequest::AbruptDisconnect {
-                                stale_auth: auth.clone(),
-                                reply: dtx,
-                            })
+                            .send(IpcRequest::AbruptDisconnect { worker_id })
                             .is_ok()
                         {
-                            let _ = drx.recv();
+                            let _ = rrx.recv();
                         }
                         break;
                     }
@@ -137,54 +136,69 @@ pub fn run_mode_b_concurrent(config: ModeBConfig) -> ModeBReport {
                 IpcRequest::ApplyProfile {
                     worker_id,
                     seq,
-                    mut auth,
                     arm_manual_triad,
-                    reply,
                 } => {
+                    let auth = &mut worker_auths[worker_id];
                     auth.owner_generation = ports.current_generation();
                     let t_ns = clock.awake_now().as_nanos().saturating_add(1_000_000);
                     clock.advance_awake(1_000_000);
                     let target_duty = 40 + ((worker_id * 10 + seq) % 50) as i64;
-                    let mut steps = Vec::with_capacity(4);
-                    if arm_manual_triad {
-                        steps.push(ProfileTxStep {
-                            resource: ResourceKey::FanMode,
-                            target_value: ResourceValue::Text("manual".to_owned()),
-                        });
-                        steps.push(ProfileTxStep {
-                            resource: ResourceKey::Pwup,
-                            target_value: ResourceValue::Bool(true),
-                        });
-                        steps.push(ProfileTxStep {
-                            resource: ResourceKey::ModeEnable,
-                            target_value: ResourceValue::Bool(true),
-                        });
-                    }
-                    steps.push(ProfileTxStep {
-                        resource: ResourceKey::FanDuty(0),
-                        target_value: ResourceValue::Int(target_duty),
-                    });
-                    let report = controller.execute_tx(
-                        &steps,
-                        &auth,
-                        OpDeadline::Awake(AwakeInstant(t_ns.saturating_add(5_000_000_000))),
-                        &mut ports,
-                        &clock,
-                        &mut faults,
-                    );
+                    let deadline =
+                        OpDeadline::Awake(AwakeInstant(t_ns.saturating_add(5_000_000_000)));
+                    let report = if arm_manual_triad {
+                        let steps = [
+                            ProfileTxStep {
+                                resource: ResourceKey::FanMode,
+                                target_value: ResourceValue::Text("manual".to_owned()),
+                            },
+                            ProfileTxStep {
+                                resource: ResourceKey::Pwup,
+                                target_value: ResourceValue::Bool(true),
+                            },
+                            ProfileTxStep {
+                                resource: ResourceKey::ModeEnable,
+                                target_value: ResourceValue::Bool(true),
+                            },
+                            ProfileTxStep {
+                                resource: ResourceKey::FanDuty(0),
+                                target_value: ResourceValue::Int(target_duty),
+                            },
+                        ];
+                        controller.execute_tx(
+                            &steps,
+                            auth,
+                            deadline,
+                            &mut ports,
+                            &clock,
+                            &mut faults,
+                        )
+                    } else {
+                        let steps = [ProfileTxStep {
+                            resource: ResourceKey::FanDuty(0),
+                            target_value: ResourceValue::Int(target_duty),
+                        }];
+                        controller.execute_tx(
+                            &steps,
+                            auth,
+                            deadline,
+                            &mut ports,
+                            &clock,
+                            &mut faults,
+                        )
+                    };
                     if report.outcome == TxOutcome::Committed {
                         committed_ops += 1;
                     } else {
                         rejected_or_degraded_ops += 1;
                     }
-                    let _ = reply.send(report.outcome);
+                    let _ = reply_txs[worker_id].send(());
                 }
-                IpcRequest::AbruptDisconnect { stale_auth, reply } => {
+                IpcRequest::AbruptDisconnect { worker_id } => {
                     let stale_gen = ports.current_generation();
                     let health = controller.exit_degraded_abort_safe_auto(&mut ports, false);
                     let fan_auto = ports
                         .read_resource(&ResourceKey::FanMode)
-                        .is_some_and(|s| s.value == ResourceValue::Text("auto".to_owned()));
+                        .is_some_and(|s| matches!(&s.value, ResourceValue::Text(v) if v == "auto"));
                     let pwup_off = ports
                         .read_resource(&ResourceKey::Pwup)
                         .is_some_and(|s| s.value == ResourceValue::Bool(false));
@@ -205,21 +219,17 @@ pub fn run_mode_b_concurrent(config: ModeBConfig) -> ModeBReport {
                         origin: WriteOrigin::Normal(0),
                         lane: "fan".to_owned(),
                     };
+                    let stale_auth = &mut worker_auths[worker_id];
+                    stale_auth.owner_generation = stale_gen;
                     let fenced = matches!(
-                        ports.dispatch(
-                            fence_cmd,
-                            &AuthToken {
-                                owner_generation: stale_gen,
-                                ..stale_auth
-                            }
-                        ),
+                        ports.dispatch(fence_cmd, stale_auth),
                         Err(DispatchReject::StaleGeneration { .. })
                     );
                     let ok = triad_ok && fenced;
                     if ok {
                         abrupt_disconnects_handled += 1;
                     }
-                    let _ = reply.send(ok);
+                    let _ = reply_txs[worker_id].send(());
                 }
             }
         }

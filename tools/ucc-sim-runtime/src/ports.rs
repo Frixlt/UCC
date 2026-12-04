@@ -31,10 +31,22 @@ impl ResourceKey {
     pub fn canonical_label(&self) -> Cow<'static, str> {
         match self {
             Self::FanMode => Cow::Borrowed("fan_mode"),
+            Self::FanDuty(0) => Cow::Borrowed("fan_duty_0"),
+            Self::FanDuty(1) => Cow::Borrowed("fan_duty_1"),
+            Self::FanDuty(2) => Cow::Borrowed("fan_duty_2"),
+            Self::FanDuty(3) => Cow::Borrowed("fan_duty_3"),
+            Self::FanDuty(4) => Cow::Borrowed("fan_duty_4"),
+            Self::FanDuty(5) => Cow::Borrowed("fan_duty_5"),
+            Self::FanDuty(6) => Cow::Borrowed("fan_duty_6"),
+            Self::FanDuty(7) => Cow::Borrowed("fan_duty_7"),
             Self::FanDuty(idx) => Cow::Owned(format!("fan_duty_{idx}")),
             Self::Pwup => Cow::Borrowed("pwup"),
             Self::ModeEnable => Cow::Borrowed("mode_enable"),
             Self::OdmProfile => Cow::Borrowed("odm_profile"),
+            Self::CpuTdp(0) => Cow::Borrowed("cpu_tdp_0"),
+            Self::CpuTdp(1) => Cow::Borrowed("cpu_tdp_1"),
+            Self::CpuTdp(2) => Cow::Borrowed("cpu_tdp_2"),
+            Self::CpuTdp(3) => Cow::Borrowed("cpu_tdp_3"),
             Self::CpuTdp(ch) => Cow::Owned(format!("cpu_tdp_{ch}")),
             Self::ChargingStart => Cow::Borrowed("charging_start"),
             Self::ChargingEnd => Cow::Borrowed("charging_end"),
@@ -450,6 +462,74 @@ impl SimExecutionPorts {
         }
     }
 
+    /// Synchronously admits and executes an operation without transient `pending_ops` BTree churn.
+    pub(crate) fn dispatch_and_execute(
+        &mut self,
+        cmd: EffectCommand,
+        auth: &AuthToken,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> Result<(OpReceipt, ExecutionOutcome, PersistOutcome), DispatchReject> {
+        let op = self.admit_pending_op(cmd, auth)?;
+        let receipt = OpReceipt {
+            op_id: op.op_id,
+            owner_generation: op.owner_generation,
+            deadline: op.command.deadline,
+        };
+        let (exec_outcome, persist_outcome) = self.execute_pending_op(op, clock, faults);
+        Ok((receipt, exec_outcome, persist_outcome))
+    }
+
+    fn admit_pending_op(
+        &mut self,
+        cmd: EffectCommand,
+        auth: &AuthToken,
+    ) -> Result<PendingOp, DispatchReject> {
+        if !auth.authorized {
+            return Err(DispatchReject::Unauthorized);
+        }
+        match self.execution.lifecycle {
+            LifecycleState::Suspending | LifecycleState::Suspended => {
+                return Err(DispatchReject::Suspending);
+            }
+            LifecycleState::Resuming => {
+                return Err(DispatchReject::Resuming);
+            }
+            LifecycleState::ShuttingDown | LifecycleState::Stopped => {
+                return Err(DispatchReject::RuntimeShuttingDown);
+            }
+            LifecycleState::Starting | LifecycleState::Running => {}
+        }
+
+        let actual_gen = self.current_generation();
+        match self.execution.ownership {
+            OwnershipState::Claimed(g) if g == auth.owner_generation => {}
+            _ => {
+                return Err(DispatchReject::StaleGeneration {
+                    expected: auth.owner_generation,
+                    actual: actual_gen,
+                });
+            }
+        }
+
+        if self.execution.pending_ops.len() >= self.execution.max_in_flight {
+            return Err(DispatchReject::Backpressure {
+                lane: cmd.lane,
+                limit: self.execution.max_in_flight,
+            });
+        }
+
+        let op_id = self.execution.next_op_id;
+        self.execution.next_op_id = self.execution.next_op_id.saturating_add(1);
+        Ok(PendingOp {
+            op_id,
+            command: cmd,
+            owner_generation: auth.owner_generation,
+            started: false,
+            retired: false,
+        })
+    }
+
     /// Executes a dispatched operation through all 4 `FaultPoint` boundaries.
     pub fn execute_op(
         &mut self,
@@ -457,7 +537,7 @@ impl SimExecutionPorts {
         clock: &SimClock,
         faults: &mut FaultEngine,
     ) -> (ExecutionOutcome, PersistOutcome) {
-        let Some(mut op) = self.execution.pending_ops.remove(&op_id) else {
+        let Some(op) = self.execution.pending_ops.remove(&op_id) else {
             return (
                 ExecutionOutcome::ConfirmedNotApplied {
                     reason: "operation not found or already cancelled".to_owned(),
@@ -465,10 +545,16 @@ impl SimExecutionPorts {
                 PersistOutcome::NotApplied,
             );
         };
+        self.execute_pending_op(op, clock, faults)
+    }
 
-        let t_ns = clock.awake_now().as_nanos();
-        let res_label = op.command.resource.canonical_label();
-
+    fn execute_pending_op(
+        &mut self,
+        mut op: PendingOp,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> (ExecutionOutcome, PersistOutcome) {
+        let op_id = op.op_id;
         // Check deadline before start.
         if clock.is_expired(&op.command.deadline) {
             return (
@@ -478,6 +564,9 @@ impl SimExecutionPorts {
                 PersistOutcome::NotApplied,
             );
         }
+
+        let t_ns = clock.awake_now().as_nanos();
+        let res_label = op.command.resource.canonical_label();
 
         // FaultPoint::BeforeStart
         if let Some(kind) = faults.check_fault(&res_label, FaultPoint::BeforeStart, t_ns) {
@@ -922,59 +1011,14 @@ impl CommandPort for SimExecutionPorts {
         cmd: EffectCommand,
         auth: &AuthToken,
     ) -> Result<OpReceipt, DispatchReject> {
-        if !auth.authorized {
-            return Err(DispatchReject::Unauthorized);
-        }
-        match self.execution.lifecycle {
-            LifecycleState::Suspending | LifecycleState::Suspended => {
-                return Err(DispatchReject::Suspending);
-            }
-            LifecycleState::Resuming => {
-                return Err(DispatchReject::Resuming);
-            }
-            LifecycleState::ShuttingDown | LifecycleState::Stopped => {
-                return Err(DispatchReject::RuntimeShuttingDown);
-            }
-            LifecycleState::Starting | LifecycleState::Running => {}
-        }
-
-        let actual_gen = self.current_generation();
-        match self.execution.ownership {
-            OwnershipState::Claimed(g) if g == auth.owner_generation => {}
-            _ => {
-                return Err(DispatchReject::StaleGeneration {
-                    expected: auth.owner_generation,
-                    actual: actual_gen,
-                });
-            }
-        }
-
-        if self.execution.pending_ops.len() >= self.execution.max_in_flight {
-            return Err(DispatchReject::Backpressure {
-                lane: cmd.lane,
-                limit: self.execution.max_in_flight,
-            });
-        }
-
-        let op_id = self.execution.next_op_id;
-        self.execution.next_op_id = self.execution.next_op_id.saturating_add(1);
-        let deadline = cmd.deadline;
-        self.execution.pending_ops.insert(
-            op_id,
-            PendingOp {
-                op_id,
-                command: cmd,
-                owner_generation: auth.owner_generation,
-                started: false,
-                retired: false,
-            },
-        );
-
-        Ok(OpReceipt {
-            op_id,
-            owner_generation: auth.owner_generation,
-            deadline,
-        })
+        let op = self.admit_pending_op(cmd, auth)?;
+        let receipt = OpReceipt {
+            op_id: op.op_id,
+            owner_generation: op.owner_generation,
+            deadline: op.command.deadline,
+        };
+        self.execution.pending_ops.insert(op.op_id, op);
+        Ok(receipt)
     }
 
     fn cancel(&mut self, op_id: u64) -> CancelOutcome {

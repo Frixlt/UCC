@@ -101,6 +101,16 @@ pub const fn splitmix64(mut x: u64) -> u64 {
 pub trait Shrink: Clone {
     /// Returns candidate simpler values derived from `self`.
     fn shrink(&self) -> Vec<Self>;
+
+    /// Lazily visits candidate simpler values in deterministic order, stopping early
+    /// when `visit` returns `true`.
+    fn shrink_each(&self, visit: &mut dyn FnMut(Self) -> bool) {
+        for cand in self.shrink() {
+            if visit(cand) {
+                return;
+            }
+        }
+    }
 }
 
 impl Shrink for u8 {
@@ -166,6 +176,45 @@ impl<T: Shrink> Shrink for Vec<T> {
             }
         }
         candidates
+    }
+
+    fn shrink_each(&self, visit: &mut dyn FnMut(Self) -> bool) {
+        if self.is_empty() {
+            return;
+        }
+        if self.len() >= 2 {
+            let mid = self.len() / 2;
+            if visit(self[..mid].to_vec()) {
+                return;
+            }
+            if visit(self[mid..].to_vec()) {
+                return;
+            }
+        }
+        for idx in (0..self.len()).rev() {
+            let mut v = Vec::with_capacity(self.len() - 1);
+            v.extend_from_slice(&self[..idx]);
+            v.extend_from_slice(&self[idx + 1..]);
+            if visit(v) {
+                return;
+            }
+        }
+        for idx in 0..self.len() {
+            let mut stopped = false;
+            self[idx].shrink_each(&mut |shrunk_elem| {
+                let mut v = self.clone();
+                v[idx] = shrunk_elem;
+                if visit(v) {
+                    stopped = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            if stopped {
+                return;
+            }
+        }
     }
 }
 
@@ -246,17 +295,20 @@ where
     let mut steps = 0;
 
     while steps < max_steps {
-        let mut improved = false;
-        for candidate in best.shrink() {
+        let mut next_best: Option<(T, String)> = None;
+        best.shrink_each(&mut |candidate| {
             if let Err(msg) = property(&candidate) {
-                best = candidate;
-                best_msg = msg;
-                steps += 1;
-                improved = true;
-                break;
+                next_best = Some((candidate, msg));
+                true
+            } else {
+                false
             }
-        }
-        if !improved {
+        });
+        if let Some((cand, msg)) = next_best {
+            best = cand;
+            best_msg = msg;
+            steps += 1;
+        } else {
             break;
         }
     }

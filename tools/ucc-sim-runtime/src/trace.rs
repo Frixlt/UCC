@@ -213,30 +213,35 @@ impl BlackBoxRingBuffer {
             return;
         }
         if !self.config.include_private {
-            let mut retained = VecDeque::with_capacity(self.records.len());
-            for rec in self.records.drain(..) {
+            let used_bytes = &mut self.used_bytes;
+            let private_filtered = &mut self.private_filtered_count;
+            self.records.retain(|rec| {
                 if rec.privacy == TracePrivacyClass::RedactedPrivate {
-                    self.used_bytes = self.used_bytes.saturating_sub(rec.approx_bytes);
-                    self.private_filtered_count = self.private_filtered_count.saturating_add(1);
+                    *used_bytes = used_bytes.saturating_sub(rec.approx_bytes);
+                    *private_filtered = private_filtered.saturating_add(1);
+                    false
                 } else {
-                    retained.push_back(rec);
+                    true
                 }
-            }
-            self.records = retained;
+            });
         }
         // Compact retained gaps down to the new max_bytes cap before computing record budget.
         let max_gaps = max_gaps_for(self.config.max_bytes);
         if self.gaps.len() > max_gaps {
-            let excess = self.gaps.split_off(max_gaps);
-            if let Some(last) = self.gaps.last_mut() {
-                for g in excess {
-                    last.seq = g.seq;
-                    last.boot_ns = g.boot_ns;
-                    last.dropped_records = last.dropped_records.saturating_add(g.dropped_records);
-                    last.dropped_bytes = last.dropped_bytes.saturating_add(g.dropped_bytes);
-                    last.kind = g.kind;
+            if max_gaps > 0 {
+                let (kept, excess) = self.gaps.split_at_mut(max_gaps);
+                if let Some(last) = kept.last_mut() {
+                    for g in excess {
+                        last.seq = g.seq;
+                        last.boot_ns = g.boot_ns;
+                        last.dropped_records =
+                            last.dropped_records.saturating_add(g.dropped_records);
+                        last.dropped_bytes = last.dropped_bytes.saturating_add(g.dropped_bytes);
+                        last.kind = g.kind;
+                    }
                 }
             }
+            self.gaps.truncate(max_gaps);
         }
         let record_budget = self.record_budget_bytes();
         let mut evicted_count = 0u64;
@@ -280,7 +285,7 @@ impl BlackBoxRingBuffer {
 
         let category = category.into();
         let payload_json = payload_json.into();
-        if serde_json::from_str::<serde_json::Value>(&payload_json).is_err() {
+        if serde_json::from_str::<serde::de::IgnoredAny>(&payload_json).is_err() {
             return false;
         }
         let approx_bytes = SimTraceRecord::estimate_bytes(&category, &payload_json);
@@ -415,18 +420,14 @@ impl BlackBoxRingBuffer {
     /// Exports an immutable, versioned [`SimTrace`] snapshot of the current ring buffer.
     #[must_use]
     pub fn export_trace(&self, scenario_name: impl Into<String>) -> SimTrace {
-        let records: Vec<SimTraceRecord> = if self.config.include_private {
-            self.records.iter().cloned().collect()
-        } else {
-            self.records
-                .iter()
-                .filter(|r| r.privacy != TracePrivacyClass::RedactedPrivate)
-                .cloned()
-                .collect()
-        };
-        let used_bytes = records
-            .iter()
-            .fold(0usize, |acc, r| acc.saturating_add(r.approx_bytes));
+        let mut records = Vec::with_capacity(self.records.len());
+        let mut used_bytes = 0usize;
+        for r in &self.records {
+            if self.config.include_private || r.privacy != TracePrivacyClass::RedactedPrivate {
+                used_bytes = used_bytes.saturating_add(r.approx_bytes);
+                records.push(r.clone());
+            }
+        }
         SimTrace {
             schema_version: SIM_TRACE_SCHEMA_VERSION,
             scenario_name: scenario_name.into(),
@@ -460,7 +461,14 @@ impl SimTrace {
 
     /// Serializes the trace to deterministic canonical JSON.
     pub fn to_canonical_json(&self) -> Result<String, String> {
-        serde_json::to_string(self).map_err(|e| format!("SimTrace serialization failed: {e}"))
+        let cap = self
+            .used_bytes
+            .saturating_add(self.gaps.len().saturating_mul(128))
+            .saturating_add(256);
+        let mut buf = Vec::with_capacity(cap);
+        serde_json::to_writer(&mut buf, self)
+            .map_err(|e| format!("SimTrace serialization failed: {e}"))?;
+        String::from_utf8(buf).map_err(|e| format!("SimTrace UTF-8 conversion failed: {e}"))
     }
 
     /// Fail-closed deserialization validating `schema_version == SIM_TRACE_SCHEMA_VERSION`
@@ -507,7 +515,7 @@ impl SimTrace {
         }
         let mut computed_bytes = 0usize;
         for rec in &trace.records {
-            if serde_json::from_str::<serde_json::Value>(&rec.payload_json).is_err() {
+            if serde_json::from_str::<serde::de::IgnoredAny>(&rec.payload_json).is_err() {
                 return Err(format!(
                     "SimTrace record seq {} has invalid payload_json",
                     rec.seq

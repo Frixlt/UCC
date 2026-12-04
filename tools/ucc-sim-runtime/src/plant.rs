@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::math::{canonicalize_f64, det_exp};
+use crate::math::canonicalize_f64;
 use crate::solver::{BackwardEulerSolver, SolverError};
 
 /// Reserved `ResourceKey::Custom` slot used to embed `AdversarialPlantEnvelope`
@@ -630,10 +630,10 @@ impl AdversarialPlantEnvelope {
                 residual: None,
             });
         }
-        let fan_frac = f64::from(self.effective_fan_duty_pct()) / 100.0;
-        let pump_frac = f64::from(self.effective_pump_duty_pct()) / 100.0;
-        let fan_boost = self.params.fan_cooling_gain * (1.0 - det_exp(-2.0 * fan_frac));
-        let pump_boost = self.params.pump_cooling_gain * (1.0 - det_exp(-2.0 * pump_frac));
+        let fan_exp = crate::solver::fan_cooling_exp(self.effective_fan_duty_pct());
+        let pump_exp = crate::solver::fan_cooling_exp(self.effective_pump_duty_pct());
+        let fan_boost = self.params.fan_cooling_gain * (1.0 - fan_exp);
+        let pump_boost = self.params.pump_cooling_gain * (1.0 - pump_exp);
         let total_boost = 1.0 + fan_boost + pump_boost;
         let r_eff = (self.params.r_sink_to_amb_base_k_per_w * self.dust_resistance_multiplier)
             / total_boost;
@@ -649,6 +649,14 @@ impl AdversarialPlantEnvelope {
 
     /// Fail-closed validation of solver parameters, plant temperatures/powers, and sink resistance.
     pub fn validate_state(&self, solver: &BackwardEulerSolver) -> Result<(), SolverError> {
+        let _ = self.validate_state_and_sink_resistance(solver)?;
+        Ok(())
+    }
+
+    fn validate_state_and_sink_resistance(
+        &self,
+        solver: &BackwardEulerSolver,
+    ) -> Result<f64, SolverError> {
         if !solver.abs_tol.is_finite()
             || solver.abs_tol <= 0.0
             || !solver.rel_tol.is_finite()
@@ -731,55 +739,40 @@ impl AdversarialPlantEnvelope {
                 _ => {}
             }
         }
-        let _ = self.effective_sink_resistance()?;
-        Ok(())
+        self.effective_sink_resistance()
     }
 
-    /// Advances the coupled 3-node thermal network (CPU, dGPU, shared heatsink) by `dt_s`
-    /// using an implicit Backward Euler step verified against `solver` tolerances.
-    pub fn step_dt(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn step_3node_precomputed(
+        p: ThermalPlantParams,
+        cpu_power_w: f64,
+        gpu_power_w: f64,
+        ambient_temp_c: f64,
+        g_cs: f64,
+        g_gs: f64,
+        g_sa: f64,
+        cpu_temp_c: f64,
+        gpu_temp_c: f64,
+        heatsink_temp_c: f64,
         solver: &BackwardEulerSolver,
         dt_s: f64,
-    ) -> Result<PlantStepOutput, SolverError> {
-        if !dt_s.is_finite() || dt_s <= 0.0 {
-            return Err(SolverError::SolverNonConvergence {
-                reason: format!("non-finite or non-positive dt_s={dt_s}"),
-                iter: 0,
-                residual: None,
-            });
-        }
-        self.validate_state(solver)?;
-
-        let r_sink_amb = self.effective_sink_resistance()?;
-        let p = self.params;
-
-        // Conductances (W/K)
-        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
-        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
-        let g_sa = 1.0 / r_sink_amb;
-
+    ) -> Result<(f64, f64, f64), SolverError> {
         // Implicit Backward Euler for:
         //   T_c' = (P_c - g_cs * (T_c - T_s)) / C_c
         //   T_g' = (P_g - g_gs * (T_g - T_s)) / C_g
         //   T_s' = (g_cs * (T_c - T_s) + g_gs * (T_g - T_s) - g_sa * (T_s - T_a)) / C_s
-        //
-        // Rearranging yields a 3x3 strictly diagonally dominant linear system:
-        //   a_cc * T_c - a_cs * T_s = b_c
-        //   a_gg * T_g - a_gs * T_s = b_g
-        //   -a_sc * T_c - a_sg * T_g + a_ss * T_s = b_s
         let a_cc = 1.0 + dt_s * (g_cs / p.c_cpu_j_per_k);
         let a_cs = dt_s * (g_cs / p.c_cpu_j_per_k);
-        let b_c = self.cpu_temp_c + dt_s * (self.cpu_power_w / p.c_cpu_j_per_k);
+        let b_c = cpu_temp_c + dt_s * (cpu_power_w / p.c_cpu_j_per_k);
 
         let a_gg = 1.0 + dt_s * (g_gs / p.c_gpu_j_per_k);
         let a_gs = dt_s * (g_gs / p.c_gpu_j_per_k);
-        let b_g = self.gpu_temp_c + dt_s * (self.gpu_power_w / p.c_gpu_j_per_k);
+        let b_g = gpu_temp_c + dt_s * (gpu_power_w / p.c_gpu_j_per_k);
 
         let a_sc = dt_s * (g_cs / p.c_sink_j_per_k);
         let a_sg = dt_s * (g_gs / p.c_sink_j_per_k);
         let a_ss = 1.0 + dt_s * ((g_cs + g_gs + g_sa) / p.c_sink_j_per_k);
-        let b_s = self.heatsink_temp_c + dt_s * (g_sa * self.ambient_temp_c / p.c_sink_j_per_k);
+        let b_s = heatsink_temp_c + dt_s * (g_sa * ambient_temp_c / p.c_sink_j_per_k);
 
         if !a_cc.is_finite() || a_cc.abs() < 1e-18 || !a_gg.is_finite() || a_gg.abs() < 1e-18 {
             return Err(SolverError::SolverNonConvergence {
@@ -817,14 +810,14 @@ impl AdversarialPlantEnvelope {
                 });
             }
 
-            let fc = (self.cpu_power_w - g_cs * (t_c - t_s)) / p.c_cpu_j_per_k;
-            let fg = (self.gpu_power_w - g_gs * (t_g - t_s)) / p.c_gpu_j_per_k;
-            let fs = (g_cs * (t_c - t_s) + g_gs * (t_g - t_s) - g_sa * (t_s - self.ambient_temp_c))
+            let fc = (cpu_power_w - g_cs * (t_c - t_s)) / p.c_cpu_j_per_k;
+            let fg = (gpu_power_w - g_gs * (t_g - t_s)) / p.c_gpu_j_per_k;
+            let fs = (g_cs * (t_c - t_s) + g_gs * (t_g - t_s) - g_sa * (t_s - ambient_temp_c))
                 / p.c_sink_j_per_k;
 
-            let rc = t_c - self.cpu_temp_c - dt_s * fc;
-            let rg = t_g - self.gpu_temp_c - dt_s * fg;
-            let rs = t_s - self.heatsink_temp_c - dt_s * fs;
+            let rc = t_c - cpu_temp_c - dt_s * fc;
+            let rg = t_g - gpu_temp_c - dt_s * fg;
+            let rs = t_s - heatsink_temp_c - dt_s * fs;
 
             let max_res = rc.abs().max(rg.abs()).max(rs.abs());
             if !max_res.is_finite() {
@@ -840,9 +833,9 @@ impl AdversarialPlantEnvelope {
                 .abs()
                 .max(t_g.abs())
                 .max(t_s.abs())
-                .max(self.cpu_temp_c.abs())
-                .max(self.gpu_temp_c.abs())
-                .max(self.heatsink_temp_c.abs());
+                .max(cpu_temp_c.abs())
+                .max(gpu_temp_c.abs())
+                .max(heatsink_temp_c.abs());
             let tol = solver.abs_tol + solver.rel_tol * scale;
             if max_res <= tol {
                 converged = true;
@@ -875,9 +868,51 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        self.cpu_temp_c = canonicalize_f64(t_c);
-        self.gpu_temp_c = canonicalize_f64(t_g);
-        self.heatsink_temp_c = canonicalize_f64(t_s);
+        Ok((
+            canonicalize_f64(t_c),
+            canonicalize_f64(t_g),
+            canonicalize_f64(t_s),
+        ))
+    }
+
+    /// Advances the coupled 3-node thermal network (CPU, dGPU, shared heatsink) by `dt_s`
+    /// using an implicit Backward Euler step verified against `solver` tolerances.
+    pub fn step_dt(
+        &mut self,
+        solver: &BackwardEulerSolver,
+        dt_s: f64,
+    ) -> Result<PlantStepOutput, SolverError> {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return Err(SolverError::SolverNonConvergence {
+                reason: format!("non-finite or non-positive dt_s={dt_s}"),
+                iter: 0,
+                residual: None,
+            });
+        }
+        let r_sink_amb = self.validate_state_and_sink_resistance(solver)?;
+        let p = self.params;
+        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
+        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
+        let g_sa = 1.0 / r_sink_amb;
+
+        let (t_c, t_g, t_s) = Self::step_3node_precomputed(
+            p,
+            self.cpu_power_w,
+            self.gpu_power_w,
+            self.ambient_temp_c,
+            g_cs,
+            g_gs,
+            g_sa,
+            self.cpu_temp_c,
+            self.gpu_temp_c,
+            self.heatsink_temp_c,
+            solver,
+            dt_s,
+        )?;
+
+        self.cpu_temp_c = t_c;
+        self.gpu_temp_c = t_g;
+        self.heatsink_temp_c = t_s;
         self.total_substeps = self.total_substeps.saturating_add(1);
 
         Ok(PlantStepOutput {
@@ -923,10 +958,37 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        // Group events in canonical BootClock order (BTreeMap preserves timestamp order and
-        // Vec preserves insertion order for same-timestamp events).
-        let mut grouped: BTreeMap<u64, Vec<&ActuatorChange>> = BTreeMap::new();
-        for ev in events {
+        if events.is_empty() {
+            let mut peak_cpu = canonicalize_f64(self.cpu_temp_c);
+            let mut peak_gpu = canonicalize_f64(self.gpu_temp_c);
+            let substeps_executed = if end_boot_ns > start_boot_ns {
+                let dt_s = ((end_boot_ns - start_boot_ns) as f64) * 1e-9;
+                let out = self.step_dt(solver, dt_s)?;
+                if out.cpu_temp_c > peak_cpu {
+                    peak_cpu = out.cpu_temp_c;
+                }
+                if out.gpu_temp_c > peak_gpu {
+                    peak_gpu = out.gpu_temp_c;
+                }
+                out.substeps_executed
+            } else {
+                self.validate_state(solver)?;
+                0
+            };
+            self.last_boot_ns = end_boot_ns;
+            return Ok(PlantStepOutput {
+                cpu_temp_c: canonicalize_f64(self.cpu_temp_c),
+                gpu_temp_c: canonicalize_f64(self.gpu_temp_c),
+                heatsink_temp_c: canonicalize_f64(self.heatsink_temp_c),
+                peak_cpu_temp_c: canonicalize_f64(peak_cpu),
+                peak_gpu_temp_c: canonicalize_f64(peak_gpu),
+                substeps_executed,
+            });
+        }
+
+        let mut is_sorted = true;
+        let mut prev_ns = start_boot_ns;
+        for (idx, ev) in events.iter().enumerate() {
             if ev.boot_ns < start_boot_ns || ev.boot_ns > end_boot_ns {
                 return Err(SolverError::SolverNonConvergence {
                     reason: format!(
@@ -937,7 +999,10 @@ impl AdversarialPlantEnvelope {
                     residual: None,
                 });
             }
-            grouped.entry(ev.boot_ns).or_default().push(&ev.change);
+            if idx > 0 && ev.boot_ns < prev_ns {
+                is_sorted = false;
+            }
+            prev_ns = ev.boot_ns;
         }
 
         let mut next = self.clone();
@@ -947,22 +1012,44 @@ impl AdversarialPlantEnvelope {
         let mut substeps_executed = 0u64;
         let mut peak_cpu = canonicalize_f64(next.cpu_temp_c);
         let mut peak_gpu = canonicalize_f64(next.gpu_temp_c);
+        let mut dirty_since_step = false;
 
-        for (ev_ns, changes) in grouped {
-            if ev_ns > cursor {
-                let dt_s = ((ev_ns - cursor) as f64) * 1e-9;
-                let out = next.step_dt(solver, dt_s)?;
-                substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
-                if out.cpu_temp_c > peak_cpu {
-                    peak_cpu = out.cpu_temp_c;
+        if is_sorted {
+            for ev in events {
+                if ev.boot_ns > cursor {
+                    let dt_s = ((ev.boot_ns - cursor) as f64) * 1e-9;
+                    let out = next.step_dt(solver, dt_s)?;
+                    substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
+                    if out.cpu_temp_c > peak_cpu {
+                        peak_cpu = out.cpu_temp_c;
+                    }
+                    if out.gpu_temp_c > peak_gpu {
+                        peak_gpu = out.gpu_temp_c;
+                    }
+                    cursor = ev.boot_ns;
                 }
-                if out.gpu_temp_c > peak_gpu {
-                    peak_gpu = out.gpu_temp_c;
-                }
-                cursor = ev_ns;
+                next.apply_change(&ev.change);
+                dirty_since_step = true;
             }
-            for ch in changes {
-                next.apply_change(ch);
+        } else {
+            let mut order: Vec<usize> = (0..events.len()).collect();
+            order.sort_by_key(|&i| events[i].boot_ns);
+            for idx in order {
+                let ev = &events[idx];
+                if ev.boot_ns > cursor {
+                    let dt_s = ((ev.boot_ns - cursor) as f64) * 1e-9;
+                    let out = next.step_dt(solver, dt_s)?;
+                    substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
+                    if out.cpu_temp_c > peak_cpu {
+                        peak_cpu = out.cpu_temp_c;
+                    }
+                    if out.gpu_temp_c > peak_gpu {
+                        peak_gpu = out.gpu_temp_c;
+                    }
+                    cursor = ev.boot_ns;
+                }
+                next.apply_change(&ev.change);
+                dirty_since_step = true;
             }
         }
 
@@ -976,9 +1063,12 @@ impl AdversarialPlantEnvelope {
             if out.gpu_temp_c > peak_gpu {
                 peak_gpu = out.gpu_temp_c;
             }
+            dirty_since_step = false;
         }
 
-        next.validate_state(solver)?;
+        if dirty_since_step {
+            next.validate_state(solver)?;
+        }
         next.last_boot_ns = end_boot_ns;
         *self = next;
 
@@ -1028,7 +1118,7 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        self.validate_state(solver)?;
+        let r_sink_amb = self.validate_state_and_sink_resistance(solver)?;
 
         let required_budget_s =
             canonicalize_f64(deadman_timeout_s + latency_to_safe_s + uncertainty_s);
@@ -1078,30 +1168,52 @@ impl AdversarialPlantEnvelope {
         }
         let max_steps = needed_steps as u64;
 
-        let mut probe = self.clone();
+        let p = self.params;
+        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
+        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
+        let g_sa = 1.0 / r_sink_amb;
+        let mut probe_cpu = self.cpu_temp_c;
+        let mut probe_gpu = self.gpu_temp_c;
+        let mut probe_sink = self.heatsink_temp_c;
         let mut elapsed_s = 0.0_f64;
         let mut critical_node = None;
 
         for step_idx in 0..max_steps {
-            let prev_cpu = probe.cpu_temp_c;
-            let prev_gpu = probe.gpu_temp_c;
+            let prev_cpu = probe_cpu;
+            let prev_gpu = probe_gpu;
             let next_elapsed = (((step_idx + 1) as f64) * eff_step_s).min(max_horizon_s);
             let dt = next_elapsed - elapsed_s;
             if dt <= 0.0 {
                 break;
             }
-            let out = probe.step_dt(solver, dt)?;
+            let (next_cpu, next_gpu, next_sink) = Self::step_3node_precomputed(
+                p,
+                self.cpu_power_w,
+                self.gpu_power_w,
+                self.ambient_temp_c,
+                g_cs,
+                g_gs,
+                g_sa,
+                probe_cpu,
+                probe_gpu,
+                probe_sink,
+                solver,
+                dt,
+            )?;
+            probe_cpu = next_cpu;
+            probe_gpu = next_gpu;
+            probe_sink = next_sink;
 
-            let cpu_hit = out.cpu_temp_c >= critical_cpu_c;
-            let gpu_hit = out.gpu_temp_c >= critical_gpu_c;
+            let cpu_hit = probe_cpu >= critical_cpu_c;
+            let gpu_hit = probe_gpu >= critical_gpu_c;
             if cpu_hit || gpu_hit {
-                let cpu_frac = if cpu_hit && out.cpu_temp_c > prev_cpu {
-                    ((critical_cpu_c - prev_cpu) / (out.cpu_temp_c - prev_cpu)).clamp(0.0, 1.0)
+                let cpu_frac = if cpu_hit && probe_cpu > prev_cpu {
+                    ((critical_cpu_c - prev_cpu) / (probe_cpu - prev_cpu)).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
-                let gpu_frac = if gpu_hit && out.gpu_temp_c > prev_gpu {
-                    ((critical_gpu_c - prev_gpu) / (out.gpu_temp_c - prev_gpu)).clamp(0.0, 1.0)
+                let gpu_frac = if gpu_hit && probe_gpu > prev_gpu {
+                    ((critical_gpu_c - prev_gpu) / (probe_gpu - prev_gpu)).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };

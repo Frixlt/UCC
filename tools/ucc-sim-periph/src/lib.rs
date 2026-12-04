@@ -356,9 +356,12 @@ pub struct InputPipelineReport {
 #[derive(Debug, Clone)]
 pub struct BoundedInputPipeline {
     config: InputPipelineConfig,
-    queue: VecDeque<InputEventFrame>,
+    normal_queue: VecDeque<(u64, InputEventFrame)>,
+    release_queue: VecDeque<(u64, InputEventFrame)>,
+    last_device: Option<(u32, u64)>,
     last_seq_by_device: BTreeMap<u32, u64>,
-    latencies_ns: VecDeque<u64>,
+    latencies_ns: Vec<u64>,
+    latency_cursor: usize,
     max_latency_ns: u64,
     total_produced: u64,
     total_processed: u64,
@@ -380,9 +383,12 @@ impl BoundedInputPipeline {
         }
         Ok(Self {
             config,
-            queue: VecDeque::with_capacity(config.capacity),
+            normal_queue: VecDeque::with_capacity(config.capacity),
+            release_queue: VecDeque::new(),
+            last_device: None,
             last_seq_by_device: BTreeMap::new(),
-            latencies_ns: VecDeque::with_capacity(MAX_LATENCY_WINDOW.min(1024)),
+            latencies_ns: Vec::with_capacity(MAX_LATENCY_WINDOW),
+            latency_cursor: 0,
             max_latency_ns: 0,
             total_produced: 0,
             total_processed: 0,
@@ -396,39 +402,61 @@ impl BoundedInputPipeline {
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.queue.len()
+        self.normal_queue.len() + self.release_queue.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.normal_queue.is_empty() && self.release_queue.is_empty()
     }
 
     /// Enqueues an input frame, tracking monotonic sequence gaps and prioritizing
-    /// `synthesized_release` recovery frames under queue saturation.
+    /// `synthesized_release` recovery frames under queue saturation in `O(1)`.
     pub fn ingest(&mut self, frame: InputEventFrame) -> Result<(), InputPipelineError> {
+        let tag = self.total_produced;
         self.total_produced = self.total_produced.saturating_add(1);
-        match self.last_seq_by_device.get(&frame.device_id).copied() {
-            Some(prev_seq) if frame.seq <= prev_seq => {
-                self.out_of_order_frames = self.out_of_order_frames.saturating_add(1);
-            }
-            Some(prev_seq) => {
-                if frame.seq > prev_seq.saturating_add(1) {
-                    self.seq_gaps = self
-                        .seq_gaps
-                        .saturating_add(frame.seq - prev_seq.saturating_add(1));
+
+        match self.last_device {
+            Some((dev_id, prev_seq)) if dev_id == frame.device_id => {
+                if frame.seq <= prev_seq {
+                    self.out_of_order_frames = self.out_of_order_frames.saturating_add(1);
+                } else {
+                    if frame.seq > prev_seq.saturating_add(1) {
+                        self.seq_gaps = self
+                            .seq_gaps
+                            .saturating_add(frame.seq - prev_seq.saturating_add(1));
+                    }
+                    self.last_device = Some((dev_id, frame.seq));
                 }
-                self.last_seq_by_device.insert(frame.device_id, frame.seq);
             }
-            None => {
-                self.last_seq_by_device.insert(frame.device_id, frame.seq);
+            other => {
+                if let Some((prev_dev, prev_seq)) = other {
+                    self.last_seq_by_device.insert(prev_dev, prev_seq);
+                }
+                let tracked_seq =
+                    if let Some(prev_seq) = self.last_seq_by_device.get_mut(&frame.device_id) {
+                        if frame.seq <= *prev_seq {
+                            self.out_of_order_frames = self.out_of_order_frames.saturating_add(1);
+                            *prev_seq
+                        } else {
+                            if frame.seq > prev_seq.saturating_add(1) {
+                                self.seq_gaps = self
+                                    .seq_gaps
+                                    .saturating_add(frame.seq - prev_seq.saturating_add(1));
+                            }
+                            *prev_seq = frame.seq;
+                            frame.seq
+                        }
+                    } else {
+                        frame.seq
+                    };
+                self.last_device = Some((frame.device_id, tracked_seq));
             }
         }
 
-        if self.queue.len() >= self.config.capacity {
+        if self.len() >= self.config.capacity {
             if frame.synthesized_release {
-                if let Some(pos) = self.queue.iter().position(|f| !f.synthesized_release) {
-                    self.queue.remove(pos);
+                if self.normal_queue.pop_front().is_some() {
                     self.total_dropped = self.total_dropped.saturating_add(1);
                 } else {
                     self.total_dropped = self.total_dropped.saturating_add(1);
@@ -447,9 +475,28 @@ impl BoundedInputPipeline {
         }
         if frame.synthesized_release {
             self.release_recoveries = self.release_recoveries.saturating_add(1);
+            self.release_queue.push_back((tag, frame));
+        } else {
+            self.normal_queue.push_back((tag, frame));
         }
-        self.queue.push_back(frame);
         Ok(())
+    }
+
+    #[inline]
+    fn pop_next_frame(&mut self) -> Option<InputEventFrame> {
+        if self.release_queue.is_empty() {
+            return self.normal_queue.pop_front().map(|(_, f)| f);
+        }
+        if self.normal_queue.is_empty() {
+            return self.release_queue.pop_front().map(|(_, f)| f);
+        }
+        let norm_tag = self.normal_queue.front().map_or(u64::MAX, |&(t, _)| t);
+        let rel_tag = self.release_queue.front().map_or(u64::MAX, |&(t, _)| t);
+        if norm_tag <= rel_tag {
+            self.normal_queue.pop_front().map(|(_, f)| f)
+        } else {
+            self.release_queue.pop_front().map(|(_, f)| f)
+        }
     }
 
     /// Consumes up to `max_items` queued frames at `now_ns`, recording per-frame latency
@@ -457,21 +504,23 @@ impl BoundedInputPipeline {
     pub fn process_batch(&mut self, now_ns: u64, max_items: usize) -> usize {
         let mut count = 0usize;
         while count < max_items {
-            let Some(frame) = self.queue.pop_front() else {
+            let Some(frame) = self.pop_next_frame() else {
                 break;
             };
             if let Some(latency_ns) = now_ns.checked_sub(frame.produced_ns) {
-                if self.latencies_ns.len() >= MAX_LATENCY_WINDOW {
-                    self.latencies_ns.pop_front();
+                if self.latencies_ns.len() < MAX_LATENCY_WINDOW {
+                    self.latencies_ns.push(latency_ns);
+                } else {
+                    self.latencies_ns[self.latency_cursor] = latency_ns;
+                    self.latency_cursor = (self.latency_cursor + 1) & (MAX_LATENCY_WINDOW - 1);
                 }
-                self.latencies_ns.push_back(latency_ns);
                 self.max_latency_ns = self.max_latency_ns.max(latency_ns);
             } else {
                 self.clock_regressions = self.clock_regressions.saturating_add(1);
             }
-            self.total_processed = self.total_processed.saturating_add(1);
             count += 1;
         }
+        self.total_processed = self.total_processed.saturating_add(count as u64);
         count
     }
 
@@ -500,12 +549,33 @@ impl BoundedInputPipeline {
                 within_budget: false,
             };
         }
-        let mut sorted: Vec<u64> = self.latencies_ns.iter().copied().collect();
-        sorted.sort_unstable();
-        let p50_ns = percentile(&sorted, 500, 1000);
-        let p95_ns = percentile(&sorted, 950, 1000);
-        let p99_ns = percentile(&sorted, 990, 1000);
-        let p999_ns = percentile(&sorted, 999, 1000);
+        let mut scratch = self.latencies_ns.clone();
+        let n = scratch.len();
+        let i50 = percentile_index(n, 500, 1000);
+        let i95 = percentile_index(n, 950, 1000);
+        let i99 = percentile_index(n, 990, 1000);
+        let i999 = percentile_index(n, 999, 1000);
+
+        let (_, p50_ref, right50) = scratch.select_nth_unstable(i50);
+        let p50_ns = *p50_ref;
+        let (p95_ns, right95, base95) = if i95 == i50 {
+            (p50_ns, right50, i50 + 1)
+        } else {
+            let (_, r, rest) = right50.select_nth_unstable(i95 - (i50 + 1));
+            (*r, rest, i95 + 1)
+        };
+        let (p99_ns, right99, base99) = if i99 == i95 {
+            (p95_ns, right95, base95)
+        } else {
+            let (_, r, rest) = right95.select_nth_unstable(i99 - base95);
+            (*r, rest, i99 + 1)
+        };
+        let p999_ns = if i999 == i99 {
+            p99_ns
+        } else {
+            let (_, r, _) = right99.select_nth_unstable(i999 - base99);
+            *r
+        };
         let max_ns = self.max_latency_ns;
         let within_budget = self.total_dropped == 0
             && self.clock_regressions == 0
@@ -530,13 +600,10 @@ impl BoundedInputPipeline {
     }
 }
 
-fn percentile(sorted: &[u64], num: usize, den: usize) -> u64 {
-    let n = sorted.len();
-    if n == 0 || den == 0 {
-        return 0;
-    }
+#[inline]
+fn percentile_index(n: usize, num: usize, den: usize) -> usize {
     let rank = ((n as u128) * (num as u128)).div_ceil(den as u128) as usize;
-    sorted[rank.saturating_sub(1).min(n - 1)]
+    rank.saturating_sub(1).min(n - 1)
 }
 
 /// Runs a deterministic 8000 Hz synthetic input workload over `sample_count` frames (`125 µs` period).
@@ -550,6 +617,7 @@ pub fn run_8000hz_workload(
         return Err(InputPipelineError::InvalidDrainInterval);
     }
     let mut pipeline = BoundedInputPipeline::new(config)?;
+    let mut until_drain = drain_every;
     for i in 0..sample_count {
         let produced_ns = i.saturating_mul(INPUT_PERIOD_NS);
         let frame = InputEventFrame {
@@ -557,13 +625,15 @@ pub fn run_8000hz_workload(
             produced_ns,
             device_id: 1,
             code: 0x001E,
-            value: if i % 2 == 0 { 1 } else { 0 },
+            value: if i & 1 == 0 { 1 } else { 0 },
             synthesized_release: false,
         };
         let _ = pipeline.ingest(frame);
-        if (i + 1) % drain_every == 0 {
+        until_drain -= 1;
+        if until_drain == 0 {
             let now_ns = produced_ns.saturating_add(service_delay_ns);
             pipeline.process_batch(now_ns, config.capacity);
+            until_drain = drain_every;
         }
     }
     if !pipeline.is_empty() {

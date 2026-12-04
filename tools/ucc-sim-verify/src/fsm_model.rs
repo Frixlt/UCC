@@ -99,6 +99,94 @@ impl FsmState {
             reconcile_attempts: 0,
         }
     }
+
+    #[inline]
+    const fn pack(self) -> u32 {
+        let tx = (self.tx as u32) & 0x7;
+        let lc = (self.lifecycle as u32) & 0x3;
+        let og = (self.owner_gen as u32) & 0x3;
+        let seq = (self.last_seq as u32) & 0x7;
+        let boot = (self.boot_id as u32) & 0x1;
+        let dm = match self.deadman {
+            DeadmanState::Disarmed => 0u32,
+            DeadmanState::Expired => 1u32,
+            DeadmanState::Armed {
+                armed_gen,
+                armed_boot_id,
+                ttl,
+            } => {
+                // Tag bit (1 << 5) | armed_gen(2b) | armed_boot_id(1b) | ttl(2b)
+                (1u32 << 5)
+                    | (((armed_gen as u32) & 0x3) << 3)
+                    | (((armed_boot_id as u32) & 0x1) << 2)
+                    | ((ttl as u32) & 0x3)
+            }
+        };
+        let fan = (self.hw_fan_mode as u32) & 0x1;
+        let unc = self.tx_had_uncertain as u32;
+        let rec = (self.reconcile_attempts as u32) & 0x3;
+        tx | (lc << 3)
+            | (og << 5)
+            | (seq << 7)
+            | (boot << 10)
+            | (dm << 11)
+            | (fan << 17)
+            | (unc << 18)
+            | (rec << 19)
+    }
+
+    #[inline]
+    const fn unpack(bits: u32) -> Self {
+        let tx = match bits & 0x7 {
+            0 => TxPhase::Idle,
+            1 => TxPhase::Applying,
+            2 => TxPhase::Applied,
+            3 => TxPhase::OutcomeUnknown,
+            4 => TxPhase::RollingBack,
+            5 => TxPhase::RolledBack,
+            6 => TxPhase::CompensationConflict,
+            _ => TxPhase::SafeAuto,
+        };
+        let lifecycle = match (bits >> 3) & 0x3 {
+            0 => LifecyclePhase::Running,
+            1 => LifecyclePhase::Suspending,
+            2 => LifecyclePhase::Suspended,
+            _ => LifecyclePhase::Resuming,
+        };
+        let owner_gen = ((bits >> 5) & 0x3) as u8;
+        let last_seq = ((bits >> 7) & 0x7) as u8;
+        let boot_id = ((bits >> 10) & 0x1) as u8;
+        let dm = (bits >> 11) & 0x3F;
+        let deadman = if (dm & (1 << 5)) != 0 {
+            DeadmanState::Armed {
+                armed_gen: ((dm >> 3) & 0x3) as u8,
+                armed_boot_id: ((dm >> 2) & 0x1) as u8,
+                ttl: (dm & 0x3) as u8,
+            }
+        } else if dm == 1 {
+            DeadmanState::Expired
+        } else {
+            DeadmanState::Disarmed
+        };
+        let hw_fan_mode = if ((bits >> 17) & 0x1) == 0 {
+            FanMode::Auto
+        } else {
+            FanMode::Custom
+        };
+        let tx_had_uncertain = ((bits >> 18) & 0x1) != 0;
+        let reconcile_attempts = ((bits >> 19) & 0x3) as u8;
+        Self {
+            tx,
+            lifecycle,
+            owner_gen,
+            last_seq,
+            boot_id,
+            deadman,
+            hw_fan_mode,
+            tx_had_uncertain,
+            reconcile_attempts,
+        }
+    }
 }
 
 /// All 19 declared FSM transitions across the 4 subsystems.
@@ -593,8 +681,10 @@ fn covered_actions_from_mask(mask: u32) -> BTreeSet<FsmAction> {
 #[must_use]
 pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> ModelCheckReport {
     let init = FsmState::initial();
-    let mut parent: BTreeMap<FsmState, Option<(FsmState, FsmAction)>> = BTreeMap::new();
-    let mut queue: VecDeque<(FsmState, usize)> = VecDeque::new();
+    let init_key = init.pack();
+    let mut parent: BTreeMap<u32, Option<(u32, FsmAction)>> = BTreeMap::new();
+    let mut queue: VecDeque<(u32, u32)> =
+        VecDeque::with_capacity(if stop_on_first_violation { 64 } else { 1024 });
     let mut buf: Vec<(FsmAction, FsmState)> = Vec::with_capacity(FsmAction::ALL.len());
     let mut covered_mask: u32 = 0;
     let mut witnesses = WitnessSummary::default();
@@ -602,10 +692,32 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
     let mut total_transitions = 0usize;
     let mut max_depth = 0usize;
 
-    parent.insert(init, None);
-    queue.push_back((init, 0));
+    parent.insert(init_key, None);
+    if stop_on_first_violation {
+        for inv in SafetyInvariant::ALL {
+            if !inv.holds(&init) {
+                violations.push(InvariantViolation {
+                    invariant: inv,
+                    state: init,
+                    depth: 0,
+                    trace: Vec::new(),
+                });
+                return ModelCheckReport {
+                    reachable_states: parent.len(),
+                    total_transitions,
+                    max_depth,
+                    covered_actions: covered_actions_from_mask(covered_mask),
+                    witnesses,
+                    violations,
+                };
+            }
+        }
+    }
+    queue.push_back((init_key, 0));
 
-    while let Some((state, depth)) = queue.pop_front() {
+    while let Some((state_key, depth_u32)) = queue.pop_front() {
+        let state = FsmState::unpack(state_key);
+        let depth = depth_u32 as usize;
         if depth > max_depth {
             max_depth = depth;
         }
@@ -636,25 +748,17 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
             witnesses.reached_reboot_new_boot_id = true;
         }
 
-        // Check all 7 safety invariants.
-        for inv in SafetyInvariant::ALL {
-            if !inv.holds(&state) {
-                let trace = reconstruct_trace(&parent, state);
-                violations.push(InvariantViolation {
-                    invariant: inv,
-                    state,
-                    depth,
-                    trace,
-                });
-                if stop_on_first_violation {
-                    return ModelCheckReport {
-                        reachable_states: parent.len(),
-                        total_transitions,
-                        max_depth,
-                        covered_actions: covered_actions_from_mask(covered_mask),
-                        witnesses,
-                        violations,
-                    };
+        if !stop_on_first_violation {
+            // Check all 7 safety invariants.
+            for inv in SafetyInvariant::ALL {
+                if !inv.holds(&state) {
+                    let trace = reconstruct_trace(&parent, state_key);
+                    violations.push(InvariantViolation {
+                        invariant: inv,
+                        state,
+                        depth,
+                        trace,
+                    });
                 }
             }
         }
@@ -663,9 +767,35 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
         for &(action, next) in &buf {
             covered_mask |= 1u32 << action.index();
             total_transitions += 1;
-            if let Entry::Vacant(vac) = parent.entry(next) {
-                vac.insert(Some((state, action)));
-                queue.push_back((next, depth + 1));
+            let next_key = next.pack();
+            if let Entry::Vacant(vac) = parent.entry(next_key) {
+                vac.insert(Some((state_key, action)));
+                let next_depth = depth + 1;
+                if stop_on_first_violation {
+                    for inv in SafetyInvariant::ALL {
+                        if !inv.holds(&next) {
+                            let trace = reconstruct_trace(&parent, next_key);
+                            violations.push(InvariantViolation {
+                                invariant: inv,
+                                state: next,
+                                depth: next_depth,
+                                trace,
+                            });
+                            if next_depth > max_depth {
+                                max_depth = next_depth;
+                            }
+                            return ModelCheckReport {
+                                reachable_states: parent.len(),
+                                total_transitions,
+                                max_depth,
+                                covered_actions: covered_actions_from_mask(covered_mask),
+                                witnesses,
+                                violations,
+                            };
+                        }
+                    }
+                }
+                queue.push_back((next_key, next_depth as u32));
             }
         }
     }
@@ -681,8 +811,8 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
 }
 
 fn reconstruct_trace(
-    parent: &BTreeMap<FsmState, Option<(FsmState, FsmAction)>>,
-    mut cur: FsmState,
+    parent: &BTreeMap<u32, Option<(u32, FsmAction)>>,
+    mut cur: u32,
 ) -> Vec<FsmAction> {
     let mut rev = Vec::new();
     while let Some(&Some((prev, act))) = parent.get(&cur) {

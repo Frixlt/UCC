@@ -7,7 +7,7 @@
 //! (`ActionEnvelope`, `ActionRequest`, `CoreCommand`, `ActionOutcome`) directly into the
 //! simulation stand without touching any production code or root `Cargo.lock`.
 
-use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -133,17 +133,22 @@ impl M16StandHarness {
         };
         let resp = self.executor.execute(env);
         if self.black_box.is_enabled() {
-            let payload_json = serde_json::json!({
-                "correlation_id": corr_id,
-                "outcome": &resp.outcome,
-            })
-            .to_string();
-            let _ = self.black_box.push(
-                self.clock.boot_now().boot_ns,
-                "m16_action",
-                TracePrivacyClass::PublicTelemetry,
-                payload_json,
-            );
+            #[derive(serde::Serialize)]
+            struct M16ActionTracePayload<'a> {
+                correlation_id: u64,
+                outcome: &'a ActionOutcome,
+            }
+            if let Ok(payload_json) = serde_json::to_string(&M16ActionTracePayload {
+                correlation_id: corr_id,
+                outcome: &resp.outcome,
+            }) {
+                let _ = self.black_box.push(
+                    self.clock.boot_now().boot_ns,
+                    "m16_action",
+                    TracePrivacyClass::PublicTelemetry,
+                    payload_json,
+                );
+            }
         }
         resp
     }
@@ -303,56 +308,63 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
     quotas.max_total_leases = quotas.max_total_leases.max(workers.saturating_mul(2));
 
     let harness = M16StandHarness::with_quotas(false, quotas);
-    let executor = Arc::clone(&harness.executor);
-    let lease_manager = Arc::clone(&harness.lease_manager);
-    let clock = Arc::clone(&harness.clock);
 
     let lease_ttl_ms = (workers.saturating_mul(ops) as u64)
         .saturating_mul(2)
         .saturating_add(10_000)
         .min(ucc_contracts::MAX_LEASE_TTL_MS);
-    let barrier = Arc::new(Barrier::new(workers));
+    let barrier = Barrier::new(workers);
     let committed_ops = AtomicUsize::new(0);
     let rejected_or_degraded_ops = AtomicUsize::new(0);
     let abrupt_disconnects_handled = AtomicUsize::new(0);
 
     thread::scope(|s| {
         for worker_id in 0..workers {
-            let exec = Arc::clone(&executor);
-            let lm = Arc::clone(&lease_manager);
-            let clk = Arc::clone(&clock);
-            let b = Arc::clone(&barrier);
+            let exec = &*harness.executor;
+            let lm = &*harness.lease_manager;
+            let clk = &*harness.clock;
+            let b = &barrier;
             let committed = &committed_ops;
             let rejected = &rejected_or_degraded_ops;
             let disconnects = &abrupt_disconnects_handled;
             s.spawn(move || {
                 b.wait();
+                let conn_id = format!("mode-b-conn-{worker_id}");
                 let auth = AuthContext {
                     principal: CallerPrincipal::unix_uid(
                         1000u32.saturating_add(worker_id as u32),
-                        Some(format!("mode-b-conn-{worker_id}")),
+                        Some(conn_id.clone()),
                     ),
                     granted: PrivilegeLevel::ManageHardware,
                     trust_zone: TrustZone::Zone3UserSession,
                 };
-                let session = SessionIdentity::new(
-                    format!("mode-b-conn-{worker_id}"),
-                    1,
-                    auth.principal.quota_key.clone(),
-                );
+                let session = SessionIdentity::new(conn_id, 1, auth.principal.quota_key.clone());
+                let worker_origin = ActionOrigin::Internal {
+                    component: format!("mode-b-worker-{worker_id}"),
+                };
+                let profile_prefix = format!("Quiet-{worker_id}-");
+                let idem_prefix = format!("idem-{worker_id}-");
                 let disconnect_after_seq = if ops >= 2 { ops / 2 } else { 1 };
+                let mut local_committed = 0usize;
+                let mut local_rejected = 0usize;
+
                 for seq in 0..ops {
                     clk.advance_awake(Duration::from_millis(1));
                     let corr = ((worker_id as u64 + 1) << 32) | (seq as u64 + 1);
-                    let action_payload = ActionPayload::Core(CoreCommand::SetTempProfile {
-                        profile_id: format!("Quiet-{worker_id}-{seq}"),
-                    });
+                    let mut profile_id = String::with_capacity(profile_prefix.len() + 20);
+                    profile_id.push_str(&profile_prefix);
+                    let _ = write!(&mut profile_id, "{seq}");
+                    let mut idem_key = String::with_capacity(idem_prefix.len() + 20);
+                    idem_key.push_str(&idem_prefix);
+                    let _ = write!(&mut idem_key, "{seq}");
+                    let action_payload =
+                        ActionPayload::Core(CoreCommand::SetTempProfile { profile_id });
                     let env = ActionEnvelope {
                         correlation_id: corr,
                         request: ActionRequest {
                             id: action_payload.action_id(),
                             schema_version: CONTRACT_VERSION,
-                            idempotency_key: Some(format!("idem-{worker_id}-{seq}")),
+                            idempotency_key: Some(idem_key),
                             expected_revision: None,
                             deadline_ms: Some(5_000),
                             payload: action_payload,
@@ -361,19 +373,17 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                                 ttl_ms: Some(lease_ttl_ms),
                             }),
                         },
-                        origin: ActionOrigin::Internal {
-                            component: format!("mode-b-worker-{worker_id}"),
-                        },
+                        origin: worker_origin.clone(),
                         auth: auth.clone(),
                         session: Some(session.clone()),
                     };
                     let resp = exec.execute(env);
                     match resp.outcome {
                         ActionOutcome::Applied { .. } => {
-                            committed.fetch_add(1, Ordering::Relaxed);
+                            local_committed += 1;
                         }
                         _ => {
-                            rejected.fetch_add(1, Ordering::Relaxed);
+                            local_rejected += 1;
                         }
                     }
 
@@ -382,14 +392,14 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                         && seq + 1 == disconnect_after_seq
                     {
                         let revoked = lm.revoke_session(&session);
-                        let active_ids: BTreeSet<u64> = exec
-                            .get_active_leases_dto()
-                            .leases
-                            .iter()
-                            .map(|l| l.lease_id)
-                            .collect();
-                        let none_remaining =
-                            revoked.iter().all(|h| !active_ids.contains(&h.lease_id));
+                        let none_remaining = if revoked.is_empty() {
+                            false
+                        } else {
+                            let active = exec.get_active_leases_dto();
+                            revoked
+                                .iter()
+                                .all(|h| !active.leases.iter().any(|l| l.lease_id == h.lease_id))
+                        };
 
                         // ADR-11: verify post-revoke resurrection attempt on same session fails closed.
                         let post_payload = ActionPayload::Core(CoreCommand::SetTempProfile {
@@ -409,9 +419,7 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                                     ttl_ms: Some(lease_ttl_ms),
                                 }),
                             },
-                            origin: ActionOrigin::Internal {
-                                component: format!("mode-b-worker-{worker_id}"),
-                            },
+                            origin: worker_origin.clone(),
                             auth: auth.clone(),
                             session: Some(session.clone()),
                         };
@@ -423,15 +431,21 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                                     && err.message.contains("already revoked")
                         );
                         if matches!(post_resp.outcome, ActionOutcome::Applied { .. }) {
-                            committed.fetch_add(1, Ordering::Relaxed);
+                            local_committed += 1;
                         } else {
-                            rejected.fetch_add(1, Ordering::Relaxed);
+                            local_rejected += 1;
                         }
                         if !revoked.is_empty() && none_remaining && fenced {
                             disconnects.fetch_add(1, Ordering::Relaxed);
                         }
                         break;
                     }
+                }
+                if local_committed > 0 {
+                    committed.fetch_add(local_committed, Ordering::Relaxed);
+                }
+                if local_rejected > 0 {
+                    rejected.fetch_add(local_rejected, Ordering::Relaxed);
                 }
             });
         }

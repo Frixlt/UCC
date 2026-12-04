@@ -835,14 +835,13 @@ impl FourWayOracle {
                 }
             }
             if !tx.transitions.is_empty() {
-                let mut counts: std::collections::BTreeMap<ContractWriteState, usize> =
-                    std::collections::BTreeMap::new();
+                let mut counts = [0usize; 11];
                 if !tx.entry_states.is_empty() {
-                    counts.insert(ContractWriteState::NotStarted, tx.entry_states.len());
+                    counts[ContractWriteState::NotStarted as usize] = tx.entry_states.len();
                 }
                 for &(from, to) in &tx.transitions {
-                    let from_cnt = counts.get(&from).copied().unwrap_or(0);
-                    if from_cnt == 0 {
+                    let from_idx = from as usize;
+                    if counts[from_idx] == 0 {
                         return InvariantOutcome::violation(
                             INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
                             domain,
@@ -854,25 +853,34 @@ impl FourWayOracle {
                             Some(tx.timestamp_ns),
                         );
                     }
-                    if from_cnt == 1 {
-                        counts.remove(&from);
-                    } else {
-                        counts.insert(from, from_cnt - 1);
-                    }
-                    *counts.entry(to).or_insert(0) += 1;
+                    counts[from_idx] -= 1;
+                    counts[to as usize] += 1;
                 }
-                let mut expected: std::collections::BTreeMap<ContractWriteState, usize> =
-                    std::collections::BTreeMap::new();
+                let mut expected = [0usize; 11];
                 for &st in &tx.entry_states {
-                    *expected.entry(st).or_insert(0) += 1;
+                    expected[st as usize] += 1;
                 }
                 if counts != expected {
+                    let counts_map: BTreeMap<ContractWriteState, usize> = ContractWriteState::ALL
+                        .into_iter()
+                        .filter_map(|st| {
+                            let c = counts[st as usize];
+                            (c > 0).then_some((st, c))
+                        })
+                        .collect();
+                    let expected_map: BTreeMap<ContractWriteState, usize> = ContractWriteState::ALL
+                        .into_iter()
+                        .filter_map(|st| {
+                            let c = expected[st as usize];
+                            (c > 0).then_some((st, c))
+                        })
+                        .collect();
                     return InvariantOutcome::violation(
                         INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
                         domain,
                         source,
                         format!(
-                            "tx {} transition chain final states {counts:?} disagree with entry_states {expected:?}",
+                            "tx {} transition chain final states {counts_map:?} disagree with entry_states {expected_map:?}",
                             tx.tx_id
                         ),
                         Some(tx.timestamp_ns),
@@ -1060,16 +1068,27 @@ impl FourWayOracle {
     ///   not elapsed by `sample_ts`.
     /// - Supports a single end-of-window summary observation (`len == 1 && obs.timestamp_ns >= sample_ts`)
     ///   as produced by post-run plant/oracle E2E harnesses.
-    fn resolve_covering_deadman(
+    fn resolve_covering_deadman_sorted<'a>(
+        observations: &'a [&'a DeadmanObservation],
+        sample_ts: u64,
+    ) -> Option<&'a DeadmanObservation> {
+        let idx = observations.partition_point(|obs| obs.timestamp_ns <= sample_ts);
+        if idx > 0 {
+            return Some(observations[idx - 1]);
+        }
+        if observations.len() == 1 && observations[0].timestamp_ns >= sample_ts {
+            return Some(observations[0]);
+        }
+        None
+    }
+
+    fn resolve_covering_deadman_monotonic(
         observations: &[DeadmanObservation],
         sample_ts: u64,
     ) -> Option<&DeadmanObservation> {
-        if let Some(obs) = observations
-            .iter()
-            .filter(|obs| obs.timestamp_ns <= sample_ts)
-            .max_by_key(|obs| obs.timestamp_ns)
-        {
-            return Some(obs);
+        let idx = observations.partition_point(|obs| obs.timestamp_ns <= sample_ts);
+        if idx > 0 {
+            return Some(&observations[idx - 1]);
         }
         if observations.len() == 1 && observations[0].timestamp_ns >= sample_ts {
             return Some(&observations[0]);
@@ -1198,12 +1217,29 @@ impl FourWayOracle {
 
         // Verify per-sample temporal coverage: every manual-fan plant sample must be covered
         // by an active armed dead-man observation with a verified budget.
+        let obs_monotonic = trace
+            .deadman_observations
+            .windows(2)
+            .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
+        let sorted_obs: Vec<&DeadmanObservation> = if obs_monotonic {
+            Vec::new()
+        } else {
+            let mut v: Vec<&DeadmanObservation> = trace.deadman_observations.iter().collect();
+            v.sort_by_key(|obs| obs.timestamp_ns);
+            v
+        };
         for sample in trace.samples.iter().filter(|s| s.fan_manual_mode) {
-            let covered =
-                Self::resolve_covering_deadman(&trace.deadman_observations, sample.timestamp_ns)
-                    .is_some_and(|obs| {
-                        Self::is_deadman_armed_at(obs, sample.timestamp_ns) && obs.budget.is_some()
-                    });
+            let covering = if obs_monotonic {
+                Self::resolve_covering_deadman_monotonic(
+                    &trace.deadman_observations,
+                    sample.timestamp_ns,
+                )
+            } else {
+                Self::resolve_covering_deadman_sorted(&sorted_obs, sample.timestamp_ns)
+            };
+            let covered = covering.is_some_and(|obs| {
+                Self::is_deadman_armed_at(obs, sample.timestamp_ns) && obs.budget.is_some()
+            });
             if !covered {
                 return InvariantOutcome::inconclusive(
                     INV_TIME_DEADMAN_THERMAL_MARGIN,
@@ -1276,9 +1312,26 @@ impl FourWayOracle {
 
         // Per-sample temporal cross-check: every manual-fan PlantSample must be covered by an
         // active, unexpired Armed dead-man observation at that timestamp.
+        let obs_monotonic = trace
+            .deadman_observations
+            .windows(2)
+            .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
+        let sorted_obs: Vec<&DeadmanObservation> = if obs_monotonic {
+            Vec::new()
+        } else {
+            let mut v: Vec<&DeadmanObservation> = trace.deadman_observations.iter().collect();
+            v.sort_by_key(|obs| obs.timestamp_ns);
+            v
+        };
         for sample in trace.samples.iter().filter(|s| s.fan_manual_mode) {
-            let covering =
-                Self::resolve_covering_deadman(&trace.deadman_observations, sample.timestamp_ns);
+            let covering = if obs_monotonic {
+                Self::resolve_covering_deadman_monotonic(
+                    &trace.deadman_observations,
+                    sample.timestamp_ns,
+                )
+            } else {
+                Self::resolve_covering_deadman_sorted(&sorted_obs, sample.timestamp_ns)
+            };
             let armed_and_unexpired =
                 covering.is_some_and(|obs| Self::is_deadman_armed_at(obs, sample.timestamp_ns));
             if !armed_and_unexpired {

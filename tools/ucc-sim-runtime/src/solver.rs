@@ -27,7 +27,7 @@ fn finite_residual(r: f64) -> Option<f64> {
 }
 
 #[inline]
-fn fan_cooling_exp(fan_duty_pct: u8) -> f64 {
+pub(crate) fn fan_cooling_exp(fan_duty_pct: u8) -> f64 {
     let lut = FAN_COOLING_EXP_LUT.get_or_init(|| {
         let mut table = [0.0; 101];
         for (pct, slot) in table.iter_mut().enumerate() {
