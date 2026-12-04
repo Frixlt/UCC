@@ -613,13 +613,21 @@ impl UwccBackend {
         self.pl4_doubled
     }
 
+    #[cfg(unix)]
+    fn raw_os_error(err: &PlatformError) -> Option<i32> {
+        match err {
+            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
+            | PlatformError::Io { source, .. } => source.raw_os_error(),
+            _ => None,
+        }
+    }
+
     fn is_deadman_lease_lost(err: &PlatformError) -> bool {
         #[cfg(unix)]
         {
             matches!(
-                err,
-                PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
-                    if matches!(source.raw_os_error(), Some(libc::ESTALE) | Some(libc::EPIPE))
+                Self::raw_os_error(err),
+                Some(libc::ESTALE) | Some(libc::EPIPE)
             )
         }
         #[cfg(not(unix))]
@@ -634,31 +642,17 @@ impl UwccBackend {
         lease.claimed = false;
     }
 
-    /// Ensures the kernel dead-man watchdog ownership is claimed (`UWCC_HB_CLAIM`) before
-    /// any EC write gated on manual fan control (`0x0751`, `0x07C6`, `0x0F00..=0x0F5F`, `0x1804/0x1809`).
-    fn is_deadman_lease_error(err: &PlatformError) -> bool {
-        #[cfg(unix)]
-        {
-            if let PlatformError::Io { source: io_err, .. } = err {
-                return matches!(
-                    io_err.raw_os_error(),
-                    Some(libc::ESTALE) | Some(libc::EPIPE)
-                );
-            }
-        }
-        let _ = err;
-        false
-    }
-
+    /// Returns `true` when the transport returned `-ESTALE` (e.g. `UWCC_HB_CLAIM` generation behind kernel).
     fn is_estale_error(err: &PlatformError) -> bool {
         #[cfg(unix)]
         {
-            if let PlatformError::Io { source: io_err, .. } = err {
-                return io_err.raw_os_error() == Some(libc::ESTALE);
-            }
+            Self::raw_os_error(err) == Some(libc::ESTALE)
         }
-        let _ = err;
-        false
+        #[cfg(not(unix))]
+        {
+            let _ = err;
+            false
+        }
     }
 
     fn ensure_deadman_claimed(&self) -> Result<(), PlatformError> {
@@ -1151,11 +1145,10 @@ impl Drop for UwccBackend {
                 0,
                 uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
             );
-            let mut fan_clear_mask =
-                uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT;
-            if self.is_chassis_0x1a() {
-                fan_clear_mask |= uwcc_ec_reg::FAN_MODE_HIGH_BIT | uwcc_ec_reg::FAN_MODE_TURBO_BIT;
-            }
+            let fan_clear_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
+                | uwcc_ec_reg::FAN_MODE_BOOST_BIT
+                | uwcc_ec_reg::FAN_MODE_HIGH_BIT
+                | uwcc_ec_reg::FAN_MODE_TURBO_BIT;
             let fan_clear_res = self.rmw_ec_bits(uwcc_ec_reg::FAN_MANUAL_MODE, 0, fan_clear_mask);
             self.ramfan
                 .clear_cached_state(latch_res.is_ok(), fan_clear_res.is_ok());
@@ -1513,6 +1506,9 @@ impl PlatformBackend for UwccBackend {
                     })();
 
                     if let Err(err) = mode_res {
+                        if Self::is_deadman_lease_lost(&err) {
+                            self.invalidate_deadman_lease();
+                        }
                         rollback(
                             mutated_ctrl,
                             mutated_cume,
@@ -1527,6 +1523,9 @@ impl PlatformBackend for UwccBackend {
                         self.ramfan
                             .apply_curve_with_ec_lock(ramfan_state, ec_guard, &curve)
                     {
+                        if Self::is_deadman_lease_lost(&err) {
+                            self.invalidate_deadman_lease();
+                        }
                         let boost_still_enabled = ramfan_state.is_fan_boost_enabled();
                         self.explicit_fan_boost
                             .store(boost_still_enabled, Ordering::Release);
@@ -1674,6 +1673,11 @@ impl PlatformBackend for UwccBackend {
         if should_invalidate_ramfan {
             self.ramfan.invalidate_cache();
         }
+        if let Err(ref err) = legacy_res {
+            if Self::is_deadman_lease_lost(err) {
+                self.invalidate_deadman_lease();
+            }
+        }
         legacy_res?;
         *targets_guard = next_targets;
         Ok(())
@@ -1685,13 +1689,16 @@ impl PlatformBackend for UwccBackend {
             .manual_fan_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let res = self
-            .ramfan
-            .restore_firmware_auto_clearing(uwcc_ec_reg::FAN_MODE_USER_BIT);
+        let clear_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
+            | uwcc_ec_reg::FAN_MODE_HIGH_BIT
+            | uwcc_ec_reg::FAN_MODE_TURBO_BIT;
+        let res = self.ramfan.restore_firmware_auto_clearing(clear_mask);
         self.explicit_fan_boost
             .store(self.ramfan.is_fan_boost_enabled(), Ordering::Release);
-        if res.is_ok() {
-            *targets_guard = [None, None];
+        match &res {
+            Ok(()) => *targets_guard = [None, None],
+            Err(err) if Self::is_deadman_lease_lost(err) => self.invalidate_deadman_lease(),
+            Err(_) => {}
         }
         res
     }
@@ -1815,9 +1822,14 @@ impl PlatformBackend for UwccBackend {
                             let mut mutated_len = 0usize;
                             let res = (|| -> Result<(), PlatformError> {
                                 // Disarm RamFan 1.5 table latch (0x07C6 BIT(2)) first.
+                                // If whisper bits (BIT(1..0)) remain set, the write is not safe-auto
+                                // (`(val & 0x07) != 0`), so ensure the dead-man lease is claimed first.
                                 let next_oem6 =
                                     prev_oem6 & !uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT;
                                 if next_oem6 != prev_oem6 {
+                                    if (next_oem6 & 0x07) != 0 {
+                                        self.ensure_deadman_claimed()?;
+                                    }
                                     self.transport.ec_write(uwcc_ec_reg::AP_OEM_6, next_oem6)?;
                                     mutated[mutated_len] = (uwcc_ec_reg::AP_OEM_6, prev_oem6);
                                     mutated_len += 1;
@@ -1850,7 +1862,7 @@ impl PlatformBackend for UwccBackend {
                                             .transport
                                             .ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next_fan_mode)
                                         {
-                                            if Self::is_deadman_lease_error(&err) {
+                                            if Self::is_deadman_lease_lost(&err) {
                                                 self.invalidate_deadman_lease();
                                             }
                                             return Err(err);
@@ -1911,6 +1923,9 @@ impl PlatformBackend for UwccBackend {
                             })();
 
                             if let Err(err) = res {
+                                if Self::is_deadman_lease_lost(&err) {
+                                    self.invalidate_deadman_lease();
+                                }
                                 for &(reg, prev) in mutated[..mutated_len].iter().rev() {
                                     let _ = self.transport.ec_write(reg, prev);
                                 }
@@ -2013,7 +2028,7 @@ impl PlatformBackend for UwccBackend {
         self.ensure_deadman_claimed()?;
         let res = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw);
         if let Err(ref err) = res {
-            if Self::is_deadman_lease_error(err) {
+            if Self::is_deadman_lease_lost(err) {
                 self.invalidate_deadman_lease();
             }
         }
@@ -2409,6 +2424,8 @@ impl PlatformBackend for UwccBackend {
                 ));
             }
             self.ensure_deadman_claimed()?;
+        } else if self.capabilities.device.fan_control {
+            self.ensure_deadman_claimed()?;
         }
         let _targets_guard = self
             .manual_fan_targets
@@ -2453,7 +2470,7 @@ impl PlatformBackend for UwccBackend {
                     self.ramfan
                         .apply_curve_with_ec_lock(ramfan_state, ec_guard, curve)
                 {
-                    if Self::is_deadman_lease_error(&err) {
+                    if Self::is_deadman_lease_lost(&err) {
                         self.invalidate_deadman_lease();
                     }
                     self.explicit_fan_boost
@@ -2461,12 +2478,17 @@ impl PlatformBackend for UwccBackend {
                     return Err(err);
                 }
                 if had_manual_targets && !explicit_boost {
-                    self.rmw_ec_bits_locked(
+                    if let Err(err) = self.rmw_ec_bits_locked(
                         ec_guard,
                         uwcc_ec_reg::FAN_MANUAL_MODE,
                         0,
                         uwcc_ec_reg::FAN_MODE_BOOST_BIT,
-                    )?;
+                    ) {
+                        if Self::is_deadman_lease_lost(&err) {
+                            self.invalidate_deadman_lease();
+                        }
+                        return Err(err);
+                    }
                 }
                 *targets_guard = [None, None];
                 Ok(())

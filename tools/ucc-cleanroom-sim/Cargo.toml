@@ -2,10 +2,10 @@
 name = "ucc-cleanroom-sim"
 version.workspace = true
 publish = false
-edition = "2021"
-rust-version = "1.89"
-authors = ["frixit <05mba0622@gmail.com>"]
-license = "GPL-3.0-or-later"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "Clean-room Tier 0/1 EC behavioral twin, IT5571/8051 prototype, Inou0000AcpiBridge, and UCC_LOCAL_FW_MANIFEST validator"
 
 [dependencies]

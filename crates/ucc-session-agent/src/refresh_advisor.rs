@@ -572,8 +572,8 @@ impl RefreshAdvisor {
                         spec.push_str(",bitdepth,10");
                     }
                 }
-                if let Some(vrr) = plan.vrr {
-                    let _ = write!(spec, ",vrr,{}", u8::from(vrr));
+                if plan.vrr == Some(true) {
+                    spec.push_str(",vrr,1");
                 }
                 vec!["keyword".to_string(), "monitor".to_string(), spec]
             }
@@ -586,8 +586,9 @@ impl RefreshAdvisor {
     pub fn hyprland_lua_config_present() -> bool {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             let trimmed = xdg.trim();
-            if !trimmed.is_empty() {
-                return Path::new(trimmed).join("hypr/hyprland.lua").is_file();
+            let path = Path::new(trimmed);
+            if !trimmed.is_empty() && path.is_absolute() {
+                return path.join("hypr/hyprland.lua").is_file();
             }
         }
         if let Ok(home) = std::env::var("HOME") {
@@ -642,8 +643,8 @@ impl RefreshAdvisor {
                 expr.push_str(", bitdepth = 10");
             }
         }
-        if let Some(vrr) = plan.vrr {
-            let _ = write!(expr, ", vrr = {}", if vrr { "true" } else { "false" });
+        if plan.vrr == Some(true) {
+            expr.push_str(", vrr = true");
         }
         expr.push_str(" })");
         vec!["eval".to_string(), expr]

@@ -803,6 +803,7 @@ static void uwcc_deadman_rearm_if_armed_locked(void)
 	} else {
 		/* Deadline already elapsed while restore was running -> trip immediately. */
 		uwcc_deadman.owner_ctx = NULL;
+		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman.restore_pending = true;
@@ -845,6 +846,7 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 					 msecs_to_jiffies((unsigned long)rem_ms));
 		} else {
 			uwcc_deadman.owner_ctx = NULL;
+			uwcc_deadman.owner_tgid = 0;
 			uwcc_deadman.armed = false;
 			uwcc_deadman.tripped = true;
 			uwcc_deadman.restore_pending = true;

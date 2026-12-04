@@ -18,6 +18,7 @@ use ucc_spec_gen::{
 #[allow(dead_code)]
 mod kernel_validation;
 
+#[rustfmt::skip]
 #[path = "../../../kernel/uwcc-rs/src/validation_gen.rs"]
 mod kernel_validation_gen;
 
@@ -31,8 +32,8 @@ fn repo_root() -> PathBuf {
 
 #[test]
 fn round_trip_canonical_toml_is_lossless_and_deterministic() {
-    let raw = std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL))
-        .expect("read n133mro62.toml");
+    let raw =
+        std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL)).expect("read n133mro62.toml");
     let spec1 = parse_hardware_spec(&raw).expect("parse n133mro62.toml");
     let canonical = spec1.to_canonical_toml();
     let spec2 = parse_hardware_spec(&canonical).expect("re-parse canonical toml");
@@ -49,8 +50,8 @@ fn round_trip_canonical_toml_is_lossless_and_deterministic() {
 
 #[test]
 fn fail_closed_on_unknown_critical_fields_and_sections() {
-    let raw = std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL))
-        .expect("read n133mro62.toml");
+    let raw =
+        std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL)).expect("read n133mro62.toml");
 
     // 1. Unknown key in [limits]
     let bad_key = raw.replace(
@@ -83,8 +84,8 @@ fn fail_closed_on_unknown_critical_fields_and_sections() {
 
 #[test]
 fn fail_closed_on_forbidden_register_overlap_and_forbidden_bit_in_write_mask() {
-    let raw = std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL))
-        .expect("read n133mro62.toml");
+    let raw =
+        std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL)).expect("read n133mro62.toml");
 
     // 1. Overlap with forbidden register 0x0753 (VRM limit)
     let bad_overlap = format!(
@@ -126,7 +127,10 @@ fn fail_closed_on_forbidden_register_overlap_and_forbidden_bit_in_write_mask() {
         parse_hardware_spec(&bad_deadman),
         Err(SpecError::Validation(_))
     ));
-    let bad_zero_mask = raw.replace("addr = 0x0727\nwrite_mask = 0x40", "addr = 0x0727\nwrite_mask = 0x00");
+    let bad_zero_mask = raw.replace(
+        "addr = 0x0727\nwrite_mask = 0x40",
+        "addr = 0x0727\nwrite_mask = 0x00",
+    );
     assert!(matches!(
         parse_hardware_spec(&bad_zero_mask),
         Err(SpecError::Validation(_))
@@ -145,7 +149,8 @@ fn fail_closed_on_forbidden_register_overlap_and_forbidden_bit_in_write_mask() {
 
 #[test]
 fn zero_diff_check_passes_on_live_repo() {
-    check_zero_diff(&repo_root()).expect("generated files must match SSOT HardwareSpec with 0 diff");
+    check_zero_diff(&repo_root())
+        .expect("generated files must match SSOT HardwareSpec with 0 diff");
 }
 
 #[test]
@@ -264,11 +269,8 @@ impl TempDirGuard {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "ucc_spec_gen_{tag}_{}_{}",
-            std::process::id(),
-            id
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ucc_spec_gen_{tag}_{}_{}", std::process::id(), id));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -285,15 +287,14 @@ impl Drop for TempDirGuard {
 
 #[test]
 fn zero_diff_check_fails_closed_on_drift_missing_and_corrupt_spec() {
-    use ucc_spec_gen::{
-        write_generated_files, DEFAULT_DOC_OUT_REL, DEFAULT_VALIDATION_GEN_REL,
-    };
+    use ucc_spec_gen::{write_generated_files, DEFAULT_DOC_OUT_REL, DEFAULT_VALIDATION_GEN_REL};
 
     let tmp_guard = TempDirGuard::new("zero_diff");
     let tmp_root = tmp_guard.path();
     let spec_dst = tmp_root.join(DEFAULT_SPEC_REL);
     std::fs::create_dir_all(spec_dst.parent().expect("parent")).expect("create spec dir");
-    let live_spec = std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL)).expect("read live spec");
+    let live_spec =
+        std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL)).expect("read live spec");
     std::fs::write(&spec_dst, &live_spec).expect("write temp spec");
 
     // 1. Fresh temp repo root succeeds (verifies atomic write + zero-diff OK).
@@ -334,9 +335,21 @@ fn zero_diff_check_fails_closed_on_drift_missing_and_corrupt_spec() {
 
     // 5. Malformed integer literals fail closed (incl. leading zeros, 0X, UTF-8).
     for bad_int in [
-        "0x+10", "0_x_10", "_100_", "1__0", "+200", "010", "00", "0_1", "0X10", "10\u{20AC}",
+        "0x+10",
+        "0_x_10",
+        "_100_",
+        "1__0",
+        "+200",
+        "010",
+        "00",
+        "0_1",
+        "0X10",
+        "10\u{20AC}",
     ] {
-        let corrupted = live_spec.replace("fan_duty_max_raw = 200", &format!("fan_duty_max_raw = {bad_int}"));
+        let corrupted = live_spec.replace(
+            "fan_duty_max_raw = 200",
+            &format!("fan_duty_max_raw = {bad_int}"),
+        );
         assert!(
             parse_hardware_spec(&corrupted).is_err(),
             "malformed integer `{bad_int}` must be rejected"
@@ -344,19 +357,37 @@ fn zero_diff_check_fails_closed_on_drift_missing_and_corrupt_spec() {
     }
 
     // 6. Bare CR, raw ASCII/C1 control chars, Unicode syntax whitespace, and invalid [limits] fail closed.
-    let bare_cr = live_spec.replace("schema_version = \"1.0.0\"", "schema_version = \"1.0.0\"\r# bare cr");
-    assert!(parse_hardware_spec(&bare_cr).is_err(), "bare CR must be rejected");
+    let bare_cr = live_spec.replace(
+        "schema_version = \"1.0.0\"",
+        "schema_version = \"1.0.0\"\r# bare cr",
+    );
+    assert!(
+        parse_hardware_spec(&bare_cr).is_err(),
+        "bare CR must be rejected"
+    );
     let raw_ctrl = live_spec.replace("IT5571", "IT55\u{0007}71");
-    assert!(parse_hardware_spec(&raw_ctrl).is_err(), "raw control char must be rejected");
+    assert!(
+        parse_hardware_spec(&raw_ctrl).is_err(),
+        "raw control char must be rejected"
+    );
     let c1_ctrl = live_spec.replace("IT5571", "IT55\u{0085}71");
-    assert!(parse_hardware_spec(&c1_ctrl).is_err(), "C1 control char must be rejected");
+    assert!(
+        parse_hardware_spec(&c1_ctrl).is_err(),
+        "C1 control char must be rejected"
+    );
     let nbsp_ws = live_spec.replace("vendor = ", "vendor\u{00A0}= ");
-    assert!(parse_hardware_spec(&nbsp_ws).is_err(), "Unicode whitespace must be rejected");
+    assert!(
+        parse_hardware_spec(&nbsp_ws).is_err(),
+        "Unicode whitespace must be rejected"
+    );
     for (needle, replacement) in [
         ("deadman_max_gen_jump = 1000000", "deadman_max_gen_jump = 0"),
         ("deadman_claim_flag = 1", "deadman_claim_flag = 0"),
         ("deadman_claim_flag = 1", "deadman_claim_flag = 3"),
-        ("gpu_power_op_dynamic_boost = 2", "gpu_power_op_dynamic_boost = 1"),
+        (
+            "gpu_power_op_dynamic_boost = 2",
+            "gpu_power_op_dynamic_boost = 1",
+        ),
         ("pwup_max_level = 7", "pwup_max_level = 0"),
         ("pwbt_max_eighth_watts = 2400", "pwbt_max_eighth_watts = 0"),
         ("pwdb_max_eighth_watts = 800", "pwdb_max_eighth_watts = 0"),
@@ -373,7 +404,8 @@ fn zero_diff_check_fails_closed_on_drift_missing_and_corrupt_spec() {
 fn codegen_sanitizes_bidi_markdown_and_sorts_unsorted_spec() {
     use ucc_spec_gen::{generate_hardware_doc_md, generate_validation_gen_rs};
 
-    let live_spec = std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL)).expect("read live spec");
+    let live_spec =
+        std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL)).expect("read live spec");
     let mut spec = parse_hardware_spec(&live_spec).expect("parse live spec");
 
     // Reverse slices to verify caller-independent deterministic sorting.

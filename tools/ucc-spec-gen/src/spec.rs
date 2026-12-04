@@ -253,10 +253,24 @@ pub struct HardwareSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecError {
     Io(String),
-    Parse { line: usize, message: String },
-    UnknownCriticalField { section: String, key: String, line: usize },
-    DuplicateKey { section: String, key: String, line: usize },
-    MissingField { section: String, key: String },
+    Parse {
+        line: usize,
+        message: String,
+    },
+    UnknownCriticalField {
+        section: String,
+        key: String,
+        line: usize,
+    },
+    DuplicateKey {
+        section: String,
+        key: String,
+        line: usize,
+    },
+    MissingField {
+        section: String,
+        key: String,
+    },
     Validation(String),
 }
 
@@ -366,8 +380,12 @@ pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, SpecError> {
             path.display()
         )));
     }
-    let raw = String::from_utf8(bytes)
-        .map_err(|e| SpecError::Io(format!("spec file {} is not valid UTF-8: {e}", path.display())))?;
+    let raw = String::from_utf8(bytes).map_err(|e| {
+        SpecError::Io(format!(
+            "spec file {} is not valid UTF-8: {e}",
+            path.display()
+        ))
+    })?;
     parse_hardware_spec(&raw)
 }
 
@@ -388,10 +406,7 @@ pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_no = idx + 1;
-        if let Some(ctrl) = raw_line
-            .chars()
-            .find(|&c| c != '\t' && c.is_control())
-        {
+        if let Some(ctrl) = raw_line.chars().find(|&c| c != '\t' && c.is_control()) {
             return Err(SpecError::Parse {
                 line: line_no,
                 message: format!(
@@ -714,7 +729,10 @@ impl HardwareSpec {
                 )));
             }
             validate_non_empty_clean_text(
-                &format!("forbidden_register 0x{:04X}..=0x{:04X} reason", f.start, f.end),
+                &format!(
+                    "forbidden_register 0x{:04X}..=0x{:04X} reason",
+                    f.start, f.end
+                ),
                 &f.reason,
             )?;
             for addr in f.start..=f.end {
@@ -749,7 +767,10 @@ impl HardwareSpec {
                 )));
             }
             validate_non_empty_clean_text(
-                &format!("ec_write_range 0x{:04X}..=0x{:04X} description", r.start, r.end),
+                &format!(
+                    "ec_write_range 0x{:04X}..=0x{:04X} description",
+                    r.start, r.end
+                ),
                 &r.description,
             )?;
             for addr in r.start..=r.end {
@@ -836,7 +857,9 @@ impl HardwareSpec {
                 )));
             }
             if let Some(rmw) = rmw_by_addr.get(&rule.addr) {
-                if (rule.clear_mask & !rmw.write_mask) != 0 || (rule.clear_mask & rmw.forbidden_bits) != 0 {
+                if (rule.clear_mask & !rmw.write_mask) != 0
+                    || (rule.clear_mask & rmw.forbidden_bits) != 0
+                {
                     return Err(SpecError::Validation(format!(
                         "safe_fan_auto_rule for 0x{:04X} clear_mask 0x{:02X} violates ec_rmw_rule (write_mask=0x{:02X}, forbidden_bits=0x{:02X})",
                         rule.addr, rule.clear_mask, rmw.write_mask, rmw.forbidden_bits
@@ -864,7 +887,11 @@ impl HardwareSpec {
         use std::fmt::Write;
         let mut out = String::new();
         let _ = writeln!(out, "[meta]");
-        let _ = writeln!(out, "schema_version = {}", quote_toml(&self.meta.schema_version));
+        let _ = writeln!(
+            out,
+            "schema_version = {}",
+            quote_toml(&self.meta.schema_version)
+        );
         let _ = writeln!(out, "vendor = {}", quote_toml(&self.meta.vendor));
         let _ = writeln!(out, "chassis = {}", quote_toml(&self.meta.chassis));
         let _ = writeln!(out, "ec_chip = {}", quote_toml(&self.meta.ec_chip));
@@ -1059,8 +1086,17 @@ fn parse_quoted_str(raw: &str, line: usize) -> Result<String, SpecError> {
     Ok(out)
 }
 
-fn validate_digit_underscores(digits: &str, is_hex: bool, raw: &str, line: usize) -> Result<String, SpecError> {
-    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
+fn validate_digit_underscores(
+    digits: &str,
+    is_hex: bool,
+    raw: &str,
+    line: usize,
+) -> Result<String, SpecError> {
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
+    {
         return Err(SpecError::Parse {
             line,
             message: format!("malformed integer literal `{raw}`"),

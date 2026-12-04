@@ -1839,31 +1839,29 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
         let is_single_pipe = b == b'|'
             && !(i > 0 && bytes[i - 1] == b'|')
             && !(i + 1 < len && (bytes[i + 1] == b'|' || bytes[i + 1] == b'='));
-        let pipe_starts_closure = is_single_pipe
-            && !in_pipe_params
-            && {
-                let mut p = out.len();
-                while p > 0 && out[p - 1].is_ascii_whitespace() {
-                    p -= 1;
-                }
-                if p == 0 {
-                    true
-                } else {
-                    let prev = out[p - 1];
-                    matches!(
-                        prev,
-                        b'=' | b'(' | b'[' | b'{' | b',' | b';' | b'>' | b':' | b'&'
-                    ) || std::str::from_utf8(&out[..p]).ok().is_some_and(|s| {
-                        ["move", "return", "break", "async", "static"]
-                            .iter()
-                            .any(|kw| {
-                                s.strip_suffix(kw).is_some_and(|before| {
-                                    !prev_char_is_ident_continue(before, before.len())
-                                })
+        let pipe_starts_closure = is_single_pipe && !in_pipe_params && {
+            let mut p = out.len();
+            while p > 0 && out[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            if p == 0 {
+                true
+            } else {
+                let prev = out[p - 1];
+                matches!(
+                    prev,
+                    b'=' | b'(' | b'[' | b'{' | b',' | b';' | b'>' | b':' | b'&'
+                ) || std::str::from_utf8(&out[..p]).ok().is_some_and(|s| {
+                    ["move", "return", "break", "async", "static"]
+                        .iter()
+                        .any(|kw| {
+                            s.strip_suffix(kw).is_some_and(|before| {
+                                !prev_char_is_ident_continue(before, before.len())
                             })
-                    })
-                }
-            };
+                        })
+                })
+            }
+        };
 
         if b == b'>'
             && !is_non_generic_gt
@@ -2051,7 +2049,12 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
     }
 
     // Reject any symlink (file or directory) anywhere inside tools/ucc-safety-contract/.
-    check_no_symlinks_under(repo_root, &crate_root, Some(&crate_root.join("target")), &mut violations);
+    check_no_symlinks_under(
+        repo_root,
+        &crate_root,
+        Some(&crate_root.join("target")),
+        &mut violations,
+    );
 
     let mut rs_files = Vec::new();
     if let Err(err) =
@@ -2498,15 +2501,16 @@ fn check_tools_workspace_manifest_for_safety_contract(content: &str) -> Vec<Stri
         };
         let mut full_segs = current_section_segs.clone();
         full_segs.extend(split_toml_key_segments(lhs));
-        if full_segs.first().is_some_and(|s| s == "patch" || s == "replace") {
+        if full_segs
+            .first()
+            .is_some_and(|s| s == "patch" || s == "replace")
+        {
             violations.push(format!(
                 "tools/Cargo.toml:{line_no}: `patch`/`replace` entry `{line}` is forbidden in tools workspace"
             ));
             continue;
         }
-        if (full_segs.len() == 2
-            && full_segs[0] == "workspace"
-            && full_segs[1] == "dependencies")
+        if (full_segs.len() == 2 && full_segs[0] == "workspace" && full_segs[1] == "dependencies")
             || (full_segs.len() == 1
                 && full_segs[0] == "workspace"
                 && toml_inline_has_key(&line, "dependencies"))
@@ -2547,7 +2551,10 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
 
     for (line_no, line) in decode_toml_statements(content) {
         if line.starts_with('[') && line.ends_with(']') {
-            let section = line[1..line.len() - 1].trim().trim_matches(|c| c == '[' || c == ']').trim();
+            let section = line[1..line.len() - 1]
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim();
             let segs = split_toml_key_segments(section);
             in_deps_section = key_segments_reference_deps(&segs);
             current_section_segs = segs.clone();
@@ -2560,10 +2567,9 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
                 }
             }
             // If section is `[dependencies.<dep>]`, enforce strict allowlist on `<dep>`.
-            if let Some(dep_idx) = segs
-                .iter()
-                .position(|s| s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies")
-            {
+            if let Some(dep_idx) = segs.iter().position(|s| {
+                s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies"
+            }) {
                 if let Some(dep_name) = segs.get(dep_idx + 1) {
                     if !ALLOWED_SAFETY_DEPS.contains(&dep_name.as_str()) {
                         violations.push(format!(
@@ -2583,8 +2589,8 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
         let lhs_is_dep = key_segments_reference_deps(&lhs_segs);
 
         // Forbid any `[package] build = ...` other than explicit `build = false`.
-        let is_build_key = lhs_segs.last().is_some_and(|k| k == "build")
-            || toml_inline_has_key(&line, "build");
+        let is_build_key =
+            lhs_segs.last().is_some_and(|k| k == "build") || toml_inline_has_key(&line, "build");
         if is_build_key && !(lhs_segs.last().is_some_and(|k| k == "build") && rhs_trim == "false") {
             violations.push(format!(
                 "{}:{}: custom `build` script is forbidden in `{}`",
@@ -2594,8 +2600,8 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
 
         // Forbid custom `path` targets anywhere (both target overrides like `lib = { path = ... }`
         // and path dependencies), preventing external or non-`.rs` compilation.
-        let is_path_key = lhs_segs.last().is_some_and(|k| k == "path")
-            || toml_inline_has_key(&line, "path");
+        let is_path_key =
+            lhs_segs.last().is_some_and(|k| k == "path") || toml_inline_has_key(&line, "path");
         if is_path_key {
             violations.push(format!(
                 "{}:{}: custom `path` target/dependency is forbidden in `{}`",
@@ -2621,10 +2627,9 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
         // and `[dependencies.serde]`).
         let mut full_segs = current_section_segs.clone();
         full_segs.extend(lhs_segs.iter().cloned());
-        if let Some(dep_idx) = full_segs
-            .iter()
-            .position(|s| s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies")
-        {
+        if let Some(dep_idx) = full_segs.iter().position(|s| {
+            s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies"
+        }) {
             if let Some(dep_name) = full_segs.get(dep_idx + 1) {
                 if !ALLOWED_SAFETY_DEPS.contains(&dep_name.as_str()) {
                     violations.push(format!(
@@ -3236,7 +3241,16 @@ fn scan_safety_contract_source(
                     && (mbytes[p_after].is_ascii_whitespace()
                         || matches!(
                             mbytes[p_after],
-                            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b'.' | b':' | b'*' | b'_'
+                            b'(' | b')'
+                                | b'['
+                                | b']'
+                                | b'{'
+                                | b'}'
+                                | b','
+                                | b'.'
+                                | b':'
+                                | b'*'
+                                | b'_'
                         )
                         || is_ident_continue(mbytes[p_after]))
                 {
@@ -3483,10 +3497,7 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
                 rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
                 passed: false,
                 violations: Vec::new(),
-                error: Some(format!(
-                    "Failed reading {}: {err}",
-                    VALIDATION_GEN_REL_PATH
-                )),
+                error: Some(format!("Failed reading {}: {err}", VALIDATION_GEN_REL_PATH)),
             };
         }
     };
@@ -3801,7 +3812,11 @@ fn extract_top_level_fn_bodies<'a>(
                             } else if bytes[m] == b'}' {
                                 d -= 1;
                                 if d == 0 {
-                                    bodies.push((brace_depth, params, &prod_content[body_start..m]));
+                                    bodies.push((
+                                        brace_depth,
+                                        params,
+                                        &prod_content[body_start..m],
+                                    ));
                                     i = m + 1;
                                     break;
                                 }
@@ -5127,17 +5142,27 @@ pub fn f() {
         );
 
         // Total-audit regression: Gate 4 also enforces safety bounds on generated validation_gen.rs.
-        let live_gen = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(VALIDATION_GEN_REL_PATH))
-            .expect("read live validation_gen.rs");
+        let live_gen = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(VALIDATION_GEN_REL_PATH),
+        )
+        .expect("read live validation_gen.rs");
         let ok_gen = validate_kernel_validation_source(
             VALIDATION_GEN_REL_PATH,
             "ec_write_clear_mask_gen",
             &live_gen,
             KernelSafetyBounds::default(),
         );
-        assert!(ok_gen.is_empty(), "live validation_gen.rs must pass Gate 4: {ok_gen:?}");
+        assert!(
+            ok_gen.is_empty(),
+            "live validation_gen.rs must pass Gate 4: {ok_gen:?}"
+        );
 
-        let relaxed_gen = live_gen.replace("UWCC_FAN_DUTY_MAX_RAW: u8 = 200;", "UWCC_FAN_DUTY_MAX_RAW: u8 = 255;");
+        let relaxed_gen = live_gen.replace(
+            "UWCC_FAN_DUTY_MAX_RAW: u8 = 200;",
+            "UWCC_FAN_DUTY_MAX_RAW: u8 = 255;",
+        );
         let bad_gen = validate_kernel_validation_source(
             VALIDATION_GEN_REL_PATH,
             "ec_write_clear_mask_gen",
@@ -5189,7 +5214,10 @@ build = "../../crates/ucc-hardware/build.rs"
 path = "../../crates/ucc-hardware/src/lib.rs"
 "#,
         );
-        assert!(v_lib.len() >= 2, "external build/lib path must fail Gate 1: {v_lib:?}");
+        assert!(
+            v_lib.len() >= 2,
+            "external build/lib path must fail Gate 1: {v_lib:?}"
+        );
 
         // Round-2 P1-8 regression: field-init shorthand and local named `str` must fail Gate 2.
         let mut p1_8_v = Vec::new();
@@ -5199,7 +5227,11 @@ path = "../../crates/ucc-hardware/src/lib.rs"
 "#,
             &mut p1_8_v,
         );
-        assert_eq!(p1_8_v.len(), 2, "shorthand and local `str` must fail Gate 2: {p1_8_v:?}");
+        assert_eq!(
+            p1_8_v.len(),
+            2,
+            "shorthand and local `str` must fail Gate 2: {p1_8_v:?}"
+        );
 
         // Round-2 P2-18 regression: single-line struct literal for deadman bounds must be parsed.
         let vals = parse_all_rust_field_u64(
@@ -5217,7 +5249,10 @@ pub const BAD: [SafetyInvariant; 1] = [#[cfg(test)] DUMMY, SafetyInvariant { sou
 "#,
             &mut r3_p0_1,
         );
-        assert!(r3_p0_1.len() >= 4, "fn-param/array #[cfg(test)] must not mask prod code: {r3_p0_1:?}");
+        assert!(
+            r3_p0_1.len() >= 4,
+            "fn-param/array #[cfg(test)] must not mask prod code: {r3_p0_1:?}"
+        );
 
         // Round-3 P0-2 regression: #[cfg_attr(all(), cfg(any()))] + raw ident `r#` must fail Gate 4.
         let decoy_r3 = format!(
@@ -5251,7 +5286,11 @@ pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source:
 "#,
             &mut r3_p1_7,
         );
-        assert_eq!(r3_p1_7.len(), 3, "block/alias shorthand & local str must fail Gate 2: {r3_p1_7:?}");
+        assert_eq!(
+            r3_p1_7.len(),
+            3,
+            "block/alias shorthand & local str must fail Gate 2: {r3_p1_7:?}"
+        );
 
         // Round-4 P0/P1/P2 regressions across Gates 1, 2, and 4.
         // 1) Raw-string desync in cfg_attr + generic/closure #[cfg(test)] leakage + r#citation / attr shorthand / .citation = / invisible citation.
@@ -5292,7 +5331,9 @@ pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source:
         assert!(
             bad_r4_g4.iter().any(|m| m.contains("cfg"))
                 && bad_r4_g4.iter().any(|m| m.contains("include!"))
-                && bad_r4_g4.iter().any(|m| m.contains("top-level module scope")),
+                && bad_r4_g4
+                    .iter()
+                    .any(|m| m.contains("top-level module scope")),
             "Round-4 Gate 4 regressions must fail: {bad_r4_g4:?}"
         );
 
@@ -5344,8 +5385,12 @@ pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source:
         );
         assert!(
             bad_r5_g4.iter().any(|m| m.contains("stringify!"))
-                && bad_r5_g4.iter().any(|m| m.contains("external `mod <ident>;`"))
-                && bad_r5_g4.iter().any(|m| m.contains("aliasing is forbidden")),
+                && bad_r5_g4
+                    .iter()
+                    .any(|m| m.contains("external `mod <ident>;`"))
+                && bad_r5_g4
+                    .iter()
+                    .any(|m| m.contains("aliasing is forbidden")),
             "Round-5 Gate 4 regressions must fail: {bad_r5_g4:?}"
         );
 
@@ -5363,7 +5408,10 @@ pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source:
         let v_r5_ws = check_tools_workspace_manifest_for_safety_contract(
             "[workspace.dependencies]\nthiserror = { package = \"ucc-hardware\", path = \"../crates/ucc-hardware\" }\n",
         );
-        assert!(!v_r5_ws.is_empty(), "workspace dependency redirect must fail Gate 1");
+        assert!(
+            !v_r5_ws.is_empty(),
+            "workspace dependency redirect must fail Gate 1"
+        );
 
         // Round-6 P0/P1/P2 regressions across Preprocessor, Gate 1, Gate 2, and Gate 4.
         // 1) Preprocessor: bitwise `|` before closure, `[u8; 1]` in closure/generic, `<A, B>` test helper, destructuring & multi-space `&  mut`.
@@ -5396,11 +5444,18 @@ pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source:
         let v_r6_ws = check_tools_workspace_manifest_for_safety_contract(
             "[workspace.dependencies.serde]\npath = \"../crates/ucc-hardware\"\n[patch.crates-io]\nevil = { package = \"serde\", path = \"../x\" }\n",
         );
-        assert!(v_r6_ws.len() >= 2, "subtable ws dep and [patch] must fail Gate 1: {v_r6_ws:?}");
+        assert!(
+            v_r6_ws.len() >= 2,
+            "subtable ws dep and [patch] must fail Gate 1: {v_r6_ws:?}"
+        );
         let v_r6_m = check_safety_contract_manifest_content(
             "[package]\ndescription = \"Safety contract (build=none, path=isolated)\"\ndependencies = { ucc-core = { workspace = true } }\n",
         );
-        assert_eq!(v_r6_m.len(), 1, "inline dependencies table must fail while description string passes: {v_r6_m:?}");
+        assert_eq!(
+            v_r6_m.len(),
+            1,
+            "inline dependencies table must fail while description string passes: {v_r6_m:?}"
+        );
         assert_eq!(
             collapse_dotdot_in_text("../../specs/a/../hardware/spec.toml"),
             "../../specs/hardware/spec.toml"
@@ -5455,11 +5510,17 @@ pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source:
         let v_r7_m = check_safety_contract_manifest_content(
             "target.'cfg(all())' = { dependencies = { ucc-spec-gen = { workspace = true } } }\npackage = { name = \"ucc-safety-contract\", description = '''don't''', build = \"../evil.rs\" }\n",
         );
-        assert!(v_r7_m.len() >= 2, "Round-7 Gate 1 inline target deps & '''don't''' build must fail: {v_r7_m:?}");
+        assert!(
+            v_r7_m.len() >= 2,
+            "Round-7 Gate 1 inline target deps & '''don't''' build must fail: {v_r7_m:?}"
+        );
         let v_r7_ws = check_tools_workspace_manifest_for_safety_contract(
             "[workspace]\ndependencies = { serde = { path = \"ucc-spec-gen\" } }\n",
         );
-        assert!(!v_r7_ws.is_empty(), "inline workspace.dependencies must fail Gate 1");
+        assert!(
+            !v_r7_ws.is_empty(),
+            "inline workspace.dependencies must fail Gate 1"
+        );
         assert_eq!(
             collapse_dotdot_in_text("specs/\u{00E9}/../hardware/spec.toml"),
             "specs/hardware/spec.toml"
@@ -5478,7 +5539,9 @@ pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source:
         assert!(
             bad_r7_g4.iter().any(|m| m.contains("include!"))
                 && bad_r7_g4.iter().any(|m| m.contains("duplicate"))
-                && bad_r7_g4.iter().any(|m| m.contains("UWCC_DEADMAN_MAX_GEN_JUMP")),
+                && bad_r7_g4
+                    .iter()
+                    .any(|m| m.contains("UWCC_DEADMAN_MAX_GEN_JUMP")),
             "Round-7 Gate 4 bypasses must fail: {bad_r7_g4:?}"
         );
     }

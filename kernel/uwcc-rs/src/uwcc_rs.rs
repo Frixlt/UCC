@@ -13,6 +13,7 @@
 
 mod ring_buffer;
 mod validation;
+#[rustfmt::skip]
 mod validation_gen;
 
 use core::cell::UnsafeCell;

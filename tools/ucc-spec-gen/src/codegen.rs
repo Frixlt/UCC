@@ -223,7 +223,10 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
 
     // is_valid_ec_read_addr_gen
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(out, "pub(crate) const fn is_valid_ec_read_addr_gen(addr: u16) -> bool {{");
+    let _ = writeln!(
+        out,
+        "pub(crate) const fn is_valid_ec_read_addr_gen(addr: u16) -> bool {{"
+    );
     if l.ec_read_addr_min == l.ec_read_addr_max {
         let _ = writeln!(out, "    addr == EC_READ_ADDR_MIN");
     } else {
@@ -259,7 +262,10 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
 
     // is_valid_ec_write_addr_gen
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(out, "pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {{");
+    let _ = writeln!(
+        out,
+        "pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {{"
+    );
     if write_ranges.is_empty() {
         let _ = writeln!(out, "    let _ = addr;");
         let _ = writeln!(out, "    false");
@@ -325,7 +331,10 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
         .filter(|r| r.force_clear_mask != 0)
         .collect();
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(out, "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {{");
+    let _ = writeln!(
+        out,
+        "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {{"
+    );
     if clear_rules.is_empty() {
         let _ = writeln!(out, "    let _ = addr;");
         let _ = writeln!(out, "    0x00");
@@ -487,11 +496,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
         "| `UWCC_DEADMAN_MIN_MS` / `DEFAULT` / `MAX` | `{}` / `{}` / `{}` ms |",
         l.deadman_min_ms, l.deadman_default_ms, l.deadman_max_ms
     );
-    let _ = writeln!(
-        out,
-        "| `deadman_claim_flag` | `{}` |",
-        l.deadman_claim_flag
-    );
+    let _ = writeln!(out, "| `deadman_claim_flag` | `{}` |", l.deadman_claim_flag);
     let _ = writeln!(
         out,
         "| `UWCC_DEADMAN_MAX_GEN_JUMP` | `{}` |",
@@ -646,10 +651,7 @@ fn ensure_safe_repo_target(
                 ))
             })?;
             let canon_parent = fs::canonicalize(parent).map_err(|e| {
-                SpecError::Io(format!(
-                    "failed to canonicalize {}: {e}",
-                    parent.display()
-                ))
+                SpecError::Io(format!("failed to canonicalize {}: {e}", parent.display()))
             })?;
             if !canon_parent.starts_with(&canon_root) {
                 return Err(SpecError::Io(format!(
@@ -728,8 +730,12 @@ fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
             open_opts.custom_flags(flags);
         }
     }
-    let file = open_opts.open(path).map_err(|e| format!("failed to open: {e}"))?;
-    let fd_meta = file.metadata().map_err(|e| format!("failed to fstat: {e}"))?;
+    let file = open_opts
+        .open(path)
+        .map_err(|e| format!("failed to open: {e}"))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("failed to fstat: {e}"))?;
     if !fd_meta.file_type().is_file() {
         return Err("refusing to read non-regular opened generated file".to_string());
     }

@@ -469,6 +469,16 @@ pub fn sha256_file(path: &Path) -> Result<String, ManifestError> {
             path: path.to_path_buf(),
         });
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (pre_meta.dev(), pre_meta.ino()) {
+            return Err(ManifestError::NotRegularFile {
+                field: "sha256_file".to_string(),
+                path: path.to_path_buf(),
+            });
+        }
+    }
     sha256_reader(&mut file, path)
 }
 

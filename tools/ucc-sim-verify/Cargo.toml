@@ -1,15 +1,16 @@
 [package]
 name = "ucc-sim-verify"
 version.workspace = true
-edition = "2021"
-rust-version = "1.89"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 publish = false
-license = "GPL-3.0-or-later"
+license.workspace = true
 description = "Phase 0a-Clock & Phase 1 verification stack: deterministic property tests, exhaustive FSM model checker, and v1.0 bug-reintroduction corpus"
 
 [dependencies]
 ucc-core = { workspace = true }
-ucc-sim-runtime = { path = "../ucc-sim-runtime" }
+ucc-sim-runtime.workspace = true
 
 [lints]
 workspace = true

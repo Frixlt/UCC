@@ -26,9 +26,7 @@ fn default_repo_root() -> PathBuf {
 }
 
 fn print_usage() {
-    println!(
-        "Usage: ucc-spec-gen [--check | --write] [--repo-root <PATH> | --repo-root=<PATH>]"
-    );
+    println!("Usage: ucc-spec-gen [--check | --write] [--repo-root <PATH> | --repo-root=<PATH>]");
     println!("  --check              Verify generated files match SSOT HardwareSpec (default)");
     println!("  --write              Regenerate validation_gen.rs and N133MRO62_GEN.md");
     println!("  --repo-root <PATH>   Repository root directory (supports --repo-root=<PATH>)");

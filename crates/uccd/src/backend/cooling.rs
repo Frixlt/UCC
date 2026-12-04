@@ -990,7 +990,9 @@ impl LiveUccdBackend {
                 None => (false, false, false, None),
             }
         };
-        if (fallback_auto && self.fan_control_enabled.load(Ordering::SeqCst))
+        if (fallback_auto
+            && self.fan_control_enabled.load(Ordering::SeqCst)
+            && self.capabilities.device.fan_control)
             || primary_cpu_unreadable
         {
             return 0;

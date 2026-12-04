@@ -8,7 +8,7 @@
 //! - 100% coverage of all declared [`FsmAction`] transitions
 //! - Witness reachability for both successful and emergency/recovery outcomes
 //! - 7 safety invariants ([`SafetyInvariant::ALL`])
-//! - Mutant-kill suite ([`FsmMutant::ALL`]) proving EVERY invariant kills `>= 1` FSM mutant.
+//! - Mutant-kill suite ([`FsmMutant::ALL_FAULTY`]) proving EVERY invariant kills `>= 1` FSM mutant.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
