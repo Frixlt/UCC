@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `ProfileTxEngine` Saga FSM, `TxStep`, composite `OdmTdpStep`, durable `TxJournal`
-//! (with checksum, schema version, torn-tail recovery, and ENOSPC fail-closed), and
-//! conditional compensation (`M16.TRANS`, `ADR-10`, `C04`, `C05`).
+//! `ProfileTxEngine` Saga FSM, `TxStep`, composite `OdmTdpStep`, and conditional compensation
+//! (`M16.TRANS`, `ADR-10`, `C04`, `C05`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +13,10 @@ use ucc_contracts::{
 };
 
 use crate::arbiter::HardwareDomain;
-pub use crate::journal::{JournalReplayReport, TxJournal, TX_JOURNAL_SCHEMA_VERSION};
+pub use crate::journal::{
+    JournalReplayReport, TxJournal, MAX_JOURNAL_BYTES, TX_JOURNAL_SCHEMA_VERSION,
+};
+pub use crate::odm_tdp::{OdmTdpHardwarePort, OdmTdpStep};
 use crate::state::{HardwareHealth, StateStore, TransitionStatus};
 
 /// Persistence durability outcome (`M16 §1.5`, `C05`).
@@ -44,14 +46,14 @@ pub enum StepApplyOutcome {
 pub enum StepError {
     #[error("mandatory baseline unreadable: {0}")]
     BaselineError(String),
-    #[error("hardware apply failed: {0}")]
+    #[error("hardware apply failed before mutation: {0}")]
     ApplyError(String),
     #[error("hardware readback mismatch: expected {expected:?}, observed {observed:?}")]
     ReadbackMismatch {
         expected: ResourceValue,
         observed: ResourceValue,
     },
-    #[error("step timed out (outcome unknown): {0}")]
+    #[error("step timed out or partially applied (outcome unknown): {0}")]
     Timeout(String),
     #[error("rollback failed: {0}")]
     RollbackError(String),
@@ -63,6 +65,10 @@ pub trait TxStep: Send + Sync {
     fn resource_key(&self) -> ResourceKey;
     /// Physical domain this step targets.
     fn domain(&self) -> HardwareDomain;
+    /// Planned target value persisted in durable intent BEFORE hardware dispatch (`C05`).
+    fn planned_target(&self) -> ResourceValue {
+        ResourceValue::Bool(true)
+    }
     /// Captures the pre-transaction hardware baseline (must not mutate hardware).
     fn capture_baseline(&self) -> Result<ResourceValue, StepError>;
     /// Applies the target hardware state.
@@ -83,180 +89,6 @@ pub trait TxStep: Send + Sync {
         winner_gen: u64,
         baseline: &ResourceValue,
     ) -> Result<(), StepError>;
-}
-
-/// Hardware port for the composite `OdmTdpStep` (`TDP -> ODM -> TDP`, `M16 §1.5`).
-pub trait OdmTdpHardwarePort: Send + Sync {
-    fn read_tdp(&self) -> Result<Vec<u32>, String>;
-    fn write_tdp(&self, channels: &[u32]) -> Result<(), String>;
-    fn read_odm_mode(&self) -> Result<Option<u8>, String>;
-    fn write_odm_mode(&self, mode: u8) -> Result<(), String>;
-    fn current_resource_rev(&self) -> u64;
-    fn is_thermal_override_active(&self) -> bool;
-}
-
-/// Composite `OdmTdpStep` encapsulating `TDP -> ODM -> TDP` double-write when ODM readback is
-/// unavailable and full multi-channel TDP rollback (`M16 §1.5`).
-pub struct OdmTdpStep<P: OdmTdpHardwarePort> {
-    port: Arc<P>,
-    target_odm_mode: u8,
-    target_tdp_channels: Vec<u32>,
-}
-
-impl<P: OdmTdpHardwarePort> OdmTdpStep<P> {
-    /// Creates a new composite `OdmTdpStep`.
-    #[must_use]
-    pub fn new(port: Arc<P>, target_odm_mode: u8, target_tdp_channels: Vec<u32>) -> Self {
-        Self {
-            port,
-            target_odm_mode,
-            target_tdp_channels,
-        }
-    }
-
-    fn encode_state(odm: Option<u8>, tdp: &[u32]) -> ResourceValue {
-        let mut bytes = Vec::with_capacity(2 + tdp.len() * 4);
-        match odm {
-            Some(m) => {
-                bytes.push(1);
-                bytes.push(m);
-            }
-            None => {
-                bytes.push(0);
-                bytes.push(0);
-            }
-        }
-        for &w in tdp {
-            bytes.extend_from_slice(&w.to_le_bytes());
-        }
-        ResourceValue::Bytes(bytes)
-    }
-
-    fn decode_state(val: &ResourceValue) -> Option<(Option<u8>, Vec<u32>)> {
-        let ResourceValue::Bytes(bytes) = val else {
-            return None;
-        };
-        if bytes.len() < 2 || (bytes.len() - 2) % 4 != 0 {
-            return None;
-        }
-        let odm = if bytes[0] == 1 { Some(bytes[1]) } else { None };
-        let mut tdp = Vec::with_capacity((bytes.len() - 2) / 4);
-        let (chunks, _) = bytes[2..].as_chunks::<4>();
-        for chunk in chunks {
-            tdp.push(u32::from_le_bytes(*chunk));
-        }
-        Some((odm, tdp))
-    }
-}
-
-impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
-    fn resource_key(&self) -> ResourceKey {
-        ResourceKey::new("ec.odm_tdp")
-    }
-
-    fn domain(&self) -> HardwareDomain {
-        HardwareDomain::Ec
-    }
-
-    fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
-        let tdp = self.port.read_tdp().map_err(StepError::BaselineError)?;
-        let odm = self
-            .port
-            .read_odm_mode()
-            .map_err(StepError::BaselineError)?;
-        Ok(Self::encode_state(odm, &tdp))
-    }
-
-    fn apply(&self) -> Result<StepApplyOutcome, StepError> {
-        // Composite sequence: write TDP -> write ODM -> re-write TDP (EC may reset TDP on ODM change).
-        self.port
-            .write_tdp(&self.target_tdp_channels)
-            .map_err(StepError::ApplyError)?;
-        self.port
-            .write_odm_mode(self.target_odm_mode)
-            .map_err(StepError::ApplyError)?;
-        self.port
-            .write_tdp(&self.target_tdp_channels)
-            .map_err(StepError::ApplyError)?;
-        Ok(StepApplyOutcome::Applied {
-            target_value: Self::encode_state(Some(self.target_odm_mode), &self.target_tdp_channels),
-        })
-    }
-
-    fn verify_readback(&self, expected: &ResourceValue) -> Result<(), StepError> {
-        let observed_tdp = self.port.read_tdp().map_err(StepError::ApplyError)?;
-        let observed_odm = self.port.read_odm_mode().map_err(StepError::ApplyError)?;
-        let (_, expected_tdp) = Self::decode_state(expected)
-            .ok_or_else(|| StepError::ApplyError("corrupt expected odm_tdp state".to_string()))?;
-        if observed_tdp != expected_tdp {
-            return Err(StepError::ReadbackMismatch {
-                expected: expected.clone(),
-                observed: Self::encode_state(observed_odm, &observed_tdp),
-            });
-        }
-        if let Some(obs_mode) = observed_odm {
-            if obs_mode != self.target_odm_mode {
-                return Err(StepError::ReadbackMismatch {
-                    expected: expected.clone(),
-                    observed: Self::encode_state(Some(obs_mode), &observed_tdp),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn compensate(
-        &self,
-        baseline: &ResourceValue,
-        target: &ResourceValue,
-        expected_resource_rev: u64,
-    ) -> CasOutcome {
-        let actual_rev = self.port.current_resource_rev();
-        if actual_rev != expected_resource_rev {
-            return CasOutcome::StaleRev { actual_rev };
-        }
-        if self.port.is_thermal_override_active() {
-            let obs_tdp = self.port.read_tdp().unwrap_or_default();
-            let obs_odm = self.port.read_odm_mode().ok().flatten();
-            return CasOutcome::Conflict {
-                observed: Self::encode_state(obs_odm, &obs_tdp),
-            };
-        }
-        let Some((base_odm, base_tdp)) = Self::decode_state(baseline) else {
-            return CasOutcome::Failed("invalid baseline encoding".to_string());
-        };
-        let Some((_, target_tdp)) = Self::decode_state(target) else {
-            return CasOutcome::Failed("invalid target encoding".to_string());
-        };
-        let Ok(live_tdp) = self.port.read_tdp() else {
-            return CasOutcome::Failed("failed reading live TDP before compensation".to_string());
-        };
-        if live_tdp == base_tdp {
-            return CasOutcome::AlreadyBaseline;
-        }
-        if live_tdp != target_tdp {
-            return CasOutcome::Conflict {
-                observed: Self::encode_state(None, &live_tdp),
-            };
-        }
-        if let Some(mode) = base_odm {
-            if let Err(e) = self.port.write_odm_mode(mode) {
-                return CasOutcome::Failed(e);
-            }
-        }
-        if let Err(e) = self.port.write_tdp(&base_tdp) {
-            return CasOutcome::Failed(e);
-        }
-        CasOutcome::Swapped
-    }
-
-    fn reconcile_with_winner(
-        &self,
-        _winner_gen: u64,
-        _baseline: &ResourceValue,
-    ) -> Result<(), StepError> {
-        Ok(())
-    }
 }
 
 /// Request submitted to `ProfileTxEngine::execute`.
@@ -292,14 +124,17 @@ pub struct ProfileTxEngine {
 }
 
 impl ProfileTxEngine {
-    /// Creates a new `ProfileTxEngine`.
+    /// Creates a new `ProfileTxEngine`, resuming `next_tx_id` above any persisted journal `tx_id` (`C05`).
     #[must_use]
     pub fn new(state_store: Arc<StateStore>, journal: Arc<TxJournal>) -> Self {
+        let start_tx_id = journal
+            .replay_and_recover()
+            .map_or(1, |r| r.max_tx_id.saturating_add(1).max(1));
         Self {
             state_store,
             journal,
             tx_lock: Mutex::new(()),
-            next_tx_id: AtomicU64::new(1),
+            next_tx_id: AtomicU64::new(start_tx_id),
             latest_profile_gen: AtomicU64::new(0),
         }
     }
@@ -317,9 +152,8 @@ impl ProfileTxEngine {
     {
         let _tx_guard = self.tx_lock.lock().unwrap_or_else(|e| e.into_inner());
         let tx_id = self.next_tx_id.fetch_add(1, Ordering::AcqRel);
-        self.latest_profile_gen
-            .fetch_max(req.generation, Ordering::AcqRel);
 
+        // Reject ReadOnlyPreview BEFORE advancing latest_profile_gen (0 mutations).
         if req.read_only_preview {
             return TxExecutionReport {
                 tx_id,
@@ -332,9 +166,24 @@ impl ProfileTxEngine {
             };
         }
 
+        // Check Superseded BEFORE software_only, Phase 1, or fetch_max.
+        if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
+            return TxExecutionReport {
+                tx_id,
+                outcome: TxOutcome::RolledBack,
+                superseded: true,
+                durability_unknown: false,
+                mode_reapply_pending: false,
+                entries: Vec::new(),
+                detail: "superseded before execution (0 hardware writes)".to_string(),
+            };
+        }
+        self.latest_profile_gen
+            .fetch_max(req.generation, Ordering::AcqRel);
+
         if req.software_only {
             let persist = persist_fn();
-            return self.finalize_persist(tx_id, &req, Vec::new(), persist);
+            return self.finalize_persist(tx_id, &req, Vec::new(), persist, false);
         }
 
         // Phase 1: Capture mandatory baselines (0 hardware writes).
@@ -356,104 +205,148 @@ impl ProfileTxEngine {
             }
         }
 
-        // Phase 2: Durable intent planning before any dispatch (`C05` ENOSPC fail-closed).
+        // Phase 2: Durable intent logging with planned target BEFORE any hardware dispatch (ENOSPC fail-closed).
         let mut entries: Vec<JournalEntry> = Vec::with_capacity(req.steps.len());
         for (idx, step) in req.steps.iter().enumerate() {
             let entry = JournalEntry {
-                op_id: OpId((idx as u64) + 1),
+                op_id: OpId((idx + 1) as u64),
                 resource: step.resource_key(),
                 expected_resource_rev: req.expected_resource_rev,
                 baseline_value: baselines[idx].clone(),
-                target_value: baselines[idx].clone(),
+                target_value: step.planned_target(),
                 state: WriteState::NotStarted,
             };
-            if let Err(err) = self.journal.append_durable(tx_id, &entry) {
+            if let Err(io_err) = self.journal.append_durable(tx_id, &entry) {
                 return TxExecutionReport {
                     tx_id,
                     outcome: TxOutcome::RolledBack,
                     superseded: false,
-                    durability_unknown: false,
+                    durability_unknown: true,
                     mode_reapply_pending: false,
-                    entries: Vec::new(),
-                    detail: format!("durable intent write failed before dispatch: {err}"),
+                    entries,
+                    detail: format!("TxJournal intent write failed before dispatch: {io_err}"),
                 };
             }
             entries.push(entry);
         }
 
-        // Phase 3: Apply & Verify each step sequentially (1 executor at a time).
+        // Phase 3: Apply & readback verification step-by-step.
         let mut failed_reason: Option<String> = None;
+        let mut has_unknown_outcome = false;
+        let mut journal_write_degraded = false;
+
         for (idx, step) in req.steps.iter().enumerate() {
-            let winner_gen = self.latest_profile_gen.load(Ordering::Acquire);
-            if winner_gen > req.generation {
-                return self.reconcile_superseded(tx_id, &req, &mut entries, winner_gen);
+            if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
+                return self.reconcile_superseded(tx_id, &req, &mut entries);
             }
 
             entries[idx].state = WriteState::Dispatched;
-            if let Err(err) = self.journal.append_durable(tx_id, &entries[idx]) {
+            if let Err(io_err) = self.journal.append_durable(tx_id, &entries[idx]) {
                 entries[idx].state = WriteState::ConfirmedNotApplied;
-                failed_reason = Some(format!("journal dispatch persist failed: {err}"));
+                journal_write_degraded = true;
+                failed_reason = Some(format!("TxJournal dispatch record failed: {io_err}"));
                 break;
             }
 
             match step.apply() {
                 Ok(StepApplyOutcome::SkippedUnsupported) => {
                     entries[idx].state = WriteState::ConfirmedNotApplied;
-                    let _ = self.journal.append_durable(tx_id, &entries[idx]);
+                    if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
+                        journal_write_degraded = true;
+                    }
                 }
                 Ok(StepApplyOutcome::Applied { target_value }) => {
                     entries[idx].target_value = target_value.clone();
                     match step.verify_readback(&target_value) {
                         Ok(()) => {
                             entries[idx].state = WriteState::ConfirmedApplied;
-                            let _ = self.journal.append_durable(tx_id, &entries[idx]);
+                            if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
+                                journal_write_degraded = true;
+                            }
                         }
                         Err(err) => {
                             entries[idx].state = WriteState::OutcomeUnknown;
-                            let _ = self.journal.append_durable(tx_id, &entries[idx]);
-                            failed_reason = Some(format!("readback verify failed: {err}"));
+                            if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
+                                journal_write_degraded = true;
+                            }
+                            // Readback mismatch means EC is responsive; allow conditional rollback.
+                            failed_reason = Some(err.to_string());
                             break;
                         }
                     }
                 }
                 Err(StepError::Timeout(msg)) => {
                     entries[idx].state = WriteState::OutcomeUnknown;
-                    let _ = self.journal.append_durable(tx_id, &entries[idx]);
-                    failed_reason = Some(format!("apply timed out: {msg}"));
+                    if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
+                        journal_write_degraded = true;
+                    }
+                    has_unknown_outcome = true;
+                    failed_reason = Some(msg);
                     break;
                 }
                 Err(err) => {
                     entries[idx].state = WriteState::ConfirmedNotApplied;
-                    let _ = self.journal.append_durable(tx_id, &entries[idx]);
-                    failed_reason = Some(format!("apply error: {err}"));
+                    if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
+                        journal_write_degraded = true;
+                    }
+                    failed_reason = Some(err.to_string());
                     break;
                 }
             }
         }
 
+        // If a step timed out (`OutcomeUnknown`), do NOT auto-compensate before retire (`C04`).
+        if has_unknown_outcome {
+            let reason = failed_reason.unwrap_or_else(|| "step outcome unknown".to_string());
+            self.state_store.commit_transition(|st| {
+                st.applied.mode_reapply_pending = true;
+                st.applied.durability_unknown = journal_write_degraded;
+                *st.transition_status = TransitionStatus::Unknown;
+            });
+            return TxExecutionReport {
+                tx_id,
+                outcome: TxOutcome::Unknown,
+                superseded: false,
+                durability_unknown: journal_write_degraded,
+                mode_reapply_pending: true,
+                entries,
+                detail: reason,
+            };
+        }
+
         if let Some(reason) = failed_reason {
-            return self.run_compensation(tx_id, &req, &mut entries, &reason);
+            return self.run_compensation(
+                tx_id,
+                &req,
+                &mut entries,
+                reason,
+                journal_write_degraded,
+            );
         }
 
-        // Check superseding before persist.
-        let winner_gen = self.latest_profile_gen.load(Ordering::Acquire);
-        if winner_gen > req.generation {
-            return self.reconcile_superseded(tx_id, &req, &mut entries, winner_gen);
+        // Check if superseded before Phase 4 persistence.
+        if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
+            return self.reconcile_superseded(tx_id, &req, &mut entries);
         }
 
-        // Phase 4: Persist config & publish.
+        // Phase 4: Persistence.
         let persist = persist_fn();
         match persist {
-            PersistOutcome::NotApplied { ref reason } => {
-                self.run_compensation(tx_id, &req, &mut entries, reason)
-            }
             PersistOutcome::StaleRevision { expected, actual } => self.run_compensation(
                 tx_id,
                 &req,
                 &mut entries,
-                &format!("CAS StaleRevision: expected {expected}, actual {actual}"),
+                format!("persist stale revision (expected {expected}, actual {actual})"),
+                journal_write_degraded,
             ),
-            other => self.finalize_persist(tx_id, &req, entries, other),
+            PersistOutcome::NotApplied { reason } => self.run_compensation(
+                tx_id,
+                &req,
+                &mut entries,
+                format!("persist failed before publish: {reason}"),
+                journal_write_degraded,
+            ),
+            other => self.finalize_persist(tx_id, &req, entries, other, journal_write_degraded),
         }
     }
 
@@ -463,39 +356,50 @@ impl ProfileTxEngine {
         req: &TxRequest,
         entries: Vec<JournalEntry>,
         persist: PersistOutcome,
+        journal_write_degraded: bool,
     ) -> TxExecutionReport {
         match persist {
             PersistOutcome::Durable => {
                 self.state_store.commit_transition(|st| {
                     st.desired.active_profile_id = req.target_profile_id.clone();
-                    st.desired.revisions.profile_gen = req.generation;
-                    st.applied.committed_gen = req.generation;
-                    st.applied.committed_at_ns = req.now_awake_ns;
+                    st.desired.revisions.profile_gen =
+                        st.desired.revisions.profile_gen.max(req.generation);
+                    st.applied.committed_gen = st.applied.committed_gen.max(req.generation);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
                     st.applied.committed_profile_id = Some(req.target_profile_id.clone());
                     st.applied.mode_reapply_pending = false;
-                    st.applied.durability_unknown = false;
-                    st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
-                    st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
+                    st.applied.durability_unknown = journal_write_degraded;
+                    if !req.software_only {
+                        st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
+                        st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
+                    }
                     *st.transition_status = TransitionStatus::Converged;
                 });
                 TxExecutionReport {
                     tx_id,
                     outcome: TxOutcome::Committed,
                     superseded: false,
-                    durability_unknown: false,
+                    durability_unknown: journal_write_degraded,
                     mode_reapply_pending: false,
                     entries,
-                    detail: "committed durable".to_string(),
+                    detail: "committed and durable".to_string(),
                 }
             }
             PersistOutcome::AppliedButDurabilityUnknown { reason } => {
                 self.state_store.commit_transition(|st| {
                     st.desired.active_profile_id = req.target_profile_id.clone();
-                    st.applied.committed_gen = req.generation;
-                    st.applied.committed_at_ns = req.now_awake_ns;
+                    st.desired.revisions.profile_gen =
+                        st.desired.revisions.profile_gen.max(req.generation);
+                    st.applied.committed_gen = st.applied.committed_gen.max(req.generation);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
                     st.applied.committed_profile_id = Some(req.target_profile_id.clone());
+                    st.applied.mode_reapply_pending = false;
                     st.applied.durability_unknown = true;
-                    *st.transition_status = TransitionStatus::PartialDegraded;
+                    if !req.software_only {
+                        st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
+                        st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
+                    }
+                    *st.transition_status = TransitionStatus::Converged;
                 });
                 TxExecutionReport {
                     tx_id,
@@ -510,6 +414,7 @@ impl ProfileTxEngine {
             PersistOutcome::RecoveryRequired { reason } => {
                 self.state_store.commit_transition(|st| {
                     st.applied.mode_reapply_pending = true;
+                    st.applied.durability_unknown = true;
                     *st.transition_status = TransitionStatus::Unknown;
                 });
                 TxExecutionReport {
@@ -519,26 +424,28 @@ impl ProfileTxEngine {
                     durability_unknown: true,
                     mode_reapply_pending: true,
                     entries,
-                    detail: format!("recovery required (no blind rollback): {reason}"),
+                    detail: format!("recovery required: {reason}"),
                 }
             }
             PersistOutcome::NotApplied { reason } => TxExecutionReport {
                 tx_id,
                 outcome: TxOutcome::RolledBack,
                 superseded: false,
-                durability_unknown: false,
+                durability_unknown: journal_write_degraded,
                 mode_reapply_pending: false,
                 entries,
-                detail: reason,
+                detail: format!("software-only persist not applied: {reason}"),
             },
             PersistOutcome::StaleRevision { expected, actual } => TxExecutionReport {
                 tx_id,
                 outcome: TxOutcome::RolledBack,
                 superseded: false,
-                durability_unknown: false,
+                durability_unknown: journal_write_degraded,
                 mode_reapply_pending: false,
                 entries,
-                detail: format!("CAS StaleRevision: expected {expected}, actual {actual}"),
+                detail: format!(
+                    "software-only stale revision (expected {expected}, actual {actual})"
+                ),
             },
         }
     }
@@ -548,65 +455,94 @@ impl ProfileTxEngine {
         tx_id: u64,
         req: &TxRequest,
         entries: &mut [JournalEntry],
-        trigger_reason: &str,
+        reason: String,
+        mut journal_write_degraded: bool,
     ) -> TxExecutionReport {
-        let mut degraded_domains = Vec::new();
+        let mut degraded_domains: Vec<HardwareDomain> = Vec::new();
+        let mut any_compensation_failure = false;
+
         for idx in (0..entries.len()).rev() {
+            // Check Superseded before each rollback step to avoid overwriting winner (`M16 §1.5`).
+            if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
+                return self.reconcile_superseded(tx_id, req, entries);
+            }
+
             if !matches!(
                 entries[idx].state,
                 WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
             ) {
                 continue;
             }
+
             entries[idx].state = WriteState::CompensationPending;
-            let _ = self.journal.append_durable(tx_id, &entries[idx]);
+            if let Err(io_err) = self.journal.append_durable(tx_id, &entries[idx]) {
+                // C04/C05: journal write failure blocks hardware mutation.
+                entries[idx].state = WriteState::CompensationUnknown;
+                journal_write_degraded = true;
+                any_compensation_failure = true;
+                degraded_domains.push(req.steps[idx].domain());
+                let _ = io_err;
+                break;
+            }
 
             let cas = req.steps[idx].compensate(
                 &entries[idx].baseline_value,
                 &entries[idx].target_value,
                 entries[idx].expected_resource_rev,
             );
-            entries[idx].state = match cas {
-                CasOutcome::Swapped | CasOutcome::AlreadyBaseline => WriteState::Compensated,
+
+            match cas {
+                CasOutcome::Swapped | CasOutcome::AlreadyBaseline => {
+                    entries[idx].state = WriteState::Compensated;
+                }
+                CasOutcome::StaleRev { .. } => {
+                    entries[idx].state = WriteState::CompensationConflict;
+                    any_compensation_failure = true;
+                    degraded_domains.push(req.steps[idx].domain());
+                }
                 CasOutcome::Conflict { .. } => {
+                    entries[idx].state = WriteState::CompensationConflict;
+                    any_compensation_failure = true;
                     degraded_domains.push(req.steps[idx].domain());
-                    WriteState::CompensationConflict
                 }
-                CasOutcome::StaleRev { .. } => WriteState::Superseded,
                 CasOutcome::Failed(_) => {
+                    entries[idx].state = WriteState::CompensationFailed;
+                    any_compensation_failure = true;
                     degraded_domains.push(req.steps[idx].domain());
-                    WriteState::CompensationFailed
                 }
-            };
-            let _ = self.journal.append_durable(tx_id, &entries[idx]);
+            }
+            if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
+                journal_write_degraded = true;
+            }
         }
 
         let outcome = compute_tx_outcome(entries);
-        let mode_reapply_pending = outcome != TxOutcome::RolledBack;
-        if mode_reapply_pending {
-            self.state_store.commit_transition(|st| {
-                st.applied.mode_reapply_pending = true;
-                for d in &degraded_domains {
-                    st.observed
-                        .domain_health
-                        .insert(d.as_str().to_string(), HardwareHealth::Degraded);
-                }
-                *st.transition_status = if outcome == TxOutcome::Unknown {
-                    TransitionStatus::Unknown
-                } else {
-                    TransitionStatus::PartialDegraded
-                };
-            });
-        }
+        let mode_reapply_pending = any_compensation_failure
+            || matches!(outcome, TxOutcome::PartiallyApplied | TxOutcome::Unknown);
+
+        self.state_store.commit_transition(|st| {
+            st.applied.mode_reapply_pending = mode_reapply_pending;
+            st.applied.durability_unknown = journal_write_degraded;
+            for dom in &degraded_domains {
+                st.observed
+                    .domain_health
+                    .insert(dom.as_str().to_string(), HardwareHealth::Degraded);
+            }
+            *st.transition_status = match outcome {
+                TxOutcome::Unknown => TransitionStatus::Unknown,
+                TxOutcome::PartiallyApplied => TransitionStatus::PartialDegraded,
+                TxOutcome::RolledBack | TxOutcome::Committed => TransitionStatus::Converged,
+            };
+        });
 
         TxExecutionReport {
             tx_id,
             outcome,
             superseded: false,
-            durability_unknown: false,
+            durability_unknown: journal_write_degraded,
             mode_reapply_pending,
             entries: entries.to_vec(),
-            detail: format!("compensated after failure: {trigger_reason}"),
+            detail: reason,
         }
     }
 
@@ -615,39 +551,62 @@ impl ProfileTxEngine {
         tx_id: u64,
         req: &TxRequest,
         entries: &mut [JournalEntry],
-        winner_gen: u64,
     ) -> TxExecutionReport {
+        let winner_gen = self.latest_profile_gen.load(Ordering::Acquire);
         let mut repair_failed = false;
+        let mut failed_domains: Vec<HardwareDomain> = Vec::new();
+        let mut journal_write_degraded = false;
+
         for (idx, entry) in entries.iter_mut().enumerate() {
+            let needs_reconcile = matches!(
+                entry.state,
+                WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
+            );
             if entry.state.can_transition_to(WriteState::Superseded) {
                 entry.state = WriteState::Superseded;
-                let _ = self.journal.append_durable(tx_id, entry);
+                if self.journal.append_durable(tx_id, entry).is_err() {
+                    journal_write_degraded = true;
+                }
             }
-            if req.steps[idx]
-                .reconcile_with_winner(winner_gen, &entry.baseline_value)
-                .is_err()
+            if needs_reconcile
+                && req.steps[idx]
+                    .reconcile_with_winner(winner_gen, &entry.baseline_value)
+                    .is_err()
             {
                 repair_failed = true;
+                failed_domains.push(req.steps[idx].domain());
             }
         }
+
         if repair_failed {
             self.state_store.commit_transition(|st| {
                 st.applied.mode_reapply_pending = true;
+                st.applied.durability_unknown = journal_write_degraded;
+                for dom in &failed_domains {
+                    st.observed
+                        .domain_health
+                        .insert(dom.as_str().to_string(), HardwareHealth::Unknown);
+                }
                 *st.transition_status = TransitionStatus::Unknown;
             });
         }
+
+        let outcome = if repair_failed {
+            TxOutcome::Unknown
+        } else if entries.is_empty() {
+            TxOutcome::RolledBack
+        } else {
+            compute_tx_outcome(entries)
+        };
+
         TxExecutionReport {
             tx_id,
-            outcome: if repair_failed {
-                TxOutcome::Unknown
-            } else {
-                compute_tx_outcome(entries)
-            },
+            outcome,
             superseded: true,
-            durability_unknown: false,
+            durability_unknown: journal_write_degraded,
             mode_reapply_pending: repair_failed,
             entries: entries.to_vec(),
-            detail: format!("superseded by profile_gen {winner_gen}"),
+            detail: format!("superseded by profile generation {winner_gen}"),
         }
     }
 }

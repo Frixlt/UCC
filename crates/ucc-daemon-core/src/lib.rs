@@ -13,6 +13,7 @@ pub mod executor;
 pub mod journal;
 pub mod lease;
 pub mod lifecycle;
+pub mod odm_tdp;
 pub mod state;
 pub mod tx;
 
@@ -23,14 +24,17 @@ pub use arbiter::{
 pub use controllers::{
     is_valid_temperature_c, CapabilityRegistry, CoolingController, CpuDomainController,
     DisplayDeviceController, LightingController, PowerThermalController, TelemetrySampleInput,
-    TelemetryStore, SENSOR_WATCHDOG_TIMEOUT_NS,
+    TelemetryStore, SENSOR_RECOVERY_MAX_TEMP_C, SENSOR_WATCHDOG_TIMEOUT_NS,
 };
 pub use executor::{
-    ActionExecutor, EventBus, SafetyLatchSnapshot, MAX_IDEMPOTENCY_GLOBAL,
+    ActionExecutor, EdgeEmitError, EventBus, SafetyLatchSnapshot, MAX_IDEMPOTENCY_GLOBAL,
     MAX_IDEMPOTENCY_PER_PRINCIPAL,
 };
 pub use lease::{LeaseError, LeaseManager, LeaseQuotas};
-pub use lifecycle::{LifecycleCoordinator, LifecycleError, P0SafetyHardwarePort, P0TriadReport};
+pub use lifecycle::{
+    LifecycleCoordinator, LifecycleError, P0SafetyHardwarePort, P0TriadReport, MAX_P0_TIMEOUT,
+    MIN_P0_TIMEOUT,
+};
 pub use state::{
     AppliedDomainStatus, AppliedState, DesiredState, DomainRevisions, EcLiveSnapshot,
     FreshnessMetrics, HardwareHealth, Observation, ObservedState, StateSnapshot, StateStore,
@@ -39,5 +43,5 @@ pub use state::{
 pub use tx::{
     JournalReplayReport, OdmTdpHardwarePort, OdmTdpStep, PersistOutcome, ProfileTxEngine,
     StepApplyOutcome, StepError, TxExecutionReport, TxJournal, TxRequest, TxStep,
-    TX_JOURNAL_SCHEMA_VERSION,
+    MAX_JOURNAL_BYTES, TX_JOURNAL_SCHEMA_VERSION,
 };

@@ -48,7 +48,7 @@ pub struct GetActiveLeasesResponseDto {
     pub leases: Vec<LeaseHandle>,
 }
 
-/// Freshness timestamps exported in `GetDiagnosticsJSON() -> s` (`M16 §1.3`).
+/// Freshness timestamps (on the monotonic awake clock axis) exported in `GetDiagnosticsJSON() -> s`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsFreshnessDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,9 +116,18 @@ pub enum SystemEvent {
     LidStateChanged { closed: bool },
     /// Internal `State` event when `CapabilityRegistry` publishes a new snapshot.
     CapabilitySnapshotUpdated { generation: u64 },
-    /// `Edge` event delivered on isolated bounded `mpsc(64)` channel.
+    /// Explicit resync marker emitted when a `State` subscriber lags (`C06`).
+    ResyncRequired { dropped: u64, snapshot_seq: u64 },
+    /// `Stream` class telemetry tick revision notification (`M16 §2.2`).
+    TelemetryStreamTick {
+        published_revision: u64,
+        measured_at_awake_ns: u64,
+    },
+    /// `Edge` event delivered on isolated bounded `mpsc(64)` channel (`C12`).
     HardwareKey {
         seq: u64,
+        #[serde(default)]
+        device_incarnation: u64,
         edge: InputEdge,
         code: u16,
         source: String,
@@ -128,6 +137,7 @@ pub enum SystemEvent {
     SafetyLatchChanged {
         thermal_safety: String,
         lifecycle: LifecycleState,
+        ownership: OwnershipState,
         arbiter_epoch: u64,
     },
 }

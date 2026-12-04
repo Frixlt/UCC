@@ -16,12 +16,12 @@ pub mod privilege;
 pub mod version;
 
 pub use action::{
-    fan_profile_requires_manage_hardware, is_valid_pump_voltage_code,
+    check_json_depth, fan_profile_requires_manage_hardware, is_valid_pump_voltage_code,
     profile_requires_manage_hardware, profile_value_requires_manage_hardware,
-    validate_pump_voltage_code, ActionEnvelope, ActionError, ActionErrorCode, ActionId,
-    ActionOrigin, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
-    FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_ACTION_DEADLINE_MS, MAX_ACTION_JSON_DEPTH,
-    MAX_ACTION_REQUEST_BYTES, MAX_IDEMPOTENCY_KEY_LEN,
+    validate_fan_profile_pump_safety, validate_profile_pump_safety, validate_pump_voltage_code,
+    ActionEnvelope, ActionError, ActionErrorCode, ActionId, ActionOrigin, ActionOutcome,
+    ActionPayload, ActionRequest, CoreCommand, FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_ACTION_DEADLINE_MS,
+    MAX_ACTION_JSON_DEPTH, MAX_ACTION_REQUEST_BYTES, MAX_IDEMPOTENCY_KEY_LEN,
 };
 pub use capability::{
     CapabilityAvailability, CapabilityConstraints, CapabilityDescriptor, CapabilityDomain,
@@ -32,7 +32,8 @@ pub use dto::{
     GetCapabilitiesResponseDto, GetDiagnosticsResponseDto, InputEdge, SystemEvent,
 };
 pub use lease::{
-    LeaseHandle, LeasePriority, LeaseRequest, LeaseResource, LeaseScope, LeaseSpec, SessionIdentity,
+    LeaseHandle, LeasePriority, LeaseRequest, LeaseResource, LeaseScope, LeaseSpec,
+    SessionIdentity, MAX_LEASE_TTL_MS,
 };
 pub use privilege::{AuthContext, CallerPrincipal, PrivilegeLevel, TrustZone};
 pub use version::{ContractVersion, CONTRACT_VERSION};
@@ -174,5 +175,84 @@ mod tests {
             assert!(validate_pump_voltage_code(valid).is_ok());
         }
         assert!(validate_pump_voltage_code(5).is_err());
+    }
+
+    #[test]
+    fn contracts_hardening_v12_aliases_depth_deny_unknown_and_custom_constraints() {
+        // P0-1: fan profile aliases & nested objects require ManageHardware
+        assert!(fan_profile_requires_manage_hardware(
+            r#"{"pump":[{"temp":40,"speed":3}]}"#
+        ));
+        assert!(fan_profile_requires_manage_hardware(
+            r#"{"custom":{"tableWaterCoolerFan":[{"temp":40,"speed":0}]}}"#
+        ));
+        // P2-1: charging -1 sentinel & float speed 50.0 do NOT falsely escalate
+        assert!(!profile_requires_manage_hardware(
+            r#"{"chargeStartThreshold":-1,"fan":{"tableWaterCoolerFan":[{"temp":50,"speed":50.0}]}}"#
+        ));
+
+        // P0-2: V12 forbidden in profile_json & fan_profiles_json
+        let bad_profile = ActionRequest {
+            id: ActionId::new("core.profile.apply"),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::ApplyProfile {
+                profile_json: r#"{"fan":{"tablePump":[{"temp":50,"speed":4}]}}"#.to_string(),
+            }),
+            lease: None,
+        };
+        assert_eq!(
+            bad_profile.validate_pre_auth().unwrap_err().code,
+            ActionErrorCode::SafetyRejected
+        );
+
+        // P0-3: AcquireLease TempFanCurves with pump table requires ManageHardware
+        let lease_cmd = ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(1_000),
+            payload: serde_json::json!({"pump":[{"temp":40,"speed":3}]}),
+        });
+        assert_eq!(
+            lease_cmd.required_privilege(),
+            PrivilegeLevel::ManageHardware
+        );
+
+        // P1-1: deny_unknown_fields on CoreCommand / ActionPayload
+        let unknown_field = r#"{
+            "id":"core.profile.set_active",
+            "schema_version":{"major":1,"minor":1,"patch":0},
+            "payload":{"kind":"core","command":"set_active_profile","profile_id":"quiet","evil":1}
+        }"#;
+        assert!(ActionRequest::parse_pre_auth(unknown_field).is_err());
+
+        // P1-2: depth > 16 rejected pre-auth
+        let deep = format!("{}{}", "[".repeat(20), "]".repeat(20));
+        assert!(check_json_depth(&deep, MAX_ACTION_JSON_DEPTH).is_err());
+
+        // P0-Capability: Custom constraints with array & object containing "type" roundtrips
+        let c_arr = CapabilityConstraints::Custom {
+            value: serde_json::json!(["balanced", "turbo"]),
+        };
+        let c_obj = CapabilityConstraints::Custom {
+            value: serde_json::json!({"type": "curve", "points": 8}),
+        };
+        let j1 = serde_json::to_string(&c_arr).unwrap();
+        let j2 = serde_json::to_string(&c_obj).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CapabilityConstraints>(&j1).unwrap(),
+            c_arr
+        );
+        assert_eq!(
+            serde_json::from_str::<CapabilityConstraints>(&j2).unwrap(),
+            c_obj
+        );
+
+        // P0-LeasePriority & redaction
+        assert_eq!(LeasePriority::Plugin.weight(), 20);
+        assert_eq!(LeasePriority::HardwareKey.weight(), 80);
+        assert_eq!(LeasePriority::Safety.weight(), 255);
     }
 }

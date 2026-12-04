@@ -21,6 +21,74 @@ pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 /// Maximum client-specified `deadline_ms` (`1..=30_000 ms`, `M16 §2.1`).
 pub const MAX_ACTION_DEADLINE_MS: u64 = 30_000;
 
+/// Maximum number of entries in `CoreCommand::SetBatchStateMap` (`C06`).
+pub const MAX_BATCH_STATE_MAP_ENTRIES: usize = 256;
+
+/// Maximum byte length of identifier strings in `CoreCommand` (`C06`).
+pub const MAX_IDENTIFIER_LEN: usize = 256;
+
+/// Maximum safe pump speed level in water-cooler pump tables (codes > 3 map to V12).
+pub const MAX_SAFE_PUMP_TABLE_SPEED: i64 = 3;
+
+/// Single-pass bounded JSON depth scanner executed BEFORE `serde_json::from_str` (`M16 §2.1`, `C06`).
+pub fn check_json_depth(raw: &str, max_depth: usize) -> Result<(), ActionError> {
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for b in raw.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("JSON nesting depth exceeds maximum {max_depth}"),
+                    ));
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_value_depth(val: &Value, max_depth: usize, current: usize) -> Result<(), ActionError> {
+    if current > max_depth {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("JSON value nesting depth exceeds maximum {max_depth}"),
+        ));
+    }
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                check_value_depth(item, max_depth, current + 1)?;
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                check_value_depth(v, max_depth, current + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Forbidden manual water-cooler pump voltage code (`V12` is banned across all interfaces).
 pub const FORBIDDEN_PUMP_VOLTAGE_CODE: i32 = 1;
 
@@ -65,7 +133,7 @@ impl ActionId {
 
 /// Strongly typed built-in core commands handled by `ucc-daemon-core` (`M16 §2.1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CoreCommand {
     SetActiveProfile {
         profile_id: String,
@@ -179,7 +247,7 @@ pub enum CoreCommand {
 
 /// Wire wrapper around `CoreCommand` (`#[serde(tag = "kind")]`, `M16 §2.1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionPayload {
     Core(CoreCommand),
 }
@@ -257,6 +325,31 @@ impl ActionPayload {
                         PrivilegeLevel::Control
                     }
                 }
+                CoreCommand::AcquireLease {
+                    resource, payload, ..
+                } => match resource {
+                    LeaseResource::TempFanCurves => {
+                        if fan_profile_value_requires_manage_hardware(payload, 0) {
+                            PrivilegeLevel::ManageHardware
+                        } else {
+                            PrivilegeLevel::Control
+                        }
+                    }
+                    LeaseResource::TempProfile => {
+                        if payload
+                            .as_object()
+                            .is_some_and(|m| m.len() == 1 && m.contains_key("profile_id"))
+                        {
+                            PrivilegeLevel::Control
+                        } else if profile_value_requires_manage_hardware(payload) {
+                            PrivilegeLevel::ManageHardware
+                        } else {
+                            PrivilegeLevel::Control
+                        }
+                    }
+                    LeaseResource::PowerInhibit => PrivilegeLevel::Control,
+                    LeaseResource::Custom(_) => PrivilegeLevel::ManageHardware,
+                },
                 CoreCommand::SetNvidiaPowerOffset { .. }
                 | CoreCommand::SetMuxBootMode { .. }
                 | CoreCommand::SetChargeThresholds { .. }
@@ -288,7 +381,6 @@ impl ActionPayload {
                 | CoreCommand::SetWaterCoolerAutoControl { enabled: true }
                 | CoreCommand::EnableWaterCooler { .. }
                 | CoreCommand::SetSensorDataCollectionStatus { .. }
-                | CoreCommand::AcquireLease { .. }
                 | CoreCommand::ReleaseLease { .. }
                 | CoreCommand::RegisterPowerRequest { .. }
                 | CoreCommand::UnregisterPowerRequest { .. } => PrivilegeLevel::Control,
@@ -303,6 +395,320 @@ impl ActionPayload {
             self,
             Self::Core(CoreCommand::SetSensorDataCollectionStatus { .. })
         )
+    }
+
+    /// Structural pre-auth validation of `CoreCommand` fields (`M16 §2.1`, `C06`).
+    pub fn validate_pre_auth(&self) -> Result<(), ActionError> {
+        let Self::Core(cmd) = self;
+        match cmd {
+            CoreCommand::SetDisplayBrightness { percent }
+            | CoreCommand::SetWaterCoolerFanSpeed { percent } => {
+                if *percent > 100 {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("percent={percent} out of allowed range 0..=100"),
+                    ));
+                }
+            }
+            CoreCommand::SetChargeThresholds {
+                start_percent,
+                end_percent,
+            } => {
+                if !(20..=95).contains(start_percent)
+                    || !(20..=100).contains(end_percent)
+                    || start_percent >= end_percent
+                {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!(
+                            "invalid charge thresholds: start={start_percent} (20..=95), end={end_percent} (20..=100), start < end required"
+                        ),
+                    ));
+                }
+            }
+            CoreCommand::SetModeButtonAction { action } => {
+                if !ucc_core::VALID_MODE_BUTTON_ACTIONS.contains(&action.as_str()) {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("invalid mode button action `{action}`"),
+                    ));
+                }
+            }
+            CoreCommand::SetBatchStateMap { entries } => {
+                if entries.len() > MAX_BATCH_STATE_MAP_ENTRIES {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!(
+                            "SetBatchStateMap entries {} exceeds max {MAX_BATCH_STATE_MAP_ENTRIES}",
+                            entries.len()
+                        ),
+                    ));
+                }
+            }
+            CoreCommand::ApplyProfile { profile_json }
+            | CoreCommand::AddCustomProfile { profile_json }
+            | CoreCommand::SaveCustomProfile { profile_json }
+            | CoreCommand::UpdateCustomProfile { profile_json } => {
+                validate_nested_json_str(profile_json, "profile_json")?;
+            }
+            CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
+                validate_nested_json_str(fan_profiles_json, "fan_profiles_json")?;
+            }
+            CoreCommand::SetPowerDeviceSettings { settings_json }
+            | CoreCommand::SetLightbarSettings { settings_json } => {
+                validate_nested_json_str(settings_json, "settings_json")?;
+            }
+            CoreCommand::SetKeyboardBacklightStates { states_json } => {
+                validate_nested_json_str(states_json, "states_json")?;
+            }
+            CoreCommand::AcquireLease {
+                resource,
+                ttl_ms,
+                payload,
+                ..
+            } => {
+                if let Some(ttl) = ttl_ms {
+                    if *ttl == 0 || *ttl > crate::lease::MAX_LEASE_TTL_MS {
+                        return Err(ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            format!(
+                                "AcquireLease ttl_ms={ttl} out of range 1..={}",
+                                crate::lease::MAX_LEASE_TTL_MS
+                            ),
+                        ));
+                    }
+                }
+                if let LeaseResource::Custom(name) = resource {
+                    if name.is_empty() || name.len() > MAX_IDENTIFIER_LEN {
+                        return Err(ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            "custom lease resource name must be 1..=256 bytes",
+                        ));
+                    }
+                }
+                check_value_depth(payload, MAX_ACTION_JSON_DEPTH, 1)?;
+            }
+            CoreCommand::RegisterPowerRequest { app_id, ttl_ms, .. } => {
+                if app_id.is_empty() || app_id.len() > MAX_IDENTIFIER_LEN {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "app_id must be 1..=256 bytes",
+                    ));
+                }
+                if let Some(ttl) = ttl_ms {
+                    if *ttl == 0 || *ttl > crate::lease::MAX_LEASE_TTL_MS {
+                        return Err(ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            format!(
+                                "RegisterPowerRequest ttl_ms={ttl} out of range 1..={}",
+                                crate::lease::MAX_LEASE_TTL_MS
+                            ),
+                        ));
+                    }
+                }
+            }
+            CoreCommand::SetActiveProfile { profile_id }
+            | CoreCommand::DeleteCustomProfile { profile_id }
+                if profile_id.is_empty() || profile_id.len() > MAX_IDENTIFIER_LEN =>
+            {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "profile_id must be 1..=256 bytes",
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Hardware safety validation (enforces PumpVoltage::V12 ban across all profile/fan/lease payloads).
+    pub fn validate_safety(&self) -> Result<(), ActionError> {
+        let Self::Core(cmd) = self;
+        match cmd {
+            CoreCommand::SetWaterCoolerPumpVoltage { voltage_code } => {
+                validate_pump_voltage_code(*voltage_code).map_err(|msg| {
+                    ActionError::non_retryable(ActionErrorCode::SafetyRejected, msg)
+                })?;
+            }
+            CoreCommand::ApplyProfile { profile_json }
+            | CoreCommand::AddCustomProfile { profile_json }
+            | CoreCommand::SaveCustomProfile { profile_json }
+            | CoreCommand::UpdateCustomProfile { profile_json } => {
+                let val: Value = serde_json::from_str(profile_json).map_err(|e| {
+                    ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("invalid profile_json: {e}"),
+                    )
+                })?;
+                validate_profile_pump_safety(&val)?;
+            }
+            CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
+                let val: Value = serde_json::from_str(fan_profiles_json).map_err(|e| {
+                    ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("invalid fan_profiles_json: {e}"),
+                    )
+                })?;
+                validate_fan_profile_pump_safety(&val, 0)?;
+            }
+            CoreCommand::AcquireLease {
+                resource: LeaseResource::TempFanCurves,
+                payload,
+                ..
+            } => {
+                validate_fan_profile_pump_safety(payload, 0)?;
+            }
+            CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                payload,
+                ..
+            } if payload.get("fan").is_some() => {
+                validate_profile_pump_safety(payload)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn validate_nested_json_str(raw: &str, field: &str) -> Result<(), ActionError> {
+    if raw.len() > MAX_ACTION_REQUEST_BYTES {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("{field} exceeds maximum {MAX_ACTION_REQUEST_BYTES} bytes"),
+        ));
+    }
+    check_json_depth(raw, MAX_ACTION_JSON_DEPTH)?;
+    serde_json::from_str::<Value>(raw).map_err(|e| {
+        ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("invalid JSON in {field}: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
+fn validate_pump_table_safety(v: &Value) -> Result<(), ActionError> {
+    match v {
+        Value::Null => Ok(()),
+        Value::Array(arr) => {
+            for entry in arr {
+                let Some(obj) = entry.as_object() else {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::SafetyRejected,
+                        "pump curve entry must be a JSON object",
+                    ));
+                };
+                if let Some(speed_val) = obj.get("speed") {
+                    let speed_ok = match speed_val {
+                        Value::Number(n) => {
+                            if let Some(i) = n.as_i64() {
+                                (0..=MAX_SAFE_PUMP_TABLE_SPEED).contains(&i)
+                            } else if let Some(f) = n.as_f64() {
+                                f.is_finite()
+                                    && (0.0..=(MAX_SAFE_PUMP_TABLE_SPEED as f64)).contains(&f)
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !speed_ok {
+                        return Err(ActionError::non_retryable(
+                            ActionErrorCode::SafetyRejected,
+                            "pump curve speed > 3 (V12) or non-numeric speed is forbidden",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(ActionError::non_retryable(
+            ActionErrorCode::SafetyRejected,
+            "pump curve must be a JSON array",
+        )),
+    }
+}
+
+fn validate_manual_pump_voltage_field(v: &Value) -> Result<(), ActionError> {
+    match v {
+        Value::Null => Ok(()),
+        Value::Number(n) => {
+            let Some(code) = n.as_i64() else {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::SafetyRejected,
+                    "manualPumpVoltage must be an integer code",
+                ));
+            };
+            if code == -1 {
+                return Ok(());
+            }
+            let code_i32 = i32::try_from(code).map_err(|_| {
+                ActionError::non_retryable(
+                    ActionErrorCode::SafetyRejected,
+                    "manualPumpVoltage out of range",
+                )
+            })?;
+            validate_pump_voltage_code(code_i32)
+                .map_err(|msg| ActionError::non_retryable(ActionErrorCode::SafetyRejected, msg))
+        }
+        _ => Err(ActionError::non_retryable(
+            ActionErrorCode::SafetyRejected,
+            "manualPumpVoltage must be an integer or null",
+        )),
+    }
+}
+
+/// Validates that a profile JSON object does not request forbidden PumpVoltage::V12.
+pub fn validate_profile_pump_safety(val: &Value) -> Result<(), ActionError> {
+    let Some(fan) = val.get("fan").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if let Some(mv) = fan.get("manualPumpVoltage") {
+        validate_manual_pump_voltage_field(mv)?;
+    }
+    for key in ["tablePump", "pump"] {
+        if let Some(tbl) = fan.get(key) {
+            validate_pump_table_safety(tbl)?;
+        }
+    }
+    Ok(())
+}
+
+/// Recursively validates fan profile JSON (including nested maps & aliases) against V12.
+pub fn validate_fan_profile_pump_safety(val: &Value, depth: usize) -> Result<(), ActionError> {
+    if depth > MAX_ACTION_JSON_DEPTH {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("fan profile JSON nesting exceeds {MAX_ACTION_JSON_DEPTH}"),
+        ));
+    }
+    match val {
+        Value::Object(obj) => {
+            if let Some(mv) = obj.get("manualPumpVoltage") {
+                validate_manual_pump_voltage_field(mv)?;
+            }
+            for key in ["tablePump", "pump"] {
+                if let Some(tbl) = obj.get(key) {
+                    validate_pump_table_safety(tbl)?;
+                }
+            }
+            for (k, v) in obj {
+                if !matches!(k.as_str(), "tablePump" | "pump" | "manualPumpVoltage")
+                    && (v.is_object() || v.is_array())
+                {
+                    validate_fan_profile_pump_safety(v, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                validate_fan_profile_pump_safety(item, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -381,7 +787,38 @@ impl ActionRequest {
             ));
         }
 
+        if let Some(ref lease) = self.lease {
+            lease
+                .validate()
+                .map_err(|msg| ActionError::non_retryable(ActionErrorCode::ValidationError, msg))?;
+        }
+
+        self.payload.validate_pre_auth()?;
+        self.payload.validate_safety()?;
+
         Ok(())
+    }
+
+    /// Bounded pre-auth JSON parser (`<= MAX_ACTION_REQUEST_BYTES`, `depth <= MAX_ACTION_JSON_DEPTH`).
+    pub fn parse_pre_auth(raw: &str) -> Result<Self, ActionError> {
+        if raw.len() > MAX_ACTION_REQUEST_BYTES {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                format!(
+                    "ActionRequest payload size {} exceeds maximum {MAX_ACTION_REQUEST_BYTES}",
+                    raw.len()
+                ),
+            ));
+        }
+        check_json_depth(raw, MAX_ACTION_JSON_DEPTH)?;
+        let req: Self = serde_json::from_str(raw).map_err(|e| {
+            ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                format!("malformed ActionRequest JSON: {e}"),
+            )
+        })?;
+        req.validate_pre_auth()?;
+        Ok(req)
     }
 }
 
@@ -473,6 +910,7 @@ fn has_active_charging_value(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::String(s) => !s.trim().is_empty(),
+        Value::Number(n) => n.as_i64() != Some(-1),
         _ => true,
     }
 }
@@ -492,8 +930,20 @@ fn wc_fan_table_has_zero_speed(v: &Value) -> bool {
             entry
                 .as_object()
                 .and_then(|obj| obj.get("speed"))
-                .and_then(Value::as_i64)
-                .is_none_or(|speed| speed <= 0)
+                .is_none_or(|speed| match speed {
+                    Value::Number(n) => {
+                        if let Some(i) = n.as_i64() {
+                            i <= 0
+                        } else if let Some(u) = n.as_u64() {
+                            u == 0
+                        } else if let Some(f) = n.as_f64() {
+                            !f.is_finite() || f <= 0.0
+                        } else {
+                            true
+                        }
+                    }
+                    _ => true,
+                })
         }),
         _ => true,
     }
@@ -626,7 +1076,9 @@ pub fn profile_value_requires_manage_hardware(val: &Value) -> bool {
 /// Fail-closed check whether a raw JSON profile string requires `ManageHardware`.
 #[must_use]
 pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
-    if profile_json.len() > MAX_ACTION_REQUEST_BYTES {
+    if profile_json.len() > MAX_ACTION_REQUEST_BYTES
+        || check_json_depth(profile_json, MAX_ACTION_JSON_DEPTH).is_err()
+    {
         return true;
     }
     let Ok(val) = serde_json::from_str::<Value>(profile_json) else {
@@ -635,33 +1087,66 @@ pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
     profile_value_requires_manage_hardware(&val)
 }
 
+/// Recursive fail-closed check on a parsed fan profile JSON value (handles aliases & nested maps).
+#[must_use]
+pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> bool {
+    if depth > MAX_ACTION_JSON_DEPTH {
+        return true;
+    }
+    match val {
+        Value::Object(obj) => {
+            let has_pump = ["tablePump", "pump"]
+                .iter()
+                .any(|k| obj.get(*k).is_some_and(wc_pump_table_non_empty));
+            let wc_fan_val = obj
+                .get("tableWaterCoolerFan")
+                .or_else(|| obj.get("waterCoolerFan"));
+            let has_zero_wc = wc_fan_val.is_some_and(wc_fan_table_has_zero_speed)
+                || (fan_table_is_absent_or_empty(wc_fan_val)
+                    && ["tableCPU", "cpu", "tableGPU", "gpu"]
+                        .iter()
+                        .any(|k| obj.get(*k).is_some_and(wc_fan_table_has_zero_speed)));
+            let has_manual_pump = obj.get("manualPumpVoltage").is_some_and(|v| match v {
+                Value::Null => false,
+                Value::Number(n) => n.as_i64().is_none_or(|c| c != -1),
+                _ => true,
+            });
+            if has_pump || has_zero_wc || has_manual_pump {
+                return true;
+            }
+            obj.iter().any(|(k, v)| {
+                !matches!(
+                    k.as_str(),
+                    "tablePump"
+                        | "pump"
+                        | "tableWaterCoolerFan"
+                        | "waterCoolerFan"
+                        | "tableCPU"
+                        | "cpu"
+                        | "tableGPU"
+                        | "gpu"
+                        | "manualPumpVoltage"
+                ) && matches!(v, Value::Object(_) | Value::Array(_))
+                    && fan_profile_value_requires_manage_hardware(v, depth + 1)
+            })
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .any(|item| fan_profile_value_requires_manage_hardware(item, depth + 1)),
+        _ => true,
+    }
+}
+
 /// Fail-closed check whether a raw JSON fan profile payload requires `ManageHardware`.
 #[must_use]
 pub fn fan_profile_requires_manage_hardware(fan_json: &str) -> bool {
-    if fan_json.len() > MAX_ACTION_REQUEST_BYTES {
+    if fan_json.len() > MAX_ACTION_REQUEST_BYTES
+        || check_json_depth(fan_json, MAX_ACTION_JSON_DEPTH).is_err()
+    {
         return true;
     }
     let Ok(val) = serde_json::from_str::<Value>(fan_json) else {
         return true;
     };
-    let check_obj = |obj: &serde_json::Map<String, Value>| -> bool {
-        obj.get("tablePump").is_some_and(wc_pump_table_non_empty)
-            || obj
-                .get("tableWaterCoolerFan")
-                .is_some_and(wc_fan_table_has_zero_speed)
-            || obj.get("tableCPU").is_some_and(wc_fan_table_has_zero_speed)
-            || obj.get("tableGPU").is_some_and(wc_fan_table_has_zero_speed)
-            || obj.get("manualPumpVoltage").is_some_and(|v| match v {
-                Value::Null => false,
-                Value::Number(n) => n.as_i64().is_none_or(|c| c != -1),
-                _ => true,
-            })
-    };
-    match &val {
-        Value::Object(obj) => check_obj(obj),
-        Value::Array(arr) => arr
-            .iter()
-            .any(|item| item.as_object().is_none_or(check_obj)),
-        _ => true,
-    }
+    fan_profile_value_requires_manage_hardware(&val, 0)
 }

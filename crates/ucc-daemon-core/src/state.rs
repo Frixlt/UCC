@@ -1,34 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Lock-free `StateStore` (`ArcSwap<StateSnapshot>`) with separated `Desired` / `Applied` /
-//! `Observed` slices, domain revisions, 5 freshness metrics, and Read-Your-Writes (`M16.STATE`, `ADR-08`, `C05`).
+//! Lock-free `StateStore` (`ArcSwap<StateSnapshot>`) with strict `Desired` / `Applied` / `Observed`
+//! separation, domain revisions, 5 freshness metrics, atomic CAS, and Read-Your-Writes (`M16.STATE`, `C05`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, Guard};
 use serde::{Deserialize, Serialize};
 use ucc_contracts::{DiagnosticsFreshnessDto, LifecycleState, OwnershipState};
 
-/// Wrapper around an observed hardware value with provenance and local monotonic timestamp (`M16 §1.3`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Explicit observation provenance wrapper (`M16 §1.3`, `C05`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Observation<T> {
     Verified {
         value: T,
         measured_at_ns: u64,
-        source: String,
+        source: Cow<'static, str>,
         resource_rev: u64,
     },
-    Estimated {
+    UnverifiedWriteThrough {
         value: T,
-        measured_at_ns: u64,
-        source: String,
+        written_at_ns: u64,
+        source: Cow<'static, str>,
         resource_rev: u64,
     },
     Stale {
-        value: T,
-        measured_at_ns: u64,
-        source: String,
+        last_value: T,
+        last_at_ns: u64,
+        source: Cow<'static, str>,
         resource_rev: u64,
     },
     #[default]
@@ -38,17 +39,33 @@ pub enum Observation<T> {
 }
 
 impl<T> Observation<T> {
-    /// Constructs a `Verified` observation.
+    /// Creates a `Verified` observation without heap allocation for static sources.
     #[must_use]
     pub fn verified(
         value: T,
         measured_at_ns: u64,
-        source: impl Into<String>,
+        source: impl Into<Cow<'static, str>>,
         resource_rev: u64,
     ) -> Self {
         Self::Verified {
             value,
             measured_at_ns,
+            source: source.into(),
+            resource_rev,
+        }
+    }
+
+    /// Creates an `UnverifiedWriteThrough` observation.
+    #[must_use]
+    pub fn write_through(
+        value: T,
+        written_at_ns: u64,
+        source: impl Into<Cow<'static, str>>,
+        resource_rev: u64,
+    ) -> Self {
+        Self::UnverifiedWriteThrough {
+            value,
+            written_at_ns,
             source: source.into(),
             resource_rev,
         }
@@ -60,43 +77,60 @@ impl<T> Observation<T> {
         matches!(self, Self::Verified { .. })
     }
 
-    /// Returns the observed value if `Verified`, `Estimated`, or `Stale`.
+    /// Returns the carried value when present (`Verified`, `UnverifiedWriteThrough`, or `Stale`).
     #[must_use]
     pub fn value(&self) -> Option<&T> {
         match self {
             Self::Verified { value, .. }
-            | Self::Estimated { value, .. }
-            | Self::Stale { value, .. } => Some(value),
+            | Self::UnverifiedWriteThrough { value, .. }
+            | Self::Stale {
+                last_value: value, ..
+            } => Some(value),
             Self::Unknown | Self::Unsupported | Self::Unavailable => None,
         }
     }
 
-    /// Returns the `resource_rev` if present.
+    /// Returns the timestamp (`measured_at_ns` / `written_at_ns` / `last_at_ns`) when present.
+    #[must_use]
+    pub const fn timestamp_ns(&self) -> Option<u64> {
+        match self {
+            Self::Verified { measured_at_ns, .. } => Some(*measured_at_ns),
+            Self::UnverifiedWriteThrough { written_at_ns, .. } => Some(*written_at_ns),
+            Self::Stale { last_at_ns, .. } => Some(*last_at_ns),
+            Self::Unknown | Self::Unsupported | Self::Unavailable => None,
+        }
+    }
+
+    /// Returns the resource revision associated with this observation, if any.
     #[must_use]
     pub const fn resource_rev(&self) -> Option<u64> {
         match self {
             Self::Verified { resource_rev, .. }
-            | Self::Estimated { resource_rev, .. }
+            | Self::UnverifiedWriteThrough { resource_rev, .. }
             | Self::Stale { resource_rev, .. } => Some(*resource_rev),
             Self::Unknown | Self::Unsupported | Self::Unavailable => None,
         }
     }
 }
 
-/// Five separated freshness/validity timestamps (`M16 §1.3`).
-///
-/// Only `last_valid_temperature_ns` (valid `1..=150 °C` reading) resets the sensor watchdog.
+/// 5 mandatory freshness metrics separated by semantic role (`M16 §1.3`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FreshnessMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_tick_attempt_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_valid_temperature_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_successful_write_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_verified_readback_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_device_contact_ns: Option<u64>,
 }
 
 impl FreshnessMetrics {
-    /// Converts to wire DTO for `GetDiagnosticsJSON`.
+    /// Converts internal freshness metrics into the wire DTO.
     #[must_use]
     pub const fn to_dto(self) -> DiagnosticsFreshnessDto {
         DiagnosticsFreshnessDto {
@@ -107,20 +141,50 @@ impl FreshnessMetrics {
             last_device_contact_ns: self.last_device_contact_ns,
         }
     }
+
+    /// Enforces monotonic non-decreasing timestamps against `prev` (protects against out-of-order P4).
+    pub fn clamp_monotonic_against(&mut self, prev: &Self) {
+        fn merge_max(dst: &mut Option<u64>, old: Option<u64>) {
+            *dst = match (*dst, old) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+        }
+        merge_max(&mut self.last_tick_attempt_ns, prev.last_tick_attempt_ns);
+        merge_max(
+            &mut self.last_valid_temperature_ns,
+            prev.last_valid_temperature_ns,
+        );
+        merge_max(
+            &mut self.last_successful_write_ns,
+            prev.last_successful_write_ns,
+        );
+        merge_max(
+            &mut self.last_verified_readback_ns,
+            prev.last_verified_readback_ns,
+        );
+        merge_max(
+            &mut self.last_device_contact_ns,
+            prev.last_device_contact_ns,
+        );
+    }
 }
 
-/// Overall convergence state between `Desired` and `Applied`/`Observed`.
+/// Convergence status of `Desired` vs `Applied` (`M16 §1.3`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionStatus {
-    #[default]
     Converged,
     InProgress,
     PartialDegraded,
+    #[default]
     Unknown,
 }
 
 impl TransitionStatus {
+    /// Stable lowercase string representation for diagnostics DTO.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -132,7 +196,7 @@ impl TransitionStatus {
     }
 }
 
-/// Per-domain hardware health status (`M16 §1.4`).
+/// Physical domain health status (`M16 §1.3`, `§4.2`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareHealth {
@@ -146,6 +210,7 @@ pub enum HardwareHealth {
 }
 
 impl HardwareHealth {
+    /// Stable lowercase string representation for diagnostics DTO.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -159,7 +224,7 @@ impl HardwareHealth {
     }
 }
 
-/// Orthogonal thermal safety state (`M16 §1.4`).
+/// Thermal safety supervisor state (`M16 §1.4`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThermalSafetyState {
@@ -171,6 +236,7 @@ pub enum ThermalSafetyState {
 }
 
 impl ThermalSafetyState {
+    /// Stable lowercase string representation for diagnostics DTO.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -182,8 +248,9 @@ impl ThermalSafetyState {
     }
 }
 
-/// Per-domain revisions tracked inside `DesiredState` (`M16 §1.3`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Monotonic per-domain resource revisions (`M16 §1.3`, `C05`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DomainRevisions {
     pub profile_gen: u64,
     pub cooling_gen: u64,
@@ -195,8 +262,9 @@ pub struct DomainRevisions {
     pub gpu_ctgp_gen: u64,
 }
 
-/// User preferences, active profile, and interactive P2 overlays (`M16 §1.3`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Desired logical daemon configuration & active overlays (`M16 §1.3`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DesiredState {
     pub active_profile_id: String,
     pub active_keyboard_profile_id: String,
@@ -208,24 +276,23 @@ pub struct DesiredState {
     pub display_brightness_overlay: Option<u8>,
     pub webcam_overlay: Option<bool>,
     pub fn_lock_overlay: Option<bool>,
-    pub nvidia_power_offset_overlay: Option<i32>,
-    pub charge_thresholds_overlay: Option<(u8, u8)>,
-    pub state_map: BTreeMap<String, String>,
     pub revisions: DomainRevisions,
 }
 
-/// Per-domain applied commit status (`M16 §1.3`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-domain apply outcome recorded in `AppliedState`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppliedDomainStatus {
     #[default]
+    Unapplied,
     Applied,
     PartialRetry,
     Failed,
 }
 
-/// Committed hardware state published by `ProfileTxEngine` and `HardwareArbiter`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Last committed hardware application state (`M16 §1.3`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppliedState {
     pub committed_gen: u64,
     pub committed_at_ns: u64,
@@ -241,8 +308,9 @@ pub struct AppliedState {
     pub durability_unknown: bool,
 }
 
-/// Live EC snapshot fields cached in `ObservedState` via Startup Priming, Write-Through, and P4.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Live EC-backed hardware readback snapshot (read lock-free from `StateStore`, 0 inline EC I/O).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EcLiveSnapshot {
     pub pl1_w: Observation<u32>,
     pub pl2_w: Observation<u32>,
@@ -260,6 +328,7 @@ pub struct EcLiveSnapshot {
 
 /// Observed physical hardware & sensor readings (`M16 §1.3`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ObservedState {
     pub cpu_temp_c: Observation<f64>,
     pub gpu_temp_c: Observation<f64>,
@@ -281,6 +350,17 @@ pub struct ObservedState {
 
 impl Default for ObservedState {
     fn default() -> Self {
+        let mut domain_health = BTreeMap::new();
+        for domain in [
+            "ec",
+            "sysfs_cpu",
+            "sysfs_device",
+            "nvml",
+            "hid_lighting",
+            "ble_cooler",
+        ] {
+            domain_health.insert(domain.to_string(), HardwareHealth::Unknown);
+        }
         Self {
             cpu_temp_c: Observation::default(),
             gpu_temp_c: Observation::default(),
@@ -293,7 +373,7 @@ impl Default for ObservedState {
             water_cooler_connected: false,
             fan_control_enabled: false,
             freshness: FreshnessMetrics::default(),
-            domain_health: BTreeMap::new(),
+            domain_health,
             thermal_safety: ThermalSafetyState::default(),
             lifecycle: LifecycleState::Starting,
             ownership: OwnershipState::Free,
@@ -339,34 +419,17 @@ pub struct StateSnapshot {
 
 impl Default for StateSnapshot {
     fn default() -> Self {
-        let mut observed = ObservedState {
-            lifecycle: LifecycleState::Starting,
-            ownership: OwnershipState::Free,
-            ..ObservedState::default()
-        };
-        for domain in [
-            "ec",
-            "sysfs_cpu",
-            "sysfs_device",
-            "nvml",
-            "hid_lighting",
-            "ble_cooler",
-        ] {
-            observed
-                .domain_health
-                .insert(domain.to_string(), HardwareHealth::Unknown);
-        }
         Self {
             published_revision: 0,
             desired: Arc::new(DesiredState::default()),
             applied: Arc::new(AppliedState::default()),
-            observed: Arc::new(observed),
-            transition_status: TransitionStatus::Converged,
+            observed: Arc::new(ObservedState::default()),
+            transition_status: TransitionStatus::default(),
         }
     }
 }
 
-/// Mutable working view inside `StateStore::commit_transition`.
+/// Mutable view passed to `StateStore::commit_transition` for atomic Read-Your-Writes.
 pub struct StateTransition<'a> {
     pub desired: &'a mut DesiredState,
     pub applied: &'a mut AppliedState,
@@ -374,18 +437,18 @@ pub struct StateTransition<'a> {
     pub transition_status: &'a mut TransitionStatus,
 }
 
-/// Result of a P4 telemetry `patch_observed` call.
+/// Outcome of a P4 telemetry observation patch (`M16 §1.3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelemetryPatchOutcome {
     /// Both sensor and managed readback fields were published.
     PublishedFull { published_revision: u64 },
-    /// Sample started before a newer `AppliedState` commit; only orthogonal sensors were updated.
+    /// Sample started before or at the latest managed commit; only pure sensors were published.
     PublishedSensorsOnly { published_revision: u64 },
-    /// Sample was cancelled mid-poll and discarded completely.
+    /// Sample was cancelled (e.g., by P0 fencing or epoch mismatch) and discarded without publishing.
     DiscardedCancelled,
 }
 
-/// Lock-free snapshot publisher backed by `ArcSwap<StateSnapshot>` (`M16.STATE`, `ADR-08`).
+/// Lock-free readable, serialized-writer daemon state store (`M16.STATE`).
 pub struct StateStore {
     inner: ArcSwap<StateSnapshot>,
     writer_lock: Mutex<()>,
@@ -407,14 +470,20 @@ impl StateStore {
         }
     }
 
-    /// O(1) lock-free read of the latest immutable `StateSnapshot`.
+    /// Lock-free zero-refcount guard to the latest `StateSnapshot` (0 I/O, 0 mutexes).
+    #[must_use]
+    pub fn load(&self) -> Guard<Arc<StateSnapshot>> {
+        self.inner.load()
+    }
+
+    /// Lock-free owned `Arc` snapshot of the latest `StateSnapshot` (0 I/O, 0 mutexes).
     #[must_use]
     pub fn snapshot(&self) -> Arc<StateSnapshot> {
         self.inner.load_full()
     }
 
-    /// Atomically mutates `Desired`, `Applied`, `Observed`, and `TransitionStatus` in a single
-    /// snapshot publication, returning `(published_revision, snapshot)` for Read-Your-Writes (`C05`).
+    /// Atomically updates `Desired`, `Applied`, `Observed`, and `TransitionStatus` under
+    /// `writer_lock` and publishes the new `Arc<StateSnapshot>` before returning (Read-Your-Writes).
     pub fn commit_transition<F>(&self, mutate: F) -> (u64, Arc<StateSnapshot>)
     where
         F: FnOnce(&mut StateTransition<'_>),
@@ -434,7 +503,14 @@ impl StateStore {
         };
         mutate(&mut tx);
 
-        let next_rev = current.published_revision.saturating_add(1);
+        observed
+            .freshness
+            .clamp_monotonic_against(&current.observed.freshness);
+
+        let next_rev = current
+            .published_revision
+            .checked_add(1)
+            .expect("StateStore published_revision overflow");
         let next = Arc::new(StateSnapshot {
             published_revision: next_rev,
             desired: Arc::new(desired),
@@ -446,13 +522,57 @@ impl StateStore {
         (next_rev, next)
     }
 
-    /// Publishes a P4 background telemetry sample while protecting write-through managed fields
-    /// from stale-read overwrites (`M16 §1.3`, `C05`).
-    ///
-    /// If `cancelled` is `true`, the partial sample is discarded without updating `ObservedState`.
-    /// If `sample_started_at_ns < current.applied.committed_at_ns` or
-    /// `sampled_committed_gen < current.applied.committed_gen`, only `patch_sensors` runs and
-    /// `patch_managed` is skipped so a stale P4 poll cannot clobber a newer P1/P2 write-through.
+    /// Atomically checks `expected_revision` (CAS) under `writer_lock` and commits `mutate`
+    /// only if the current `published_revision` matches. Returns `Err(actual_rev)` on mismatch.
+    pub fn try_commit_transition<F>(
+        &self,
+        expected_revision: Option<u64>,
+        mutate: F,
+    ) -> Result<(u64, Arc<StateSnapshot>), u64>
+    where
+        F: FnOnce(&mut StateTransition<'_>),
+    {
+        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.inner.load_full();
+        if let Some(expected) = expected_revision {
+            if current.published_revision != expected {
+                return Err(current.published_revision);
+            }
+        }
+        let mut desired = (*current.desired).clone();
+        let mut applied = (*current.applied).clone();
+        let mut observed = (*current.observed).clone();
+        let mut transition_status = current.transition_status;
+
+        let mut tx = StateTransition {
+            desired: &mut desired,
+            applied: &mut applied,
+            observed: &mut observed,
+            transition_status: &mut transition_status,
+        };
+        mutate(&mut tx);
+
+        observed
+            .freshness
+            .clamp_monotonic_against(&current.observed.freshness);
+
+        let next_rev = current
+            .published_revision
+            .checked_add(1)
+            .expect("StateStore published_revision overflow");
+        let next = Arc::new(StateSnapshot {
+            published_revision: next_rev,
+            desired: Arc::new(desired),
+            applied: Arc::new(applied),
+            observed: Arc::new(observed),
+            transition_status,
+        });
+        self.inner.store(Arc::clone(&next));
+        Ok((next_rev, next))
+    }
+
+    /// Publishes a P4 telemetry observation while protecting newer P1/P2 write-through managed
+    /// fields from being overwritten by stale in-flight P4 polls (`M16 §1.3`, `C05`).
     pub fn patch_observed<FS, FM>(
         &self,
         sample_started_at_ns: u64,
@@ -473,14 +593,25 @@ impl StateStore {
         let mut observed = (*current.observed).clone();
 
         patch_sensors(&mut observed);
+        observed
+            .freshness
+            .clamp_monotonic_against(&current.observed.freshness);
 
-        let is_stale_against_commit = sample_started_at_ns < current.applied.committed_at_ns
+        let is_stale_against_commit = (current.applied.committed_at_ns > 0
+            && sample_started_at_ns <= current.applied.committed_at_ns)
             || sampled_committed_gen < current.applied.committed_gen;
+
         if !is_stale_against_commit {
             patch_managed(&mut observed);
+            observed
+                .freshness
+                .clamp_monotonic_against(&current.observed.freshness);
         }
 
-        let next_rev = current.published_revision.saturating_add(1);
+        let next_rev = current
+            .published_revision
+            .checked_add(1)
+            .expect("StateStore published_revision overflow");
         let next = Arc::new(StateSnapshot {
             published_revision: next_rev,
             desired: Arc::clone(&current.desired),

@@ -1,20 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unified `LeaseManager` (`SessionBound` + `ExplicitOrProfileBound`, quotas, server-assigned
-//! priorities, and monotonic `SessionIdentity` revocation; `M16.LEASES`, `ADR-11`, `C02`, `C06`).
+//! Unified `LeaseManager` (`SessionBound` + `ExplicitOrProfileBound`, server-assigned priorities,
+//! per-principal & global quotas + Core reserved slots, TTL expiry, and monotonic `SessionIdentity`
+//! revocation) (`M16.LEASES`, `ADR-11`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
 use thiserror::Error;
 use ucc_contracts::{
-    LeaseHandle, LeasePriority, LeaseRequest, LeaseResource, LeaseScope, SessionIdentity,
+    AuthContext, LeaseHandle, LeasePriority, LeaseRequest, LeaseResource, LeaseScope,
+    SessionIdentity, TrustZone, MAX_LEASE_TTL_MS,
 };
 
-/// Quota limits enforced by `LeaseManager`.
+/// Upper bound on retained revoked session tombstones to prevent unbounded RSS growth.
+const MAX_REVOKED_SESSIONS: usize = 4096;
+
+/// Configurable quota limits enforced by `LeaseManager` (`M16 §4.4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseQuotas {
+    /// Maximum active non-core leases across all principals.
     pub max_total_leases: usize,
+    /// Maximum active leases per `CallerPrincipal::quota_key`.
     pub max_leases_per_principal: usize,
+    /// Dedicated reserved slots for `Zone1Core` (`Safety` / `HardwareKey`) immune to user DoS.
+    pub core_reserved_slots: usize,
+    /// Maximum allowed TTL in milliseconds (`<= MAX_LEASE_TTL_MS` = 24 h).
     pub max_ttl_ms: u64,
 }
 
@@ -23,44 +33,52 @@ impl Default for LeaseQuotas {
         Self {
             max_total_leases: 64,
             max_leases_per_principal: 8,
-            max_ttl_ms: 86_400_000, // 24 hours
+            core_reserved_slots: 8,
+            max_ttl_ms: MAX_LEASE_TTL_MS,
         }
     }
 }
 
-/// Errors returned by `LeaseManager`.
+/// Errors returned by `LeaseManager` operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LeaseError {
     #[error("SessionBound lease requires a verified SessionIdentity")]
     MissingSessionIdentity,
-    #[error("session `{connection_id}` generation {generation} has already been revoked")]
+    #[error("session principal `{session_principal}` does not match caller `{caller_principal}`")]
+    SessionPrincipalMismatch {
+        session_principal: String,
+        caller_principal: String,
+    },
+    #[error("session `{connection_id}` generation {generation} was already revoked (revoked_gen={revoked_gen})")]
     SessionRevoked {
         connection_id: String,
         generation: u64,
+        revoked_gen: u64,
     },
-    #[error("lease TTL {ttl_ms} ms exceeds maximum {max_ttl_ms} ms or is zero")]
+    #[error("invalid lease TTL {ttl_ms} ms (must be 1..={max_ttl_ms})")]
     InvalidTtl { ttl_ms: u64, max_ttl_ms: u64 },
-    #[error("global lease quota exceeded (max {max})")]
+    #[error("global lease quota exceeded (max={max})")]
     GlobalQuotaExceeded { max: usize },
-    #[error("per-principal lease quota exceeded for `{principal}` (max {max})")]
+    #[error("per-principal lease quota exceeded for `{principal}` (max={max})")]
     PrincipalQuotaExceeded { principal: String, max: usize },
     #[error("lease {lease_id} not found")]
     NotFound { lease_id: u64 },
-    #[error("caller `{caller}` does not own lease {lease_id}")]
+    #[error("principal `{caller}` is not authorized to release lease {lease_id}")]
     NotOwner { caller: String, lease_id: u64 },
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct LeaseState {
     next_lease_id: u64,
+    next_seq: u64,
     generation: u64,
     leases: BTreeMap<u64, LeaseHandle>,
-    /// Tracks highest revoked generation per `connection_id` so a stale/reconnected
-    /// `SessionIdentity` can never resurrect or acquire under an old generation.
+    /// Bounded highest revoked generation per `connection_id` preventing resurrection (`ADR-11`).
     revoked_sessions: BTreeMap<String, u64>,
+    revoked_order: VecDeque<String>,
 }
 
-/// Thread-safe unified lease manager (`M16.LEASES`, `ADR-11`).
+/// Thread-safe unified lease manager (`M16.LEASES`).
 pub struct LeaseManager {
     quotas: LeaseQuotas,
     state: Mutex<LeaseState>,
@@ -73,126 +91,201 @@ impl Default for LeaseManager {
 }
 
 impl LeaseManager {
-    /// Creates a new `LeaseManager` with the given quotas.
+    /// Creates a new `LeaseManager` with the given quotas (clamping `max_ttl_ms` to `MAX_LEASE_TTL_MS`).
     #[must_use]
-    pub fn new(quotas: LeaseQuotas) -> Self {
+    pub fn new(mut quotas: LeaseQuotas) -> Self {
+        quotas.max_ttl_ms = quotas.max_ttl_ms.min(MAX_LEASE_TTL_MS);
         Self {
             quotas,
-            state: Mutex::new(LeaseState::default()),
+            state: Mutex::new(LeaseState {
+                next_lease_id: 1,
+                next_seq: 1,
+                ..LeaseState::default()
+            }),
         }
     }
 
-    /// Acquires (or upserts for `ExplicitOrProfileBound` on same `(principal, resource)`) a lease.
+    /// Acquires or upserts a lease at `now_awake_ns` (monotonic awake clock).
+    ///
+    /// Priority is strictly server-validated: non-core callers (`uid != Some(0)` and not
+    /// `internal:*`) cannot obtain `Safety` or `HardwareKey`.
     pub fn acquire(&self, req: LeaseRequest, now_awake_ns: u64) -> Result<LeaseHandle, LeaseError> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::expire_due_locked(&mut st, now_awake_ns);
 
-        if req.scope == LeaseScope::SessionBound && req.session.is_none() {
-            return Err(LeaseError::MissingSessionIdentity);
-        }
+        let is_core = req.principal.quota_key.starts_with("internal:");
+        let effective_priority = if is_core {
+            req.priority
+        } else {
+            req.priority.min(LeasePriority::User)
+        };
 
-        if let Some(ref sess) = req.session {
+        if req.scope == LeaseScope::SessionBound {
+            let Some(ref sess) = req.session else {
+                return Err(LeaseError::MissingSessionIdentity);
+            };
+            if sess.principal != req.principal.quota_key {
+                return Err(LeaseError::SessionPrincipalMismatch {
+                    session_principal: sess.principal.clone(),
+                    caller_principal: req.principal.quota_key.clone(),
+                });
+            }
             if let Some(&revoked_gen) = st.revoked_sessions.get(&sess.connection_id) {
                 if sess.generation <= revoked_gen {
                     return Err(LeaseError::SessionRevoked {
                         connection_id: sess.connection_id.clone(),
                         generation: sess.generation,
+                        revoked_gen,
                     });
                 }
             }
         }
 
         let expires_at_awake_ns = match req.ttl_ms {
-            None => None,
             Some(0) => {
                 return Err(LeaseError::InvalidTtl {
                     ttl_ms: 0,
                     max_ttl_ms: self.quotas.max_ttl_ms,
                 });
             }
-            Some(ttl_ms) if ttl_ms > self.quotas.max_ttl_ms => {
+            Some(ms) if ms > self.quotas.max_ttl_ms => {
                 return Err(LeaseError::InvalidTtl {
-                    ttl_ms,
+                    ttl_ms: ms,
                     max_ttl_ms: self.quotas.max_ttl_ms,
                 });
             }
-            Some(ttl_ms) => Some(now_awake_ns.saturating_add(ttl_ms.saturating_mul(1_000_000))),
+            Some(ms) => {
+                let ttl_ns = ms.checked_mul(1_000_000).ok_or(LeaseError::InvalidTtl {
+                    ttl_ms: ms,
+                    max_ttl_ms: self.quotas.max_ttl_ms,
+                })?;
+                let exp = now_awake_ns
+                    .checked_add(ttl_ns)
+                    .ok_or(LeaseError::InvalidTtl {
+                        ttl_ms: ms,
+                        max_ttl_ms: self.quotas.max_ttl_ms,
+                    })?;
+                Some(exp)
+            }
+            None => None,
         };
 
-        // Upsert semantics for ExplicitOrProfileBound on the same `(principal, resource)` (`M16 §6.1`).
-        let existing_id = if req.scope == LeaseScope::ExplicitOrProfileBound {
-            st.leases
-                .iter()
-                .find(|(_, h)| {
-                    h.scope == LeaseScope::ExplicitOrProfileBound
-                        && h.principal == req.principal.quota_key
-                        && h.resource == req.resource
-                })
-                .map(|(&id, _)| id)
-        } else {
-            None
-        };
+        // Upsert existing lease for same (scope, principal, resource, priority, session) to prevent leaks.
+        let existing_id = st
+            .leases
+            .values()
+            .find(|h| {
+                h.scope == req.scope
+                    && h.principal == req.principal.quota_key
+                    && h.resource == req.resource
+                    && h.priority == effective_priority
+                    && match req.scope {
+                        LeaseScope::SessionBound => h.session == req.session,
+                        LeaseScope::ExplicitOrProfileBound => true,
+                    }
+            })
+            .map(|h| h.lease_id);
 
         if existing_id.is_none() {
-            if st.leases.len() >= self.quotas.max_total_leases {
-                return Err(LeaseError::GlobalQuotaExceeded {
-                    max: self.quotas.max_total_leases,
-                });
-            }
-            let principal_count = st
-                .leases
-                .values()
-                .filter(|h| h.principal == req.principal.quota_key)
-                .count();
-            if principal_count >= self.quotas.max_leases_per_principal {
-                return Err(LeaseError::PrincipalQuotaExceeded {
-                    principal: req.principal.quota_key,
-                    max: self.quotas.max_leases_per_principal,
-                });
+            if is_core {
+                let core_count = st
+                    .leases
+                    .values()
+                    .filter(|h| h.principal.starts_with("internal:"))
+                    .count();
+                if core_count >= self.quotas.core_reserved_slots {
+                    return Err(LeaseError::GlobalQuotaExceeded {
+                        max: self.quotas.core_reserved_slots,
+                    });
+                }
+            } else {
+                let user_total = st
+                    .leases
+                    .values()
+                    .filter(|h| !h.principal.starts_with("internal:"))
+                    .count();
+                if user_total >= self.quotas.max_total_leases {
+                    return Err(LeaseError::GlobalQuotaExceeded {
+                        max: self.quotas.max_total_leases,
+                    });
+                }
+                let principal_count = st
+                    .leases
+                    .values()
+                    .filter(|h| h.principal == req.principal.quota_key)
+                    .count();
+                if principal_count >= self.quotas.max_leases_per_principal {
+                    return Err(LeaseError::PrincipalQuotaExceeded {
+                        principal: req.principal.quota_key,
+                        max: self.quotas.max_leases_per_principal,
+                    });
+                }
             }
         }
 
         let lease_id = match existing_id {
             Some(id) => id,
             None => {
-                st.next_lease_id = st.next_lease_id.saturating_add(1);
-                st.next_lease_id
+                let id = st.next_lease_id;
+                st.next_lease_id = st
+                    .next_lease_id
+                    .checked_add(1)
+                    .expect("LeaseManager lease_id overflow");
+                id
             }
         };
-        st.generation = st.generation.saturating_add(1);
+        let acquired_seq = st.next_seq;
+        st.next_seq = st
+            .next_seq
+            .checked_add(1)
+            .expect("LeaseManager acquired_seq overflow");
 
         let handle = LeaseHandle {
             lease_id,
+            acquired_seq,
             resource: req.resource,
             scope: req.scope,
-            priority: req.priority,
+            priority: effective_priority,
             principal: req.principal.quota_key,
             session: req.session,
             acquired_at_awake_ns: now_awake_ns,
             expires_at_awake_ns,
+            revoke_on_power_state_change: req.revoke_on_power_state_change,
+            is_active_console: req.is_active_console,
             payload: req.payload,
         };
+
         st.leases.insert(lease_id, handle.clone());
+        st.generation = st.generation.saturating_add(1);
         Ok(handle)
     }
 
-    /// Releases a lease by ID. If `caller_principal` is `Some`, enforces ownership.
-    pub fn release(
+    /// Explicitly releases a lease by ID with authorization check (`owner / root / Zone1Core`).
+    /// `Safety` leases can only be released by `TrustZone::Zone1Core`.
+    pub fn release_authorized(
         &self,
         lease_id: u64,
-        caller_principal: Option<&str>,
+        caller: &AuthContext,
+        now_awake_ns: u64,
     ) -> Result<LeaseHandle, LeaseError> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::expire_due_locked(&mut st, now_awake_ns);
         let Some(existing) = st.leases.get(&lease_id) else {
             return Err(LeaseError::NotFound { lease_id });
         };
-        if let Some(caller) = caller_principal {
-            if existing.principal != caller {
-                return Err(LeaseError::NotOwner {
-                    caller: caller.to_string(),
-                    lease_id,
-                });
-            }
+        if existing.priority == LeasePriority::Safety && caller.trust_zone != TrustZone::Zone1Core {
+            return Err(LeaseError::NotOwner {
+                caller: caller.principal.quota_key.clone(),
+                lease_id,
+            });
+        }
+        let is_owner = existing.principal == caller.principal.quota_key;
+        let is_admin = caller.trust_zone == TrustZone::Zone1Core || caller.principal.uid == Some(0);
+        if !is_owner && !is_admin {
+            return Err(LeaseError::NotOwner {
+                caller: caller.principal.quota_key.clone(),
+                lease_id,
+            });
         }
         let removed = st
             .leases
@@ -202,10 +295,64 @@ impl LeaseManager {
         Ok(removed)
     }
 
-    /// Revokes all `SessionBound` leases belonging to `session` (matching `connection_id` and
-    /// `generation <= session.generation`) and fences that generation against resurrection.
+    /// Renews TTL of an active lease (`M16 §4.4`).
+    pub fn renew(
+        &self,
+        lease_id: u64,
+        caller: &AuthContext,
+        ttl_ms: u64,
+        now_awake_ns: u64,
+    ) -> Result<LeaseHandle, LeaseError> {
+        if ttl_ms == 0 || ttl_ms > self.quotas.max_ttl_ms {
+            return Err(LeaseError::InvalidTtl {
+                ttl_ms,
+                max_ttl_ms: self.quotas.max_ttl_ms,
+            });
+        }
+        let ttl_ns = ttl_ms
+            .checked_mul(1_000_000)
+            .ok_or(LeaseError::InvalidTtl {
+                ttl_ms,
+                max_ttl_ms: self.quotas.max_ttl_ms,
+            })?;
+        let new_exp = now_awake_ns
+            .checked_add(ttl_ns)
+            .ok_or(LeaseError::InvalidTtl {
+                ttl_ms,
+                max_ttl_ms: self.quotas.max_ttl_ms,
+            })?;
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::expire_due_locked(&mut st, now_awake_ns);
+        let Some(existing) = st.leases.get_mut(&lease_id) else {
+            return Err(LeaseError::NotFound { lease_id });
+        };
+        let is_owner = existing.principal == caller.principal.quota_key;
+        let is_admin = caller.trust_zone == TrustZone::Zone1Core || caller.principal.uid == Some(0);
+        if !is_owner && !is_admin {
+            return Err(LeaseError::NotOwner {
+                caller: caller.principal.quota_key.clone(),
+                lease_id,
+            });
+        }
+        existing.expires_at_awake_ns = Some(new_exp);
+        let updated = existing.clone();
+        st.generation = st.generation.saturating_add(1);
+        Ok(updated)
+    }
+
+    /// Revokes all `SessionBound` leases matching `session` (`connection_id` + `generation <= session.generation`)
+    /// and records the bounded revocation watermark to prevent resurrection (`ADR-11`).
     pub fn revoke_session(&self, session: &SessionIdentity) -> Vec<LeaseHandle> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.revoked_sessions.contains_key(&session.connection_id) {
+            if st.revoked_sessions.len() >= MAX_REVOKED_SESSIONS {
+                if let Some(oldest) = st.revoked_order.pop_front() {
+                    st.revoked_sessions.remove(&oldest);
+                }
+            }
+            st.revoked_order.push_back(session.connection_id.clone());
+        }
         let entry = st
             .revoked_sessions
             .entry(session.connection_id.clone())
@@ -217,14 +364,18 @@ impl LeaseManager {
         let to_remove: Vec<u64> = st
             .leases
             .iter()
-            .filter(|(_, h)| {
-                h.scope == LeaseScope::SessionBound
-                    && h.session.as_ref().is_some_and(|s| {
-                        s.connection_id == session.connection_id
+            .filter_map(|(&id, h)| {
+                if h.scope == LeaseScope::SessionBound {
+                    if let Some(ref s) = h.session {
+                        if s.connection_id == session.connection_id
                             && s.generation <= session.generation
-                    })
+                        {
+                            return Some(id);
+                        }
+                    }
+                }
+                None
             })
-            .map(|(&id, _)| id)
             .collect();
 
         let mut removed = Vec::with_capacity(to_remove.len());
@@ -239,16 +390,23 @@ impl LeaseManager {
         removed
     }
 
-    /// Revokes all `ExplicitOrProfileBound` leases for `resource` (e.g., on explicit profile switch).
+    /// Revokes `ExplicitOrProfileBound` leases for `resource` with `priority <= HardwareKey`,
+    /// NEVER revoking `LeasePriority::Safety` (`M16 §4.4`).
     pub fn revoke_profile_bound(&self, resource: &LeaseResource) -> Vec<LeaseHandle> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let to_remove: Vec<u64> = st
             .leases
             .iter()
-            .filter(|(_, h)| {
-                h.scope == LeaseScope::ExplicitOrProfileBound && &h.resource == resource
+            .filter_map(|(&id, h)| {
+                if h.scope == LeaseScope::ExplicitOrProfileBound
+                    && &h.resource == resource
+                    && h.priority <= LeasePriority::HardwareKey
+                {
+                    Some(id)
+                } else {
+                    None
+                }
             })
-            .map(|(&id, _)| id)
             .collect();
         let mut removed = Vec::with_capacity(to_remove.len());
         for id in to_remove {
@@ -262,13 +420,43 @@ impl LeaseManager {
         removed
     }
 
-    /// Expires all leases whose `expires_at_awake_ns <= now_awake_ns`.
+    /// Revokes `ExplicitOrProfileBound` leases marked `revoke_on_power_state_change == true`
+    /// with `priority <= HardwareKey` (never revoking `Safety`) (`M16 §4.4`).
+    pub fn revoke_power_state_bound(&self) -> Vec<LeaseHandle> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let to_remove: Vec<u64> = st
+            .leases
+            .iter()
+            .filter_map(|(&id, h)| {
+                if h.scope == LeaseScope::ExplicitOrProfileBound
+                    && h.revoke_on_power_state_change
+                    && h.priority <= LeasePriority::HardwareKey
+                {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut removed = Vec::with_capacity(to_remove.len());
+        for id in to_remove {
+            if let Some(h) = st.leases.remove(&id) {
+                removed.push(h);
+            }
+        }
+        if !removed.is_empty() {
+            st.generation = st.generation.saturating_add(1);
+        }
+        removed
+    }
+
+    /// Expires all leases whose TTL elapsed at or before `now_awake_ns`.
     pub fn expire_due(&self, now_awake_ns: u64) -> Vec<LeaseHandle> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::expire_due_locked(&mut st, now_awake_ns)
     }
 
-    /// Returns `(generation, active_leases)` in deterministic `lease_id` order.
+    /// Returns `(generation, active_leases)` after pruning expired leases.
     #[must_use]
     pub fn active_leases(&self, now_awake_ns: u64) -> (u64, Vec<LeaseHandle>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -276,7 +464,17 @@ impl LeaseManager {
         (st.generation, st.leases.values().cloned().collect())
     }
 
-    /// Resolves the highest-priority active lease for `resource` (tie-broken by most recent `lease_id`).
+    /// Returns the number of non-expired leases at `now_awake_ns` without mutating state.
+    #[must_use]
+    pub fn active_count(&self, now_awake_ns: u64) -> usize {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.leases
+            .values()
+            .filter(|h| h.expires_at_awake_ns.is_none_or(|exp| now_awake_ns < exp))
+            .count()
+    }
+
+    /// Resolves the highest-precedence active lease for `resource` using `(priority, is_active_console, acquired_seq)` (`ADR-11`).
     #[must_use]
     pub fn effective_lease(
         &self,
@@ -288,11 +486,23 @@ impl LeaseManager {
         st.leases
             .values()
             .filter(|h| &h.resource == resource)
-            .max_by_key(|h| (h.priority, h.lease_id))
+            .max_by_key(|h| (h.priority, h.is_active_console, h.acquired_seq))
             .cloned()
     }
 
-    /// Returns the number of currently active leases without mutating state.
+    /// Returns the maximum numeric `"rank"` across all active `PowerInhibit` leases (`M16 §4.4`).
+    #[must_use]
+    pub fn effective_power_inhibit_rank(&self, now_awake_ns: u64) -> Option<u64> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::expire_due_locked(&mut st, now_awake_ns);
+        st.leases
+            .values()
+            .filter(|h| h.resource == LeaseResource::PowerInhibit)
+            .filter_map(|h| h.payload.get("rank").and_then(serde_json::Value::as_u64))
+            .max()
+    }
+
+    /// Returns the number of currently stored leases.
     #[must_use]
     pub fn len(&self) -> usize {
         self.state
@@ -302,13 +512,13 @@ impl LeaseManager {
             .len()
     }
 
-    /// Returns `true` if there are no active leases.
+    /// Returns `true` if no leases are currently active.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Returns distinct active principals (deterministic order).
+    /// Returns all active principal keys holding leases.
     #[must_use]
     pub fn active_principals(&self) -> BTreeSet<String> {
         self.state
@@ -324,8 +534,14 @@ impl LeaseManager {
         let expired_ids: Vec<u64> = st
             .leases
             .iter()
-            .filter(|(_, h)| h.expires_at_awake_ns.is_some_and(|exp| now_awake_ns >= exp))
-            .map(|(&id, _)| id)
+            .filter_map(|(&id, h)| {
+                if let Some(exp) = h.expires_at_awake_ns {
+                    if now_awake_ns >= exp {
+                        return Some(id);
+                    }
+                }
+                None
+            })
             .collect();
         let mut removed = Vec::with_capacity(expired_ids.len());
         for id in expired_ids {
@@ -339,22 +555,17 @@ impl LeaseManager {
         removed
     }
 
-    /// Maps trust zone + interactive flag to server-assigned `LeasePriority` (`ADR-11`).
+    /// Server-side priority assignment (`M16 §4.4`: `Safety=255 > HardwareKey=80 > User=60 > Auto=40 > Plugin=20`).
     #[must_use]
     pub const fn resolve_server_priority(
-        trust_zone: ucc_contracts::TrustZone,
-        interactive: bool,
+        trust_zone: TrustZone,
+        is_hardware_key: bool,
     ) -> LeasePriority {
-        match trust_zone {
-            ucc_contracts::TrustZone::Zone1Core => LeasePriority::Safety,
-            ucc_contracts::TrustZone::Zone2Extension => LeasePriority::Auto,
-            ucc_contracts::TrustZone::Zone3UserSession => {
-                if interactive {
-                    LeasePriority::Interactive
-                } else {
-                    LeasePriority::User
-                }
-            }
+        match (trust_zone, is_hardware_key) {
+            (TrustZone::Zone1Core, true) => LeasePriority::HardwareKey,
+            (TrustZone::Zone1Core, false) => LeasePriority::Safety,
+            (TrustZone::Zone2Extension, _) => LeasePriority::Auto,
+            (TrustZone::Zone3UserSession, _) => LeasePriority::User,
         }
     }
 }

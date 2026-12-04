@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Composite `OdmTdpStep` (`TDP -> ODM -> TDP` double-write and verified rollback, `M16 §1.5`).
+
+use std::sync::Arc;
+
+use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue};
+
+use crate::arbiter::HardwareDomain;
+use crate::tx::{StepApplyOutcome, StepError, TxStep};
+
+/// Hardware port for the composite `OdmTdpStep` (`TDP -> ODM -> TDP`, `M16 §1.5`).
+pub trait OdmTdpHardwarePort: Send + Sync {
+    fn read_tdp(&self) -> Result<Vec<u32>, String>;
+    fn write_tdp(&self, channels: &[u32]) -> Result<(), String>;
+    fn read_odm_mode(&self) -> Result<Option<u8>, String>;
+    fn write_odm_mode(&self, mode: u8) -> Result<(), String>;
+    fn current_resource_rev(&self) -> u64;
+    fn is_thermal_override_active(&self) -> bool;
+}
+
+/// Composite `OdmTdpStep` encapsulating `TDP -> ODM -> TDP` double-write when ODM readback is
+/// unavailable and full multi-channel TDP + ODM rollback with readback verification (`M16 §1.5`).
+pub struct OdmTdpStep<P: OdmTdpHardwarePort> {
+    port: Arc<P>,
+    target_odm_mode: u8,
+    target_tdp_channels: Vec<u32>,
+}
+
+impl<P: OdmTdpHardwarePort> OdmTdpStep<P> {
+    /// Creates a new composite `OdmTdpStep`.
+    #[must_use]
+    pub fn new(port: Arc<P>, target_odm_mode: u8, target_tdp_channels: Vec<u32>) -> Self {
+        Self {
+            port,
+            target_odm_mode,
+            target_tdp_channels,
+        }
+    }
+
+    fn encode_state(odm: Option<u8>, tdp: &[u32]) -> ResourceValue {
+        let mut bytes = Vec::with_capacity(2 + tdp.len() * 4);
+        match odm {
+            Some(m) => {
+                bytes.push(1);
+                bytes.push(m);
+            }
+            None => {
+                bytes.push(0);
+                bytes.push(0);
+            }
+        }
+        for &w in tdp {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        ResourceValue::Bytes(bytes)
+    }
+
+    fn decode_state(val: &ResourceValue) -> Option<(Option<u8>, Vec<u32>)> {
+        let ResourceValue::Bytes(bytes) = val else {
+            return None;
+        };
+        if bytes.len() < 2 || (bytes.len() - 2) % 4 != 0 {
+            return None;
+        }
+        let odm = if bytes[0] == 1 { Some(bytes[1]) } else { None };
+        let mut tdp = Vec::with_capacity((bytes.len() - 2) / 4);
+        let (chunks, _) = bytes[2..].as_chunks::<4>();
+        for chunk in chunks {
+            tdp.push(u32::from_le_bytes(*chunk));
+        }
+        Some((odm, tdp))
+    }
+}
+
+impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
+    fn resource_key(&self) -> ResourceKey {
+        ResourceKey::new("ec.odm_tdp")
+    }
+
+    fn domain(&self) -> HardwareDomain {
+        HardwareDomain::Ec
+    }
+
+    fn planned_target(&self) -> ResourceValue {
+        Self::encode_state(Some(self.target_odm_mode), &self.target_tdp_channels)
+    }
+
+    fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+        let tdp = self.port.read_tdp().map_err(StepError::BaselineError)?;
+        let odm = self
+            .port
+            .read_odm_mode()
+            .map_err(StepError::BaselineError)?;
+        Ok(Self::encode_state(odm, &tdp))
+    }
+
+    fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+        // 1st write fails before mutating EC -> safe ApplyError (ConfirmedNotApplied).
+        self.port
+            .write_tdp(&self.target_tdp_channels)
+            .map_err(StepError::ApplyError)?;
+        // Subsequent writes fail AFTER EC has already been mutated -> OutcomeUnknown (Timeout).
+        self.port
+            .write_odm_mode(self.target_odm_mode)
+            .map_err(|e| StepError::Timeout(format!("partial odm write after tdp: {e}")))?;
+        self.port
+            .write_tdp(&self.target_tdp_channels)
+            .map_err(|e| StepError::Timeout(format!("partial 2nd tdp write after odm: {e}")))?;
+        Ok(StepApplyOutcome::Applied {
+            target_value: self.planned_target(),
+        })
+    }
+
+    fn verify_readback(&self, expected: &ResourceValue) -> Result<(), StepError> {
+        let observed_tdp = self.port.read_tdp().map_err(StepError::ApplyError)?;
+        let observed_odm = self.port.read_odm_mode().map_err(StepError::ApplyError)?;
+        let (_, expected_tdp) = Self::decode_state(expected)
+            .ok_or_else(|| StepError::ApplyError("corrupt expected odm_tdp state".to_string()))?;
+        if observed_tdp != expected_tdp {
+            return Err(StepError::ReadbackMismatch {
+                expected: expected.clone(),
+                observed: Self::encode_state(observed_odm, &observed_tdp),
+            });
+        }
+        if let Some(obs_mode) = observed_odm {
+            if obs_mode != self.target_odm_mode {
+                return Err(StepError::ReadbackMismatch {
+                    expected: expected.clone(),
+                    observed: Self::encode_state(Some(obs_mode), &observed_tdp),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn compensate(
+        &self,
+        baseline: &ResourceValue,
+        target: &ResourceValue,
+        expected_resource_rev: u64,
+    ) -> CasOutcome {
+        let actual_rev = self.port.current_resource_rev();
+        if actual_rev != expected_resource_rev {
+            return CasOutcome::StaleRev { actual_rev };
+        }
+        if self.port.is_thermal_override_active() {
+            let obs_tdp = self.port.read_tdp().unwrap_or_default();
+            let obs_odm = self.port.read_odm_mode().ok().flatten();
+            return CasOutcome::Conflict {
+                observed: Self::encode_state(obs_odm, &obs_tdp),
+            };
+        }
+        let Some((base_odm, base_tdp)) = Self::decode_state(baseline) else {
+            return CasOutcome::Failed("invalid baseline encoding".to_string());
+        };
+        let Some((target_odm, target_tdp)) = Self::decode_state(target) else {
+            return CasOutcome::Failed("invalid target encoding".to_string());
+        };
+        let Ok(live_tdp) = self.port.read_tdp() else {
+            return CasOutcome::Failed("failed reading live TDP before compensation".to_string());
+        };
+        let Ok(live_odm) = self.port.read_odm_mode() else {
+            return CasOutcome::Failed("failed reading live ODM before compensation".to_string());
+        };
+
+        let odm_at_base = base_odm.is_some() && live_odm == base_odm;
+        if live_tdp == base_tdp && odm_at_base {
+            return CasOutcome::AlreadyBaseline;
+        }
+        let odm_conflict =
+            matches!((live_odm, target_odm), (Some(l), Some(t)) if l != t && Some(l) != base_odm);
+        if (live_tdp != target_tdp && live_tdp != base_tdp) || odm_conflict {
+            return CasOutcome::Conflict {
+                observed: Self::encode_state(live_odm, &live_tdp),
+            };
+        }
+        let Some(mode) = base_odm else {
+            return CasOutcome::Failed(
+                "cannot verify ODM rollback without baseline ODM".to_string(),
+            );
+        };
+        if let Err(e) = self.port.write_odm_mode(mode) {
+            return CasOutcome::Failed(e);
+        }
+        if let Err(e) = self.port.write_tdp(&base_tdp) {
+            return CasOutcome::Failed(e);
+        }
+        // Readback verification after rollback (`M16 §1.5`, `C04`).
+        let Ok(post_tdp) = self.port.read_tdp() else {
+            return CasOutcome::Failed("post-rollback TDP readback failed".to_string());
+        };
+        let Ok(post_odm) = self.port.read_odm_mode() else {
+            return CasOutcome::Failed("post-rollback ODM readback failed".to_string());
+        };
+        if post_tdp != base_tdp || post_odm.is_some_and(|m| m != mode) {
+            return CasOutcome::Failed("post-rollback readback mismatch".to_string());
+        }
+        CasOutcome::Swapped
+    }
+
+    fn reconcile_with_winner(
+        &self,
+        _winner_gen: u64,
+        _baseline: &ResourceValue,
+    ) -> Result<(), StepError> {
+        Ok(())
+    }
+}

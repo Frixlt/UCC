@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::privilege::CallerPrincipal;
 
+/// Maximum lease TTL accepted by `LeaseManager` and pre-auth validation (24 hours, `M16 §4.4`).
+pub const MAX_LEASE_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+
 /// Monotonic session identity tying a client connection to its generation (`ADR-11`).
 ///
 /// Prevents a reconnected client with a reused connection ID from inheriting or
@@ -42,14 +45,15 @@ pub enum LeaseScope {
     ExplicitOrProfileBound,
 }
 
-/// Server-assigned lease priority (never chosen by untrusted clients).
+/// Server-assigned lease priority (`M16 §4.4`: `Safety=255 > HardwareKey=80 > User=60 > Auto=40 > Plugin=20`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeasePriority {
+    Plugin = 20,
     Auto = 40,
     User = 60,
-    Interactive = 80,
-    Safety = 100,
+    HardwareKey = 80,
+    Safety = 255,
 }
 
 impl LeasePriority {
@@ -79,6 +83,20 @@ pub struct LeaseSpec {
     pub ttl_ms: Option<u64>,
 }
 
+impl LeaseSpec {
+    /// Validates client-supplied TTL bounds (`1..=MAX_LEASE_TTL_MS`).
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ttl_ms) = self.ttl_ms {
+            if ttl_ms == 0 || ttl_ms > MAX_LEASE_TTL_MS {
+                return Err(format!(
+                    "lease ttl_ms={ttl_ms} out of allowed range 1..={MAX_LEASE_TTL_MS}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Internal validated lease acquisition request submitted to `LeaseManager`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseRequest {
@@ -90,6 +108,10 @@ pub struct LeaseRequest {
     pub session: Option<SessionIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub revoke_on_power_state_change: bool,
+    #[serde(default)]
+    pub is_active_console: bool,
     pub payload: serde_json::Value,
 }
 
@@ -99,6 +121,8 @@ pub struct LeaseRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseHandle {
     pub lease_id: u64,
+    #[serde(default)]
+    pub acquired_seq: u64,
     pub resource: LeaseResource,
     pub scope: LeaseScope,
     pub priority: LeasePriority,
@@ -108,5 +132,29 @@ pub struct LeaseHandle {
     pub acquired_at_awake_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_awake_ns: Option<u64>,
+    #[serde(default)]
+    pub revoke_on_power_state_change: bool,
+    #[serde(default)]
+    pub is_active_console: bool,
     pub payload: serde_json::Value,
+}
+
+impl LeaseHandle {
+    /// Returns a redacted copy suitable for returning to `viewer` (`M16 §4.3`):
+    /// non-root viewers cannot inspect other principals' `connection_id` or payload details.
+    #[must_use]
+    pub fn redacted_for(&self, viewer: &CallerPrincipal) -> Self {
+        let is_privileged = viewer.uid == Some(0) || viewer.quota_key == self.principal;
+        if is_privileged {
+            return self.clone();
+        }
+        let mut copy = self.clone();
+        copy.principal = "<redacted>".to_string();
+        if let Some(sess) = copy.session.as_mut() {
+            sess.connection_id = "<redacted>".to_string();
+            sess.principal = "<redacted>".to_string();
+        }
+        copy.payload = serde_json::Value::Null;
+        copy
+    }
 }

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Synchronous `HardwareArbiter` with 6 independent per-domain Single-Writer workers,
-//! P0–P4 priority lanes, `DomainMask`, `arbiter_epoch` fencing, P0 safety latch, and
-//! `Poisoned` degradation without spawning a second EC writer (`M16.ARBITER`, `ADR-09`, `C01`, `C02`).
+//! Synchronous Single-Writer `HardwareArbiter` with P0–P4 priority queues, `DomainMask`,
+//! `arbiter_epoch` fencing, `catch_unwind` panic isolation, bounded worker shutdown,
+//! reentrancy guard, and fail-closed `Poisoned` domain handling (`M16.ARBITER`, `C01`, `C02`, `C03`).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -14,8 +16,13 @@ use ucc_contracts::OwnershipState;
 
 use crate::state::HardwareHealth;
 
-/// Physical hardware domain executed by a dedicated Single-Writer worker (`M16 §1.4`).
+thread_local! {
+    static CURRENT_WORKER_DOMAIN: Cell<Option<HardwareDomain>> = const { Cell::new(None) };
+}
+
+/// Physical hardware domain owning an exclusive Single-Writer OS worker thread (`M16 §1.4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum HardwareDomain {
     Ec = 0,
     SysfsCpu = 1,
@@ -26,7 +33,7 @@ pub enum HardwareDomain {
 }
 
 impl HardwareDomain {
-    /// All 6 physical domains in canonical order.
+    /// All 6 physical domains managed by `HardwareArbiter`.
     pub const ALL: [HardwareDomain; 6] = [
         Self::Ec,
         Self::SysfsCpu,
@@ -36,7 +43,7 @@ impl HardwareDomain {
         Self::BleCooler,
     ];
 
-    /// Stable lowercase domain key for diagnostics and `StateStore::domain_health`.
+    /// Stable lowercase identifier matching `StateSnapshot::observed.domain_health`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -49,14 +56,14 @@ impl HardwareDomain {
         }
     }
 
-    /// Single-bit `DomainMask` for this domain.
+    /// Returns the single-bit `DomainMask` for this domain.
     #[must_use]
     pub const fn mask(self) -> DomainMask {
         DomainMask(1u8 << (self as u8))
     }
 }
 
-/// Declarative bitmask of hardware domains involved in an operation (`M16 §1.4`).
+/// Bitmask of physical hardware domains required by an operation (`M16 §1.4`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct DomainMask(pub u8);
 
@@ -69,21 +76,22 @@ impl DomainMask {
     pub const HID_LIGHTING: Self = HardwareDomain::HidLighting.mask();
     pub const BLE_COOLER: Self = HardwareDomain::BleCooler.mask();
 
-    /// Returns the union of `self` and `other`.
+    /// Bitwise union of two masks.
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
-    /// Returns `true` if `self` includes `domain`.
+    /// Returns `true` if `domain` is included in this mask.
     #[must_use]
     pub const fn contains(self, domain: HardwareDomain) -> bool {
         (self.0 & domain.mask().0) != 0
     }
 }
 
-/// Five arbiter priority lanes (`P0` highest .. `P4` lowest; `M16 §1.4`, `C02`).
+/// Priority classes enforced by `HardwareArbiter` (`P0 > P1 > P2 > P3 > P4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum ArbiterPriority {
     P0Safety = 0,
     P1ProfileTx = 1,
@@ -92,7 +100,7 @@ pub enum ArbiterPriority {
     P4Telemetry = 4,
 }
 
-/// Per-lane bounded queue capacities (`M16 §1.4`).
+/// Per-domain bounded queue limits (`M16 §1.4`, §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArbiterLimits {
     pub p1_limit: usize,
@@ -112,64 +120,98 @@ impl Default for ArbiterLimits {
     }
 }
 
-/// Cancellation/fencing token checked inside domain closures before every hardware write.
-#[derive(Clone)]
+/// Epoch-fenced cancellation token checked before every hardware write (`M16 §1.4`, `C01`).
+#[derive(Debug, Clone)]
 pub struct FencingToken {
     issued_epoch: u64,
+    is_p0: bool,
     epoch_ref: Arc<AtomicU64>,
     p0_latch: Arc<AtomicBool>,
+    p0_pending: Arc<AtomicUsize>,
 }
 
 impl FencingToken {
-    /// Returns the epoch at which this command was issued.
+    /// Epoch at which this work item was admitted.
     #[must_use]
     pub const fn issued_epoch(&self) -> u64 {
         self.issued_epoch
     }
 
-    /// Returns `true` if a P0 event occurred or `arbiter_epoch` advanced since issuance.
+    /// Returns `true` if this work item has been fenced out.
+    ///
+    /// For `P0Safety`, only a newer `arbiter_epoch` cancels the token (`p0_latch` does NOT cancel
+    /// P0 itself!). For `P1..P4`, `p0_latch`, a waiting P0 task on this domain, or a newer epoch
+    /// cancels the token immediately.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.p0_latch.load(Ordering::Acquire)
-            || self.epoch_ref.load(Ordering::Acquire) != self.issued_epoch
+        if self.epoch_ref.load(Ordering::Acquire) != self.issued_epoch {
+            return true;
+        }
+        if self.is_p0 {
+            return false;
+        }
+        self.p0_latch.load(Ordering::Acquire) || self.p0_pending.load(Ordering::Acquire) > 0
     }
 }
 
 /// Errors returned by `HardwareArbiter`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ArbiterError {
-    #[error("domain `{domain}` is fenced (ownership {ownership:?})")]
+    #[error("domain `{domain}` is poisoned; no second writer thread will be spawned")]
+    DomainPoisoned { domain: &'static str },
+    #[error("arbiter fenced (ownership={ownership:?}) for domain `{domain}`")]
     Fenced {
         domain: &'static str,
         ownership: OwnershipState,
     },
-    #[error("domain `{domain}` is poisoned; refusing to spawn a second writer")]
-    DomainPoisoned { domain: &'static str },
-    #[error("stale arbiter epoch: issued {issued}, current {current}")]
-    StaleEpoch { issued: u64, current: u64 },
-    #[error("arbiter queue full on domain `{domain}` lane {priority:?}")]
+    #[error("stale arbiter epoch: issued {issued_epoch}, current {current_epoch}")]
+    StaleEpoch {
+        issued_epoch: u64,
+        current_epoch: u64,
+    },
+    #[error("queue full for domain `{domain}` at priority {priority:?}")]
     QueueFull {
         domain: &'static str,
         priority: ArbiterPriority,
     },
-    #[error("operation cancelled before start by P0 safety/lifecycle fence")]
-    CancelledBeforeStart,
-    #[error("operation timed out after {timeout_ms} ms on domain `{domain}`")]
+    #[error("operation timed out on domain `{domain}` after {timeout_ms} ms")]
     TimedOut {
         domain: &'static str,
         timeout_ms: u64,
     },
-    #[error("arbiter worker for domain `{domain}` shut down")]
+    #[error("operation coalesced by a newer interactive request on domain `{domain}`")]
+    Coalesced { domain: &'static str },
+    #[error("operation cancelled before hardware write due to P0 fencing or eviction")]
+    CancelledBeforeStart,
+    #[error("task panicked inside worker for domain `{domain}`")]
+    TaskPanicked { domain: &'static str },
+    #[error("reentrant arbiter call from worker `{from_domain}` into `{target_domain}` forbidden")]
+    ReentrantCall {
+        from_domain: &'static str,
+        target_domain: &'static str,
+    },
+    #[error("arbiter worker for domain `{domain}` has stopped")]
     WorkerStopped { domain: &'static str },
 }
 
 type BoxedTask = Box<dyn FnOnce(FencingToken) + Send + 'static>;
+type BoxedCancel = Box<dyn FnOnce(ArbiterError) + Send + 'static>;
 type ResultSlot<T> = Arc<(Mutex<Option<Result<T, ArbiterError>>>, Condvar)>;
 
 struct QueuedTask {
     issued_epoch: u64,
+    is_p0: bool,
     coalesce_key: Option<String>,
     task: BoxedTask,
+    on_cancel: Option<BoxedCancel>,
+}
+
+impl QueuedTask {
+    fn cancel(mut self, err: ArbiterError) {
+        if let Some(cb) = self.on_cancel.take() {
+            cb(err);
+        }
+    }
 }
 
 struct DomainQueue {
@@ -180,6 +222,7 @@ struct DomainQueue {
     p4: VecDeque<QueuedTask>,
     health: HardwareHealth,
     stopped: bool,
+    consecutive_high_pri: u8,
 }
 
 impl DomainQueue {
@@ -192,26 +235,57 @@ impl DomainQueue {
             p4: VecDeque::new(),
             health: HardwareHealth::Healthy,
             stopped: false,
+            consecutive_high_pri: 0,
         }
     }
 
+    /// Priority scheduling with anti-starvation budget: after 8 consecutive P1/P2 pops,
+    /// allow one waiting P3 (or P4) task to prevent thermal/telemetry starvation (`C02`).
     fn pop_next(&mut self) -> Option<(ArbiterPriority, QueuedTask)> {
         if let Some(t) = self.p0.pop_front() {
             return Some((ArbiterPriority::P0Safety, t));
         }
+        if self.consecutive_high_pri >= 8 {
+            if let Some(t) = self.p3.pop_front() {
+                self.consecutive_high_pri = 0;
+                return Some((ArbiterPriority::P3Periodic, t));
+            }
+            if let Some(t) = self.p4.pop_front() {
+                self.consecutive_high_pri = 0;
+                return Some((ArbiterPriority::P4Telemetry, t));
+            }
+        }
         if let Some(t) = self.p1.pop_front() {
+            self.consecutive_high_pri = self.consecutive_high_pri.saturating_add(1);
             return Some((ArbiterPriority::P1ProfileTx, t));
         }
         if let Some(t) = self.p2.pop_front() {
+            self.consecutive_high_pri = self.consecutive_high_pri.saturating_add(1);
             return Some((ArbiterPriority::P2Interactive, t));
         }
         if let Some(t) = self.p3.pop_front() {
+            self.consecutive_high_pri = 0;
             return Some((ArbiterPriority::P3Periodic, t));
         }
         if let Some(t) = self.p4.pop_front() {
+            self.consecutive_high_pri = 0;
             return Some((ArbiterPriority::P4Telemetry, t));
         }
         None
+    }
+
+    fn drain_all_with(&mut self, err: ArbiterError) {
+        for q in [
+            &mut self.p0,
+            &mut self.p1,
+            &mut self.p2,
+            &mut self.p3,
+            &mut self.p4,
+        ] {
+            while let Some(t) = q.pop_front() {
+                t.cancel(err.clone());
+            }
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -225,10 +299,12 @@ impl DomainQueue {
 
 struct DomainExecutor {
     queue: Arc<(Mutex<DomainQueue>, Condvar)>,
+    p0_pending: Arc<AtomicUsize>,
+    exited: Arc<(Mutex<bool>, Condvar)>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// Synchronous hardware arbiter managing 6 independent Single-Writer domain workers (`ADR-09`).
+/// Synchronous Single-Writer hardware arbiter (`M16.ARBITER`).
 pub struct HardwareArbiter {
     limits: ArbiterLimits,
     epoch: Arc<AtomicU64>,
@@ -237,8 +313,14 @@ pub struct HardwareArbiter {
     executors: BTreeMap<HardwareDomain, DomainExecutor>,
 }
 
+impl Default for HardwareArbiter {
+    fn default() -> Self {
+        Self::new(ArbiterLimits::default())
+    }
+}
+
 impl HardwareArbiter {
-    /// Creates and starts all 6 domain Single-Writer worker threads.
+    /// Spawns exactly 1 dedicated OS worker thread per physical hardware domain (Single Writer).
     #[must_use]
     pub fn new(limits: ArbiterLimits) -> Self {
         let epoch = Arc::new(AtomicU64::new(1));
@@ -247,20 +329,33 @@ impl HardwareArbiter {
 
         for domain in HardwareDomain::ALL {
             let queue = Arc::new((Mutex::new(DomainQueue::new()), Condvar::new()));
+            let p0_pending = Arc::new(AtomicUsize::new(0));
+            let exited = Arc::new((Mutex::new(false), Condvar::new()));
             let q_clone = Arc::clone(&queue);
-            let epoch_clone = Arc::clone(&epoch);
-            let p0_clone = Arc::clone(&p0_latch);
-            let name = format!("ucc-arb-{}", domain.as_str());
+            let e_clone = Arc::clone(&epoch);
+            let l_clone = Arc::clone(&p0_latch);
+            let p0_clone = Arc::clone(&p0_pending);
+            let ex_clone = Arc::clone(&exited);
+            let thread_name = format!("ucc-arb-{}", domain.as_str());
             let handle = thread::Builder::new()
-                .name(name)
+                .name(thread_name)
                 .spawn(move || {
-                    Self::worker_loop(q_clone, epoch_clone, p0_clone);
+                    CURRENT_WORKER_DOMAIN.with(|c| c.set(Some(domain)));
+                    Self::worker_loop(q_clone, e_clone, l_clone, p0_clone);
+                    CURRENT_WORKER_DOMAIN.with(|c| c.set(None));
+                    let (ex_lock, ex_cv) = &*ex_clone;
+                    let mut done = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *done = true;
+                    ex_cv.notify_all();
                 })
-                .expect("spawn arbiter domain worker");
+                .expect("failed to spawn hardware arbiter worker thread");
+
             executors.insert(
                 domain,
                 DomainExecutor {
                     queue,
+                    p0_pending,
+                    exited,
                     handle: Mutex::new(Some(handle)),
                 },
             );
@@ -279,29 +374,35 @@ impl HardwareArbiter {
         queue: Arc<(Mutex<DomainQueue>, Condvar)>,
         epoch: Arc<AtomicU64>,
         p0_latch: Arc<AtomicBool>,
+        p0_pending: Arc<AtomicUsize>,
     ) {
-        let (lock, cv) = &*queue;
+        let (lock, cvar) = &*queue;
         loop {
-            let item = {
+            let (priority, queued) = {
                 let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while q.is_empty() && !q.stopped {
-                    q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                while !q.stopped && q.is_empty() {
+                    q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
-                if let Some(next) = q.pop_next() {
-                    next
-                } else if q.stopped {
+                if q.stopped {
                     break;
-                } else {
-                    continue;
+                }
+                match q.pop_next() {
+                    Some(item) => item,
+                    None => continue,
                 }
             };
-            let (_prio, queued) = item;
+
             let token = FencingToken {
                 issued_epoch: queued.issued_epoch,
+                is_p0: queued.is_p0,
                 epoch_ref: Arc::clone(&epoch),
                 p0_latch: Arc::clone(&p0_latch),
+                p0_pending: Arc::clone(&p0_pending),
             };
             (queued.task)(token);
+            if priority == ArbiterPriority::P0Safety {
+                p0_pending.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
 
@@ -311,23 +412,42 @@ impl HardwareArbiter {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// Returns the current `OwnershipState`.
+    /// Returns the current hardware `OwnershipState`.
     #[must_use]
     pub fn ownership(&self) -> OwnershipState {
         *self.ownership.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Transitions `OwnershipState` to `Claimed(new_epoch)` and clears the P0 latch.
-    pub fn claim_ownership(&self) -> u64 {
+    /// Claims hardware ownership (e.g., on `Starting -> Running` or `Resuming -> Running`).
+    ///
+    /// Refuses to clear the P0 fence if `HardwareDomain::Ec` is `Poisoned` (`C01`, `C02`).
+    pub fn claim_ownership(&self) -> Result<u64, ArbiterError> {
+        if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
+            return Err(ArbiterError::DomainPoisoned { domain: "ec" });
+        }
         let mut own = self.ownership.lock().unwrap_or_else(|e| e.into_inner());
         let next = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        self.p0_latch.store(false, Ordering::Release);
         *own = OwnershipState::Claimed(next);
-        next
+        self.p0_latch.store(false, Ordering::Release);
+        Ok(next)
     }
 
-    /// Engages the P0 safety latch, increments `arbiter_epoch`, and transitions ownership
-    /// (`Claimed -> Revoking` for shutdown or `Fenced` for suspend/poison).
+    /// Transitions ownership after P0 handoff (`Free` on clean shutdown, `Fenced` on failure).
+    pub fn release_ownership(&self, target: OwnershipState) -> (OwnershipState, u64) {
+        let mut own = self.ownership.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_epoch = self.epoch.load(Ordering::Acquire);
+        let resolved = match target {
+            OwnershipState::Free => OwnershipState::Free,
+            OwnershipState::Fenced(_) => OwnershipState::Fenced(cur_epoch),
+            OwnershipState::Revoking(_) => OwnershipState::Revoking(cur_epoch),
+            OwnershipState::Claimed(_) => OwnershipState::Claimed(cur_epoch),
+        };
+        *own = resolved;
+        (resolved, cur_epoch)
+    }
+
+    /// Increments `arbiter_epoch`, sets `p0_latch = true`, and moves ownership to `Revoking` or `Fenced`.
+    /// All queued P1–P4 tasks observe `FencingToken::is_cancelled() == true`.
     pub fn engage_p0_fence(&self, target_ownership: OwnershipState) -> u64 {
         let mut own = self.ownership.lock().unwrap_or_else(|e| e.into_inner());
         self.p0_latch.store(true, Ordering::Release);
@@ -340,21 +460,24 @@ impl HardwareArbiter {
         next
     }
 
-    /// Marks `domain` as `HardwareHealth::Poisoned` (e.g., hung EC `D-state` ioctl).
-    ///
-    /// Per `C01` / `ADR-09`, no second parallel writer is ever spawned for a poisoned domain.
+    /// Marks `domain` as `Poisoned` (draining queued waiters with `DomainPoisoned`).
+    /// For `HardwareDomain::Ec`, also engages P0 fence (`OwnershipState::Fenced`).
     pub fn mark_domain_poisoned(&self, domain: HardwareDomain) {
         if let Some(exec) = self.executors.get(&domain) {
-            let (lock, _cv) = &*exec.queue;
+            let (lock, cv) = &*exec.queue;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             q.health = HardwareHealth::Poisoned;
+            q.drain_all_with(ArbiterError::DomainPoisoned {
+                domain: domain.as_str(),
+            });
+            cv.notify_all();
         }
         if domain == HardwareDomain::Ec {
-            let _ = self.engage_p0_fence(OwnershipState::Fenced(0));
+            self.engage_p0_fence(OwnershipState::Fenced(0));
         }
     }
 
-    /// Returns the current `HardwareHealth` of `domain`.
+    /// Returns the health status of `domain`.
     #[must_use]
     pub fn domain_health(&self, domain: HardwareDomain) -> HardwareHealth {
         self.executors
@@ -365,7 +488,7 @@ impl HardwareArbiter {
             })
     }
 
-    /// Returns a snapshot of health across all 6 domains.
+    /// Returns a snapshot of health statuses for all 6 domains.
     #[must_use]
     pub fn all_domain_health(&self) -> BTreeMap<String, HardwareHealth> {
         let mut out = BTreeMap::new();
@@ -375,11 +498,7 @@ impl HardwareArbiter {
         out
     }
 
-    /// Synchronously executes `op` on `domain`'s Single-Writer worker with bounded wait `timeout`.
-    ///
-    /// - P1–P4 require `OwnershipState::Claimed` and matching `arbiter_epoch`.
-    /// - P0 bypasses queue limits and executes under `Claimed` or `Revoking` in the current epoch.
-    /// - If `domain` is `Poisoned`, fails closed immediately without spawning a second writer.
+    /// Executes `op` synchronously on the dedicated Single-Writer thread of `domain`.
     pub fn execute_sync<T, F>(
         &self,
         domain: HardwareDomain,
@@ -392,13 +511,24 @@ impl HardwareArbiter {
         T: Send + 'static,
         F: FnOnce(FencingToken) -> T + Send + 'static,
     {
+        if let Some(from) = CURRENT_WORKER_DOMAIN.with(Cell::get) {
+            return Err(ArbiterError::ReentrantCall {
+                from_domain: from.as_str(),
+                target_domain: domain.as_str(),
+            });
+        }
         if self.domain_health(domain) == HardwareHealth::Poisoned {
             return Err(ArbiterError::DomainPoisoned {
                 domain: domain.as_str(),
             });
         }
-        let ownership = self.ownership();
-        let issued_epoch = self.current_epoch();
+
+        // Atomic admission under ownership mutex.
+        let (ownership, issued_epoch) = {
+            let own = self.ownership.lock().unwrap_or_else(|e| e.into_inner());
+            let ep = self.epoch.load(Ordering::Acquire);
+            (*own, ep)
+        };
 
         if priority != ArbiterPriority::P0Safety {
             if !matches!(ownership, OwnershipState::Claimed(_)) {
@@ -429,22 +559,52 @@ impl HardwareArbiter {
 
         let result_slot: ResultSlot<T> = Arc::new((Mutex::new(None), Condvar::new()));
         let slot_for_worker = Arc::clone(&result_slot);
-        let p0_for_worker = priority == ArbiterPriority::P0Safety;
+        let slot_for_cancel = Arc::clone(&result_slot);
+        let started = Arc::new(AtomicBool::new(false));
+        let started_for_worker = Arc::clone(&started);
+        let caller_aborted = Arc::new(AtomicBool::new(false));
+        let aborted_for_worker = Arc::clone(&caller_aborted);
+        let q_for_panic = Arc::clone(&exec.queue);
 
         let boxed: BoxedTask = Box::new(move |token: FencingToken| {
-            let out = if !p0_for_worker && token.is_cancelled() {
+            let out = if token.is_cancelled() || aborted_for_worker.load(Ordering::Acquire) {
                 Err(ArbiterError::CancelledBeforeStart)
             } else {
-                Ok(op(token))
+                started_for_worker.store(true, Ordering::Release);
+                match catch_unwind(AssertUnwindSafe(move || op(token))) {
+                    Ok(v) => Ok(v),
+                    Err(_) => {
+                        let (qlock, _) = &*q_for_panic;
+                        let mut q = qlock.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.health == HardwareHealth::Healthy {
+                            q.health = HardwareHealth::Degraded;
+                        }
+                        Err(ArbiterError::TaskPanicked {
+                            domain: domain.as_str(),
+                        })
+                    }
+                }
             };
             let (rlock, rcv) = &*slot_for_worker;
             let mut guard = rlock.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(out);
+            if guard.is_none() {
+                *guard = Some(out);
+            }
             rcv.notify_all();
         });
 
+        let on_cancel: BoxedCancel = Box::new(move |err: ArbiterError| {
+            let (rlock, rcv) = &*slot_for_cancel;
+            let mut guard = rlock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(Err(err));
+            }
+            rcv.notify_all();
+        });
+
+        // Enqueue under per-domain lock.
         {
-            let (lock, cv) = &*exec.queue;
+            let (lock, cvar) = &*exec.queue;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             if q.stopped {
                 return Err(ArbiterError::WorkerStopped {
@@ -457,14 +617,19 @@ impl HardwareArbiter {
                 });
             }
 
-            let queued = QueuedTask {
+            let item = QueuedTask {
                 issued_epoch,
+                is_p0: priority == ArbiterPriority::P0Safety,
                 coalesce_key: coalesce_key.clone(),
                 task: boxed,
+                on_cancel: Some(on_cancel),
             };
 
             match priority {
-                ArbiterPriority::P0Safety => q.p0.push_back(queued),
+                ArbiterPriority::P0Safety => {
+                    exec.p0_pending.fetch_add(1, Ordering::AcqRel);
+                    q.p0.push_back(item);
+                }
                 ArbiterPriority::P1ProfileTx => {
                     if q.p1.len() >= self.limits.p1_limit {
                         return Err(ArbiterError::QueueFull {
@@ -472,7 +637,7 @@ impl HardwareArbiter {
                             priority,
                         });
                     }
-                    q.p1.push_back(queued);
+                    q.p1.push_back(item);
                 }
                 ArbiterPriority::P2Interactive => {
                     if let Some(ref key) = coalesce_key {
@@ -480,7 +645,11 @@ impl HardwareArbiter {
                             q.p2.iter()
                                 .position(|t| t.coalesce_key.as_deref() == Some(key.as_str()))
                         {
-                            q.p2.remove(pos);
+                            if let Some(evicted) = q.p2.remove(pos) {
+                                evicted.cancel(ArbiterError::Coalesced {
+                                    domain: domain.as_str(),
+                                });
+                            }
                         }
                     }
                     if q.p2.len() >= self.limits.p2_limit {
@@ -489,13 +658,21 @@ impl HardwareArbiter {
                             priority,
                         });
                     }
-                    q.p2.push_back(queued);
+                    q.p2.push_back(item);
                 }
                 ArbiterPriority::P3Periodic => {
-                    if q.p3.len() >= self.limits.p3_limit {
-                        let _ = q.p3.pop_front();
+                    if self.limits.p3_limit == 0 {
+                        return Err(ArbiterError::QueueFull {
+                            domain: domain.as_str(),
+                            priority,
+                        });
                     }
-                    q.p3.push_back(queued);
+                    if q.p3.len() >= self.limits.p3_limit {
+                        if let Some(evicted) = q.p3.pop_front() {
+                            evicted.cancel(ArbiterError::CancelledBeforeStart);
+                        }
+                    }
+                    q.p3.push_back(item);
                 }
                 ArbiterPriority::P4Telemetry => {
                     if q.p4.len() >= self.limits.p4_limit {
@@ -504,48 +681,67 @@ impl HardwareArbiter {
                             priority,
                         });
                     }
-                    q.p4.push_back(queued);
+                    q.p4.push_back(item);
                 }
             }
-            cv.notify_one();
+            cvar.notify_one();
         }
 
+        // Wait bounded by `timeout`.
         let (rlock, rcv) = &*result_slot;
-        let mut guard = rlock.lock().unwrap_or_else(|e| e.into_inner());
-        let (g, wait_res) = rcv
+        let guard = rlock.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, wait_res) = rcv
             .wait_timeout_while(guard, timeout, |slot| slot.is_none())
             .unwrap_or_else(|e| e.into_inner());
-        guard = g;
+
         if let Some(res) = guard.take() {
             return res;
         }
         if wait_res.timed_out() {
-            if domain == HardwareDomain::Ec {
-                self.mark_domain_poisoned(HardwareDomain::Ec);
+            // Release result_slot lock BEFORE mark_domain_poisoned so drain_all_with -> on_cancel never self-deadlocks!
+            drop(guard);
+            caller_aborted.store(true, Ordering::Release);
+            // Poison the domain only when in-flight hardware I/O actually hung (or P0 EC timed out).
+            if started.load(Ordering::Acquire)
+                || (domain == HardwareDomain::Ec && priority == ArbiterPriority::P0Safety)
+            {
+                self.mark_domain_poisoned(domain);
             }
             return Err(ArbiterError::TimedOut {
                 domain: domain.as_str(),
                 timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             });
         }
-        Err(ArbiterError::WorkerStopped {
-            domain: domain.as_str(),
-        })
+        Err(ArbiterError::CancelledBeforeStart)
     }
 
-    /// Signals all 6 workers to stop and joins them cleanly (best-effort for poisoned workers).
+    /// Signals all worker threads to stop, drains pending waiters, and joins non-wedged workers
+    /// with a bounded per-worker wait (`<= 200 ms`) so wedged OS I/O never deadlocks shutdown.
     pub fn shutdown_workers(&self) {
-        for exec in self.executors.values() {
-            let (lock, cv) = &*exec.queue;
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            q.stopped = true;
-            cv.notify_all();
-        }
+        let current_tid = thread::current().id();
         for (domain, exec) in &self.executors {
-            let is_poisoned = self.domain_health(*domain) == HardwareHealth::Poisoned;
-            if !is_poisoned {
+            let (lock, cvar) = &*exec.queue;
+            {
+                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                q.stopped = true;
+                q.drain_all_with(ArbiterError::WorkerStopped {
+                    domain: domain.as_str(),
+                });
+                cvar.notify_all();
+            }
+            let (ex_lock, ex_cv) = &*exec.exited;
+            let ex_guard = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (ex_guard, _) = ex_cv
+                .wait_timeout_while(ex_guard, Duration::from_millis(200), |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+            let exited_cleanly = *ex_guard;
+            drop(ex_guard);
+
+            if exited_cleanly {
                 if let Some(handle) = exec.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = handle.join();
+                    if handle.thread().id() != current_tid {
+                        let _ = handle.join();
+                    }
                 }
             }
         }

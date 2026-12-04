@@ -26,7 +26,7 @@ impl CapabilityId {
     }
 }
 
-/// Logical hardware domain owning a capability.
+/// Logical hardware domain owning a capability (`#[serde(other)] Unknown` for forward-compat).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityDomain {
@@ -38,6 +38,8 @@ pub enum CapabilityDomain {
     Lighting,
     Power,
     System,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Runtime availability of a capability (`M16 §2.3`).
@@ -58,6 +60,9 @@ impl CapabilityAvailability {
 }
 
 /// Value constraints advertised for a capability.
+///
+/// `Custom { value }` uses a named field so arbitrary JSON values (arrays, numbers, nulls,
+/// or objects containing a `"type"` key) serialize cleanly under internal tagging.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CapabilityConstraints {
@@ -71,7 +76,9 @@ pub enum CapabilityConstraints {
         values: Vec<String>,
     },
     Bool,
-    Custom(Value),
+    Custom {
+        value: Value,
+    },
 }
 
 /// Declarative descriptor of a single hardware/system capability.
