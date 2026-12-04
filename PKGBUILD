@@ -25,7 +25,7 @@ install=ucc.install
 # Settings are created/imported locally, never shipped in the public package.
 # Release tarball checksum is populated by `cargo xtask release` (or overridden via UCC_TARBALL_SHA256).
 # Local source-tree builds set UCC_SOURCE_DIR=/path/to/UCC and bypass tarball download.
-_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'
+_release_sha256='99c96d98ea1ecd3c3f864145612ec965a20b8e648767506425975f21cf7268a6'
 if [[ -n ${UCC_SOURCE_DIR:-} ]]; then
   source=()
   sha256sums=()
