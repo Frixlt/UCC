@@ -265,10 +265,10 @@ pub enum ActionPayload {
 }
 
 impl ActionPayload {
-    /// Canonical `ActionId` corresponding to this payload (`request.id == payload.action_id()`).
+    /// Static canonical action identifier string (`request.id.as_str() == payload.action_id_str()`).
     #[must_use]
-    pub fn action_id(&self) -> ActionId {
-        let s = match self {
+    pub const fn action_id_str(&self) -> &'static str {
+        match self {
             Self::Core(cmd) => match cmd {
                 CoreCommand::SetActiveProfile { .. } => "core.profile.set_active",
                 CoreCommand::ApplyProfile { .. } => "core.profile.apply",
@@ -307,8 +307,13 @@ impl ActionPayload {
                 CoreCommand::UnregisterPowerRequest { .. } => "core.power.unregister_request",
                 CoreCommand::ManagePluginReserved { .. } => "plugin.manage",
             },
-        };
-        ActionId::new(s)
+        }
+    }
+
+    /// Canonical `ActionId` corresponding to this payload (`request.id == payload.action_id()`).
+    #[must_use]
+    pub fn action_id(&self) -> ActionId {
+        ActionId::new(self.action_id_str())
     }
 
     /// Single source of truth for required `PrivilegeLevel` (`M16 §2.1`).
@@ -652,13 +657,29 @@ fn validate_nested_json_str(raw: &str, field: &str) -> Result<(), ActionError> {
         ));
     }
     check_json_depth(raw, MAX_ACTION_JSON_DEPTH)?;
-    serde_json::from_str::<Value>(raw).map_err(|e| {
+    serde_json::from_str::<serde::de::IgnoredAny>(raw).map_err(|e| {
         ActionError::non_retryable(
             ActionErrorCode::ValidationError,
             format!("invalid JSON in {field}: {e}"),
         )
     })?;
     Ok(())
+}
+
+fn parse_nested_json_str(raw: &str, field: &str) -> Result<Value, ActionError> {
+    if raw.len() > MAX_ACTION_REQUEST_BYTES {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("{field} exceeds maximum {MAX_ACTION_REQUEST_BYTES} bytes"),
+        ));
+    }
+    check_json_depth(raw, MAX_ACTION_JSON_DEPTH)?;
+    serde_json::from_str::<Value>(raw).map_err(|e| {
+        ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("invalid JSON in {field}: {e}"),
+        )
+    })
 }
 
 fn validate_pump_table_safety(v: &Value) -> Result<(), ActionError> {
@@ -820,14 +841,13 @@ impl ActionRequest {
             ));
         }
 
-        let expected_id = self.payload.action_id();
-        if self.id != expected_id {
+        let expected_id = self.payload.action_id_str();
+        if self.id.as_str() != expected_id {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::ValidationError,
                 format!(
-                    "action id mismatch: request id '{}' != payload action_id '{}'",
-                    self.id.as_str(),
-                    expected_id.as_str()
+                    "action id mismatch: request id '{}' != payload action_id '{expected_id}'",
+                    self.id.as_str()
                 ),
             ));
         }
@@ -853,7 +873,10 @@ impl ActionRequest {
             }
         }
 
-        if self.payload.required_privilege() == PrivilegeLevel::ManagePlugins {
+        if matches!(
+            self.payload,
+            ActionPayload::Core(CoreCommand::ManagePluginReserved { .. })
+        ) {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::UnsupportedInVersion,
                 "ManagePlugins actions are reserved and rejected in v1.1/v1.2",
@@ -866,10 +889,125 @@ impl ActionRequest {
                 .map_err(|msg| ActionError::non_retryable(ActionErrorCode::ValidationError, msg))?;
         }
 
-        self.payload.validate_pre_auth()?;
-        self.payload.validate_safety()?;
+        self.validate_payload_and_safety_only()
+    }
 
-        Ok(())
+    /// Runs Step 1 pre-auth structural & safety validation and returns the required
+    /// `PrivilegeLevel` in a single nested JSON parse (avoiding redundant DOM parsing).
+    pub fn validate_pre_auth_and_privilege(&self) -> Result<PrivilegeLevel, ActionError> {
+        if !self
+            .schema_version
+            .is_compatible_for_mutation(CONTRACT_VERSION)
+        {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::UnsupportedSchemaVersion,
+                format!(
+                    "unsupported contract schema version {} (server supports {}.0..={})",
+                    self.schema_version, CONTRACT_VERSION.major, CONTRACT_VERSION
+                ),
+            ));
+        }
+
+        let expected_id = self.payload.action_id_str();
+        if self.id.as_str() != expected_id {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                format!(
+                    "action id mismatch: request id '{}' != payload action_id '{expected_id}'",
+                    self.id.as_str()
+                ),
+            ));
+        }
+
+        if let Some(ref key) = self.idempotency_key {
+            if key.is_empty()
+                || key.len() > MAX_IDEMPOTENCY_KEY_LEN
+                || !key.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "idempotency_key must be 1..=128 printable ASCII bytes",
+                ));
+            }
+        }
+
+        if let Some(deadline_ms) = self.deadline_ms {
+            if deadline_ms == 0 || deadline_ms > MAX_ACTION_DEADLINE_MS {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    format!("deadline_ms must be in 1..={MAX_ACTION_DEADLINE_MS}"),
+                ));
+            }
+        }
+
+        if matches!(
+            self.payload,
+            ActionPayload::Core(CoreCommand::ManagePluginReserved { .. })
+        ) {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::UnsupportedInVersion,
+                "ManagePlugins actions are reserved and rejected in v1.1/v1.2",
+            ));
+        }
+
+        if let Some(ref lease) = self.lease {
+            lease
+                .validate()
+                .map_err(|msg| ActionError::non_retryable(ActionErrorCode::ValidationError, msg))?;
+        }
+
+        match &self.payload {
+            ActionPayload::Core(
+                CoreCommand::ApplyProfile { profile_json }
+                | CoreCommand::AddCustomProfile { profile_json }
+                | CoreCommand::SaveCustomProfile { profile_json }
+                | CoreCommand::UpdateCustomProfile { profile_json },
+            ) => {
+                let val = parse_nested_json_str(profile_json, "profile_json")?;
+                validate_profile_pump_safety(&val)?;
+                Ok(if profile_value_requires_manage_hardware(&val) {
+                    PrivilegeLevel::ManageHardware
+                } else {
+                    PrivilegeLevel::Control
+                })
+            }
+            ActionPayload::Core(CoreCommand::ApplyFanProfiles { fan_profiles_json }) => {
+                let val = parse_nested_json_str(fan_profiles_json, "fan_profiles_json")?;
+                validate_fan_profile_pump_safety(&val, 0)?;
+                Ok(if fan_profile_value_requires_manage_hardware(&val, 0) {
+                    PrivilegeLevel::ManageHardware
+                } else {
+                    PrivilegeLevel::Control
+                })
+            }
+            _ => {
+                self.payload.validate_pre_auth()?;
+                self.payload.validate_safety()?;
+                Ok(self.payload.required_privilege())
+            }
+        }
+    }
+
+    fn validate_payload_and_safety_only(&self) -> Result<(), ActionError> {
+        match &self.payload {
+            ActionPayload::Core(
+                CoreCommand::ApplyProfile { profile_json }
+                | CoreCommand::AddCustomProfile { profile_json }
+                | CoreCommand::SaveCustomProfile { profile_json }
+                | CoreCommand::UpdateCustomProfile { profile_json },
+            ) => {
+                let val = parse_nested_json_str(profile_json, "profile_json")?;
+                validate_profile_pump_safety(&val)
+            }
+            ActionPayload::Core(CoreCommand::ApplyFanProfiles { fan_profiles_json }) => {
+                let val = parse_nested_json_str(fan_profiles_json, "fan_profiles_json")?;
+                validate_fan_profile_pump_safety(&val, 0)
+            }
+            _ => {
+                self.payload.validate_pre_auth()?;
+                self.payload.validate_safety()
+            }
+        }
     }
 
     /// Bounded pre-auth JSON parser (`<= MAX_ACTION_REQUEST_BYTES`, `depth <= MAX_ACTION_JSON_DEPTH`).
@@ -1054,44 +1192,28 @@ pub fn profile_value_requires_manage_hardware(val: &Value) -> bool {
         },
         _ => true,
     };
+    if has_custom_tdp {
+        return true;
+    }
 
-    let fan = root.get("fan").and_then(Value::as_object);
-    let disables_fan_control = fan
-        .and_then(|f| f.get("useControl"))
-        .is_some_and(|v| match v {
-            Value::Null => false,
-            Value::Bool(b) => !b,
-            _ => true,
-        });
-    let disables_wc_auto_control =
-        fan.and_then(|f| f.get("autoControlWC"))
-            .is_some_and(|v| match v {
-                Value::Null => false,
-                Value::Bool(b) => !b,
-                _ => true,
-            });
-    let invalid_wc_enable_flag = fan
-        .and_then(|f| f.get("enableWaterCooler"))
-        .is_some_and(|v| !v.is_null() && !v.is_boolean());
-    let has_zero_manual_fan_speed =
-        fan.and_then(|f| f.get("manualFanSpeed"))
-            .is_some_and(|v| match v {
-                Value::Null => false,
-                Value::Number(n) => n.as_i64().is_none_or(|s| s == 0),
-                _ => true,
-            });
-    let has_wc_pump_table = fan
-        .and_then(|f| f.get("tablePump"))
-        .is_some_and(wc_pump_table_non_empty);
-    let has_zero_wc_fan_table = fan.is_some_and(|f| {
-        f.get("tableWaterCoolerFan")
-            .is_some_and(wc_fan_table_has_zero_speed)
-            || (fan_table_is_absent_or_empty(f.get("tableWaterCoolerFan"))
-                && (f.get("tableCPU").is_some_and(wc_fan_table_has_zero_speed)
-                    || f.get("tableGPU").is_some_and(wc_fan_table_has_zero_speed)))
-    });
+    if root
+        .get("nvidiaDynamicBoostW")
+        .is_some_and(|v| !v.is_null())
+        || root
+            .get("cpu")
+            .and_then(|c| c.get("maxTempC"))
+            .is_some_and(|v| !v.is_null())
+        || root
+            .get("nvidiaPowerCTRLProfile")
+            .and_then(|n| n.get("cTGPOffset"))
+            .is_some_and(|v| !v.is_null())
+        || root.get("ctgpOffset").is_some_and(|v| !v.is_null())
+        || root.get("nvidiaCTGPOffset").is_some_and(|v| !v.is_null())
+    {
+        return true;
+    }
 
-    let has_top_charging = [
+    if [
         "chargingProfile",
         "chargingPriority",
         "chargeStartThreshold",
@@ -1099,9 +1221,12 @@ pub fn profile_value_requires_manage_hardware(val: &Value) -> bool {
         "chargeType",
     ]
     .iter()
-    .any(|k| root.get(*k).is_some_and(has_active_charging_value));
+    .any(|k| root.get(*k).is_some_and(has_active_charging_value))
+    {
+        return true;
+    }
 
-    let has_nested_charging = root
+    if root
         .get("charging")
         .and_then(Value::as_object)
         .is_some_and(|obj| {
@@ -1114,44 +1239,45 @@ pub fn profile_value_requires_manage_hardware(val: &Value) -> bool {
             ]
             .iter()
             .any(|k| obj.get(*k).is_some_and(has_active_charging_value))
-        });
+        })
+    {
+        return true;
+    }
 
-    let has_custom_ctgp = root
-        .get("nvidiaPowerCTRLProfile")
-        .and_then(|n| n.get("cTGPOffset"))
-        .is_some_and(|v| !v.is_null())
-        || root.get("ctgpOffset").is_some_and(|v| !v.is_null())
-        || root.get("nvidiaCTGPOffset").is_some_and(|v| !v.is_null());
-
-    let has_manual_pump_voltage = fan
-        .and_then(|f| f.get("manualPumpVoltage"))
-        .is_some_and(|v| match v {
+    let Some(f) = root.get("fan").and_then(Value::as_object) else {
+        return false;
+    };
+    if f.get("useControl").is_some_and(|v| match v {
+        Value::Null => false,
+        Value::Bool(b) => !b,
+        _ => true,
+    }) || f.get("autoControlWC").is_some_and(|v| match v {
+        Value::Null => false,
+        Value::Bool(b) => !b,
+        _ => true,
+    }) || f
+        .get("enableWaterCooler")
+        .is_some_and(|v| !v.is_null() && !v.is_boolean())
+        || f.get("manualFanSpeed").is_some_and(|v| match v {
+            Value::Null => false,
+            Value::Number(n) => n.as_i64().is_none_or(|s| s == 0),
+            _ => true,
+        })
+        || f.get("manualPumpVoltage").is_some_and(|v| match v {
             Value::Null => false,
             Value::Number(n) => n.as_i64().is_none_or(|code| code != -1),
             _ => true,
-        });
+        })
+        || f.get("tablePump").is_some_and(wc_pump_table_non_empty)
+    {
+        return true;
+    }
 
-    let has_dynamic_boost = root
-        .get("nvidiaDynamicBoostW")
-        .is_some_and(|v| !v.is_null());
-    let has_tcc_limit = root
-        .get("cpu")
-        .and_then(|c| c.get("maxTempC"))
-        .is_some_and(|v| !v.is_null());
-
-    has_custom_tdp
-        || disables_fan_control
-        || disables_wc_auto_control
-        || invalid_wc_enable_flag
-        || has_zero_manual_fan_speed
-        || has_wc_pump_table
-        || has_zero_wc_fan_table
-        || has_top_charging
-        || has_nested_charging
-        || has_custom_ctgp
-        || has_manual_pump_voltage
-        || has_dynamic_boost
-        || has_tcc_limit
+    let wc_fan = f.get("tableWaterCoolerFan");
+    wc_fan.is_some_and(wc_fan_table_has_zero_speed)
+        || (fan_table_is_absent_or_empty(wc_fan)
+            && (f.get("tableCPU").is_some_and(wc_fan_table_has_zero_speed)
+                || f.get("tableGPU").is_some_and(wc_fan_table_has_zero_speed)))
 }
 
 /// Fail-closed check whether a raw JSON profile string requires `ManageHardware`.
@@ -1176,28 +1302,36 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
     }
     match val {
         Value::Object(obj) => {
-            let has_pump = ["tablePump", "pump"]
-                .iter()
-                .any(|k| obj.get(*k).is_some_and(wc_pump_table_non_empty));
-            let has_zero_wc_explicit = ["tableWaterCoolerFan", "waterCoolerFan"]
-                .iter()
-                .any(|k| obj.get(*k).is_some_and(wc_fan_table_has_zero_speed));
-            let wc_fan_absent_or_empty = if obj.contains_key("tableWaterCoolerFan") {
-                fan_table_is_absent_or_empty(obj.get("tableWaterCoolerFan"))
-            } else {
-                fan_table_is_absent_or_empty(obj.get("waterCoolerFan"))
-            };
-            let has_zero_wc = has_zero_wc_explicit
-                || (wc_fan_absent_or_empty
-                    && ["tableCPU", "cpu", "tableGPU", "gpu"]
-                        .iter()
-                        .any(|k| obj.get(*k).is_some_and(wc_fan_table_has_zero_speed)));
-            let has_manual_pump = obj.get("manualPumpVoltage").is_some_and(|v| match v {
+            if obj.get("manualPumpVoltage").is_some_and(|v| match v {
                 Value::Null => false,
                 Value::Number(n) => n.as_i64().is_none_or(|c| c != -1),
                 _ => true,
-            });
-            if has_pump || has_zero_wc || has_manual_pump {
+            }) {
+                return true;
+            }
+            if ["tablePump", "pump"]
+                .iter()
+                .any(|k| obj.get(*k).is_some_and(wc_pump_table_non_empty))
+            {
+                return true;
+            }
+            let wc_primary = obj.get("tableWaterCoolerFan");
+            let wc_alias = obj.get("waterCoolerFan");
+            if wc_primary.is_some_and(wc_fan_table_has_zero_speed)
+                || wc_alias.is_some_and(wc_fan_table_has_zero_speed)
+            {
+                return true;
+            }
+            let wc_fan_absent_or_empty = if wc_primary.is_some() {
+                fan_table_is_absent_or_empty(wc_primary)
+            } else {
+                fan_table_is_absent_or_empty(wc_alias)
+            };
+            if wc_fan_absent_or_empty
+                && ["tableCPU", "cpu", "tableGPU", "gpu"]
+                    .iter()
+                    .any(|k| obj.get(*k).is_some_and(wc_fan_table_has_zero_speed))
+            {
                 return true;
             }
             obj.iter().any(|(k, v)| {

@@ -447,12 +447,16 @@ impl CpuDomainController {
                             st.applied.committed_at_ns =
                                 st.applied.committed_at_ns.max(now_awake_ns);
                             st.applied.cpu_status = AppliedDomainStatus::Applied;
-                            if st.observed.domain_health.get("sysfs_cpu")
-                                != Some(&HardwareHealth::Poisoned)
-                            {
-                                st.observed
-                                    .domain_health
-                                    .insert("sysfs_cpu".to_string(), HardwareHealth::Healthy);
+                            match st.observed.domain_health.get_mut("sysfs_cpu") {
+                                Some(h) if *h != HardwareHealth::Poisoned => {
+                                    *h = HardwareHealth::Healthy;
+                                }
+                                Some(_) => {}
+                                None => {
+                                    st.observed
+                                        .domain_health
+                                        .insert("sysfs_cpu".to_string(), HardwareHealth::Healthy);
+                                }
                             }
                             st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
                         });
@@ -461,12 +465,16 @@ impl CpuDomainController {
                     Err(err) => {
                         ss.commit_transition(|st| {
                             st.applied.cpu_status = AppliedDomainStatus::Failed;
-                            if st.observed.domain_health.get("sysfs_cpu")
-                                != Some(&HardwareHealth::Poisoned)
-                            {
-                                st.observed
-                                    .domain_health
-                                    .insert("sysfs_cpu".to_string(), HardwareHealth::Degraded);
+                            match st.observed.domain_health.get_mut("sysfs_cpu") {
+                                Some(h) if *h != HardwareHealth::Poisoned => {
+                                    *h = HardwareHealth::Degraded;
+                                }
+                                Some(_) => {}
+                                None => {
+                                    st.observed
+                                        .domain_health
+                                        .insert("sysfs_cpu".to_string(), HardwareHealth::Degraded);
+                                }
                             }
                             *st.transition_status = TransitionStatus::PartialDegraded;
                         });

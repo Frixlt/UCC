@@ -55,7 +55,7 @@ impl<P: OdmTdpHardwarePort> OdmTdpStep<P> {
         ResourceValue::Bytes(bytes)
     }
 
-    fn decode_state(val: &ResourceValue) -> Option<(Option<u8>, Vec<u32>)> {
+    fn decode_state_raw(val: &ResourceValue) -> Option<(Option<u8>, &[[u8; 4]])> {
         let ResourceValue::Bytes(bytes) = val else {
             return None;
         };
@@ -67,12 +67,16 @@ impl<P: OdmTdpHardwarePort> OdmTdpStep<P> {
             1 => Some(bytes[1]),
             _ => return None,
         };
-        let mut tdp = Vec::with_capacity((bytes.len() - 2) / 4);
         let (chunks, _) = bytes[2..].as_chunks::<4>();
-        for chunk in chunks {
-            tdp.push(u32::from_le_bytes(*chunk));
-        }
-        Some((odm, tdp))
+        Some((odm, chunks))
+    }
+
+    fn tdp_matches_chunks(tdp: &[u32], chunks: &[[u8; 4]]) -> bool {
+        tdp.len() == chunks.len()
+            && tdp
+                .iter()
+                .zip(chunks)
+                .all(|(&w, c)| w == u32::from_le_bytes(*c))
     }
 }
 
@@ -118,9 +122,9 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
     fn verify_readback(&self, expected: &ResourceValue) -> Result<(), StepError> {
         let observed_tdp = self.port.read_tdp().map_err(StepError::ApplyError)?;
         let observed_odm = self.port.read_odm_mode().map_err(StepError::ApplyError)?;
-        let (_, expected_tdp) = Self::decode_state(expected)
+        let (_, expected_tdp_chunks) = Self::decode_state_raw(expected)
             .ok_or_else(|| StepError::ApplyError("corrupt expected odm_tdp state".to_string()))?;
-        if observed_tdp != expected_tdp {
+        if !Self::tdp_matches_chunks(&observed_tdp, expected_tdp_chunks) {
             return Err(StepError::ReadbackMismatch {
                 expected: expected.clone(),
                 observed: Self::encode_state(observed_odm, &observed_tdp),
@@ -154,10 +158,10 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
                 observed: Self::encode_state(obs_odm, &obs_tdp),
             };
         }
-        let Some((base_odm, base_tdp)) = Self::decode_state(baseline) else {
+        let Some((base_odm, base_tdp_chunks)) = Self::decode_state_raw(baseline) else {
             return CasOutcome::Failed("invalid baseline encoding".to_string());
         };
-        let Some((target_odm, target_tdp)) = Self::decode_state(target) else {
+        let Some((target_odm, target_tdp_chunks)) = Self::decode_state_raw(target) else {
             return CasOutcome::Failed("invalid target encoding".to_string());
         };
         let Ok(live_tdp) = self.port.read_tdp() else {
@@ -167,13 +171,16 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
             return CasOutcome::Failed("failed reading live ODM before compensation".to_string());
         };
 
+        let live_at_base = Self::tdp_matches_chunks(&live_tdp, base_tdp_chunks);
         let odm_at_base = base_odm.is_some() && live_odm == base_odm;
-        if live_tdp == base_tdp && odm_at_base {
+        if live_at_base && odm_at_base {
             return CasOutcome::AlreadyBaseline;
         }
         let odm_conflict =
             matches!((live_odm, target_odm), (Some(l), Some(t)) if l != t && Some(l) != base_odm);
-        if (live_tdp != target_tdp && live_tdp != base_tdp) || odm_conflict {
+        if (!live_at_base && !Self::tdp_matches_chunks(&live_tdp, target_tdp_chunks))
+            || odm_conflict
+        {
             return CasOutcome::Conflict {
                 observed: Self::encode_state(live_odm, &live_tdp),
             };
@@ -186,6 +193,10 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
         if let Err(e) = self.port.write_odm_mode(mode) {
             return CasOutcome::Failed(e);
         }
+        let base_tdp: Vec<u32> = base_tdp_chunks
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
         if let Err(e) = self.port.write_tdp(&base_tdp) {
             return CasOutcome::Failed(e);
         }

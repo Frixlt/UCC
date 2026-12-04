@@ -489,11 +489,14 @@ impl StateStore {
         F: FnOnce(&mut StateTransition<'_>),
     {
         let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let current = self.inner.load_full();
+        let current = self.inner.load();
+        let prev_rev = current.published_revision;
+        let prev_freshness = current.observed.freshness;
         let mut desired = (*current.desired).clone();
         let mut applied = (*current.applied).clone();
         let mut observed = (*current.observed).clone();
         let mut transition_status = current.transition_status;
+        drop(current);
 
         let mut tx = StateTransition {
             desired: &mut desired,
@@ -503,12 +506,9 @@ impl StateStore {
         };
         mutate(&mut tx);
 
-        observed
-            .freshness
-            .clamp_monotonic_against(&current.observed.freshness);
+        observed.freshness.clamp_monotonic_against(&prev_freshness);
 
-        let next_rev = current
-            .published_revision
+        let next_rev = prev_rev
             .checked_add(1)
             .expect("StateStore published_revision overflow");
         let next = Arc::new(StateSnapshot {
@@ -518,7 +518,9 @@ impl StateStore {
             observed: Arc::new(observed),
             transition_status,
         });
-        self.inner.store(Arc::clone(&next));
+        let prev = self.inner.swap(Arc::clone(&next));
+        drop(_guard);
+        drop(prev);
         (next_rev, next)
     }
 
@@ -534,31 +536,40 @@ impl StateStore {
         F: FnOnce(&mut StateTransition<'_>) -> Result<T, E>,
     {
         let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let current = self.inner.load_full();
+        let current = self.inner.load();
+        let prev_rev = current.published_revision;
         if let Some(expected) = expected_revision {
-            if current.published_revision != expected {
-                return Err(Ok(current.published_revision));
+            if prev_rev != expected {
+                return Err(Ok(prev_rev));
             }
         }
+        let prev_freshness = current.observed.freshness;
         let mut desired = (*current.desired).clone();
         let mut applied = (*current.applied).clone();
         let mut observed = (*current.observed).clone();
         let mut transition_status = current.transition_status;
+        drop(current);
 
-        let mut tx = StateTransition {
-            desired: &mut desired,
-            applied: &mut applied,
-            observed: &mut observed,
-            transition_status: &mut transition_status,
+        let res = {
+            let mut tx = StateTransition {
+                desired: &mut desired,
+                applied: &mut applied,
+                observed: &mut observed,
+                transition_status: &mut transition_status,
+            };
+            mutate(&mut tx)
         };
-        let out = mutate(&mut tx).map_err(Err)?;
+        let out = match res {
+            Ok(v) => v,
+            Err(err) => {
+                drop(_guard);
+                return Err(Err(err));
+            }
+        };
 
-        observed
-            .freshness
-            .clamp_monotonic_against(&current.observed.freshness);
+        observed.freshness.clamp_monotonic_against(&prev_freshness);
 
-        let next_rev = current
-            .published_revision
+        let next_rev = prev_rev
             .checked_add(1)
             .expect("StateStore published_revision overflow");
         let next = Arc::new(StateSnapshot {
@@ -568,7 +579,9 @@ impl StateStore {
             observed: Arc::new(observed),
             transition_status,
         });
-        self.inner.store(Arc::clone(&next));
+        let prev = self.inner.swap(Arc::clone(&next));
+        drop(_guard);
+        drop(prev);
         Ok((next_rev, next, out))
     }
 
@@ -583,16 +596,19 @@ impl StateStore {
         F: FnOnce(&mut StateTransition<'_>),
     {
         let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let current = self.inner.load_full();
+        let current = self.inner.load();
+        let prev_rev = current.published_revision;
         if let Some(expected) = expected_revision {
-            if current.published_revision != expected {
-                return Err(current.published_revision);
+            if prev_rev != expected {
+                return Err(prev_rev);
             }
         }
+        let prev_freshness = current.observed.freshness;
         let mut desired = (*current.desired).clone();
         let mut applied = (*current.applied).clone();
         let mut observed = (*current.observed).clone();
         let mut transition_status = current.transition_status;
+        drop(current);
 
         let mut tx = StateTransition {
             desired: &mut desired,
@@ -602,12 +618,9 @@ impl StateStore {
         };
         mutate(&mut tx);
 
-        observed
-            .freshness
-            .clamp_monotonic_against(&current.observed.freshness);
+        observed.freshness.clamp_monotonic_against(&prev_freshness);
 
-        let next_rev = current
-            .published_revision
+        let next_rev = prev_rev
             .checked_add(1)
             .expect("StateStore published_revision overflow");
         let next = Arc::new(StateSnapshot {
@@ -617,7 +630,9 @@ impl StateStore {
             observed: Arc::new(observed),
             transition_status,
         });
-        self.inner.store(Arc::clone(&next));
+        let prev = self.inner.swap(Arc::clone(&next));
+        drop(_guard);
+        drop(prev);
         Ok((next_rev, next))
     }
 
@@ -639,16 +654,22 @@ impl StateStore {
             return TelemetryPatchOutcome::DiscardedCancelled;
         }
         let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let current = self.inner.load_full();
-        if current
-            .observed
-            .freshness
+        let current = self.inner.load();
+        let prev_freshness = current.observed.freshness;
+        if prev_freshness
             .last_tick_attempt_ns
             .is_some_and(|prev| sample_started_at_ns < prev)
         {
             return TelemetryPatchOutcome::DiscardedCancelled;
         }
+        let prev_rev = current.published_revision;
+        let prev_committed_gen = current.applied.committed_gen;
+        let prev_committed_at_ns = current.applied.committed_at_ns;
+        let desired = Arc::clone(&current.desired);
+        let applied = Arc::clone(&current.applied);
+        let transition_status = current.transition_status;
         let mut observed = (*current.observed).clone();
+        drop(current);
 
         patch_sensors(&mut observed);
         observed.freshness.last_tick_attempt_ns = Some(
@@ -657,15 +678,12 @@ impl StateStore {
                 .last_tick_attempt_ns
                 .map_or(sample_started_at_ns, |v| v.max(sample_started_at_ns)),
         );
-        observed
-            .freshness
-            .clamp_monotonic_against(&current.observed.freshness);
+        observed.freshness.clamp_monotonic_against(&prev_freshness);
         let after_sensors_freshness = observed.freshness;
 
-        let is_stale_against_commit = ((current.applied.committed_gen > 0
-            || current.applied.committed_at_ns > 0)
-            && sample_started_at_ns <= current.applied.committed_at_ns)
-            || sampled_committed_gen < current.applied.committed_gen;
+        let is_stale_against_commit = ((prev_committed_gen > 0 || prev_committed_at_ns > 0)
+            && sample_started_at_ns <= prev_committed_at_ns)
+            || sampled_committed_gen < prev_committed_gen;
 
         if !is_stale_against_commit {
             patch_managed(&mut observed);
@@ -674,18 +692,19 @@ impl StateStore {
                 .clamp_monotonic_against(&after_sensors_freshness);
         }
 
-        let next_rev = current
-            .published_revision
+        let next_rev = prev_rev
             .checked_add(1)
             .expect("StateStore published_revision overflow");
         let next = Arc::new(StateSnapshot {
             published_revision: next_rev,
-            desired: Arc::clone(&current.desired),
-            applied: Arc::clone(&current.applied),
+            desired,
+            applied,
             observed: Arc::new(observed),
-            transition_status: current.transition_status,
+            transition_status,
         });
-        self.inner.store(next);
+        let prev = self.inner.swap(next);
+        drop(_guard);
+        drop(prev);
 
         if is_stale_against_commit {
             TelemetryPatchOutcome::PublishedSensorsOnly {

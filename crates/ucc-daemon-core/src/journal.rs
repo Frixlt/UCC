@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -35,23 +35,72 @@ struct SchemaHeader {
     schema_version: u16,
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
     }
-    hash
+
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+
+    #[inline]
+    const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+impl Write for Fnv1a64 {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn entry_checksum(schema_version: u16, tx_id: u64, entry: &JournalEntry) -> io::Result<u64> {
-    let mut payload = Vec::with_capacity(10);
-    payload.extend_from_slice(&schema_version.to_le_bytes());
-    payload.extend_from_slice(&tx_id.to_le_bytes());
-    let json = serde_json::to_vec(entry)
+    let mut hasher = Fnv1a64::new();
+    hasher.update(&schema_version.to_le_bytes());
+    hasher.update(&tx_id.to_le_bytes());
+    serde_json::to_writer(&mut hasher, entry)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    payload.extend_from_slice(&json);
-    Ok(fnv1a_64(&payload))
+    Ok(hasher.finish())
+}
+
+fn encode_record_line(
+    tx_id: u64,
+    entry: &JournalEntry,
+    entry_buf: &mut Vec<u8>,
+    out_buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    entry_buf.clear();
+    serde_json::to_writer(&mut *entry_buf, entry)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let mut hasher = Fnv1a64::new();
+    hasher.update(&TX_JOURNAL_SCHEMA_VERSION.to_le_bytes());
+    hasher.update(&tx_id.to_le_bytes());
+    hasher.update(entry_buf);
+    let checksum = hasher.finish();
+    write!(
+        out_buf,
+        "{{\"schema_version\":{TX_JOURNAL_SCHEMA_VERSION},\"tx_id\":{tx_id},\"checksum_fnv64\":{checksum},\"entry\":"
+    )?;
+    out_buf.extend_from_slice(entry_buf);
+    out_buf.extend_from_slice(b"}\n");
+    Ok(())
 }
 
 fn sync_parent_dir(path: &Path) -> io::Result<()> {
@@ -115,30 +164,29 @@ impl TxJournal {
     /// Rolls back partial writes via `set_len(prev_len)` on I/O failure and `fsync`s the parent
     /// directory when creating a new journal file.
     pub fn append_durable(&self, tx_id: u64, entry: &JournalEntry) -> io::Result<()> {
+        self.append_durable_batch(tx_id, std::slice::from_ref(entry))
+    }
+
+    /// Persists a non-interleaved batch of records in a single `write_all` + `sync_all` (`C05`).
+    ///
+    /// Rolls back the entire batch via `set_len(prev_len)` on I/O failure.
+    pub fn append_durable_batch(&self, tx_id: u64, entries: &[JournalEntry]) -> io::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         if self.inject_enospc.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "injected ENOSPC on TxJournal::append_durable",
             ));
         }
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        let mut entry_buf = Vec::with_capacity(256);
+        let mut batch_buf = Vec::with_capacity(entries.len().saturating_mul(320));
+        for entry in entries {
+            encode_record_line(tx_id, entry, &mut entry_buf, &mut batch_buf)?;
         }
-        let created = !self.path.exists();
 
-        let record = JournalRecordLine {
-            schema_version: TX_JOURNAL_SCHEMA_VERSION,
-            tx_id,
-            checksum_fnv64: entry_checksum(TX_JOURNAL_SCHEMA_VERSION, tx_id, entry)?,
-            entry: entry.clone(),
-        };
-        let mut line = serde_json::to_string(&record)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        line.push('\n');
-
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut opts = OpenOptions::new();
         opts.create(true).write(true).append(true);
         #[cfg(unix)]
@@ -146,24 +194,32 @@ impl TxJournal {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&self.path)?;
+        let mut file = match opts.open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = self.path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                opts.open(&self.path)?
+            }
+            Err(e) => return Err(e),
+        };
         let prev_len = file.metadata()?.len();
-        if prev_len.saturating_add(line.len() as u64) > MAX_JOURNAL_BYTES as u64 {
+        if prev_len.saturating_add(batch_buf.len() as u64) > MAX_JOURNAL_BYTES as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 format!("TxJournal would exceed MAX_JOURNAL_BYTES ({MAX_JOURNAL_BYTES})"),
             ));
         }
 
-        if let Err(err) = file
-            .write_all(line.as_bytes())
-            .and_then(|()| file.sync_all())
-        {
+        if let Err(err) = file.write_all(&batch_buf).and_then(|()| file.sync_all()) {
             let _ = file.set_len(prev_len);
             let _ = file.sync_all();
             return Err(err);
         }
-        if created || prev_len == 0 {
+        if prev_len == 0 {
             sync_parent_dir(&self.path)?;
         }
         Ok(())
@@ -241,28 +297,35 @@ impl TxJournal {
                 continue;
             }
 
-            // Check schema_version BEFORE full deserialization so downgrade fails closed even on last line.
-            if let Ok(hdr) = serde_json::from_str::<SchemaHeader>(line_str) {
-                if hdr.schema_version != TX_JOURNAL_SCHEMA_VERSION {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "unsupported TxJournal schema_version {}",
-                            hdr.schema_version
-                        ),
-                    ));
-                }
-            }
-
-            // A record at EOF without a trailing newline is an uncommitted/torn tail; truncate it so
-            // the next append_durable() never concatenates two JSON objects onto one line.
+            // A record at EOF without a trailing newline is an uncommitted/torn tail; still check
+            // schema_version first so future-schema downgrade fails closed even on the last line.
             if at_eof && !buf.ends_with(b"\n") {
+                if let Ok(hdr) = serde_json::from_str::<SchemaHeader>(line_str) {
+                    if hdr.schema_version != TX_JOURNAL_SCHEMA_VERSION {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "unsupported TxJournal schema_version {}",
+                                hdr.schema_version
+                            ),
+                        ));
+                    }
+                }
                 truncated_torn_tail = true;
                 break;
             }
 
             match serde_json::from_str::<JournalRecordLine>(line_str) {
                 Ok(rec) => {
+                    if rec.schema_version != TX_JOURNAL_SCHEMA_VERSION {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "unsupported TxJournal schema_version {}",
+                                rec.schema_version
+                            ),
+                        ));
+                    }
                     let expected_ck = entry_checksum(rec.schema_version, rec.tx_id, &rec.entry)?;
                     if rec.checksum_fnv64 != expected_ck {
                         if at_eof {
@@ -279,11 +342,22 @@ impl TxJournal {
                     current_offset = next_offset;
                     valid_end_offset = next_offset;
                 }
-                Err(_) if at_eof => {
-                    truncated_torn_tail = true;
-                    break;
-                }
                 Err(err) => {
+                    if let Ok(hdr) = serde_json::from_str::<SchemaHeader>(line_str) {
+                        if hdr.schema_version != TX_JOURNAL_SCHEMA_VERSION {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "unsupported TxJournal schema_version {}",
+                                    hdr.schema_version
+                                ),
+                            ));
+                        }
+                    }
+                    if at_eof {
+                        truncated_torn_tail = true;
+                        break;
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("corrupt TxJournal line {line_num}: {err}"),
@@ -301,20 +375,31 @@ impl TxJournal {
             file.sync_all()?;
         }
 
-        // Collapse latest WriteState per (tx_id, op_id) to detect unresolved transactions.
-        let mut latest: BTreeMap<(u64, u64), JournalEntry> = BTreeMap::new();
+        // Collapse latest WriteState per (tx_id, op_id) by reference, then scan once in tx_id order.
+        let mut latest: BTreeMap<(u64, u64), &JournalEntry> = BTreeMap::new();
         for (tx_id, entry) in &valid_entries {
-            latest.insert((*tx_id, entry.op_id.0), entry.clone());
-        }
-        let mut by_tx: BTreeMap<u64, Vec<JournalEntry>> = BTreeMap::new();
-        for ((tx_id, _), entry) in latest {
-            by_tx.entry(tx_id).or_default().push(entry);
+            latest.insert((*tx_id, entry.op_id.0), entry);
         }
         let mut unresolved_tx_ids = Vec::new();
-        for (tx_id, entries) in by_tx {
-            let outcome = compute_tx_outcome(&entries);
+        let mut cur_tx: Option<u64> = None;
+        let mut scratch: Vec<JournalEntry> = Vec::new();
+        for ((tx_id, _), entry) in latest {
+            if cur_tx != Some(tx_id) {
+                if let Some(prev_tx) = cur_tx {
+                    let outcome = compute_tx_outcome(&scratch);
+                    if matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied) {
+                        unresolved_tx_ids.push(prev_tx);
+                    }
+                    scratch.clear();
+                }
+                cur_tx = Some(tx_id);
+            }
+            scratch.push(entry.clone());
+        }
+        if let Some(prev_tx) = cur_tx {
+            let outcome = compute_tx_outcome(&scratch);
             if matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied) {
-                unresolved_tx_ids.push(tx_id);
+                unresolved_tx_ids.push(prev_tx);
             }
         }
 
@@ -344,20 +429,20 @@ impl TxJournal {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            let mut tmp = opts.open(&tmp_path)?;
+            let tmp = opts.open(&tmp_path)?;
+            let mut writer = BufWriter::new(tmp);
+            let mut entry_buf = Vec::with_capacity(256);
+            let mut line_buf = Vec::with_capacity(320);
             for (tx_id, entry) in &report.valid_entries {
                 if retain.contains(tx_id) {
-                    let rec = JournalRecordLine {
-                        schema_version: TX_JOURNAL_SCHEMA_VERSION,
-                        tx_id: *tx_id,
-                        checksum_fnv64: entry_checksum(TX_JOURNAL_SCHEMA_VERSION, *tx_id, entry)?,
-                        entry: entry.clone(),
-                    };
-                    let line = serde_json::to_string(&rec)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                    writeln!(tmp, "{line}")?;
+                    line_buf.clear();
+                    encode_record_line(*tx_id, entry, &mut entry_buf, &mut line_buf)?;
+                    writer.write_all(&line_buf)?;
                 }
             }
+            let tmp = writer
+                .into_inner()
+                .map_err(io::IntoInnerError::into_error)?;
             tmp.sync_all()?;
             drop(tmp);
             fs::rename(&tmp_path, &self.path)?;

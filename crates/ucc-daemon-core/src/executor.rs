@@ -3,7 +3,7 @@
 //! the 7-step ingress pipeline, bounded per-principal FIFO idempotency cache, atomic CAS, and the
 //! 4 additive M16 D-Bus DTO builders (`M16.CORE`, `M16 §2.1`, `§2.2`, `§4.3`).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -41,93 +41,117 @@ enum IdempotencyEntry {
 
 #[derive(Default)]
 struct IdempotencyCache {
-    entries: BTreeMap<(String, String), IdempotencyEntry>,
-    global_order: VecDeque<(String, String)>,
-    per_principal_order: BTreeMap<String, VecDeque<String>>,
+    next_seq: u64,
+    entries: HashMap<Arc<str>, HashMap<Arc<str>, IdempotencyEntry>>,
+    global_order: BTreeMap<u64, (Arc<str>, Arc<str>)>,
+    per_principal_order: HashMap<Arc<str>, BTreeMap<u64, Arc<str>>>,
 }
 
 impl IdempotencyCache {
     fn get(&self, principal: &str, key: &str) -> Option<&IdempotencyEntry> {
-        self.entries.get(&(principal.to_string(), key.to_string()))
+        self.entries.get(principal)?.get(key)
     }
 
-    fn reserve_in_flight(&mut self, principal: String, key: String, canonical_request: Vec<u8>) {
-        self.entries.insert(
-            (principal, key),
-            IdempotencyEntry::InFlight { canonical_request },
-        );
+    fn reserve_in_flight(
+        &mut self,
+        principal: Arc<str>,
+        key: Arc<str>,
+        canonical_request: Vec<u8>,
+    ) {
+        self.entries
+            .entry(principal)
+            .or_default()
+            .insert(key, IdempotencyEntry::InFlight { canonical_request });
     }
 
     fn abort_in_flight(&mut self, principal: &str, key: &str) {
-        let k = (principal.to_string(), key.to_string());
-        if matches!(
-            self.entries.get(&k),
-            Some(IdempotencyEntry::InFlight { .. })
-        ) {
-            self.entries.remove(&k);
+        let should_prune = if let Some(map) = self.entries.get_mut(principal) {
+            if matches!(map.get(key), Some(IdempotencyEntry::InFlight { .. })) {
+                map.remove(key);
+            }
+            map.is_empty()
+        } else {
+            false
+        };
+        if should_prune {
+            self.entries.remove(principal);
         }
     }
 
-    /// Commits a completed outcome with strict per-principal & global FIFO eviction (no stale global_order leak).
-    fn commit_completed(
-        &mut self,
-        principal: String,
-        key: String,
-        canonical_request: Vec<u8>,
-        outcome: ActionOutcome,
-    ) {
-        let k = (principal.clone(), key.clone());
-        if matches!(
-            self.entries.get(&k),
-            Some(IdempotencyEntry::Completed { .. })
-        ) {
-            return;
-        }
-        // Remove InFlight placeholder before computing eviction counts.
-        self.entries.remove(&k);
+    /// Commits a completed outcome with strict O(log N) per-principal & global FIFO eviction.
+    fn commit_completed(&mut self, principal: Arc<str>, key: Arc<str>, outcome: ActionOutcome) {
+        let canonical_request = {
+            let Some(map) = self.entries.get_mut(principal.as_ref()) else {
+                return;
+            };
+            match map.get(key.as_ref()) {
+                Some(IdempotencyEntry::Completed { .. }) | None => return,
+                Some(IdempotencyEntry::InFlight { .. }) => {}
+            }
+            match map.remove(key.as_ref()) {
+                Some(IdempotencyEntry::InFlight { canonical_request }) => canonical_request,
+                _ => return,
+            }
+        };
 
-        let p_queue = self
-            .per_principal_order
-            .entry(principal.clone())
-            .or_default();
-        while p_queue.len() >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
-            if let Some(old_key) = p_queue.pop_front() {
-                let evicted = (principal.clone(), old_key);
-                self.entries.remove(&evicted);
-                if let Some(pos) = self.global_order.iter().position(|x| x == &evicted) {
-                    self.global_order.remove(pos);
+        if let Some(p_order) = self.per_principal_order.get_mut(principal.as_ref()) {
+            while p_order.len() >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
+                if let Some((old_seq, old_key)) = p_order.pop_first() {
+                    self.global_order.remove(&old_seq);
+                    if let Some(map) = self.entries.get_mut(principal.as_ref()) {
+                        map.remove(old_key.as_ref());
+                    }
                 }
             }
         }
 
         while self.global_order.len() >= MAX_IDEMPOTENCY_GLOBAL {
-            let Some(oldest) = self.global_order.pop_front() else {
+            let Some((old_seq, (old_principal, old_key))) = self.global_order.pop_first() else {
                 break;
             };
-            if self.entries.remove(&oldest).is_some() {
-                if let Some(q) = self.per_principal_order.get_mut(&oldest.0) {
-                    if let Some(pos) = q.iter().position(|x| x == &oldest.1) {
-                        q.remove(pos);
-                    }
-                    if q.is_empty() {
-                        self.per_principal_order.remove(&oldest.0);
-                    }
-                }
+            let prune_entries = if let Some(map) = self.entries.get_mut(old_principal.as_ref()) {
+                map.remove(old_key.as_ref());
+                map.is_empty()
+            } else {
+                false
+            };
+            if prune_entries {
+                self.entries.remove(old_principal.as_ref());
+            }
+            let prune_order =
+                if let Some(p_order) = self.per_principal_order.get_mut(old_principal.as_ref()) {
+                    p_order.remove(&old_seq);
+                    p_order.is_empty()
+                } else {
+                    false
+                };
+            if prune_order {
+                self.per_principal_order.remove(old_principal.as_ref());
             }
         }
 
-        self.entries.insert(
-            k.clone(),
-            IdempotencyEntry::Completed {
-                canonical_request,
-                outcome,
-            },
-        );
-        self.global_order.push_back(k);
+        let seq = self.next_seq;
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .expect("IdempotencyCache seq overflow");
+
+        self.entries
+            .entry(Arc::clone(&principal))
+            .or_default()
+            .insert(
+                Arc::clone(&key),
+                IdempotencyEntry::Completed {
+                    canonical_request,
+                    outcome,
+                },
+            );
+        self.global_order
+            .insert(seq, (Arc::clone(&principal), Arc::clone(&key)));
         self.per_principal_order
             .entry(principal)
             .or_default()
-            .push_back(key);
+            .insert(seq, key);
     }
 }
 
@@ -142,13 +166,12 @@ fn canonical_request_bytes(
         )
     })?;
     bytes.push(0x1f);
-    let lease_bytes = serde_json::to_vec(lease).map_err(|e| {
+    serde_json::to_writer(&mut bytes, lease).map_err(|e| {
         ActionError::non_retryable(
             ActionErrorCode::ValidationError,
             format!("failed to serialize lease spec: {e}"),
         )
     })?;
-    bytes.extend_from_slice(&lease_bytes);
     Ok(bytes)
 }
 
@@ -245,12 +268,13 @@ impl ActionExecutor {
     pub fn get_diagnostics_dto(&self) -> GetDiagnosticsResponseDto {
         let snap = self.state_store.load();
         let now_ns = self.clock.awake_now().as_nanos();
-        let domain_health = self
-            .arbiter
-            .all_domain_health()
-            .into_iter()
-            .map(|(k, v)| (k, v.as_str().to_string()))
-            .collect();
+        let mut domain_health = BTreeMap::new();
+        for domain in HardwareDomain::ALL {
+            domain_health.insert(
+                domain.as_str().to_string(),
+                self.arbiter.domain_health(domain).as_str().to_string(),
+            );
+        }
         let active_lease_count = self.lease_manager.active_count(now_ns);
         let (ownership, arbiter_epoch) = self.arbiter.ownership_and_epoch();
         GetDiagnosticsResponseDto {
@@ -280,14 +304,12 @@ impl ActionExecutor {
         }
     }
 
-    fn execute_inner(&self, env: ActionEnvelope) -> ActionOutcome {
-        // Step 1: Pre-auth structural & safety validation.
-        if let Err(err) = env.request.validate_pre_auth() {
-            return ActionOutcome::Rejected(err);
-        }
-
-        // Step 2 & 3: Privilege check (`granted >= required`).
-        let required = env.request.payload.required_privilege();
+    fn execute_inner(&self, mut env: ActionEnvelope) -> ActionOutcome {
+        // Step 1–3: Single-pass pre-auth structural/safety validation + privilege resolution.
+        let required = match env.request.validate_pre_auth_and_privilege() {
+            Ok(p) => p,
+            Err(err) => return ActionOutcome::Rejected(err),
+        };
         if env.auth.granted < required {
             return ActionOutcome::Rejected(ActionError::non_retryable(
                 ActionErrorCode::AuthDenied,
@@ -311,9 +333,28 @@ impl ActionExecutor {
         }
 
         // Step 4a: Atomic idempotency check + InFlight reservation (zero TOCTOU, zero alloc when unused).
-        let principal_key = env.auth.principal.quota_key.clone();
-        let reserved_idem: Option<(String, Vec<u8>)> = if let Some(ref idem_key) =
-            env.request.idempotency_key
+        struct IdemGuard<'a> {
+            exec: &'a ActionExecutor,
+            principal: Arc<str>,
+            key: Arc<str>,
+            armed: bool,
+        }
+        impl Drop for IdemGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut cache = self
+                        .exec
+                        .idempotency
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    cache.abort_in_flight(&self.principal, &self.key);
+                    self.exec.idempotency_cv.notify_all();
+                }
+            }
+        }
+
+        let idem_guard: Option<IdemGuard<'_>> = if let Some(idem_key) =
+            env.request.idempotency_key.take()
         {
             let canonical = match canonical_request_bytes(&env.request.payload, &env.request.lease)
             {
@@ -322,7 +363,7 @@ impl ActionExecutor {
             };
             let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                match cache.get(&principal_key, idem_key) {
+                match cache.get(env.auth.principal.quota_key.as_str(), idem_key.as_str()) {
                     Some(IdempotencyEntry::Completed {
                         canonical_request,
                         outcome,
@@ -350,41 +391,25 @@ impl ActionExecutor {
                             .unwrap_or_else(|e| e.into_inner());
                     }
                     None => {
+                        let principal_arc: Arc<str> =
+                            Arc::from(env.auth.principal.quota_key.as_str());
+                        let key_arc: Arc<str> = Arc::from(idem_key);
                         cache.reserve_in_flight(
-                            principal_key.clone(),
-                            idem_key.clone(),
-                            canonical.clone(),
+                            Arc::clone(&principal_arc),
+                            Arc::clone(&key_arc),
+                            canonical,
                         );
-                        break Some((idem_key.clone(), canonical));
+                        break Some(IdemGuard {
+                            exec: self,
+                            principal: principal_arc,
+                            key: key_arc,
+                            armed: true,
+                        });
                     }
                 }
             }
         } else {
             None
-        };
-
-        struct IdemGuard<'a> {
-            exec: &'a ActionExecutor,
-            principal: String,
-            key: Option<String>,
-        }
-        impl Drop for IdemGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(ref k) = self.key {
-                    let mut cache = self
-                        .exec
-                        .idempotency
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    cache.abort_in_flight(&self.principal, k);
-                    self.exec.idempotency_cv.notify_all();
-                }
-            }
-        }
-        let mut idem_guard = IdemGuard {
-            exec: self,
-            principal: principal_key.clone(),
-            key: reserved_idem.as_ref().map(|(k, _)| k.clone()),
         };
 
         // Step 5: Hardware/lifecycle/ownership gate (reject mutations when fenced, suspending, or EC poisoned).
@@ -537,8 +562,8 @@ impl ActionExecutor {
                     resource: LeaseResource::TempProfile,
                     scope,
                     priority,
-                    principal: env.auth.principal.clone(),
-                    session: env.session.clone(),
+                    principal: env.auth.principal,
+                    session: env.session,
                     ttl_ms,
                     revoke_on_power_state_change: true,
                     is_active_console: false,
@@ -619,8 +644,8 @@ impl ActionExecutor {
                     resource,
                     scope,
                     priority,
-                    principal: env.auth.principal.clone(),
-                    session: env.session.clone(),
+                    principal: env.auth.principal,
+                    session: env.session,
                     ttl_ms,
                     revoke_on_power_state_change: false,
                     is_active_console: false,
@@ -694,11 +719,15 @@ impl ActionExecutor {
         };
 
         // Commit terminal Applied outcomes (otherwise IdemGuard aborts InFlight on drop).
-        if let Some((idem_key, canonical)) = reserved_idem {
+        if let Some(mut guard) = idem_guard {
             if matches!(outcome, ActionOutcome::Applied { .. }) {
                 let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
-                cache.commit_completed(principal_key, idem_key, canonical, outcome.clone());
-                idem_guard.key = None;
+                cache.commit_completed(
+                    Arc::clone(&guard.principal),
+                    Arc::clone(&guard.key),
+                    outcome.clone(),
+                );
+                guard.armed = false;
                 self.idempotency_cv.notify_all();
             }
         }

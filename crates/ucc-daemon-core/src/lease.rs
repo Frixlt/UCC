@@ -4,7 +4,7 @@
 //! revocation) (`M16.LEASES`, `ADR-11`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 use ucc_contracts::{
@@ -67,17 +67,33 @@ pub enum LeaseError {
     NotOwner { caller: String, lease_id: u64 },
 }
 
-#[derive(Default)]
 struct LeaseState {
     next_lease_id: u64,
     next_seq: u64,
     generation: u64,
+    /// Conservative lower bound on active lease expiries (`u64::MAX` when none have TTL).
+    min_expiry_awake_ns: u64,
     leases: BTreeMap<u64, LeaseHandle>,
     /// Lease IDs granted true `Zone1Core` status (prevents spoofed `internal:*` from consuming core slots).
     core_lease_ids: BTreeSet<u64>,
     /// Bounded highest revoked generation per `connection_id` preventing resurrection (`ADR-11`).
-    revoked_sessions: BTreeMap<String, u64>,
-    revoked_order: VecDeque<String>,
+    revoked_sessions: BTreeMap<Arc<str>, u64>,
+    revoked_order: VecDeque<Arc<str>>,
+}
+
+impl Default for LeaseState {
+    fn default() -> Self {
+        Self {
+            next_lease_id: 1,
+            next_seq: 1,
+            generation: 0,
+            min_expiry_awake_ns: u64::MAX,
+            leases: BTreeMap::new(),
+            core_lease_ids: BTreeSet::new(),
+            revoked_sessions: BTreeMap::new(),
+            revoked_order: VecDeque::new(),
+        }
+    }
 }
 
 /// Thread-safe unified lease manager (`M16.LEASES`).
@@ -99,11 +115,7 @@ impl LeaseManager {
         quotas.max_ttl_ms = quotas.max_ttl_ms.clamp(1, MAX_LEASE_TTL_MS);
         Self {
             quotas,
-            state: Mutex::new(LeaseState {
-                next_lease_id: 1,
-                next_seq: 1,
-                ..LeaseState::default()
-            }),
+            state: Mutex::new(LeaseState::default()),
         }
     }
 
@@ -112,9 +124,6 @@ impl LeaseManager {
     /// Priority is strictly server-validated: non-core callers (`uid != Some(0)` and not
     /// `internal:*`) cannot obtain `Safety` or `HardwareKey`.
     pub fn acquire(&self, req: LeaseRequest, now_awake_ns: u64) -> Result<LeaseHandle, LeaseError> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::expire_due_locked(&mut st, now_awake_ns);
-
         let is_core = req.principal.quota_key.starts_with("internal:")
             && req.principal.uid == Some(0)
             && req.principal.transport_id.is_none();
@@ -136,15 +145,6 @@ impl LeaseManager {
                     session_principal: sess.principal.clone(),
                     caller_principal: req.principal.quota_key.clone(),
                 });
-            }
-            if let Some(&revoked_gen) = st.revoked_sessions.get(&sess.connection_id) {
-                if sess.generation <= revoked_gen {
-                    return Err(LeaseError::SessionRevoked {
-                        connection_id: sess.connection_id.clone(),
-                        generation: sess.generation,
-                        revoked_gen,
-                    });
-                }
             }
         }
 
@@ -176,6 +176,23 @@ impl LeaseManager {
             }
             None => None,
         };
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked(&mut st, now_awake_ns);
+
+        if req.scope == LeaseScope::SessionBound {
+            if let Some(ref sess) = req.session {
+                if let Some(&revoked_gen) = st.revoked_sessions.get(sess.connection_id.as_str()) {
+                    if sess.generation <= revoked_gen {
+                        return Err(LeaseError::SessionRevoked {
+                            connection_id: sess.connection_id.clone(),
+                            generation: sess.generation,
+                            revoked_gen,
+                        });
+                    }
+                }
+            }
+        }
 
         // Upsert singleton override resources (TempProfile / TempFanCurves) to prevent leaks;
         // PowerInhibit and Custom resources may hold multiple distinct active leases per caller.
@@ -263,6 +280,9 @@ impl LeaseManager {
             payload: req.payload,
         };
 
+        if let Some(exp) = expires_at_awake_ns {
+            st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
+        }
         st.leases.insert(lease_id, handle.clone());
         if is_core {
             st.core_lease_ids.insert(lease_id);
@@ -282,7 +302,7 @@ impl LeaseManager {
         now_awake_ns: u64,
     ) -> Result<LeaseHandle, LeaseError> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::expire_due_locked(&mut st, now_awake_ns);
+        Self::prune_expired_locked(&mut st, now_awake_ns);
         let Some(existing) = st.leases.get(&lease_id) else {
             return Err(LeaseError::NotFound { lease_id });
         };
@@ -305,6 +325,9 @@ impl LeaseManager {
             .remove(&lease_id)
             .ok_or(LeaseError::NotFound { lease_id })?;
         st.core_lease_ids.remove(&lease_id);
+        if st.leases.is_empty() {
+            st.min_expiry_awake_ns = u64::MAX;
+        }
         st.generation = st.generation.saturating_add(1);
         Ok(removed)
     }
@@ -337,7 +360,7 @@ impl LeaseManager {
             })?;
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::expire_due_locked(&mut st, now_awake_ns);
+        Self::prune_expired_locked(&mut st, now_awake_ns);
         let Some(existing) = st.leases.get_mut(&lease_id) else {
             return Err(LeaseError::NotFound { lease_id });
         };
@@ -357,6 +380,7 @@ impl LeaseManager {
         }
         existing.expires_at_awake_ns = Some(new_exp);
         let updated = existing.clone();
+        st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(new_exp);
         st.generation = st.generation.saturating_add(1);
         Ok(updated)
     }
@@ -368,47 +392,32 @@ impl LeaseManager {
             return Vec::new();
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.revoked_sessions.contains_key(&session.connection_id) {
+        if let Some(entry) = st.revoked_sessions.get_mut(session.connection_id.as_str()) {
+            if session.generation > *entry {
+                *entry = session.generation;
+            }
+        } else {
             if st.revoked_sessions.len() >= MAX_REVOKED_SESSIONS {
                 if let Some(oldest) = st.revoked_order.pop_front() {
                     st.revoked_sessions.remove(&oldest);
                 }
             }
-            st.revoked_order.push_back(session.connection_id.clone());
-        }
-        let entry = st
-            .revoked_sessions
-            .entry(session.connection_id.clone())
-            .or_insert(0);
-        if session.generation > *entry {
-            *entry = session.generation;
+            let conn_id: Arc<str> = Arc::from(session.connection_id.as_str());
+            st.revoked_order.push_back(Arc::clone(&conn_id));
+            st.revoked_sessions.insert(conn_id, session.generation);
         }
 
-        let to_remove: Vec<u64> = st
-            .leases
-            .iter()
-            .filter_map(|(&id, h)| {
-                if h.scope == LeaseScope::SessionBound && h.priority != LeasePriority::Safety {
-                    if let Some(ref s) = h.session {
-                        if s.connection_id == session.connection_id
-                            && s.generation <= session.generation
-                        {
-                            return Some(id);
-                        }
-                    }
-                }
-                None
-            })
-            .collect();
-
-        let mut removed = Vec::with_capacity(to_remove.len());
-        for id in to_remove {
-            if let Some(h) = st.leases.remove(&id) {
-                st.core_lease_ids.remove(&id);
-                removed.push(h);
-            }
-        }
+        let removed = Self::extract_matching(&mut st, |h| {
+            h.scope == LeaseScope::SessionBound
+                && h.priority != LeasePriority::Safety
+                && h.session.as_ref().is_some_and(|s| {
+                    s.connection_id == session.connection_id && s.generation <= session.generation
+                })
+        });
         if !removed.is_empty() {
+            if st.leases.is_empty() {
+                st.min_expiry_awake_ns = u64::MAX;
+            }
             st.generation = st.generation.saturating_add(1);
         }
         removed
@@ -418,28 +427,15 @@ impl LeaseManager {
     /// NEVER revoking `LeasePriority::Safety` (`M16 §4.4`).
     pub fn revoke_profile_bound(&self, resource: &LeaseResource) -> Vec<LeaseHandle> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let to_remove: Vec<u64> = st
-            .leases
-            .iter()
-            .filter_map(|(&id, h)| {
-                if h.scope == LeaseScope::ExplicitOrProfileBound
-                    && &h.resource == resource
-                    && h.priority <= LeasePriority::HardwareKey
-                {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut removed = Vec::with_capacity(to_remove.len());
-        for id in to_remove {
-            if let Some(h) = st.leases.remove(&id) {
-                st.core_lease_ids.remove(&id);
-                removed.push(h);
-            }
-        }
+        let removed = Self::extract_matching(&mut st, |h| {
+            h.scope == LeaseScope::ExplicitOrProfileBound
+                && &h.resource == resource
+                && h.priority <= LeasePriority::HardwareKey
+        });
         if !removed.is_empty() {
+            if st.leases.is_empty() {
+                st.min_expiry_awake_ns = u64::MAX;
+            }
             st.generation = st.generation.saturating_add(1);
         }
         removed
@@ -449,28 +445,15 @@ impl LeaseManager {
     /// with `priority <= HardwareKey` (never revoking `Safety`) (`M16 §4.4`).
     pub fn revoke_power_state_bound(&self) -> Vec<LeaseHandle> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let to_remove: Vec<u64> = st
-            .leases
-            .iter()
-            .filter_map(|(&id, h)| {
-                if h.scope == LeaseScope::ExplicitOrProfileBound
-                    && h.revoke_on_power_state_change
-                    && h.priority <= LeasePriority::HardwareKey
-                {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut removed = Vec::with_capacity(to_remove.len());
-        for id in to_remove {
-            if let Some(h) = st.leases.remove(&id) {
-                st.core_lease_ids.remove(&id);
-                removed.push(h);
-            }
-        }
+        let removed = Self::extract_matching(&mut st, |h| {
+            h.scope == LeaseScope::ExplicitOrProfileBound
+                && h.revoke_on_power_state_change
+                && h.priority <= LeasePriority::HardwareKey
+        });
         if !removed.is_empty() {
+            if st.leases.is_empty() {
+                st.min_expiry_awake_ns = u64::MAX;
+            }
             st.generation = st.generation.saturating_add(1);
         }
         removed
@@ -486,7 +469,7 @@ impl LeaseManager {
     #[must_use]
     pub fn active_leases(&self, now_awake_ns: u64) -> (u64, Vec<LeaseHandle>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::expire_due_locked(&mut st, now_awake_ns);
+        Self::prune_expired_locked(&mut st, now_awake_ns);
         (st.generation, st.leases.values().cloned().collect())
     }
 
@@ -494,6 +477,9 @@ impl LeaseManager {
     #[must_use]
     pub fn active_count(&self, now_awake_ns: u64) -> usize {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if now_awake_ns < st.min_expiry_awake_ns {
+            return st.leases.len();
+        }
         st.leases
             .values()
             .filter(|h| h.expires_at_awake_ns.is_none_or(|exp| now_awake_ns < exp))
@@ -508,7 +494,7 @@ impl LeaseManager {
         now_awake_ns: u64,
     ) -> Option<LeaseHandle> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::expire_due_locked(&mut st, now_awake_ns);
+        Self::prune_expired_locked(&mut st, now_awake_ns);
         st.leases
             .values()
             .filter(|h| &h.resource == resource)
@@ -520,7 +506,7 @@ impl LeaseManager {
     #[must_use]
     pub fn effective_power_inhibit_rank(&self, now_awake_ns: u64) -> Option<u64> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::expire_due_locked(&mut st, now_awake_ns);
+        Self::prune_expired_locked(&mut st, now_awake_ns);
         st.leases
             .values()
             .filter(|h| h.resource == LeaseResource::PowerInhibit)
@@ -556,26 +542,68 @@ impl LeaseManager {
             .collect()
     }
 
-    fn expire_due_locked(st: &mut LeaseState, now_awake_ns: u64) -> Vec<LeaseHandle> {
-        let expired_ids: Vec<u64> = st
-            .leases
-            .iter()
-            .filter_map(|(&id, h)| {
-                if let Some(exp) = h.expires_at_awake_ns {
-                    if now_awake_ns >= exp {
-                        return Some(id);
-                    }
+    fn prune_expired_locked(st: &mut LeaseState, now_awake_ns: u64) {
+        if now_awake_ns < st.min_expiry_awake_ns {
+            return;
+        }
+        let mut removed_any = false;
+        let mut next_min = u64::MAX;
+        let core_ids = &mut st.core_lease_ids;
+        st.leases.retain(|&id, h| {
+            if let Some(exp) = h.expires_at_awake_ns {
+                if now_awake_ns >= exp {
+                    core_ids.remove(&id);
+                    removed_any = true;
+                    return false;
                 }
-                None
-            })
-            .collect();
-        let mut removed = Vec::with_capacity(expired_ids.len());
-        for id in expired_ids {
+                next_min = next_min.min(exp);
+            }
+            true
+        });
+        st.min_expiry_awake_ns = next_min;
+        if removed_any {
+            st.generation = st.generation.saturating_add(1);
+        }
+    }
+
+    fn extract_matching(
+        st: &mut LeaseState,
+        mut pred: impl FnMut(&LeaseHandle) -> bool,
+    ) -> Vec<LeaseHandle> {
+        let mut to_remove: Vec<u64> = Vec::new();
+        for (&id, h) in &st.leases {
+            if pred(h) {
+                to_remove.push(id);
+            }
+        }
+        if to_remove.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::with_capacity(to_remove.len());
+        for id in to_remove {
             if let Some(h) = st.leases.remove(&id) {
                 st.core_lease_ids.remove(&id);
                 removed.push(h);
             }
         }
+        removed
+    }
+
+    fn expire_due_locked(st: &mut LeaseState, now_awake_ns: u64) -> Vec<LeaseHandle> {
+        if now_awake_ns < st.min_expiry_awake_ns {
+            return Vec::new();
+        }
+        let mut next_min = u64::MAX;
+        let removed = Self::extract_matching(st, |h| {
+            if let Some(exp) = h.expires_at_awake_ns {
+                if now_awake_ns >= exp {
+                    return true;
+                }
+                next_min = next_min.min(exp);
+            }
+            false
+        });
+        st.min_expiry_awake_ns = next_min;
         if !removed.is_empty() {
             st.generation = st.generation.saturating_add(1);
         }

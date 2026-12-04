@@ -148,13 +148,23 @@ impl LeaseHandle {
         if is_privileged {
             return self.clone();
         }
-        let mut copy = self.clone();
-        copy.principal = "<redacted>".to_string();
-        if let Some(sess) = copy.session.as_mut() {
-            sess.connection_id = "<redacted>".to_string();
-            sess.principal = "<redacted>".to_string();
+        Self {
+            lease_id: self.lease_id,
+            acquired_seq: self.acquired_seq,
+            resource: self.resource.clone(),
+            scope: self.scope,
+            priority: self.priority,
+            principal: "<redacted>".to_string(),
+            session: self.session.as_ref().map(|s| SessionIdentity {
+                connection_id: "<redacted>".to_string(),
+                principal: "<redacted>".to_string(),
+                generation: s.generation,
+            }),
+            acquired_at_awake_ns: self.acquired_at_awake_ns,
+            expires_at_awake_ns: self.expires_at_awake_ns,
+            revoke_on_power_state_change: self.revoke_on_power_state_change,
+            is_active_console: self.is_active_console,
+            payload: serde_json::Value::Null,
         }
-        copy.payload = serde_json::Value::Null;
-        copy
     }
 }
