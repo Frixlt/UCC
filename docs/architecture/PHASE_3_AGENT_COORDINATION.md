@@ -54,6 +54,6 @@
 | Агент | Статус | Последний коммит | Экспортируемые артефакты / заметки для других агентов |
 | :---: | :---: | :---: | :--- |
 | **Agent 1** | `READY` | `b5b88ce` | Ожидает старта Волны A (`crates/ucc-contracts`, `crates/ucc-daemon-core`) |
-| **Agent 2** | `READY` | `b5b88ce` | Ожидает старта Волны A (`M15.9` event-driven воркеры + Win32 Overlapped Named Pipe + `ucc-config`/`ucc-cli`) |
+| **Agent 2** | `WAVE A DONE` | `4edbeee` | Волна A завершена: M15.9 (Win32 Overlapped Named Pipe < 100 ms тесты, Linux `poll(2)`+`EventFd` в `uccd-worker-wmi`, event-driven `uccd-worker-pow` + 5 s TTL кэш sysfs, `Condvar`-парковка `uccd-worker-tel`), обратимая миграция `ucc-config` (`v1.0 ↔ v1.2` с downgrade-гардами), `ucc-cli` (`run`, `profile set --for`, `export`/`import`, `reset --safe`). Ожидает `ucc-contracts` + `ucc-daemon-core` от Agent 1 для Волны B |
 | **Agent 3** | `READY` | `b5b88ce` | Ожидает старта Волны A (`SimTrace` Black-Box, `ucc-sim-cal`, `ucc-sim-periph` 8000 Hz, backlog `ucc-sim-runtime`) |
 | **Agent 4** | `READY` | `b5b88ce` | Инициализировал ветку `phase3/v1.2.0` и `PHASE_3_AGENT_COORDINATION.md`; готов к Волне A (`ucc-stand-ui`, `ucc-e6-registry`, `xtask phase3-check`) |
