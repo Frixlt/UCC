@@ -327,7 +327,14 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
             let disconnects = &abrupt_disconnects_handled;
             s.spawn(move || {
                 b.wait();
-                let auth = AuthContext::core_internal(format!("worker-{worker_id}"));
+                let auth = AuthContext {
+                    principal: CallerPrincipal::unix_uid(
+                        1000u32.saturating_add(worker_id as u32),
+                        Some(format!("mode-b-conn-{worker_id}")),
+                    ),
+                    granted: PrivilegeLevel::ManageHardware,
+                    trust_zone: TrustZone::Zone3UserSession,
+                };
                 let session = SessionIdentity::new(
                     format!("mode-b-conn-{worker_id}"),
                     1,

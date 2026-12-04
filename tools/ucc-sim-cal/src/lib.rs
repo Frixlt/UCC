@@ -160,9 +160,36 @@ pub struct TrajectoryMetrics {
     pub sample_count: usize,
 }
 
+fn serialize_canonical_f64_map<S>(
+    map: &BTreeMap<String, f64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let wrapped: BTreeMap<&String, ucc_sim_runtime::math::CanonicalF64> = map
+        .iter()
+        .map(|(k, &v)| (k, ucc_sim_runtime::math::CanonicalF64(v)))
+        .collect();
+    wrapped.serialize(serializer)
+}
+
+fn deserialize_canonical_f64_map<'de, D>(deserializer: D) -> Result<BTreeMap<String, f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let wrapped =
+        BTreeMap::<String, ucc_sim_runtime::math::CanonicalF64>::deserialize(deserializer)?;
+    Ok(wrapped.into_iter().map(|(k, v)| (k, v.0)).collect())
+}
+
 /// Parametric identifiability report derived from finite-difference sensitivities.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IdentifiabilityReport {
+    #[serde(
+        serialize_with = "serialize_canonical_f64_map",
+        deserialize_with = "deserialize_canonical_f64_map"
+    )]
     pub sensitivities: BTreeMap<String, f64>,
     pub unidentifiable_params: Vec<String>,
     #[serde(

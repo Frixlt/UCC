@@ -26,6 +26,9 @@ pub const GAP_RECORD_EST_BYTES: usize = 64;
 /// so `records + gaps` strictly fits inside `max_bytes <= BLACK_BOX_MAX_BYTES`.
 #[must_use]
 pub fn max_gaps_for(max_bytes: usize) -> usize {
+    if max_bytes < GAP_RECORD_EST_BYTES {
+        return 0;
+    }
     (max_bytes / (GAP_RECORD_EST_BYTES * 4)).clamp(1, 256)
 }
 
@@ -293,25 +296,43 @@ impl BlackBoxRingBuffer {
             return false;
         }
 
-        let mut evicted_count = 0u64;
-        let mut evicted_bytes = 0usize;
-        while self.used_bytes.saturating_add(approx_bytes) > record_budget {
-            if let Some(old) = self.records.pop_front() {
-                self.used_bytes = self.used_bytes.saturating_sub(old.approx_bytes);
-                evicted_count = evicted_count.saturating_add(1);
-                evicted_bytes = evicted_bytes.saturating_add(old.approx_bytes);
+        let needs_eviction = self.used_bytes.saturating_add(approx_bytes) > record_budget;
+        if needs_eviction {
+            let will_add_gap = self.gaps.len() < max_gaps_for(self.config.max_bytes);
+            let target_budget = if will_add_gap {
+                record_budget.saturating_sub(GAP_RECORD_EST_BYTES)
             } else {
-                self.used_bytes = 0;
-                break;
+                record_budget
+            };
+            if approx_bytes > target_budget {
+                self.record_gap(
+                    boot_ns,
+                    1,
+                    approx_bytes,
+                    TraceGapKind::OversizedRecordDropped,
+                );
+                return false;
             }
-        }
-        if evicted_count > 0 {
-            self.record_gap(
-                boot_ns,
-                evicted_count,
-                evicted_bytes,
-                TraceGapKind::RingBufferEviction,
-            );
+            let mut evicted_count = 0u64;
+            let mut evicted_bytes = 0usize;
+            while self.used_bytes.saturating_add(approx_bytes) > target_budget {
+                if let Some(old) = self.records.pop_front() {
+                    self.used_bytes = self.used_bytes.saturating_sub(old.approx_bytes);
+                    evicted_count = evicted_count.saturating_add(1);
+                    evicted_bytes = evicted_bytes.saturating_add(old.approx_bytes);
+                } else {
+                    self.used_bytes = 0;
+                    break;
+                }
+            }
+            if evicted_count > 0 {
+                self.record_gap(
+                    boot_ns,
+                    evicted_count,
+                    evicted_bytes,
+                    TraceGapKind::RingBufferEviction,
+                );
+            }
         }
 
         let seq = self.next_seq;
@@ -352,6 +373,9 @@ impl BlackBoxRingBuffer {
         self.total_dropped_bytes = self.total_dropped_bytes.saturating_add(dropped_bytes);
         // Hard-cap gap metadata log regardless of alternating TraceGapKind to uphold <= 256 KiB ceiling.
         let max_gaps = max_gaps_for(self.config.max_bytes);
+        if max_gaps == 0 {
+            return;
+        }
         if self.gaps.len() >= max_gaps {
             if let Some(last) = self.gaps.last_mut() {
                 last.seq = seq;
@@ -377,6 +401,10 @@ impl BlackBoxRingBuffer {
                 self.total_dropped_records = self.total_dropped_records.saturating_add(1);
                 self.total_dropped_bytes =
                     self.total_dropped_bytes.saturating_add(old.approx_bytes);
+                if let Some(last) = self.gaps.last_mut() {
+                    last.dropped_records = last.dropped_records.saturating_add(1);
+                    last.dropped_bytes = last.dropped_bytes.saturating_add(old.approx_bytes);
+                }
             } else {
                 self.used_bytes = 0;
                 break;
@@ -645,5 +673,28 @@ mod tests {
         assert!(bb_small.gaps().is_empty());
         bb_small.record_gap(1000, 1, 64, TraceGapKind::CollectorDropped);
         assert!(bb_small.gaps().is_empty());
+
+        // Exact-boundary FIFO eviction must still satisfy records + gaps <= max_bytes and SimTrace::from_json.
+        let mut bb_exact = BlackBoxRingBuffer::new(BlackBoxConfig::enabled(512, false));
+        let rec_180 = format!(r#"{{"p":"{}"}}"#, "x".repeat(100));
+        for i in 0..10u64 {
+            let _ = bb_exact.push(
+                i * 10,
+                "exact",
+                TracePrivacyClass::PublicTelemetry,
+                rec_180.clone(),
+            );
+            assert!(bb_exact.used_bytes() + bb_exact.gaps().len() * GAP_RECORD_EST_BYTES <= 512);
+            let tr = bb_exact.export_trace("exact");
+            assert!(SimTrace::from_json(&tr.to_canonical_json().unwrap()).is_ok());
+        }
+
+        // Tiny max_bytes < 64 B must never push a 64 B gap and must round-trip cleanly.
+        let mut bb_tiny = BlackBoxRingBuffer::new(BlackBoxConfig::enabled(32, false));
+        assert!(!bb_tiny.push(1, "t", TracePrivacyClass::PublicTelemetry, r#"{"a":1}"#));
+        assert!(bb_tiny.gaps().is_empty());
+        assert!(
+            SimTrace::from_json(&bb_tiny.export_trace("tiny").to_canonical_json().unwrap()).is_ok()
+        );
     }
 }
