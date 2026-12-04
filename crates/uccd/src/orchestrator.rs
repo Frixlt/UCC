@@ -2125,12 +2125,13 @@ async fn run_logind_monitor_session(
                 let Some(msg) = maybe_sig else { break; };
                 if let Ok((sleeping,)) = msg.body().deserialize::<(bool,)>() {
                     let b = Arc::clone(backend);
+                    let epoch = b.begin_sleep_epoch();
                     if sleeping {
                         let prep = tokio::time::timeout(
                             Duration::from_secs(4),
                             run_detached_blocking("uccd-suspend-hw", move || {
                                 if let Some(_g) = b.enter_worker_hw_op() {
-                                    b.on_system_suspend();
+                                    b.on_system_suspend_epoch(epoch);
                                 }
                             }),
                         );
@@ -2149,7 +2150,7 @@ async fn run_logind_monitor_session(
                             Duration::from_secs(4),
                             run_detached_blocking("uccd-resume-hw", move || {
                                 if let Some(_g) = b.enter_worker_hw_op() {
-                                    b.on_system_resume();
+                                    b.on_system_resume_epoch(epoch);
                                     b.refresh_nvml_power_telemetry_if_cleared();
                                     b.reconcile_power_state(true);
                                 }

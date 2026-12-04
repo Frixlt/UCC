@@ -143,12 +143,32 @@ pub fn run_export(args: &ExportArgs, json_mode: bool) -> Result<(), i32> {
 struct CliJournalRecordLine {
     schema_version: u16,
     tx_id: u64,
-    #[allow(dead_code)]
     checksum_fnv64: u64,
     entry: ucc_contracts::JournalEntry,
 }
 
 const MAX_JOURNAL_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const EXPECTED_TX_JOURNAL_SCHEMA_VERSION: u16 = 1;
+
+fn journal_fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn verify_journal_checksum(rec: &CliJournalRecordLine) -> bool {
+    let Ok(entry_json) = serde_json::to_vec(&rec.entry) else {
+        return false;
+    };
+    let mut payload = Vec::with_capacity(10 + entry_json.len());
+    payload.extend_from_slice(&rec.schema_version.to_le_bytes());
+    payload.extend_from_slice(&rec.tx_id.to_le_bytes());
+    payload.extend_from_slice(&entry_json);
+    journal_fnv1a_64(&payload) == rec.checksum_fnv64
+}
 
 fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
@@ -193,8 +213,15 @@ fn detect_torn_journal(custom_config: Option<&PathBuf>) -> bool {
                 continue;
             }
         }
-        let mut by_tx: std::collections::BTreeMap<u64, Vec<ucc_contracts::JournalEntry>> =
-            std::collections::BTreeMap::new();
+        // Append-only TxJournal JSONL records must terminate with '\n'; an unterminated
+        // final line indicates a torn tail.
+        if !raw.ends_with('\n') {
+            return true;
+        }
+        let mut by_tx: std::collections::BTreeMap<
+            u64,
+            std::collections::BTreeMap<u64, ucc_contracts::JournalEntry>,
+        > = std::collections::BTreeMap::new();
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -203,13 +230,20 @@ fn detect_torn_journal(custom_config: Option<&PathBuf>) -> bool {
             let Ok(rec) = serde_json::from_str::<CliJournalRecordLine>(trimmed) else {
                 return true;
             };
-            if rec.schema_version > 1 {
+            if rec.schema_version != EXPECTED_TX_JOURNAL_SCHEMA_VERSION
+                || !verify_journal_checksum(&rec)
+            {
                 return true;
             }
-            by_tx.entry(rec.tx_id).or_default().push(rec.entry);
+            by_tx
+                .entry(rec.tx_id)
+                .or_default()
+                .insert(rec.entry.op_id.0, rec.entry);
         }
-        for entries in by_tx.values() {
-            let outcome = ucc_contracts::compute_tx_outcome(entries);
+        for latest_ops in by_tx.values() {
+            let latest_entries: Vec<ucc_contracts::JournalEntry> =
+                latest_ops.values().cloned().collect();
+            let outcome = ucc_contracts::compute_tx_outcome(&latest_entries);
             if !matches!(
                 outcome,
                 ucc_contracts::TxOutcome::Committed | ucc_contracts::TxOutcome::RolledBack
@@ -439,10 +473,23 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
             if let (Some(client), Some(prev_id)) =
                 (active_client.as_ref(), previous_profile_id.as_deref())
             {
-                let _ = crate::client::with_write_rpc_timeout(
+                match crate::client::with_write_rpc_timeout(
                     client.proxy().set_active_profile(prev_id),
                 )
-                .await;
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        eprintln!(
+                            "Warning: daemon rejected restoring previous profile '{prev_id}'"
+                        );
+                    }
+                    Err(restore_err) => {
+                        eprintln!(
+                            "Warning: failed to restore previous profile '{prev_id}': {restore_err}"
+                        );
+                    }
+                }
             }
             return err_json(
                 &format!("Failed to spawn '{}': {err}", args.command[0]),
@@ -483,17 +530,36 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
         }
     };
 
+    let mut restore_failure: Option<(i32, String)> = None;
     if let (Some(client), Some(prev_id)) = (active_client.as_ref(), previous_profile_id.as_deref())
     {
-        let _ =
-            crate::client::with_write_rpc_timeout(client.proxy().set_active_profile(prev_id)).await;
+        match crate::client::with_write_rpc_timeout(client.proxy().set_active_profile(prev_id))
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                restore_failure = Some((
+                    1,
+                    format!("Daemon rejected restoring previous profile '{prev_id}'"),
+                ));
+            }
+            Err(err) => {
+                restore_failure = Some(crate::client::classify_rpc_error(
+                    &err,
+                    &format!("Failed to restore previous profile '{prev_id}'"),
+                ));
+            }
+        }
     }
 
     if let Some(sig_code) = interrupted_code {
+        if let Some((_, msg)) = restore_failure {
+            eprintln!("Warning: {msg}");
+        }
         return sig_code;
     }
 
-    match status {
+    let child_code = match status {
         Ok(exit) => {
             if let Some(code) = exit.code() {
                 code
@@ -514,7 +580,14 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
             json_mode,
             1,
         ),
+    };
+    if let Some((restore_code, msg)) = restore_failure {
+        if child_code == 0 {
+            return err_json(&msg, json_mode, restore_code);
+        }
+        eprintln!("Warning: {msg}");
     }
+    child_code
 }
 
 /// Executes `ucc-cli reset --safe`: reverts manual fan overrides and restores the canonical

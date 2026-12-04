@@ -163,28 +163,49 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
         lease: None,
     })
     .unwrap();
-    let bad_payload = format!("{{not_json_{}", "я".repeat(180));
+    // Syntactically valid ActionRequest reflecting >256-byte multi-byte UTF-8 into pre-auth error
+    // message so `err.message.len() > 256` char-boundary truncation is genuinely exercised.
+    let bad_utf8_inner = ActionPayload::Core(CoreCommand::SetModeButtonAction {
+        action: "я".repeat(180),
+    });
+    let bad_utf8_payload = serde_json::to_string(&ActionRequest {
+        id: bad_utf8_inner.action_id(),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: bad_utf8_inner,
+        lease: None,
+    })
+    .unwrap();
     for (exec_raw, bad_raw) in [
         (
             primary.execute_action_json(&ctrl_req_json).await.unwrap(),
-            primary.execute_action_json(&bad_payload).await.unwrap(),
+            primary
+                .execute_action_json(&bad_utf8_payload)
+                .await
+                .unwrap(),
         ),
         (
             legacy.execute_action_json(&ctrl_req_json).await.unwrap(),
-            legacy.execute_action_json(&bad_payload).await.unwrap(),
+            legacy.execute_action_json(&bad_utf8_payload).await.unwrap(),
         ),
     ] {
         let exec_dto: ucc_contracts::ExecuteActionResponseDto =
             serde_json::from_str(&exec_raw).expect("valid ExecuteActionResponseDto");
         assert_eq!(exec_dto.contract_version, CONTRACT_VERSION);
 
-        // Malformed UTF-8/JSON pre-auth rejection must never panic and must return structured DTO.
         let bad_dto: ucc_contracts::ExecuteActionResponseDto =
             serde_json::from_str(&bad_raw).expect("structured parse rejection DTO");
-        assert!(matches!(
-            bad_dto.outcome,
-            ucc_contracts::ActionOutcome::Rejected(_)
-        ));
+        assert!(
+            matches!(
+                bad_dto.outcome,
+                ucc_contracts::ActionOutcome::Rejected(ref err)
+                    if err.message.len() <= 256 && err.message.contains('я')
+            ),
+            "expected truncated multi-byte UTF-8 rejection DTO, got {:?}",
+            bad_dto.outcome
+        );
     }
 
     // Negative control: DenyAllAuthorizer rejects all 4 M16 methods on BOTH primary & legacy paths.

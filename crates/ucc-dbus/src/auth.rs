@@ -201,6 +201,28 @@ fn store_cached_unix_user(server_guid: &str, sender: &str, uid: u32, clock: &dyn
     }
 }
 
+/// Resolves a D-Bus sender's Unix UID using the shared `unix_user_cache` first, falling back
+/// to a 250 ms bounded `GetConnectionUnixUser` RPC and populating the cache on success.
+pub(crate) async fn resolve_and_cache_unix_user(
+    conn: &zbus::Connection,
+    sender: &str,
+) -> Option<u32> {
+    let server_guid = conn.server_guid().to_string();
+    let clock = RealDbusClock;
+    if let Some(uid) = cached_unix_user(&server_guid, sender, &clock) {
+        return Some(uid);
+    }
+    let bus_name = zbus::names::BusName::try_from(sender).ok()?;
+    let uid = tokio::time::timeout(Duration::from_millis(250), async {
+        let proxy = get_or_create_dbus_proxy(conn).await.ok()?;
+        proxy.get_connection_unix_user(bus_name).await.ok()
+    })
+    .await
+    .ok()??;
+    store_cached_unix_user(&server_guid, sender, uid, &clock);
+    Some(uid)
+}
+
 pub(crate) async fn get_or_create_dbus_proxy(
     conn: &zbus::Connection,
 ) -> zbus::Result<DBusProxy<'static>> {

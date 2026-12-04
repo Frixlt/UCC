@@ -534,6 +534,8 @@ pub struct LiveUccdBackend {
     pub(super) water_cooler_available: AtomicBool,
     pub(super) water_cooler_connected: AtomicBool,
     pub(super) cooler_suspending: AtomicBool,
+    pub(super) sleep_op_lock: Mutex<()>,
+    pub(super) sleep_epoch: AtomicU64,
 
     pub(super) keyboard_ctrl: Arc<Mutex<KeyboardBacklightController>>,
     pub(super) lightbar_ctrl: Arc<Mutex<LightbarController>>,
@@ -847,6 +849,8 @@ impl LiveUccdBackend {
             water_cooler_available: AtomicBool::new(wc_supported),
             water_cooler_connected: AtomicBool::new(false),
             cooler_suspending: AtomicBool::new(false),
+            sleep_op_lock: Mutex::new(()),
+            sleep_epoch: AtomicU64::new(0),
             keyboard_ctrl: Arc::new(Mutex::new(keyboard_ctrl)),
             lightbar_ctrl: Arc::new(Mutex::new(lightbar_ctrl)),
             lightbar_animating: AtomicBool::new(false),
@@ -1177,7 +1181,7 @@ impl LiveUccdBackend {
             return;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
             return;
         }
         let mode_act = self.hotkey_action_for("mode_button");
@@ -1332,7 +1336,7 @@ impl LiveUccdBackend {
             return;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
             return;
         }
         let Some(enabled) = self
@@ -1694,7 +1698,6 @@ impl LiveUccdBackend {
             *seq = seq.wrapping_add(1);
             cvar.notify_all();
         }
-        self.facade.mark_shutdown();
         self.notify_telemetry_wake();
         self.notify_power_event();
     }
@@ -1735,6 +1738,9 @@ impl LiveUccdBackend {
     /// Records whether startup hardware activation timed out (`TA-04`).
     pub fn mark_startup_degraded(&self, degraded: bool) {
         self.startup_degraded.store(degraded, Ordering::SeqCst);
+        if degraded {
+            self.facade.mark_running(true);
+        }
     }
 
     /// Returns the daemon's current startup readiness state (`starting`, `degraded`, or `ready`).
@@ -2189,9 +2195,27 @@ impl LiveUccdBackend {
         snap
     }
 
+    /// Advances and returns the monotonic sleep/resume epoch so stale detached
+    /// `uccd-suspend-hw` / `uccd-resume-hw` threads cannot overwrite a newer transition.
+    pub fn begin_sleep_epoch(&self) -> u64 {
+        self.sleep_epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
     /// Tears down transient BLE cooler state and hands EC control cleanly back to firmware
     /// (`set_mode_enable(false)` + `set_fans_auto()`) before system suspend (`PrepareForSleep(true)`).
     pub fn on_system_suspend(&self) {
+        let epoch = self.begin_sleep_epoch();
+        self.on_system_suspend_epoch(epoch);
+    }
+
+    /// Epoch-guarded serialized suspend handler (`R6`).
+    pub fn on_system_suspend_epoch(&self, epoch: u64) {
+        let _sleep_guard = self.lock_mutex(&self.sleep_op_lock);
+        if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
         self.facade.mark_suspended();
         self.cooler_suspending.store(true, Ordering::SeqCst);
         self.lock_mutex(&self.cooler_controller)
@@ -2203,6 +2227,10 @@ impl LiveUccdBackend {
         }
         self.sync_water_cooler_pwup(false);
         if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
+                return;
+            }
             if let Err(err) = self.platform.set_mode_enable(false) {
                 tracing::warn!(
                     "Failed to disable EC mode-enable (0x0741 BIT(0)) before suspend: {err}"
@@ -2222,6 +2250,16 @@ impl LiveUccdBackend {
     /// Restores lightbar idle state and experimental mode-button intercept on resume from sleep
     /// without repeating welcome animation (`ISSUE-04`).
     pub fn on_system_resume(&self) {
+        let epoch = self.begin_sleep_epoch();
+        self.on_system_resume_epoch(epoch);
+    }
+
+    /// Epoch-guarded serialized resume handler (`R6`).
+    pub fn on_system_resume_epoch(&self, epoch: u64) {
+        let _sleep_guard = self.lock_mutex(&self.sleep_op_lock);
+        if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
         self.facade.mark_resuming();
         self.platform.reset_deadman_lease();
         self.invalidate_nvml_power_caches();
@@ -2264,7 +2302,7 @@ impl LiveUccdBackend {
         self.restore_usb_sleep_charging_from_settings();
         self.restore_fn_lock_from_settings();
         self.sync_mode_button_ec_enable(false);
-        if !self.write_aborted_by_shutdown() {
+        if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
             self.facade.mark_running(self.is_vendor_unsupported());
         }
     }
@@ -2279,7 +2317,7 @@ impl LiveUccdBackend {
             return;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
             return;
         }
         let Some(fn_lock) = self.read_rw(&self.settings).fn_lock_enabled else {
@@ -2328,7 +2366,6 @@ impl LiveUccdBackend {
     /// Bounded hardware cleanup on shutdown (`M8.3`).
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        self.facade.mark_shutdown();
         self.fan_control_enabled.store(false, Ordering::SeqCst);
         if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
             *self.lock_mutex(&self.temporary_fan_curves) = None;
@@ -2369,5 +2406,6 @@ impl LiveUccdBackend {
                 self.clock.as_ref(),
             );
         }
+        self.facade.mark_shutdown();
     }
 }

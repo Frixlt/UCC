@@ -321,31 +321,30 @@ impl UccdFacade {
         let session = SessionIdentity::new(session_key, rev_gen, session_key);
         let now_ns = self.clock.awake_now().as_nanos();
         let mut revoked_count = 0usize;
-        let mut restored_profile_id: Option<String> = None;
-        let (rev, _) = self.state_store.commit_transition(|st| {
+        let commit_res = self.state_store.try_commit_transition_result(None, |st| {
             let revoked = self.lease_manager.revoke_session(&session);
             revoked_count = revoked.len();
             let had_temp_profile = revoked
                 .iter()
                 .any(|h| h.resource == LeaseResource::TempProfile);
-            if had_temp_profile {
-                let next_profile = self
-                    .lease_manager
-                    .effective_lease(&LeaseResource::TempProfile, now_ns)
-                    .and_then(|h| {
-                        h.payload
-                            .get("profile_id")
-                            .and_then(serde_json::Value::as_str)
-                            .map(ToOwned::to_owned)
-                    })
-                    .unwrap_or_default();
-                st.desired.active_profile_id = next_profile.clone();
-                st.desired.revisions.profile_gen =
-                    st.desired.revisions.profile_gen.saturating_add(1);
-                restored_profile_id = Some(next_profile);
+            if !had_temp_profile {
+                return Err(());
             }
+            let next_profile = self
+                .lease_manager
+                .effective_lease(&LeaseResource::TempProfile, now_ns)
+                .and_then(|h| {
+                    h.payload
+                        .get("profile_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_default();
+            st.desired.active_profile_id = next_profile.clone();
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            Ok(next_profile)
         });
-        if let Some(profile_id) = restored_profile_id {
+        if let Ok((rev, _, profile_id)) = commit_res {
             self.event_bus.emit_state(SystemEvent::ProfileApplied {
                 profile_id,
                 keyboard_profile_id: String::new(),
@@ -365,7 +364,9 @@ impl UccdFacade {
 
     /// Transitions the core lifecycle to `Suspended` during system sleep (`PrepareForSleep(true)`).
     pub fn mark_suspended(&self) {
-        let _ = self.lifecycle.suspend(Arc::new(NoopP0SafetyPort));
+        if let Err(err) = self.lifecycle.suspend(Arc::new(NoopP0SafetyPort)) {
+            tracing::debug!("UccdFacade::mark_suspended transition skipped: {err}");
+        }
     }
 
     /// Transitions the core lifecycle to `Resuming` on wake (`PrepareForSleep(false)`).

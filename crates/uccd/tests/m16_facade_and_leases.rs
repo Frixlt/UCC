@@ -399,7 +399,29 @@ fn m16_facade_suspend_resume_shutdown_and_peer_temp_profile_restore() {
         serde_json::from_str(&backend.get_diagnostics_json()).unwrap();
     assert_eq!(diag_res.lifecycle, LifecycleState::Running);
 
+    // No-op disconnect for an unknown sender must NOT bump published_revision.
+    let rev_before_noop = backend.facade().state_store().snapshot().published_revision;
+    backend.on_dbus_client_disconnected(":1.9999");
+    assert_eq!(
+        backend.facade().state_store().snapshot().published_revision,
+        rev_before_noop,
+        "no-op disconnect must not bump published_revision"
+    );
+
+    // begin_shutdown() rejects late M16 actions without prematurely publishing Stopped.
     backend.begin_shutdown();
+    let late_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&req_a).unwrap(),
+        ":1.20",
+        Some(1001),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(late_resp.outcome, ActionOutcome::Rejected(_)));
+
+    // Full shutdown() performs EC handoff and transitions facade to Stopped.
+    backend.shutdown();
     let diag_stop: GetDiagnosticsResponseDto =
         serde_json::from_str(&backend.get_diagnostics_json()).unwrap();
     assert_eq!(diag_stop.lifecycle, LifecycleState::Stopped);

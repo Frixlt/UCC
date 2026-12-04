@@ -2037,6 +2037,12 @@ async fn main() {
                         })
                     }
                 };
+                if val.as_object().is_some_and(|m| m.is_empty()) {
+                    tracing::debug!(
+                        "Driver health poll returned empty object (Polkit denied or busy); skipping alert evaluation"
+                    );
+                    continue;
+                }
                 let (gen, action) = driver_alert.evaluate(&val);
                 match action {
                     DriverAlertAction::Notify(msg) => {

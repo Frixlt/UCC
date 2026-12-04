@@ -1920,6 +1920,19 @@ impl UccdBackend for LiveUccdBackend {
         granted: ucc_contracts::PrivilegeLevel,
         is_named_pipe: bool,
     ) -> String {
+        if self.is_shutting_down() {
+            let dto = ucc_contracts::ExecuteActionResponseDto {
+                contract_version: ucc_contracts::CONTRACT_VERSION,
+                correlation_id: 0,
+                outcome: ucc_contracts::ActionOutcome::Rejected(
+                    ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                        "daemon is shutting down",
+                    ),
+                ),
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
         self.facade
             .execute_action_json(request_json, caller, uid, granted, is_named_pipe)
     }

@@ -103,13 +103,7 @@ fn offload_lane_for_action(payload: &ucc_contracts::ActionPayload) -> OffloadLan
 /// Best-effort lookup of the caller's Unix UID from `org.freedesktop.DBus`.
 async fn resolve_caller_unix_uid(conn: &zbus::Connection, sender: Option<&str>) -> Option<u32> {
     let sender = sender?;
-    let bus_name = zbus::names::BusName::try_from(sender).ok()?;
-    tokio::time::timeout(Duration::from_millis(250), async {
-        let proxy = crate::auth::get_or_create_dbus_proxy(conn).await.ok()?;
-        proxy.get_connection_unix_user(bus_name).await.ok()
-    })
-    .await
-    .ok()?
+    crate::auth::resolve_and_cache_unix_user(conn, sender).await
 }
 
 fn offload_queue_timeout() -> Duration {
@@ -3974,28 +3968,70 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied for ExecuteActionJSON",
                     ));
                 }
-                let caller_uid = resolve_caller_unix_uid(conn, sender).await;
+                let Some(sender_str) = sender else {
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::AuthDenied,
+                        "Missing D-Bus sender identity for ExecuteActionJSON",
+                    ));
+                };
+                let Some(caller_uid) = resolve_caller_unix_uid(conn, Some(sender_str)).await else {
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::AuthDenied,
+                        "Failed to resolve D-Bus caller Unix UID for ExecuteActionJSON",
+                    ));
+                };
+                let acquires_session_bound = matches!(
+                    &parsed.payload,
+                    ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::AcquireLease {
+                        scope: ucc_contracts::LeaseScope::SessionBound,
+                        ..
+                    })
+                ) || parsed
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound);
+                if acquires_session_bound && !sender_is_alive(conn, sender_str).await {
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::ValidationError,
+                        "D-Bus caller disconnected before SessionBound lease acquisition",
+                    ));
+                }
                 let lane = offload_lane_for_action(&parsed.payload);
                 let req_owned = request_json.to_owned();
-                let caller = sender.unwrap_or("dbus:anonymous").to_owned();
-                match self
-                    .offload_try(lane, Some((conn, sender)), move |b| {
-                        b.execute_action_json(&req_owned, &caller, caller_uid, granted, false)
+                let caller = sender_str.to_owned();
+                let out = match self
+                    .offload_try(lane, Some((conn, Some(sender_str))), move |b| {
+                        b.execute_action_json(&req_owned, &caller, Some(caller_uid), granted, false)
                     })
                     .await
                 {
                     Ok(out) => out,
                     Err(msg) if msg.contains("busy") => {
-                        reject_json(ucc_contracts::ActionError::retryable(
+                        return reject_json(ucc_contracts::ActionError::retryable(
                             ucc_contracts::ActionErrorCode::QueueFull,
                             "ExecuteActionJSON offload lane busy",
-                        ))
+                        ));
                     }
-                    Err(msg) => reject_json(ucc_contracts::ActionError::non_retryable(
-                        ucc_contracts::ActionErrorCode::HardwareUnavailable,
-                        msg,
-                    )),
+                    Err(msg) => {
+                        return reject_json(ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                            msg,
+                        ));
+                    }
+                };
+                if acquires_session_bound && !sender_is_alive(conn, sender_str).await {
+                    let cleanup_sender = sender_str.to_owned();
+                    let _ = self
+                        .offload_try(OffloadLane::Misc, None, move |b| {
+                            b.on_client_disconnected(&cleanup_sender);
+                        })
+                        .await;
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::ValidationError,
+                        "D-Bus caller disconnected during SessionBound lease acquisition",
+                    ));
                 }
+                out
             }
 
             #[zbus(name = "GetActiveLeasesJSON")]
@@ -4014,10 +4050,20 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied for GetActiveLeasesJSON".to_string(),
                     ));
                 }
-                let viewer = sender.unwrap_or("dbus:anonymous").to_owned();
-                let viewer_uid = resolve_caller_unix_uid(conn, sender).await;
+                let Some(sender_str) = sender else {
+                    return Err(zbus::fdo::Error::AccessDenied(
+                        "Missing D-Bus sender identity for GetActiveLeasesJSON".to_string(),
+                    ));
+                };
+                let Some(viewer_uid) = resolve_caller_unix_uid(conn, Some(sender_str)).await else {
+                    return Err(zbus::fdo::Error::AccessDenied(
+                        "Failed to resolve D-Bus caller Unix UID for GetActiveLeasesJSON"
+                            .to_string(),
+                    ));
+                };
+                let viewer = sender_str.to_owned();
                 self.offload_try(OffloadLane::Read, None, move |b| {
-                    b.get_active_leases_json(&viewer, viewer_uid)
+                    b.get_active_leases_json(&viewer, Some(viewer_uid))
                 })
                 .await
                 .map_err(zbus::fdo::Error::Failed)

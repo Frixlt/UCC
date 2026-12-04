@@ -276,16 +276,30 @@ pub async fn run_profile(
                 };
 
                 if let Some(prev) = prev_id.as_deref() {
-                    if let Err(err) = crate::client::with_write_rpc_timeout(
+                    match crate::client::with_write_rpc_timeout(
                         client.proxy().set_active_profile(prev),
                     )
                     .await
                     {
-                        return Err(err_json(
-                            &format!("Failed to restore previous profile '{prev}': {err}"),
-                            json_mode,
-                            interrupted_code.unwrap_or(1),
-                        ));
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(err_json(
+                                &format!("Daemon rejected restoring previous profile '{prev}'"),
+                                json_mode,
+                                interrupted_code.unwrap_or(1),
+                            ));
+                        }
+                        Err(err) => {
+                            let (rpc_code, msg) = crate::client::classify_rpc_error(
+                                &err,
+                                &format!("Failed to restore previous profile '{prev}'"),
+                            );
+                            return Err(err_json(
+                                &msg,
+                                json_mode,
+                                interrupted_code.unwrap_or(rpc_code),
+                            ));
+                        }
                     }
                 }
                 if let Some(sig_code) = interrupted_code {
