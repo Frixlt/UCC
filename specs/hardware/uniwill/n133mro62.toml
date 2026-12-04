@@ -132,7 +132,7 @@ start = 0x07A6
 end = 0x07A6
 manual_fan = false
 evidence = "E6"
-description = "Battery charging mode (preserves BIT(3) touchpad LED and BIT(0) SCI 0xB0)"
+description = "Battery charging mode (preserves BIT(6) EC inhibit, BIT(3) touchpad LED, BIT(1), and BIT(0) SCI 0xB0)"
 
 [[ec_write_range]]
 start = 0x07AB
@@ -286,9 +286,9 @@ notes = "ONLY BIT(4) lid logo commit trigger"
 addr = 0x07A6
 write_mask = 0x30
 force_clear_mask = 0x00
-forbidden_bits = 0x09
+forbidden_bits = 0x4B
 evidence = "E6"
-notes = "ONLY BIT(5..4) battery charging profile; preserve BIT(3) touchpad LED and BIT(0) SCI 0xB0"
+notes = "ONLY BIT(5..4) battery charging profile; preserve BIT(6) EC inhibit, BIT(3) touchpad LED, BIT(1), and BIT(0) SCI 0xB0"
 
 [[ec_rmw_rule]]
 addr = 0x07AB
@@ -318,9 +318,9 @@ notes = "ONLY BIT(7..5); force-clear BIT(4) fan thermal safety disable"
 addr = 0x07C6
 write_mask = 0x07
 force_clear_mask = 0x00
-forbidden_bits = 0x40
+forbidden_bits = 0x58
 evidence = "E6"
-notes = "ONLY BIT(2) fan-curve latch + BIT(1..0) whisper level; preserve BIT(6) X6AR power button"
+notes = "ONLY BIT(2) fan-curve latch + BIT(1..0) whisper level; preserve BIT(6) X6AR power button and BIT(4..3)"
 
 [[ec_rmw_rule]]
 addr = 0x07C7
@@ -371,6 +371,18 @@ evidence = "E6"
 reason = "Read-only GPU temperature sensor"
 
 [[forbidden_register]]
+start = 0x0464
+end = 0x0465
+evidence = "E6"
+reason = "Read-only CPU fan tachometer RPM registers"
+
+[[forbidden_register]]
+start = 0x046C
+end = 0x046D
+evidence = "E6"
+reason = "Read-only GPU fan tachometer RPM registers"
+
+[[forbidden_register]]
 start = 0x0740
 end = 0x0740
 evidence = "E6"
@@ -413,7 +425,37 @@ evidence = "E6"
 reason = "Read-only EC ROMID string"
 
 [[forbidden_register]]
+start = 0x077E
+end = 0x077F
+evidence = "E6"
+reason = "Dangerous N133MRO62 EC flash/reset hazard zone"
+
+[[forbidden_register]]
+start = 0x0780
+end = 0x0780
+evidence = "E6"
+reason = "Dangerous N133MRO62 EC reset/control register"
+
+[[forbidden_register]]
 start = 0x07A4
 end = 0x07A5
 evidence = "E6"
 reason = "Dangerous RO BIOS (0x07A4) and OEM_3 (0x07A5) registers"
+
+[[forbidden_register]]
+start = 0x07FD
+end = 0x07FF
+evidence = "E6"
+reason = "Dangerous N133MRO62 EC flash/reset magic registers"
+
+[[forbidden_register]]
+start = 0x0800
+end = 0x0AFF
+evidence = "E6"
+reason = "Dangerous N133MRO62 Keil overlay and I2C TX/RX buffer region"
+
+[[forbidden_register]]
+start = 0x0F60
+end = 0x0FA0
+evidence = "E6"
+reason = "Dangerous N133MRO62 direct PWM/calibration region outside RamFan table"

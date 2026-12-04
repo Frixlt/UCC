@@ -26,19 +26,39 @@ fn default_repo_root() -> PathBuf {
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
-    let mut repo_root = default_repo_root();
-    let mut mode = Mode::Check;
+    let mut repo_root: Option<PathBuf> = None;
+    let mut mode: Option<Mode> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--check" => mode = Mode::Check,
-            "--write" => mode = Mode::Write,
+            "--check" => {
+                if mode.is_some() {
+                    eprintln!("ucc-spec-gen: duplicate or conflicting mode flag `--check`");
+                    return ExitCode::FAILURE;
+                }
+                mode = Some(Mode::Check);
+            }
+            "--write" => {
+                if mode.is_some() {
+                    eprintln!("ucc-spec-gen: duplicate or conflicting mode flag `--write`");
+                    return ExitCode::FAILURE;
+                }
+                mode = Some(Mode::Write);
+            }
             "--repo-root" => {
+                if repo_root.is_some() {
+                    eprintln!("ucc-spec-gen: duplicate `--repo-root` flag");
+                    return ExitCode::FAILURE;
+                }
                 let Some(path) = args.next() else {
                     eprintln!("ucc-spec-gen: --repo-root requires a path argument");
                     return ExitCode::FAILURE;
                 };
-                repo_root = PathBuf::from(path);
+                if path.is_empty() || path.starts_with('-') {
+                    eprintln!("ucc-spec-gen: invalid --repo-root path `{path}`");
+                    return ExitCode::FAILURE;
+                }
+                repo_root = Some(PathBuf::from(path));
             }
             other => {
                 eprintln!(
@@ -49,7 +69,8 @@ fn main() -> ExitCode {
         }
     }
 
-    match mode {
+    let repo_root = repo_root.unwrap_or_else(default_repo_root);
+    match mode.unwrap_or(Mode::Check) {
         Mode::Write => match write_generated_files(&repo_root) {
             Ok(()) => {
                 println!("ucc-spec-gen: generated validation_gen.rs and N133MRO62_GEN.md");

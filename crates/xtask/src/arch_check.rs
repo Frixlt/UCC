@@ -2557,7 +2557,8 @@ struct ExtractedContractBounds {
     saw_deadman_max: bool,
 }
 
-/// Gate 4: Cross-checks `kernel/uwcc-rs/src/validation.rs` limits against physical safety bounds
+/// Gate 4: Cross-checks both `kernel/uwcc-rs/src/validation.rs` and generated
+/// `kernel/uwcc-rs/src/validation_gen.rs` limits against physical safety bounds
 /// and `tools/ucc-safety-contract` (blocks any relaxation of kernel limits).
 pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
     let val_path = repo_root.join(KERNEL_VALIDATION_REL_PATH);
@@ -2571,6 +2572,21 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
                 error: Some(format!(
                     "Failed reading {}: {err}",
                     KERNEL_VALIDATION_REL_PATH
+                )),
+            };
+        }
+    };
+    let val_gen_path = repo_root.join(VALIDATION_GEN_REL_PATH);
+    let gen_content = match fs::read_to_string(&val_gen_path) {
+        Ok(c) => c,
+        Err(err) => {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "Failed reading {}: {err}",
+                    VALIDATION_GEN_REL_PATH
                 )),
             };
         }
@@ -2654,7 +2670,18 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
             "{SAFETY_CONTRACT_SRC_REL_PATH}: missing required `deadman_max_ms` / `MAX_DEADMAN_MS` bound"
         ));
     }
-    violations.extend(validate_kernel_validation_content(&content, bounds));
+    violations.extend(validate_kernel_validation_source(
+        KERNEL_VALIDATION_REL_PATH,
+        "ec_write_clear_mask",
+        &content,
+        bounds,
+    ));
+    violations.extend(validate_kernel_validation_source(
+        VALIDATION_GEN_REL_PATH,
+        "ec_write_clear_mask_gen",
+        &gen_content,
+        bounds,
+    ));
 
     Phase2GateReport {
         rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
@@ -2845,7 +2872,13 @@ fn extract_top_level_fn_bodies<'a>(
     bodies
 }
 
-fn validate_ec_write_clear_mask_body(params: &str, body: &str, violations: &mut Vec<String>) {
+fn validate_ec_write_clear_mask_body(
+    rel_path: &str,
+    clear_mask_fn: &str,
+    params: &str,
+    body: &str,
+    violations: &mut Vec<String>,
+) {
     let param_ident = params
         .split(':')
         .next()
@@ -2862,28 +2895,28 @@ fn validate_ec_write_clear_mask_body(params: &str, body: &str, violations: &mut 
         || body.contains(';')
     {
         violations.push(format!(
-            "{KERNEL_VALIDATION_REL_PATH}: `ec_write_clear_mask()` must be a direct `match <param>` without early returns or statements"
+            "{rel_path}: `{clear_mask_fn}()` must be a direct `match <param>` without early returns or statements"
         ));
         return;
     }
     let after_match = trimmed["match".len()..].trim_start();
     let Some(open_brace) = after_match.find('{') else {
         violations.push(format!(
-            "{KERNEL_VALIDATION_REL_PATH}: `ec_write_clear_mask()` malformed match body"
+            "{rel_path}: `{clear_mask_fn}()` malformed match body"
         ));
         return;
     };
     let scrutinee = after_match[..open_brace].trim();
     if scrutinee != param_ident {
         violations.push(format!(
-            "{KERNEL_VALIDATION_REL_PATH}: `ec_write_clear_mask()` match scrutinee `{scrutinee}` must equal parameter `{param_ident}`"
+            "{rel_path}: `{clear_mask_fn}()` match scrutinee `{scrutinee}` must equal parameter `{param_ident}`"
         ));
         return;
     }
     let arms_str = &after_match[open_brace + 1..after_match.len() - 1];
     if arms_str.contains('{') || arms_str.contains('}') {
         violations.push(format!(
-            "{KERNEL_VALIDATION_REL_PATH}: `ec_write_clear_mask()` must be a single `match` block with no nested or trailing blocks"
+            "{rel_path}: `{clear_mask_fn}()` must be a single `match` block with no nested or trailing blocks"
         ));
         return;
     }
@@ -2896,7 +2929,7 @@ fn validate_ec_write_clear_mask_body(params: &str, body: &str, violations: &mut 
         }
         let Some((pat_raw, rhs_raw)) = arm.split_once("=>") else {
             violations.push(format!(
-                "{KERNEL_VALIDATION_REL_PATH}: malformed match arm `{arm}` in ec_write_clear_mask()"
+                "{rel_path}: malformed match arm `{arm}` in {clear_mask_fn}()"
             ));
             return;
         };
@@ -2917,7 +2950,7 @@ fn validate_ec_write_clear_mask_body(params: &str, body: &str, violations: &mut 
         if !is_exact_hex {
             if !found_07c5 || !found_07b9 {
                 violations.push(format!(
-                    "{KERNEL_VALIDATION_REL_PATH}: arm `{arm}` shadows mandatory `0x07C5`/`0x07B9` arms in ec_write_clear_mask()"
+                    "{rel_path}: arm `{arm}` shadows mandatory `0x07C5`/`0x07B9` arms in {clear_mask_fn}()"
                 ));
                 return;
             }
@@ -2931,7 +2964,7 @@ fn validate_ec_write_clear_mask_body(params: &str, body: &str, violations: &mut 
                         found_07c5 = true;
                     } else {
                         violations.push(format!(
-                            "{KERNEL_VALIDATION_REL_PATH}: mandatory `0x07C5 => 0x10` arm in ec_write_clear_mask() violated (found `{rhs_raw}`)"
+                            "{rel_path}: mandatory `0x07C5 => 0x10` arm in {clear_mask_fn}() violated (found `{rhs_raw}`)"
                         ));
                     }
                 }
@@ -2940,7 +2973,7 @@ fn validate_ec_write_clear_mask_body(params: &str, body: &str, violations: &mut 
                         found_07b9 = true;
                     } else {
                         violations.push(format!(
-                            "{KERNEL_VALIDATION_REL_PATH}: mandatory `0x07B9 => 0x80` arm in ec_write_clear_mask() violated (found `{rhs_raw}`)"
+                            "{rel_path}: mandatory `0x07B9 => 0x80` arm in {clear_mask_fn}() violated (found `{rhs_raw}`)"
                         ));
                     }
                 }
@@ -2949,18 +2982,20 @@ fn validate_ec_write_clear_mask_body(params: &str, body: &str, violations: &mut 
     }
     if !found_07c5 {
         violations.push(format!(
-            "{KERNEL_VALIDATION_REL_PATH}: missing mandatory `0x07C5 => 0x10` in ec_write_clear_mask()"
+            "{rel_path}: missing mandatory `0x07C5 => 0x10` in {clear_mask_fn}()"
         ));
     }
     if !found_07b9 {
         violations.push(format!(
-            "{KERNEL_VALIDATION_REL_PATH}: missing mandatory `0x07B9 => 0x80` in ec_write_clear_mask()"
+            "{rel_path}: missing mandatory `0x07B9 => 0x80` in {clear_mask_fn}()"
         ));
     }
 }
 
-/// Validates `kernel/uwcc-rs/src/validation.rs` source against `bounds`.
-pub fn validate_kernel_validation_content(
+/// Validates a kernel validation module (`validation.rs` or `validation_gen.rs`) against `bounds`.
+pub fn validate_kernel_validation_source(
+    rel_path: &str,
+    clear_mask_fn: &str,
     content: &str,
     bounds: KernelSafetyBounds,
 ) -> Vec<String> {
@@ -2986,14 +3021,14 @@ pub fn validate_kernel_validation_content(
                 extracted_vals.insert(name, actual);
                 if actual > max_allowed {
                     violations.push(format!(
-                        "{KERNEL_VALIDATION_REL_PATH}: `{name}` relaxed to {actual} (max permitted {max_allowed})"
+                        "{rel_path}: `{name}` relaxed to {actual} (max permitted {max_allowed})"
                     ));
                 }
             }
             Ok(None) => violations.push(format!(
-                "{KERNEL_VALIDATION_REL_PATH}: missing required safety constant `{name}`"
+                "{rel_path}: missing required safety constant `{name}`"
             )),
-            Err(err) => violations.push(format!("{KERNEL_VALIDATION_REL_PATH}: {err}")),
+            Err(err) => violations.push(format!("{rel_path}: {err}")),
         }
     }
 
@@ -3008,14 +3043,14 @@ pub fn validate_kernel_validation_content(
                 extracted_vals.insert(name, actual);
                 if actual < min_allowed {
                     violations.push(format!(
-                        "{KERNEL_VALIDATION_REL_PATH}: `{name}` relaxed to {actual} (min permitted {min_allowed})"
+                        "{rel_path}: `{name}` relaxed to {actual} (min permitted {min_allowed})"
                     ));
                 }
             }
             Ok(None) => violations.push(format!(
-                "{KERNEL_VALIDATION_REL_PATH}: missing required safety constant `{name}`"
+                "{rel_path}: missing required safety constant `{name}`"
             )),
-            Err(err) => violations.push(format!("{KERNEL_VALIDATION_REL_PATH}: {err}")),
+            Err(err) => violations.push(format!("{rel_path}: {err}")),
         }
     }
 
@@ -3027,15 +3062,15 @@ pub fn validate_kernel_validation_content(
             ) {
                 if default_ms < min_ms || default_ms > max_ms {
                     violations.push(format!(
-                        "{KERNEL_VALIDATION_REL_PATH}: `UWCC_DEADMAN_DEFAULT_MS` ({default_ms}) outside [{min_ms}..={max_ms}]"
+                        "{rel_path}: `UWCC_DEADMAN_DEFAULT_MS` ({default_ms}) outside [{min_ms}..={max_ms}]"
                     ));
                 }
             }
         }
         Ok(None) => violations.push(format!(
-            "{KERNEL_VALIDATION_REL_PATH}: missing required safety constant `UWCC_DEADMAN_DEFAULT_MS`"
+            "{rel_path}: missing required safety constant `UWCC_DEADMAN_DEFAULT_MS`"
         )),
-        Err(err) => violations.push(format!("{KERNEL_VALIDATION_REL_PATH}: {err}")),
+        Err(err) => violations.push(format!("{rel_path}: {err}")),
     }
 
     for (min_name, max_name) in [
@@ -3048,24 +3083,39 @@ pub fn validate_kernel_validation_content(
         {
             if min_v > max_v {
                 violations.push(format!(
-                    "{KERNEL_VALIDATION_REL_PATH}: inverted range `{min_name}` ({min_v}) > `{max_name}` ({max_v})"
+                    "{rel_path}: inverted range `{min_name}` ({min_v}) > `{max_name}` ({max_v})"
                 ));
             }
         }
     }
 
-    let bodies = extract_top_level_fn_bodies(&prod, "ec_write_clear_mask");
+    let bodies = extract_top_level_fn_bodies(&prod, clear_mask_fn);
     match bodies.as_slice() {
         [] => violations.push(format!(
-            "{KERNEL_VALIDATION_REL_PATH}: missing required top-level `fn ec_write_clear_mask()`"
+            "{rel_path}: missing required top-level `fn {clear_mask_fn}()`"
         )),
-        [(params, body)] => validate_ec_write_clear_mask_body(params, body, &mut violations),
+        [(params, body)] => {
+            validate_ec_write_clear_mask_body(rel_path, clear_mask_fn, params, body, &mut violations)
+        }
         _ => violations.push(format!(
-            "{KERNEL_VALIDATION_REL_PATH}: duplicate top-level `fn ec_write_clear_mask()` definitions"
+            "{rel_path}: duplicate top-level `fn {clear_mask_fn}()` definitions"
         )),
     }
 
     violations
+}
+
+/// Validates `kernel/uwcc-rs/src/validation.rs` source against `bounds`.
+pub fn validate_kernel_validation_content(
+    content: &str,
+    bounds: KernelSafetyBounds,
+) -> Vec<String> {
+    validate_kernel_validation_source(
+        KERNEL_VALIDATION_REL_PATH,
+        "ec_write_clear_mask",
+        content,
+        bounds,
+    )
 }
 
 fn parse_unique_rust_const_u64(
@@ -3935,6 +3985,29 @@ pub fn f() {
                     .iter()
                     .any(|m| m.contains("crates/ucc-hardware")),
             "got: {r_inc:?}"
+        );
+
+        // Total-audit regression: Gate 4 also enforces safety bounds on generated validation_gen.rs.
+        let live_gen = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(VALIDATION_GEN_REL_PATH))
+            .expect("read live validation_gen.rs");
+        let ok_gen = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &live_gen,
+            KernelSafetyBounds::default(),
+        );
+        assert!(ok_gen.is_empty(), "live validation_gen.rs must pass Gate 4: {ok_gen:?}");
+
+        let relaxed_gen = live_gen.replace("UWCC_FAN_DUTY_MAX_RAW: u8 = 200;", "UWCC_FAN_DUTY_MAX_RAW: u8 = 255;");
+        let bad_gen = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &relaxed_gen,
+            KernelSafetyBounds::default(),
+        );
+        assert!(
+            bad_gen.iter().any(|m| m.contains(VALIDATION_GEN_REL_PATH) && m.contains("UWCC_FAN_DUTY_MAX_RAW")),
+            "relaxed validation_gen.rs must fail Gate 4: {bad_gen:?}"
         );
     }
 }

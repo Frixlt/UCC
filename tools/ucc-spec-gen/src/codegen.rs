@@ -24,19 +24,36 @@ pub struct SpecDiff {
     pub reason: String,
 }
 
+fn is_unsafe_comment_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn sanitize_line_comment(s: &str) -> String {
     s.chars()
-        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .map(|c| if is_unsafe_comment_char(c) { ' ' } else { c })
         .collect()
 }
 
 fn sanitize_md_cell(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        match c {
-            '\r' | '\n' => out.push(' '),
-            '|' => out.push_str("\\|"),
-            other => out.push(other),
+        if is_unsafe_comment_char(c) {
+            out.push(' ');
+        } else {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '|' => out.push_str("\\|"),
+                '`' => out.push_str("\\`"),
+                other => out.push(other),
+            }
         }
     }
     out
@@ -186,11 +203,19 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
+    // Sort local reference views for caller-independent deterministic output.
+    let mut write_ranges: Vec<_> = spec.ec_write_ranges.iter().collect();
+    write_ranges.sort_by_key(|r| (r.start, r.end));
+    let mut rmw_rules: Vec<_> = spec.ec_rmw_rules.iter().collect();
+    rmw_rules.sort_by_key(|r| r.addr);
+    let mut safe_auto_rules: Vec<_> = spec.safe_fan_auto_rules.iter().collect();
+    safe_auto_rules.sort_by_key(|r| r.addr);
+
     // is_valid_ec_write_addr_gen
     let _ = writeln!(out, "#[inline]");
     let _ = writeln!(out, "pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {{");
     let _ = writeln!(out, "    match addr {{");
-    for r in &spec.ec_write_ranges {
+    for r in &write_ranges {
         let desc = sanitize_line_comment(&r.description);
         if r.start == r.end {
             let _ = writeln!(
@@ -215,7 +240,7 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     let _ = writeln!(out, "#[inline]");
     let _ = writeln!(out, "pub(crate) const fn ec_write_mask_gen(addr: u16) -> u8 {{");
     let _ = writeln!(out, "    match addr {{");
-    for r in &spec.ec_rmw_rules {
+    for r in &rmw_rules {
         let _ = writeln!(
             out,
             "        0x{:04X} => 0x{:02X}, // [{}] {}",
@@ -235,7 +260,7 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     let _ = writeln!(out, "#[inline]");
     let _ = writeln!(out, "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {{");
     let _ = writeln!(out, "    match addr {{");
-    for r in &spec.ec_rmw_rules {
+    for r in &rmw_rules {
         if r.force_clear_mask != 0 {
             let _ = writeln!(
                 out,
@@ -253,8 +278,7 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     let _ = writeln!(out);
 
     // is_manual_fan_ec_addr_gen
-    let manual_arms: Vec<String> = spec
-        .ec_write_ranges
+    let manual_arms: Vec<String> = write_ranges
         .iter()
         .filter(|r| r.manual_fan)
         .map(|r| {
@@ -282,19 +306,24 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
         out,
         "pub(crate) const fn is_safe_fan_auto_write_gen(addr: u16, val: u8) -> bool {{"
     );
-    let _ = writeln!(out, "    match addr {{");
-    for r in &spec.safe_fan_auto_rules {
-        let _ = writeln!(
-            out,
-            "        0x{:04X} => (val & 0x{:02X}) == 0, // [{}] {}",
-            r.addr,
-            r.clear_mask,
-            r.evidence,
-            sanitize_line_comment(&r.notes)
-        );
+    if safe_auto_rules.is_empty() {
+        let _ = writeln!(out, "    let _ = (addr, val);");
+        let _ = writeln!(out, "    false");
+    } else {
+        let _ = writeln!(out, "    match addr {{");
+        for r in &safe_auto_rules {
+            let _ = writeln!(
+                out,
+                "        0x{:04X} => (val & 0x{:02X}) == 0, // [{}] {}",
+                r.addr,
+                r.clear_mask,
+                r.evidence,
+                sanitize_line_comment(&r.notes)
+            );
+        }
+        let _ = writeln!(out, "        _ => false,");
+        let _ = writeln!(out, "    }}");
     }
-    let _ = writeln!(out, "        _ => false,");
-    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
 
     out
@@ -337,6 +366,11 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let _ = writeln!(out, "| `UWCC_PWUP_MAX_LEVEL` | `{}` |", l.pwup_max_level);
     let _ = writeln!(
         out,
+        "| `UWCC_GPU_POWER_OP_BASE_TGP` / `UWCC_GPU_POWER_OP_DYNAMIC_BOOST` | `{}` / `{}` |",
+        l.gpu_power_op_base_tgp, l.gpu_power_op_dynamic_boost
+    );
+    let _ = writeln!(
+        out,
         "| `UWCC_PWBT_MAX_WATTS` / `UWCC_PWDB_MAX_WATTS` (1/8 W) | `{}` / `{}` |",
         l.pwbt_max_eighth_watts, l.pwdb_max_eighth_watts
     );
@@ -357,16 +391,30 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     );
     let _ = writeln!(
         out,
+        "| `deadman_claim_flag` | `{}` |",
+        l.deadman_claim_flag
+    );
+    let _ = writeln!(
+        out,
         "| `UWCC_DEADMAN_MAX_GEN_JUMP` | `{}` |",
         l.deadman_max_gen_jump
     );
     let _ = writeln!(out);
 
+    let mut write_ranges: Vec<_> = spec.ec_write_ranges.iter().collect();
+    write_ranges.sort_by_key(|r| (r.start, r.end));
+    let mut rmw_rules: Vec<_> = spec.ec_rmw_rules.iter().collect();
+    rmw_rules.sort_by_key(|r| r.addr);
+    let mut safe_auto_rules: Vec<_> = spec.safe_fan_auto_rules.iter().collect();
+    safe_auto_rules.sort_by_key(|r| r.addr);
+    let mut forbidden_regs: Vec<_> = spec.forbidden_registers.iter().collect();
+    forbidden_regs.sort_by_key(|f| (f.start, f.end));
+
     let _ = writeln!(out, "## 2. Writable EC Register Allowlist");
     let _ = writeln!(out);
     let _ = writeln!(out, "| Address Range | Manual Fan | Evidence | Description |");
     let _ = writeln!(out, "| :--- | :---: | :---: | :--- |");
-    for r in &spec.ec_write_ranges {
+    for r in &write_ranges {
         let addr_str = if r.start == r.end {
             format!("`0x{:04X}`", r.start)
         } else {
@@ -389,7 +437,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
         "| Address | `write_mask` | `force_clear_mask` | `forbidden_bits` | Evidence | Notes |"
     );
     let _ = writeln!(out, "| :--- | :---: | :---: | :---: | :---: | :--- |");
-    for r in &spec.ec_rmw_rules {
+    for r in &rmw_rules {
         let _ = writeln!(
             out,
             "| `0x{:04X}` | `0x{:02X}` | `0x{:02X}` | `0x{:02X}` | `{}` | {} |",
@@ -407,7 +455,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "| Address | `clear_mask` | Evidence | Notes |");
     let _ = writeln!(out, "| :--- | :---: | :---: | :--- |");
-    for r in &spec.safe_fan_auto_rules {
+    for r in &safe_auto_rules {
         let _ = writeln!(
             out,
             "| `0x{:04X}` | `0x{:02X}` | `{}` | {} |",
@@ -423,7 +471,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "| Address Range | Evidence | Reason |");
     let _ = writeln!(out, "| :--- | :---: | :--- |");
-    for f in &spec.forbidden_registers {
+    for f in &forbidden_regs {
         let addr_str = if f.start == f.end {
             format!("`0x{:04X}`", f.start)
         } else {

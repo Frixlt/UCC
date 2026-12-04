@@ -220,6 +220,18 @@ pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_no = idx + 1;
+        if let Some(ctrl) = raw_line
+            .chars()
+            .find(|&c| c != '\t' && c.is_ascii_control())
+        {
+            return Err(SpecError::Parse {
+                line: line_no,
+                message: format!(
+                    "disallowed raw control character U+{:04X} in TOML input",
+                    ctrl as u32
+                ),
+            });
+        }
         let line = strip_comment_outside_quotes(raw_line).trim();
         if line.is_empty() {
             continue;
@@ -843,6 +855,14 @@ fn parse_quoted_str(raw: &str, line: usize) -> Result<String, SpecError> {
                 line,
                 message: "unescaped `\"` inside string".to_string(),
             });
+        } else if ch != '\t' && ch.is_ascii_control() {
+            return Err(SpecError::Parse {
+                line,
+                message: format!(
+                    "disallowed raw control character U+{:04X} inside string",
+                    ch as u32
+                ),
+            });
         } else {
             out.push(ch);
         }
@@ -858,22 +878,22 @@ fn validate_digit_underscores(digits: &str, is_hex: bool, raw: &str, line: usize
         });
     }
     let mut out = String::with_capacity(digits.len());
-    for b in digits.bytes() {
-        if b == b'_' {
+    for ch in digits.chars() {
+        if ch == '_' {
             continue;
         }
         let ok = if is_hex {
-            b.is_ascii_hexdigit()
+            ch.is_ascii_hexdigit()
         } else {
-            b.is_ascii_digit()
+            ch.is_ascii_digit()
         };
         if !ok {
             return Err(SpecError::Parse {
                 line,
-                message: format!("invalid character `{}` in integer literal `{raw}`", b as char),
+                message: format!("invalid character `{ch}` in integer literal `{raw}`"),
             });
         }
-        out.push(b as char);
+        out.push(ch);
     }
     Ok(out)
 }
@@ -885,13 +905,19 @@ fn parse_u64_lit(raw: &str, line: usize) -> Result<u64, SpecError> {
             message: format!("signed integer literal `{raw}` is not allowed"),
         });
     }
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+    if let Some(hex) = raw.strip_prefix("0x") {
         let cleaned = validate_digit_underscores(hex, true, raw, line)?;
         u64::from_str_radix(&cleaned, 16).map_err(|e| SpecError::Parse {
             line,
             message: format!("invalid hex integer `{raw}`: {e}"),
         })
     } else {
+        if raw.starts_with('0') && raw.len() > 1 {
+            return Err(SpecError::Parse {
+                line,
+                message: format!("leading zeros are not allowed in decimal integer `{raw}`"),
+            });
+        }
         let cleaned = validate_digit_underscores(raw, false, raw, line)?;
         cleaned.parse::<u64>().map_err(|e| SpecError::Parse {
             line,

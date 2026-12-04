@@ -50,7 +50,7 @@ pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {
         0x0783..=0x0785 => true, // [E6] Upstream Uniwill TDP limits (PL1/PL2/PL4)
         0x0786..=0x0787 => true, // [E5] TCC/fan default (0x0786) and FAN_SWITCH_SPEED (0x0787)
         0x078C => true, // [E5] Lid logo EC commit trigger
-        0x07A6 => true, // [E6] Battery charging mode (preserves BIT(3) touchpad LED and BIT(0) SCI 0xB0)
+        0x07A6 => true, // [E6] Battery charging mode (preserves BIT(6) EC inhibit, BIT(3) touchpad LED, BIT(1), and BIT(0) SCI 0xB0)
         0x07AB => true, // [E5] Lid logo brightness and existence latch
         0x07B9 => true, // [E6] Battery charge threshold CHARGE_CTRL (force-clears BIT(7))
         0x07C5 => true, // [E6] OEM byte 5 (force-clears BIT(4) thermal safety disable)
@@ -78,11 +78,11 @@ pub(crate) const fn ec_write_mask_gen(addr: u16) -> u8 {
         0x0751 => 0xF0, // [E6] ONLY BIT(7..4) UFME/BOOST/HIGH/TBME; preserve BIT(3..0)
         0x0767 => 0x11, // [E5] ONLY BIT(4) USB Sleep Charging + BIT(0) WinLock trigger
         0x078C => 0x10, // [E5] ONLY BIT(4) lid logo commit trigger
-        0x07A6 => 0x30, // [E6] ONLY BIT(5..4) battery charging profile; preserve BIT(3) touchpad LED and BIT(0) SCI 0xB0
+        0x07A6 => 0x30, // [E6] ONLY BIT(5..4) battery charging profile; preserve BIT(6) EC inhibit, BIT(3) touchpad LED, BIT(1), and BIT(0) SCI 0xB0
         0x07AB => 0xE1, // [E5] BIT(7..5) lid logo brightness + BIT(0) logo exists
         0x07B9 => 0x7F, // [E6] Allow bits 6..0 charge threshold; force-clear BIT(7) CHARGE_CTRL_REACHED
         0x07C5 => 0xE0, // [E6] ONLY BIT(7..5); force-clear BIT(4) fan thermal safety disable
-        0x07C6 => 0x07, // [E6] ONLY BIT(2) fan-curve latch + BIT(1..0) whisper level; preserve BIT(6) X6AR power button
+        0x07C6 => 0x07, // [E6] ONLY BIT(2) fan-curve latch + BIT(1..0) whisper level; preserve BIT(6) X6AR power button and BIT(4..3)
         0x07C7 => 0x02, // [E5] ONLY BIT(1) LC_CONNECTED; preserve RO BIT(4..2) OC power level
         0x07CC => 0x80, // [E5] ONLY BIT(7) USB-C power priority
         0x07E8 => 0x20, // [E5] ONLY BIT(5) AC-replug shadow of CUME

@@ -188,8 +188,13 @@ fn exhaustive_parity_between_validation_gen_and_kernel_validation() {
         kernel_validation_gen::UWCC_HB_CLAIM,
         kernel_validation::UWCC_HB_CLAIM
     );
+    assert_eq!(
+        kernel_validation_gen::UWCC_DEADMAN_MAX_GEN_JUMP,
+        kernel_validation::UWCC_DEADMAN_MAX_GEN_JUMP
+    );
 
-    // 2. Exhaustive 65,536-address equivalence across every EC validation predicate.
+    // 2. Exhaustive 65,536-address equivalence across every EC validation predicate
+    //    (including safe_fan_auto_write across all 65,536 addresses and full 256 values on hits).
     for addr in 0u16..=u16::MAX {
         assert_eq!(
             kernel_validation_gen::is_valid_ec_read_addr_gen(addr),
@@ -216,16 +221,20 @@ fn exhaustive_parity_between_validation_gen_and_kernel_validation() {
             kernel_validation::is_manual_fan_ec_addr(addr),
             "manual_fan_ec_addr mismatch at 0x{addr:04X}"
         );
-    }
-
-    // 3. Exhaustive safe_fan_auto_write check across all key fan registers and all 256 byte values.
-    for addr in [0x0751u16, 0x07C6, 0x0786, 0x0787, 0x1804, 0x1809, 0x07A6] {
-        for val in 0u8..=u8::MAX {
-            assert_eq!(
-                kernel_validation_gen::is_safe_fan_auto_write_gen(addr, val),
-                kernel_validation::is_safe_fan_auto_write(addr, val),
-                "safe_fan_auto_write mismatch at addr=0x{addr:04X}, val=0x{val:02X}"
-            );
+        let gen_zero = kernel_validation_gen::is_safe_fan_auto_write_gen(addr, 0);
+        let hand_zero = kernel_validation::is_safe_fan_auto_write(addr, 0);
+        assert_eq!(
+            gen_zero, hand_zero,
+            "safe_fan_auto_write(0) mismatch at 0x{addr:04X}"
+        );
+        if gen_zero || hand_zero {
+            for val in 0u8..=u8::MAX {
+                assert_eq!(
+                    kernel_validation_gen::is_safe_fan_auto_write_gen(addr, val),
+                    kernel_validation::is_safe_fan_auto_write(addr, val),
+                    "safe_fan_auto_write mismatch at addr=0x{addr:04X}, val=0x{val:02X}"
+                );
+            }
         }
     }
 }
@@ -264,8 +273,10 @@ fn zero_diff_check_fails_closed_on_drift_missing_and_corrupt_spec() {
     let diffs = check_zero_diff(&tmp_root).expect_err("missing doc must fail");
     assert!(diffs.iter().any(|d| d.path == DEFAULT_DOC_OUT_REL));
 
-    // 4. Malformed integer literals fail closed.
-    for bad_int in ["0x+10", "0_x_10", "_100_", "1__0", "+200"] {
+    // 4. Malformed integer literals fail closed (incl. leading zeros, 0X, UTF-8).
+    for bad_int in [
+        "0x+10", "0_x_10", "_100_", "1__0", "+200", "010", "00", "0_1", "0X10", "10\u{20AC}",
+    ] {
         let corrupted = live_spec.replace("fan_duty_max_raw = 200", &format!("fan_duty_max_raw = {bad_int}"));
         assert!(
             parse_hardware_spec(&corrupted).is_err(),
@@ -273,5 +284,66 @@ fn zero_diff_check_fails_closed_on_drift_missing_and_corrupt_spec() {
         );
     }
 
+    // 5. Bare CR and raw TOML-forbidden control characters fail closed.
+    let bare_cr = live_spec.replace("schema_version = \"1.0.0\"", "schema_version = \"1.0.0\"\r# bare cr");
+    assert!(parse_hardware_spec(&bare_cr).is_err(), "bare CR must be rejected");
+    let raw_ctrl = live_spec.replace("IT5571", "IT55\u{0007}71");
+    assert!(parse_hardware_spec(&raw_ctrl).is_err(), "raw control char must be rejected");
+
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn codegen_sanitizes_bidi_markdown_and_sorts_unsorted_spec() {
+    use ucc_spec_gen::{generate_hardware_doc_md, generate_validation_gen_rs};
+
+    let live_spec = std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL)).expect("read live spec");
+    let mut spec = parse_hardware_spec(&live_spec).expect("parse live spec");
+
+    // Reverse slices to verify caller-independent deterministic sorting.
+    let expected_rs = generate_validation_gen_rs(&spec);
+    let expected_md = generate_hardware_doc_md(&spec);
+    spec.ec_write_ranges.reverse();
+    spec.ec_rmw_rules.reverse();
+    spec.safe_fan_auto_rules.reverse();
+    spec.forbidden_registers.reverse();
+    assert_eq!(generate_validation_gen_rs(&spec), expected_rs);
+    assert_eq!(generate_hardware_doc_md(&spec), expected_md);
+
+    // BiDi / control chars in descriptions are scrubbed; `\` and `` ` `` escaped in Markdown.
+    spec.ec_write_ranges[0].description = "test\u{202E}bidi\u{0007}ctrl \\|`code`".to_string();
+    let rs = generate_validation_gen_rs(&spec);
+    assert!(!rs.contains('\u{202E}'));
+    assert!(!rs.contains('\u{0007}'));
+    let md = generate_hardware_doc_md(&spec);
+    assert!(!md.contains('\u{202E}'));
+    assert!(md.contains("\\\\\\|\\`code\\`"));
+
+    // Empty safe_fan_auto_rules avoids unused_variables warning on `val`.
+    spec.safe_fan_auto_rules.clear();
+    let rs_empty = generate_validation_gen_rs(&spec);
+    assert!(rs_empty.contains("let _ = (addr, val);"));
+}
+
+#[test]
+fn cli_rejects_duplicate_conflicting_and_malformed_flags() {
+    let bin = env!("CARGO_BIN_EXE_ucc-spec-gen");
+    for bad_args in [
+        &["--check", "--write"][..],
+        &["--check", "--check"][..],
+        &["--write", "--write"][..],
+        &["--repo-root", ".", "--repo-root", "."][..],
+        &["--repo-root", ""][..],
+        &["--repo-root", "--write"][..],
+    ] {
+        let out = std::process::Command::new(bin)
+            .args(bad_args)
+            .output()
+            .expect("spawn ucc-spec-gen");
+        assert!(
+            !out.status.success(),
+            "CLI args {:?} should fail closed",
+            bad_args
+        );
+    }
 }

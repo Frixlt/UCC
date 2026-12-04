@@ -660,8 +660,7 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 	rem = wait_for_completion_timeout(&uwcc_bounded_restore_done,
 					  msecs_to_jiffies(timeout_ms));
 	if (rem == 0) {
-		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore timed out after %lu ms
-",
+		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore timed out after %lu ms\n",
 				    timeout_ms);
 		return;
 	}

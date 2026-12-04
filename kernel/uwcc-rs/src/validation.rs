@@ -323,6 +323,10 @@ pub(crate) const UWCC_DEADMAN_DEFAULT_MS: u32 = 15_000;
 #[allow(dead_code)]
 pub(crate) const UWCC_HB_CLAIM: u32 = 1 << 0;
 
+/// Maximum permitted `owner_generation` jump per `CLAIM` (`UWCC_DEADMAN_MAX_GEN_JUMP`).
+#[allow(dead_code)]
+pub(crate) const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1_000_000;
+
 /// Error returned by the pure `no_std` dead-man switch state machine.
 #[allow(dead_code)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -481,7 +485,7 @@ impl DeadmanState {
         if owner_generation <= self.owner_generation {
             return Err(DeadmanError::Stale);
         }
-        if (owner_generation - self.owner_generation) > 1_000_000 {
+        if (owner_generation - self.owner_generation) > UWCC_DEADMAN_MAX_GEN_JUMP {
             return Err(DeadmanError::InvalidArgument);
         }
         self.owner_id = Some(caller_id);
