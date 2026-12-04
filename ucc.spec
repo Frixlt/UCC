@@ -1,9 +1,9 @@
 %global _hardened_build 1
-%global dist_version 1.0.1
+%global dist_version 1.1.3
 
 Name:           ucc
 Epoch:          1
-Version:        1.0.1
+Version:        1.1.3
 Release:        1%{?dist}
 Summary:        ucc-rusted - System control application suite for Uniwill/Clevo/TUXEDO laptops
 License:        GPL-3.0-or-later

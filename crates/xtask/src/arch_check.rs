@@ -1808,7 +1808,9 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
     }
 
     let mut rs_files = Vec::new();
-    if let Err(err) = collect_all_rs_files(&crate_root, Some(&crate_root.join("target")), &mut rs_files) {
+    if let Err(err) =
+        collect_all_rs_files(&crate_root, Some(&crate_root.join("target")), &mut rs_files)
+    {
         return Phase2GateReport {
             rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
             passed: false,
@@ -3041,10 +3043,9 @@ pub fn validate_kernel_validation_content(
         ("EC_READ_ADDR_MIN", "EC_READ_ADDR_MAX"),
         ("UWCC_MUX_MODE_MIN", "UWCC_MUX_MODE_MAX"),
     ] {
-        if let (Some(&min_v), Some(&max_v)) = (
-            extracted_vals.get(min_name),
-            extracted_vals.get(max_name),
-        ) {
+        if let (Some(&min_v), Some(&max_v)) =
+            (extracted_vals.get(min_name), extracted_vals.get(max_name))
+        {
             if min_v > max_v {
                 violations.push(format!(
                     "{KERNEL_VALIDATION_REL_PATH}: inverted range `{min_name}` ({min_v}) > `{max_name}` ({max_v})"
@@ -3067,7 +3068,10 @@ pub fn validate_kernel_validation_content(
     violations
 }
 
-fn parse_unique_rust_const_u64(prod_content: &str, const_name: &str) -> Result<Option<u64>, String> {
+fn parse_unique_rust_const_u64(
+    prod_content: &str,
+    const_name: &str,
+) -> Result<Option<u64>, String> {
     let bytes = prod_content.as_bytes();
     let len = bytes.len();
     let mut brace_depth = 0usize;
@@ -3698,10 +3702,16 @@ pub fn mk() -> (SafetyInvariant, SafetyInvariant, SafetyInvariant, SafetyInvaria
         );
         let bad = check_safety_contract_citations(dir.path());
         assert!(!bad.passed, "expected violations: {bad:?}");
-        assert!(bad.violations.iter().any(|v| v.contains("FirmwareDisassembly")));
+        assert!(bad
+            .violations
+            .iter()
+            .any(|v| v.contains("FirmwareDisassembly")));
         assert!(bad.violations.iter().any(|v| v.contains("String::new()")));
         assert!(bad.violations.iter().any(|v| v.contains("String::from")));
-        assert!(bad.violations.iter().any(|v| v.contains("empty `citation` string literal")));
+        assert!(bad
+            .violations
+            .iter()
+            .any(|v| v.contains("empty `citation` string literal")));
     }
 
     #[test]
@@ -3722,7 +3732,10 @@ pub fn mk() -> (SafetyInvariant, SafetyInvariant, SafetyInvariant, SafetyInvaria
                 "UWCC_DEADMAN_DEFAULT_MS: u32 = 99_000;",
             );
         let bad = validate_kernel_validation_content(&spoofed, KernelSafetyBounds::default());
-        assert!(bad.iter().any(|v| v.contains("0x07C5 => 0x10")), "got: {bad:?}");
+        assert!(
+            bad.iter().any(|v| v.contains("0x07C5 => 0x10")),
+            "got: {bad:?}"
+        );
         assert!(
             bad.iter().any(|v| v.contains("UWCC_DEADMAN_DEFAULT_MS")),
             "got: {bad:?}"
@@ -3733,16 +3746,25 @@ pub fn mk() -> (SafetyInvariant, SafetyInvariant, SafetyInvariant, SafetyInvaria
     fn phase2_wave7_blocks_lexer_toml_citation_and_gate4_bypasses() {
         let escaped_char_src = "const _: [char; 2] = ['\\'','\"'];\nuse ucc_hardware::HardwareSpec;\nconst _: &str = \"\";\n";
         let stripped = preprocess_rust_source(escaped_char_src, false, true);
-        assert!(code_contains_ident(&stripped, "ucc_hardware"), "got: {stripped}");
+        assert!(
+            code_contains_ident(&stripped, "ucc_hardware"),
+            "got: {stripped}"
+        );
 
         let cstr_src = "const _: &core::ffi::CStr = cr#\"\"#;\nuse ucc_hardware::HardwareSpec;\nconst _: &str = \"\";\n";
         let stripped2 = preprocess_rust_source(cstr_src, false, true);
-        assert!(code_contains_ident(&stripped2, "ucc_hardware"), "got: {stripped2}");
+        assert!(
+            code_contains_ident(&stripped2, "ucc_hardware"),
+            "got: {stripped2}"
+        );
 
         let _ = preprocess_rust_source("#[é", true, true);
         let attr_src = "#[doc = r#\"\"]\"#]\npub enum SafetySource { PhysicalLimit, FirmwareDisassembly }\n#[doc = \"\"]\n";
         let stripped3 = preprocess_rust_source(attr_src, true, true);
-        assert!(code_contains_ident(&stripped3, "FirmwareDisassembly"), "got: {stripped3}");
+        assert!(
+            code_contains_ident(&stripped3, "FirmwareDisassembly"),
+            "got: {stripped3}"
+        );
 
         let toml_bypass = r#"
 [package]
@@ -3778,11 +3800,20 @@ pub fn f() {
             .join(KERNEL_VALIDATION_REL_PATH);
         let live = fs::read_to_string(&live_path).expect("read live validation.rs");
         let bypass4 = live
-            .replace("UWCC_PWBT_MAX_WATTS: u32 = 2400;", "UWCC_PWBT_MAX_WATTS: u32 = 3200 + 0;")
+            .replace(
+                "UWCC_PWBT_MAX_WATTS: u32 = 2400;",
+                "UWCC_PWBT_MAX_WATTS: u32 = 3200 + 0;",
+            )
             .replace("0x07C5 => 0x10,", "0x07C5 => 0x10 & 0,");
         let bad4 = validate_kernel_validation_content(&bypass4, KernelSafetyBounds::default());
-        assert!(bad4.iter().any(|m| m.contains("UWCC_PWBT_MAX_WATTS")), "got: {bad4:?}");
-        assert!(bad4.iter().any(|m| m.contains("0x07C5 => 0x10")), "got: {bad4:?}");
+        assert!(
+            bad4.iter().any(|m| m.contains("UWCC_PWBT_MAX_WATTS")),
+            "got: {bad4:?}"
+        );
+        assert!(
+            bad4.iter().any(|m| m.contains("0x07C5 => 0x10")),
+            "got: {bad4:?}"
+        );
     }
 
     #[test]
@@ -3792,11 +3823,26 @@ pub fn f() {
         assert!(v.iter().any(|m| m.contains("ucc-hardware")), "got: {v:?}");
 
         let dir = TempDir::new().expect("tempdir");
-        write_file(dir.path(), "tools/ucc-safety-contract/Cargo.toml", "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n");
-        write_file(dir.path(), "tools/ucc-safety-contract/src/lib.rs", "mod target;\n");
-        write_file(dir.path(), "tools/ucc-safety-contract/src/target/mod.rs", "use ucc_hardware::HardwareSpec;\n");
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/Cargo.toml",
+            "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "mod target;\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/src/target/mod.rs",
+            "use ucc_hardware::HardwareSpec;\n",
+        );
         let r = check_safety_contract_isolation(dir.path());
-        assert!(!r.passed && r.violations.iter().any(|m| m.contains("ucc_hardware")), "got: {r:?}");
+        assert!(
+            !r.passed && r.violations.iter().any(|m| m.contains("ucc_hardware")),
+            "got: {r:?}"
+        );
 
         let mut cit_v = Vec::new();
         scan_safety_contract_source(
@@ -3806,7 +3852,12 @@ pub fn f() {
         );
         assert_eq!(cit_v.len(), 2, "got: {cit_v:?}");
 
-        let live_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join(KERNEL_VALIDATION_REL_PATH);
+        let live_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(KERNEL_VALIDATION_REL_PATH);
         let live = fs::read_to_string(&live_path).expect("read live validation.rs");
         let shadowed = live.replace(
             "match addr {\n        0x07B9 => 0x80,\n        0x07C5 => 0x10,\n        _ => 0x00,\n    }",
@@ -3820,15 +3871,22 @@ pub fn f() {
         let _ = parse_unique_rust_const_u64("const X: u8 = 1; // é\nconst É: u8 = 2;\n", "X");
         let cfg_arr = "#[cfg(test)]\nfn helper(buf: [u8; 64]) { let _ = FirmwareDisassembly; }\n";
         let masked = preprocess_rust_source(cfg_arr, true, true);
-        assert!(!code_contains_ident(&masked, "FirmwareDisassembly"), "got: {masked}");
+        assert!(
+            !code_contains_ident(&masked, "FirmwareDisassembly"),
+            "got: {masked}"
+        );
 
         // Wave 10 regressions: trailing `& { 0 }` after match, `&mut String::new()` / `&str_empty`, and escaped `\"` inside quoted TOML key.
         let trailing_blk = live.replace(
             "match addr {\n        0x07B9 => 0x80,\n        0x07C5 => 0x10,\n        _ => 0x00,\n    }",
             "match addr { 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 } & { 0 }",
         );
-        let bad_blk = validate_kernel_validation_content(&trailing_blk, KernelSafetyBounds::default());
-        assert!(bad_blk.iter().any(|m| m.contains("trailing blocks")), "got: {bad_blk:?}");
+        let bad_blk =
+            validate_kernel_validation_content(&trailing_blk, KernelSafetyBounds::default());
+        assert!(
+            bad_blk.iter().any(|m| m.contains("trailing blocks")),
+            "got: {bad_blk:?}"
+        );
 
         let mut cit_v2 = Vec::new();
         scan_safety_contract_source(
@@ -3840,7 +3898,10 @@ pub fn f() {
 
         let toml_esc_eq = "target.\"cfg(feature = \\\"a=b\\\")\".dependencies.hw = { package = \"ucc-hardware\", path = \"../../crates/ucc-hardware\" }\n";
         let v_esc = check_safety_contract_manifest_content(toml_esc_eq);
-        assert!(v_esc.iter().any(|m| m.contains("ucc-hardware")), "got: {v_esc:?}");
+        assert!(
+            v_esc.iter().any(|m| m.contains("ucc-hardware")),
+            "got: {v_esc:?}"
+        );
 
         // Wave 11 regressions: labeled block ref `&'a: { "" }` in Gate 2 and `#[path = "..."]` / `include!` in Gate 1.
         let mut cit_v3 = Vec::new();
@@ -3849,12 +3910,31 @@ pub fn f() {
             "pub enum SafetySource { PhysicalLimit }\npub struct SafetyInvariant { pub citation: &'static str }\npub fn f() { let _ = SafetyInvariant { citation: &'a: { \"\" } }; }\n",
             &mut cit_v3,
         );
-        assert_eq!(cit_v3.len(), 1, "labeled block ref must fail Gate 2: {cit_v3:?}");
+        assert_eq!(
+            cit_v3.len(),
+            1,
+            "labeled block ref must fail Gate 2: {cit_v3:?}"
+        );
 
         let dir_inc = TempDir::new().expect("tempdir");
-        write_file(dir_inc.path(), "tools/ucc-safety-contract/Cargo.toml", "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n");
-        write_file(dir_inc.path(), "tools/ucc-safety-contract/src/lib.rs", "#[path = \"../../../crates/ucc-hardware/src/spec.rs\"]\nmod hw;\n");
+        write_file(
+            dir_inc.path(),
+            "tools/ucc-safety-contract/Cargo.toml",
+            "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir_inc.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "#[path = \"../../../crates/ucc-hardware/src/spec.rs\"]\nmod hw;\n",
+        );
         let r_inc = check_safety_contract_isolation(dir_inc.path());
-        assert!(!r_inc.passed && r_inc.violations.iter().any(|m| m.contains("crates/ucc-hardware")), "got: {r_inc:?}");
+        assert!(
+            !r_inc.passed
+                && r_inc
+                    .violations
+                    .iter()
+                    .any(|m| m.contains("crates/ucc-hardware")),
+            "got: {r_inc:?}"
+        );
     }
 }

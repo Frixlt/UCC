@@ -2,8 +2,8 @@
 # shellcheck disable=SC2034,SC2154
 # ucc-rusted release; no private settings or kernel driver bundled.
 pkgname=ucc-rusted
-pkgver=1.0.1
-_distver=1.0.1
+pkgver=1.1.3
+_distver=1.1.3
 pkgrel=1
 epoch=1
 pkgdesc='ucc-rusted: Rust system control daemon, CLI, tray, and Qt6 GUI for Uniwill/Clevo/TUXEDO laptops'
@@ -25,7 +25,7 @@ install=ucc.install
 # Settings are created/imported locally, never shipped in the public package.
 # Release tarball checksum is populated by `cargo xtask release` (or overridden via UCC_TARBALL_SHA256).
 # Local source-tree builds set UCC_SOURCE_DIR=/path/to/UCC and bypass tarball download.
-_release_sha256='d7436630403bc4cf925316fd2fa9b14f98ec6fed0c4a0f5779a1743c9a512a83'
+_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'
 if [[ -n ${UCC_SOURCE_DIR:-} ]]; then
   source=()
   sha256sums=()
