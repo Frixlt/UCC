@@ -21,7 +21,13 @@ use crate::tier0_ec::{
 pub mod ec_reg {
     pub const CPU_TEMP_C: u16 = 0x043E;
     pub const GPU_TEMP_C: u16 = 0x044F;
+    pub const TCC_OFFSET_READ: u16 = 0x0463;
     pub const BATTERY_SOC_PCT: u16 = 0x04AB;
+    pub const PWM_READBACK_CPU: u16 = 0x075B;
+    pub const PWM_READBACK_GPU: u16 = 0x075C;
+    pub const SWITCH_STATUS: u16 = 0x0768;
+    pub const CTGP_LIVE_OFFSET: u16 = 0x0788;
+    pub const DB_LIVE_WATTS: u16 = 0x07D5;
 
     pub const CUSTOM_MODE_LATCH: u16 = 0x0706;
     pub const UNIWILL_INIT_0: u16 = 0x0708;
@@ -235,6 +241,12 @@ impl Tier1EcModel {
         model
     }
 
+    /// Returns the last committed monotonic `boot_ns` timestamp, if any.
+    #[must_use]
+    pub const fn last_boot_ns(&self) -> Option<u64> {
+        self.last_boot_ns
+    }
+
     /// Returns `(override_c, release_c)` thermal override thresholds.
     #[must_use]
     pub const fn thermal_thresholds(&self) -> (u8, u8) {
@@ -332,36 +344,6 @@ impl Tier1EcModel {
 
         let next = apply_rmw(cur, write_mask, force_clear_mask, val);
 
-        // Prevent zeroing out the last non-zero duty byte of an active latched RamFan 1.5 table.
-        let ramfan_latched =
-            (self.read_reg_unchecked(ec_reg::AP_OEM_6) & ec_bits::RAMFAN_LATCH_BIT) != 0;
-        if ramfan_latched
-            && val == 0
-            && ((ec_reg::RAMFAN_CPU_DUTY_BASE..ec_reg::RAMFAN_GPU_UP_BASE).contains(&addr)
-                || (ec_reg::RAMFAN_GPU_DUTY_BASE..=ec_reg::RAMFAN_END).contains(&addr))
-        {
-            let base = if addr < ec_reg::RAMFAN_GPU_UP_BASE {
-                ec_reg::RAMFAN_CPU_DUTY_BASE
-            } else {
-                ec_reg::RAMFAN_GPU_DUTY_BASE
-            };
-            let any_other_nonzero = (0..RAMFAN_TABLE_POINTS).any(|i| {
-                let a = base.saturating_add(i as u16);
-                a != addr && self.read_reg_unchecked(a) != 0
-            });
-            if !any_other_nonzero {
-                return Err(EcModelError::AllZeroFanTable);
-            }
-        }
-
-        // Validate full RamFan table before allowing host to latch 0x07C6 BIT(2).
-        if addr == ec_reg::AP_OEM_6
-            && !self.thermal_override_active
-            && (next & ec_bits::RAMFAN_LATCH_BIT) != 0
-        {
-            self.read_ramfan_table_from_xram().validate()?;
-        }
-
         // Enforce thermal override safety: while active, host cannot re-arm manual/RamFan or drop boost.
         let effective_next = if self.thermal_override_active {
             match addr {
@@ -372,6 +354,62 @@ impl Tier1EcModel {
         } else {
             next
         };
+
+        // Check whether this write completes the `[0x0F5D=0xFD, 0x0F5E=0xC9, 0x0F5F=1..=7]`
+        // factory RamFan table reload handshake (in either write order).
+        let completes_factory_reload = matches!(
+            addr,
+            ec_reg::RAMFAN_FACTORY_MAGIC_0
+                | ec_reg::RAMFAN_FACTORY_MAGIC_1
+                | ec_reg::RAMFAN_FACTORY_TRIGGER
+        ) && {
+            let m0 = if addr == ec_reg::RAMFAN_FACTORY_MAGIC_0 {
+                effective_next
+            } else {
+                self.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_MAGIC_0)
+            };
+            let m1 = if addr == ec_reg::RAMFAN_FACTORY_MAGIC_1 {
+                effective_next
+            } else {
+                self.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_MAGIC_1)
+            };
+            let trig = if addr == ec_reg::RAMFAN_FACTORY_TRIGGER {
+                effective_next
+            } else {
+                self.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_TRIGGER)
+            };
+            m0 == 0xFD && m1 == 0xC9 && (1..=7).contains(&trig)
+        };
+
+        // Validate full candidate RamFan table on live edits while 0x07C6 BIT(2) is latched
+        // (prevents both AllZeroFanTable and hysteresis/sentinel corruption).
+        let ramfan_latched =
+            (self.read_reg_unchecked(ec_reg::AP_OEM_6) & ec_bits::RAMFAN_LATCH_BIT) != 0;
+        if ramfan_latched
+            && !completes_factory_reload
+            && (ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END).contains(&addr)
+        {
+            let mut candidate = self.read_ramfan_table_from_xram();
+            let off = usize::from(addr - ec_reg::RAMFAN_CPU_UP_BASE);
+            match off {
+                0..=15 => candidate.cpu.up_temp_c[off] = effective_next,
+                16..=31 => candidate.cpu.down_temp_c[off - 16] = effective_next,
+                32..=47 => candidate.cpu.duty_raw[off - 32] = effective_next,
+                48..=63 => candidate.gpu.up_temp_c[off - 48] = effective_next,
+                64..=79 => candidate.gpu.down_temp_c[off - 64] = effective_next,
+                80..=95 => candidate.gpu.duty_raw[off - 80] = effective_next,
+                _ => {}
+            }
+            candidate.validate()?;
+        }
+
+        // Validate full RamFan table before allowing host to latch 0x07C6 BIT(2).
+        if addr == ec_reg::AP_OEM_6
+            && !self.thermal_override_active
+            && (effective_next & ec_bits::RAMFAN_LATCH_BIT) != 0
+        {
+            self.read_ramfan_table_from_xram().validate()?;
+        }
 
         let _ = self
             .xram
@@ -393,7 +431,23 @@ impl Tier1EcModel {
                     },
                 });
             }
-        } else if effective_next != cur {
+        } else if addr == ec_reg::USB_SLEEP_WINLOCK && (effective_next & 0x01) != 0 {
+            // EC pulse-toggles SWITCH_STATUS (0x0768 BIT(0)) and self-clears 0x0767 BIT(0).
+            let sw = self.read_reg_unchecked(ec_reg::SWITCH_STATUS);
+            let _ = self.xram.write(ec_reg::SWITCH_STATUS, sw ^ 0x01);
+            let final_val = effective_next & !0x01;
+            let _ = self.xram.write(addr, final_val);
+            if final_val != cur {
+                events.push(TimestampedActuatorEvent {
+                    boot_ns,
+                    change: ActuatorChange::XramWrite {
+                        addr,
+                        old_value: cur,
+                        new_value: final_val,
+                    },
+                });
+            }
+        } else if !completes_factory_reload && effective_next != cur {
             events.push(TimestampedActuatorEvent {
                 boot_ns,
                 change: ActuatorChange::XramWrite {
@@ -405,48 +459,84 @@ impl Tier1EcModel {
         }
 
         // Side-effects of specific register writes.
-        match addr {
-            ec_reg::CTGP_DB_CTRL => {
-                self.applied_ctgp_enabled = (effective_next & ec_bits::CTGP_ENABLE_BIT) != 0;
-                if self.applied_ctgp_enabled {
-                    self.applied_ctgp_offset_w = self.read_reg_unchecked(ec_reg::CTGP_WATTS);
-                }
-                if (effective_next & ec_bits::DB_APPLY_BIT) != 0 {
-                    let tpp = self.read_reg_unchecked(ec_reg::DB_TPP_TARGET);
-                    let db_w = self.read_reg_unchecked(ec_reg::DB_MAX_TGP);
-                    if (effective_next & ec_bits::DB_ENABLE_BIT) != 0 && db_w > 0 && tpp != 0 {
-                        self.applied_db_enabled = true;
-                        self.applied_db_max_tgp_w = db_w;
+        if completes_factory_reload {
+            self.write_ramfan_table_internal(&RamFanTable::default())?;
+            self.ramfan_cpu_step = 0;
+            self.ramfan_gpu_step = 0;
+            let final_val = self.read_reg_unchecked(addr);
+            if final_val != cur {
+                events.push(TimestampedActuatorEvent {
+                    boot_ns,
+                    change: ActuatorChange::XramWrite {
+                        addr,
+                        old_value: cur,
+                        new_value: final_val,
+                    },
+                });
+            }
+            if ramfan_latched {
+                let (target_cpu, target_gpu) = self.compute_current_fan_targets();
+                events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+            }
+        } else {
+            match addr {
+                ec_reg::CTGP_DB_CTRL => {
+                    self.applied_ctgp_enabled = (effective_next & ec_bits::CTGP_ENABLE_BIT) != 0;
+                    if self.applied_ctgp_enabled {
+                        self.applied_ctgp_offset_w = self.read_reg_unchecked(ec_reg::CTGP_WATTS);
+                        let _ = self
+                            .xram
+                            .write(ec_reg::CTGP_LIVE_OFFSET, self.applied_ctgp_offset_w);
                     } else {
-                        self.applied_db_enabled = false;
-                        self.applied_db_max_tgp_w = 0;
+                        let _ = self.xram.write(ec_reg::CTGP_LIVE_OFFSET, 0);
+                    }
+                    if (effective_next & ec_bits::DB_APPLY_BIT) != 0 {
+                        let tpp = self.read_reg_unchecked(ec_reg::DB_TPP_TARGET);
+                        let db_w = self.read_reg_unchecked(ec_reg::DB_MAX_TGP);
+                        if (effective_next & ec_bits::DB_ENABLE_BIT) != 0 && db_w > 0 && tpp != 0 {
+                            self.applied_db_enabled = true;
+                            self.applied_db_max_tgp_w = db_w;
+                        } else {
+                            self.applied_db_enabled = false;
+                            self.applied_db_max_tgp_w = 0;
+                        }
+                        let _ = self
+                            .xram
+                            .write(ec_reg::DB_LIVE_WATTS, self.applied_db_max_tgp_w);
                     }
                 }
-            }
-            ec_reg::FAN_MANUAL_MODE | ec_reg::AP_OEM_6 => {
-                if addr == ec_reg::AP_OEM_6 && (effective_next & ec_bits::RAMFAN_LATCH_BIT) != 0 {
-                    self.ramfan_cpu_step = 0;
-                    self.ramfan_gpu_step = 0;
+                ec_reg::TCC_FAN_DEFAULT => {
+                    if (effective_next & 0x80) != 0 {
+                        let _ = self
+                            .xram
+                            .write(ec_reg::TCC_OFFSET_READ, effective_next & 0x7F);
+                    }
                 }
-                let (target_cpu, target_gpu) = self.compute_current_fan_targets();
-                events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+                ec_reg::FAN_MANUAL_MODE | ec_reg::AP_OEM_6 => {
+                    if addr == ec_reg::AP_OEM_6 && (effective_next & ec_bits::RAMFAN_LATCH_BIT) != 0
+                    {
+                        self.ramfan_cpu_step = 0;
+                        self.ramfan_gpu_step = 0;
+                    }
+                    let (target_cpu, target_gpu) = self.compute_current_fan_targets();
+                    events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+                }
+                ec_reg::OEM_BYTE5 if ramfan_latched => {
+                    let (target_cpu, target_gpu) = self.compute_current_fan_targets();
+                    events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+                }
+                ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END if ramfan_latched => {
+                    let (target_cpu, target_gpu) = self.compute_current_fan_targets();
+                    events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+                }
+                XRAM_REG_FAN_TARGET_DUTY => {
+                    self.manual_cpu_duty_raw = effective_next;
+                    self.manual_gpu_duty_raw = effective_next;
+                    let (target_cpu, target_gpu) = self.compute_current_fan_targets();
+                    events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+                }
+                _ => {}
             }
-            XRAM_REG_FAN_TARGET_DUTY => {
-                self.manual_cpu_duty_raw = effective_next;
-                self.manual_gpu_duty_raw = effective_next;
-                let (target_cpu, target_gpu) = self.compute_current_fan_targets();
-                events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
-            }
-            ec_reg::RAMFAN_FACTORY_TRIGGER
-                if (1..=7).contains(&effective_next)
-                    && self.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_MAGIC_0) == 0xFD
-                    && self.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_MAGIC_1) == 0xC9 =>
-            {
-                self.write_ramfan_table_internal(&RamFanTable::default())?;
-                self.ramfan_cpu_step = 0;
-                self.ramfan_gpu_step = 0;
-            }
-            _ => {}
         }
 
         Ok(events)
@@ -482,11 +572,8 @@ impl Tier1EcModel {
         // Assert UFME (0x0751 BIT(7)) before clearing RamFan latch (0x07C6 BIT(2)) so
         // RamFan15 -> Manual never transiently bounces through Auto duties.
         let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
-        let mut evs = self.write_host_reg(
-            ec_reg::FAN_MANUAL_MODE,
-            fm | ec_bits::FAN_UFME_BIT,
-            boot_ns,
-        )?;
+        let mut evs =
+            self.write_host_reg(ec_reg::FAN_MANUAL_MODE, fm | ec_bits::FAN_UFME_BIT, boot_ns)?;
         let ap6 = self.read_reg_unchecked(ec_reg::AP_OEM_6);
         evs.extend(self.write_host_reg(
             ec_reg::AP_OEM_6,
@@ -561,28 +648,66 @@ impl Tier1EcModel {
         self.ramfan_gpu_step = 0;
 
         let mut events = Vec::new();
-        let oem5 = self.read_reg_unchecked(ec_reg::OEM_BYTE5);
-        let next_oem5 = if split_tables {
-            oem5 | ec_bits::SPLIT_TABLES_BIT
-        } else {
-            oem5 & !ec_bits::SPLIT_TABLES_BIT
-        };
-        events.extend(self.write_host_reg(ec_reg::OEM_BYTE5, next_oem5, boot_ns)?);
+        // Update OEM_BYTE5, AP_OEM_6, and FAN_MANUAL_MODE atomically without evaluating
+        // stale temperatures, matching Tier0EcModel::set_ramfan_table (evaluated on next step_thermal).
+        let oem5_cur = self.read_reg_unchecked(ec_reg::OEM_BYTE5);
+        let oem5_next = apply_rmw(
+            oem5_cur,
+            ec_bits::OEM_BYTE5_MASK,
+            ec_bits::OEM_BYTE5_FORCE_CLEAR,
+            if split_tables {
+                oem5_cur | ec_bits::SPLIT_TABLES_BIT
+            } else {
+                oem5_cur & !ec_bits::SPLIT_TABLES_BIT
+            },
+        );
+        if oem5_next != oem5_cur {
+            let _ = self.xram.write(ec_reg::OEM_BYTE5, oem5_next);
+            events.push(TimestampedActuatorEvent {
+                boot_ns,
+                change: ActuatorChange::XramWrite {
+                    addr: ec_reg::OEM_BYTE5,
+                    old_value: oem5_cur,
+                    new_value: oem5_next,
+                },
+            });
+        }
 
-        // Set RamFan latch (0x07C6 BIT(2)) before clearing UFME (0x0751 BIT(7)) so
-        // Manual -> RamFan15 never transiently bounces through Auto duties.
-        let ap6 = self.read_reg_unchecked(ec_reg::AP_OEM_6);
-        events.extend(self.write_host_reg(
-            ec_reg::AP_OEM_6,
-            ap6 | ec_bits::RAMFAN_LATCH_BIT,
-            boot_ns,
-        )?);
-        let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
-        events.extend(self.write_host_reg(
-            ec_reg::FAN_MANUAL_MODE,
-            fm & !ec_bits::FAN_UFME_BIT,
-            boot_ns,
-        )?);
+        let ap6_cur = self.read_reg_unchecked(ec_reg::AP_OEM_6);
+        let ap6_next = if self.thermal_override_active {
+            ap6_cur & !ec_bits::RAMFAN_LATCH_BIT
+        } else {
+            ap6_cur | ec_bits::RAMFAN_LATCH_BIT
+        };
+        if ap6_next != ap6_cur {
+            let _ = self.xram.write(ec_reg::AP_OEM_6, ap6_next);
+            events.push(TimestampedActuatorEvent {
+                boot_ns,
+                change: ActuatorChange::XramWrite {
+                    addr: ec_reg::AP_OEM_6,
+                    old_value: ap6_cur,
+                    new_value: ap6_next,
+                },
+            });
+        }
+
+        let fm_cur = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
+        let fm_next = if self.thermal_override_active {
+            (fm_cur & !ec_bits::FAN_UFME_BIT) | ec_bits::FAN_BOOST_BIT
+        } else {
+            fm_cur & !ec_bits::FAN_UFME_BIT
+        };
+        if fm_next != fm_cur {
+            let _ = self.xram.write(ec_reg::FAN_MANUAL_MODE, fm_next);
+            events.push(TimestampedActuatorEvent {
+                boot_ns,
+                change: ActuatorChange::XramWrite {
+                    addr: ec_reg::FAN_MANUAL_MODE,
+                    old_value: fm_cur,
+                    new_value: fm_next,
+                },
+            });
+        }
         Ok(events)
     }
 
@@ -883,7 +1008,8 @@ impl Tier1EcModel {
 
     fn read_ramfan_slice(&self, base: u16) -> [u8; RAMFAN_TABLE_POINTS] {
         std::array::from_fn(|i| {
-            let addr = base.saturating_add(i as u16);
+            let off = u16::try_from(i).unwrap_or(u16::MAX);
+            let addr = base.saturating_add(off);
             self.read_reg_unchecked(addr)
         })
     }
@@ -913,6 +1039,7 @@ impl Tier1EcModel {
         if self.applied_cpu_duty_raw != cpu_duty_raw {
             self.applied_cpu_duty_raw = cpu_duty_raw;
             let _ = self.xram.write(XRAM_REG_FAN_APPLIED_DUTY, cpu_duty_raw);
+            let _ = self.xram.write(ec_reg::PWM_READBACK_CPU, cpu_duty_raw);
             events.push(TimestampedActuatorEvent {
                 boot_ns,
                 change: ActuatorChange::FanDuty {
@@ -923,6 +1050,7 @@ impl Tier1EcModel {
         }
         if self.applied_gpu_duty_raw != gpu_duty_raw {
             self.applied_gpu_duty_raw = gpu_duty_raw;
+            let _ = self.xram.write(ec_reg::PWM_READBACK_GPU, gpu_duty_raw);
             events.push(TimestampedActuatorEvent {
                 boot_ns,
                 change: ActuatorChange::FanDuty {
@@ -1273,5 +1401,67 @@ mod tests {
         assert_eq!(ec.read_reg(0x07AB).unwrap(), 0xFF);
         ec.write_host_reg(0x07AB, 0x00, 5_000).unwrap();
         assert_eq!(ec.read_reg(0x07AB).unwrap(), 0x1E);
+    }
+    #[test]
+    fn tier1_wave2_hw_order_factory_reload_readback_mirrors_and_hysteresis_parity() {
+        let mut ec = Tier1EcModel::new();
+        // Hardware order factory reload: 0x0F5F first, then 0x0F5D=0xFD, then 0x0F5E=0xC9.
+        ec.write_host_reg(ec_reg::RAMFAN_CPU_DUTY_BASE, 123, 1_000)
+            .unwrap();
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_TRIGGER, 2, 1_100)
+            .unwrap();
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_0, 0xFD, 1_200)
+            .unwrap();
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_1, 0xC9, 1_300)
+            .unwrap();
+        assert_eq!(
+            ec.read_reg(ec_reg::RAMFAN_CPU_DUTY_BASE).unwrap(),
+            RamFanTable::default().cpu.duty_raw[0]
+        );
+
+        // Live latched RamFan hysteresis corruption must fail closed.
+        ec.load_ramfan_table(&RamFanTable::default(), true, 1_400)
+            .unwrap();
+        assert!(matches!(
+            ec.write_host_reg(ec_reg::RAMFAN_CPU_DOWN_BASE + 1, 90, 1_500),
+            Err(EcModelError::InvalidRamFanHysteresis { step: 1, .. })
+        ));
+
+        // PWM readback mirrors 0x075B / 0x075C update on manual duty.
+        ec.set_manual_fan_duties(110, 150, 1_600).unwrap();
+        assert_eq!(ec.read_reg(ec_reg::PWM_READBACK_CPU).unwrap(), 110);
+        assert_eq!(ec.read_reg(ec_reg::PWM_READBACK_GPU).unwrap(), 150);
+
+        // cTGP/DB live mirrors 0x0788 / 0x07D5, TCC 0x0786->0x0463, WinLock 0x0767->0x0768.
+        ec.write_host_reg(ec_reg::CTGP_WATTS, 15, 1_700).unwrap();
+        ec.write_host_reg(ec_reg::DB_TPP_TARGET, 140, 1_710)
+            .unwrap();
+        ec.write_host_reg(ec_reg::DB_MAX_TGP, 25, 1_720).unwrap();
+        ec.write_host_reg(ec_reg::CTGP_DB_CTRL, 0x07, 1_730)
+            .unwrap();
+        assert_eq!(ec.read_reg(ec_reg::CTGP_LIVE_OFFSET).unwrap(), 15);
+        assert_eq!(ec.read_reg(ec_reg::DB_LIVE_WATTS).unwrap(), 25);
+
+        ec.write_host_reg(ec_reg::TCC_FAN_DEFAULT, 0x80 | 12, 1_740)
+            .unwrap();
+        assert_eq!(ec.read_reg(ec_reg::TCC_OFFSET_READ).unwrap(), 12);
+
+        ec.write_host_reg(ec_reg::USB_SLEEP_WINLOCK, 0x01, 1_750)
+            .unwrap();
+        assert_eq!(ec.read_reg(ec_reg::SWITCH_STATUS).unwrap() & 0x01, 1);
+        assert_eq!(ec.read_reg(ec_reg::USB_SLEEP_WINLOCK).unwrap() & 0x01, 0);
+
+        // Deferred load_ramfan_table hysteresis parity with Tier0EcModel.
+        let mut t0 = Tier0EcModel::new();
+        let mut t1 = Tier1EcModel::new();
+        t0.step_thermal(1_000, 70, 50).unwrap();
+        t1.step_thermal(1_000, 70, 50).unwrap();
+        t0.set_ramfan_table(RamFanTable::default(), true).unwrap();
+        t1.load_ramfan_table(&RamFanTable::default(), true, 1_500)
+            .unwrap();
+        assert_eq!(t0.observe(), t1.observe());
+        t0.step_thermal(2_000, 66, 50).unwrap();
+        t1.step_thermal(2_000, 66, 50).unwrap();
+        assert_eq!(t0.observe(), t1.observe());
     }
 }

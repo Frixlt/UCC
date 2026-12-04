@@ -179,9 +179,9 @@ impl Xram {
     #[must_use]
     pub fn non_zero_snapshot(&self) -> BTreeMap<u16, u8> {
         let mut map = BTreeMap::new();
-        for (i, &val) in self.bytes.iter().enumerate() {
+        for (addr, &val) in (XRAM_START..=XRAM_END).zip(self.bytes.iter()) {
             if val != 0 {
-                map.insert(XRAM_START + i as u16, val);
+                map.insert(addr, val);
             }
         }
         map
@@ -291,10 +291,10 @@ impl It5571Vm {
 
         while executed_instructions < max_instructions {
             let (cycles, event) = self.step_one()?;
-            executed_instructions += 1;
-            executed_cycles += cycles;
-            self.total_instructions += 1;
-            self.total_cycles += cycles;
+            executed_instructions = executed_instructions.saturating_add(1);
+            executed_cycles = executed_cycles.saturating_add(cycles);
+            self.total_instructions = self.total_instructions.saturating_add(1);
+            self.total_cycles = self.total_cycles.saturating_add(cycles);
             self.boot_ns = self
                 .boot_ns
                 .saturating_add(cycles.saturating_mul(self.ns_per_cycle));
@@ -339,9 +339,7 @@ impl It5571Vm {
     }
 
     fn apply_rel(next_pc: u16, rel: u8) -> u16 {
-        let signed = i32::from(rel as i8);
-        let target = i32::from(next_pc) + signed;
-        target as u16
+        next_pc.wrapping_add_signed(i16::from(rel.cast_signed()))
     }
 
     fn step_one(&mut self) -> Result<(u64, Option<ActuatorChange>), It5571Error> {
@@ -603,30 +601,43 @@ pub fn assemble_8051(source: &str) -> Result<Vec<u8>, It5571Error> {
 
         let mut parts = rest.splitn(2, char::is_whitespace);
         let mnemonic = parts.next().unwrap_or("").trim().to_ascii_uppercase();
-        let operands: Vec<String> = parts
-            .next()
-            .map(|s| {
-                s.split(',')
-                    .map(|op| op.trim().to_ascii_uppercase())
-                    .filter(|op| !op.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let operands: Vec<String> = if let Some(rest) = parts.next() {
+            let mut ops = Vec::new();
+            for raw_op in rest.split(',') {
+                let op = raw_op.trim().to_ascii_uppercase();
+                if op.is_empty() {
+                    return Err(It5571Error::AssemblyError {
+                        line: line_no,
+                        message: "empty operand in comma-separated list".to_string(),
+                    });
+                }
+                ops.push(op);
+            }
+            ops
+        } else {
+            Vec::new()
+        };
 
         if mnemonic == "ORG" {
-            let Some(arg) = operands.first() else {
+            if operands.len() != 1 {
                 return Err(It5571Error::AssemblyError {
                     line: line_no,
-                    message: "ORG requires an address operand".to_string(),
+                    message: "ORG requires exactly one address operand".to_string(),
                 });
-            };
-            let new_pc = parse_u16(arg, line_no)?;
+            }
+            let new_pc = parse_u16(&operands[0], line_no)?;
             if new_pc < pc {
                 return Err(It5571Error::AssemblyError {
                     line: line_no,
                     message: format!(
                         "backward ORG 0x{new_pc:04X} < current PC 0x{pc:04X} is forbidden"
                     ),
+                });
+            }
+            if usize::from(new_pc) > MAX_CLEANROOM_IMAGE_BYTES {
+                return Err(It5571Error::ImageTooLarge {
+                    size: usize::from(new_pc),
+                    max_size: MAX_CLEANROOM_IMAGE_BYTES,
                 });
             }
             pc = new_pc;
@@ -646,6 +657,12 @@ pub fn assemble_8051(source: &str) -> Result<Vec<u8>, It5571Error> {
                 line: line_no,
                 message: "program address overflow".to_string(),
             })?;
+        if usize::from(pc) > MAX_CLEANROOM_IMAGE_BYTES {
+            return Err(It5571Error::ImageTooLarge {
+                size: usize::from(pc),
+                max_size: MAX_CLEANROOM_IMAGE_BYTES,
+            });
+        }
     }
 
     // Pass 2: emit bytes.
@@ -970,7 +987,7 @@ fn encode_rel8(
         line,
         message: format!("relative jump offset {delta} out of i8 range"),
     })?;
-    Ok(rel as u8)
+    Ok(rel.cast_unsigned())
 }
 
 #[cfg(test)]

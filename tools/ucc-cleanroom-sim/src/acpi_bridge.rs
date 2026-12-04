@@ -196,6 +196,12 @@ impl EcBridgeBackend for Xram {
         level: u8,
         _boot_ns: u64,
     ) -> Result<Vec<TimestampedActuatorEvent>, AcpiError> {
+        if level > PWUP_MAX_LEVEL {
+            return Err(AcpiError::InvalidPwupLevel {
+                level,
+                max_level: PWUP_MAX_LEVEL,
+            });
+        }
         let current = self.read(EC_ADDR_PWUP_STATUS)?;
         let updated = (current & !0x1C) | ((level & 0x07) << 2);
         let _ = self.write(EC_ADDR_PWUP_STATUS, updated)?;
@@ -246,6 +252,7 @@ pub struct Inou0000AcpiBridge<B = Xram> {
     boot_ns: u64,
     next_event_seq: u64,
     wmi_events: VecDeque<WmiEvent>,
+    actuator_events: VecDeque<TimestampedActuatorEvent>,
 }
 
 impl Default for Inou0000AcpiBridge<Xram> {
@@ -285,6 +292,22 @@ impl Inou0000AcpiBridge<Tier1EcModel> {
     pub fn with_tier1_ec(ec: Tier1EcModel) -> Self {
         Self::with_backend(ec)
     }
+
+    /// Synchronizes bridge `boot_ns`, steps the live [`Tier1EcModel`] thermal loop, and
+    /// automatically ingests any `WmiEventLatch` events into the WMI queue.
+    pub fn step_thermal(
+        &mut self,
+        boot_ns: u64,
+        cpu_temp_c: u8,
+        gpu_temp_c: u8,
+    ) -> Result<Vec<TimestampedActuatorEvent>, AcpiError> {
+        let events = self.backend.step_thermal(boot_ns, cpu_temp_c, gpu_temp_c)?;
+        if boot_ns > self.boot_ns {
+            self.boot_ns = boot_ns;
+        }
+        let _ = self.ingest_actuator_events(&events)?;
+        Ok(events)
+    }
 }
 
 impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
@@ -304,6 +327,7 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
             boot_ns: 0,
             next_event_seq: 0,
             wmi_events: VecDeque::new(),
+            actuator_events: VecDeque::new(),
         }
     }
 
@@ -318,14 +342,20 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
         &mut self.backend
     }
 
+    /// Returns the current deterministic `BootClock` timestamp of the bridge.
+    #[must_use]
+    pub const fn boot_ns(&self) -> u64 {
+        self.boot_ns
+    }
+
     /// Updates the deterministic `BootClock` timestamp used to stamp WMI events.
     pub fn set_boot_ns(&mut self, boot_ns: u64) {
         self.boot_ns = boot_ns;
     }
 
-    /// Configures the maximum AML buffer size accepted by [`Self::smrw_raw`].
+    /// Configures the maximum AML buffer size accepted by [`Self::smrw_raw`] (clamped to `<= 64`).
     pub fn set_buffer_limit(&mut self, max_bytes: usize) {
-        self.buffer_limit = max_bytes;
+        self.buffer_limit = max_bytes.min(SMRW_MAX_BUFFER_LEN);
     }
 
     /// Configures the bounded WMI event queue capacity (fail-closed when full).
@@ -368,18 +398,45 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
         events
     }
 
+    /// Returns the number of buffered backend [`TimestampedActuatorEvent`]s awaiting drain.
+    #[must_use]
+    pub fn pending_actuator_event_count(&self) -> usize {
+        self.actuator_events.len()
+    }
+
+    /// Drains all buffered backend [`TimestampedActuatorEvent`]s emitted by `ecrw`/`pwup` in FIFO order.
+    pub fn drain_actuator_events(&mut self) -> Vec<TimestampedActuatorEvent> {
+        self.actuator_events.drain(..).collect()
+    }
+
+    fn buffer_actuator_events(&mut self, events: Vec<TimestampedActuatorEvent>) {
+        for ev in events {
+            if self.actuator_events.len() >= self.max_wmi_events {
+                let _ = self.actuator_events.pop_front();
+            }
+            self.actuator_events.push_back(ev);
+        }
+    }
+
     /// `INOU0000.ECRR(addr)`: reads one byte from EC XRAM (`0x0400..=0x0FFF`).
     pub fn ecrr(&self, addr: u16) -> Result<u8, AcpiError> {
         self.backend.ec_read(addr)
     }
 
     /// `INOU0000.ECRW(addr, val)`: writes one byte to EC XRAM (`0x0400..=0x0FFF`).
+    ///
+    /// Any backend [`TimestampedActuatorEvent`]s emitted by the write are buffered and can be
+    /// retrieved via [`Self::drain_actuator_events`].
     pub fn ecrw(&mut self, addr: u16, val: u8) -> Result<(), AcpiError> {
-        let _ = self.backend.ec_write_host(addr, val, self.boot_ns)?;
+        let emitted = self.backend.ec_write_host(addr, val, self.boot_ns)?;
+        self.buffer_actuator_events(emitted);
         Ok(())
     }
 
     fn smrw_exec(&mut self, op: u8, addr: u8, val: u8) -> Result<u8, AcpiError> {
+        if op != SMRW_OP_READ && op != SMRW_OP_WRITE {
+            return Err(AcpiError::InvalidSmrwOperation { op });
+        }
         let idx = usize::from(addr);
         if idx >= SMRW_TABLE_LEN {
             return Err(AcpiError::InvalidSmrwAddress {
@@ -446,7 +503,8 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
             });
         }
 
-        let _ = self.backend.ec_set_pwup(level, self.boot_ns)?;
+        let emitted = self.backend.ec_set_pwup(level, self.boot_ns)?;
+        self.buffer_actuator_events(emitted);
         let _ = self.trigger_q_event(0x40)?;
         Ok(level)
     }
@@ -492,7 +550,9 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
                 capacity: self.max_wmi_events,
             });
         }
-        self.backend.ec_latch_wmi_code((event_code & 0xFF) as u8)?;
+        let latch_byte =
+            u8::try_from(event_code).map_err(|_| AcpiError::UnknownQEvent { q_code })?;
+        self.backend.ec_latch_wmi_code(latch_byte)?;
         self.push_wmi_event(WMI_EVENT_GUID_ABBC0F72, self.boot_ns, q_code, event_code)
     }
 
@@ -548,13 +608,12 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
         }
         let mut emitted = Vec::with_capacity(pending.len());
         for (boot_ns, q_code, code) in pending {
+            if boot_ns > self.boot_ns {
+                self.boot_ns = boot_ns;
+            }
             self.backend.ec_latch_wmi_code(code)?;
-            let wmi = self.push_wmi_event(
-                WMI_EVENT_GUID_ABBC0F72,
-                boot_ns,
-                q_code,
-                u32::from(code),
-            )?;
+            let wmi =
+                self.push_wmi_event(WMI_EVENT_GUID_ABBC0F72, boot_ns, q_code, u32::from(code))?;
             emitted.push(wmi);
         }
         Ok(emitted)
@@ -785,5 +844,51 @@ mod tests {
             small.trigger_q_event(0xB0),
             Err(AcpiError::WmiQueueFull { capacity: 1 })
         );
+    }
+    #[test]
+    fn bridge_wave2_buffers_actuator_events_syncs_step_thermal_and_enforces_smrw_bounds() {
+        let mut bridge = Inou0000AcpiBridge::with_tier1_ec(Tier1EcModel::new());
+        bridge.set_boot_ns(1_000);
+        bridge.pwup(5).unwrap();
+        assert_eq!(bridge.pwup_level(), 5);
+        assert_eq!(bridge.ecrr(XRAM_REG_PWUP_APPLIED).unwrap(), 5);
+        assert!(bridge.pending_actuator_event_count() > 0);
+        let acts = bridge.drain_actuator_events();
+        assert!(acts
+            .iter()
+            .any(|e| matches!(e.change, ActuatorChange::PowerLevel { level: 5 })));
+
+        // step_thermal synchronizes bridge.boot_ns and auto-ingests WMI 0xBB.
+        let _ = bridge.step_thermal(5_000, 96, 70).unwrap();
+        assert_eq!(bridge.boot_ns(), 5_000);
+        assert!(bridge
+            .wmi_events_for_guid(WMI_EVENT_GUID_ABBC0F72)
+            .iter()
+            .any(|e| e.event_code == WMI_EVENT_SAFETY));
+
+        // SMRW exact 16..=64 boundaries.
+        assert!(matches!(
+            bridge.smrw_raw(&[0u8; 15]),
+            Err(AcpiError::AeAmlBufferLimit { .. })
+        ));
+        let mut ok16 = [0u8; 16];
+        ok16[0] = SMRW_OP_READ;
+        ok16[1] = 0;
+        assert_eq!(bridge.smrw_raw(&ok16).unwrap().len(), 16);
+        let mut ok64 = [0u8; 64];
+        ok64[0] = SMRW_OP_READ;
+        ok64[1] = 0;
+        assert_eq!(bridge.smrw_raw(&ok64).unwrap().len(), 16);
+        assert!(matches!(
+            bridge.smrw_raw(&[0u8; 65]),
+            Err(AcpiError::AeAmlBufferLimit { .. })
+        ));
+
+        // Xram::ec_set_pwup rejects level > 7.
+        let mut raw_xram = Xram::new();
+        assert!(matches!(
+            raw_xram.ec_set_pwup(8, 0),
+            Err(AcpiError::InvalidPwupLevel { level: 8, .. })
+        ));
     }
 }

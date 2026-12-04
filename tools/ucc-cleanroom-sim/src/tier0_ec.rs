@@ -30,6 +30,7 @@ pub const EC_WMI_SAFETY_CODE: u8 = 0xBB;
 
 /// Converts a raw IT5571 PWM duty (`0..=200`) to a percentage (`0..=100%`), failing closed
 /// on out-of-range raw values to prevent silent `.min(100)` scaling hazards.
+#[allow(clippy::cast_possible_truncation)]
 pub const fn fan_duty_raw_to_pct(raw_duty: u8) -> Result<u8, EcModelError> {
     if raw_duty > EC_FAN_DUTY_MAX_RAW {
         return Err(EcModelError::FanDutyOutOfRange {
@@ -37,7 +38,19 @@ pub const fn fan_duty_raw_to_pct(raw_duty: u8) -> Result<u8, EcModelError> {
             max_duty: EC_FAN_DUTY_MAX_RAW,
         });
     }
+    // SAFETY (mathematical): raw_duty <= 200 => (raw_duty * 100 + 100) / 200 <= 100 <= u8::MAX.
     Ok(((raw_duty as u16 * 100 + 100) / 200) as u8)
+}
+
+/// Fail-closed conversion from percentage fan duty (`0..=100%`) to EC raw PWM duty (`0..=200`).
+pub const fn fan_duty_pct_to_raw(pct: u8) -> Result<u8, EcModelError> {
+    if pct > 100 {
+        return Err(EcModelError::FanDutyOutOfRange {
+            raw_duty: pct,
+            max_duty: 100,
+        });
+    }
+    Ok(pct * 2)
 }
 
 /// High-level EC performance profile mode.
@@ -147,19 +160,56 @@ impl RamFanChannelTable {
                 });
             }
         }
-        if self.duty_raw.iter().all(|&d| d == 0) {
-            return Err(EcModelError::AllZeroFanTable);
-        }
+        let mut sentinel_seen = false;
+        let mut active_end = 1usize; // Step 0 is always reachable.
+        let mut prev_up: Option<u8> = None;
+        let mut prev_down: Option<u8> = None;
+
         for i in 1..RAMFAN_TABLE_POINTS {
             let up = self.up_temp_c[i];
             let down = self.down_temp_c[i];
-            if up != 0xFF && down != 0xFF && down >= up {
+            let is_up_sentinel = up == 0xFF;
+            let is_down_sentinel = down == 0xFF;
+            if is_up_sentinel != is_down_sentinel {
                 return Err(EcModelError::InvalidRamFanHysteresis {
                     step: i,
                     up_temp_c: up,
                     down_temp_c: down,
                 });
             }
+            if is_up_sentinel {
+                sentinel_seen = true;
+                continue;
+            }
+            if sentinel_seen {
+                return Err(EcModelError::InvalidRamFanHysteresis {
+                    step: i,
+                    up_temp_c: up,
+                    down_temp_c: down,
+                });
+            }
+            if down >= up {
+                return Err(EcModelError::InvalidRamFanHysteresis {
+                    step: i,
+                    up_temp_c: up,
+                    down_temp_c: down,
+                });
+            }
+            if let (Some(pu), Some(pd)) = (prev_up, prev_down) {
+                if up < pu || down < pd {
+                    return Err(EcModelError::InvalidRamFanHysteresis {
+                        step: i,
+                        up_temp_c: up,
+                        down_temp_c: down,
+                    });
+                }
+            }
+            prev_up = Some(up);
+            prev_down = Some(down);
+            active_end = i + 1;
+        }
+        if self.duty_raw[..active_end].iter().all(|&d| d == 0) {
+            return Err(EcModelError::AllZeroFanTable);
         }
         Ok(())
     }
@@ -178,7 +228,8 @@ impl RamFanChannelTable {
         // Climb up while temperature meets/exceeds next rising threshold.
         while step + 1 < RAMFAN_TABLE_POINTS {
             let up = self.up_temp_c[step + 1];
-            if up == 0xFF || temp_c < up {
+            let down = self.down_temp_c[step + 1];
+            if up == 0xFF || down == 0xFF || temp_c < up {
                 break;
             }
             step += 1;
@@ -498,6 +549,12 @@ impl Tier0EcModel {
             pwup_level: 0,
             lc_connected: false,
         }
+    }
+
+    /// Returns the last committed monotonic `boot_ns` timestamp, if any.
+    #[must_use]
+    pub const fn last_boot_ns(&self) -> Option<u64> {
+        self.last_boot_ns
     }
 
     /// Returns `(override_c, release_c)` thermal override thresholds.
@@ -981,5 +1038,47 @@ mod tests {
         ec.set_charge_end_threshold(100).unwrap();
         ec.set_battery_soc(99);
         assert!(!ec.observe().charging.limit_reached);
+    }
+    #[test]
+    fn tier0_wave2_ramfan_prefix_validation_pct_to_raw_and_atomic_clock() {
+        assert_eq!(fan_duty_pct_to_raw(0), Ok(0));
+        assert_eq!(fan_duty_pct_to_raw(50), Ok(100));
+        assert_eq!(fan_duty_pct_to_raw(100), Ok(200));
+        assert!(matches!(
+            fan_duty_pct_to_raw(101),
+            Err(EcModelError::FanDutyOutOfRange { .. })
+        ));
+
+        // Unreachable trailing 0xFF-gated non-zero slots must NOT bypass AllZeroFanTable.
+        let mut t = RamFanTable::default();
+        for i in 0..9 {
+            t.cpu.duty_raw[i] = 0;
+        }
+        assert_eq!(t.validate(), Err(EcModelError::AllZeroFanTable));
+
+        // Asymmetric 0xFF sentinel must be rejected.
+        let mut asym = RamFanTable::default();
+        asym.cpu.up_temp_c[9] = 90;
+        asym.cpu.down_temp_c[9] = 0xFF;
+        assert!(matches!(
+            asym.validate(),
+            Err(EcModelError::InvalidRamFanHysteresis { step: 9, .. })
+        ));
+
+        // Non-monotonic up_temp_c must be rejected.
+        let mut nonmono = RamFanTable::default();
+        nonmono.cpu.up_temp_c[2] = 75;
+        nonmono.cpu.up_temp_c[3] = 60;
+        assert!(matches!(
+            nonmono.validate(),
+            Err(EcModelError::InvalidRamFanHysteresis { step: 3, .. })
+        ));
+
+        // Rejected set_manual_fan_duty must NOT poison last_boot_ns.
+        let mut ec = Tier0EcModel::new();
+        ec.step_thermal(1_000, 50, 50).unwrap();
+        assert!(ec.set_manual_fan_duty(201, 50, 9_000).is_err());
+        assert_eq!(ec.last_boot_ns(), Some(1_000));
+        assert!(ec.step_thermal(2_000, 50, 50).is_ok());
     }
 }

@@ -42,7 +42,7 @@ Scope (\_SB)
                 Return (0xFF)
             }
             OperationRegion (ERGN, EmbeddedControl, Arg0, 0x01)
-            Field (ERGN, ByteAcc, NoLock, Preserve)
+            Field (ERGN, ByteAcc, Lock, Preserve)
             {
                 EBYT, 8
             }
@@ -57,7 +57,7 @@ Scope (\_SB)
                 Return (0xFF)
             }
             OperationRegion (EWGN, EmbeddedControl, Arg0, 0x01)
-            Field (EWGN, ByteAcc, NoLock, Preserve)
+            Field (EWGN, ByteAcc, Lock, Preserve)
             {
                 WBYT, 8
             }
@@ -74,17 +74,21 @@ Scope (\_SB)
             CreateByteField (Arg0, 0x00, SMOP)
             CreateByteField (Arg0, 0x01, SMAD)
             CreateByteField (Arg0, 0x02, SMVL)
-            CreateField (Arg0, 0x08, 0x60, WRBF)
+            If (SizeOf (Arg0) > 0x40)
+            {
+                Return (Buffer (0x00) {})
+            }
+            CreateField (Arg0, 0x08, 0x78, WRBF)
 
-            Name (RBUF, Buffer (0x10) { 0x00 })
+            Local1 = Buffer (0x10) { 0x00 }
             If (SMOP == 0xBB)
             {
                 If (SMAD < 0x0C)
                 {
                     Local0 = DerefOf (SMTB [SMAD])
-                    RBUF [0x00] = 0xBB
-                    RBUF [0x01] = SMAD
-                    RBUF [0x02] = Local0
+                    Local1 [0x00] = 0xBB
+                    Local1 [0x01] = SMAD
+                    Local1 [0x02] = Local0
                 }
             }
             ElseIf (SMOP == 0xCC)
@@ -92,12 +96,12 @@ Scope (\_SB)
                 If (SMAD < 0x0C)
                 {
                     SMTB [SMAD] = SMVL
-                    RBUF [0x00] = 0xCC
-                    RBUF [0x01] = SMAD
-                    RBUF [0x02] = SMVL
+                    Local1 [0x00] = 0xCC
+                    Local1 [0x01] = SMAD
+                    Local1 [0x02] = SMVL
                 }
             }
-            Return (RBUF)
+            Return (Local1)
         }
 
         /* PWUP(Arg0: level 0..=7) -> applied level; updates 0x07C7 BIT(4:2) & 0x0431 */
@@ -147,6 +151,15 @@ Scope (\_SB)
 
         Method (WMAA, 3, NotSerialized)
         {
+            If (Arg0 != 0x00)
+            {
+                Return (0xFFFFFFFF)
+            }
+            Local0 = Arg1
+            If (Local0 == 0x00)
+            {
+                Return (0xFFFFFFFF)
+            }
             Return (Arg2)
         }
 

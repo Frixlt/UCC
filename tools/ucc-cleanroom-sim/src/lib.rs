@@ -13,9 +13,23 @@
 //!   verification and `P1-11` anti-traversal / out-of-repo path enforcement.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types)]
 
 pub mod acpi_bridge;
 pub mod fw_manifest;
 pub mod it5571;
 pub mod tier0_ec;
 pub mod tier1_ec;
+
+pub use acpi_bridge::{AcpiError, EcBridgeBackend, Inou0000AcpiBridge, WmiEvent};
+pub use fw_manifest::{LocalFwManifest, ManifestError};
+pub use it5571::{
+    ActuatorChange as EcActuatorChange, It5571Error, It5571Vm, StepOutcome, StepReport,
+    TimestampedActuatorEvent as EcTimestampedActuatorEvent, Xram,
+};
+pub use tier0_ec::{
+    fan_duty_pct_to_raw, fan_duty_raw_to_pct, EcChargeMode, EcChargingState, EcFanControlMode,
+    EcModelError, EcObservableState, EcPerfMode, RamFanChannelTable, RamFanTable, Tier0EcModel,
+    EC_FAN_DUTY_MAX_RAW,
+};
+pub use tier1_ec::{apply_rmw, ec_bits, ec_reg, host_register_masks, Tier1EcModel};

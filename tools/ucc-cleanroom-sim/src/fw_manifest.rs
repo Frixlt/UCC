@@ -18,6 +18,8 @@ use std::path::{Component, Path, PathBuf};
 pub const ENV_UCC_LOCAL_FW_MANIFEST: &str = "UCC_LOCAL_FW_MANIFEST";
 /// Maximum manifest size in bytes (`256 KiB`, `P1-11`).
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+/// Maximum allowed firmware/ACPI artifact size hashed by [`sha256_file`] (64 MiB).
+pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum JSON nesting depth (`P1-11`).
 pub const MAX_JSON_DEPTH: usize = 16;
 
@@ -160,33 +162,29 @@ impl LocalFwManifest {
 
     /// Loads and validates a manifest file from disk.
     pub fn load_from_file(manifest_path: &Path, repo_root: &Path) -> Result<Self, ManifestError> {
+        let canonical_repo = fs::canonicalize(repo_root).map_err(|e| ManifestError::IoError {
+            path: repo_root.to_path_buf(),
+            message: e.to_string(),
+        })?;
         validate_path_lexical("manifest", manifest_path, repo_root)?;
-        let canonical_manifest = fs::canonicalize(manifest_path).map_err(|e| {
-            ManifestError::IoError {
+        validate_path_lexical("manifest", manifest_path, &canonical_repo)?;
+        if let Some(parent) = manifest_path.parent() {
+            if let Ok(canonical_parent) = fs::canonicalize(parent) {
+                if canonical_parent.starts_with(&canonical_repo) {
+                    return Err(ManifestError::PathInsideRepository {
+                        field: "manifest".to_string(),
+                        path: manifest_path.to_path_buf(),
+                    });
+                }
+            }
+        }
+        let canonical_manifest =
+            fs::canonicalize(manifest_path).map_err(|e| ManifestError::IoError {
                 path: manifest_path.to_path_buf(),
                 message: e.to_string(),
-            }
-        })?;
-        let canonical_repo = fs::canonicalize(repo_root).map_err(|e| {
-            ManifestError::IoError {
-                path: repo_root.to_path_buf(),
-                message: e.to_string(),
-            }
-        })?;
+            })?;
         if canonical_manifest.starts_with(&canonical_repo) {
             return Err(ManifestError::PathInsideRepository {
-                field: "manifest".to_string(),
-                path: canonical_manifest,
-            });
-        }
-        let meta = fs::metadata(&canonical_manifest).map_err(|e| {
-            ManifestError::IoError {
-                path: canonical_manifest.clone(),
-                message: e.to_string(),
-            }
-        })?;
-        if !meta.is_file() {
-            return Err(ManifestError::NotRegularFile {
                 field: "manifest".to_string(),
                 path: canonical_manifest,
             });
@@ -195,6 +193,16 @@ impl LocalFwManifest {
             path: manifest_path.to_path_buf(),
             message: e.to_string(),
         })?;
+        let meta = file.metadata().map_err(|e| ManifestError::IoError {
+            path: canonical_manifest.clone(),
+            message: e.to_string(),
+        })?;
+        if !meta.is_file() {
+            return Err(ManifestError::NotRegularFile {
+                field: "manifest".to_string(),
+                path: canonical_manifest,
+            });
+        }
         let mut raw = Vec::new();
         file.take((MAX_MANIFEST_BYTES + 1) as u64)
             .read_to_end(&mut raw)
@@ -232,7 +240,10 @@ impl LocalFwManifest {
             });
         }
 
-        let trimmed = content.trim_start();
+        let trimmed = content
+            .strip_prefix('\u{FEFF}')
+            .unwrap_or(content)
+            .trim_start();
         let manifest = if trimmed.starts_with('{') {
             parse_json_manifest(trimmed)?
         } else {
@@ -322,6 +333,17 @@ fn validate_artifact(
     canonical_repo: &Path,
 ) -> Result<(), ManifestError> {
     validate_path_lexical(field, &artifact.path, repo_root)?;
+    validate_path_lexical(field, &artifact.path, canonical_repo)?;
+    if let Some(parent) = artifact.path.parent() {
+        if let Ok(canonical_parent) = fs::canonicalize(parent) {
+            if canonical_parent.starts_with(canonical_repo) {
+                return Err(ManifestError::PathInsideRepository {
+                    field: field.to_string(),
+                    path: artifact.path.clone(),
+                });
+            }
+        }
+    }
 
     let canonical_artifact =
         fs::canonicalize(&artifact.path).map_err(|e| ManifestError::IoError {
@@ -336,7 +358,11 @@ fn validate_artifact(
         });
     }
 
-    let meta = fs::metadata(&canonical_artifact).map_err(|e| ManifestError::IoError {
+    let file = fs::File::open(&canonical_artifact).map_err(|e| ManifestError::IoError {
+        path: artifact.path.clone(),
+        message: e.to_string(),
+    })?;
+    let meta = file.metadata().map_err(|e| ManifestError::IoError {
         path: artifact.path.clone(),
         message: e.to_string(),
     })?;
@@ -376,6 +402,7 @@ pub fn sha256_file(path: &Path) -> Result<String, ManifestError> {
     })?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
+    let mut total_read = 0u64;
     loop {
         let n = file.read(&mut buf).map_err(|e| ManifestError::IoError {
             path: path.to_path_buf(),
@@ -383,6 +410,13 @@ pub fn sha256_file(path: &Path) -> Result<String, ManifestError> {
         })?;
         if n == 0 {
             break;
+        }
+        total_read = total_read.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if total_read > MAX_ARTIFACT_BYTES {
+            return Err(ManifestError::IoError {
+                path: path.to_path_buf(),
+                message: format!("artifact exceeds {MAX_ARTIFACT_BYTES}-byte safety cap"),
+            });
         }
         hasher.update(&buf[..n]);
     }
@@ -427,7 +461,9 @@ impl Sha256 {
     }
 
     fn update(&mut self, mut input: &[u8]) {
-        self.total_bits = self.total_bits.wrapping_add((input.len() as u64) * 8);
+        self.total_bits = self
+            .total_bits
+            .wrapping_add((input.len() as u64).wrapping_mul(8));
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(input.len());
             self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
@@ -683,6 +719,10 @@ fn parse_quoted_string(raw: &str, line_no: usize) -> Result<String, ManifestErro
         } else if ch == '"' {
             return Err(ManifestError::ParseError(format!(
                 "line {line_no}: unescaped '\"' inside quoted string"
+            )));
+        } else if ch.is_control() {
+            return Err(ManifestError::ParseError(format!(
+                "line {line_no}: unescaped control character in quoted string"
             )));
         } else {
             out.push(ch);
@@ -1290,7 +1330,11 @@ sha256 = "{}"
         assert!(parse_quoted_string("\"bad\"quote\"", 1).is_err());
 
         // Deeply nested JSON at MAX_JSON_DEPTH must fail cleanly
-        let deep = format!("{}{}", "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1));
+        let deep = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
         let mut p_deep = JsonParser::new(&deep);
         assert!(p_deep.parse_value(0).is_err());
     }
