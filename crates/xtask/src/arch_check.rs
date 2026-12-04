@@ -324,19 +324,16 @@ fn scan_rust_source_for_instant_now(
     violations: &mut Vec<ClockViolation>,
 ) {
     let lines: Vec<&str> = content.lines().collect();
-    let bytes = content.as_bytes();
+    let preprocessed = preprocess_rust_source(content, true, true);
+    let bytes = preprocessed.as_bytes();
     let len = bytes.len();
     let is_traits_rs = rel_path == REAL_CLOCK_TRAITS_REL_PATH;
 
     let mut i = 0usize;
     let mut line_num = 1usize;
-    let mut block_comment_depth = 0usize;
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
-
-    let mut pending_cfg_test = false;
-    let mut in_cfg_test_until_depth: Option<usize> = None;
 
     let mut pending_real_clock_impl = false;
     let mut in_real_clock_impl_until_depth: Option<usize> = None;
@@ -348,213 +345,6 @@ fn scan_rust_source_for_instant_now(
     let mut in_monotonic_now_until_depth: Option<usize> = None;
 
     while i < len {
-        // Inside block comment
-        if block_comment_depth > 0 {
-            if bytes[i] == b'\n' {
-                line_num += 1;
-                i += 1;
-            } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_comment_depth += 1;
-                i += 2;
-            } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_comment_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Line comment
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Start of block comment
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_comment_depth = 1;
-            i += 2;
-            continue;
-        }
-
-        // Raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
-        if let Some((after_raw, newlines)) = try_skip_raw_string(bytes, i) {
-            line_num += newlines;
-            i = after_raw;
-            continue;
-        }
-
-        // Standard / byte / C string literals: "...", b"...", c"..."
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i += 1;
-                    if i < len {
-                        if bytes[i] == b'\n' {
-                            line_num += 1;
-                        }
-                        i += 1;
-                    }
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    if bytes[i] == b'\n' {
-                        line_num += 1;
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-
-        // Character literals (distinguished from lifetimes like 'a or 'static)
-        if bytes[i] == b'\'' {
-            if i + 1 < len && bytes[i + 1] == b'\\' {
-                // Consume opening `'` and the escape sequence (`\`, `'`, `n`, `xNN`, `u{...}`, etc.)
-                i += 2;
-                if i < len {
-                    i += 1; // consume escaped char itself (e.g. `\` in `'\\'` or `'` in `'\''`)
-                }
-                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                if i < len && bytes[i] == b'\'' {
-                    i += 1;
-                }
-                continue;
-            } else if let Some(ch) = content.get(i + 1..).and_then(|s| s.chars().next()) {
-                let end_quote = i + 1 + ch.len_utf8();
-                if ch != '\'' && ch != '\n' && end_quote < len && bytes[end_quote] == b'\'' {
-                    i = end_quote + 1;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-
-        // Outer attributes #[...]
-        if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
-            let attr_start = i + 2;
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                // Raw string literals inside attributes: r#"..."#
-                if bytes[i] == b'r' {
-                    let mut j = i + 1;
-                    let mut hashes = 0usize;
-                    while j < len && bytes[j] == b'#' {
-                        hashes += 1;
-                        j += 1;
-                    }
-                    if j < len && bytes[j] == b'"' {
-                        i = j + 1;
-                        while i < len {
-                            if bytes[i] == b'\n' {
-                                line_num += 1;
-                            }
-                            if bytes[i] == b'"' {
-                                let mut k = i + 1;
-                                let mut closing = 0usize;
-                                while closing < hashes && k < len && bytes[k] == b'#' {
-                                    closing += 1;
-                                    k += 1;
-                                }
-                                if closing == hashes {
-                                    i = k;
-                                    break;
-                                }
-                            }
-                            i += 1;
-                        }
-                        continue;
-                    }
-                }
-                match bytes[i] {
-                    b'\n' => {
-                        line_num += 1;
-                        i += 1;
-                    }
-                    b'[' => {
-                        depth += 1;
-                        i += 1;
-                    }
-                    b']' => {
-                        depth -= 1;
-                        i += 1;
-                    }
-                    b'\'' => {
-                        if i + 1 < len && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            if i < len {
-                                if bytes[i] == b'\n' {
-                                    line_num += 1;
-                                }
-                                i += 1;
-                            }
-                            while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                                i += 1;
-                            }
-                            if i < len && bytes[i] == b'\'' {
-                                i += 1;
-                            }
-                        } else if let Some(ch) = content.get(i + 1..).and_then(|s| s.chars().next())
-                        {
-                            let end_quote = i + 1 + ch.len_utf8();
-                            if ch != '\''
-                                && ch != '\n'
-                                && end_quote < len
-                                && bytes[end_quote] == b'\''
-                            {
-                                i = end_quote + 1;
-                            } else {
-                                i += 1;
-                            }
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    b'"' => {
-                        i += 1;
-                        while i < len {
-                            if bytes[i] == b'\\' {
-                                if i + 1 < len && bytes[i + 1] == b'\n' {
-                                    line_num += 1;
-                                }
-                                i = (i + 2).min(len);
-                            } else if bytes[i] == b'"' {
-                                i += 1;
-                                break;
-                            } else {
-                                if bytes[i] == b'\n' {
-                                    line_num += 1;
-                                }
-                                i += 1;
-                            }
-                        }
-                    }
-                    _ => i += 1,
-                }
-            }
-            let attr_end = i.saturating_sub(1);
-            if attr_end >= attr_start {
-                if let Ok(attr_body) = std::str::from_utf8(&bytes[attr_start..attr_end]) {
-                    if in_cfg_test_until_depth.is_none() && is_cfg_test_attribute(attr_body) {
-                        pending_cfg_test = true;
-                    }
-                }
-            }
-            continue;
-        }
-
         match bytes[i] {
             b'\n' => {
                 line_num += 1;
@@ -577,10 +367,6 @@ fn scan_rust_source_for_instant_now(
                 i += 1;
             }
             b'{' => {
-                if pending_cfg_test {
-                    in_cfg_test_until_depth = Some(brace_depth);
-                    pending_cfg_test = false;
-                }
                 if pending_real_clock_impl {
                     in_real_clock_impl_until_depth = Some(brace_depth);
                     pending_real_clock_impl = false;
@@ -598,9 +384,6 @@ fn scan_rust_source_for_instant_now(
             }
             b'}' => {
                 brace_depth = brace_depth.saturating_sub(1);
-                if in_cfg_test_until_depth == Some(brace_depth) {
-                    in_cfg_test_until_depth = None;
-                }
                 if in_real_clock_impl_until_depth == Some(brace_depth) {
                     in_real_clock_impl_until_depth = None;
                 }
@@ -614,7 +397,6 @@ fn scan_rust_source_for_instant_now(
             }
             b';' => {
                 if paren_depth == 0 && bracket_depth == 0 {
-                    pending_cfg_test = false;
                     pending_monotonic_now = false;
                     pending_real_clock_impl = false;
                     pending_real_clock_inherent = false;
@@ -628,10 +410,6 @@ fn scan_rust_source_for_instant_now(
                     continue;
                 };
                 i = end;
-
-                if in_cfg_test_until_depth.is_some() {
-                    continue;
-                }
 
                 if is_traits_rs {
                     if ident == "impl" {
@@ -712,58 +490,176 @@ fn scan_rust_source_for_instant_now(
     }
 }
 
-fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+fn extract_toml_array_strings(segment: &str, out: &mut Vec<String>) -> bool {
+    let bytes = segment.as_bytes();
     let len = bytes.len();
-    let mut i = start;
-    if i >= len {
-        return None;
-    }
-    if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < len && bytes[i + 1] == b'r' {
-        i += 2;
-    } else if bytes[i] == b'r' {
-        i += 1;
-    } else {
-        return None;
-    }
-    // Must not be part of a longer identifier (ASCII or Unicode XID) before `start`
-    if start > 0
-        && std::str::from_utf8(&bytes[..start])
-            .ok()
-            .is_some_and(|prefix| prev_char_is_ident_continue(prefix, prefix.len()))
-    {
-        return None;
-    }
-    let mut hashes = 0usize;
-    while i < len && bytes[i] == b'#' {
-        hashes += 1;
-        i += 1;
-    }
-    if i >= len || bytes[i] != b'"' {
-        return None;
-    }
-    i += 1; // skip opening quote
-    let mut newlines = 0usize;
+    let mut i = 0usize;
     while i < len {
-        if bytes[i] == b'\n' {
-            newlines += 1;
-            i += 1;
-        } else if bytes[i] == b'"' {
-            let mut matched = 0usize;
-            while matched < hashes && i + 1 + matched < len && bytes[i + 1 + matched] == b'#' {
-                matched += 1;
+        match bytes[i] {
+            b']' => return true,
+            b'"' => {
+                i += 1;
+                let mut val = String::new();
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        match bytes[i + 1] {
+                            b'"' => val.push('"'),
+                            b'\\' => val.push('\\'),
+                            other => val.push(other as char),
+                        }
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        let ch = segment[i..].chars().next().unwrap_or(' ');
+                        val.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                if !val.is_empty() {
+                    out.push(val);
+                }
             }
-            if matched == hashes {
-                return Some((i + 1 + hashes, newlines));
+            b'\'' => {
+                i += 1;
+                let start = i;
+                while i < len && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                let val = &segment[start..i];
+                if !val.is_empty() {
+                    out.push(val.to_string());
+                }
+                if i < len && bytes[i] == b'\'' {
+                    i += 1;
+                }
             }
-            i += 1;
-        } else {
-            i += 1;
+            _ => i += 1,
         }
     }
-    Some((len, newlines))
+    false
 }
 
-/// Discovers all `[package] name = "..."` values from `tools/*/Cargo.toml`.
+fn parse_workspace_members_from_toml(content: &str) -> Vec<String> {
+    let mut in_workspace = false;
+    let mut in_members = false;
+    let mut members = Vec::new();
+    for (_, stmt) in decode_toml_statements(content) {
+        if !in_members && stmt.starts_with('[') && stmt.ends_with(']') {
+            in_workspace = stmt == "[workspace]";
+            continue;
+        }
+        if !in_members {
+            let member_rhs = if in_workspace {
+                stmt.strip_prefix("members")
+                    .or_else(|| stmt.strip_prefix("\"members\""))
+                    .or_else(|| stmt.strip_prefix("'members'"))
+            } else {
+                stmt.strip_prefix("workspace.members")
+            };
+            if let Some(rest) = member_rhs {
+                if let Some(after_eq) = rest.trim_start().strip_prefix('=') {
+                    if let Some(after_bracket) = after_eq.trim_start().strip_prefix('[') {
+                        if !extract_toml_array_strings(after_bracket, &mut members) {
+                            in_members = true;
+                        }
+                    }
+                }
+            }
+        } else if extract_toml_array_strings(&stmt, &mut members) {
+            in_members = false;
+        }
+    }
+    members
+}
+
+fn glob_segment_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn expand_workspace_member_pattern(base: &Path, segments: &[&str], out: &mut Vec<PathBuf>) {
+    if segments.is_empty() {
+        if base.is_dir() && base.join("Cargo.toml").is_file() {
+            out.push(base.to_path_buf());
+        }
+        return;
+    }
+    let seg = segments[0];
+    let rest = &segments[1..];
+    if seg.is_empty() || seg == "." {
+        expand_workspace_member_pattern(base, rest, out);
+    } else if seg == "**" {
+        expand_workspace_member_pattern(base, rest, out);
+        if let Ok(entries) = fs::read_dir(base) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && !matches!(
+                            p.file_name().and_then(|n| n.to_str()),
+                            Some("target" | ".git")
+                        )
+                })
+                .collect();
+            subdirs.sort();
+            for subdir in subdirs {
+                expand_workspace_member_pattern(&subdir, segments, out);
+            }
+        }
+    } else if seg.contains('*') || seg.contains('?') {
+        if let Ok(entries) = fs::read_dir(base) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|name| name != "target" && glob_segment_matches(seg, name))
+                })
+                .collect();
+            subdirs.sort();
+            for subdir in subdirs {
+                expand_workspace_member_pattern(&subdir, rest, out);
+            }
+        }
+    } else {
+        let next = base.join(seg);
+        if next.is_dir() {
+            expand_workspace_member_pattern(&next, rest, out);
+        }
+    }
+}
+
+/// Discovers all `[package] name = "..."` values from `tools/` workspace members
+/// (parsed from `tools/Cargo.toml` `[workspace] members`, supporting nested paths and globs)
+/// as well as depth-1 `tools/*/Cargo.toml` directories.
 pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<String>, String> {
     let tools_dir = repo_root.join("tools");
     if !tools_dir.is_dir() {
@@ -783,7 +679,18 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
             dirs.push(path);
         }
     }
+    let tools_manifest = tools_dir.join("Cargo.toml");
+    if tools_manifest.is_file() {
+        let ws_content = fs::read_to_string(&tools_manifest)
+            .map_err(|e| format!("Failed to read {}: {e}", tools_manifest.display()))?;
+        for member in parse_workspace_members_from_toml(&ws_content) {
+            let normalized = member.replace('\\', "/");
+            let segments: Vec<&str> = normalized.split('/').collect();
+            expand_workspace_member_pattern(&tools_dir, &segments, &mut dirs);
+        }
+    }
     dirs.sort();
+    dirs.dedup();
     let mut names = Vec::new();
     for dir in dirs {
         let manifest_path = dir.join("Cargo.toml");
@@ -805,6 +712,8 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
             }
         }
     }
+    names.sort();
+    names.dedup();
     Ok(names)
 }
 
@@ -5655,5 +5564,110 @@ pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source:
                     .any(|m| m.contains("UWCC_DEADMAN_MAX_GEN_JUMP")),
             "Round-7 Gate 4 bypasses must fail: {bad_r7_g4:?}"
         );
+    }
+
+    #[test]
+    fn clock_hygiene_catches_instant_now_after_cfg_test_field_and_param() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/cfg_field_leak.rs",
+            "pub struct S { #[cfg(test)] f: u8 }\npub fn prod() { Instant::now(); }\n",
+        );
+        write_file(
+            dir.path(),
+            "crates/uccd/src/cfg_param_leak.rs",
+            "pub fn prod(#[cfg(test)] _x: u8) { Instant::now(); }\n",
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        assert_eq!(
+            report.violations.len(),
+            2,
+            "expected Instant::now() after #[cfg(test)] struct field and fn param to be caught, got: {:?}",
+            report.violations
+        );
+        assert_eq!(
+            report.violations[0].file,
+            "crates/ucc-hardware/src/cfg_field_leak.rs"
+        );
+        assert_eq!(report.violations[0].line, 2);
+        assert_eq!(
+            report.violations[1].file,
+            "crates/uccd/src/cfg_param_leak.rs"
+        );
+        assert_eq!(report.violations[1].line, 1);
+    }
+
+    #[test]
+    fn discover_tools_package_names_parses_nested_and_glob_workspace_members() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "tools/Cargo.toml",
+            r#"
+[workspace]
+resolver = "2"
+members = [
+    "top-sim",
+    "sim/ucc-new-sim",
+    "sim-glob/*",
+    "deep/**",
+]
+"#,
+        );
+        write_file(
+            dir.path(),
+            "tools/top-sim/Cargo.toml",
+            "[package]\nname = \"ucc-top-sim\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/unlisted-depth1/Cargo.toml",
+            "[package]\nname = \"ucc-unlisted-depth1\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/sim/ucc-new-sim/Cargo.toml",
+            "[package]\nname = \"ucc-new-sim\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/sim-glob/ucc-glob-sim/Cargo.toml",
+            "[package]\nname = \"ucc-glob-sim\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/deep/a/b/ucc-deep-sim/Cargo.toml",
+            "[package]\nname = \"ucc-deep-sim\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "Cargo.lock",
+            r#"
+version = 4
+
+[[package]]
+name = "ucc-new-sim"
+version = "0.1.0"
+"#,
+        );
+
+        let names = discover_tools_package_names(dir.path()).expect("discover tools");
+        assert_eq!(
+            names,
+            vec![
+                "ucc-deep-sim",
+                "ucc-glob-sim",
+                "ucc-new-sim",
+                "ucc-top-sim",
+                "ucc-unlisted-depth1",
+            ]
+        );
+
+        let lock_report = check_no_sim_deps_in_prod_lock(dir.path());
+        assert!(!lock_report.passed);
+        assert_eq!(lock_report.violations.len(), 1);
+        assert_eq!(lock_report.violations[0].crate_name, "ucc-new-sim");
     }
 }

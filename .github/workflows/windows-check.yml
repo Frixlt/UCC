@@ -10,8 +10,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   linux-contract-tests:
@@ -79,6 +79,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: win-msvc-native
+          workspaces: |
+            . -> target
+            tools -> tools/target
       # Restricted to currently Windows-clean crates; ucc-hardware (and ucc-lighting/uccd
       # via ucc-hardware) still has unconditional Unix modules in crates/ucc-hardware/src/lib.rs.
       - name: Clippy on Windows MSVC

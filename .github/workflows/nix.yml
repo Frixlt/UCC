@@ -14,11 +14,20 @@ on:
       - 'treefmt.nix'
       - 'nix/**'
       - 'Cargo.toml'
-      - 'crates/**/Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
-      - 'tests/CMakeLists.txt'
       - 'CMakeLists.txt'
+      - 'ucc-gui/**'
+      - 'libucc-dbus/**'
+      - 'include/**'
+      - 'ucc-gnome/**'
+      - 'ucc-desktop/**'
+      - 'ucc-session/**'
+      - 'uccd/**'
+      - 'icons/**'
+      - 'docs/BUILDING.md'
+      - 'docs/COMPARISON.md'
+      - 'docs/TESTING.md'
   pull_request:
     paths:
       - '.github/workflows/nix.yml'
@@ -28,16 +37,25 @@ on:
       - 'treefmt.nix'
       - 'nix/**'
       - 'Cargo.toml'
-      - 'crates/**/Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
-      - 'tests/CMakeLists.txt'
       - 'CMakeLists.txt'
+      - 'ucc-gui/**'
+      - 'libucc-dbus/**'
+      - 'include/**'
+      - 'ucc-gnome/**'
+      - 'ucc-desktop/**'
+      - 'ucc-session/**'
+      - 'uccd/**'
+      - 'icons/**'
+      - 'docs/BUILDING.md'
+      - 'docs/COMPARISON.md'
+      - 'docs/TESTING.md'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   nix-check-and-build:

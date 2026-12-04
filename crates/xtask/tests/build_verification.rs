@@ -2,7 +2,7 @@
 use std::fs;
 use std::path::Path;
 
-fn assert_workspace_msrv_and_members(workspace_root: &Path, label: &str) {
+fn assert_workspace_msrv_and_members(workspace_root: &Path, label: &str) -> (u32, u32) {
     let root_cargo = fs::read_to_string(workspace_root.join("Cargo.toml"))
         .unwrap_or_else(|e| panic!("{label} Cargo.toml must exist: {e}"));
     let msrv_line = root_cargo
@@ -48,11 +48,16 @@ fn assert_workspace_msrv_and_members(workspace_root: &Path, label: &str) {
         let content = fs::read_to_string(&manifest)
             .unwrap_or_else(|e| panic!("Failed to read {}: {e}", manifest.display()));
         assert!(
-            content.contains("rust-version.workspace = true"),
+            content
+                .lines()
+                .map(str::trim)
+                .any(|l| l == "rust-version.workspace = true"),
             "{} must inherit rust-version.workspace = true",
             manifest.display()
         );
     }
+
+    (major, minor)
 }
 
 #[test]
@@ -60,8 +65,12 @@ fn test_build_01_workspace_rust_version_is_harmonized() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().unwrap().parent().unwrap();
 
-    assert_workspace_msrv_and_members(root, "Root");
-    assert_workspace_msrv_and_members(&root.join("tools"), "Tools");
+    let root_msrv = assert_workspace_msrv_and_members(root, "Root");
+    let tools_msrv = assert_workspace_msrv_and_members(&root.join("tools"), "Tools");
+    assert_eq!(
+        root_msrv, tools_msrv,
+        "Root and tools workspaces must declare the same rust-version"
+    );
 }
 
 #[test]

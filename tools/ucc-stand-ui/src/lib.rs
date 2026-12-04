@@ -25,7 +25,7 @@ mod tests {
     use super::*;
     use ucc_sim_runtime::{
         AdversarialProfile, FaultKind, FaultPoint, ProfileTxStep, ResourceKey, ResourceValue,
-        Verdict,
+        Verdict, PLANT_SNAPSHOT_RESOURCE_KEY,
     };
 
     #[test]
@@ -482,5 +482,174 @@ mod tests {
         );
         assert!(session.inspector_view().active_profiles.is_empty());
         assert!(!apply_tui_action(&mut session, parse_tui_command("q").unwrap()).unwrap());
+    }
+
+    #[test]
+    fn step_forward_is_atomic_and_recovers_after_failed_step() {
+        let mut session = StandSession::new(77, "atomic-step");
+        session.step_forward().unwrap();
+
+        let pre_sha = session.runtime().snapshot().digest_sha256_hex();
+        let pre_view = session.inspector_view();
+        let pre_frames = session.active_frames().len();
+        assert_eq!(pre_view.verdict, Verdict::Pass);
+
+        // Trigger a mid-step solver failure (checked_add succeeds, step_adversarial_plant fails).
+        session.set_step_dt_ns(u64::MAX - pre_view.awake_ns);
+        assert!(matches!(
+            session.step_forward().unwrap_err(),
+            StandUiError::SimulationFailed(_)
+        ));
+
+        // Live runtime and recorded timeline must remain completely unchanged.
+        assert_eq!(session.runtime().snapshot().digest_sha256_hex(), pre_sha);
+        assert_eq!(session.active_frames().len(), pre_frames);
+        assert_eq!(session.inspector_view().awake_ns, pre_view.awake_ns);
+        assert_eq!(session.inspector_view().verdict, Verdict::Pass);
+
+        // Restoring a valid step duration allows subsequent steps to proceed cleanly.
+        session.set_step_dt_ns(500_000_000);
+        let next = session.step_forward().unwrap();
+        assert_eq!(next.step_index, 2);
+        assert_eq!(next.awake_ns, 1_000_000_000);
+        assert_eq!(next.verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn inject_fault_rejects_non_canonical_and_reserved_resources() {
+        let mut session = StandSession::new(11, "fault-resource-validation");
+
+        for bad in [
+            "bogus_resource",
+            "fan_duty_abc",
+            "cpu_tdp_999",
+            PLANT_SNAPSHOT_RESOURCE_KEY,
+            "custom:__plant_envelope_state",
+        ] {
+            assert!(
+                matches!(
+                    session.inject_fault(
+                        Some(bad.to_string()),
+                        FaultPoint::BeforeStart,
+                        FaultKind::Timeout,
+                        Some(1),
+                    ),
+                    Err(StandUiError::InvalidFaultRule(_))
+                ),
+                "expected InvalidFaultRule for `{bad}`"
+            );
+        }
+        assert_eq!(session.inspector_view().pending_faults, 0);
+
+        // Valid canonical labels (including non-reserved custom resources) are accepted.
+        for good in ["fan_mode", "fan_duty_0", "custom:sensor_bus"] {
+            session
+                .inject_fault(
+                    Some(good.to_string()),
+                    FaultPoint::BeforeStart,
+                    FaultKind::Timeout,
+                    Some(1),
+                )
+                .unwrap();
+        }
+        assert_eq!(session.inspector_view().pending_faults, 3);
+    }
+
+    #[test]
+    fn multi_resource_faults_do_not_starve_behind_indefinite_rule() {
+        let mut session = StandSession::new(29, "fault-non-starvation");
+        // `fan_mode` sorts before `pwup` and `custom:vrm_rail` in `ResourceKey::Ord`.
+        session
+            .inject_fault(
+                Some("fan_mode".to_string()),
+                FaultPoint::BeforeStart,
+                FaultKind::Timeout,
+                None,
+            )
+            .unwrap();
+        session
+            .inject_fault(
+                Some("pwup".to_string()),
+                FaultPoint::BeforeStart,
+                FaultKind::Timeout,
+                Some(1),
+            )
+            .unwrap();
+        session
+            .inject_fault(
+                Some("custom:vrm_rail".to_string()),
+                FaultPoint::BeforeStart,
+                FaultKind::Timeout,
+                Some(1),
+            )
+            .unwrap();
+
+        session.step_forward().unwrap();
+        let view = session.inspector_view();
+        assert_eq!(view.fired_faults, 3);
+        assert_eq!(view.pending_faults, 1);
+
+        let fired_resources: Vec<&str> = session
+            .runtime()
+            .faults
+            .fired_log()
+            .iter()
+            .map(|f| f.resource.as_str())
+            .collect();
+        assert!(fired_resources.contains(&"fan_mode"));
+        assert!(fired_resources.contains(&"pwup"));
+        assert!(fired_resources.contains(&"custom:vrm_rail"));
+
+        // On a second step, only the indefinite `fan_mode` fault fires again.
+        session.step_forward().unwrap();
+        assert_eq!(session.inspector_view().fired_faults, 4);
+        assert_eq!(session.inspector_view().pending_faults, 1);
+    }
+
+    #[test]
+    fn noop_clear_faults_and_reset_profiles_preserve_future_frames_while_rewound() {
+        let mut session = StandSession::new(53, "noop-rewind-preserve");
+        session.run_steps(5).unwrap();
+        assert_eq!(session.active_frames().len(), 6);
+        let sha_step_5 = session.active_frames()[5].snapshot_sha256.clone();
+
+        // Rewind to step 2 with no faults or profiles active; no-op clears must not truncate.
+        session.seek_to_step(2).unwrap();
+        session.clear_faults();
+        assert_eq!(session.active_frames().len(), 6);
+        assert_eq!(session.current_step(), 2);
+
+        session.reset_profiles();
+        assert_eq!(session.active_frames().len(), 6);
+        assert_eq!(session.current_step(), 2);
+        assert_eq!(session.seek_to_step(5).unwrap().snapshot_sha256, sha_step_5);
+
+        // When a fault or profile IS active while rewound, clearing/resetting DOES truncate.
+        session.seek_to_step(1).unwrap();
+        session
+            .inject_fault(
+                Some("fan_mode".to_string()),
+                FaultPoint::BeforeStart,
+                FaultKind::Timeout,
+                None,
+            )
+            .unwrap();
+        session.run_steps(3).unwrap();
+        assert_eq!(session.active_frames().len(), 5);
+        session.seek_to_step(2).unwrap();
+        session.clear_faults();
+        assert_eq!(session.active_frames().len(), 3);
+        assert_eq!(session.inspector_view().pending_faults, 0);
+
+        session
+            .apply_adversarial_profile(AdversarialProfile::FanStuckZero)
+            .unwrap();
+        session.run_steps(2).unwrap();
+        assert_eq!(session.active_frames().len(), 5);
+        session.seek_to_step(3).unwrap();
+        session.reset_profiles();
+        assert_eq!(session.active_frames().len(), 4);
+        assert!(session.inspector_view().active_profiles.is_empty());
+        assert_eq!(session.inspector_view().fan_duty_pct, 30.0);
     }
 }

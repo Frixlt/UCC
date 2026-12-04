@@ -43,8 +43,8 @@ jobs:
               ]
           )
           for p in sorted(files):
-              if p.exists():
-                  json.loads(p.read_text(encoding="utf-8"))
+              assert p.is_file(), f"Missing JSON file: {p}"
+              json.loads(p.read_text(encoding="utf-8"))
           print(f"Validated {len(files)} JSON files.")
           EOF
       - name: Check shell scripts syntax & shellcheck
@@ -524,9 +524,13 @@ jobs:
           git -C "$BADGES_DIR" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
           BASIC_AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${BASIC_AUTH}"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${BASIC_AUTH}"
 
-          if git -C "$BADGES_DIR" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${BASIC_AUTH}" fetch --depth=1 origin badges 2>/dev/null; then
-            git -C "$BADGES_DIR" checkout -B badges FETCH_HEAD
+          if git -C "$BADGES_DIR" ls-remote --exit-code --heads origin badges >/dev/null; then
+            git -C "$BADGES_DIR" fetch --depth=1 origin badges && git -C "$BADGES_DIR" checkout -B badges FETCH_HEAD
           fi
 
           set +e
@@ -550,4 +554,4 @@ jobs:
           fi
 
           git -C "$BADGES_DIR" commit -m "chore(badges): update CI metrics for ${GITHUB_SHA:0:12}"
-          git -C "$BADGES_DIR" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${BASIC_AUTH}" push origin HEAD:refs/heads/badges
+          git -C "$BADGES_DIR" push origin HEAD:refs/heads/badges

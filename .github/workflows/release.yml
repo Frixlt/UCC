@@ -77,10 +77,10 @@ jobs:
           cargo run -p xtask --locked -- phase3-check
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           case "$VERSION" in
-            1.2.*)
+            1.[2-9].*|1.[1-9][0-9].*)
               python3 scripts/check_arch_docs.py --repo-root . --mode release-gate --target-release 1.2.0
               ;;
-            2.*)
+            [2-9].*)
               python3 scripts/check_arch_docs.py --repo-root . --mode release-gate --target-release 2.0.0
               ;;
             *)
@@ -378,7 +378,7 @@ jobs:
             -e VERSION="$VERSION" \
             -e REPO_URL="https://github.com/${GITHUB_REPOSITORY}" \
             -e PAGES_URL="$PAGES_URL" \
-            archlinux:base-devel \
+            archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3 \
             bash -euo pipefail -c '
               sed -i "s/^#DisableSandbox/DisableSandbox/" /etc/pacman.conf || true
               pacman -Syu --noconfirm --needed \
@@ -488,7 +488,7 @@ jobs:
             -e TMPDIR=/tmp \
             -v "${GITHUB_WORKSPACE}:/repo:ro" \
             -v "${GITHUB_WORKSPACE}/arch-pages-site:/out" \
-            archlinux:base-devel \
+            archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3 \
             bash /repo/scripts/build_arch_repo.sh \
               --mode index-db \
               --out-dir /out
@@ -551,6 +551,11 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "::notice::Skipping Pages deploy for prerelease ${VERSION} (GitHub Release assets remain updated)"
+            echo "deploy_pages=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           PAGES_OWNER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           PAGES_REPO="${GITHUB_REPOSITORY#*/}"
           PAGES_URL="https://${PAGES_OWNER}.github.io/${PAGES_REPO}"

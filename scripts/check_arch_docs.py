@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tomllib
+import zlib
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -199,7 +200,7 @@ FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS = (
     "N/A",
 )
 
-DOC_PATH_SUFFIX_RE = re.compile(r"\.md(?:#|\?|$)", flags=re.IGNORECASE)
+DOC_PATH_SUFFIX_RE = re.compile(r"\.md(?=[#?\s),;:'\"`]|$)", flags=re.IGNORECASE)
 HEX_SHA_RE = re.compile(
     r"\bsha256:[0-9a-f]{64}\b|(?:^|\b(?:commit|sha)[:=@/]\s*)[0-9a-f]{40}\b|^[0-9a-f]{40}$",
     flags=re.IGNORECASE,
@@ -232,6 +233,11 @@ LEAK_GUARD_FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
         ".zst",
         ".tar",
         ".7z",
+        ".bz2",
+        ".lz4",
+        ".lzma",
+        ".rar",
+        ".cab",
     }
 )
 LEAK_GUARD_MAX_BINARY_BYTES = 64 * 1024  # 64 KiB
@@ -249,12 +255,41 @@ LEAK_GUARD_CLEANROOM_PREFIX = "tools/cleanroom-stubs/"
 LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
 DEFINITION_BLOCK_RE = re.compile(rb"\bDefinitionBlock\s*\(", re.IGNORECASE)
 OPERATION_REGION_EC_RE = re.compile(
-    rb"\bOperationRegion\s*\([^)]*,\s*EmbeddedControl\b",
+    rb"\bOperationRegion\s*\([^)]*,\s*(?:EmbeddedControl|0x0*3|3)\b",
     re.IGNORECASE | re.DOTALL,
 )
 ACPI_TABLE_TEXT_RE = re.compile(rb"\b(?:DSDT|SSDT)\b", re.IGNORECASE)
 ACPI_TABLE_SIGNATURES: tuple[bytes, ...] = (b"DSDT", b"SSDT", b"FACP")
 ACPI_MAX_PLAUSIBLE_TABLE_LEN = 16 * 1024 * 1024  # 16 MiB
+PNG_STANDARD_CHUNK_TYPES: frozenset[bytes] = frozenset(
+    {
+        b"IHDR",
+        b"PLTE",
+        b"IDAT",
+        b"IEND",
+        b"tRNS",
+        b"cHRM",
+        b"gAMA",
+        b"iCCP",
+        b"sBIT",
+        b"sRGB",
+        b"tEXt",
+        b"zTXt",
+        b"iTXt",
+        b"bKGD",
+        b"hIST",
+        b"pHYs",
+        b"sPLT",
+        b"tIME",
+        b"eXIf",
+        b"acTL",
+        b"fcTL",
+        b"fdAT",
+        b"cICP",
+        b"mDCv",
+        b"cLLi",
+    }
+)
 
 
 def parse_contract_ids(contracts_text: str) -> set[str]:
@@ -308,6 +343,7 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
     allowed_states = declared_writestate | DECLARED_AUX_STATES
     node_pat = r"(?:\{[A-Za-z0-9_,\s]+\}|[A-Z][A-Za-z0-9_]*(?:\s*\|\s*[A-Z][A-Za-z0-9_]*)*)"
     transition_re = re.compile(rf"({node_pat})\s*(?:→|->)\s*(?=({node_pat}))")
+    rhs_only_re = re.compile(rf"(?:→|->)\s*({node_pat})")
 
     for lineno, raw_line in enumerate(plan_text.splitlines(), start=1):
         line = raw_line.strip()
@@ -317,28 +353,34 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
         is_explicit_transition = bool(re.search(r"\bTransition\s*:", line))
         is_writestate_line = any(
             re.search(rf"\b{re.escape(v)}\b", line) for v in declared_writestate
-        ) and bool(re.search(r"(?:→|->)\s*`?(?:[A-Z][A-Za-z0-9_]*|\{)", line))
+        ) and bool(re.search(r"(?:→|->)\s*[*`]*(?:[A-Z][A-Za-z0-9_]*|\{)", line))
 
         if not (is_explicit_transition or is_writestate_line):
             continue
 
         cleaned = re.sub(r"\([^)]*\)", " ", line)
-        cleaned = cleaned.replace("`", "")
+        cleaned = cleaned.replace("`", "").replace("*", "")
 
         seen_bad_states: set[str] = set()
+
+        def _validate_raw_side(raw_side: str) -> None:
+            if raw_side.startswith("{") and raw_side.endswith("}"):
+                tokens = [tok.strip() for tok in raw_side[1:-1].split(",") if tok.strip()]
+            else:
+                tokens = [tok.strip() for tok in raw_side.split("|") if tok.strip()]
+            for state in tokens:
+                if state not in allowed_states and state not in seen_bad_states:
+                    seen_bad_states.add(state)
+                    errors.append(
+                        f"Undeclared state `{state}` referenced in transition at line {lineno}: {line}"
+                    )
+
         for m in transition_re.finditer(cleaned):
-            lhs_raw, rhs_raw = m.group(1), m.group(2)
-            for raw_side in (lhs_raw, rhs_raw):
-                if raw_side.startswith("{") and raw_side.endswith("}"):
-                    tokens = [tok.strip() for tok in raw_side[1:-1].split(",") if tok.strip()]
-                else:
-                    tokens = [tok.strip() for tok in raw_side.split("|") if tok.strip()]
-                for state in tokens:
-                    if state not in allowed_states and state not in seen_bad_states:
-                        seen_bad_states.add(state)
-                        errors.append(
-                            f"Undeclared state `{state}` referenced in transition at line {lineno}: {line}"
-                        )
+            _validate_raw_side(m.group(1))
+            _validate_raw_side(m.group(2))
+
+        for m in rhs_only_re.finditer(cleaned):
+            _validate_raw_side(m.group(1))
 
     return errors
 
@@ -520,13 +562,25 @@ def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[st
 
     target_rank = RELEASE_ORDER[target_release]
     errors: list[str] = []
-    reqs = toml_data.get("requirement", [])
+    reqs = toml_data.get("requirement")
+    if not isinstance(reqs, list) or not reqs:
+        errors.append(
+            f"BLOCKED [{target_release}]: `{TRACEABILITY_REL}` missing non-empty `requirement` list."
+        )
+        return errors
 
+    matched_reqs = 0
     for req in reqs:
+        if not isinstance(req, dict):
+            errors.append(
+                f"BLOCKED [{target_release}]: invalid requirement entry (expected table)."
+            )
+            continue
         req_id = req.get("id", "<unknown>")
         rel = req.get("release")
         if rel not in RELEASE_ORDER or RELEASE_ORDER[rel] > target_rank:
             continue
+        matched_reqs += 1
 
         status = req.get("status")
         ev_status = req.get("evidence_status")
@@ -573,6 +627,11 @@ def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[st
                 f"BLOCKED [{target_release}] `{req_id}`: evidence lacks a verifiable 40-char commit SHA or sha256 digest."
             )
 
+    if matched_reqs == 0:
+        errors.append(
+            f"BLOCKED [{target_release}]: zero requirements matched target release `{target_release}`."
+        )
+
     return errors
 
 
@@ -596,7 +655,7 @@ def _find_acpi_binary_signature(data: bytes) -> str | None:
 
 
 def _is_valid_png_structure(data: bytes) -> bool:
-    """Verify strict PNG structure: IHDR first, valid chunk framing, IEND at exact EOF, no embedded ACPI."""
+    """Verify strict PNG structure: IHDR first, standard chunks, CRC32, >=1 IDAT, IEND at exact EOF, no embedded ACPI."""
     if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
         return False
     if _find_acpi_binary_signature(data) is not None:
@@ -604,19 +663,30 @@ def _is_valid_png_structure(data: bytes) -> bool:
 
     offset = 8
     saw_ihdr = False
+    saw_idat = False
     saw_iend = False
     total = len(data)
 
     while offset + 12 <= total:
         length = struct.unpack(">I", data[offset : offset + 4])[0]
         chunk_type = data[offset + 4 : offset + 8]
-        chunk_end = offset + 12 + length
+        payload_start = offset + 8
+        payload_end = payload_start + length
+        chunk_end = payload_end + 4
         if chunk_end > total:
+            return False
+        if chunk_type not in PNG_STANDARD_CHUNK_TYPES:
+            return False
+        payload = data[payload_start:payload_end]
+        expected_crc = struct.unpack(">I", data[payload_end:chunk_end])[0]
+        if (zlib.crc32(chunk_type + payload) & 0xFFFFFFFF) != expected_crc:
             return False
         if not saw_ihdr:
             if chunk_type != b"IHDR" or length != 13:
                 return False
             saw_ihdr = True
+        elif chunk_type == b"IDAT":
+            saw_idat = True
         offset = chunk_end
         if chunk_type == b"IEND":
             if length != 0:
@@ -624,7 +694,84 @@ def _is_valid_png_structure(data: bytes) -> bool:
             saw_iend = True
             break
 
-    return saw_ihdr and saw_iend and offset == total
+    return saw_ihdr and saw_idat and saw_iend and offset == total
+
+
+def _is_valid_jpeg_structure(data: bytes) -> bool:
+    """Walk JPEG markers from SOI and require EOI (0xFFD9) at exact EOF with no trailing bytes."""
+    total = len(data)
+    if total < 4 or not data.startswith(b"\xff\xd8\xff"):
+        return False
+    offset = 2
+    while offset < total:
+        if data[offset] != 0xFF:
+            return False
+        while offset < total and data[offset] == 0xFF:
+            offset += 1
+        if offset >= total:
+            return False
+        marker = data[offset]
+        offset += 1
+        if marker == 0x00 or marker == 0xD8:
+            return False
+        if marker == 0xD9:  # EOI
+            return offset == total
+        if marker == 0x01 or (0xD0 <= marker <= 0xD7):  # TEM / RST0..RST7
+            continue
+        if offset + 2 > total:
+            return False
+        seg_len = struct.unpack(">H", data[offset : offset + 2])[0]
+        if seg_len < 2 or offset + seg_len > total:
+            return False
+        offset += seg_len
+        if marker == 0xDA:  # SOS: scan entropy-coded data to next non-RST marker
+            while offset < total:
+                ff_pos = data.find(b"\xff", offset)
+                if ff_pos == -1:
+                    return False
+                next_pos = ff_pos + 1
+                while next_pos < total and data[next_pos] == 0xFF:
+                    next_pos += 1
+                if next_pos >= total:
+                    return False
+                next_marker = data[next_pos]
+                if next_marker == 0x00 or (0xD0 <= next_marker <= 0xD7):
+                    offset = next_pos + 1
+                    continue
+                offset = ff_pos
+                break
+            else:
+                return False
+    return False
+
+
+def _is_valid_ico_structure(data: bytes) -> bool:
+    """Validate ICONDIR header, entry bounds, non-overlapping spans, and EOF coverage."""
+    total = len(data)
+    if total < 22 or data[:4] != b"\x00\x00\x01\x00":
+        return False
+    count = struct.unpack("<H", data[4:6])[0]
+    if count == 0:
+        return False
+    dir_end = 6 + count * 16
+    if dir_end > total:
+        return False
+    spans: list[tuple[int, int]] = []
+    for idx in range(count):
+        entry_off = 6 + idx * 16
+        size, img_offset = struct.unpack("<II", data[entry_off + 8 : entry_off + 16])
+        if size == 0 or img_offset < dir_end or img_offset + size > total:
+            return False
+        spans.append((img_offset, img_offset + size))
+    spans.sort()
+    covered_bytes = dir_end
+    prev_end = dir_end
+    for start, end in spans:
+        if start < prev_end:
+            return False
+        covered_bytes += end - start
+        prev_end = end
+    return (total - prev_end) <= 64 and (total - covered_bytes) <= 64
 
 
 def _has_valid_image_magic(suffix: str, data: bytes) -> bool:
@@ -632,13 +779,22 @@ def _has_valid_image_magic(suffix: str, data: bytes) -> bool:
     if suffix == ".png":
         return _is_valid_png_structure(data)
     if suffix in (".jpg", ".jpeg"):
-        return data.startswith(b"\xff\xd8\xff")
+        return _is_valid_jpeg_structure(data)
     if suffix == ".webp":
-        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+        return (
+            len(data) >= 12
+            and data[:4] == b"RIFF"
+            and data[8:12] == b"WEBP"
+            and struct.unpack("<I", data[4:8])[0] + 8 == len(data)
+        )
     if suffix == ".ico":
-        return data.startswith(b"\x00\x00\x01\x00")
+        return _is_valid_ico_structure(data)
     if suffix == ".icns":
-        return data.startswith(b"icns")
+        return (
+            len(data) >= 8
+            and data[:4] == b"icns"
+            and struct.unpack(">I", data[4:8])[0] == len(data)
+        )
     return False
 
 
@@ -765,6 +921,11 @@ def check_repo_consistency(
 ) -> list[str]:
     errors: list[str] = []
 
+    if mode not in ("design", "release-gate"):
+        return [f"Unsupported mode `{mode}` (expected `design` or `release-gate`)."]
+    if mode == "design" and target_release is not None:
+        return ["`target_release` is only valid when `mode` is `release-gate`."]
+
     # 0. Mandatory architecture & migration files MUST exist
     missing_files = [rel for rel in MANDATORY_FILES if not (repo_root / rel).is_file()]
     if missing_files:
@@ -827,13 +988,13 @@ def check_repo_consistency(
         errors.append(f"{ROADMAP_REL}: expected >= 20 gate headings, found {len(valid_gates)}.")
 
     # 3. Validate REQUIREMENTS_TRACEABILITY.toml graph
+    toml_data: dict | None = None
     try:
         toml_data = tomllib.loads((repo_root / TRACEABILITY_REL).read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
         errors.append(f"Failed to parse {TRACEABILITY_REL}: {exc}")
-        toml_data = {}
 
-    if toml_data:
+    if toml_data is not None:
         errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
 
     # 4. Verify all gate IDs referenced in Master Plan, Migration Plan & v1.1 ADRs/Feasibility exist in FINAL_ROADMAP.md
@@ -917,7 +1078,7 @@ def check_repo_consistency(
     if mode == "release-gate":
         if not target_release:
             errors.append("`--target-release` is required when `--mode release-gate` is selected.")
-        elif toml_data:
+        elif toml_data is not None:
             errors.extend(check_release_evidence_gate(toml_data, target_release))
 
     return errors

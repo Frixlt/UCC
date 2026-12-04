@@ -129,6 +129,8 @@ pub fn sanitize_terminal_text(s: &str) -> String {
                         }
                     }
                 }
+                // Leave a subsequent ESC unconsumed so the next iteration parses its sequence.
+                Some('\x1b') => {}
                 // Two-byte escape sequence
                 Some(_) => {
                     chars.next();
@@ -278,12 +280,60 @@ pub fn render_tui_frame(session: &StandSession, width: usize) -> String {
     );
     out.push_str(&sub);
     out.push('\n');
+    push_truncated_line(&mut out, " Controls: [n] Step  [p] Back  [seek N] Seek", w);
     push_truncated_line(
         &mut out,
-        " Controls: [n] Step  [p] Back  [seek N] Seek  [branch NAME] Fork  [switch NAME] Switch  [fault-clear]  [profile-reset]  [q] Quit",
+        "           [branch NAME] Fork  [switch NAME] Switch",
+        w,
+    );
+    push_truncated_line(
+        &mut out,
+        "           [fault-clear]  [profile-reset]  [q] Quit",
         w,
     );
     out.push_str(&sep);
     out.push('\n');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_terminal_text_handles_repeated_escape_before_csi() {
+        assert_eq!(sanitize_terminal_text("\x1b\x1b[31mRED\x1b[0m"), "RED");
+        assert_eq!(sanitize_terminal_text("\x1b\x1b\x1b[31mRED\x1b[0m"), "RED");
+        assert_eq!(sanitize_terminal_text("\x1b\x1b]0;title\x07OK"), "OK");
+        assert_eq!(sanitize_terminal_text("\x1b\x1b"), "");
+    }
+
+    #[test]
+    fn controls_footer_fits_without_truncation_at_widths_60_and_80() {
+        let session = StandSession::new(1, "footer-check");
+        for width in [60, 80] {
+            let frame = render_tui_frame(&session, width);
+            for line in frame.lines() {
+                assert!(
+                    line.chars().count() <= width,
+                    "line exceeded width {width}: {line}"
+                );
+            }
+            for token in [
+                "[n] Step",
+                "[p] Back",
+                "[seek N] Seek",
+                "[branch NAME] Fork",
+                "[switch NAME] Switch",
+                "[fault-clear]",
+                "[profile-reset]",
+                "[q] Quit",
+            ] {
+                assert!(
+                    frame.contains(token),
+                    "missing control token `{token}` at width {width}:\n{frame}"
+                );
+            }
+        }
+    }
 }

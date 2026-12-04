@@ -9,7 +9,7 @@ use thiserror::Error;
 use ucc_sim_runtime::{
     AdversarialProfile, AwakeInstant, FaultKind, FaultPoint, FaultRule, OpDeadline,
     ProfileTxReport, ProfileTxStep, ResourceKey, ResourceValue, SimEventPayload, SimPhase,
-    SimRuntime, Verdict, WorldSnapshot,
+    SimRuntime, Verdict, WorldSnapshot, PLANT_SNAPSHOT_RESOURCE_KEY,
 };
 
 /// Default maximum number of recorded frames per branch (`STAND.REPLAY`).
@@ -244,8 +244,8 @@ impl StandSession {
 
     /// Builds deterministic profile transaction steps covering all active (pending) fault rules
     /// so `FaultEngine::check_fault()` is exercised deterministically during `step_forward`.
-    fn build_pending_fault_tx_steps(&self) -> Vec<ProfileTxStep> {
-        let fault_state = self.runtime.faults.snapshot_state();
+    fn build_pending_fault_tx_steps(runtime: &SimRuntime) -> Vec<ProfileTxStep> {
+        let fault_state = runtime.faults.snapshot_state();
         let mut target_keys: BTreeSet<ResourceKey> = BTreeSet::new();
         for rule in fault_state.rules.values() {
             if rule.remaining_triggers == Some(0) {
@@ -253,9 +253,14 @@ impl StandSession {
             }
             match &rule.resource {
                 Some(label) => {
-                    let key = ResourceKey::from_canonical_label(label)
-                        .unwrap_or_else(|_| ResourceKey::Custom(label.clone()));
-                    target_keys.insert(key);
+                    if let Ok(key) = ResourceKey::from_canonical_label(label) {
+                        if !matches!(
+                            key,
+                            ResourceKey::Custom(ref name) if name == PLANT_SNAPSHOT_RESOURCE_KEY
+                        ) {
+                            target_keys.insert(key);
+                        }
+                    }
                 }
                 None => {
                     target_keys.insert(ResourceKey::FanMode);
@@ -269,10 +274,9 @@ impl StandSession {
                 let target_value = match &resource {
                     ResourceKey::FanMode => ResourceValue::Text("auto".to_owned()),
                     ResourceKey::FanDuty(_) => {
-                        ResourceValue::Int(i64::from(self.runtime.plant.effective_fan_duty_pct()))
+                        ResourceValue::Int(i64::from(runtime.plant.effective_fan_duty_pct()))
                     }
-                    _ => self
-                        .runtime
+                    _ => runtime
                         .ports
                         .read_resource(&resource)
                         .map(|slot| slot.value.clone())
@@ -355,13 +359,15 @@ impl StandSession {
             .checked_add(self.step_dt_ns)
             .ok_or(StandUiError::ClockOverflow)?;
 
+        let mut next_runtime = self.runtime.clone();
+
         // Advance coupled 2-node + shared-heatsink plant directly inside SimRuntime so
         // ports.hardware.cpu_temp_c, oracle.observed_max_temp_c, and WorldSnapshot stay synced.
-        self.runtime
+        next_runtime
             .step_adversarial_plant(start_boot_ns, target_boot_ns, &[])
             .map_err(|verdict| StandUiError::SimulationFailed(format!("{verdict:?}")))?;
 
-        self.runtime
+        next_runtime
             .schedule(
                 target_awake_ns,
                 SimPhase::SensorSample,
@@ -370,7 +376,7 @@ impl StandSession {
                 SimEventPayload::SensorSample,
             )
             .map_err(|err| StandUiError::SimulationFailed(format!("schedule failed: {err}")))?;
-        self.runtime
+        next_runtime
             .schedule(
                 target_awake_ns,
                 SimPhase::OracleAudit,
@@ -380,7 +386,7 @@ impl StandSession {
             )
             .map_err(|err| StandUiError::SimulationFailed(format!("schedule failed: {err}")))?;
 
-        let verdict = self.runtime.run_until(target_awake_ns);
+        let verdict = next_runtime.run_until(target_awake_ns);
         if matches!(
             verdict,
             Verdict::InfrastructureError { .. } | Verdict::Inconclusive { .. }
@@ -390,17 +396,21 @@ impl StandSession {
             )));
         }
 
-        // Dispatch a deterministic controller/profile transaction when fault rules are active
-        // so FaultEngine::check_fault() fires deterministically and increments fired_faults.
-        let tx_steps = self.build_pending_fault_tx_steps();
+        // Dispatch each pending-fault target resource in its own single-step transaction so an
+        // indefinite fault (`max_fires: None`) on an earlier resource never starves later ones.
+        let tx_steps = Self::build_pending_fault_tx_steps(&next_runtime);
         if !tx_steps.is_empty() {
-            let tx_deadline = OpDeadline::Awake(AwakeInstant(
-                target_awake_ns.saturating_add(self.step_dt_ns),
-            ));
-            let _ = self.runtime.execute_profile_tx(&tx_steps, tx_deadline);
+            let tx_deadline_ns = target_awake_ns
+                .checked_add(self.step_dt_ns)
+                .ok_or(StandUiError::ClockOverflow)?;
+            let tx_deadline = OpDeadline::Awake(AwakeInstant(tx_deadline_ns));
+            for step in tx_steps {
+                let _ = next_runtime.execute_profile_tx(&[step], tx_deadline);
+            }
         }
 
-        let frame = Self::capture_frame(next_idx, &self.runtime);
+        let frame = Self::capture_frame(next_idx, &next_runtime);
+        self.runtime = next_runtime;
         let branch = self
             .branches
             .get_mut(&self.active_branch)
@@ -525,6 +535,16 @@ impl StandSession {
                     "target resource `{res}` must be non-empty without whitespace or control characters"
                 )));
             }
+            let key =
+                ResourceKey::from_canonical_label(res).map_err(StandUiError::InvalidFaultRule)?;
+            if matches!(
+                key,
+                ResourceKey::Custom(ref name) if name == PLANT_SNAPSHOT_RESOURCE_KEY
+            ) {
+                return Err(StandUiError::InvalidFaultRule(format!(
+                    "target resource `{res}` is reserved for internal plant snapshot state"
+                )));
+            }
         }
         let rule_id = self
             .runtime
@@ -545,7 +565,7 @@ impl StandSession {
     }
 
     /// Clears all pending fault rules from the live runtime, truncating rewound future frames
-    /// and re-capturing the current cursor frame.
+    /// and re-capturing the current cursor frame only when at least one rule was removed.
     pub fn clear_faults(&mut self) {
         let rule_ids: Vec<u64> = self
             .runtime
@@ -555,10 +575,12 @@ impl StandSession {
             .keys()
             .copied()
             .collect();
-        for id in rule_ids {
-            self.runtime.faults.remove_rule(id);
+        if !rule_ids.is_empty() {
+            for id in rule_ids {
+                self.runtime.faults.remove_rule(id);
+            }
+            self.commit_live_mutation_to_cursor();
         }
-        self.commit_live_mutation_to_cursor();
     }
 
     /// Applies a validated adversarial thermal profile directly to `self.runtime.plant`,
@@ -574,10 +596,20 @@ impl StandSession {
     }
 
     /// Resets all adversarial thermal profiles back to nominal on `self.runtime.plant`,
-    /// truncating rewound future frames and re-capturing the current cursor frame.
+    /// truncating rewound future frames and re-capturing the current cursor frame only when
+    /// at least one profile or override was active.
     pub fn reset_profiles(&mut self) {
-        self.runtime.plant.reset_profiles();
-        self.commit_live_mutation_to_cursor();
+        let plant = &self.runtime.plant;
+        let has_active_override = !plant.active_profiles.is_empty()
+            || plant.fan_stuck_zero
+            || plant.pump_failed
+            || plant.dust_resistance_multiplier != 1.0
+            || plant.nominal_ambient_temp_c.is_some()
+            || plant.nominal_power_w.is_some();
+        if has_active_override {
+            self.runtime.plant.reset_profiles();
+            self.commit_live_mutation_to_cursor();
+        }
     }
 
     /// Current cursor index on the active branch.

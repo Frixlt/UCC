@@ -1668,9 +1668,10 @@ mod tests {
         bump_versions_in_root(root, "0.4.0", true).unwrap();
         assert_eq!(check_versions_in_root(root).unwrap()[0].1, "0.3.0");
 
-        // Actual bump updates all 6 manifests and resets pkgrel/Release
+        // Actual bump updates all 9 manifests and resets pkgrel/Release
         bump_versions_in_root(root, "0.4.0", false).unwrap();
         let bumped = check_versions_in_root(root).unwrap();
+        assert_eq!(bumped.len(), 9);
         assert!(bumped.iter().all(|(_, v)| v == "0.4.0"));
         assert!(fs::read_to_string(root.join("PKGBUILD"))
             .unwrap()

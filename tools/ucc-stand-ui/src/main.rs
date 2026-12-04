@@ -5,6 +5,7 @@
 #![deny(clippy::disallowed_types)]
 
 use std::env;
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -93,6 +94,24 @@ where
     Ok(CliAction::Run { mode, steps, seed })
 }
 
+fn parse_cli_args_os<I>(args: I) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let utf8_args = args
+        .into_iter()
+        .map(|arg| {
+            arg.into_string().map_err(|raw| {
+                format!(
+                    "Invalid non-UTF-8 command-line argument: {}",
+                    raw.to_string_lossy()
+                )
+            })
+        })
+        .collect::<Result<Vec<String>, String>>()?;
+    parse_cli_args(utf8_args)
+}
+
 fn write_stdout_clean(bytes: &[u8]) -> ExitCode {
     let mut stdout = io::stdout().lock();
     match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
@@ -106,7 +125,7 @@ fn write_stdout_clean(bytes: &[u8]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let action = match parse_cli_args(env::args().skip(1)) {
+    let action = match parse_cli_args_os(env::args_os().skip(1)) {
         Ok(action) => action,
         Err(err) => {
             let _ = writeln!(io::stderr(), "{err}");
@@ -178,5 +197,23 @@ mod tests {
                 seed: 1,
             }
         );
+        assert_eq!(
+            parse_cli_args_os([OsString::from("--mode"), OsString::from("tui")]).unwrap(),
+            CliAction::Run {
+                mode: CliMode::Tui,
+                steps: 5,
+                seed: 1,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_arg_validation_rejects_non_utf8_os_args_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_arg = OsString::from_vec(vec![b'-', b'-', 0xff, 0xfe]);
+        let err = parse_cli_args_os([OsString::from("--mode"), bad_arg]).unwrap_err();
+        assert!(err.contains("non-UTF-8"));
     }
 }

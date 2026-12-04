@@ -499,5 +499,208 @@ BLOCKED
             )
 
 
+    def test_empty_toml_and_zero_matching_requirements_are_blocked(self) -> None:
+        # Direct unit checks on check_release_evidence_gate
+        for bad_toml in ({}, {"requirement": []}, {"requirement": "not-a-list"}):
+            errs = check_arch_docs.check_release_evidence_gate(bad_toml, "1.2.0")
+            self.assertTrue(any("BLOCKED [1.2.0]" in e for e in errs), errs)
+
+        only_v2 = {
+            "requirement": [
+                {
+                    "id": "V2.ONLY",
+                    "release": "2.0.0",
+                    "status": "verified",
+                    "evidence_status": "verified",
+                    "evidence": [f"ci@commit:{'a' * 40}"],
+                }
+            ]
+        }
+        errs_zero = check_arch_docs.check_release_evidence_gate(only_v2, "1.2.0")
+        self.assertTrue(
+            any("BLOCKED [1.2.0]" in e and "zero requirements matched" in e for e in errs_zero),
+            errs_zero,
+        )
+
+        # End-to-end empty REQUIREMENTS_TRACEABILITY.toml must NOT bypass design or release-gate checks
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            _copy_minimal_repo_fixture(copy_root)
+            (copy_root / check_arch_docs.TRACEABILITY_REL).write_text("", encoding="utf-8")
+
+            design_errs = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("must be a list of tables" in e for e in design_errs),
+                f"Expected traceability graph error for empty TOML, got: {design_errs}",
+            )
+
+            gate_errs = check_arch_docs.check_repo_consistency(
+                copy_root, mode="release-gate", target_release="1.2.0"
+            )
+            self.assertTrue(
+                any("BLOCKED [1.2.0]" in e for e in gate_errs),
+                f"Expected BLOCKED release-gate error for empty TOML, got: {gate_errs}",
+            )
+
+    def test_leak_guard_hardened_png_webp_icns_jpeg_ico_validation(self) -> None:
+        # 1. PNG: valid passes; bad CRC32, missing IDAT, and non-standard chunk fail
+        valid_png = _make_valid_png(4, 4)
+        self.assertTrue(check_arch_docs._is_valid_png_structure(valid_png))
+
+        bad_crc_png = bytearray(valid_png)
+        bad_crc_png[-1] ^= 0xFF  # corrupt IEND CRC32
+        self.assertFalse(check_arch_docs._is_valid_png_structure(bytes(bad_crc_png)))
+
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        no_idat_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertFalse(check_arch_docs._is_valid_png_structure(no_idat_png))
+
+        private_chunk_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"fAkE", b"hidden-firmware-payload")
+            + _png_chunk(b"IDAT", zlib.compress(b"\x00\x10\x20\x30"))
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertFalse(check_arch_docs._is_valid_png_structure(private_chunk_png))
+
+        # 2. WebP: exact RIFF length + 8 == len(data)
+        webp_body = b"WEBP" + b"VP8 " + struct.pack("<I", 4) + b"\x00\x01\x02\x03"
+        valid_webp = b"RIFF" + struct.pack("<I", len(webp_body)) + webp_body
+        self.assertTrue(check_arch_docs._has_valid_image_magic(".webp", valid_webp))
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".webp", valid_webp + b"trailing"))
+
+        # 3. ICNS: exact u32be length == len(data)
+        icns_payload = b"ic07" + struct.pack(">I", 12) + b"\x00\x01\x02\x03"
+        valid_icns = b"icns" + struct.pack(">I", 8 + len(icns_payload)) + icns_payload
+        self.assertTrue(check_arch_docs._has_valid_image_magic(".icns", valid_icns))
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".icns", valid_icns + b"trailing"))
+
+        # 4. JPEG: walk markers & require EOI at exact EOF
+        valid_jpeg = (
+            b"\xff\xd8"
+            + b"\xff\xe0" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\x11\x22\xff\x00\x33\xff\xd0\x44"
+            + b"\xff\xd9"
+        )
+        self.assertTrue(check_arch_docs._has_valid_image_magic(".jpg", valid_jpeg))
+        self.assertTrue(check_arch_docs._has_valid_image_magic(".jpeg", valid_jpeg))
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".jpg", valid_jpeg + b"\x00"))
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".jpg", valid_jpeg[:-2]))
+
+        # 5. ICO: ICONDIR entry bounds, non-overlapping spans, and EOF coverage
+        entry1_data = b"\x89PNG" + b"\x11" * 16
+        entry2_data = b"\x28\x00\x00\x00" + b"\x22" * 24
+        dir_end = 6 + 2 * 16
+        e1_off = dir_end
+        e2_off = dir_end + len(entry1_data)
+        valid_ico = (
+            struct.pack("<HHH", 0, 1, 2)
+            + struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, len(entry1_data), e1_off)
+            + struct.pack("<BBBBHHII", 32, 32, 0, 0, 1, 32, len(entry2_data), e2_off)
+            + entry1_data
+            + entry2_data
+        )
+        self.assertTrue(check_arch_docs._has_valid_image_magic(".ico", valid_ico))
+        # Large trailing payload rejected
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".ico", valid_ico + b"\xaa" * 128))
+        # Overlapping entries rejected
+        overlap_ico = (
+            struct.pack("<HHH", 0, 1, 2)
+            + struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, len(entry1_data), e1_off)
+            + struct.pack("<BBBBHHII", 32, 32, 0, 0, 1, 32, len(entry2_data), e1_off + 4)
+            + entry1_data
+            + entry2_data
+        )
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".ico", overlap_ico))
+        # Out-of-bounds entry rejected
+        oob_ico = (
+            struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, 500, 22)
+            + b"\x00" * 32
+        )
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".ico", oob_ico))
+
+    def test_leak_guard_blocks_new_archive_extensions_and_numeric_ec_operation_region(self) -> None:
+        numeric_ec_0x03 = (
+            "Scope (\_SB) { " + "Operation" + "Region (EC0, 0x03, 0x00, 0xFF) }\n"
+        ).encode("utf-8")
+        numeric_ec_3 = (
+            "Scope (\_SB) { " + "Operation" + "Region (EC1, 3, 0x00, 0xFF) }\n"
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "archive_and_numeric_ec_repo"
+            self._init_git_fixture(
+                repo,
+                {
+                    "dumps/a.bz2": b"BZ",
+                    "dumps/b.lz4": b"LZ4",
+                    "dumps/c.lzma": b"LZMA",
+                    "dumps/d.rar": b"Rar!",
+                    "dumps/e.cab": b"MSCF",
+                    "docs/ec_hex.asl": numeric_ec_0x03,
+                    "docs/ec_dec.asl": numeric_ec_3,
+                },
+            )
+            errors = check_arch_docs.check_firmware_leak_guard(repo)
+            for ext in (".bz2", ".lz4", ".lzma", ".rar", ".cab"):
+                self.assertTrue(
+                    any(f"`{ext}`" in e for e in errors),
+                    f"Expected {ext} rejection, got: {errors}",
+                )
+            self.assertTrue(
+                any("docs/ec_hex.asl" in e and "EmbeddedControl OperationRegion" in e for e in errors),
+                errors,
+            )
+            self.assertTrue(
+                any("docs/ec_dec.asl" in e and "EmbeddedControl OperationRegion" in e for e in errors),
+                errors,
+            )
+
+    def test_release_gate_rejects_md_followed_by_commit_annotation(self) -> None:
+        data = copy.deepcopy(self._load_live_toml())
+        sha = "c" * 40
+        for req in data["requirement"]:
+            if req["release"] == "1.2.0":
+                req["status"] = "verified"
+                req["evidence_status"] = "verified"
+                req["evidence"] = [f"README.md (commit:{sha})"]
+        errors = check_arch_docs.check_release_evidence_gate(data, "1.2.0")
+        self.assertTrue(any("fake or doc-only evidence rejected" in e for e in errors), errors[:5])
+        self.assertTrue(any("lacks a verifiable 40-char commit SHA" in e for e in errors), errors[:5])
+
+    def test_transition_closure_handles_bold_states_and_standalone_rhs(self) -> None:
+        variants = {"NotStarted", "Dispatched", "ConfirmedApplied"}
+        valid_text = (
+            "- **NotStarted** → **Dispatched**\n"
+            "- NotStarted **или** → **ConfirmedApplied**\n"
+        )
+        self.assertEqual(check_arch_docs.check_transition_closure(valid_text, variants), [])
+
+        bold_bad = "- **NotStarted** → **UndeclaredBoldState**\n"
+        errs_bold = check_arch_docs.check_transition_closure(bold_bad, variants)
+        self.assertTrue(any("UndeclaredBoldState" in e for e in errs_bold), errs_bold)
+
+        rhs_bad = "- NotStarted **или** → UndeclaredAfterOrState\n"
+        errs_rhs = check_arch_docs.check_transition_closure(rhs_bad, variants)
+        self.assertTrue(any("UndeclaredAfterOrState" in e for e in errs_rhs), errs_rhs)
+
+    def test_check_repo_consistency_validates_mode_and_design_target_release(self) -> None:
+        bad_mode_errs = check_arch_docs.check_repo_consistency(REPO_ROOT, mode="bogus")
+        self.assertTrue(any("Unsupported mode" in e for e in bad_mode_errs), bad_mode_errs)
+
+        design_with_rel_errs = check_arch_docs.check_repo_consistency(
+            REPO_ROOT, mode="design", target_release="1.2.0"
+        )
+        self.assertTrue(
+            any("target_release" in e and "release-gate" in e for e in design_with_rel_errs),
+            design_with_rel_errs,
+        )
+
 if __name__ == "__main__":
     unittest.main()
