@@ -85,7 +85,11 @@ fn is_write_command(command: &Commands) -> bool {
                     | cli::CpuAction::Frequency { .. }
             )
         ),
-        Commands::Status
+        Commands::Run(r) => r.profile.is_some(),
+        Commands::Import(i) => !i.dry_run,
+        Commands::Reset(_) => true,
+        Commands::Export(_)
+        | Commands::Status
         | Commands::Monitor(_)
         | Commands::Gpu
         | Commands::PowerLimits
@@ -166,6 +170,29 @@ where
             };
             return format::write_stdout_line(line).err().unwrap_or(0);
         }
+        Commands::Export(args) => {
+            return commands::lifecycle::run_export(args, cli.json)
+                .err()
+                .unwrap_or(0);
+        }
+        Commands::Import(args) => {
+            if !args.dry_run {
+                if let Err(code) = client::ensure_writable(cli.json) {
+                    return code;
+                }
+            }
+            return commands::lifecycle::run_import(args, cli.json)
+                .err()
+                .unwrap_or(0);
+        }
+        Commands::Run(args) => {
+            if args.profile.is_some() {
+                if let Err(code) = client::ensure_writable(cli.json) {
+                    return code;
+                }
+            }
+            return commands::lifecycle::run_wrapped_command(args, cli.json).await;
+        }
         _ => {}
     }
 
@@ -244,7 +271,13 @@ async fn run_dbus_command(command: Commands, json: bool) -> i32 {
         Commands::Devices { action } => commands::devices::run_devices(&client, action, json).await,
         Commands::Power { action } => commands::power::run_power(&client, action, json).await,
         Commands::Hotkeys { action } => commands::hotkeys::run_hotkeys(&client, action, json).await,
-        Commands::Completions { .. } | Commands::Man | Commands::Version => unreachable!(),
+        Commands::Reset(args) => commands::lifecycle::run_reset(&client, args, json).await,
+        Commands::Run(_)
+        | Commands::Export(_)
+        | Commands::Import(_)
+        | Commands::Completions { .. }
+        | Commands::Man
+        | Commands::Version => unreachable!(),
     };
 
     result.err().unwrap_or(0)

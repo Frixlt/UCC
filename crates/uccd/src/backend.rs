@@ -536,6 +536,9 @@ pub struct LiveUccdBackend {
     pub(super) lightbar_ctrl: Arc<Mutex<LightbarController>>,
     pub(super) lightbar_animating: AtomicBool,
     pub(super) lightbar_wake: Arc<(Mutex<u64>, Condvar)>,
+    pub(super) telemetry_wake: Arc<(Mutex<u64>, Condvar)>,
+    pub(super) power_wake: Arc<(Mutex<u64>, Condvar)>,
+    pub(super) power_supply_dir_cache: Mutex<Option<(Instant, Vec<PathBuf>)>>,
     pub(super) lid_closed: AtomicBool,
     pub(super) lid_saved_keyboard_states: Mutex<Option<Vec<ucc_core::KeyboardBacklightState>>>,
     pub(super) lid_saved_wc_rgb: Mutex<Option<ucc_hardware::RgbTarget>>,
@@ -828,6 +831,9 @@ impl LiveUccdBackend {
             lightbar_ctrl: Arc::new(Mutex::new(lightbar_ctrl)),
             lightbar_animating: AtomicBool::new(false),
             lightbar_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            telemetry_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            power_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            power_supply_dir_cache: Mutex::new(None),
             lid_closed: AtomicBool::new(false),
             lid_saved_keyboard_states: Mutex::new(None),
             lid_saved_wc_rgb: Mutex::new(None),
@@ -1219,6 +1225,7 @@ impl LiveUccdBackend {
                 let active = self.read_rw(&self.active_profile).clone();
                 self.apply_charging_settings_for_profile(&active);
                 self.restore_usb_sleep_charging_from_settings();
+                self.invalidate_power_supply_cache();
                 self.reconcile_power_state(true);
             }
             "sync_fan_boost_from_ec" => {
@@ -1667,6 +1674,35 @@ impl LiveUccdBackend {
             *seq = seq.wrapping_add(1);
             cvar.notify_all();
         }
+        self.notify_telemetry_wake();
+        self.notify_power_event();
+    }
+
+    /// Returns true when the backend targets the live host sysfs root (`/`).
+    pub(crate) fn uses_real_sysfs_root(&self) -> bool {
+        self.sys_root == Path::new("/")
+    }
+
+    /// Wakes `uccd-worker-tel` when `sensor_data_collection` changes or on shutdown (`M15.9`).
+    pub fn notify_telemetry_wake(&self) {
+        let (lock, cvar) = &*self.telemetry_wake;
+        let mut seq = self.lock_mutex(lock);
+        *seq = seq.wrapping_add(1);
+        cvar.notify_all();
+    }
+
+    /// Invalidates the 5-second `/sys/class/power_supply` directory cache (`M15.9`).
+    pub fn invalidate_power_supply_cache(&self) {
+        *self.lock_mutex(&self.power_supply_dir_cache) = None;
+    }
+
+    /// Invalidates the power_supply directory cache and wakes `uccd-worker-pow` (`M15.9`).
+    pub fn notify_power_event(&self) {
+        self.invalidate_power_supply_cache();
+        let (lock, cvar) = &*self.power_wake;
+        let mut seq = self.lock_mutex(lock);
+        *seq = seq.wrapping_add(1);
+        cvar.notify_all();
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -2161,6 +2197,7 @@ impl LiveUccdBackend {
     pub fn on_system_resume(&self) {
         self.platform.reset_deadman_lease();
         self.invalidate_nvml_power_caches();
+        self.notify_power_event();
         self.lock_mutex(&self.telemetry).reset_energy_baselines();
         self.cooler_suspending.store(false, Ordering::SeqCst);
         self.lock_mutex(&self.cooler_controller)

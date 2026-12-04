@@ -239,14 +239,10 @@ impl LiveUccdBackend {
         }
     }
 
-    pub(super) fn detect_physical_power_source_for(
+    pub(super) fn detect_physical_power_source_from_entries(
         sysfs: &Arc<dyn Sysfs>,
-        sys_root: &Path,
+        entries: &[PathBuf],
     ) -> ProfileState {
-        let ps_dir = sys_root.join("sys/class/power_supply");
-        let Ok(entries) = sysfs.read_dir(&ps_dir) else {
-            return ProfileState::Ac;
-        };
         let mut saw_ac = false;
         let mut known_supply = false;
         for entry in entries {
@@ -288,8 +284,46 @@ impl LiveUccdBackend {
         }
     }
 
+    pub(super) fn detect_physical_power_source_for(
+        sysfs: &Arc<dyn Sysfs>,
+        sys_root: &Path,
+    ) -> ProfileState {
+        let ps_dir = sys_root.join("sys/class/power_supply");
+        let Ok(entries) = sysfs.read_dir(&ps_dir) else {
+            return ProfileState::Ac;
+        };
+        Self::detect_physical_power_source_from_entries(sysfs, &entries)
+    }
+
+    /// Reads `/sys/class/power_supply` directory entries with a 5-second TTL cache (`M15.9`).
+    pub fn read_power_supply_entries_cached(&self) -> Option<Vec<PathBuf>> {
+        const POWER_SUPPLY_DIR_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        {
+            let guard = self.lock_mutex(&self.power_supply_dir_cache);
+            if let Some((cached_at, entries)) = guard.as_ref() {
+                if self.clock.elapsed_since(*cached_at) < POWER_SUPPLY_DIR_CACHE_TTL {
+                    return Some(entries.clone());
+                }
+            }
+        }
+        let ps_dir = self.sys_root.join("sys/class/power_supply");
+        let entries = self.sysfs.read_dir(&ps_dir).ok()?;
+        let mut guard = self.lock_mutex(&self.power_supply_dir_cache);
+        *guard = Some((self.clock.now(), entries.clone()));
+        Some(entries)
+    }
+
     pub(super) fn detect_physical_power_source(&self) -> ProfileState {
-        Self::detect_physical_power_source_for(&self.sysfs, &self.sys_root)
+        if self.uses_real_sysfs_root() {
+            match self.read_power_supply_entries_cached() {
+                Some(entries) => {
+                    Self::detect_physical_power_source_from_entries(&self.sysfs, &entries)
+                }
+                None => ProfileState::Ac,
+            }
+        } else {
+            Self::detect_physical_power_source_for(&self.sysfs, &self.sys_root)
+        }
     }
 
     pub(super) fn current_decision_state_for(

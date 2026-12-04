@@ -5,6 +5,70 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use std::fmt;
 use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Parse a human-friendly positive duration (`30s`, `5m`, `1h30m`, `500ms`, or plain seconds).
+pub fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("duration cannot be empty".to_string());
+    }
+    if let Ok(secs) = s.parse::<u64>() {
+        if secs == 0 {
+            return Err("duration must be > 0".to_string());
+        }
+        return Ok(Duration::from_secs(secs));
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total_ms: u128 = 0;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(format!("invalid duration '{raw}'"));
+        }
+        let val: u128 = s[num_start..i]
+            .parse()
+            .map_err(|_| format!("invalid number in duration '{raw}'"))?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        let mult_ms: u128 = match unit {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            _ => return Err(format!("unsupported duration unit '{unit}' in '{raw}'")),
+        };
+        total_ms = total_ms
+            .checked_add(val.saturating_mul(mult_ms))
+            .ok_or_else(|| format!("duration '{raw}' overflows"))?;
+    }
+    if total_ms == 0 {
+        return Err("duration must be > 0".to_string());
+    }
+    let secs =
+        u64::try_from(total_ms / 1_000).map_err(|_| format!("duration '{raw}' too large"))?;
+    let sub_ms = (total_ms % 1_000) as u32;
+    Ok(Duration::new(secs, sub_ms * 1_000_000))
+}
+
+/// Target platform label for portable configuration export.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportPlatformArg {
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "linux")]
+    Linux,
+    #[value(name = "windows")]
+    Windows,
+}
 
 /// Validate a JSON argument locally before attempting a D-Bus call.
 pub fn parse_valid_json(raw: &str) -> Result<String, String> {
@@ -233,6 +297,18 @@ pub enum Commands {
         action: HotkeysAction,
     },
 
+    /// Launch a command (e.g. Steam `%command%`) with an optional temporary profile
+    Run(RunArgs),
+
+    /// Export UCC configuration to a portable Linux/Windows 11 bundle
+    Export(ExportArgs),
+
+    /// Import a portable Linux/Windows 11 configuration bundle or settings JSON
+    Import(ImportArgs),
+
+    /// Reset manual overrides back to a safe balanced state
+    Reset(ResetArgs),
+
     /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
     Completions {
         /// Shell to generate completions for
@@ -245,6 +321,61 @@ pub enum Commands {
 
     /// Show version information
     Version,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RunArgs {
+    /// Optional profile ID to activate while the child command runs
+    #[arg(short = 'p', long = "profile", value_name = "PROFILE_ID")]
+    pub profile: Option<String>,
+
+    /// Command and arguments to execute (use `--` before `%command%` in Steam)
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ExportArgs {
+    /// Output file path (prints to stdout if omitted)
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// Platform metadata label (`auto`, `linux`, `windows`)
+    #[arg(long = "platform", value_enum, default_value_t = ExportPlatformArg::Auto)]
+    pub platform: ExportPlatformArg,
+
+    /// Optional explicit settings.json source path
+    #[arg(long = "config", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Target schema version (`1.2` default, or `1.0`)
+    #[arg(long = "schema", default_value = "1.2")]
+    pub schema: String,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ImportArgs {
+    /// Input portable bundle or settings JSON path
+    pub input: PathBuf,
+
+    /// Optional explicit settings.json destination path
+    #[arg(long = "config", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Explicitly downgrade imported settings to schema v1.0
+    #[arg(long = "downgrade-to-v1-0")]
+    pub downgrade_to_v1_0: bool,
+
+    /// Validate without writing changes
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ResetArgs {
+    /// Confirm reverting manual fan overrides and activating the safe balanced profile
+    #[arg(long = "safe")]
+    pub safe: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -281,11 +412,14 @@ pub enum ProfileAction {
         id: Option<String>,
     },
 
-    /// Activate profile by ID
+    /// Activate profile by ID (optionally for a bounded duration with `--for`)
     #[command(visible_alias = "activate")]
     Set {
         /// Profile ID to activate
         id: String,
+        /// Optional temporary duration (e.g. `15m`, `2h`, `30s`); restores previous profile on expiry
+        #[arg(long = "for", value_name = "DURATION", value_parser = parse_duration_arg)]
+        duration: Option<Duration>,
     },
 
     /// Show built-in default profiles

@@ -10,6 +10,7 @@ pub mod gpu;
 pub mod hardware;
 pub mod hotkeys;
 pub mod keyboard;
+pub mod lifecycle;
 pub mod lightbar;
 pub mod monitor;
 pub mod power;
