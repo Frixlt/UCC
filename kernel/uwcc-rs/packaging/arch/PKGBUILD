@@ -24,7 +24,7 @@ if [[ -n "${UCC_SOURCE_DIR:-}" || -f "${startdir:-$PWD}/../../Kbuild" ]]; then
 	source=()
 	sha256sums=()
 else
-	source=("ucc-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/ucc-${pkgver}.tar.gz")
+	source=("ucc-${_dkms_ver}.tar.gz::${url}/releases/download/v${_dkms_ver}/ucc-${_dkms_ver}.tar.gz")
 	sha256sums=("${UCC_TARBALL_SHA256:-$_release_sha256}")
 fi
 
@@ -38,10 +38,10 @@ package() {
 		fi
 	elif [[ -f "${startdir}/../../Kbuild" ]]; then
 		_srcroot="$(cd "${startdir}/../.." && pwd)"
-	elif [[ -d "${srcdir}/ucc-${pkgver}/kernel/uwcc-rs" ]]; then
-		_srcroot="${srcdir}/ucc-${pkgver}/kernel/uwcc-rs"
+	elif [[ -d "${srcdir}/ucc-${_dkms_ver}/kernel/uwcc-rs" ]]; then
+		_srcroot="${srcdir}/ucc-${_dkms_ver}/kernel/uwcc-rs"
 	else
-		_srcroot="${srcdir}/UCC-${pkgver}/kernel/uwcc-rs"
+		_srcroot="${srcdir}/UCC-${_dkms_ver}/kernel/uwcc-rs"
 	fi
 	local _dkms_dir="${pkgdir}/usr/src/uwcc-rs-${_dkms_ver}"
 

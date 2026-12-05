@@ -134,14 +134,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let parsed = release::parse_release_args(&rest)?;
             validate_semver(&parsed.version)?;
             let root = repo_root();
-            let pkgbuild_path = root.join("PKGBUILD");
+            let pkgbuild_paths = [
+                root.join("PKGBUILD"),
+                root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"),
+            ];
             // Pre-flight: resolve tarball/hash and verify PKGBUILD syntax BEFORE mutating any manifest.
             let resolved_sha = match &parsed.checksum {
                 Some(src) => {
                     let digest = release::resolve_release_sha256(src)?;
-                    let current_pkgbuild = fs::read_to_string(&pkgbuild_path)
-                        .map_err(|e| format!("Failed reading {}: {e}", pkgbuild_path.display()))?;
-                    let _ = release::rewrite_pkgbuild_sha256(&current_pkgbuild, &digest)?;
+                    for pkgbuild_path in &pkgbuild_paths {
+                        let current_pkgbuild = fs::read_to_string(pkgbuild_path).map_err(|e| {
+                            format!("Failed reading {}: {e}", pkgbuild_path.display())
+                        })?;
+                        let _ = release::rewrite_pkgbuild_sha256(&current_pkgbuild, &digest)?;
+                    }
                     Some(digest)
                 }
                 None => None,
@@ -149,7 +155,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let changed = bump_versions_in_root(&root, &parsed.version, parsed.dry_run)?;
             let sha_updated = match &resolved_sha {
                 Some(digest) => {
-                    release::update_pkgbuild_sha256(&pkgbuild_path, digest, parsed.dry_run)?
+                    let mut any = false;
+                    for pkgbuild_path in &pkgbuild_paths {
+                        if release::update_pkgbuild_sha256(pkgbuild_path, digest, parsed.dry_run)? {
+                            any = true;
+                        }
+                    }
+                    any
                 }
                 None => false,
             };

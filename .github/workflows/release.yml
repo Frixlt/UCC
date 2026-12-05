@@ -142,7 +142,12 @@ jobs:
           rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
           /tmp/uwcc_ring_buffer_test
-          rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o /tmp/uwcc_validation_test
+          rustc --edition 2021 --test - -o /tmp/uwcc_validation_test <<EOF
+          #[path = "${PWD}/kernel/uwcc-rs/src/validation_gen.rs"]
+          mod validation_gen;
+          #[path = "${PWD}/kernel/uwcc-rs/src/validation.rs"]
+          mod validation;
+          EOF
           /tmp/uwcc_validation_test
           bash -n PKGBUILD
           bash -n ucc.install
@@ -320,21 +325,23 @@ jobs:
             exit 0
           fi
 
-          if grep -Fq "_release_sha256='${SHA256}'" PKGBUILD; then
-            echo "main PKGBUILD _release_sha256 already matches ${SHA256}"
+          DKMS_PKGBUILD="kernel/uwcc-rs/packaging/arch/PKGBUILD"
+          if grep -Fq "_release_sha256='${SHA256}'" PKGBUILD && grep -Fq "_release_sha256='${SHA256}'" "$DKMS_PKGBUILD"; then
+            echo "main PKGBUILD and ${DKMS_PKGBUILD} _release_sha256 already match ${SHA256}"
             exit 0
           fi
 
-          sed -i "s/^_release_sha256=.*/_release_sha256='${SHA256}'/" PKGBUILD
+          sed -i "s/^_release_sha256=.*/_release_sha256='${SHA256}'/" PKGBUILD "$DKMS_PKGBUILD"
           grep -Fq "_release_sha256='${SHA256}'" PKGBUILD
-          bash -n PKGBUILD
+          grep -Fq "_release_sha256='${SHA256}'" "$DKMS_PKGBUILD"
+          bash -n PKGBUILD "$DKMS_PKGBUILD"
 
           BRANCH="chore/pkgbuild-sha256-v${VERSION}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin "$BRANCH" 2>/dev/null || true
           git checkout -b "$BRANCH"
-          git add PKGBUILD
+          git add PKGBUILD "$DKMS_PKGBUILD"
           git commit -m "chore(pkgbuild): update _release_sha256 for v${VERSION}"
           git push --force-with-lease origin "HEAD:refs/heads/$BRANCH"
 
