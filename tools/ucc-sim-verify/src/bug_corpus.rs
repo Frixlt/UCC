@@ -533,7 +533,9 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
 /// (backed by real `CommandPort::dispatch` on `SimExecutionPorts` + `fsm_model::next_transitions`).
 fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::validate_deadman_seq_monotonic;
-    use crate::fsm_model::{next_transitions, DeadmanState, FsmAction, FsmMutant, FsmState};
+    use crate::fsm_model::{
+        next_transitions, DeadmanState, FsmAction, FsmMutant, FsmState, SafetyInvariant,
+    };
     use ucc_sim_runtime::clock::{AwakeInstant, OpDeadline};
     use ucc_sim_runtime::ports::{
         AuthToken, CommandPort, DispatchReject, EffectCommand, ResourceKey, ResourceValue,
@@ -570,11 +572,12 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         ));
     }
 
-    // 2. Real FSM transition check: DeadmanRenew must require matching armed_gen == owner_gen:
+    // 2. Real FSM transition check: AcquireOwnership takeover must invalidate previous owner's
+    // armed dead-man (Inv4NoStaleDeadmanOwnerGen), and stale armed_gen cannot renew:
     let mut st = FsmState::initial();
-    st.owner_gen = 2;
+    st.owner_gen = 1;
     st.deadman = DeadmanState::Armed {
-        armed_gen: 1, // stale compared to owner_gen == 2
+        armed_gen: 1,
         armed_boot_id: st.boot_id,
         ttl: 2,
     };
@@ -585,11 +588,22 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         FsmMutant::None
     };
     next_transitions(st, fsm_mutant, &mut transitions);
-    if transitions
+    match transitions
         .iter()
-        .any(|(a, _)| *a == FsmAction::DeadmanRenew)
+        .find(|(a, _)| *a == FsmAction::AcquireOwnership)
     {
-        errors.push("FSM allowed DeadmanRenew for stale armed_gen != owner_gen".to_string());
+        Some((_, next_st)) => {
+            if !SafetyInvariant::Inv4NoStaleDeadmanOwnerGen.holds(next_st) {
+                errors.push(
+                    "FSM AcquireOwnership left stale armed_gen != owner_gen (Inv4 violated)"
+                        .to_string(),
+                );
+            }
+        }
+        None => {
+            errors
+                .push("FSM missing AcquireOwnership transition from armed owner_gen=1".to_string());
+        }
     }
 
     // 3. Explicit strict seq monotonicity check (new_seq <= last_seq must be rejected):

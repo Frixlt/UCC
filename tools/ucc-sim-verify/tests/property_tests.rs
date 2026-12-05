@@ -323,6 +323,12 @@ fn prop_regression_file_replays_all_recorded_seeds() {
     // Pin hardware-spec constants against literal spec values so SUT drift cannot mask property tests.
     assert_eq!(limits::CHARGE_END_MIN_NONZERO, 20);
     assert_eq!(limits::CHARGE_END_MAX, 100);
+    assert_eq!(mask::CHARGE_MODE_07A6, 0x30);
+    assert_eq!(mask::TOUCHPAD_LED_07A6, 0x08);
+    assert_eq!(mask::DB_APPLY_BIT0, 0x01);
+    assert_eq!(mask::DB_ENABLE_BIT1, 0x02);
+    assert_eq!(mask::CTGP_LATCH_BIT2, 0x04);
+    assert_eq!(mask::CTGP_DB_VALID_BITS, 0x07);
     assert_eq!(mask::CHARGE_CTRL_REACHED_BIT7, 0x80);
     assert_eq!(mask::THERMAL_DISABLE_07C5_BIT4, 0x10);
     assert_eq!(limits::PWBT_MAX_EIGHTH_WATTS, 2400);

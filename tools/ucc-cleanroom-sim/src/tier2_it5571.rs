@@ -900,9 +900,9 @@ impl Tier2It5571Vm {
                 if (t2con & 0x30) == 0 {
                     self.set_sfr_raw(SFR_T2CON, self.sfr_raw(SFR_T2CON) | 0x80);
                 }
-                // CP/RL2 (T2CON.0 == 1) is 16-bit capture mode (wraps to `next`);
-                // otherwise 16-bit auto-reload from RCAP2H:RCAP2L preserving post-overflow remainder.
-                let final_val = if (t2con & 0x01) != 0 {
+                // CP/RL2 (T2CON.0 == 1) selects 16-bit capture mode only when not in UART
+                // baud-rate generator mode (RCLK=0x20 | TCLK=0x10 forces auto-reload).
+                let final_val = if (t2con & 0x30) == 0 && (t2con & 0x01) != 0 {
                     next
                 } else {
                     let reload =
@@ -2092,39 +2092,95 @@ mod tests {
         assert_eq!(vm.sfr_read(SFR_TL0), 0xFF);
         assert_ne!(vm.sfr_read(SFR_TCON) & 0x20, 0);
 
-        // Test 2: Timer 2 16-bit auto-reload preserves 3-cycle remainder on 4-cycle DIV AB.
+        // Test 2: Timer 2 16-bit auto-reload preserves post-overflow remainder across 4-cycle DIV AB,
+        // and Baud Rate Generator mode (TCLK=0x10) forces auto-reload even when CP/RL2=1.
         let rom_t2 = vec![
             0x75, SFR_RCAP2H, 0xFF, // RCAP2 = 0xFF00
-            0x75, SFR_RCAP2L, 0x00, 0x75, SFR_TH2, 0xFF, // TH2:TL2 = 0xFFFF
-            0x75, SFR_TL2, 0xFF, 0x75, SFR_B, 0x02, 0x75, SFR_T2CON,
-            0x04, // TR2 = 1 (2 cycles -> 0xFF01 after +2? Wait: T2 ticks AFTER MOV T2CON)
-            0x84, // DIV AB (4 cycles)
+            0x75, SFR_RCAP2L, 0x00, //
+            0x75, SFR_TH2, 0xFF, // TH2:TL2 = 0xFFFC
+            0x75, SFR_TL2, 0xFC, //
+            0x75, SFR_B, 0x02, // B = 2
+            0x75, SFR_T2CON, 0x04, // TR2 = 1 (2 cycles -> 0xFFFE, no overflow yet)
+            0x84, // DIV AB (4 cycles -> 0xFFFE + 4 overflows with remainder 2 -> 0xFF02)
             0x80, 0xFE,
         ];
         let mut vm2 =
             Tier2It5571Vm::from_rom(rom_t2, It5571BoardConfig::it5571_virtual()).expect("vm2");
-        vm2.step_quantum(6).expect("step"); // after MOV T2CON (ticks 2 cycles: 0xFFFF + 2 -> 0xFF01)
+        vm2.step_quantum(6).expect("step before DIV AB");
         assert_eq!(vm2.sfr_read(SFR_TH2), 0xFF);
-        assert_eq!(vm2.sfr_read(SFR_TL2), 0x01);
+        assert_eq!(vm2.sfr_read(SFR_TL2), 0xFE);
+        assert_eq!(vm2.sfr_read(SFR_T2CON) & 0x80, 0);
+        vm2.step_quantum(1).expect("step DIV AB");
+        assert_eq!(vm2.sfr_read(SFR_TH2), 0xFF);
+        assert_eq!(vm2.sfr_read(SFR_TL2), 0x02);
         assert_ne!(vm2.sfr_read(SFR_T2CON) & 0x80, 0);
 
-        // Test 3: High-priority Timer 1 (IP.3 = 1) preempts low-priority Timer 0 ISR,
-        // and RETI guarantees 1 main-loop instruction executes before re-entering latched TF2.
+        let rom_t2_brg = vec![
+            0x75, SFR_RCAP2H, 0xFF, // RCAP2 = 0xFF10
+            0x75, SFR_RCAP2L, 0x10, //
+            0x75, SFR_TH2, 0xFF, // TH2:TL2 = 0xFFFF
+            0x75, SFR_TL2, 0xFF, //
+            0x75, SFR_T2CON,
+            0x15, // TCLK=1, TR2=1, CP/RL2=1 (BRG ignores CP/RL2 -> auto-reload, no TF2)
+            0x80, 0xFE,
+        ];
+        let mut vm2_brg = Tier2It5571Vm::from_rom(rom_t2_brg, It5571BoardConfig::it5571_virtual())
+            .expect("vm2_brg");
+        vm2_brg.step_quantum(5).expect("step brg");
+        assert_eq!(vm2_brg.sfr_read(SFR_TH2), 0xFF);
+        assert_eq!(vm2_brg.sfr_read(SFR_TL2), 0x11);
+        assert_eq!(
+            vm2_brg.sfr_read(SFR_T2CON) & 0x80,
+            0,
+            "BRG mode must not set TF2"
+        );
+
+        // Test 3: High-priority Timer 1 (IP.3 = 1) preempts low-priority Timer 0 ISR BEFORE T0 finishes.
         let mut rom_irq = vec![0x00u8; 0x60];
         rom_irq[0..3].copy_from_slice(&[0x02, 0x00, 0x30]); // LJMP 0x0030
                                                             // 0x000B (T0 low-prio ISR): SETB TF1 (0x8F); NOP; INC 0x40; RETI
         rom_irq[0x0B..0x11].copy_from_slice(&[0xD2, 0x8F, 0x00, 0x05, 0x40, 0x32]);
-        // 0x001B (T1 high-prio ISR): INC 0x41; RETI
-        rom_irq[0x1B..0x1E].copy_from_slice(&[0x05, 0x41, 0x32]);
-        // 0x0030: MOV IP,#0x08; MOV IE,#0x8A; SETB TF0 (0x8D); INC 0x42; SJMP $
-        rom_irq[0x30..0x3C].copy_from_slice(&[
-            0x75, SFR_IP, 0x08, 0x75, SFR_IE, 0x8A, 0xD2, 0x8D, 0x05, 0x42, 0x80, 0xFE,
+        // 0x001B (T1 high-prio ISR): MOV 0x43, 0x40; INC 0x41; RETI
+        rom_irq[0x1B..0x21].copy_from_slice(&[0x85, 0x40, 0x43, 0x05, 0x41, 0x32]);
+        // 0x0030: MOV 0x43,#0xFF; MOV IP,#0x08; MOV IE,#0x8A; SETB TF0 (0x8D); INC 0x42; SJMP $
+        rom_irq[0x30..0x3F].copy_from_slice(&[
+            0x75, 0x43, 0xFF, 0x75, SFR_IP, 0x08, 0x75, SFR_IE, 0x8A, 0xD2, 0x8D, 0x05, 0x42, 0x80,
+            0xFE,
         ]);
         let mut vm3 =
             Tier2It5571Vm::from_rom(rom_irq, It5571BoardConfig::it5571_virtual()).expect("vm3");
         vm3.step_quantum(20).expect("step");
         assert_eq!(vm3.iram_read(0x40), 1, "low-prio T0 ISR must complete");
-        assert_eq!(vm3.iram_read(0x41), 1, "high-prio T1 ISR must preempt T0");
+        assert_eq!(vm3.iram_read(0x41), 1, "high-prio T1 ISR must run");
+        assert_eq!(
+            vm3.iram_read(0x43),
+            0,
+            "high-prio T1 ISR must preempt T0 before T0 increments 0x40"
+        );
         assert_eq!(vm3.iram_read(0x42), 1, "main loop must advance after RETI");
+
+        // Test 4: RETI guarantees 1 main-loop instruction executes before re-entering latched TF2 (0x002B).
+        let mut rom_tf2 = vec![0x00u8; 0x60];
+        rom_tf2[0..3].copy_from_slice(&[0x02, 0x00, 0x30]); // LJMP 0x0030
+                                                            // 0x002B (T2 ISR, leaves TF2 latched): INC 0x44; RETI
+        rom_tf2[0x2B..0x2E].copy_from_slice(&[0x05, 0x44, 0x32]);
+        // 0x0030: MOV IE,#0xA0 (EA|ET2); MOV T2CON,#0x80 (TF2=1); INC 0x45; INC 0x45; CLR EA (0xAF); SJMP $
+        rom_tf2[0x30..0x3E].copy_from_slice(&[
+            0x75, SFR_IE, 0xA0, 0x75, SFR_T2CON, 0x80, 0x05, 0x45, 0x05, 0x45, 0xC2, 0xAF, 0x80,
+            0xFE,
+        ]);
+        let mut vm4 =
+            Tier2It5571Vm::from_rom(rom_tf2, It5571BoardConfig::it5571_virtual()).expect("vm4");
+        vm4.step_quantum(20).expect("step tf2");
+        assert_eq!(
+            vm4.iram_read(0x44),
+            3,
+            "latched TF2 must re-enter after each single main-loop instruction until CLR EA"
+        );
+        assert_eq!(
+            vm4.iram_read(0x45),
+            2,
+            "RETI 1-instruction inhibit must let main loop execute both INC 0x45 instructions"
+        );
     }
 }

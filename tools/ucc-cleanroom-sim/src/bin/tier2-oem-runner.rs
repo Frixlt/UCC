@@ -131,6 +131,7 @@ enum JsonVal {
 }
 
 struct StrictJsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
@@ -139,6 +140,7 @@ struct StrictJsonParser<'a> {
 impl<'a> StrictJsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
             depth: 0,
@@ -265,8 +267,10 @@ impl<'a> StrictJsonParser<'a> {
             } else if b < 0x20 {
                 return Err("unescaped control character in JSON string".into());
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                let rest = self
+                    .input
+                    .get(self.pos..)
+                    .ok_or_else(|| "invalid UTF-8 boundary in JSON string".to_string())?;
                 let ch = rest
                     .chars()
                     .next()
@@ -343,12 +347,23 @@ fn read_regular_file_bounded(
     max_bytes: usize,
     label: &str,
 ) -> Result<Vec<u8>, String> {
+    let pre_meta = fs::symlink_metadata(path).map_err(|e| format!("metadata {label}: {e}"))?;
+    if !pre_meta.is_file() {
+        return Err(format!("{label} must be a regular file"));
+    }
     let file = File::open(path).map_err(|e| format!("open {label}: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("metadata {label}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{label} must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if pre_meta.dev() != meta.dev() || pre_meta.ino() != meta.ino() {
+            return Err(format!("{label} changed during open"));
+        }
     }
     let mut buf = Vec::new();
     let limit = u64::try_from(max_bytes)
@@ -391,7 +406,10 @@ fn parse_hil_snapshot(path: &Path, repo_root: &Path) -> Result<HilSnapshot, Stri
     }
     let canonical_repo =
         fs::canonicalize(repo_root).map_err(|e| format!("canonicalize repo_root: {e}"))?;
-    // Reject symlinks located inside the repository even if they point outside.
+    // Reject paths and symlink ancestors located inside the repository even if they point outside.
+    if path.starts_with(repo_root) || path.starts_with(&canonical_repo) {
+        return Err("--hil-snapshot lexical path must live outside the git repository".into());
+    }
     for ancestor in path.ancestors().skip(1) {
         if let Ok(canon_anc) = fs::canonicalize(ancestor) {
             if canon_anc.starts_with(&canonical_repo) {
@@ -399,7 +417,6 @@ fn parse_hil_snapshot(path: &Path, repo_root: &Path) -> Result<HilSnapshot, Stri
                     "--hil-snapshot lexical path must live outside the git repository".into(),
                 );
             }
-            break;
         }
     }
     let canonical_snap =

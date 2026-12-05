@@ -157,6 +157,11 @@ impl<'de> Deserialize<'de> for BlackBoxRingBuffer {
                 raw.config.max_bytes
             )));
         }
+        if !raw.config.enabled && (!raw.records.is_empty() || !raw.gaps.is_empty()) {
+            return Err(serde::de::Error::custom(
+                "BlackBoxRingBuffer contains records or gaps while disabled",
+            ));
+        }
         if raw.gaps.len() > max_gaps_for(raw.config.max_bytes) {
             return Err(serde::de::Error::custom(
                 "BlackBoxRingBuffer gap count exceeds configured budget",
@@ -167,6 +172,11 @@ impl<'de> Deserialize<'de> for BlackBoxRingBuffer {
             if !raw.config.include_private && rec.privacy == TracePrivacyClass::RedactedPrivate {
                 return Err(serde::de::Error::custom(
                     "BlackBoxRingBuffer contains RedactedPrivate record while include_private=false",
+                ));
+            }
+            if serde_json::from_str::<serde::de::IgnoredAny>(&rec.payload_json).is_err() {
+                return Err(serde::de::Error::custom(
+                    "BlackBoxRingBuffer record payload_json is not valid JSON",
                 ));
             }
             let est = SimTraceRecord::estimate_bytes(&rec.category, &rec.payload_json);
@@ -347,8 +357,7 @@ impl BlackBoxRingBuffer {
             return false;
         }
 
-        let category = category.into();
-        let mut category = category;
+        let mut category = category.into();
         let mut payload_json = payload_json.into();
         category.shrink_to_fit();
         payload_json.shrink_to_fit();

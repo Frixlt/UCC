@@ -286,7 +286,7 @@ impl BackwardEulerSolver {
         if !self.abs_tol.is_finite()
             || self.abs_tol <= 0.0
             || !self.rel_tol.is_finite()
-            || self.rel_tol < 0.0
+            || self.rel_tol <= 0.0
             || self.max_iters == 0
         {
             return Err(SolverError::SolverNonConvergence {

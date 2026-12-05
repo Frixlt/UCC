@@ -818,14 +818,14 @@ impl AdversarialPlantEnvelope {
             let rg = t_g - gpu_temp_c - dt_s * fg;
             let rs = t_s - heatsink_temp_c - dt_s * fs;
 
-            let max_res = rc.abs().max(rg.abs()).max(rs.abs());
-            if !max_res.is_finite() {
+            if !rc.is_finite() || !rg.is_finite() || !rs.is_finite() {
                 return Err(SolverError::SolverNonConvergence {
                     reason: "non-finite Backward Euler residual".to_owned(),
                     iter,
                     residual: None,
                 });
             }
+            let max_res = rc.abs().max(rg.abs()).max(rs.abs());
             last_res = max_res;
 
             let scale = t_c
