@@ -39,10 +39,10 @@ class SleepInstallTest(unittest.TestCase):
                 'if [[ "$rc" -ne 0 && "$rc" -ne 1 ]]; then exit "$rc"; fi; '
                 'printf "ENABLED=%s\n" "$rc"'
             )
-        lines.append('printf "BEFORE=%s\n" "$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT")"')
+        lines.append('state=$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT"); printf "BEFORE=%s\n" "$state"')
         if migrate:
             lines.append('ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"')
-            lines.append('printf "AFTER=%s\n" "$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT")"')
+            lines.append('state=$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT"); printf "AFTER=%s\n" "$state"')
         result = subprocess.run(
             ['bash', '-c', '\n'.join(lines), 'test', str(SOURCE / 'ucc.install')],
             env={**os.environ, 'UCC_SLEEP_TEST_ROOT': str(self.root)},
@@ -52,9 +52,12 @@ class SleepInstallTest(unittest.TestCase):
         )
         out = {}
         for line in result.stdout.splitlines():
-            if '=' in line:
-                k, v = line.split('=', 1)
-                out[k] = v.strip()
+            k, sep, v = line.partition('=')
+            self.assertTrue(
+                sep and k in {'ENABLED', 'BEFORE', 'AFTER'} and k not in out,
+                f'unexpected stdout line: {line!r}',
+            )
+            out[k] = v.strip()
         return out
 
     def test_disabled_stays_disabled_despite_compatibility_alias(self):
