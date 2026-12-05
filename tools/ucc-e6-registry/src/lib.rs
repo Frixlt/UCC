@@ -194,9 +194,8 @@ impl SigningKeyRecord {
             &self.ed25519_public_key_hex,
             "ed25519_public_key_hex",
         )?;
-        let ml_bytes = decode_hex_exact_vec(
+        let ml_bytes = decode_hex_fixed::<ML_DSA_87_PUBLIC_KEY_LEN>(
             &self.ml_dsa_87_public_key_hex,
-            ML_DSA_87_PUBLIC_KEY_LEN,
             "ml_dsa_87_public_key_hex",
         )?;
         let computed_fp = compute_hybrid_key_fingerprint(&ed_bytes, &ml_bytes);
@@ -273,9 +272,8 @@ pub fn verify_hybrid_detached(
         "ed25519_public_key_hex",
     )?;
     let ed_vk = parse_canonical_ed25519_vk(&ed_pk_bytes, target)?;
-    let ml_pk_bytes = decode_hex_exact_vec(
+    let ml_pk_bytes = decode_hex_fixed::<ML_DSA_87_PUBLIC_KEY_LEN>(
         ml_dsa_87_public_key_hex,
-        ML_DSA_87_PUBLIC_KEY_LEN,
         "ml_dsa_87_public_key_hex",
     )?;
     let ml_enc =
@@ -545,10 +543,16 @@ where
         {
             let mut map = BTreeMap::new();
             while let Some((k, v)) = access.next_entry::<String, V>()? {
-                if map.insert(k.clone(), v).is_some() {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate JSON object key `{k}`"
-                    )));
+                match map.entry(k) {
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(v);
+                    }
+                    std::collections::btree_map::Entry::Occupied(e) => {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON object key `{}`",
+                            e.key()
+                        )));
+                    }
                 }
             }
             Ok(map)
@@ -623,12 +627,10 @@ impl RegistryBundle {
         }
 
         out.extend_from_slice(&(self.records.len() as u64).to_be_bytes());
-        let mut rec_buf = Vec::new();
         for (map_key, rec) in &self.records {
             push_lp_str(&mut out, map_key);
-            rec_buf.clear();
-            rec.write_canonical_signing_payload(&mut rec_buf);
-            push_lp_bytes(&mut out, &rec_buf);
+            out.extend_from_slice(&(rec.canonical_signing_payload_len() as u64).to_be_bytes());
+            rec.write_canonical_signing_payload(&mut out);
             push_lp_str(&mut out, &rec.signature.ed25519_signature_hex);
             push_lp_str(&mut out, &rec.signature.ml_dsa_87_signature_hex);
         }
@@ -1771,11 +1773,15 @@ impl TrustedE6Registry {
                     }
                 }
             }
+            if best.is_some_and(|cur| rec.evidence_level <= cur.evidence_level) {
+                continue;
+            }
             if self.verify_record(rec).is_err() {
                 continue;
             }
-            if best.is_none_or(|cur| rec.evidence_level > cur.evidence_level) {
-                best = Some(rec);
+            best = Some(rec);
+            if rec.evidence_level == EvidenceLevel::E6 {
+                break;
             }
         }
         Ok(best)
@@ -1792,9 +1798,8 @@ fn validate_and_fingerprint_public_keys(
         "ed25519_public_key_hex",
     )?;
     let _ed_vk = parse_canonical_ed25519_vk(&ed_bytes, key_id)?;
-    let ml_bytes = decode_hex_exact_vec(
+    let ml_bytes = decode_hex_fixed::<ML_DSA_87_PUBLIC_KEY_LEN>(
         ml_dsa_87_public_key_hex,
-        ML_DSA_87_PUBLIC_KEY_LEN,
         "ml_dsa_87_public_key_hex",
     )?;
     let ml_enc =
@@ -2092,41 +2097,23 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 pub fn decode_hex_fixed<const N: usize>(hex: &str, field: &str) -> Result<[u8; N], RegistryError> {
-    validate_lowercase_hex(hex, N * 2, field)?;
-    let mut out = [0u8; N];
+    let expected_len = N * 2;
     let bytes = hex.as_bytes();
-    for i in 0..N {
-        let hi = hex_nibble(bytes[2 * i]).ok_or_else(|| RegistryError::InvalidField {
+    if bytes.len() != expected_len {
+        return Err(RegistryError::InvalidField {
             field: field.to_string(),
-            reason: "invalid hex digit".to_string(),
-        })?;
-        let lo = hex_nibble(bytes[2 * i + 1]).ok_or_else(|| RegistryError::InvalidField {
-            field: field.to_string(),
-            reason: "invalid hex digit".to_string(),
-        })?;
-        out[i] = (hi << 4) | lo;
+            reason: format!("expected {expected_len} lowercase hex characters"),
+        });
     }
-    Ok(out)
-}
-
-fn decode_hex_exact_vec(
-    hex: &str,
-    expected_bytes: usize,
-    field: &str,
-) -> Result<Vec<u8>, RegistryError> {
-    validate_lowercase_hex(hex, expected_bytes * 2, field)?;
-    let mut out = Vec::with_capacity(expected_bytes);
-    let bytes = hex.as_bytes();
-    for i in 0..expected_bytes {
-        let hi = hex_nibble(bytes[2 * i]).ok_or_else(|| RegistryError::InvalidField {
-            field: field.to_string(),
-            reason: "invalid hex digit".to_string(),
-        })?;
-        let lo = hex_nibble(bytes[2 * i + 1]).ok_or_else(|| RegistryError::InvalidField {
-            field: field.to_string(),
-            reason: "invalid hex digit".to_string(),
-        })?;
-        out.push((hi << 4) | lo);
+    let mut out = [0u8; N];
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let (Some(hi), Some(lo)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
+            return Err(RegistryError::InvalidField {
+                field: field.to_string(),
+                reason: format!("expected {expected_len} lowercase hex characters"),
+            });
+        };
+        *slot = (hi << 4) | lo;
     }
     Ok(out)
 }
@@ -2145,10 +2132,11 @@ fn decode_ml_dsa_87_signature(
     hex: &str,
     target: &str,
 ) -> Result<Box<MlDsaSignature<MlDsa87>>, RegistryError> {
-    let raw = decode_hex_exact_vec(hex, ML_DSA_87_SIGNATURE_LEN, "ml_dsa_87_signature_hex")
-        .map_err(|_| RegistryError::InvalidSignature {
+    let raw = decode_hex_fixed::<ML_DSA_87_SIGNATURE_LEN>(hex, "ml_dsa_87_signature_hex").map_err(
+        |_| RegistryError::InvalidSignature {
             target: target.to_string(),
-        })?;
+        },
+    )?;
     let sig = MlDsaSignature::<MlDsa87>::try_from(raw.as_slice()).map_err(|_| {
         RegistryError::InvalidSignature {
             target: target.to_string(),

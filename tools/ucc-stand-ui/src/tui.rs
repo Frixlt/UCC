@@ -129,6 +129,10 @@ fn is_bidi_control(c: char) -> bool {
 }
 
 fn sanitize_terminal_text_into(out: &mut String, s: &str) {
+    if s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        out.push_str(s);
+        return;
+    }
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {

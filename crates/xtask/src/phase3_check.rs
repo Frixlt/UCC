@@ -1488,6 +1488,13 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
                         "{rel}: line 1 must be `// SPDX-License-Identifier: GPL-3.0-or-later`"
                     ));
                 }
+                if !is_root_target
+                    && !["HashMap", "HashSet", "allow", "expect", "warn"]
+                        .iter()
+                        .any(|kw| content.contains(kw))
+                {
+                    continue;
+                }
                 let cleaned = preprocess_rust_source(&content, false, true);
                 if is_root_target && !has_forbid_unsafe_code(&cleaned) {
                     violations.push(format!(

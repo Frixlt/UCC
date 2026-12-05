@@ -1181,19 +1181,20 @@ BLOCKED
                 check_arch_docs.resolve_release_gate_routing(bad)
 
         # End-to-end CLI routing on live repo with captured stdout/stderr assertions.
-        out_rc, err_rc = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out_rc), contextlib.redirect_stderr(err_rc):
-            rc_exit = check_arch_docs.main(
-                ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "v1.2.0-rc.1"]
-            )
-        self.assertEqual(rc_exit, 0, f"v1.2.0-rc.1 must pass K-1 design check: {err_rc.getvalue()}")
-        self.assertIn("prerelease staging for v1.2.0-rc.1", out_rc.getvalue())
+        with self._cached_live_leak_guard():
+            out_rc, err_rc = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_rc), contextlib.redirect_stderr(err_rc):
+                rc_exit = check_arch_docs.main(
+                    ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "v1.2.0-rc.1"]
+                )
+            self.assertEqual(rc_exit, 0, f"v1.2.0-rc.1 must pass K-1 design check: {err_rc.getvalue()}")
+            self.assertIn("prerelease staging for v1.2.0-rc.1", out_rc.getvalue())
 
-        out_ga, err_ga = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out_ga), contextlib.redirect_stderr(err_ga):
-            ga_exit = check_arch_docs.main(
-                ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "v1.2.0"]
-            )
+            out_ga, err_ga = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_ga), contextlib.redirect_stderr(err_ga):
+                ga_exit = check_arch_docs.main(
+                    ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "v1.2.0"]
+                )
         self.assertEqual(ga_exit, 1)
         self.assertIn("BLOCKED [1.2.0]", err_ga.getvalue())
 

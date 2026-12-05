@@ -13,7 +13,7 @@ Source0:        https://github.com/Frixlt/UCC/releases/download/v%{dist_version}
 Provides:       ucc-rusted = %{epoch}:%{version}-%{release}
 
 BuildRequires:  cmake >= 3.20
-BuildRequires:  make
+BuildRequires:  ninja-build
 BuildRequires:  cargo >= 1.89
 BuildRequires:  rust >= 1.89
 BuildRequires:  gcc-c++
@@ -70,6 +70,7 @@ unset RUSTFLAGS
 CARGO_ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}" \
   cargo build --workspace --release --locked ${OFFLINE_FLAG} %{?_smp_build_ncpus:-j%{_smp_build_ncpus}} --bins --target-dir target/rpm
 %cmake \
+  -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_INSTALL_PREFIX=/usr \
   -DCMAKE_INSTALL_LIBDIR=%{_libdir} \

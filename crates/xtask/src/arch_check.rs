@@ -1721,10 +1721,6 @@ fn preprocess_rust_source_impl(
     let mut cfg_test_depth = 0usize;
 
     let try_raw_str = |pos: usize| -> Option<usize> {
-        let prev_ident = prev_char_is_ident_continue(content, pos);
-        if prev_ident {
-            return None;
-        }
         let plen = if bytes[pos] == b'r' {
             1usize
         } else if pos + 1 < len
@@ -1742,6 +1738,9 @@ fn preprocess_rust_source_impl(
             j += 1;
         }
         if j < len && bytes[j] == b'"' {
+            if prev_char_is_ident_continue(content, pos) {
+                return None;
+            }
             j += 1;
             while j < len {
                 if bytes[j] == b'"' {

@@ -257,6 +257,12 @@ OPERATION_REGION_EC_RE = re.compile(
     rb"\bOperationRegion\s*\([^,)]*,\s*(?:EmbeddedControl|0x0*3|0*3)\b",
     re.IGNORECASE | re.DOTALL,
 )
+_ASCII_LOWER_TABLE = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
+_DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
+_OPERATION_REGION_EC_LOWER_RE = re.compile(
+    rb"\boperationregion\s*\([^,)]*,\s*(?:embeddedcontrol|0x0*3|0*3)\b",
+    re.DOTALL,
+)
 ACPI_TABLE_TEXT_RE = re.compile(rb"\b(?:DSDT|SSDT)\b", re.IGNORECASE)
 ACPI_TABLE_SIGNATURES: tuple[bytes, ...] = (b"DSDT", b"SSDT", b"FACP")
 ACPI_MAX_PLAUSIBLE_TABLE_LEN = 16 * 1024 * 1024  # 16 MiB
@@ -807,6 +813,7 @@ def _verify_signed_evidence_record(
     has_git: bool,
     git_cache: dict[str, bool],
     pqc_verifier_bin: Path | None = None,
+    artifact_sha_cache: dict[Path, str] | None = None,
 ) -> list[str]:
     prefix = f"BLOCKED [{target_release}] `{req_id}` (`{evidence_rel}`)"
     ev_path = _resolve_repo_relative_file(repo_root, evidence_rel)
@@ -859,7 +866,13 @@ def _verify_signed_evidence_record(
             errs.append(f"{prefix}: artifact `{art_rel}` does not resolve inside repo root.")
         else:
             try:
-                actual_sha = hashlib.sha256(art_path.read_bytes()).hexdigest()
+                if artifact_sha_cache is not None and art_path in artifact_sha_cache:
+                    actual_sha = artifact_sha_cache[art_path]
+                else:
+                    with open(art_path, "rb") as art_fh:
+                        actual_sha = hashlib.file_digest(art_fh, "sha256").hexdigest()
+                    if artifact_sha_cache is not None:
+                        artifact_sha_cache[art_path] = actual_sha
             except OSError as exc:
                 errs.append(f"{prefix}: unable to read artifact `{art_rel}` ({exc}).")
             else:
@@ -948,6 +961,7 @@ def check_release_evidence_gate(
     anchors_loaded = False
     has_git = repo_root is not None and (repo_root / ".git").exists()
     git_cache: dict[str, bool] = {}
+    artifact_sha_cache: dict[Path, str] = {}
 
     matched_reqs = 0
     for req in reqs:
@@ -1045,6 +1059,7 @@ def check_release_evidence_gate(
                 has_git=has_git,
                 git_cache=git_cache,
                 pqc_verifier_bin=pqc_verifier_bin,
+                artifact_sha_cache=artifact_sha_cache,
             )
             if ev_errs:
                 req_ev_errors.extend(ev_errs)
@@ -1324,11 +1339,31 @@ def _list_tracked_files(repo_root: Path) -> list[str]:
         "release-assets/",
         "arch-pages-site/",
     )
-    for path in sorted(repo_root.rglob("*")):
-        if path.is_file():
-            rel = path.relative_to(repo_root).as_posix()
-            if not rel.startswith(_fallback_skip_prefixes) and not rel.startswith("build-") and not rel.startswith("cmake-build-"):
-                rels.append(rel)
+    root_str = str(repo_root)
+    for dirpath, dirnames, filenames in os.walk(root_str):
+        rel_dir = os.path.relpath(dirpath, root_str).replace("\\", "/")
+        rel_dir_prefix = "" if rel_dir == "." else f"{rel_dir}/"
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            cand = f"{rel_dir_prefix}{d}/"
+            if (
+                cand.startswith(_fallback_skip_prefixes)
+                or cand.startswith("build-")
+                or cand.startswith("cmake-build-")
+            ):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            full = os.path.join(dirpath, fname)
+            if os.path.isfile(full):
+                rel = f"{rel_dir_prefix}{fname}"
+                if (
+                    not rel.startswith(_fallback_skip_prefixes)
+                    and not rel.startswith("build-")
+                    and not rel.startswith("cmake-build-")
+                ):
+                    rels.append(rel)
     return rels
 
 
@@ -1340,19 +1375,21 @@ def check_firmware_leak_guard(
     errors: list[str] = []
     files = _list_tracked_files(repo_root) if tracked_files is None else tracked_files
 
+    root_str = str(repo_root)
     for rel in files:
         rel_posix = rel.replace("\\", "/")
-        suffix = Path(rel_posix).suffix.lower()
+        suffix = os.path.splitext(rel_posix)[1].lower()
         if suffix in LEAK_GUARD_FORBIDDEN_EXTENSIONS:
             errors.append(
                 f"Leak-Guard (B5): forbidden firmware/AML extension `{suffix}` in tracked file `{rel_posix}`."
             )
 
-        path = repo_root / rel_posix
-        if not path.is_file():
+        full_path = os.path.join(root_str, rel_posix)
+        if not os.path.isfile(full_path):
             continue
 
-        data = path.read_bytes()
+        with open(full_path, "rb") as fh:
+            data = fh.read()
         has_nul = b"\x00" in data
         if has_nul:
             is_binary = True
@@ -1394,10 +1431,9 @@ def check_firmware_leak_guard(
                     f"Leak-Guard (B5): ACPI `{acpi_sig}` binary table header detected: `{rel_posix}`."
                 )
 
-        # Strip NUL bytes to catch UTF-16LE/BE-encoded ASL leaks before regex scanning.
-        asl_scan_bytes = data.replace(b"\x00", b"") if has_nul else data
-        asl_lower = asl_scan_bytes.lower()
-        if b"definitionblock" in asl_lower and DEFINITION_BLOCK_RE.search(asl_scan_bytes):
+        # Strip NUL bytes and ASCII-lowercase in one C pass to catch UTF-16LE/BE ASL leaks.
+        asl_lower = data.translate(_ASCII_LOWER_TABLE, b"\x00") if has_nul else data.lower()
+        if b"definitionblock" in asl_lower and _DEFINITION_BLOCK_LOWER_RE.search(asl_lower):
             errors.append(
                 f"Leak-Guard (B5): ASL `DefinitionBlock` signature detected: `{rel_posix}`."
             )
@@ -1405,7 +1441,7 @@ def check_firmware_leak_guard(
         if (
             not is_cleanroom
             and b"operationregion" in asl_lower
-            and OPERATION_REGION_EC_RE.search(asl_scan_bytes)
+            and _OPERATION_REGION_EC_LOWER_RE.search(asl_lower)
         ):
             errors.append(
                 f"Leak-Guard (B5): ASL EmbeddedControl OperationRegion forbidden outside `{LEAK_GUARD_CLEANROOM_PREFIX}`: `{rel_posix}`."

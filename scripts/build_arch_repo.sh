@@ -242,14 +242,12 @@ run_build_only() {
   WORK_DIR="$(mktemp -d /tmp/ucc-arch-build.XXXXXX)"
   mkdir -p \
     "${WORK_DIR}/ucc-rusted" \
-    "${WORK_DIR}/src" \
     "${WORK_DIR}/pkgs/ucc-rusted" \
     "${WORK_DIR}/pkgs/uwcc-dkms"
 
   cp "$PKGBUILD_PATH" "${WORK_DIR}/ucc-rusted/PKGBUILD"
   cp "$INSTALL_PATH" "${WORK_DIR}/ucc-rusted/ucc.install"
   cp "$TARBALL" "${WORK_DIR}/ucc-rusted/ucc-${VERSION}.tar.gz"
-  tar -xzf "$TARBALL" -C "${WORK_DIR}/src"
 
   chown -R builder:builder "$WORK_DIR"
 
@@ -266,7 +264,7 @@ run_build_only() {
 
   if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
     local built_gui="${WORK_DIR}/ucc-rusted/src/build/bin/ucc-gui"
-    local ldd_script="${WORK_DIR}/src/ucc-${VERSION}/scripts/check_gui_ldd.sh"
+    local ldd_script="${WORK_DIR}/ucc-rusted/src/ucc-${VERSION}/scripts/check_gui_ldd.sh"
     if [[ ! -x "$built_gui" ]]; then
       echo "ERROR: built ucc-gui binary not found at ${built_gui}" >&2
       exit 1
@@ -277,7 +275,7 @@ run_build_only() {
     su -s /bin/bash builder -c "bash ${q_ldd_script} ${q_built_gui}"
   fi
 
-  local dkms_dir="${WORK_DIR}/src/ucc-${VERSION}/kernel/uwcc-rs/packaging/arch"
+  local dkms_dir="${WORK_DIR}/ucc-rusted/src/ucc-${VERSION}/kernel/uwcc-rs/packaging/arch"
   if [[ ! -f "${dkms_dir}/PKGBUILD" ]]; then
     echo "ERROR: uwcc-dkms PKGBUILD not found in unpacked tarball at ${dkms_dir}" >&2
     exit 1
@@ -710,7 +708,6 @@ run_finalize_signed() {
     gpg --batch --verify "ucc-rusted.db.sig" "ucc-rusted.db"
     gpg --batch --verify "ucc-rusted.files.tar.gz.sig" "ucc-rusted.files.tar.gz"
     gpg --batch --verify "ucc-rusted.files.sig" "ucc-rusted.files"
-    sha256sum ./*.pkg.tar.zst > SHA256SUMS
   )
 
   export_public_key

@@ -16,6 +16,7 @@ concurrency:
 jobs:
   changes:
     name: Detect changed paths
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -57,7 +58,8 @@ jobs:
           toolchain: "1.99.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: win-linux-contracts
+          shared-key: rust-primary-1.99.1
+          save-if: "false"
       - name: IPC & Named Pipe framing contract tests
         run: cargo test -p ucc-dbus --locked --test named_pipe_ipc --test ipc_framing
       - name: Windows WMI, power/display/lid, and WinRT BLE contract tests
@@ -72,6 +74,7 @@ jobs:
   windows-gnu-cross-check:
     name: Cross-check (x86_64-pc-windows-gnu)
     needs: [changes]
+    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -109,6 +112,7 @@ jobs:
   windows-msvc-check:
     name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)
     needs: [changes]
+    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
     runs-on: windows-2022
     timeout-minutes: 25
     steps:

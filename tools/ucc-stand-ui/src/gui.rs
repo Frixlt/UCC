@@ -21,18 +21,15 @@ pub struct GuiFrameModel {
 /// Builds a [`GuiFrameModel`] from the current [`StandSession`] timeline.
 pub fn build_gui_frame_model(session: &StandSession) -> GuiFrameModel {
     let frames = session.active_frames();
-    let cpu_temp_series = frames
-        .iter()
-        .map(|f| (f.awake_ns as f64 / 1e9, f.cpu_temp_c))
-        .collect();
-    let gpu_temp_series = frames
-        .iter()
-        .map(|f| (f.awake_ns as f64 / 1e9, f.gpu_temp_c))
-        .collect();
-    let fan_duty_series = frames
-        .iter()
-        .map(|f| (f.awake_ns as f64 / 1e9, f.fan_duty_pct))
-        .collect();
+    let mut cpu_temp_series = Vec::with_capacity(frames.len());
+    let mut gpu_temp_series = Vec::with_capacity(frames.len());
+    let mut fan_duty_series = Vec::with_capacity(frames.len());
+    for f in frames {
+        let t = f.awake_ns as f64 / 1e9;
+        cpu_temp_series.push((t, f.cpu_temp_c));
+        gpu_temp_series.push((t, f.gpu_temp_c));
+        fan_duty_series.push((t, f.fan_duty_pct));
+    }
     GuiFrameModel {
         inspector: session.inspector_view(),
         cpu_temp_series,

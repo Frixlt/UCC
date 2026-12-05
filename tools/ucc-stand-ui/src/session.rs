@@ -440,6 +440,9 @@ impl StandSession {
                 max_step: branch.frames.len().saturating_sub(1),
             });
         }
+        if step == branch.cursor {
+            return Ok(branch.frames[step].as_ref());
+        }
         let restored = SimRuntime::try_restore(&branch.frames[step].snapshot)
             .map_err(StandUiError::RestoreFailed)?;
         self.runtime = restored;
@@ -500,6 +503,9 @@ impl StandSession {
                     step: target_cursor,
                     max_step: target_branch.frames.len().saturating_sub(1),
                 })?;
+        if name == self.active_branch {
+            return Ok(frame.as_ref());
+        }
         let restored =
             SimRuntime::try_restore(&frame.snapshot).map_err(StandUiError::RestoreFailed)?;
         self.runtime = restored;
