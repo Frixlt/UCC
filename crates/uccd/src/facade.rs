@@ -427,8 +427,6 @@ impl UccdFacade {
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Returns `true` when startup journal recovery failed (`durability_unknown`) or left
-    /// unresolved transactions requiring recovery (`#57`, `C05`).
     /// Latches `journal_recovery_blocked` and marks `StateStore` durability unknown when a
     /// live durable journal commit fails (`W2-R2 P2-4`).
     pub fn mark_journal_durability_unknown(&self) {
@@ -440,6 +438,8 @@ impl UccdFacade {
         });
     }
 
+    /// Returns `true` when startup journal recovery failed (`durability_unknown`) or left
+    /// unresolved transactions requiring recovery (`#57`, `C05`).
     #[must_use]
     pub fn is_profile_journal_blocked(&self) -> bool {
         if self.journal_recovery_blocked.load(Ordering::Acquire) {
@@ -463,6 +463,22 @@ impl UccdFacade {
             self.arbiter.ownership(),
             ucc_contracts::OwnershipState::Fenced(_) | ucc_contracts::OwnershipState::Revoking(_)
         )
+    }
+
+    /// Returns `true` when internal system-resume reconciliation may re-apply hardware state
+    /// (`allows_mutation()` or `LifecycleState::Resuming` while not fenced/revoking) (`W3-R2 P1-1`).
+    #[must_use]
+    pub fn allows_resume_reconcile(&self) -> bool {
+        if self.allows_mutation() {
+            return true;
+        }
+        let snap = self.state_store.snapshot();
+        snap.observed.lifecycle == ucc_contracts::LifecycleState::Resuming
+            && !matches!(
+                self.arbiter.ownership(),
+                ucc_contracts::OwnershipState::Fenced(_)
+                    | ucc_contracts::OwnershipState::Revoking(_)
+            )
     }
 
     /// Parses, authorizes, and wraps an `ExecuteActionJSON` request into an `ActionEnvelope`.

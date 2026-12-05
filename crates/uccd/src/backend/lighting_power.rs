@@ -1285,15 +1285,17 @@ impl LiveUccdBackend {
                 }
             }
             self.set_lightbar_animating(lb.is_animating());
-            let my_seq = self.lightbar_commit_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut my_seq = 0u64;
             let persisted = self
-                .update_settings(|s| {
-                    if self.lightbar_commit_seq.load(Ordering::SeqCst) != my_seq {
-                        return None;
-                    }
-                    s.lightbar = Some(normalized_json.clone());
-                    Some(())
-                })
+                .update_settings_with_commit(
+                    |s| {
+                        s.lightbar = Some(normalized_json.clone());
+                        Some(())
+                    },
+                    || {
+                        my_seq = self.lightbar_commit_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    },
+                )
                 .is_some();
             if !persisted {
                 if !self.write_aborted_by_shutdown() {
@@ -1365,10 +1367,10 @@ impl LiveUccdBackend {
                 }
             }
         }
-        self.lock_mutex(&self.power_request_expiries)
-            .retain(|(req_owner, _), _| req_owner != owner);
         let revoked_leases = self.facade.revoke_session_leases(owner) > 0;
         let mut policy = self.write_rw(&self.power_policy);
+        self.lock_mutex(&self.power_request_expiries)
+            .retain(|(req_owner, _), _| req_owner != owner);
         let existed = policy.requests().keys().any(|(o, _)| o == owner);
         if existed {
             policy.remove_owner(owner);

@@ -1751,16 +1751,16 @@ impl LiveUccdBackend {
         // cannot interleave or overwrite the committed pair.
         let start_seq_ctl = self.charging_u8_seq(true);
         let end_seq_ctl = self.charging_u8_seq(false);
-        let my_start_seq = start_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let my_end_seq = end_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
 
         let mut degraded_rollback: Option<&'static str> = None;
         let mut clean_rollback: Option<&'static str> = None;
-        let result = {
+        let (result, my_start_seq, my_end_seq) = {
             let _start_in_flight = ChargingFieldInFlightGuard::enter(start_seq_ctl);
             let _end_in_flight = ChargingFieldInFlightGuard::enter(end_seq_ctl);
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.write_aborted_by_shutdown() {
+            let my_start_seq = start_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let my_end_seq = end_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let res = if self.write_aborted_by_shutdown() {
                 Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
                     "charge threshold update aborted by shutdown",
@@ -1770,6 +1770,9 @@ impl LiveUccdBackend {
                     self.snapshot_charging_u8_baseline(&start_path, true, Some(my_start_seq));
                 let (inflight_end, live_end) =
                     self.snapshot_charging_u8_baseline(&end_path, false, Some(my_end_seq));
+                let live_end_u8 = live_end
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u8>().ok());
                 let prev_start = inflight_start
                     .or(live_start)
                     .and_then(|s| s.trim().parse::<u8>().ok());
@@ -1786,14 +1789,15 @@ impl LiveUccdBackend {
                             );
                         let (_end_baseline_guard, prev_end) = self
                             .register_in_flight_charging_u8_baseline(false, my_end_seq, prev_end);
-                        let raise_end_first = end > prev_end;
+                        let raise_end_first = end > live_end_u8.unwrap_or(prev_end);
                         let first_ok = if raise_end_first {
                             self.write_charging_u8_checked(&end_path, end, false)
                         } else {
                             self.write_charging_u8_checked(&start_path, start, false)
                         };
                         if !first_ok {
-                            // W-R3 P2-2: Only mark degraded if hardware is not already at prev_start/prev_end.
+                            // W-R3 P2-2 / W3-R3 P2-1: Only mark degraded if hardware is not already at prev_start/prev_end,
+                            // and restore via paired helper so live start/end ordering cannot trigger EINVAL.
                             let unchanged = self
                                 .sysfs
                                 .read(&start_path)
@@ -1807,11 +1811,13 @@ impl LiveUccdBackend {
                                     .and_then(|s| s.trim().parse::<u8>().ok())
                                     == Some(prev_end);
                             let restored = unchanged
-                                || if raise_end_first {
-                                    self.write_charging_u8_checked(&end_path, prev_end, true)
-                                } else {
-                                    self.write_charging_u8_checked(&start_path, prev_start, true)
-                                };
+                                || self.restore_charge_pair_hardware(
+                                    &start_path,
+                                    &end_path,
+                                    prev_start,
+                                    prev_end,
+                                    !raise_end_first,
+                                );
                             if restored {
                                 clean_rollback = Some("first charge threshold write failed");
                             } else {
@@ -1897,7 +1903,8 @@ impl LiveUccdBackend {
                         "cannot read current charge threshold baselines",
                     )),
                 }
-            }
+            };
+            (res, my_start_seq, my_end_seq)
         }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
 
         let is_latest_pair = start_seq_ctl.seq.load(Ordering::SeqCst) == my_start_seq

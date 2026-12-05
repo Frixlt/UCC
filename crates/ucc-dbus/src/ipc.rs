@@ -377,6 +377,10 @@ pub fn fan_points_require_manage_hardware(points_json: &str) -> bool {
 }
 
 fn fan_profile_value_requires_manage_hardware(val: &Value) -> bool {
+    fan_profile_value_requires_manage_hardware_at(val, 0)
+}
+
+fn fan_profile_value_requires_manage_hardware_at(val: &Value, depth: usize) -> bool {
     match val {
         Value::Object(map) => {
             if map.get("tablePump").is_some_and(wc_pump_table_non_empty)
@@ -408,16 +412,16 @@ fn fan_profile_value_requires_manage_hardware(val: &Value) -> bool {
                 return true;
             }
             map.values().any(|v| match v {
-                Value::Object(_) => fan_profile_value_requires_manage_hardware(v),
-                Value::Array(arr) => arr.iter().any(|item| {
-                    matches!(item, Value::Object(_) | Value::Array(_))
-                        && fan_profile_value_requires_manage_hardware(item)
-                }),
+                Value::Object(_) | Value::Array(_) => {
+                    fan_profile_value_requires_manage_hardware_at(v, depth + 1)
+                }
                 _ => false,
             })
         }
-        Value::Array(arr) => arr.iter().any(fan_profile_value_requires_manage_hardware),
-        _ => true,
+        Value::Array(arr) => arr
+            .iter()
+            .any(|item| fan_profile_value_requires_manage_hardware_at(item, depth)),
+        _ => depth == 0,
     }
 }
 

@@ -67,6 +67,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_mode_button_action_impl(&self, action: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let trimmed = action.trim();
         if !VALID_MODE_BUTTON_ACTIONS.contains(&trimmed) {
             return false;
@@ -159,6 +162,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_hotkey_action_impl(&self, key: &str, action: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let key_t = key.trim();
         let act_t = action.trim();
         if !ucc_core::VALID_HOTKEY_IDS.contains(&key_t)
@@ -587,6 +593,11 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_power_state(&self) -> String {
+        if self.expire_due_power_requests() && self.facade.allows_mutation() {
+            if let Some(_op_guard) = self.enter_hardware_op() {
+                self.reconcile_power_state(false);
+            }
+        }
         self.current_decision_state_for(self.detect_physical_power_source())
             .profile_state
             .as_str()
@@ -595,7 +606,9 @@ impl UccdBackend for LiveUccdBackend {
 
     fn get_power_policy_json(&self) -> String {
         if self.expire_due_power_requests() && self.facade.allows_mutation() {
-            self.reconcile_power_state(false);
+            if let Some(_op_guard) = self.enter_hardware_op() {
+                self.reconcile_power_state(false);
+            }
         }
         self.current_decision().status.to_string()
     }
@@ -633,6 +646,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn trigger_lightbar_animation(&self, force: bool) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -650,6 +666,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_manual_power_mode(&self, mode_val: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -671,25 +690,7 @@ impl UccdBackend for LiveUccdBackend {
         reason: &str,
         mode_val: &str,
     ) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        let owner = if sender.is_empty() { "local" } else { sender };
-        let ok = if owner.starts_with(':') {
-            let disconnected = self.lock_mutex(&self.disconnected_senders);
-            if disconnected.0.contains(owner) {
-                return false;
-            }
-            self.write_rw(&self.power_policy)
-                .register_request(owner, name, reason, mode_val)
-        } else {
-            self.write_rw(&self.power_policy)
-                .register_request(owner, name, reason, mode_val)
-        };
-        if ok {
-            self.reconcile_power_state(false);
-        }
-        ok
+        self.register_power_request_with_sender_and_ttl(sender, name, reason, mode_val, None)
     }
 
     fn unregister_power_request(&self, name: &str) -> bool {
@@ -697,15 +698,19 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn unregister_power_request_with_sender(&self, sender: &str, name: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
         let owner = if sender.is_empty() { "local" } else { sender };
-        self.lock_mutex(&self.power_request_expiries)
-            .remove(&(owner.to_string(), name.to_string()));
-        let ok = self
-            .write_rw(&self.power_policy)
-            .unregister_request(owner, name);
+        let ok = {
+            let mut policy = self.write_rw(&self.power_policy);
+            self.lock_mutex(&self.power_request_expiries)
+                .remove(&(owner.to_string(), name.to_string()));
+            policy.unregister_request(owner, name)
+        };
         if ok {
             self.reconcile_power_state(false);
         }
@@ -1053,6 +1058,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_state_map(&self, state: &str, profile_id: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1119,6 +1127,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_batch_state_map(&self, state_map_json: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         if state_map_json.len() > MAX_STATE_MAP_JSON_BYTES {
             return false;
         }
@@ -1365,6 +1376,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charging_profile(&self, profile_descriptor: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1425,6 +1439,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charging_priority(&self, priority_descriptor: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1486,6 +1503,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charge_start_threshold(&self, value: i32) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1519,6 +1539,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charge_end_threshold(&self, value: i32) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1562,6 +1585,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charge_type(&self, type_val: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1809,6 +1835,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn enable_water_cooler(&self, enable: bool) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -2150,6 +2179,56 @@ impl UccdBackend for LiveUccdBackend {
 }
 
 impl LiveUccdBackend {
+    /// Atomically updates `power_policy` and `power_request_expiries` under `disconnected_senders`
+    /// -> `power_policy` -> `power_request_expiries` lock order (`W3-R2 P2-3`).
+    pub(super) fn register_power_request_with_sender_and_ttl(
+        &self,
+        sender: &str,
+        name: &str,
+        reason: &str,
+        mode_val: &str,
+        ttl_ms: Option<u64>,
+    ) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
+        let owner = if sender.is_empty() { "local" } else { sender };
+        let ok = {
+            let _disc_guard = if owner.starts_with(':') {
+                let disconnected = self.lock_mutex(&self.disconnected_senders);
+                if disconnected.0.contains(owner) {
+                    return false;
+                }
+                Some(disconnected)
+            } else {
+                None
+            };
+            let mut policy = self.write_rw(&self.power_policy);
+            let registered = policy.register_request(owner, name, reason, mode_val);
+            if registered {
+                let key = (owner.to_string(), name.to_string());
+                let mut expiries = self.lock_mutex(&self.power_request_expiries);
+                if let Some(ms) = ttl_ms {
+                    let deadline_ns = self
+                        .clock
+                        .awake_now()
+                        .saturating_add(ms.saturating_mul(1_000_000));
+                    expiries.insert(key, deadline_ns);
+                } else {
+                    expiries.remove(&key);
+                }
+            }
+            registered
+        };
+        if ok {
+            self.reconcile_power_state(false);
+        }
+        ok
+    }
+
     pub(super) fn resolve_temp_profile_alias(&self, profile_id: &str) -> String {
         let s = self.read_rw(&self.settings);
         if s.get_profile(profile_id).is_some()
@@ -2250,29 +2329,13 @@ impl LiveUccdBackend {
                         app_id,
                         mode,
                         ttl_ms,
-                    } => {
-                        let ok = self.register_power_request_with_sender(
-                            caller,
-                            app_id,
-                            "m16_action",
-                            mode,
-                        );
-                        if ok {
-                            let owner = if caller.is_empty() { "local" } else { caller };
-                            let key = (owner.to_string(), app_id.clone());
-                            let mut expiries = self.lock_mutex(&self.power_request_expiries);
-                            if let Some(ms) = ttl_ms {
-                                let deadline_ns = self
-                                    .clock
-                                    .awake_now()
-                                    .saturating_add(ms.saturating_mul(1_000_000));
-                                expiries.insert(key, deadline_ns);
-                            } else {
-                                expiries.remove(&key);
-                            }
-                        }
-                        ok
-                    }
+                    } => self.register_power_request_with_sender_and_ttl(
+                        caller,
+                        app_id,
+                        "m16_action",
+                        mode,
+                        *ttl_ms,
+                    ),
                     CoreCommand::UnregisterPowerRequest { app_id } => {
                         self.unregister_power_request_with_sender(caller, app_id)
                     }

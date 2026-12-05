@@ -2200,7 +2200,6 @@ impl LiveUccdBackend {
         self.activate_hardware();
     }
 
-    /// Runs one synchronous hardware telemetry poll and stores latest snapshot + history.
     fn base_profile_id_for_current_power_state(&self) -> String {
         let state_key = ucc_dbus::UccdBackend::get_power_state(self);
         let settings = self.read_rw(&self.settings);
@@ -2215,39 +2214,28 @@ impl LiveUccdBackend {
         ucc_config::PROFILE_ID_OFFICE.to_string()
     }
 
-    /// Expires due temporary-profile leases and restores the next eligible lease or the base
-    /// profile through the shared transaction path (`#55`).
-    /// Expires any `RegisterPowerRequest` entries whose monotonic awake `ttl_ms` has elapsed (`W2-R2 P2-6`).
+    /// Expires any `RegisterPowerRequest` entries whose monotonic awake `ttl_ms` has elapsed
+    /// atomically under `power_policy` -> `power_request_expiries` lock order (`W2-R2 P2-6`, `W3-R1 P2-1`).
     pub(super) fn expire_due_power_requests(&self) -> bool {
         let now_ns = self.clock.awake_now();
-        let expired: Vec<(String, String)> = {
-            let mut map = self.lock_mutex(&self.power_request_expiries);
-            let mut due = Vec::new();
-            map.retain(|k, &mut deadline_ns| {
-                if now_ns >= deadline_ns {
-                    due.push(k.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            due
-        };
-        if expired.is_empty() {
-            return false;
-        }
+        let mut policy = self.write_rw(&self.power_policy);
+        let mut map = self.lock_mutex(&self.power_request_expiries);
         let mut removed_any = false;
-        {
-            let mut policy = self.write_rw(&self.power_policy);
-            for (owner, app_id) in expired {
-                if policy.unregister_request(&owner, &app_id) {
+        map.retain(|(owner, app_id), &mut deadline_ns| {
+            if now_ns >= deadline_ns {
+                if policy.unregister_request(owner, app_id) {
                     removed_any = true;
                 }
+                false
+            } else {
+                true
             }
-        }
+        });
         removed_any
     }
 
+    /// Expires due temporary-profile leases and restores the next eligible lease or the base
+    /// profile through the shared transaction path (`#55`).
     pub fn reconcile_expired_temp_profile_leases(&self) {
         if self.expire_due_power_requests() && self.facade.allows_mutation() {
             self.reconcile_power_state(false);
@@ -2279,6 +2267,7 @@ impl LiveUccdBackend {
         }
     }
 
+    /// Runs one synchronous hardware telemetry poll and stores latest snapshot + history.
     pub fn poll_telemetry_once(&self) -> TelemetrySnapshot {
         self.reconcile_expired_temp_profile_leases();
         let fallback_snap = || {

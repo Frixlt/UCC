@@ -6,7 +6,7 @@
 //! - [`WINDOWS_PIPE_SDDL`] and [`PipeAclPolicy`] parser/validator enforcing local-only SID
 //!   restrictions (`SY`, `BA`, `IU`; denying `WD`/`Everyone`, `AN`/`Anonymous`, `NU`/`Network`).
 //! - Portable [`NamedPipeTransport`], [`NamedPipeConnection`], [`MockNamedPipeTransport`], and
-//!   [`NamedPipeServer`] serving framed JSON-RPC requests via [`dispatch_json_rpc_with_identity`]
+//!   [`NamedPipeServer`] serving framed JSON-RPC requests via [`dispatch_json_rpc_with_identity_and_clock`]
 //!   with [`MAX_IPC_FRAME_BYTES`] enforcement and clean `AtomicBool` shutdown.
 //! - Real `#[cfg(windows)]` [`Win32NamedPipeTransport`] and [`Win32NamedPipeClient`] bound directly
 //!   to `kernel32` and `advapi32` with zero additional Cargo dependencies.

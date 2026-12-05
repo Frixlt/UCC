@@ -185,10 +185,41 @@ impl LiveUccdBackend {
         delete_profile_id: Option<&str>,
         temp_profile_op: TempProfileOp,
     ) -> ApplyOutcome {
+        self.apply_profile_txn_with_resume(
+            profile,
+            emit_signal,
+            persist_state_updates,
+            target_state_key,
+            persist_profile_update,
+            expected_stored_profile,
+            delete_profile_id,
+            temp_profile_op,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_profile_txn_with_resume(
+        &self,
+        profile: &UccProfile,
+        emit_signal: bool,
+        persist_state_updates: Option<&[(String, String)]>,
+        target_state_key: Option<&str>,
+        persist_profile_update: Option<(&UccProfile, bool)>,
+        expected_stored_profile: Option<&UccProfile>,
+        delete_profile_id: Option<&str>,
+        temp_profile_op: TempProfileOp,
+        allow_during_resume: bool,
+    ) -> ApplyOutcome {
+        let lifecycle_ok = if allow_during_resume {
+            self.facade.allows_resume_reconcile()
+        } else {
+            self.facade.allows_mutation()
+        };
         if self.shutting_down.load(Ordering::SeqCst)
             || self.shutdown_wait_expired.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
-            || !self.facade.allows_mutation()
+            || !lifecycle_ok
         {
             return ApplyOutcome::Failed;
         }
@@ -249,6 +280,7 @@ impl LiveUccdBackend {
         } else {
             None
         };
+        let mut rollback_failed = false;
         let outcome = self.apply_profile_txn_inner(
             committed_profile,
             emit_signal,
@@ -258,20 +290,23 @@ impl LiveUccdBackend {
             expected_stored_profile,
             delete_profile_id,
             temp_profile_op,
+            &mut rollback_failed,
         );
         if let Some(ref mut guard) = journal_tx_guard {
             let final_state = match outcome {
                 ApplyOutcome::Committed => ucc_contracts::WriteState::ConfirmedApplied,
                 ApplyOutcome::StaleRevision | ApplyOutcome::SupersededReconciled => {
-                    ucc_contracts::WriteState::Compensated
+                    if rollback_failed {
+                        ucc_contracts::WriteState::CompensationFailed
+                    } else {
+                        ucc_contracts::WriteState::Compensated
+                    }
                 }
                 ApplyOutcome::Failed => {
-                    if self.write_aborted_by_shutdown() {
-                        ucc_contracts::WriteState::OutcomeUnknown
-                    } else if self.facade.state_store().snapshot().transition_status
-                        == ucc_daemon_core::TransitionStatus::PartialDegraded
-                    {
+                    if rollback_failed {
                         ucc_contracts::WriteState::CompensationFailed
+                    } else if self.write_aborted_by_shutdown() {
+                        ucc_contracts::WriteState::OutcomeUnknown
                     } else {
                         ucc_contracts::WriteState::Compensated
                     }
@@ -293,6 +328,7 @@ impl LiveUccdBackend {
         expected_stored_profile: Option<&UccProfile>,
         delete_profile_id: Option<&str>,
         temp_profile_op: TempProfileOp,
+        rollback_failed: &mut bool,
     ) -> ApplyOutcome {
         let profile = &committed_profile;
 
@@ -619,6 +655,7 @@ impl LiveUccdBackend {
                     return ApplyOutcome::Failed;
                 }
                 if !self.rollback_tx(undo, Some(start_epoch)) {
+                    *rollback_failed = true;
                     warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete CPU restoration");
                 }
                 return ApplyOutcome::Failed;
@@ -691,6 +728,7 @@ impl LiveUccdBackend {
                         "Profile apply failed: pre-ODM TDP write or readback mismatch"
                     );
                     if !self.rollback_tx(undo, Some(start_epoch)) {
+                        *rollback_failed = true;
                         warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                     }
                     return ApplyOutcome::Failed;
@@ -738,6 +776,7 @@ impl LiveUccdBackend {
                     );
                     undo.wrote_odm = true;
                     if !self.rollback_tx(undo, Some(start_epoch)) {
+                        *rollback_failed = true;
                         warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                     }
                     return ApplyOutcome::Failed;
@@ -782,6 +821,7 @@ impl LiveUccdBackend {
                             "Profile apply failed: post-ODM TDP write or readback mismatch"
                         );
                         if !self.rollback_tx(undo, Some(start_epoch)) {
+                            *rollback_failed = true;
                             warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                         }
                         return ApplyOutcome::Failed;
@@ -829,6 +869,7 @@ impl LiveUccdBackend {
                         "Profile apply failed: ODM profile write or readback mismatch"
                     );
                     if !self.rollback_tx(undo, Some(start_epoch)) {
+                        *rollback_failed = true;
                         warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                     }
                     return ApplyOutcome::Failed;
@@ -878,6 +919,7 @@ impl LiveUccdBackend {
                             "Profile apply failed: TDP write or readback mismatch"
                         );
                         if !self.rollback_tx(undo, Some(start_epoch)) {
+                            *rollback_failed = true;
                             warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                         }
                         return ApplyOutcome::Failed;
@@ -948,6 +990,7 @@ impl LiveUccdBackend {
                             "Profile apply failed: set_tcc_offset error"
                         );
                         if !self.rollback_tx(undo, Some(start_epoch)) {
+                            *rollback_failed = true;
                             warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                         }
                         return ApplyOutcome::Failed;
@@ -983,6 +1026,7 @@ impl LiveUccdBackend {
                     "Profile apply failed: display brightness write failed"
                 );
                 if !self.rollback_tx(undo, Some(start_epoch)) {
+                    *rollback_failed = true;
                     warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                 }
                 return ApplyOutcome::Failed;
@@ -1007,6 +1051,7 @@ impl LiveUccdBackend {
                     "Profile apply failed: webcam switch write failed"
                 );
                 if !self.rollback_tx(undo, Some(start_epoch)) {
+                    *rollback_failed = true;
                     warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                 }
                 return ApplyOutcome::Failed;
@@ -1044,6 +1089,7 @@ impl LiveUccdBackend {
                     "Profile apply failed: charging settings write failed"
                 );
                 if !self.rollback_tx(undo, Some(start_epoch)) {
+                    *rollback_failed = true;
                     warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                 }
                 return ApplyOutcome::Failed;
@@ -1109,6 +1155,7 @@ impl LiveUccdBackend {
                         "Profile apply failed: cTGP baseline unavailable or contended"
                     );
                     if !self.rollback_tx(undo, Some(start_epoch)) {
+                        *rollback_failed = true;
                         warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                     }
                     return ApplyOutcome::Failed;
@@ -1135,6 +1182,7 @@ impl LiveUccdBackend {
                         "Profile apply failed: cTGP offset write failed"
                     );
                     if !self.rollback_tx(undo, Some(start_epoch)) {
+                        *rollback_failed = true;
                         warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                     }
                     return ApplyOutcome::Failed;
@@ -1193,6 +1241,7 @@ impl LiveUccdBackend {
                             "Profile apply failed: NVIDIA Dynamic Boost write failed"
                         );
                         if !self.rollback_tx(undo, Some(start_epoch)) {
+                            *rollback_failed = true;
                             warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                         }
                         return ApplyOutcome::Failed;
@@ -1233,6 +1282,7 @@ impl LiveUccdBackend {
                         "Profile apply failed: keyboard backlight hardware write error"
                     );
                     if !self.rollback_tx(undo, Some(start_epoch)) {
+                        *rollback_failed = true;
                         warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                     }
                     return ApplyOutcome::Failed;
@@ -1287,7 +1337,9 @@ impl LiveUccdBackend {
                             code,
                             "Phase 3 ODM re-verification failed; rolling back under hw_reconcile_lock"
                         );
-                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
                         return ApplyOutcome::Failed;
                     }
                 }
@@ -1308,7 +1360,9 @@ impl LiveUccdBackend {
                             base_odm,
                             "Phase 3 unmanaged ODM baseline restore failed; rolling back under hw_reconcile_lock"
                         );
-                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
                         return ApplyOutcome::Failed;
                     }
                 }
@@ -1329,7 +1383,9 @@ impl LiveUccdBackend {
                             target_w,
                             "Phase 3 TDP re-verification failed; rolling back under hw_reconcile_lock"
                         );
-                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
                         return ApplyOutcome::Failed;
                     }
                 }
@@ -1349,7 +1405,9 @@ impl LiveUccdBackend {
                                 base_w,
                                 "Phase 3 unmanaged TDP baseline restore failed; rolling back under hw_reconcile_lock"
                             );
-                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                                *rollback_failed = true;
+                            }
                             return ApplyOutcome::Failed;
                         }
                     }
@@ -1383,7 +1441,9 @@ impl LiveUccdBackend {
                                 profile_id = %profile.id,
                                 "Phase 3 unmanaged charging baseline restore failed; rolling back under hw_reconcile_lock"
                             );
-                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                                *rollback_failed = true;
+                            }
                             return ApplyOutcome::Failed;
                         }
                     }
@@ -1397,7 +1457,9 @@ impl LiveUccdBackend {
                             profile_id = %profile.id,
                             "Phase 3 charging re-verification failed; rolling back under hw_reconcile_lock"
                         );
-                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
                         return ApplyOutcome::Failed;
                     }
                 }
@@ -1408,7 +1470,9 @@ impl LiveUccdBackend {
                     profile_id = %profile.id,
                     "Phase 3 unmanaged charging baseline restore failed; rolling back under hw_reconcile_lock"
                 );
-                let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                    *rollback_failed = true;
+                }
                 return ApplyOutcome::Failed;
             }
             if self.write_aborted_by_shutdown() {
@@ -1450,7 +1514,9 @@ impl LiveUccdBackend {
                         profile_id = %profile.id,
                         "Phase 3 cTGP re-verification failed; rolling back under hw_reconcile_lock"
                     );
-                    let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                    if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                        *rollback_failed = true;
+                    }
                     return ApplyOutcome::Failed;
                 }
             }
@@ -1489,7 +1555,9 @@ impl LiveUccdBackend {
                         profile_id = %profile.id,
                         "Phase 3 keyboard re-verification failed; rolling back under hw_reconcile_lock"
                     );
-                    let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                    if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                        *rollback_failed = true;
+                    }
                     return ApplyOutcome::Failed;
                 }
             }
@@ -1517,7 +1585,9 @@ impl LiveUccdBackend {
                             error = %err,
                             "Phase 3 CPU re-verification failed; rolling back under hw_reconcile_lock"
                         );
-                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
                         return ApplyOutcome::Failed;
                     }
                 }
@@ -1543,7 +1613,9 @@ impl LiveUccdBackend {
                                 error = %err,
                                 "Phase 3 TCC offset re-verification failed; rolling back under hw_reconcile_lock"
                             );
-                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                                *rollback_failed = true;
+                            }
                             return ApplyOutcome::Failed;
                         }
                     }
@@ -1557,7 +1629,9 @@ impl LiveUccdBackend {
                                 error = %err,
                                 "Phase 3 unmanaged TCC baseline restore failed; rolling back under hw_reconcile_lock"
                             );
-                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                                *rollback_failed = true;
+                            }
                             return ApplyOutcome::Failed;
                         }
                     }
@@ -1581,7 +1655,9 @@ impl LiveUccdBackend {
                             brightness = profile.display.brightness,
                             "Phase 3 display brightness re-verification failed; rolling back under hw_reconcile_lock"
                         );
-                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
                         return ApplyOutcome::Failed;
                     }
                     undo.wrote_brightness = true;
@@ -1592,7 +1668,9 @@ impl LiveUccdBackend {
                             base_br,
                             "Phase 3 unmanaged display brightness baseline restore failed; rolling back under hw_reconcile_lock"
                         );
-                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
                         return ApplyOutcome::Failed;
                     }
                 }
@@ -1611,7 +1689,9 @@ impl LiveUccdBackend {
                             status = profile.webcam.status,
                             "Phase 3 webcam re-verification failed; rolling back under hw_reconcile_lock"
                         );
-                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
                         return ApplyOutcome::Failed;
                     }
                     undo.wrote_webcam = true;
@@ -1622,7 +1702,9 @@ impl LiveUccdBackend {
                             base_wc,
                             "Phase 3 unmanaged webcam baseline restore failed; rolling back under hw_reconcile_lock"
                         );
-                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
                         return ApplyOutcome::Failed;
                     }
                 }
@@ -1649,7 +1731,9 @@ impl LiveUccdBackend {
                                 error = %err,
                                 "Phase 3 NVIDIA Dynamic Boost re-verification failed; rolling back under hw_reconcile_lock"
                             );
-                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                                *rollback_failed = true;
+                            }
                             return ApplyOutcome::Failed;
                         }
                     }
@@ -1663,7 +1747,9 @@ impl LiveUccdBackend {
                                 error = %err,
                                 "Phase 3 unmanaged NVIDIA Dynamic Boost baseline restore failed; rolling back under hw_reconcile_lock"
                             );
-                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                                *rollback_failed = true;
+                            }
                             return ApplyOutcome::Failed;
                         }
                     }
@@ -1750,7 +1836,9 @@ impl LiveUccdBackend {
                 };
 
                 if txn_res.is_none() {
-                    let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                    if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                        *rollback_failed = true;
+                    }
                     return if stale_err {
                         ApplyOutcome::StaleRevision
                     } else {
@@ -1913,10 +2001,16 @@ impl LiveUccdBackend {
     /// Runs power-state reconciliation and returns `true` if a full profile transaction was
     /// applied cleanly (meaning charging and initial fan tick already ran inside the transaction) (`TA-22`).
     pub(super) fn reconcile_power_state_checked(&self, force_apply: bool) -> bool {
+        let lifecycle_ok = if force_apply {
+            self.facade.allows_resume_reconcile()
+        } else {
+            self.facade.allows_mutation()
+        };
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
+            || !lifecycle_ok
         {
             return false;
         }
@@ -2059,14 +2153,16 @@ impl LiveUccdBackend {
                         }
                     }
                 }
-                match self.apply_profile_internal(
+                match self.apply_profile_txn_with_resume(
                     &target_profile,
                     prev_state_was_some || state_changed || effective_profile_changed,
                     None,
                     None,
                     None,
                     expected_stored.as_ref(),
+                    None,
                     temp_op.clone(),
+                    force_apply,
                 ) {
                     ApplyOutcome::Committed => {
                         *self.lock_mutex(&self.reconcile_backoff) = None;
@@ -2288,6 +2384,7 @@ impl LiveUccdBackend {
     ) -> bool {
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
             || profile_json.len() > MAX_PROFILE_JSON_BYTES
         {
             return false;
@@ -2393,7 +2490,10 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn delete_custom_profile_impl(&self, profile_id: &str) -> bool {
-        if ucc_config::is_read_only_preview() || self.shutting_down.load(Ordering::SeqCst) {
+        if ucc_config::is_read_only_preview()
+            || self.shutting_down.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
             return false;
         }
         if super::profile_readback::is_builtin_profile_id(profile_id) {

@@ -263,6 +263,28 @@ async fn ucc_cli_v1_2_negative_controls_duration_import_and_reset_safe() {
         "--dry-run must not create destination config file"
     );
 
+    // Also verify --dry-run does not modify an already-existing destination config file.
+    let existing_bytes = br#"{"fanControlEnabled":false,"sentinel":"untouched"}"#;
+    std::fs::write(&dry_dst, existing_bytes).unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            valid_bundle.to_str().unwrap(),
+            "--config",
+            dry_dst.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .await,
+        0
+    );
+    assert_eq!(
+        std::fs::read(&dry_dst).unwrap(),
+        existing_bytes,
+        "--dry-run must not mutate an already-existing destination config file"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
@@ -356,11 +378,12 @@ async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal(
         1
     );
 
-    // 3c. Explicit null targetRevocationFloor falls back to revocationFloor / v12MigrationMeta.
-    let meta_bundle = tmp_dir.join("meta_bundle.json");
+    // 3c. Explicit null targetRevocationFloor with NO top-level revocationFloor falls back to
+    // settings.v12MigrationMeta.revocationFloor (durable floor is 7).
+    let meta_only_bundle = tmp_dir.join("meta_only_bundle.json");
     std::fs::write(
-        &meta_bundle,
-        r#"{"format":"ucc-portable-bundle","schemaVersion":"1.2","targetRevocationFloor":null,"revocationFloor":7,"settings":{"schemaVersion":"1.2","fanControlEnabled":true,"v12MigrationMeta":{"revocationFloor":7}}}"#,
+        &meta_only_bundle,
+        r#"{"format":"ucc-portable-bundle","schemaVersion":"1.2","targetRevocationFloor":null,"settings":{"schemaVersion":"1.2","fanControlEnabled":true,"v12MigrationMeta":{"revocationFloor":7}}}"#,
     )
     .unwrap();
     assert_eq!(
@@ -368,7 +391,7 @@ async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal(
             "ucc-cli",
             "--json",
             "import",
-            meta_bundle.to_str().unwrap(),
+            meta_only_bundle.to_str().unwrap(),
             "--config",
             dst_cfg.to_str().unwrap(),
             "--downgrade-to-v1-0",
@@ -377,10 +400,45 @@ async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal(
         0
     );
 
-    // 4. Local torn tx_journal.json (malformed JSONL, bad checksum, incompatible schema_version) must block downgrade (#49).
+    let make_jsonl_line = |schema_ver: u16,
+                           tx_id: u64,
+                           state: ucc_contracts::WriteState,
+                           override_cksum: Option<u64>| {
+        let entry = ucc_contracts::JournalEntry {
+            op_id: ucc_contracts::OpId(1),
+            resource: ucc_contracts::ResourceKey::new("profile:office"),
+            expected_resource_rev: 0,
+            baseline_value: ucc_contracts::ResourceValue::Text("office".to_string()),
+            target_value: ucc_contracts::ResourceValue::Text("quiet".to_string()),
+            state,
+        };
+        let entry_bytes = serde_json::to_vec(&entry).unwrap();
+        let mut payload = Vec::with_capacity(10 + entry_bytes.len());
+        payload.extend_from_slice(&schema_ver.to_le_bytes());
+        payload.extend_from_slice(&tx_id.to_le_bytes());
+        payload.extend_from_slice(&entry_bytes);
+        let mut cksum: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in payload {
+            cksum ^= u64::from(b);
+            cksum = cksum.wrapping_mul(0x0100_0000_01b3);
+        }
+        serde_json::json!({
+            "schema_version": schema_ver,
+            "tx_id": tx_id,
+            "checksum_fnv64": override_cksum.unwrap_or(cksum),
+            "entry": entry,
+        })
+        .to_string()
+    };
+
+    // 4. Local torn tx_journal.json (unterminated JSONL tail, unresolved NotStarted record,
+    // bad checksum, valid-checksum incompatible schema_version) must block downgrade (#49).
     let journal_path = tmp_dir.join("tx_journal.json");
     std::fs::write(&floor_file, r#"{"revocationFloor":5}"#).unwrap();
-    std::fs::write(&journal_path, "{\"state\":\"in_progress\"}\n").unwrap();
+
+    // 4a. Unterminated JSONL tail (no trailing newline).
+    let clean_line = make_jsonl_line(1, 1, ucc_contracts::WriteState::ConfirmedApplied, None);
+    std::fs::write(&journal_path, &clean_line).unwrap();
     assert_eq!(
         run_cli([
             "ucc-cli",
@@ -395,20 +453,26 @@ async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal(
         1
     );
 
-    // Bad checksum JSONL line must block downgrade.
-    let bad_checksum_line = serde_json::json!({
-        "schema_version": 1,
-        "tx_id": 1,
-        "checksum_fnv64": 0,
-        "entry": {
-            "op_id": 1,
-            "resource": "profile:office",
-            "expected_resource_rev": 0,
-            "baseline_value": {"Text": "office"},
-            "target_value": {"Text": "quiet"},
-            "state": "ConfirmedApplied"
-        }
-    });
+    // 4b. Valid-checksum JSONL record with unresolved NotStarted state.
+    let unresolved_line = make_jsonl_line(1, 1, ucc_contracts::WriteState::NotStarted, None);
+    std::fs::write(&journal_path, format!("{unresolved_line}\n")).unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bundle_path.to_str().unwrap(),
+            "--config",
+            dst_cfg.to_str().unwrap(),
+            "--downgrade-to-v1-0",
+        ])
+        .await,
+        1
+    );
+
+    // 4c. Bad checksum JSONL line must block downgrade.
+    let bad_checksum_line =
+        make_jsonl_line(1, 1, ucc_contracts::WriteState::ConfirmedApplied, Some(0));
     std::fs::write(&journal_path, format!("{bad_checksum_line}\n")).unwrap();
     assert_eq!(
         run_cli([
@@ -424,20 +488,8 @@ async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal(
         1
     );
 
-    // Incompatible schema_version JSONL line must block downgrade.
-    let bad_ver_line = serde_json::json!({
-        "schema_version": 99,
-        "tx_id": 1,
-        "checksum_fnv64": 123,
-        "entry": {
-            "op_id": 1,
-            "resource": "profile:office",
-            "expected_resource_rev": 0,
-            "baseline_value": {"Text": "office"},
-            "target_value": {"Text": "quiet"},
-            "state": "ConfirmedApplied"
-        }
-    });
+    // 4d. Valid-checksum JSONL line with incompatible schema_version=99 must block downgrade.
+    let bad_ver_line = make_jsonl_line(99, 1, ucc_contracts::WriteState::ConfirmedApplied, None);
     std::fs::write(&journal_path, format!("{bad_ver_line}\n")).unwrap();
     assert_eq!(
         run_cli([
@@ -453,31 +505,7 @@ async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal(
         1
     );
 
-    // Clean resolved JSONL journal (valid FNV-1a checksum + ConfirmedApplied) must allow downgrade.
-    let entry = ucc_contracts::JournalEntry {
-        op_id: ucc_contracts::OpId(1),
-        resource: ucc_contracts::ResourceKey::new("profile:office"),
-        expected_resource_rev: 0,
-        baseline_value: ucc_contracts::ResourceValue::Text("office".to_string()),
-        target_value: ucc_contracts::ResourceValue::Text("quiet".to_string()),
-        state: ucc_contracts::WriteState::ConfirmedApplied,
-    };
-    let entry_bytes = serde_json::to_vec(&entry).unwrap();
-    let mut payload = Vec::with_capacity(10 + entry_bytes.len());
-    payload.extend_from_slice(&1u16.to_le_bytes());
-    payload.extend_from_slice(&1u64.to_le_bytes());
-    payload.extend_from_slice(&entry_bytes);
-    let mut cksum: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in payload {
-        cksum ^= u64::from(b);
-        cksum = cksum.wrapping_mul(0x0100_0000_01b3);
-    }
-    let clean_line = serde_json::json!({
-        "schema_version": 1,
-        "tx_id": 1,
-        "checksum_fnv64": cksum,
-        "entry": entry,
-    });
+    // 4e. Clean resolved JSONL journal (valid FNV-1a checksum + ConfirmedApplied + trailing newline) must allow downgrade.
     std::fs::write(&journal_path, format!("{clean_line}\n")).unwrap();
     assert_eq!(
         run_cli([

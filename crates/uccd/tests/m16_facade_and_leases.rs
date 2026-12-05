@@ -231,8 +231,11 @@ fn m16_facade_delegates_four_additive_methods_and_revokes_session_bound_leases_o
     );
     let priv_resp: ExecuteActionResponseDto = serde_json::from_str(&priv_raw).unwrap();
     assert!(
-        matches!(priv_resp.outcome, ActionOutcome::Rejected(_)),
-        "ManageHardware command with Control privilege must be rejected"
+        matches!(
+            priv_resp.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ucc_contracts::ActionErrorCode::AuthDenied
+        ),
+        "ManageHardware command with Control privilege must be rejected with AuthDenied: {priv_resp:?}"
     );
 }
 
@@ -370,7 +373,7 @@ fn m16_facade_suspend_resume_shutdown_and_peer_temp_profile_restore() {
 
     // Defense-in-depth privilege check inside UccdFacade::execute_action_json.
     let disable_wc = ActionRequest {
-        id: ActionId::new("core.cooler.enable"),
+        id: ActionId::new("core.cooling.enable_wc"),
         schema_version: CONTRACT_VERSION,
         idempotency_key: None,
         expected_revision: None,
@@ -386,7 +389,13 @@ fn m16_facade_suspend_resume_shutdown_and_peer_temp_profile_restore() {
         false,
     ))
     .unwrap();
-    assert!(matches!(denied.outcome, ActionOutcome::Rejected(_)));
+    assert!(
+        matches!(
+            denied.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ucc_contracts::ActionErrorCode::AuthDenied
+        ),
+        "EnableWaterCooler(false) with Control must fail with AuthDenied: {denied:?}"
+    );
 
     // Lifecycle transitions: suspend -> resume -> begin_shutdown.
     backend.on_system_suspend();
@@ -410,6 +419,13 @@ fn m16_facade_suspend_resume_shutdown_and_peer_temp_profile_restore() {
 
     // begin_shutdown() rejects late M16 actions without prematurely publishing Stopped.
     backend.begin_shutdown();
+    let diag_draining: GetDiagnosticsResponseDto =
+        serde_json::from_str(&backend.get_diagnostics_json()).unwrap();
+    assert_ne!(
+        diag_draining.lifecycle,
+        LifecycleState::Stopped,
+        "begin_shutdown() must not prematurely publish Stopped"
+    );
     let late_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
         &serde_json::to_string(&req_a).unwrap(),
         ":1.20",
@@ -833,13 +849,16 @@ fn issue_63_paired_charge_thresholds_rollback_on_second_write_failure() {
         &req,
         ":1.63",
         Some(1000),
-        PrivilegeLevel::Control,
+        PrivilegeLevel::ManageHardware,
         false,
     ))
     .unwrap();
     assert!(
-        matches!(resp.outcome, ActionOutcome::Rejected(_)),
-        "failed end write must reject paired SetChargeThresholds: {resp:?}"
+        matches!(
+            resp.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ucc_contracts::ActionErrorCode::HardwareUnavailable
+        ),
+        "failed end write must reach hardware and reject with HardwareUnavailable (not AuthDenied): {resp:?}"
     );
     assert_eq!(
         sysfs.read(&start_path).unwrap().trim(),
@@ -984,6 +1003,7 @@ fn issue_56_55_52_58_65_50_production_regressions() {
             false,
         )
         .unwrap();
+    let journal_before_expired = mock.journal().len();
     let expired_dto = backend
         .facade()
         .execute_envelope_with_deadline(env, Some(10_000_000_000));
@@ -991,6 +1011,11 @@ fn issue_56_55_52_58_65_50_production_regressions() {
         expired_dto.outcome,
         ActionOutcome::CancelledBeforeExecution
     ));
+    assert_eq!(
+        mock.journal().len(),
+        journal_before_expired,
+        "expired deadline must not dispatch any hardware writes"
+    );
 
     // #55 assertion: temporary profile TTL expiry restores base profile in StateStore.
     let temp_req = serde_json::to_string(&ActionRequest {
@@ -1255,20 +1280,32 @@ fn issue_65_same_edid_different_live_gpu_modes_and_issue_58_reverse_merge() {
     assert_eq!(lb["lid_logo"]["enabled"], true);
     assert_eq!(lb["lid_logo"]["brightness"], 75);
     assert_eq!(lb["lid_logo"]["color"], serde_json::json!([1, 2, 3]));
-    let persisted = std::fs::read_to_string(tmp.path().join("settings.json")).unwrap();
-    assert!(persisted.contains("lid_logo"));
-    assert!(persisted.contains("silent_mode"));
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted["lightbar"]["managed"], true);
+    assert_eq!(persisted["lightbar"]["silent_mode"], true);
+    assert_eq!(persisted["lightbar"]["lid_logo"]["enabled"], true);
+    assert_eq!(persisted["lightbar"]["lid_logo"]["brightness"], 75);
+    assert_eq!(
+        persisted["lightbar"]["lid_logo"]["color"],
+        serde_json::json!([1, 2, 3])
+    );
 }
 
 #[test]
 fn issue_64_p0_triad_running_dedup_and_handoff_idempotency() {
+    use ucc_hardware::PlatformWrite;
+
     let tmp = tempfile::tempdir().unwrap();
     let mut caps = PlatformCapabilities {
         backend: ucc_hardware::PlatformBackendKind::Uwcc,
         ..Default::default()
     };
     caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
-    let mock = Arc::new(MockPlatformBackend::new(caps));
+    caps.device.fan_control = true;
+    caps.device.water_cooler_supported = true;
+    let mock = Arc::new(MockPlatformBackend::new(caps.clone()));
     let backend = make_test_backend_with_sysfs(
         tmp.path(),
         Arc::clone(&mock),
@@ -1276,22 +1313,76 @@ fn issue_64_p0_triad_running_dedup_and_handoff_idempotency() {
         Arc::new(MockClock::new()),
     );
 
-    // Running deduplication: repeated mark_running(false) is safe and keeps lifecycle Running.
+    // Running deduplication: repeated mark_running(false) does NOT bump published_revision.
     backend.facade().mark_running(false);
+    let rev_after_first = backend.facade().state_store().snapshot().published_revision;
     backend.facade().mark_running(false);
+    assert_eq!(
+        backend.facade().state_store().snapshot().published_revision,
+        rev_after_first,
+        "duplicate mark_running(false) must be deduplicated without bumping revision"
+    );
     assert!(backend.facade().allows_mutation());
 
-    // P0-1: PrepareForSleep + Resume round-trip.
+    // P0-1: PrepareForSleep + Resume round-trip succeeds and restores Running.
     backend.on_system_suspend();
     assert!(!backend.facade().allows_mutation());
     backend.on_system_resume();
     assert!(backend.facade().allows_mutation());
 
-    // P0-2: emergency_ec_handoff is idempotent (second call is a clean no-op).
+    // P0-2: emergency_ec_handoff writes full P0 triad once; second call performs 0 hardware writes.
+    let before_handoff = mock.journal().len();
     backend.emergency_ec_handoff();
+    let after_first_handoff = mock.journal();
+    let handoff_writes = &after_first_handoff[before_handoff..];
+    assert!(
+        handoff_writes
+            .iter()
+            .any(|w| matches!(w, PlatformWrite::SetModeEnable(false))),
+        "emergency_ec_handoff must write SetModeEnable(false): {handoff_writes:?}"
+    );
+    assert!(
+        handoff_writes
+            .iter()
+            .any(|w| matches!(w, PlatformWrite::SetFansAuto)),
+        "emergency_ec_handoff must write SetFansAuto: {handoff_writes:?}"
+    );
+    assert!(
+        handoff_writes
+            .iter()
+            .any(|w| matches!(w, PlatformWrite::SetPwup { enable: false, .. })),
+        "emergency_ec_handoff must write SetPwup(false): {handoff_writes:?}"
+    );
+    let len_after_first = after_first_handoff.len();
     backend.emergency_ec_handoff();
+    assert_eq!(
+        mock.journal().len(),
+        len_after_first,
+        "second emergency_ec_handoff must be an idempotent no-op"
+    );
 
-    // P0-3: on_shutdown transitions lifecycle cleanly and fences mutations.
-    backend.shutdown();
-    assert!(!backend.facade().allows_mutation());
+    // P0-3: shutdown() on a fresh Running backend executes P0 triad and fences mutations.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let mock2 = Arc::new(MockPlatformBackend::new(caps));
+    let backend2 = make_test_backend_with_sysfs(
+        tmp2.path(),
+        Arc::clone(&mock2),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    backend2.facade().mark_running(false);
+    assert!(backend2.facade().allows_mutation());
+    let before_sd = mock2.journal().len();
+    backend2.shutdown();
+    assert!(!backend2.facade().allows_mutation());
+    let sd_writes = &mock2.journal()[before_sd..];
+    assert!(sd_writes
+        .iter()
+        .any(|w| matches!(w, PlatformWrite::SetModeEnable(false))));
+    assert!(sd_writes
+        .iter()
+        .any(|w| matches!(w, PlatformWrite::SetFansAuto)));
+    assert!(sd_writes
+        .iter()
+        .any(|w| matches!(w, PlatformWrite::SetPwup { enable: false, .. })));
 }
