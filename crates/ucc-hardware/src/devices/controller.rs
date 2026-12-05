@@ -421,7 +421,7 @@ impl PowerDeviceController {
                 let mut any_invoked = false;
                 let mut all_applied = true;
                 for (bdf, should_wake, is_awake) in &nvidia_pm_targets {
-                    if *should_wake || *is_awake {
+                    if *is_awake {
                         any_invoked = true;
                         let pm_val = if *should_wake { "1" } else { "0" };
                         let ok = self.run_command("nvidia-smi", &["-i", bdf, "-pm", pm_val]);

@@ -520,6 +520,7 @@ struct LightbarHidState {
     cached_dev: Option<Option<HidDeviceInfo>>,
     cached_brightness: Option<u32>,
     lightbar_7001_powered: bool,
+    cached_7001_zone2_colors: Option<[RgbColor; LIGHTBAR_FRONT_ZONES]>,
     lid_logo_active: bool,
     cached_ite7000_zones: Option<Ite7000ZoneMask>,
     last_ec_lightbar_power: Option<bool>,
@@ -565,6 +566,7 @@ impl HidDeviceCacheState for LightbarHidState {
         self.cached_dev = None;
         self.last_ec_lightbar_power = None;
         self.lightbar_7001_powered = false;
+        self.cached_7001_zone2_colors = None;
         self.cached_ite7000_zones = None;
     }
 }
@@ -1004,6 +1006,7 @@ impl UniwillHidTransport {
                 }
                 state.lid_logo_active = true;
             } else {
+                let was_z2_powered = state.lightbar_7001_powered;
                 let reset = [0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00];
                 let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                 let clear_z3 = [0x08, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -1012,7 +1015,7 @@ impl UniwillHidTransport {
                 self.hid.send_feature_report(&dev.path, &stop_fx)?;
                 self.hid.send_feature_report(&dev.path, &clear_z3)?;
                 self.hid.send_feature_report(&dev.path, &pwr_off)?;
-                // `0x08 0x05` extinguishes Zone 2 as a side effect; force Zone 2 power_on next write.
+                // `0x08 0x05` extinguishes Zone 2 as a side effect.
                 state.lightbar_7001_powered = false;
                 if let Some(ref hook) = self.ec_lid_logo_hook {
                     hook(false, RgbColor::BLACK, 0)?;
@@ -1020,6 +1023,25 @@ impl UniwillHidTransport {
                 state.lid_logo_active = false;
                 if state.cached_brightness == Some(0) {
                     self.set_lightbar_ec_power_locked(state, false)?;
+                } else if was_z2_powered {
+                    if let Some(z2_colors) = state.cached_7001_zone2_colors {
+                        if z2_colors.iter().any(|&c| c != RgbColor::BLACK) {
+                            let lb_level = state
+                                .cached_brightness
+                                .map(Self::scale_lightbar_7001_brightness)
+                                .unwrap_or(100);
+                            if lb_level > 0 {
+                                self.ensure_7001_zone2_power_on(state, dev)?;
+                                for (idx, c) in z2_colors.iter().enumerate() {
+                                    let slot = (idx + 1) as u8;
+                                    let pkt = [0x14, 0x02, slot, c.r, c.g, c.b, 0x00, 0x00];
+                                    self.hid.send_feature_report(&dev.path, &pkt)?;
+                                }
+                                let apply = [0x08, 0x22, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
+                                self.hid.send_feature_report(&dev.path, &apply)?;
+                            }
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1056,6 +1078,13 @@ impl UniwillHidTransport {
                     let apply = [0x08, 0x22, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
                     self.hid.send_feature_report(&dev.path, &apply)?;
                 }
+                let mut cached = state
+                    .cached_7001_zone2_colors
+                    .unwrap_or([RgbColor::BLACK; LIGHTBAR_FRONT_ZONES]);
+                for (dst, &src) in cached.iter_mut().zip(zone_colors.iter()) {
+                    *dst = src;
+                }
+                state.cached_7001_zone2_colors = Some(cached);
                 return Ok(());
             }
 
@@ -1295,6 +1324,7 @@ impl LightingTransport for UniwillHidTransport {
                     self.hid.send_feature_report(&dev.path, &clear_z2)?;
                     self.hid.send_feature_report(&dev.path, &pwr_off)?;
                     state.lightbar_7001_powered = false;
+                    state.cached_7001_zone2_colors = None;
                     if !state.lid_logo_active {
                         self.set_lightbar_ec_power_locked(state, false)?;
                     }
@@ -1353,6 +1383,7 @@ impl LightingTransport for UniwillHidTransport {
                     let apply = [0x08, 0x22, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
                     self.hid.send_feature_report(&dev.path, &apply)?;
                 }
+                state.cached_7001_zone2_colors = Some([rgb; LIGHTBAR_FRONT_ZONES]);
             } else {
                 let (front_zones, front_len) = self.ite7000_mask_once(state, dev).front_zones();
                 for &zone in &front_zones[..front_len] {

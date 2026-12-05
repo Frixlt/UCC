@@ -274,6 +274,13 @@ pub trait Sysfs: Send + Sync {
 
     /// Read directory entries.
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error>;
+
+    /// Returns `true` only when this implementation accesses the live host `/sys` and `/proc`
+    /// filesystems directly (e.g. [`RealSysfs`]), allowing `TuxedoIoBackend::new` to fall back
+    /// to `SysfsRoot::production()` without breaking mock/sandboxed `Sysfs` isolation.
+    fn is_host_sysfs(&self) -> bool {
+        false
+    }
 }
 
 /// A recorded write operation into a sysfs attribute.
@@ -410,6 +417,10 @@ fn with_sysfs_root<T>(
 }
 
 impl Sysfs for RealSysfs {
+    fn is_host_sysfs(&self) -> bool {
+        true
+    }
+
     fn read(&self, path: &Path) -> Result<String, std::io::Error> {
         with_sysfs_root(path, |root, target| {
             root.read_string(target).map_err(std::io::Error::from)

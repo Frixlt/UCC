@@ -533,10 +533,10 @@ struct UccProfileWire {
     selected_keyboard_profile: Option<String>,
     #[serde(default)]
     charging: Option<ChargingPolicy>,
-    #[serde(default)]
-    charging_profile: Option<String>,
-    #[serde(default)]
-    charging_priority: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_opt_string")]
+    charging_profile: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt_string")]
+    charging_priority: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_present_opt_charge_type")]
     charge_type: Option<Option<ChargeType>>,
     #[serde(default, deserialize_with = "deserialize_present_opt_threshold")]
@@ -598,6 +598,15 @@ struct UccProfileWireRef<'a> {
     extra: &'a std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+fn deserialize_present_opt_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 fn deserialize_present_opt_charge_type<'de, D>(
     deserializer: D,
 ) -> Result<Option<Option<ChargeType>>, D::Error>
@@ -623,11 +632,11 @@ impl<'de> Deserialize<'de> for UccProfile {
     {
         let wire = UccProfileWire::deserialize(deserializer)?;
         let mut charging = wire.charging.unwrap_or_default();
-        if wire.charging_profile.is_some() {
-            charging.charging_profile = wire.charging_profile;
+        if let Some(cp) = wire.charging_profile {
+            charging.charging_profile = cp;
         }
-        if wire.charging_priority.is_some() {
-            charging.charging_priority = wire.charging_priority;
+        if let Some(cp) = wire.charging_priority {
+            charging.charging_priority = cp;
         }
         if let Some(ct) = wire.charge_type {
             charging.charge_type = ct;

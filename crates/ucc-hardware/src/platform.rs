@@ -530,18 +530,24 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
         owned_sysfs: Option<std::sync::Arc<dyn Sysfs>>,
     ) -> Self {
         let (device, tdp_channels) = detect_device_capabilities_with_tdp(&hw, dmi, sysfs);
-        let production_sysfs = None;
-        let (platform_profile_path, initial_perf_profile) = if owned_sysfs.is_some() {
-            match detect_readable_platform_profile(device.device_id, sysfs) {
-                Some((path, raw)) => (
-                    Some(path),
-                    map_platform_profile_str_to_code(device.vendor, &raw),
-                ),
-                None => (None, None),
-            }
+        let allow_host_fallback = owned_sysfs.is_none() && sysfs.is_some_and(|s| s.is_host_sysfs());
+        let production_sysfs = if allow_host_fallback {
+            Some(crate::sysfs::SysfsRoot::production())
         } else {
-            (None, None)
+            None
         };
+        let (platform_profile_path, initial_perf_profile) =
+            if owned_sysfs.is_some() || allow_host_fallback {
+                match detect_readable_platform_profile(device.device_id, sysfs) {
+                    Some((path, raw)) => (
+                        Some(path),
+                        map_platform_profile_str_to_code(device.vendor, &raw),
+                    ),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
         let backend = if device.vendor == DeviceVendor::Unsupported {
             PlatformBackendKind::Unsupported
         } else {
