@@ -431,22 +431,32 @@ fn parse_hil_snapshot(path: &Path, repo_root: &Path) -> Result<HilSnapshot, Stri
         read_regular_file_bounded(&canonical_snap, MAX_HIL_SNAPSHOT_BYTES, "hil-snapshot")?;
     let text =
         String::from_utf8(raw_bytes).map_err(|_| "hil-snapshot is not valid UTF-8".to_string())?;
+    parse_hil_snapshot_text(&text)
+}
 
-    let root = StrictJsonParser::new(&text).parse_root()?;
+fn parse_hil_snapshot_text(text: &str) -> Result<HilSnapshot, String> {
+    let root = StrictJsonParser::new(text).parse_root()?;
     let JsonVal::Obj(root_obj) = root else {
         return Err("hil-snapshot root must be a JSON object".into());
     };
 
-    let dmi_board = match root_obj.get("board_name") {
-        Some(JsonVal::Str(s)) => sanitize_report_metadata_field("board_name", s)?,
-        None => String::new(),
-        Some(_) => return Err("hil-snapshot 'board_name' must be a JSON string".into()),
+    let dmi_obj = match root_obj.get("dmi") {
+        Some(JsonVal::Obj(obj)) => Some(obj),
+        None => None,
+        Some(_) => return Err("hil-snapshot 'dmi' must be a JSON object".into()),
     };
-    let dmi_bios = match root_obj.get("bios_version") {
-        Some(JsonVal::Str(s)) => sanitize_report_metadata_field("bios_version", s)?,
-        None => String::new(),
-        Some(_) => return Err("hil-snapshot 'bios_version' must be a JSON string".into()),
+    let read_metadata = |field: &str| -> Result<String, String> {
+        let val = root_obj
+            .get(field)
+            .or_else(|| dmi_obj.and_then(|dmi| dmi.get(field)));
+        match val {
+            Some(JsonVal::Str(s)) => sanitize_report_metadata_field(field, s),
+            None => Ok(String::new()),
+            Some(_) => Err(format!("hil-snapshot '{field}' must be a JSON string")),
+        }
     };
+    let dmi_board = read_metadata("board_name")?;
+    let dmi_bios = read_metadata("bios_version")?;
 
     let Some(JsonVal::Obj(regs_obj)) = root_obj.get("ec_registers") else {
         return Err("hil-snapshot missing 'ec_registers' JSON object".into());
@@ -857,4 +867,54 @@ fn run() -> Result<bool, String> {
     }
 
     Ok(overall_ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hil_snapshot_text;
+
+    #[test]
+    fn parse_hil_snapshot_reads_nested_dmi_metadata() -> Result<(), String> {
+        let raw = r#"{
+            "schema_version": 1,
+            "dmi": {
+                "board_name": "YAOSHI Series-X6AR55xY",
+                "bios_version": "N.1.33MRO62"
+            },
+            "ec_registers": {
+                "0x0450": 113
+            }
+        }"#;
+        let snap = parse_hil_snapshot_text(raw)?;
+        assert_eq!(snap.dmi_board, "YAOSHI Series-X6AR55xY");
+        assert_eq!(snap.dmi_bios, "N.1.33MRO62");
+        assert_eq!(snap.ec_regs.get(&0x0450), Some(&113));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_hil_snapshot_reads_top_level_metadata() -> Result<(), String> {
+        let raw = r#"{
+            "board_name": "TopBoard",
+            "bios_version": "V1.0",
+            "ec_registers": {
+                "0x0450": 113
+            }
+        }"#;
+        let snap = parse_hil_snapshot_text(raw)?;
+        assert_eq!(snap.dmi_board, "TopBoard");
+        assert_eq!(snap.dmi_bios, "V1.0");
+        Ok(())
+    }
+
+    #[test]
+    fn parse_hil_snapshot_rejects_non_object_dmi() {
+        let raw = r#"{
+            "dmi": "bad",
+            "ec_registers": {
+                "0x0450": 113
+            }
+        }"#;
+        assert!(parse_hil_snapshot_text(raw).is_err());
+    }
 }
