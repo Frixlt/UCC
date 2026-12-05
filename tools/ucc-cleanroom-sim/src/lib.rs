@@ -21,6 +21,7 @@ pub mod fw_manifest;
 pub mod it5571;
 pub mod tier0_ec;
 pub mod tier1_ec;
+pub mod tier2_it5571;
 
 pub use acpi_bridge::{AcpiError, EcBridgeBackend, Inou0000AcpiBridge, WmiEvent};
 pub use fw_manifest::{LocalFwManifest, ManifestError};
@@ -34,3 +35,4 @@ pub use tier0_ec::{
     EC_FAN_DUTY_MAX_RAW,
 };
 pub use tier1_ec::{apply_rmw, ec_bits, ec_reg, host_register_masks, Tier1EcModel};
+pub use tier2_it5571::{It5571BoardConfig, Tier2Error, Tier2It5571Vm, Tier2StepOutcome};
