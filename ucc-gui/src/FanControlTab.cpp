@@ -1056,7 +1056,7 @@ void FanControlTab::updateColorButtonState()
   bool isStaticMode = ( currentMode == RGBState::Static );
   bool isLEDEnabled = m_ledOnOffCheckBox ? m_ledOnOffCheckBox->isChecked() : false;
 
-  m_colorPickerButton->setEnabled( daemonAvailable && !m_wcLedBusy && isStaticMode && isLEDEnabled && !readOnlyPreview );
+  m_colorPickerButton->setEnabled( daemonAvailable && m_isWcConnected && !m_wcLedBusy && isStaticMode && isLEDEnabled && !readOnlyPreview );
 }
 
 } // namespace ucc

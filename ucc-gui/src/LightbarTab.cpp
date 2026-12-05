@@ -150,6 +150,11 @@ void LightbarTab::applyStatusObject(const QJsonObject &status) {
 }
 void LightbarTab::reload() {
   if(m_saving) return;
+  if(!m_client || !m_client->isConnected()) {
+    setControlsEnabled(false);
+    setStatusText(QStringLiteral("Lightbar status unavailable"));
+    return;
+  }
   const auto gen=++m_generation;
   readUccdBatch(this,{QStringLiteral("GetLightbarSettingsJSON"),QStringLiteral("GetLightbarStatusJSON")},
     [this,gen](const QVariantMap &values) {
@@ -364,6 +369,11 @@ void LogoTab::applyStatusObject(const QJsonObject &status) {
 
 void LogoTab::reload() {
   if(m_saving) return;
+  if(!m_client || !m_client->isConnected()) {
+    setControlsEnabled(false);
+    setStatusText(QStringLiteral("Lid logo status unavailable"));
+    return;
+  }
   const auto gen=++m_generation;
   readUccdBatch(this,{QStringLiteral("GetLightbarSettingsJSON"),QStringLiteral("GetLightbarStatusJSON")},
     [this,gen](const QVariantMap &values) {

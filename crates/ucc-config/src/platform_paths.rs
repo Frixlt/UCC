@@ -48,7 +48,7 @@ where
             let abs_env = |key: &str| {
                 get_env(key)
                     .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty() && v.starts_with('/'))
+                    .filter(|v| v.starts_with('/'))
             };
             let system_config_dir = PathBuf::from("/etc/ucc");
             let user_config_dir = abs_env("XDG_CONFIG_HOME")
@@ -137,5 +137,28 @@ mod tests {
             .sleep_state_file
             .to_string_lossy()
             .contains("sleep-state.json"));
+    }
+
+    #[test]
+    fn unix_ignores_relative_and_windows_style_env_paths() {
+        let fallback_home = resolve_platform_paths(PathPlatform::Unix, |k| match k {
+            "XDG_CONFIG_HOME" => Some("relative/xdg".to_string()),
+            "HOME" => Some("  /home/alice  ".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            fallback_home.user_config_dir,
+            PathBuf::from("/home/alice/.config/ucc")
+        );
+
+        let fallback_default = resolve_platform_paths(PathPlatform::Unix, |k| match k {
+            "XDG_CONFIG_HOME" => Some(r"C:\Users\Alice\AppData\Roaming".to_string()),
+            "HOME" => Some("relative/home".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            fallback_default.user_config_dir,
+            PathBuf::from("/var/lib/ucc/user-config")
+        );
     }
 }

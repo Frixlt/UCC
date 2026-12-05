@@ -477,6 +477,12 @@ void PowerDevicesTab::showStatus(const QString &json) {
   if(status.isEmpty()) {
     const QString emptyText=QStringLiteral("No application results yet");
     if(m_status->text()!=emptyText) m_status->setText(emptyText);
+    for(auto it=m_rowByPath.constBegin();it!=m_rowByPath.constEnd();++it) {
+      if(auto *item=m_devices->item(it.value(),4)) {
+        if(item->text()!=QStringLiteral("—")) item->setText(QStringLiteral("—"));
+        if(item->toolTip()!=it.key()) item->setToolTip(it.key());
+      }
+    }
     return;
   }
   QString statusText=status[QStringLiteral("enabled")].toBool()
