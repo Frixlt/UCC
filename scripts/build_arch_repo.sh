@@ -378,7 +378,7 @@ verify_expected_packages() {
         exit 1
       fi
       if command -v bsdtar >/dev/null 2>&1; then
-        pkginfo="$(bsdtar -xOf "$pkg" .PKGINFO)"
+        pkginfo="$(bsdtar -q -xOf "$pkg" .PKGINFO)"
       else
         pkginfo="$(tar --use-compress-program=zstd -xOf "$pkg" .PKGINFO)"
       fi

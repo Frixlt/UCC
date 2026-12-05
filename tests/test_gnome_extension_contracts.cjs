@@ -26,7 +26,11 @@ function resolveRepoRoot() {
 
 const REPO_ROOT = resolveRepoRoot();
 
+let cachedIndicator = null;
 function loadExtensionIndicator() {
+    if (cachedIndicator) {
+        return cachedIndicator;
+    }
     const source = fs.readFileSync(path.join(REPO_ROOT, 'ucc-gnome/extension.js'), 'utf8')
         .replace(/^import .*;\n/gm, '')
         .replace('export default class', 'class');
@@ -38,10 +42,15 @@ function loadExtensionIndicator() {
         console: { log() {}, warn() {}, error: (...args) => { throw args.find(a => a instanceof Error) ?? new Error(args.join(' ')); } },
     });
     vm.runInContext(source + '\nglobalThis.Indicator = UccIndicator;', context);
-    return context.Indicator;
+    cachedIndicator = context.Indicator;
+    return cachedIndicator;
 }
 
+let cachedUccdClient = null;
 function loadUccdClient() {
+    if (cachedUccdClient) {
+        return cachedUccdClient;
+    }
     const source = fs.readFileSync(path.join(REPO_ROOT, 'ucc-gnome/uccdClient.js'), 'utf8')
         .replace(/^import .*;\n/gm, '')
         .replace('export class UccdClient', 'class UccdClient');
@@ -63,7 +72,8 @@ function loadUccdClient() {
         },
     });
     vm.runInContext(source + '\nglobalThis.UccdClient = UccdClient;', context);
-    return context.UccdClient;
+    cachedUccdClient = context.UccdClient;
+    return cachedUccdClient;
 }
 
 function makeIndicator(Indicator, client) {

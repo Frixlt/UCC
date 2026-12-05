@@ -13,8 +13,9 @@ const xml = `<node><interface name="com.uniwill.uccd">
   <method name="SetWaterCoolerFanSpeed"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
 </interface></node>`;
 function check(value, message) { if (!value) throw new Error(message); }
+let replyDelayMs = 300;
 function later(fn) {
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => { fn(); return GLib.SOURCE_REMOVE; });
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, replyDelayMs, () => { fn(); return GLib.SOURCE_REMOVE; });
 }
 let gpuReads = 0;
 let fanWrites = [];
@@ -52,6 +53,7 @@ async function run() {
     check(write?.then, 'Sending a command must return a promise without blocking');
     check(await write, 'Command must finish successfully');
     check(beats - before >= 10, 'Event loop must keep running during a slow command');
+    replyDelayMs = 30;
     const metrics = await Promise.all([client.getGpuTemperature(), client.getGpuFrequency(), client.getGpuPower()]);
     check(metrics[0] === 52 && metrics[1] === 1200 && metrics[2] === 45, 'GPU fields must use the same source reply');
     check(gpuReads === 1, 'One refresh must share the in-flight GPU read');

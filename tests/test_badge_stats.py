@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
 import sys
@@ -14,6 +15,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import badge_stats  # noqa: E402
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_live_scan_repo() -> tuple[int, str, dict]:
+    with tempfile.TemporaryDirectory() as tmp:
+        out_path = Path(tmp) / "repo.json"
+        rc = badge_stats.main(
+            ["scan-repo", "--repo-root", str(REPO_ROOT), "--out", str(out_path)]
+        )
+        raw = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
+        parsed = json.loads(raw) if raw else {}
+        return rc, raw, parsed
 
 
 class RustLogParserTests(unittest.TestCase):
@@ -120,16 +133,19 @@ class DbusAndSpdxTests(unittest.TestCase):
         self.assertEqual(stats.signals, 1)
 
     def test_live_repo_dbus_and_spdx(self) -> None:
-        interface_text = (REPO_ROOT / "crates/ucc-dbus/src/interface.rs").read_text(encoding="utf-8")
-        dbus = badge_stats.parse_dbus_interface(interface_text)
-        self.assertGreaterEqual(dbus.methods, 130)
-        self.assertGreaterEqual(dbus.signals, 7)
-
         if (REPO_ROOT / ".git").exists():
-            spdx = badge_stats.scan_spdx_coverage(REPO_ROOT, require_full=True)
-            self.assertGreater(spdx.total, 300)
-            self.assertEqual(spdx.covered, spdx.total)
-            self.assertEqual(spdx.formatted_percent, "100%")
+            rc, _raw, data = _cached_live_scan_repo()
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(data["dbus"]["methods"], 130)
+            self.assertGreaterEqual(data["dbus"]["signals"], 7)
+            self.assertGreater(data["spdx"]["total"], 300)
+            self.assertEqual(data["spdx"]["covered"], data["spdx"]["total"])
+            self.assertEqual(data["spdx"]["formatted_percent"], "100%")
+        else:
+            interface_text = (REPO_ROOT / "crates/ucc-dbus/src/interface.rs").read_text(encoding="utf-8")
+            dbus = badge_stats.parse_dbus_interface(interface_text)
+            self.assertGreaterEqual(dbus.methods, 130)
+            self.assertGreaterEqual(dbus.signals, 7)
 
 
 class BadgeGenerationAndFreshnessTests(unittest.TestCase):
@@ -247,12 +263,9 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 0,
             )
             if (REPO_ROOT / ".git").exists():
-                self.assertEqual(
-                    badge_stats.main(
-                        ["scan-repo", "--repo-root", str(REPO_ROOT), "--out", str(repo_json)]
-                    ),
-                    0,
-                )
+                rc, raw_repo, _parsed = _cached_live_scan_repo()
+                self.assertEqual(rc, 0)
+                repo_json.write_text(raw_repo, encoding="utf-8")
             else:
                 repo_json.write_text(
                     json.dumps(

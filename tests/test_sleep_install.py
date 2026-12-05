@@ -26,60 +26,58 @@ class SleepInstallTest(unittest.TestCase):
         link.parent.mkdir(parents=True, exist_ok=True)
         link.symlink_to(target)
 
-    def enabled(self):
+    def _run_sleep_sequence(self, *, check_enabled=True, migrate=False):
         # No system manager calls: all commands use the temporary --root tree.
-        script = '''
-source "$1"
-systemctl() { command systemctl --root "$UCC_SLEEP_TEST_ROOT" "$@"; }
-ucc_sleep_hook_enabled "$UCC_SLEEP_TEST_ROOT"
-'''
-        result = subprocess.run(['bash', '-c', script, 'test', str(SOURCE / 'ucc.install')],
-                                env={**os.environ, 'UCC_SLEEP_TEST_ROOT': str(self.root)},
-                                capture_output=True, text=True)
-        self.assertIn(result.returncode, (0, 1), result.stderr)
-        return result.returncode == 0
-
-    def hook_state(self):
-        script = '''
-source "$1"
-systemctl() { command systemctl --root "$UCC_SLEEP_TEST_ROOT" "$@"; }
-ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT"
-'''
-        result = subprocess.run(['bash', '-c', script, 'test', str(SOURCE / 'ucc.install')],
-                                env={**os.environ, 'UCC_SLEEP_TEST_ROOT': str(self.root)},
-                                capture_output=True, text=True, check=True)
-        return result.stdout.strip()
-
-    def migrate_hook(self):
-        script = '''
-source "$1"
-systemctl() { command systemctl --root "$UCC_SLEEP_TEST_ROOT" "$@"; }
-ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"
-'''
-        subprocess.run(['bash', '-c', script, 'test', str(SOURCE / 'ucc.install')],
-                       env={**os.environ, 'UCC_SLEEP_TEST_ROOT': str(self.root)},
-                       check=True)
+        lines = [
+            'set -e',
+            'source "$1"',
+            'systemctl() { command systemctl --root "$UCC_SLEEP_TEST_ROOT" "$@"; }',
+        ]
+        if check_enabled:
+            lines.append(
+                'rc=0; ucc_sleep_hook_enabled "$UCC_SLEEP_TEST_ROOT" || rc=$?; '
+                'if [[ "$rc" -ne 0 && "$rc" -ne 1 ]]; then exit "$rc"; fi; '
+                'printf "ENABLED=%s\n" "$rc"'
+            )
+        lines.append('printf "BEFORE=%s\n" "$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT")"')
+        if migrate:
+            lines.append('ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"')
+            lines.append('printf "AFTER=%s\n" "$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT")"')
+        result = subprocess.run(
+            ['bash', '-c', '\n'.join(lines), 'test', str(SOURCE / 'ucc.install')],
+            env={**os.environ, 'UCC_SLEEP_TEST_ROOT': str(self.root)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out = {}
+        for line in result.stdout.splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                out[k] = v.strip()
+        return out
 
     def test_disabled_stays_disabled_despite_compatibility_alias(self):
-        self.assertFalse(self.enabled())
-        self.assertEqual(self.hook_state(), 'disabled')
+        res = self._run_sleep_sequence(check_enabled=True, migrate=False)
+        self.assertEqual(res['ENABLED'], '1')
+        self.assertEqual(res['BEFORE'], 'disabled')
 
     def test_existing_canonical_hook_is_migrated(self):
         self.unit_link('etc/systemd/system/suspend.target.wants/uccd-sleep.service',
                        '/usr/lib/systemd/system/uccd-sleep.service')
-        self.assertTrue(self.enabled())
-        self.assertEqual(self.hook_state(), 'enabled')
-        self.migrate_hook()
-        self.assertEqual(self.hook_state(), 'enabled')
+        res = self._run_sleep_sequence(check_enabled=True, migrate=True)
+        self.assertEqual(res['ENABLED'], '0')
+        self.assertEqual(res['BEFORE'], 'enabled')
+        self.assertEqual(res['AFTER'], 'enabled')
         self.assertTrue((self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
 
     def test_legacy_pre_sleep_only_is_migrated(self):
         self.unit_link('etc/systemd/system/hibernate.target.wants/uccd-pre-sleep.service',
                        '/usr/lib/systemd/system/uccd-pre-sleep.service')
-        self.assertTrue(self.enabled())
-        self.assertEqual(self.hook_state(), 'enabled')
-        self.migrate_hook()
-        self.assertEqual(self.hook_state(), 'enabled')
+        res = self._run_sleep_sequence(check_enabled=True, migrate=True)
+        self.assertEqual(res['ENABLED'], '0')
+        self.assertEqual(res['BEFORE'], 'enabled')
+        self.assertEqual(res['AFTER'], 'enabled')
         self.assertTrue((self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
         self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/hibernate.target.wants/uccd-pre-sleep.service'))
 
@@ -87,25 +85,26 @@ ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"
         self.unit_link('etc/systemd/system/uccd-sleep.service', '/dev/null')
         self.unit_link('etc/systemd/system/suspend.target.wants/uccd-pre-sleep.service',
                        '/usr/lib/systemd/system/uccd-pre-sleep.service')
-        self.assertFalse(self.enabled())
-        self.assertEqual(self.hook_state(), 'masked')
+        res = self._run_sleep_sequence(check_enabled=True, migrate=False)
+        self.assertEqual(res['ENABLED'], '1')
+        self.assertEqual(res['BEFORE'], 'masked')
 
     def test_runtime_enabled_hook_stays_runtime_without_persistent_enable(self):
         self.unit_link('run/systemd/system/sleep.target.requires/uccd-sleep.service',
                        '/usr/lib/systemd/system/uccd-sleep.service')
-        self.assertTrue(self.enabled())
-        self.assertEqual(self.hook_state(), 'enabled-runtime')
-        self.migrate_hook()
-        self.assertEqual(self.hook_state(), 'enabled-runtime')
+        res = self._run_sleep_sequence(check_enabled=True, migrate=True)
+        self.assertEqual(res['ENABLED'], '0')
+        self.assertEqual(res['BEFORE'], 'enabled-runtime')
+        self.assertEqual(res['AFTER'], 'enabled-runtime')
         self.assertTrue((self.root / 'run/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
         self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
 
     def test_runtime_legacy_pre_sleep_migrates_as_runtime_only(self):
         self.unit_link('run/systemd/system/suspend.target.wants/uccd-pre-sleep.service',
                        '/usr/lib/systemd/system/uccd-pre-sleep.service')
-        self.assertEqual(self.hook_state(), 'enabled-runtime')
-        self.migrate_hook()
-        self.assertEqual(self.hook_state(), 'enabled-runtime')
+        res = self._run_sleep_sequence(check_enabled=False, migrate=True)
+        self.assertEqual(res['BEFORE'], 'enabled-runtime')
+        self.assertEqual(res['AFTER'], 'enabled-runtime')
         self.assertTrue((self.root / 'run/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
         self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
 

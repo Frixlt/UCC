@@ -193,11 +193,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: rust-primary-1.99.1
-          save-if: "false"
-          workspaces: |
-            . -> target
-            tools -> tools/target
+          key: release-dist-1.99.1
 
       - name: Build vendored release source archive
         run: make dist
@@ -334,7 +330,8 @@ jobs:
           sed -i "s/^_release_sha256=.*/_release_sha256='${SHA256}'/" PKGBUILD "$DKMS_PKGBUILD"
           grep -Fq "_release_sha256='${SHA256}'" PKGBUILD
           grep -Fq "_release_sha256='${SHA256}'" "$DKMS_PKGBUILD"
-          bash -n PKGBUILD "$DKMS_PKGBUILD"
+          bash -n PKGBUILD
+          bash -n "$DKMS_PKGBUILD"
 
           BRANCH="chore/pkgbuild-sha256-v${VERSION}"
           git config user.name "github-actions[bot]"

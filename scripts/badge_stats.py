@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+from itertools import islice
 import json
 from pathlib import Path
 import re
@@ -197,14 +198,13 @@ def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxSta
         if rel.startswith(SPDX_EXCLUDED_PREFIXES):
             continue
         path = repo_root / rel
+        if path.suffix not in SPDX_SOURCE_EXTS and path.name != "CMakeLists.txt":
+            continue
         if not path.is_file():
             continue
-        if path.suffix in SPDX_SOURCE_EXTS or path.name == "CMakeLists.txt":
-            checked += 1
-            head = "\n".join(
-                path.read_text(encoding="utf-8", errors="replace").splitlines()[:10]
-            )
-            if "SPDX-License-Identifier:" not in head:
+        checked += 1
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            if not any("SPDX-License-Identifier:" in line for line in islice(fh, 10)):
                 missing.append(rel)
 
     if checked == 0:

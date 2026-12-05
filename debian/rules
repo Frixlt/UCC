@@ -10,7 +10,7 @@ ifneq (,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
 endif
 
 %:
-	dh $@ -Scmake
+	dh $@ -Scmake+ninja
 
 override_dh_auto_clean:
 	dh_auto_clean
