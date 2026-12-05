@@ -14,15 +14,17 @@ use ucc_contracts::{
 };
 use ucc_core::clock::{DeterministicClock, MockDeterministicClock};
 use ucc_daemon_core::{
-    ActionExecutor, ActionHardwarePort, CapabilityRegistry, EventBus, HardwareArbiter,
-    HardwareDomain, HardwareHealth, LeaseManager, LeaseQuotas, ProfileTxEngine, StateSnapshot,
-    StateStore, TransitionStatus, TxJournal,
+    ActionExecutor, ActionHardwarePort, CapabilityRegistry, DisplayDeviceController, EventBus,
+    HardwareArbiter, HardwareDomain, HardwareHealth, LeaseManager, LeaseQuotas,
+    LifecycleCoordinator, P0SafetyHardwarePort, ProfileTxEngine, StateSnapshot, StateStore,
+    TransitionStatus, TxJournal,
 };
 
 struct RecordingPort {
     applied_temps: Mutex<Vec<String>>,
     clear_calls: AtomicUsize,
     brightness_calls: AtomicUsize,
+    domain_calls: AtomicUsize,
     fail_clear: AtomicBool,
     fail_apply_temp: AtomicBool,
 }
@@ -33,6 +35,7 @@ impl RecordingPort {
             applied_temps: Mutex::new(Vec::new()),
             clear_calls: AtomicUsize::new(0),
             brightness_calls: AtomicUsize::new(0),
+            domain_calls: AtomicUsize::new(0),
             fail_clear: AtomicBool::new(false),
             fail_apply_temp: AtomicBool::new(false),
         }
@@ -78,7 +81,8 @@ impl ActionHardwarePort for RecordingPort {
         _lease: Option<&LeaseSpec>,
         _now_awake_ns: u64,
     ) -> Result<Value, ActionError> {
-        Ok(json!({ "executed": ActionPayload::Core(cmd.clone()).action_id_str() }))
+        self.domain_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({ "executed": cmd.action_id_str() }))
     }
 }
 
@@ -121,17 +125,23 @@ fn env_for(
     session: Option<SessionIdentity>,
     trust_zone: TrustZone,
 ) -> ActionEnvelope {
-    let uid = if trust_zone == TrustZone::Zone1Core {
-        0
-    } else {
-        1000
-    };
-    let sender = if trust_zone == TrustZone::Zone1Core {
-        ":1.1"
-    } else {
-        ":1.55"
-    };
     let id = ActionId::new(payload.action_id_str());
+    let (origin, principal) = if trust_zone == TrustZone::Zone1Core {
+        (
+            ActionOrigin::Internal {
+                component: "core_test".to_string(),
+            },
+            CallerPrincipal::internal("core_test"),
+        )
+    } else {
+        (
+            ActionOrigin::Dbus {
+                sender: ":1.55".to_string(),
+                uid: 1000,
+            },
+            CallerPrincipal::unix_uid(1000, Some(":1.55".to_string())),
+        )
+    };
     ActionEnvelope {
         correlation_id: 42,
         request: ActionRequest {
@@ -143,12 +153,9 @@ fn env_for(
             payload,
             lease,
         },
-        origin: ActionOrigin::Dbus {
-            sender: sender.to_string(),
-            uid,
-        },
+        origin,
         auth: AuthContext {
-            principal: CallerPrincipal::unix_uid(uid, Some(sender.to_string())),
+            principal,
             granted: PrivilegeLevel::ManageHardware,
             trust_zone,
         },
@@ -403,6 +410,14 @@ fn issue_55_temp_profile_restores_base_or_next_lease_on_all_end_conditions() {
         store.load().transition_status,
         TransitionStatus::PartialDegraded
     );
+    // Recovery retry after hardware clears must converge back to base_profile_id even though lease is already pruned.
+    port.fail_clear.store(false, Ordering::SeqCst);
+    let recovered = exec
+        .reconcile_expired_leases()
+        .expect("retry after transient clear failure must converge");
+    assert_eq!(recovered.as_deref(), Some("balanced"));
+    assert_eq!(store.load().desired.active_profile_id, "balanced");
+    assert_eq!(store.load().transition_status, TransitionStatus::Converged);
 }
 
 #[test]
@@ -499,4 +514,122 @@ fn issue_57_durability_unknown_journal_blocks_live_profile_mutations() {
         ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::HardwareUnavailable
     ));
     assert!(port.applied_temps.lock().unwrap().is_empty());
+    assert_eq!(port.domain_calls.load(Ordering::SeqCst), 0);
+
+    let clear_resp = exec.execute(env_for(
+        ActionPayload::Core(CoreCommand::ClearTempProfile),
+        None,
+        None,
+        None,
+        TrustZone::Zone3UserSession,
+    ));
+    assert!(matches!(
+        clear_resp.outcome,
+        ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::HardwareUnavailable
+    ));
+
+    // Non-profile commands remain allowed while durability_unknown == true.
+    let disp_resp = exec.execute(env_for(
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 50 }),
+        None,
+        None,
+        None,
+        TrustZone::Zone3UserSession,
+    ));
+    assert!(matches!(disp_resp.outcome, ActionOutcome::Applied { .. }));
+    assert_eq!(port.brightness_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn round1_p0_action_hardware_port_backed_by_display_controller_does_not_deadlock() {
+    struct ArbiterBackedPort {
+        display: DisplayDeviceController,
+        clock: Arc<MockDeterministicClock>,
+    }
+    impl ActionHardwarePort for ArbiterBackedPort {
+        fn set_display_brightness(&self, percent: u8) -> Result<(), ActionError> {
+            self.display
+                .set_brightness(percent, self.clock.awake_now().as_nanos(), |_| Ok(()))
+                .map(|_| ())
+                .map_err(|e| ActionError::retryable(ActionErrorCode::HardwareUnavailable, e))
+        }
+    }
+
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    store.commit_transition(|st| {
+        st.observed.lifecycle = LifecycleState::Running;
+    });
+    let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
+    let _ = arbiter.claim_ownership();
+    let clock = Arc::new(MockDeterministicClock::new(
+        [1u8; 16], 1_000_000, 1_000_000, 0,
+    ));
+    let port = Arc::new(ArbiterBackedPort {
+        display: DisplayDeviceController::new(Arc::clone(&arbiter), Arc::clone(&store)),
+        clock: Arc::clone(&clock),
+    });
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::new(LeaseQuotas::default())),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::new(Default::default())),
+        Arc::new(EventBus::new()),
+        clock,
+        false,
+        port,
+    );
+
+    let resp = exec.execute(env_for(
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 80 }),
+        None,
+        Some(1_000),
+        None,
+        TrustZone::Zone3UserSession,
+    ));
+    assert!(matches!(resp.outcome, ActionOutcome::Applied { .. }));
+    assert_eq!(store.load().desired.display_brightness_overlay, Some(80));
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::SysfsDevice),
+        HardwareHealth::Healthy
+    );
+}
+
+#[test]
+fn issue_64_suspend_from_starting_executes_p0_pwup_off_handoff() {
+    struct RecordingP0 {
+        pwup_off: AtomicUsize,
+    }
+    impl P0SafetyHardwarePort for RecordingP0 {
+        fn set_pwup(&self, enable: bool, _level: u8) -> Result<(), String> {
+            if !enable {
+                self.pwup_off.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        fn set_mode_enable(&self, _enable: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_fans_auto(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
+    let coord = LifecycleCoordinator::new(
+        Arc::clone(&arbiter),
+        Arc::clone(&store),
+        Duration::from_millis(200),
+    );
+    assert_eq!(coord.phase(), LifecycleState::Starting);
+
+    let hw = Arc::new(RecordingP0 {
+        pwup_off: AtomicUsize::new(0),
+    });
+    let report = coord
+        .suspend(Arc::clone(&hw))
+        .expect("suspend from Starting must execute P0");
+    assert!(report.all_ok());
+    assert_eq!(hw.pwup_off.load(Ordering::SeqCst), 1);
+    assert_eq!(coord.phase(), LifecycleState::Suspended);
 }

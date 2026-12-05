@@ -25,6 +25,8 @@ pub(crate) enum IdempotencyEntry {
 #[derive(Default)]
 pub(crate) struct IdempotencyCache {
     next_seq: u64,
+    in_flight_global: usize,
+    in_flight_per_principal: HashMap<Arc<str>, usize>,
     entries: HashMap<Arc<str>, HashMap<Arc<str>, IdempotencyEntry>>,
     global_order: BTreeMap<u64, (Arc<str>, Arc<str>)>,
     per_principal_order: HashMap<Arc<str>, BTreeMap<u64, Arc<str>>>,
@@ -40,22 +42,63 @@ impl IdempotencyCache {
         principal: Arc<str>,
         key: Arc<str>,
         canonical_request: Vec<u8>,
-    ) {
+    ) -> Result<(), ActionError> {
+        if self.in_flight_global >= MAX_IDEMPOTENCY_GLOBAL {
+            return Err(ActionError::retryable(
+                ActionErrorCode::QueueFull,
+                "global in-flight idempotency reservation limit reached",
+            ));
+        }
+        let p_in_flight = self
+            .in_flight_per_principal
+            .get(principal.as_ref())
+            .copied()
+            .unwrap_or(0);
+        if p_in_flight >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
+            return Err(ActionError::retryable(
+                ActionErrorCode::QueueFull,
+                "per-principal in-flight idempotency reservation limit reached",
+            ));
+        }
+        self.in_flight_global += 1;
+        *self
+            .in_flight_per_principal
+            .entry(Arc::clone(&principal))
+            .or_insert(0) += 1;
         self.entries
             .entry(principal)
             .or_default()
             .insert(key, IdempotencyEntry::InFlight { canonical_request });
+        Ok(())
+    }
+
+    fn dec_in_flight(&mut self, principal: &str) {
+        self.in_flight_global = self.in_flight_global.saturating_sub(1);
+        let remove_p = if let Some(cnt) = self.in_flight_per_principal.get_mut(principal) {
+            *cnt = cnt.saturating_sub(1);
+            *cnt == 0
+        } else {
+            false
+        };
+        if remove_p {
+            self.in_flight_per_principal.remove(principal);
+        }
     }
 
     pub(crate) fn abort_in_flight(&mut self, principal: &str, key: &str) {
+        let mut removed_in_flight = false;
         let should_prune = if let Some(map) = self.entries.get_mut(principal) {
             if matches!(map.get(key), Some(IdempotencyEntry::InFlight { .. })) {
                 map.remove(key);
+                removed_in_flight = true;
             }
             map.is_empty()
         } else {
             false
         };
+        if removed_in_flight {
+            self.dec_in_flight(principal);
+        }
         if should_prune {
             self.entries.remove(principal);
         }
@@ -81,6 +124,7 @@ impl IdempotencyCache {
                 _ => return,
             }
         };
+        self.dec_in_flight(principal.as_ref());
 
         if let Some(p_order) = self.per_principal_order.get_mut(principal.as_ref()) {
             while p_order.len() >= MAX_IDEMPOTENCY_PER_PRINCIPAL {

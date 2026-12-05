@@ -228,7 +228,12 @@ impl LeaseManager {
                     });
                 }
             } else {
-                let user_total = st.leases.len().saturating_sub(st.core_lease_ids.len());
+                let is_power_inhibit = req.resource == LeaseResource::PowerInhibit;
+                let same_pool = |h: &LeaseHandle| -> bool {
+                    (h.resource == LeaseResource::PowerInhibit) == is_power_inhibit
+                        && !st.core_lease_ids.contains(&h.lease_id)
+                };
+                let user_total = st.leases.values().filter(|h| same_pool(h)).count();
                 if user_total >= self.quotas.max_total_leases {
                     return Err(LeaseError::GlobalQuotaExceeded {
                         max: self.quotas.max_total_leases,
@@ -237,7 +242,7 @@ impl LeaseManager {
                 let principal_count = st
                     .leases
                     .values()
-                    .filter(|h| h.principal == req.principal.quota_key)
+                    .filter(|h| h.principal == req.principal.quota_key && same_pool(h))
                     .count();
                 if principal_count >= self.quotas.max_leases_per_principal {
                     return Err(LeaseError::PrincipalQuotaExceeded {
@@ -313,7 +318,8 @@ impl LeaseManager {
             });
         }
         let is_owner = existing.principal == caller.principal.quota_key;
-        let is_admin = caller.trust_zone == TrustZone::Zone1Core || caller.principal.uid == Some(0);
+        let is_admin =
+            caller.trust_zone == TrustZone::Zone1Core || caller.principal.is_privileged_admin();
         if !is_owner && !is_admin {
             return Err(LeaseError::NotOwner {
                 caller: caller.principal.quota_key.clone(),
@@ -371,7 +377,8 @@ impl LeaseManager {
             });
         }
         let is_owner = existing.principal == caller.principal.quota_key;
-        let is_admin = caller.trust_zone == TrustZone::Zone1Core || caller.principal.uid == Some(0);
+        let is_admin =
+            caller.trust_zone == TrustZone::Zone1Core || caller.principal.is_privileged_admin();
         if !is_owner && !is_admin {
             return Err(LeaseError::NotOwner {
                 caller: caller.principal.quota_key.clone(),
@@ -395,6 +402,15 @@ impl LeaseManager {
         if let Some(entry) = st.revoked_sessions.get_mut(session.connection_id.as_str()) {
             if session.generation > *entry {
                 *entry = session.generation;
+                if let Some(pos) = st
+                    .revoked_order
+                    .iter()
+                    .position(|id| id.as_ref() == session.connection_id.as_str())
+                {
+                    if let Some(moved) = st.revoked_order.remove(pos) {
+                        st.revoked_order.push_back(moved);
+                    }
+                }
             }
         } else {
             if st.revoked_sessions.len() >= MAX_REVOKED_SESSIONS {
@@ -441,14 +457,68 @@ impl LeaseManager {
         removed
     }
 
-    /// Revokes `ExplicitOrProfileBound` leases marked `revoke_on_power_state_change == true`
-    /// with `priority <= HardwareKey` (never revoking `Safety`) (`M16 §4.4`).
-    pub fn revoke_power_state_bound(&self) -> Vec<LeaseHandle> {
+    /// Authorized variant of [`Self::revoke_profile_bound`]: non-admin callers may only revoke
+    /// their own `ExplicitOrProfileBound` leases, while `Zone1Core` / admin principals revoke all
+    /// non-`Safety` leases for `resource`.
+    pub fn revoke_profile_bound_authorized(
+        &self,
+        resource: &LeaseResource,
+        caller: &AuthContext,
+    ) -> Vec<LeaseHandle> {
+        let is_admin =
+            caller.trust_zone == TrustZone::Zone1Core || caller.principal.is_privileged_admin();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let removed = Self::extract_matching(&mut st, |h| {
             h.scope == LeaseScope::ExplicitOrProfileBound
-                && h.revoke_on_power_state_change
+                && &h.resource == resource
                 && h.priority <= LeasePriority::HardwareKey
+                && (is_admin || h.principal == caller.principal.quota_key)
+        });
+        if !removed.is_empty() {
+            if st.leases.is_empty() {
+                st.min_expiry_awake_ns = u64::MAX;
+            }
+            st.generation = st.generation.saturating_add(1);
+        }
+        removed
+    }
+
+    /// Snapshots an existing upserting lease for `(resource, principal)` before a fallible
+    /// hardware apply so callers can restore it instead of deleting it on failure.
+    #[must_use]
+    pub fn find_principal_lease(
+        &self,
+        resource: &LeaseResource,
+        principal: &str,
+        now_awake_ns: u64,
+    ) -> Option<LeaseHandle> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked(&mut st, now_awake_ns);
+        st.leases
+            .values()
+            .find(|h| &h.resource == resource && h.principal == principal)
+            .cloned()
+    }
+
+    /// Restores a previously snapshotted lease handle after a failed upsert mutation.
+    pub fn restore_handle(&self, handle: LeaseHandle) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(exp) = handle.expires_at_awake_ns {
+            st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
+        }
+        if handle.priority == LeasePriority::Safety || handle.principal.starts_with("internal:") {
+            st.core_lease_ids.insert(handle.lease_id);
+        }
+        st.leases.insert(handle.lease_id, handle);
+        st.generation = st.generation.saturating_add(1);
+    }
+
+    /// Revokes all non-`Safety` leases marked `revoke_on_power_state_change == true` (both
+    /// `ExplicitOrProfileBound` and `SessionBound`) with `priority <= HardwareKey` (`M16 §4.4`).
+    pub fn revoke_power_state_bound(&self) -> Vec<LeaseHandle> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = Self::extract_matching(&mut st, |h| {
+            h.revoke_on_power_state_change && h.priority <= LeasePriority::HardwareKey
         });
         if !removed.is_empty() {
             if st.leases.is_empty() {
@@ -524,13 +594,13 @@ impl LeaseManager {
             .len()
     }
 
-    /// Returns `true` if no leases are currently active.
+    /// Returns `true` if no stored leases are present (unpruned; use `active_count(now)` for TTL-filtered queries).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Returns all active principal keys holding leases.
+    /// Returns all stored principal keys holding leases (unpruned; see `active_leases(now)` for TTL-filtered queries).
     #[must_use]
     pub fn active_principals(&self) -> BTreeSet<String> {
         self.state

@@ -130,7 +130,10 @@ impl LifecycleCoordinator {
             (from, to),
             (LifecycleState::Starting, LifecycleState::Running)
                 | (LifecycleState::Starting, LifecycleState::ShuttingDown)
-                | (LifecycleState::Running, LifecycleState::Suspending)
+                | (
+                    LifecycleState::Starting | LifecycleState::Running,
+                    LifecycleState::Suspending
+                )
                 | (LifecycleState::Running, LifecycleState::ShuttingDown)
                 | (LifecycleState::Suspending, LifecycleState::Suspended)
                 | (LifecycleState::Suspending, LifecycleState::ShuttingDown)
@@ -184,6 +187,47 @@ impl LifecycleCoordinator {
         &self,
         hw: Arc<H>,
     ) -> Result<P0TriadReport, LifecycleError> {
+        struct P0FlightGuard<'a> {
+            coord: &'a LifecycleCoordinator,
+            armed: bool,
+        }
+        impl Drop for P0FlightGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut inner = self.coord.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.p0_in_flight = false;
+                    if inner.phase == LifecycleState::Suspending {
+                        inner.phase = LifecycleState::Suspended;
+                        inner.sleep_inhibitor_held = false;
+                        let (own, epoch) = self
+                            .coord
+                            .arbiter
+                            .release_ownership(OwnershipState::Fenced(0));
+                        let ec_health = if self.coord.arbiter.domain_health(HardwareDomain::Ec)
+                            == HardwareHealth::Poisoned
+                        {
+                            HardwareHealth::Poisoned
+                        } else {
+                            HardwareHealth::Degraded
+                        };
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            self.coord.publish_state_locked(
+                                LifecycleState::Suspended,
+                                own,
+                                epoch,
+                                Some(ec_health),
+                                Some(TransitionStatus::Unknown),
+                            );
+                        }));
+                    }
+                    self.coord.shutdown_cv.notify_all();
+                }
+            }
+        }
+        let mut guard = P0FlightGuard {
+            coord: self,
+            armed: false,
+        };
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !Self::is_valid_transition(inner.phase, LifecycleState::Suspending) {
@@ -192,6 +236,7 @@ impl LifecycleCoordinator {
                     to: LifecycleState::Suspending,
                 });
             }
+            guard.armed = true;
             inner.phase = LifecycleState::Suspending;
             inner.p0_in_flight = true;
             inner.p0_report = None;
@@ -205,24 +250,13 @@ impl LifecycleCoordinator {
             );
         }
 
-        struct P0FlightGuard<'a>(&'a LifecycleCoordinator, bool);
-        impl Drop for P0FlightGuard<'_> {
-            fn drop(&mut self) {
-                if !self.1 {
-                    let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    inner.p0_in_flight = false;
-                    self.0.shutdown_cv.notify_all();
-                }
-            }
-        }
-        let mut guard = P0FlightGuard(self, false);
         let report = self.execute_p0_triad(hw);
 
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.p0_report = Some(report.clone());
             inner.p0_in_flight = false;
-            guard.1 = true;
+            guard.armed = false;
             // Only advance to Suspended if shutdown() did not pre-empt Suspending -> ShuttingDown.
             if inner.phase == LifecycleState::Suspending {
                 inner.phase = LifecycleState::Suspended;
@@ -262,6 +296,55 @@ impl LifecycleCoordinator {
     ///
     /// Concurrent or repeated calls are idempotent and return the actual `P0TriadReport` (`C02`).
     pub fn shutdown<H: P0SafetyHardwarePort>(&self, hw: Arc<H>) -> P0TriadReport {
+        struct ShutdownGuard<'a> {
+            coord: &'a LifecycleCoordinator,
+            armed: bool,
+        }
+        impl Drop for ShutdownGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.coord.arbiter.shutdown_workers();
+                    let ec_poisoned = self.coord.arbiter.domain_health(HardwareDomain::Ec)
+                        == HardwareHealth::Poisoned;
+                    let (own, epoch) = self
+                        .coord
+                        .arbiter
+                        .release_ownership(OwnershipState::Fenced(0));
+                    let mut inner = self.coord.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.phase = LifecycleState::Stopped;
+                    inner.sleep_inhibitor_held = false;
+                    if inner.shutdown_report.is_none() {
+                        inner.shutdown_report = Some(P0TriadReport {
+                            pwup_ok: false,
+                            mode_enable_ok: false,
+                            fans_auto_ok: false,
+                            ec_poisoned,
+                            errors: vec!["shutdown panicked before completion".to_string()],
+                        });
+                    }
+                    let ec_health = if ec_poisoned {
+                        HardwareHealth::Poisoned
+                    } else {
+                        HardwareHealth::Degraded
+                    };
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        self.coord.publish_state_locked(
+                            LifecycleState::Stopped,
+                            own,
+                            epoch,
+                            Some(ec_health),
+                            Some(TransitionStatus::Unknown),
+                        );
+                    }));
+                    self.coord.shutdown_cv.notify_all();
+                }
+            }
+        }
+        let mut guard = ShutdownGuard {
+            coord: self,
+            armed: false,
+        };
+
         let (reused_report, skip_p0) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.phase == LifecycleState::Stopped {
@@ -283,6 +366,7 @@ impl LifecycleCoordinator {
             let prev_phase = inner.phase;
             let prev_ownership = self.arbiter.ownership();
             let waiting_on_suspend_p0 = inner.p0_in_flight;
+            guard.armed = true;
             inner.phase = LifecycleState::ShuttingDown;
             inner.sleep_inhibitor_held = false;
 
@@ -314,28 +398,6 @@ impl LifecycleCoordinator {
                 (None, false)
             }
         };
-
-        struct ShutdownGuard<'a>(&'a LifecycleCoordinator, bool);
-        impl Drop for ShutdownGuard<'_> {
-            fn drop(&mut self) {
-                if !self.1 {
-                    let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    inner.phase = LifecycleState::Stopped;
-                    inner.sleep_inhibitor_held = false;
-                    if inner.shutdown_report.is_none() {
-                        inner.shutdown_report = Some(P0TriadReport {
-                            pwup_ok: false,
-                            mode_enable_ok: false,
-                            fans_auto_ok: false,
-                            ec_poisoned: false,
-                            errors: vec!["shutdown panicked before completion".to_string()],
-                        });
-                    }
-                    self.0.shutdown_cv.notify_all();
-                }
-            }
-        }
-        let mut guard = ShutdownGuard(self, false);
 
         let report = if let Some(rep) = reused_report {
             rep
@@ -370,7 +432,7 @@ impl LifecycleCoordinator {
             };
             self.publish_state_locked(LifecycleState::Stopped, own, epoch, ec_health, ts);
             inner.shutdown_report = Some(report.clone());
-            guard.1 = true;
+            guard.armed = false;
             self.shutdown_cv.notify_all();
         }
 
@@ -437,7 +499,8 @@ impl LifecycleCoordinator {
                 pwup_ok: false,
                 mode_enable_ok: false,
                 fans_auto_ok: false,
-                ec_poisoned: false,
+                ec_poisoned: self.arbiter.domain_health(HardwareDomain::Ec)
+                    == HardwareHealth::Poisoned,
                 errors: vec![other.to_string()],
             },
         }
@@ -456,7 +519,7 @@ impl LifecycleCoordinator {
             st.observed.ownership = ownership;
             st.observed.arbiter_epoch = arbiter_epoch;
             if let Some(h) = ec_health {
-                st.observed.domain_health.insert("ec".to_string(), h);
+                st.observed.set_domain_health_preserving_poison("ec", h);
             }
             if let Some(ts) = transition_status {
                 *st.transition_status = ts;

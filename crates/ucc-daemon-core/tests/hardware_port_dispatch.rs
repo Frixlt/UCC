@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use ucc_contracts::{
     ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload,
-    ActionRequest, AuthContext, CallerPrincipal, CoreCommand, LeaseResource, LeaseScope, LeaseSpec,
+    ActionRequest, AuthContext, CallerPrincipal, CoreCommand, LeaseResource, LeaseSpec,
     PrivilegeLevel, SessionIdentity, TrustZone, CONTRACT_VERSION,
 };
 use ucc_core::clock::{DeterministicClock, MockDeterministicClock};
@@ -335,6 +335,4 @@ fn issue_34_and_35_bound_hardware_port_confirms_applied_and_propagates_failures(
             .count(),
         1
     );
-
-    let _ = LeaseScope::SessionBound;
 }

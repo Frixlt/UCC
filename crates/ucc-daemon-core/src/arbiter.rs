@@ -4,16 +4,20 @@
 //! reentrancy guard, and fail-closed `Poisoned` domain handling (`M16.ARBITER`, `C01`, `C02`, `C03`).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use thiserror::Error;
 use ucc_contracts::OwnershipState;
 
+pub use crate::arbiter_queue::{
+    ArbiterError, ArbiterLimits, ArbiterPriority, DomainMask, HardwareDomain,
+};
+use crate::arbiter_queue::{BoxedTask, DomainQueue, QueuedTask};
 use crate::state::HardwareHealth;
 
 thread_local! {
@@ -33,7 +37,7 @@ const HEALTH_POISONED: u8 = 2;
 
 const TASK_PENDING: u8 = 0;
 const TASK_STARTED: u8 = 1;
-const TASK_ABORTED: u8 = 2;
+pub(crate) const TASK_ABORTED: u8 = 2;
 
 #[inline]
 const fn pack_ownership_epoch(ownership: OwnershipState, epoch: u64) -> u64 {
@@ -68,110 +72,11 @@ const fn u8_to_health(v: u8) -> HardwareHealth {
     }
 }
 
-/// Physical hardware domain owning an exclusive Single-Writer OS worker thread (`M16 §1.4`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum HardwareDomain {
-    Ec = 0,
-    SysfsCpu = 1,
-    SysfsDevice = 2,
-    Nvml = 3,
-    HidLighting = 4,
-    BleCooler = 5,
-}
-
-impl HardwareDomain {
-    /// All 6 physical domains managed by `HardwareArbiter`.
-    pub const ALL: [HardwareDomain; 6] = [
-        Self::Ec,
-        Self::SysfsCpu,
-        Self::SysfsDevice,
-        Self::Nvml,
-        Self::HidLighting,
-        Self::BleCooler,
-    ];
-
-    /// Stable lowercase identifier matching `StateSnapshot::observed.domain_health`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ec => "ec",
-            Self::SysfsCpu => "sysfs_cpu",
-            Self::SysfsDevice => "sysfs_device",
-            Self::Nvml => "nvml",
-            Self::HidLighting => "hid_lighting",
-            Self::BleCooler => "ble_cooler",
-        }
-    }
-
-    /// Returns the single-bit `DomainMask` for this domain.
-    #[must_use]
-    pub const fn mask(self) -> DomainMask {
-        DomainMask(1u8 << (self as u8))
-    }
-}
-
-/// Bitmask of physical hardware domains required by an operation (`M16 §1.4`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct DomainMask(pub u8);
-
-impl DomainMask {
-    pub const NONE: Self = Self(0);
-    pub const EC: Self = HardwareDomain::Ec.mask();
-    pub const SYSFS_CPU: Self = HardwareDomain::SysfsCpu.mask();
-    pub const SYSFS_DEVICE: Self = HardwareDomain::SysfsDevice.mask();
-    pub const NVML: Self = HardwareDomain::Nvml.mask();
-    pub const HID_LIGHTING: Self = HardwareDomain::HidLighting.mask();
-    pub const BLE_COOLER: Self = HardwareDomain::BleCooler.mask();
-
-    /// Bitwise union of two masks.
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Returns `true` if `domain` is included in this mask.
-    #[must_use]
-    pub const fn contains(self, domain: HardwareDomain) -> bool {
-        (self.0 & domain.mask().0) != 0
-    }
-}
-
-/// Priority classes enforced by `HardwareArbiter` (`P0 > P1 > P2 > P3 > P4`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum ArbiterPriority {
-    P0Safety = 0,
-    P1ProfileTx = 1,
-    P2Interactive = 2,
-    P3Periodic = 3,
-    P4Telemetry = 4,
-}
-
-/// Per-domain bounded queue limits (`M16 §1.4`, §4.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArbiterLimits {
-    pub p1_limit: usize,
-    pub p2_limit: usize,
-    pub p3_limit: usize,
-    pub p4_limit: usize,
-}
-
-impl Default for ArbiterLimits {
-    fn default() -> Self {
-        Self {
-            p1_limit: 8,
-            p2_limit: 32,
-            p3_limit: 8,
-            p4_limit: 4,
-        }
-    }
-}
-
 #[derive(Debug)]
-struct FenceState {
+pub(crate) struct FenceState {
     ownership_epoch: AtomicU64,
     p0_latch: AtomicBool,
+    shutting_down: AtomicBool,
     p0_pending: [AtomicUsize; 6],
     health: [AtomicU8; 6],
 }
@@ -181,6 +86,7 @@ impl FenceState {
         Self {
             ownership_epoch: AtomicU64::new(pack_ownership_epoch(OwnershipState::Free, 1)),
             p0_latch: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             p0_pending: std::array::from_fn(|_| AtomicUsize::new(0)),
             health: std::array::from_fn(|_| AtomicU8::new(HEALTH_HEALTHY)),
         }
@@ -203,64 +109,32 @@ impl FencingToken {
         self.issued_epoch
     }
 
-    /// Returns `true` if fenced out (P0 checks epoch only; P1–P4 also check `p0_latch`/`p0_pending`).
+    /// Returns `true` if the domain is poisoned, shutting down, epoch-stale, ownership-invalid,
+    /// or preempted by P0 (`C01`).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        if (self.fence.ownership_epoch.load(Ordering::Acquire) & EPOCH_MASK) != self.issued_epoch {
+        if self.fence.health[self.domain as usize].load(Ordering::Acquire) == HEALTH_POISONED {
+            return true;
+        }
+        if self.fence.shutting_down.load(Ordering::Acquire) {
+            return true;
+        }
+        let (ownership, epoch) =
+            unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::Acquire));
+        if epoch != self.issued_epoch {
             return true;
         }
         if self.is_p0 {
-            return false;
+            return matches!(ownership, OwnershipState::Free);
         }
-        self.fence.p0_latch.load(Ordering::Acquire)
+        !matches!(ownership, OwnershipState::Claimed(_))
+            || self.fence.p0_latch.load(Ordering::Acquire)
             || self.fence.p0_pending[self.domain as usize].load(Ordering::Acquire) > 0
     }
 }
 
-/// Errors returned by `HardwareArbiter`.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum ArbiterError {
-    #[error("domain `{domain}` is poisoned; no second writer thread will be spawned")]
-    DomainPoisoned { domain: &'static str },
-    #[error("arbiter fenced (ownership={ownership:?}) for domain `{domain}`")]
-    Fenced {
-        domain: &'static str,
-        ownership: OwnershipState,
-    },
-    #[error("stale arbiter epoch: issued {issued_epoch}, current {current_epoch}")]
-    StaleEpoch {
-        issued_epoch: u64,
-        current_epoch: u64,
-    },
-    #[error("queue full for domain `{domain}` at priority {priority:?}")]
-    QueueFull {
-        domain: &'static str,
-        priority: ArbiterPriority,
-    },
-    #[error("operation timed out on domain `{domain}` after {timeout_ms} ms")]
-    TimedOut {
-        domain: &'static str,
-        timeout_ms: u64,
-    },
-    #[error("operation coalesced by a newer interactive request on domain `{domain}`")]
-    Coalesced { domain: &'static str },
-    #[error("operation cancelled before hardware write due to P0 fencing or eviction")]
-    CancelledBeforeStart,
-    #[error("task panicked inside worker for domain `{domain}`")]
-    TaskPanicked { domain: &'static str },
-    #[error("reentrant arbiter call from worker `{from_domain}` into `{target_domain}` forbidden")]
-    ReentrantCall {
-        from_domain: &'static str,
-        target_domain: &'static str,
-    },
-    #[error("arbiter worker for domain `{domain}` has stopped")]
-    WorkerStopped { domain: &'static str },
-}
-
-type BoxedTask = Box<dyn FnOnce(&FenceState, Result<FencingToken, ArbiterError>) + Send + 'static>;
-
 struct TaskSlot<T> {
-    state: AtomicU8,
+    state: Arc<AtomicU8>,
     result: Mutex<Option<Result<T, ArbiterError>>>,
     cvar: Condvar,
 }
@@ -268,7 +142,7 @@ struct TaskSlot<T> {
 impl<T> TaskSlot<T> {
     fn new() -> Self {
         Self {
-            state: AtomicU8::new(TASK_PENDING),
+            state: Arc::new(AtomicU8::new(TASK_PENDING)),
             result: Mutex::new(None),
             cvar: Condvar::new(),
         }
@@ -283,241 +157,179 @@ impl<T> TaskSlot<T> {
     }
 }
 
-struct QueuedTask {
-    issued_epoch: u64,
-    is_p0: bool,
-    coalesce_key: Option<String>,
-    task: BoxedTask,
-}
-
-impl QueuedTask {
-    fn cancel(self, fence: &FenceState, err: ArbiterError) {
-        (self.task)(fence, Err(err));
-    }
-}
-
-struct DomainQueue {
-    p0: VecDeque<QueuedTask>,
-    p1: VecDeque<QueuedTask>,
-    p2: VecDeque<QueuedTask>,
-    p3: VecDeque<QueuedTask>,
-    p4: VecDeque<QueuedTask>,
-    stopped: bool,
-    consecutive_high_pri: u8,
-    consecutive_above_p4: u8,
-}
-
-impl DomainQueue {
-    fn new() -> Self {
-        Self {
-            p0: VecDeque::new(),
-            p1: VecDeque::new(),
-            p2: VecDeque::new(),
-            p3: VecDeque::new(),
-            p4: VecDeque::new(),
-            stopped: false,
-            consecutive_high_pri: 0,
-            consecutive_above_p4: 0,
-        }
-    }
-
-    /// Priority scheduling with anti-starvation budgets for P3 (after 8 P1/P2) and P4 (after 16 non-P4).
-    fn pop_next(&mut self) -> Option<(ArbiterPriority, QueuedTask)> {
-        if let Some(t) = self.p0.pop_front() {
-            return Some((ArbiterPriority::P0Safety, t));
-        }
-        if self.consecutive_above_p4 >= 16 {
-            if let Some(t) = self.p4.pop_front() {
-                self.consecutive_high_pri = 0;
-                self.consecutive_above_p4 = 0;
-                return Some((ArbiterPriority::P4Telemetry, t));
-            }
-        }
-        if self.consecutive_high_pri >= 8 {
-            if let Some(t) = self.p3.pop_front() {
-                self.consecutive_high_pri = 0;
-                self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
-                return Some((ArbiterPriority::P3Periodic, t));
-            }
-            if let Some(t) = self.p4.pop_front() {
-                self.consecutive_high_pri = 0;
-                self.consecutive_above_p4 = 0;
-                return Some((ArbiterPriority::P4Telemetry, t));
-            }
-        }
-        if let Some(t) = self.p1.pop_front() {
-            self.consecutive_high_pri = self.consecutive_high_pri.saturating_add(1);
-            self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
-            return Some((ArbiterPriority::P1ProfileTx, t));
-        }
-        if let Some(t) = self.p2.pop_front() {
-            self.consecutive_high_pri = self.consecutive_high_pri.saturating_add(1);
-            self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
-            return Some((ArbiterPriority::P2Interactive, t));
-        }
-        if let Some(t) = self.p3.pop_front() {
-            self.consecutive_high_pri = 0;
-            self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
-            return Some((ArbiterPriority::P3Periodic, t));
-        }
-        if let Some(t) = self.p4.pop_front() {
-            self.consecutive_high_pri = 0;
-            self.consecutive_above_p4 = 0;
-            return Some((ArbiterPriority::P4Telemetry, t));
-        }
-        None
-    }
-
-    fn drain_all_with(&mut self, fence: &FenceState, err: ArbiterError) -> usize {
-        let p0_drained = self.p0.len();
-        for q in [
-            &mut self.p0,
-            &mut self.p1,
-            &mut self.p2,
-            &mut self.p3,
-            &mut self.p4,
-        ] {
-            while let Some(t) = q.pop_front() {
-                t.cancel(fence, err.clone());
-            }
-        }
-        p0_drained
-    }
-
-    fn is_empty(&self) -> bool {
-        self.p0.is_empty()
-            && self.p1.is_empty()
-            && self.p2.is_empty()
-            && self.p3.is_empty()
-            && self.p4.is_empty()
-    }
-}
-
 struct DomainExecutor {
     queue: Arc<(Mutex<DomainQueue>, Condvar)>,
     exited: Arc<AtomicBool>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// Synchronous Single-Writer hardware arbiter (`M16.ARBITER`).
+/// Synchronous Single-Writer `HardwareArbiter` (`M16.ARBITER`).
 pub struct HardwareArbiter {
-    limits: ArbiterLimits,
     fence: Arc<FenceState>,
     ownership_tx: Mutex<()>,
-    shutdown_completed: Mutex<bool>,
-    exited_workers: Arc<(Mutex<usize>, Condvar)>,
+    limits: ArbiterLimits,
     executors: [DomainExecutor; 6],
-}
-
-impl Default for HardwareArbiter {
-    fn default() -> Self {
-        Self::new(ArbiterLimits::default())
-    }
+    exited_workers: Arc<(Mutex<usize>, Condvar)>,
+    shutdown_completed: Mutex<bool>,
 }
 
 impl HardwareArbiter {
-    /// Spawns exactly 1 dedicated OS worker thread per physical hardware domain (Single Writer).
+    /// Creates a new `HardwareArbiter` and spawns the 6 dedicated Single-Writer OS worker threads.
     #[must_use]
     pub fn new(limits: ArbiterLimits) -> Self {
+        Self::try_new(limits).expect("failed to spawn HardwareArbiter worker thread")
+    }
+
+    /// Fallible constructor spawning the 6 dedicated Single-Writer OS worker threads.
+    pub fn try_new(limits: ArbiterLimits) -> io::Result<Self> {
         let fence = Arc::new(FenceState::new());
         let exited_workers = Arc::new((Mutex::new(0usize), Condvar::new()));
-
-        let executors = std::array::from_fn(|idx| {
-            let domain = HardwareDomain::ALL[idx];
+        let mut built: Vec<DomainExecutor> = Vec::with_capacity(6);
+        for domain in HardwareDomain::ALL {
             let queue = Arc::new((Mutex::new(DomainQueue::new()), Condvar::new()));
             let exited = Arc::new(AtomicBool::new(false));
             let q_clone = Arc::clone(&queue);
             let f_clone = Arc::clone(&fence);
             let ex_clone = Arc::clone(&exited);
-            let all_ex_clone = Arc::clone(&exited_workers);
-            let thread_name = format!("ucc-arb-{}", domain.as_str());
-            let handle = thread::Builder::new()
-                .name(thread_name)
-                .spawn(move || {
-                    CURRENT_WORKER_DOMAIN.with(|c| c.set(Some(domain)));
-                    Self::worker_loop(domain, q_clone, f_clone);
-                    CURRENT_WORKER_DOMAIN.with(|c| c.set(None));
-                    ex_clone.store(true, Ordering::Release);
-                    let (cnt_lock, cnt_cv) = &*all_ex_clone;
-                    let mut cnt = cnt_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *cnt = cnt.saturating_add(1);
-                    cnt_cv.notify_all();
-                })
-                .expect("failed to spawn hardware arbiter worker thread");
-
-            DomainExecutor {
-                queue,
-                exited,
-                handle: Mutex::new(Some(handle)),
+            let all_exited = Arc::clone(&exited_workers);
+            let thread_name = format!("ucc-arbiter-{}", domain.as_str());
+            let spawn_res = thread::Builder::new().name(thread_name).spawn(move || {
+                struct WorkerExitGuard {
+                    exited: Arc<AtomicBool>,
+                    all_exited: Arc<(Mutex<usize>, Condvar)>,
+                }
+                impl Drop for WorkerExitGuard {
+                    fn drop(&mut self) {
+                        CURRENT_WORKER_DOMAIN.with(|cell| cell.set(None));
+                        self.exited.store(true, Ordering::Release);
+                        let (lock, cv) = &*self.all_exited;
+                        let mut cnt = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *cnt = cnt.saturating_add(1);
+                        cv.notify_all();
+                    }
+                }
+                let _exit_guard = WorkerExitGuard {
+                    exited: ex_clone,
+                    all_exited,
+                };
+                CURRENT_WORKER_DOMAIN.with(|cell| cell.set(Some(domain)));
+                Self::worker_loop(domain, &q_clone, &f_clone);
+            });
+            match spawn_res {
+                Ok(handle) => built.push(DomainExecutor {
+                    queue,
+                    exited,
+                    handle: Mutex::new(Some(handle)),
+                }),
+                Err(err) => {
+                    fence.shutting_down.store(true, Ordering::Release);
+                    for exec in &built {
+                        let (lock, cv) = &*exec.queue;
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        q.stopped = true;
+                        cv.notify_all();
+                    }
+                    for exec in &built {
+                        if let Some(h) =
+                            exec.handle.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            let _ = h.join();
+                        }
+                    }
+                    return Err(err);
+                }
             }
-        });
+        }
+        let executors: [DomainExecutor; 6] = built
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("exactly 6 HardwareDomain variants"));
 
-        Self {
-            limits,
+        Ok(Self {
             fence,
             ownership_tx: Mutex::new(()),
-            shutdown_completed: Mutex::new(false),
-            exited_workers,
+            limits,
             executors,
-        }
+            exited_workers,
+            shutdown_completed: Mutex::new(false),
+        })
     }
 
     fn worker_loop(
         domain: HardwareDomain,
-        queue: Arc<(Mutex<DomainQueue>, Condvar)>,
-        fence: Arc<FenceState>,
+        queue: &(Mutex<DomainQueue>, Condvar),
+        fence: &Arc<FenceState>,
     ) {
-        let (lock, cvar) = &*queue;
         let dom_idx = domain as usize;
+        let (lock, cvar) = queue;
         loop {
-            let (priority, queued) = {
+            let queued = {
                 let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !q.stopped && q.is_empty() {
+                loop {
+                    let (pruned_p0, next) = q.pop_next();
+                    if pruned_p0 > 0 {
+                        fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
+                    }
+                    if let Some((_pri, item)) = next {
+                        break Some(item);
+                    }
+                    if q.stopped {
+                        break None;
+                    }
                     q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
-                if q.stopped {
-                    break;
-                }
-                match q.pop_next() {
-                    Some(item) => item,
-                    None => continue,
-                }
             };
-
-            let token = FencingToken {
-                issued_epoch: queued.issued_epoch,
-                domain,
-                is_p0: queued.is_p0,
-                fence: Arc::clone(&fence),
+            let Some(item) = queued else {
+                break;
             };
-            (queued.task)(&fence, Ok(token));
-            if priority == ArbiterPriority::P0Safety {
-                fence.p0_pending[dom_idx].fetch_sub(1, Ordering::AcqRel);
+            struct P0PendingGuard<'a> {
+                is_p0: bool,
+                fence: &'a FenceState,
+                dom_idx: usize,
             }
+            impl Drop for P0PendingGuard<'_> {
+                fn drop(&mut self) {
+                    if self.is_p0 {
+                        self.fence.p0_pending[self.dom_idx].fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            let _p0_guard = P0PendingGuard {
+                is_p0: item.is_p0,
+                fence,
+                dom_idx,
+            };
+            let token = FencingToken {
+                issued_epoch: item.issued_epoch,
+                domain,
+                is_p0: item.is_p0,
+                fence: Arc::clone(fence),
+            };
+            let _ = catch_unwind(AssertUnwindSafe(move || {
+                (item.task)(fence, Ok(token));
+            }));
         }
     }
 
-    /// Returns the current monotonic `arbiter_epoch`.
-    #[must_use]
-    pub fn current_epoch(&self) -> u64 {
-        self.fence.ownership_epoch.load(Ordering::Acquire) & EPOCH_MASK
-    }
-
-    /// Returns the current hardware `OwnershipState`.
-    #[must_use]
-    pub fn ownership(&self) -> OwnershipState {
-        unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::Acquire)).0
-    }
-
-    /// Atomically returns `(OwnershipState, arbiter_epoch)`.
+    /// Returns current `(OwnershipState, arbiter_epoch)` atomically.
     #[must_use]
     pub fn ownership_and_epoch(&self) -> (OwnershipState, u64) {
         unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::Acquire))
     }
 
-    /// Claims hardware ownership (e.g., on `Starting -> Running` or `Resuming -> Running`).
-    ///
-    /// Refuses to clear the P0 fence if `HardwareDomain::Ec` is `Poisoned` (`C01`, `C02`).
+    /// Returns current `arbiter_epoch`.
+    #[must_use]
+    pub fn arbiter_epoch(&self) -> u64 {
+        self.fence.ownership_epoch.load(Ordering::Acquire) & EPOCH_MASK
+    }
+
+    /// Returns current `OwnershipState`.
+    #[must_use]
+    pub fn ownership(&self) -> OwnershipState {
+        self.ownership_and_epoch().0
+    }
+
+    /// Claims hardware ownership (e.g., startup or resume) and increments `arbiter_epoch`.
+    /// Refuses to claim if `HardwareDomain::Ec` is `Poisoned` (`C01`, `M16 §1.4`).
     pub fn claim_ownership(&self) -> Result<u64, ArbiterError> {
         let _tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
         if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
@@ -525,7 +337,6 @@ impl HardwareArbiter {
         }
         let cur_epoch = self.fence.ownership_epoch.load(Ordering::Acquire) & EPOCH_MASK;
         let next = cur_epoch + 1;
-        debug_assert!(next <= EPOCH_MASK, "arbiter_epoch overflow");
         self.fence.p0_latch.store(false, Ordering::Release);
         self.fence.ownership_epoch.store(
             pack_ownership_epoch(OwnershipState::Claimed(next), next),
@@ -534,13 +345,18 @@ impl HardwareArbiter {
         Ok(next)
     }
 
-    /// Transitions ownership after P0 handoff (`Free` on clean shutdown, `Fenced` on failure).
+    /// Transitions ownership after P0 handoff (`Free` on clean shutdown, `Fenced` on failure or
+    /// when `HardwareDomain::Ec` is `Poisoned`).
     pub fn release_ownership(&self, target: OwnershipState) -> (OwnershipState, u64) {
         let _tx = self.ownership_tx.lock().unwrap_or_else(|e| e.into_inner());
         let cur_epoch = self.fence.ownership_epoch.load(Ordering::Acquire) & EPOCH_MASK;
-        let resolved = match target {
-            OwnershipState::Free => OwnershipState::Free,
-            _ => OwnershipState::Fenced(cur_epoch),
+        let resolved = if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
+            OwnershipState::Fenced(cur_epoch)
+        } else {
+            match target {
+                OwnershipState::Free => OwnershipState::Free,
+                _ => OwnershipState::Fenced(cur_epoch),
+            }
         };
         self.fence
             .ownership_epoch
@@ -605,17 +421,16 @@ impl HardwareArbiter {
         u8_to_health(self.fence.health[domain as usize].load(Ordering::Acquire))
     }
 
-    /// Returns a snapshot of health statuses for all 6 domains.
+    /// Returns a map of all 6 domain health statuses.
     #[must_use]
     pub fn all_domain_health(&self) -> BTreeMap<String, HardwareHealth> {
-        let mut out = BTreeMap::new();
-        for domain in HardwareDomain::ALL {
-            out.insert(domain.as_str().to_string(), self.domain_health(domain));
-        }
-        out
+        HardwareDomain::ALL
+            .iter()
+            .map(|&d| (d.as_str().to_string(), self.domain_health(d)))
+            .collect()
     }
 
-    /// Executes `op` synchronously on the dedicated Single-Writer thread of `domain`.
+    /// Submits a synchronous closure to `domain`'s dedicated Single-Writer worker thread.
     pub fn execute_sync<T, F>(
         &self,
         domain: HardwareDomain,
@@ -629,20 +444,17 @@ impl HardwareArbiter {
         F: FnOnce(FencingToken) -> T + Send + 'static,
     {
         let dom = domain.as_str();
-        if let Some(from) = CURRENT_WORKER_DOMAIN.with(Cell::get) {
+        let dom_idx = domain as usize;
+        if let Some(current) = CURRENT_WORKER_DOMAIN.with(Cell::get) {
             return Err(ArbiterError::ReentrantCall {
-                from_domain: from.as_str(),
+                from_domain: current.as_str(),
                 target_domain: dom,
             });
         }
-        let dom_idx = domain as usize;
-        if self.fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
+        if self.domain_health(domain) == HardwareHealth::Poisoned {
             return Err(ArbiterError::DomainPoisoned { domain: dom });
         }
-
-        // Lock-free atomic admission of `(ownership, epoch)`.
         let (ownership, issued_epoch) = self.ownership_and_epoch();
-
         if priority != ArbiterPriority::P0Safety {
             if !matches!(ownership, OwnershipState::Claimed(_)) {
                 return Err(ArbiterError::Fenced {
@@ -663,13 +475,21 @@ impl HardwareArbiter {
         let exec = &self.executors[dom_idx];
         let slot = Arc::new(TaskSlot::<T>::new());
         let slot_for_worker = Arc::clone(&slot);
+        let slot_state_for_queue = Arc::clone(&slot.state);
 
         let boxed: BoxedTask = Box::new(
             move |fence: &FenceState, arg: Result<FencingToken, ArbiterError>| {
                 let out = match arg {
                     Err(err) => Err(err),
                     Ok(token) => {
-                        if token.is_cancelled()
+                        let current_epoch =
+                            fence.ownership_epoch.load(Ordering::Acquire) & EPOCH_MASK;
+                        if current_epoch != token.issued_epoch {
+                            Err(ArbiterError::StaleEpoch {
+                                issued_epoch: token.issued_epoch,
+                                current_epoch,
+                            })
+                        } else if token.is_cancelled()
                             || slot_for_worker
                                 .state
                                 .compare_exchange(
@@ -701,7 +521,6 @@ impl HardwareArbiter {
             },
         );
 
-        // Enqueue under per-domain lock.
         {
             let (lock, cvar) = &*exec.queue;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -710,6 +529,10 @@ impl HardwareArbiter {
             }
             if self.fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
                 return Err(ArbiterError::DomainPoisoned { domain: dom });
+            }
+            let pruned_p0 = q.prune_aborted();
+            if pruned_p0 > 0 {
+                self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
             }
 
             let stored_key = if priority == ArbiterPriority::P2Interactive {
@@ -732,6 +555,7 @@ impl HardwareArbiter {
                 issued_epoch,
                 is_p0: priority == ArbiterPriority::P0Safety,
                 coalesce_key: stored_key,
+                slot_state: slot_state_for_queue,
                 task: boxed,
             };
 
@@ -779,7 +603,6 @@ impl HardwareArbiter {
             cvar.notify_one();
         }
 
-        // Wait bounded by `timeout`.
         let guard = slot.result.lock().unwrap_or_else(|e| e.into_inner());
         let (mut guard, wait_res) = slot
             .cvar
@@ -790,7 +613,6 @@ impl HardwareArbiter {
             return res;
         }
         if wait_res.timed_out() {
-            // Release slot.result lock BEFORE mark_domain_poisoned so drain_all_with -> cancel never self-deadlocks!
             drop(guard);
             let prev = slot
                 .state
@@ -801,7 +623,14 @@ impl HardwareArbiter {
                     Ordering::Acquire,
                 )
                 .unwrap_or_else(|actual| actual);
-            // Poison the domain only when in-flight hardware I/O actually hung (or P0 EC timed out).
+            if prev == TASK_PENDING {
+                let (lock, _) = &*exec.queue;
+                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let pruned_p0 = q.prune_aborted();
+                if pruned_p0 > 0 {
+                    self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
+                }
+            }
             if prev == TASK_STARTED
                 || (domain == HardwareDomain::Ec && priority == ArbiterPriority::P0Safety)
             {
@@ -815,9 +644,10 @@ impl HardwareArbiter {
         Err(ArbiterError::CancelledBeforeStart)
     }
 
-    /// Signals all worker threads to stop in parallel, drains pending waiters, and joins non-wedged
-    /// workers within a shared `<= 200 ms` total budget so wedged OS I/O never deadlocks shutdown.
+    /// Signals all worker threads to stop in parallel, cancels in-flight tokens, drains pending
+    /// waiters, and joins non-wedged workers within a shared `<= 200 ms` total budget.
     pub fn shutdown_workers(&self) {
+        self.fence.shutting_down.store(true, Ordering::Release);
         let current_tid = thread::current().id();
         {
             let mut done = self

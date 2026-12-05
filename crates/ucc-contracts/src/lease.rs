@@ -144,7 +144,7 @@ impl LeaseHandle {
     /// non-root viewers cannot inspect other principals' `connection_id` or payload details.
     #[must_use]
     pub fn redacted_for(&self, viewer: &CallerPrincipal) -> Self {
-        let is_privileged = viewer.uid == Some(0) || viewer.quota_key == self.principal;
+        let is_privileged = viewer.is_privileged_admin() || viewer.quota_key == self.principal;
         if is_privileged {
             return self.clone();
         }

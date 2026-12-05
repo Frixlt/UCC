@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Domain types, priority queues, anti-starvation scheduling, and error taxonomy for
+//! [`crate::HardwareArbiter`].
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
+use thiserror::Error;
+use ucc_contracts::OwnershipState;
+
+use crate::arbiter::{FenceState, FencingToken, TASK_ABORTED};
+
+/// Physical hardware domain owning an exclusive Single-Writer OS worker thread (`M16 §1.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum HardwareDomain {
+    Ec = 0,
+    SysfsCpu = 1,
+    SysfsDevice = 2,
+    Nvml = 3,
+    HidLighting = 4,
+    BleCooler = 5,
+}
+
+impl HardwareDomain {
+    /// All 6 physical domains managed by `HardwareArbiter`.
+    pub const ALL: [HardwareDomain; 6] = [
+        Self::Ec,
+        Self::SysfsCpu,
+        Self::SysfsDevice,
+        Self::Nvml,
+        Self::HidLighting,
+        Self::BleCooler,
+    ];
+
+    /// Stable lowercase identifier matching `StateSnapshot::observed.domain_health`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ec => "ec",
+            Self::SysfsCpu => "sysfs_cpu",
+            Self::SysfsDevice => "sysfs_device",
+            Self::Nvml => "nvml",
+            Self::HidLighting => "hid_lighting",
+            Self::BleCooler => "ble_cooler",
+        }
+    }
+
+    /// Returns the single-bit `DomainMask` for this domain.
+    #[must_use]
+    pub const fn mask(self) -> DomainMask {
+        DomainMask(1u8 << (self as u8))
+    }
+}
+
+/// Bitmask of physical hardware domains required by an operation (`M16 §1.4`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct DomainMask(pub u8);
+
+impl DomainMask {
+    pub const NONE: Self = Self(0);
+    pub const EC: Self = HardwareDomain::Ec.mask();
+    pub const SYSFS_CPU: Self = HardwareDomain::SysfsCpu.mask();
+    pub const SYSFS_DEVICE: Self = HardwareDomain::SysfsDevice.mask();
+    pub const NVML: Self = HardwareDomain::Nvml.mask();
+    pub const HID_LIGHTING: Self = HardwareDomain::HidLighting.mask();
+    pub const BLE_COOLER: Self = HardwareDomain::BleCooler.mask();
+
+    /// Bitwise union of two masks.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns `true` if `domain` is included in this mask.
+    #[must_use]
+    pub const fn contains(self, domain: HardwareDomain) -> bool {
+        (self.0 & domain.mask().0) != 0
+    }
+}
+
+/// Priority classes enforced by `HardwareArbiter` (`P0 > P1 > P2 > P3 > P4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum ArbiterPriority {
+    P0Safety = 0,
+    P1ProfileTx = 1,
+    P2Interactive = 2,
+    P3Periodic = 3,
+    P4Telemetry = 4,
+}
+
+/// Per-domain bounded queue limits (`M16 §1.4`, §4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArbiterLimits {
+    pub p1_limit: usize,
+    pub p2_limit: usize,
+    pub p3_limit: usize,
+    pub p4_limit: usize,
+}
+
+impl Default for ArbiterLimits {
+    fn default() -> Self {
+        Self {
+            p1_limit: 8,
+            p2_limit: 32,
+            p3_limit: 8,
+            p4_limit: 4,
+        }
+    }
+}
+
+/// Errors returned by `HardwareArbiter`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ArbiterError {
+    #[error("domain `{domain}` is poisoned; no second writer thread will be spawned")]
+    DomainPoisoned { domain: &'static str },
+    #[error("arbiter fenced (ownership={ownership:?}) for domain `{domain}`")]
+    Fenced {
+        domain: &'static str,
+        ownership: OwnershipState,
+    },
+    #[error("stale arbiter epoch: issued {issued_epoch}, current {current_epoch}")]
+    StaleEpoch {
+        issued_epoch: u64,
+        current_epoch: u64,
+    },
+    #[error("queue full for domain `{domain}` at priority {priority:?}")]
+    QueueFull {
+        domain: &'static str,
+        priority: ArbiterPriority,
+    },
+    #[error("operation timed out on domain `{domain}` after {timeout_ms} ms")]
+    TimedOut {
+        domain: &'static str,
+        timeout_ms: u64,
+    },
+    #[error("operation coalesced by a newer interactive request on domain `{domain}`")]
+    Coalesced { domain: &'static str },
+    #[error("operation cancelled before hardware write due to P0 fencing or eviction")]
+    CancelledBeforeStart,
+    #[error("task panicked inside worker for domain `{domain}`")]
+    TaskPanicked { domain: &'static str },
+    #[error("reentrant arbiter call from worker `{from_domain}` into `{target_domain}` forbidden")]
+    ReentrantCall {
+        from_domain: &'static str,
+        target_domain: &'static str,
+    },
+    #[error("arbiter worker for domain `{domain}` has stopped")]
+    WorkerStopped { domain: &'static str },
+}
+
+pub(crate) type BoxedTask =
+    Box<dyn FnOnce(&FenceState, Result<FencingToken, ArbiterError>) + Send + 'static>;
+
+pub(crate) struct QueuedTask {
+    pub(crate) issued_epoch: u64,
+    pub(crate) is_p0: bool,
+    pub(crate) coalesce_key: Option<String>,
+    pub(crate) slot_state: Arc<AtomicU8>,
+    pub(crate) task: BoxedTask,
+}
+
+impl QueuedTask {
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.slot_state.load(Ordering::Acquire) == TASK_ABORTED
+    }
+
+    pub(crate) fn cancel(self, fence: &FenceState, err: ArbiterError) {
+        (self.task)(fence, Err(err));
+    }
+}
+
+pub(crate) struct DomainQueue {
+    pub(crate) p0: VecDeque<QueuedTask>,
+    pub(crate) p1: VecDeque<QueuedTask>,
+    pub(crate) p2: VecDeque<QueuedTask>,
+    pub(crate) p3: VecDeque<QueuedTask>,
+    pub(crate) p4: VecDeque<QueuedTask>,
+    pub(crate) stopped: bool,
+    pub(crate) consecutive_high_pri: u8,
+    pub(crate) consecutive_above_p4: u8,
+}
+
+impl DomainQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            p0: VecDeque::new(),
+            p1: VecDeque::new(),
+            p2: VecDeque::new(),
+            p3: VecDeque::new(),
+            p4: VecDeque::new(),
+            stopped: false,
+            consecutive_high_pri: 0,
+            consecutive_above_p4: 0,
+        }
+    }
+
+    /// Removes already-aborted timed-out entries from all priority queues, returning how many
+    /// `P0Safety` entries were pruned so the caller can decrement `p0_pending`.
+    pub(crate) fn prune_aborted(&mut self) -> usize {
+        let p0_before = self.p0.len();
+        self.p0.retain(|t| !t.is_aborted());
+        let pruned_p0 = p0_before.saturating_sub(self.p0.len());
+        self.p1.retain(|t| !t.is_aborted());
+        self.p2.retain(|t| !t.is_aborted());
+        self.p3.retain(|t| !t.is_aborted());
+        self.p4.retain(|t| !t.is_aborted());
+        pruned_p0
+    }
+
+    fn pop_live(q: &mut VecDeque<QueuedTask>) -> Option<QueuedTask> {
+        while let Some(t) = q.pop_front() {
+            if !t.is_aborted() {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    /// Priority scheduling with anti-starvation budgets for P3 (after 8 P1/P2) and P4 (after 16 non-P4).
+    /// Returns `(pruned_p0_count, next_live_task)`.
+    pub(crate) fn pop_next(&mut self) -> (usize, Option<(ArbiterPriority, QueuedTask)>) {
+        let mut pruned_p0 = 0usize;
+        while let Some(t) = self.p0.pop_front() {
+            if t.is_aborted() {
+                pruned_p0 += 1;
+                continue;
+            }
+            return (pruned_p0, Some((ArbiterPriority::P0Safety, t)));
+        }
+        if self.consecutive_above_p4 >= 16 {
+            if let Some(t) = Self::pop_live(&mut self.p4) {
+                self.consecutive_above_p4 = 0;
+                return (pruned_p0, Some((ArbiterPriority::P4Telemetry, t)));
+            }
+        }
+        if self.consecutive_high_pri >= 8 {
+            if let Some(t) = Self::pop_live(&mut self.p3) {
+                self.consecutive_high_pri = 0;
+                self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
+                return (pruned_p0, Some((ArbiterPriority::P3Periodic, t)));
+            }
+            if let Some(t) = Self::pop_live(&mut self.p4) {
+                self.consecutive_high_pri = 0;
+                self.consecutive_above_p4 = 0;
+                return (pruned_p0, Some((ArbiterPriority::P4Telemetry, t)));
+            }
+        }
+        if let Some(t) = Self::pop_live(&mut self.p1) {
+            self.consecutive_high_pri = self.consecutive_high_pri.saturating_add(1);
+            self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
+            return (pruned_p0, Some((ArbiterPriority::P1ProfileTx, t)));
+        }
+        if let Some(t) = Self::pop_live(&mut self.p2) {
+            self.consecutive_high_pri = self.consecutive_high_pri.saturating_add(1);
+            self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
+            return (pruned_p0, Some((ArbiterPriority::P2Interactive, t)));
+        }
+        if let Some(t) = Self::pop_live(&mut self.p3) {
+            self.consecutive_high_pri = 0;
+            self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
+            return (pruned_p0, Some((ArbiterPriority::P3Periodic, t)));
+        }
+        if let Some(t) = Self::pop_live(&mut self.p4) {
+            self.consecutive_above_p4 = 0;
+            return (pruned_p0, Some((ArbiterPriority::P4Telemetry, t)));
+        }
+        (pruned_p0, None)
+    }
+
+    pub(crate) fn drain_all_with(&mut self, fence: &FenceState, err: ArbiterError) -> usize {
+        let p0_drained = self.p0.len();
+        for q in [
+            &mut self.p0,
+            &mut self.p1,
+            &mut self.p2,
+            &mut self.p3,
+            &mut self.p4,
+        ] {
+            while let Some(t) = q.pop_front() {
+                t.cancel(fence, err.clone());
+            }
+        }
+        p0_drained
+    }
+}

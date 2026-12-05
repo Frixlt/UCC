@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arbiter;
+mod arbiter_queue;
 pub mod controllers;
 pub mod event_bus;
 pub mod executor;

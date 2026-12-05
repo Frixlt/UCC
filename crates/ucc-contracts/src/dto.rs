@@ -12,7 +12,7 @@ use ucc_core::execution::{LifecycleState, OwnershipState};
 use crate::action::ActionOutcome;
 use crate::capability::CapabilitySnapshot;
 use crate::lease::LeaseHandle;
-use crate::version::{ContractVersion, CONTRACT_VERSION};
+use crate::version::ContractVersion;
 
 /// Wire response DTO for `GetCapabilitiesJSON() -> s`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,7 +26,7 @@ impl GetCapabilitiesResponseDto {
     #[must_use]
     pub fn from_snapshot(snapshot: CapabilitySnapshot) -> Self {
         Self {
-            contract_version: CONTRACT_VERSION,
+            contract_version: snapshot.contract_version,
             snapshot,
         }
     }
@@ -73,10 +73,15 @@ pub struct GetDiagnosticsResponseDto {
     pub transition_status: String,
     pub arbiter_epoch: u64,
     pub published_revision: u64,
+    #[serde(default)]
     pub domain_health: BTreeMap<String, String>,
-    pub active_lease_count: usize,
+    #[serde(default)]
+    pub active_lease_count: u64,
+    #[serde(default)]
     pub freshness: DiagnosticsFreshnessDto,
+    #[serde(default)]
     pub mode_reapply_pending: bool,
+    #[serde(default)]
     pub durability_unknown: bool,
 }
 

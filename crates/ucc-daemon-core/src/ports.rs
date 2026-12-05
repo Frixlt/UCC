@@ -59,9 +59,7 @@ pub trait ActionHardwarePort: Send + Sync {
         now_awake_ns: u64,
     ) -> Result<Value, ActionError> {
         let _ = (auth, session, lease, now_awake_ns);
-        Err(unbound_error(
-            ucc_contracts::ActionPayload::Core(cmd.clone()).action_id_str(),
-        ))
+        Err(unbound_error(cmd.action_id_str()))
     }
 }
 

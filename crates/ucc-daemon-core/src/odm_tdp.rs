@@ -207,7 +207,7 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
         let Ok(post_odm) = self.port.read_odm_mode() else {
             return CasOutcome::Failed("post-rollback ODM readback failed".to_string());
         };
-        if post_tdp != base_tdp || post_odm.is_some_and(|m| m != mode) {
+        if post_tdp != base_tdp || post_odm != Some(mode) {
             return CasOutcome::Failed("post-rollback readback mismatch".to_string());
         }
         CasOutcome::Swapped

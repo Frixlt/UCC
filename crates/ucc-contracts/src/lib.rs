@@ -16,12 +16,14 @@ pub mod privilege;
 pub mod version;
 
 pub use action::{
-    check_json_depth, fan_profile_requires_manage_hardware, is_valid_pump_voltage_code,
+    check_json_depth, fan_profile_requires_manage_hardware,
+    fan_profile_value_requires_manage_hardware, is_valid_pump_voltage_code,
     profile_requires_manage_hardware, profile_value_requires_manage_hardware,
     validate_fan_profile_pump_safety, validate_profile_pump_safety, validate_pump_voltage_code,
     ActionEnvelope, ActionError, ActionErrorCode, ActionId, ActionOrigin, ActionOutcome,
     ActionPayload, ActionRequest, CoreCommand, FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_ACTION_DEADLINE_MS,
-    MAX_ACTION_JSON_DEPTH, MAX_ACTION_REQUEST_BYTES, MAX_IDEMPOTENCY_KEY_LEN,
+    MAX_ACTION_JSON_DEPTH, MAX_ACTION_REQUEST_BYTES, MAX_BATCH_STATE_MAP_ENTRIES,
+    MAX_IDEMPOTENCY_KEY_LEN, MAX_IDENTIFIER_LEN, MAX_SAFE_PUMP_TABLE_SPEED,
 };
 pub use capability::{
     CapabilityAvailability, CapabilityConstraints, CapabilityDescriptor, CapabilityDomain,

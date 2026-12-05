@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -30,11 +30,6 @@ struct JournalRecordLine {
 }
 
 /// Minimal header used to detect future `schema_version` before full deserialization (fail-closed downgrade).
-#[derive(Debug, Deserialize)]
-struct SchemaHeader {
-    schema_version: u16,
-}
-
 struct Fnv1a64(u64);
 
 impl Fnv1a64 {
@@ -214,13 +209,20 @@ impl TxJournal {
             ));
         }
 
-        if let Err(err) = file.write_all(&batch_buf).and_then(|()| file.sync_all()) {
+        if let Err(err) = file
+            .write_all(&batch_buf)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                if prev_len == 0 {
+                    sync_parent_dir(&self.path)
+                } else {
+                    Ok(())
+                }
+            })
+        {
             let _ = file.set_len(prev_len);
             let _ = file.sync_all();
             return Err(err);
-        }
-        if prev_len == 0 {
-            sync_parent_dir(&self.path)?;
         }
         Ok(())
     }
@@ -298,19 +300,9 @@ impl TxJournal {
             }
 
             // A record at EOF without a trailing newline is an uncommitted/torn tail; still check
-            // schema_version first so future-schema downgrade fails closed even on the last line.
+            // schema_version (both complete JSON and partial prefix) so downgrade fails closed.
             if at_eof && !buf.ends_with(b"\n") {
-                if let Ok(hdr) = serde_json::from_str::<SchemaHeader>(line_str) {
-                    if hdr.schema_version != TX_JOURNAL_SCHEMA_VERSION {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "unsupported TxJournal schema_version {}",
-                                hdr.schema_version
-                            ),
-                        ));
-                    }
-                }
+                check_incompatible_schema_prefix(line_str)?;
                 truncated_torn_tail = true;
                 break;
             }
@@ -328,10 +320,6 @@ impl TxJournal {
                     }
                     let expected_ck = entry_checksum(rec.schema_version, rec.tx_id, &rec.entry)?;
                     if rec.checksum_fnv64 != expected_ck {
-                        if at_eof {
-                            truncated_torn_tail = true;
-                            break;
-                        }
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("corrupt TxJournal checksum at line {line_num}"),
@@ -343,18 +331,19 @@ impl TxJournal {
                     valid_end_offset = next_offset;
                 }
                 Err(err) => {
-                    if let Ok(hdr) = serde_json::from_str::<SchemaHeader>(line_str) {
-                        if hdr.schema_version != TX_JOURNAL_SCHEMA_VERSION {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "unsupported TxJournal schema_version {}",
-                                    hdr.schema_version
-                                ),
-                            ));
-                        }
+                    check_incompatible_schema_value(line_str)?;
+                    // A complete newline-terminated line that parses as valid JSON but violates
+                    // the v1 schema (e.g. unknown fields or non-u16 schema_version) fails closed.
+                    if serde_json::from_str::<serde_json::Value>(line_str).is_ok() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "incompatible or corrupt TxJournal JSON at line {line_num}: {err}"
+                            ),
+                        ));
                     }
                     if at_eof {
+                        check_incompatible_schema_prefix(line_str)?;
                         truncated_torn_tail = true;
                         break;
                     }
@@ -417,11 +406,15 @@ impl TxJournal {
         let report = self.replay_and_recover_locked()?;
         let retain: BTreeSet<u64> = retain_tx_ids.iter().copied().collect();
 
-        let tmp_path = self
-            .path
-            .with_extension(format!("tmp.{}", std::process::id()));
+        if report.valid_entries.is_empty() && !self.path.exists() {
+            return Ok(());
+        }
+        static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = COMPACT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_os = self.path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp_os);
         let write_and_rename = || -> io::Result<()> {
-            let _ = fs::remove_file(&tmp_path);
             let mut opts = OpenOptions::new();
             opts.create_new(true).write(true);
             #[cfg(unix)]
@@ -455,4 +448,52 @@ impl TxJournal {
         }
         Ok(())
     }
+}
+
+fn check_incompatible_schema_value(line_str: &str) -> io::Result<()> {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(line_str) {
+        if let Some(sv) = val.get("schema_version") {
+            if sv.as_u64() != Some(u64::from(TX_JOURNAL_SCHEMA_VERSION)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported TxJournal schema_version {sv}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_incompatible_schema_prefix(line_str: &str) -> io::Result<()> {
+    check_incompatible_schema_value(line_str)?;
+    const KEY: &str = "\"schema_version\"";
+    if let Some(pos) = line_str.find(KEY) {
+        let rest = line_str[pos + KEY.len()..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val_part = after_colon.trim_start();
+            if val_part.starts_with('"') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported non-integer TxJournal schema_version",
+                ));
+            }
+            let digits: String = val_part
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if !digits.is_empty() {
+                let is_delimited = val_part[digits.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| matches!(c, ',' | '}' | ' ' | '\t' | '\r' | '\n'));
+                if is_delimited && digits.parse::<u16>().ok() != Some(TX_JOURNAL_SCHEMA_VERSION) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unsupported TxJournal schema_version {digits}"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }

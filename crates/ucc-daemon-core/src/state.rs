@@ -262,6 +262,20 @@ pub struct DomainRevisions {
     pub gpu_ctgp_gen: u64,
 }
 
+impl DomainRevisions {
+    /// Enforces monotonic non-decreasing per-domain revisions against `prev`.
+    pub fn clamp_monotonic_against(&mut self, prev: &Self) {
+        self.profile_gen = self.profile_gen.max(prev.profile_gen);
+        self.cooling_gen = self.cooling_gen.max(prev.cooling_gen);
+        self.charging_gen = self.charging_gen.max(prev.charging_gen);
+        self.lighting_gen = self.lighting_gen.max(prev.lighting_gen);
+        self.power_devices_gen = self.power_devices_gen.max(prev.power_devices_gen);
+        self.cpu_overlay_rev = self.cpu_overlay_rev.max(prev.cpu_overlay_rev);
+        self.display_gen = self.display_gen.max(prev.display_gen);
+        self.gpu_ctgp_gen = self.gpu_ctgp_gen.max(prev.gpu_ctgp_gen);
+    }
+}
+
 /// Desired logical daemon configuration & active overlays (`M16 §1.3`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -309,6 +323,14 @@ pub struct AppliedState {
     pub durability_unknown: bool,
 }
 
+impl AppliedState {
+    /// Enforces monotonic commit watermarks against `prev` (`C05`).
+    pub fn clamp_monotonic_against(&mut self, prev: &Self) {
+        self.committed_gen = self.committed_gen.max(prev.committed_gen);
+        self.committed_at_ns = self.committed_at_ns.max(prev.committed_at_ns);
+    }
+}
+
 /// Live EC-backed hardware readback snapshot (read lock-free from `StateStore`, 0 inline EC I/O).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -347,6 +369,16 @@ pub struct ObservedState {
     pub lifecycle: LifecycleState,
     pub ownership: OwnershipState,
     pub arbiter_epoch: u64,
+}
+
+impl ObservedState {
+    /// Updates a domain's health entry without ever downgrading `HardwareHealth::Poisoned`.
+    pub fn set_domain_health_preserving_poison(&mut self, domain: &str, health: HardwareHealth) {
+        if self.domain_health.get(domain) == Some(&HardwareHealth::Poisoned) {
+            return;
+        }
+        self.domain_health.insert(domain.to_string(), health);
+    }
 }
 
 impl Default for ObservedState {
@@ -406,6 +438,7 @@ mod arc_serde {
 
 /// Immutable, atomically published daemon state snapshot (`ArcSwap<StateSnapshot>`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StateSnapshot {
     /// Monotonic publication revision (distinct from per-domain resource revisions per `C05`).
     pub published_revision: u64,
@@ -489,40 +522,14 @@ impl StateStore {
     where
         F: FnOnce(&mut StateTransition<'_>),
     {
-        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let current = self.inner.load();
-        let prev_rev = current.published_revision;
-        let prev_freshness = current.observed.freshness;
-        let mut desired = (*current.desired).clone();
-        let mut applied = (*current.applied).clone();
-        let mut observed = (*current.observed).clone();
-        let mut transition_status = current.transition_status;
-        drop(current);
-
-        let mut tx = StateTransition {
-            desired: &mut desired,
-            applied: &mut applied,
-            observed: &mut observed,
-            transition_status: &mut transition_status,
-        };
-        mutate(&mut tx);
-
-        observed.freshness.clamp_monotonic_against(&prev_freshness);
-
-        let next_rev = prev_rev
-            .checked_add(1)
-            .expect("StateStore published_revision overflow");
-        let next = Arc::new(StateSnapshot {
-            published_revision: next_rev,
-            desired: Arc::new(desired),
-            applied: Arc::new(applied),
-            observed: Arc::new(observed),
-            transition_status,
-        });
-        let prev = self.inner.swap(Arc::clone(&next));
-        drop(_guard);
-        drop(prev);
-        (next_rev, next)
+        match self.try_commit_transition_result::<(), std::convert::Infallible, _>(None, |tx| {
+            mutate(tx);
+            Ok(())
+        }) {
+            Ok((rev, snap, ())) => (rev, snap),
+            Err(Ok(_)) => unreachable!("CAS check is skipped when expected_revision is None"),
+            Err(Err(never)) => match never {},
+        }
     }
 
     /// Atomically checks `expected_revision` (CAS) under `writer_lock`, runs fallible `mutate`,
@@ -545,6 +552,11 @@ impl StateStore {
             }
         }
         let prev_freshness = current.observed.freshness;
+        let prev_revisions = current.desired.revisions.clone();
+        let prev_applied_watermarks = (
+            current.applied.committed_gen,
+            current.applied.committed_at_ns,
+        );
         let mut desired = (*current.desired).clone();
         let mut applied = (*current.applied).clone();
         let mut observed = (*current.observed).clone();
@@ -569,6 +581,9 @@ impl StateStore {
         };
 
         observed.freshness.clamp_monotonic_against(&prev_freshness);
+        desired.revisions.clamp_monotonic_against(&prev_revisions);
+        applied.committed_gen = applied.committed_gen.max(prev_applied_watermarks.0);
+        applied.committed_at_ns = applied.committed_at_ns.max(prev_applied_watermarks.1);
 
         let next_rev = prev_rev
             .checked_add(1)
@@ -596,45 +611,17 @@ impl StateStore {
     where
         F: FnOnce(&mut StateTransition<'_>),
     {
-        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let current = self.inner.load();
-        let prev_rev = current.published_revision;
-        if let Some(expected) = expected_revision {
-            if prev_rev != expected {
-                return Err(prev_rev);
-            }
+        match self.try_commit_transition_result::<(), std::convert::Infallible, _>(
+            expected_revision,
+            |tx| {
+                mutate(tx);
+                Ok(())
+            },
+        ) {
+            Ok((rev, snap, ())) => Ok((rev, snap)),
+            Err(Ok(actual)) => Err(actual),
+            Err(Err(never)) => match never {},
         }
-        let prev_freshness = current.observed.freshness;
-        let mut desired = (*current.desired).clone();
-        let mut applied = (*current.applied).clone();
-        let mut observed = (*current.observed).clone();
-        let mut transition_status = current.transition_status;
-        drop(current);
-
-        let mut tx = StateTransition {
-            desired: &mut desired,
-            applied: &mut applied,
-            observed: &mut observed,
-            transition_status: &mut transition_status,
-        };
-        mutate(&mut tx);
-
-        observed.freshness.clamp_monotonic_against(&prev_freshness);
-
-        let next_rev = prev_rev
-            .checked_add(1)
-            .expect("StateStore published_revision overflow");
-        let next = Arc::new(StateSnapshot {
-            published_revision: next_rev,
-            desired: Arc::new(desired),
-            applied: Arc::new(applied),
-            observed: Arc::new(observed),
-            transition_status,
-        });
-        let prev = self.inner.swap(Arc::clone(&next));
-        drop(_guard);
-        drop(prev);
-        Ok((next_rev, next))
     }
 
     /// Publishes a P4 telemetry observation while protecting newer P1/P2 write-through managed

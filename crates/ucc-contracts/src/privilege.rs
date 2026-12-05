@@ -44,13 +44,19 @@ pub struct CallerPrincipal {
 impl CallerPrincipal {
     /// Creates an internal core principal.
     #[must_use]
-    pub fn internal(name: impl Into<String>) -> Self {
+    pub fn internal(name: impl AsRef<str>) -> Self {
         Self {
-            quota_key: format!("internal:{}", name.into()),
+            quota_key: format!("internal:{}", name.as_ref()),
             uid: Some(0),
             pid: None,
             transport_id: None,
         }
+    }
+
+    /// Returns `true` when this principal represents POSIX root or Windows SYSTEM/Administrators.
+    #[must_use]
+    pub fn is_privileged_admin(&self) -> bool {
+        self.uid == Some(0) || matches!(self.quota_key.as_str(), "S-1-5-18" | "S-1-5-32-544")
     }
 
     /// Creates a POSIX UID principal.
@@ -76,7 +82,7 @@ pub struct AuthContext {
 impl AuthContext {
     /// Creates an internal core `AuthContext` with `ManageHardware` privilege.
     #[must_use]
-    pub fn core_internal(name: impl Into<String>) -> Self {
+    pub fn core_internal(name: impl AsRef<str>) -> Self {
         Self {
             principal: CallerPrincipal::internal(name),
             granted: PrivilegeLevel::ManageHardware,
