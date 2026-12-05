@@ -4588,8 +4588,8 @@ fn extract_validation_gen_reexports(prod: &str) -> std::collections::BTreeSet<St
         if brace_depth == 0
             && i + 3 <= n
             && &bytes[i..i + 3] == b"use"
-            && (i == 0 || !is_ident_continue(bytes[i - 1]))
-            && (i + 3 == n || !is_ident_continue(bytes[i + 3]))
+            && !prev_char_is_ident_continue(prod, i)
+            && !prod[i + 3..].chars().next().is_some_and(is_rust_ident_char)
         {
             let mut j = i + 3;
             while j < n && bytes[j].is_ascii_whitespace() {
@@ -4614,13 +4614,15 @@ fn extract_validation_gen_reexports(prod: &str) -> std::collections::BTreeSet<St
                     .collect();
                 if let Some(rest) = compact.strip_prefix("super::validation_gen::") {
                     if let Some(group) = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
-                        for item in group.split(',') {
-                            let item = item.trim();
-                            if !item.is_empty()
-                                && item != "*"
-                                && item.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                            {
-                                out.insert(item.to_string());
+                        if !group.contains('{') && !group.contains('}') {
+                            for item in group.split(',') {
+                                let item = item.trim();
+                                if !item.is_empty()
+                                    && item != "*"
+                                    && item.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                {
+                                    out.insert(item.to_string());
+                                }
                             }
                         }
                     } else if !rest.is_empty()
@@ -4778,6 +4780,14 @@ fn validate_kernel_validation_source(
         match parsed_consts.get(name) {
             Some(Ok(Some(actual))) => {
                 extracted_vals.insert(name, *actual);
+                if allow_ssot_delegation
+                    && name != "UWCC_DEADMAN_MAX_GEN_JUMP"
+                    && gen_reexports.contains(name)
+                {
+                    violations.push(format!(
+                        "{rel_path}: duplicate safety constant `{name}` (both re-exported and redefined)"
+                    ));
+                }
                 if *actual < min_allowed {
                     violations.push(format!(
                         "{rel_path}: `{name}` relaxed to {actual} (min permitted {min_allowed})"
@@ -4795,6 +4805,12 @@ fn validate_kernel_validation_source(
         }
     }
 
+    let effective_val = |name: &str, ssot_fallback: u64| -> Option<u64> {
+        extracted_vals.get(name).copied().or_else(|| {
+            (allow_ssot_delegation && gen_reexports.contains(name)).then_some(ssot_fallback)
+        })
+    };
+
     match parsed_consts.get("UWCC_DEADMAN_DEFAULT_MS") {
         Some(Ok(Some(default_ms))) => {
             if allow_ssot_delegation && gen_reexports.contains("UWCC_DEADMAN_DEFAULT_MS") {
@@ -4802,9 +4818,9 @@ fn validate_kernel_validation_source(
                     "{rel_path}: duplicate safety constant `UWCC_DEADMAN_DEFAULT_MS` (both re-exported and redefined)"
                 ));
             }
-            if let (Some(&min_ms), Some(&max_ms)) = (
-                extracted_vals.get("UWCC_DEADMAN_MIN_MS"),
-                extracted_vals.get("UWCC_DEADMAN_MAX_MS"),
+            if let (Some(min_ms), Some(max_ms)) = (
+                effective_val("UWCC_DEADMAN_MIN_MS", bounds.min_deadman_ms),
+                effective_val("UWCC_DEADMAN_MAX_MS", bounds.max_deadman_ms),
             ) {
                 if *default_ms < min_ms || *default_ms > max_ms {
                     violations.push(format!(
@@ -4823,14 +4839,25 @@ fn validate_kernel_validation_source(
         Some(Err(err)) => violations.push(format!("{rel_path}: {err}")),
     }
 
-    for (min_name, max_name) in [
-        ("UWCC_DEADMAN_MIN_MS", "UWCC_DEADMAN_MAX_MS"),
-        ("EC_READ_ADDR_MIN", "EC_READ_ADDR_MAX"),
-        ("UWCC_MUX_MODE_MIN", "UWCC_MUX_MODE_MAX"),
+    for (min_name, max_name, min_fallback, max_fallback) in [
+        (
+            "UWCC_DEADMAN_MIN_MS",
+            "UWCC_DEADMAN_MAX_MS",
+            bounds.min_deadman_ms,
+            bounds.max_deadman_ms,
+        ),
+        (
+            "EC_READ_ADDR_MIN",
+            "EC_READ_ADDR_MAX",
+            bounds.min_ec_read_addr,
+            bounds.max_ec_read_addr,
+        ),
+        ("UWCC_MUX_MODE_MIN", "UWCC_MUX_MODE_MAX", 1, 4),
     ] {
-        if let (Some(&min_v), Some(&max_v)) =
-            (extracted_vals.get(min_name), extracted_vals.get(max_name))
-        {
+        if let (Some(min_v), Some(max_v)) = (
+            effective_val(min_name, min_fallback),
+            effective_val(max_name, max_fallback),
+        ) {
             if min_v > max_v {
                 violations.push(format!(
                     "{rel_path}: inverted range `{min_name}` ({min_v}) > `{max_name}` ({max_v})"
@@ -5518,6 +5545,23 @@ pub const INV: SafetyInvariant = SafetyInvariant {
         assert!(bad_delegation
             .iter()
             .any(|v| v.contains("ec_write_clear_mask")));
+
+        // Partial re-export with out-of-range local UWCC_DEADMAN_DEFAULT_MS or nested use group must fail closed.
+        let partial_oob = live.replace("UWCC_DEADMAN_DEFAULT_MS,", "")
+            + "
+pub(crate) const UWCC_DEADMAN_DEFAULT_MS: u32 = 999_999;
+";
+        let bad_partial =
+            validate_kernel_validation_content(&partial_oob, KernelSafetyBounds::default());
+        assert!(
+            bad_partial
+                .iter()
+                .any(|v| v.contains("UWCC_DEADMAN_DEFAULT_MS") && v.contains("outside")),
+            "got: {bad_partial:?}"
+        );
+        let nested_reexport = "use super::validation_gen::{sub::{A, UWCC_PWBT_MAX_WATTS, B}};
+";
+        assert!(!extract_validation_gen_reexports(nested_reexport).contains("UWCC_PWBT_MAX_WATTS"));
 
         // Relaxing PWBT ceiling or dropping 0x07C5 force-clear in validation_gen.rs must fail closed.
         let gen_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

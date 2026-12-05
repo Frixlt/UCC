@@ -81,7 +81,7 @@ ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"
         self.migrate_hook()
         self.assertEqual(self.hook_state(), 'enabled')
         self.assertTrue((self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
-        self.assertFalse((self.root / 'etc/systemd/system/hibernate.target.wants/uccd-pre-sleep.service').exists())
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/hibernate.target.wants/uccd-pre-sleep.service'))
 
     def test_mask_is_preserved_even_with_legacy_links(self):
         self.unit_link('etc/systemd/system/uccd-sleep.service', '/dev/null')
@@ -98,7 +98,7 @@ ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"
         self.migrate_hook()
         self.assertEqual(self.hook_state(), 'enabled-runtime')
         self.assertTrue((self.root / 'run/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
-        self.assertFalse((self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service').exists())
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
 
     def test_runtime_legacy_pre_sleep_migrates_as_runtime_only(self):
         self.unit_link('run/systemd/system/suspend.target.wants/uccd-pre-sleep.service',
@@ -107,7 +107,7 @@ ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"
         self.migrate_hook()
         self.assertEqual(self.hook_state(), 'enabled-runtime')
         self.assertTrue((self.root / 'run/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
-        self.assertFalse((self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service').exists())
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
 
 
 class PackageSettingsUpgradeTest(unittest.TestCase):
