@@ -2658,6 +2658,16 @@ impl PlatformBackend for UwccBackend {
         self.transport.mux_set(raw)
     }
 
+    fn is_deadman_lease_claimed(&self) -> bool {
+        if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
+            return false;
+        }
+        self.deadman_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claimed
+    }
+
     fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
         if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
             return Ok(());

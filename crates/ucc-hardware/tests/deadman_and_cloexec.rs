@@ -453,3 +453,53 @@ fn deadman_uapi_upgrade_compatibility_matrix() {
         .set_fan_speed_percent(0, 60)
         .expect("matched build must allow protected manual fan control");
 }
+
+#[test]
+fn issue_52_is_deadman_lease_claimed_reflects_true_ownership_and_auto_fan_stays_unclaimed() {
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+
+    // 1. Auto-fan mode: EC is available, lease has NOT been claimed yet.
+    assert!(backend.is_available());
+    assert!(
+        !backend.is_deadman_lease_claimed(),
+        "EC available in auto-fan mode must report deadman lease unclaimed before any manual write"
+    );
+
+    // A no-op heartbeat_deadman() returns Ok(()) in auto-fan mode without claiming ownership.
+    let journal_before = transport.journal().len();
+    backend
+        .heartbeat_deadman()
+        .expect("heartbeat_deadman is a no-op when lease is unclaimed");
+    assert_eq!(
+        transport.journal().len(),
+        journal_before,
+        "heartbeat_deadman and is_deadman_lease_claimed must perform zero I/O while unclaimed"
+    );
+    assert!(
+        !backend.is_deadman_lease_claimed(),
+        "successful no-op heartbeat_deadman() must not mark deadman lease as claimed"
+    );
+
+    // 2. Manual write claims ownership; subsequent heartbeat keeps lease claimed.
+    backend
+        .set_fan_speed_percent(0, 60)
+        .expect("manual fan write claims deadman lease");
+    assert!(backend.is_deadman_lease_claimed());
+    backend
+        .heartbeat_deadman()
+        .expect("heartbeat succeeds while lease is claimed");
+    assert!(backend.is_deadman_lease_claimed());
+
+    // 3. Resetting lease (e.g. after resume) clears claimed state back to false.
+    backend.reset_deadman_lease();
+    assert!(!backend.is_deadman_lease_claimed());
+
+    // 4. MockPlatformBackend defaults to false and supports deterministic toggling.
+    let mock = ucc_hardware::MockPlatformBackend::uniwill_default();
+    assert!(!mock.is_deadman_lease_claimed());
+    mock.set_mock_deadman_lease_claimed(true);
+    assert!(mock.is_deadman_lease_claimed());
+    mock.reset_deadman_lease();
+    assert!(!mock.is_deadman_lease_claimed());
+}

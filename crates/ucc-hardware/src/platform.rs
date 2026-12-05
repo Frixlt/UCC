@@ -320,6 +320,16 @@ pub trait PlatformBackend: Send + Sync {
         Err(PlatformError::Unsupported("Display MUX unsupported"))
     }
 
+    /// Returns `true` when this backend currently holds an active dead-man watchdog ownership
+    /// lease (strictly read-only: performs no hardware I/O and never claims ownership).
+    ///
+    /// Note that [`Self::heartbeat_deadman`] returns `Ok(())` as a no-op when ownership has not
+    /// been claimed (e.g., auto-fan mode), so diagnostics must consult this method rather than
+    /// inferring ownership from a successful `heartbeat_deadman()` call.
+    fn is_deadman_lease_claimed(&self) -> bool {
+        false
+    }
+
     /// Sends a periodic kernel dead-man watchdog heartbeat when fan ownership is claimed.
     fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
         Ok(())
@@ -976,6 +986,7 @@ pub struct MockPlatformBackend {
     win_lock: AtomicBool,
     usb_sleep_charging: AtomicBool,
     fan_boost: AtomicBool,
+    deadman_lease_claimed: AtomicBool,
     capabilities: Mutex<PlatformCapabilities>,
     fan_temps: Mutex<HashMap<usize, Result<i32, ()>>>,
     fan_speeds: Mutex<HashMap<usize, u8>>,
@@ -1003,6 +1014,7 @@ impl MockPlatformBackend {
             win_lock: AtomicBool::new(false),
             usb_sleep_charging: AtomicBool::new(false),
             fan_boost: AtomicBool::new(false),
+            deadman_lease_claimed: AtomicBool::new(false),
             capabilities: Mutex::new(capabilities),
             fan_temps: Mutex::new(HashMap::new()),
             fan_speeds: Mutex::new(HashMap::new()),
@@ -1168,6 +1180,10 @@ impl MockPlatformBackend {
 
     pub fn mock_fan_boost(&self) -> bool {
         self.fan_boost.load(Ordering::SeqCst)
+    }
+
+    pub fn set_mock_deadman_lease_claimed(&self, claimed: bool) {
+        self.deadman_lease_claimed.store(claimed, Ordering::SeqCst);
     }
 
     pub fn mock_ramfan_curve(&self) -> Option<crate::uwcc::RamFanCurve> {
@@ -1607,5 +1623,13 @@ impl PlatformBackend for MockPlatformBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop_front())
+    }
+
+    fn is_deadman_lease_claimed(&self) -> bool {
+        self.deadman_lease_claimed.load(Ordering::SeqCst)
+    }
+
+    fn reset_deadman_lease(&self) {
+        self.deadman_lease_claimed.store(false, Ordering::SeqCst);
     }
 }
