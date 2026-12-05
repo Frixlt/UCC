@@ -337,7 +337,7 @@ jobs:
           BRANCH="chore/pkgbuild-sha256-v${VERSION}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin "$BRANCH" 2>/dev/null || true
+          git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
           git checkout -b "$BRANCH"
           git add PKGBUILD "$DKMS_PKGBUILD"
           git commit -m "chore(pkgbuild): update _release_sha256 for v${VERSION}"

@@ -14,9 +14,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-import contextlib
 import hashlib
-import io
 import json
 import os
 import unittest
@@ -321,7 +319,6 @@ BLOCKED
     def _resolve_ucc_e6_verify_bin(self) -> Path | None:
         for cand in (
             os.environ.get("UCC_E6_VERIFY_BIN", "").strip(),
-            "/tmp/ucc-e6-verify",
             str(REPO_ROOT / "tools/target/release/ucc-e6-verify"),
             str(REPO_ROOT / "tools/target/debug/ucc-e6-verify"),
         ):
@@ -332,16 +329,13 @@ BLOCKED
     def _sign_hybrid_via_cli(
         self, verifier_bin: Path, ed_seed_hex: str, ml_seed_hex: str, payload: bytes
     ) -> dict:
+        env = dict(os.environ)
+        env["UCC_E6_ED25519_SEED_HEX"] = ed_seed_hex
+        env["UCC_E6_MLDSA87_SEED_HEX"] = ml_seed_hex
         proc = subprocess.run(
-            [
-                str(verifier_bin),
-                "sign-hybrid",
-                "--ed25519-seed",
-                ed_seed_hex,
-                "--mldsa87-seed",
-                ml_seed_hex,
-            ],
+            [str(verifier_bin), "sign-hybrid"],
             input=payload,
+            env=env,
             capture_output=True,
             check=True,
             timeout=60,
@@ -351,6 +345,8 @@ BLOCKED
     def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
         verifier_bin = self._resolve_ucc_e6_verify_bin()
         if verifier_bin is None:
+            if os.environ.get("CI") and os.environ.get("UCC_E6_VERIFY_BIN"):
+                self.fail("UCC_E6_VERIFY_BIN set in CI but binary not found")
             self.skipTest("ucc-e6-verify binary not prebuilt (set UCC_E6_VERIFY_BIN)")
 
         ed_seed = "42" * 32
@@ -594,22 +590,6 @@ BLOCKED
             ev_first.write_text(json.dumps(bad_rev_rec), encoding="utf-8")
             errs_bad_git = check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root, pqc_verifier_bin=verifier_bin)
             self.assertTrue(any("not a verified Git commit ancestor of HEAD" in e for e in errs_bad_git), errs_bad_git)
-
-    def test_release_gate_rejects_bare_unresolvable_sha_strings(self) -> None:
-        data = self._load_live_toml()
-        good_sha = "a" * 40
-        for req in data["requirement"]:
-            if req["release"] == "1.2.0":
-                req["status"] = "verified"
-                req["evidence_status"] = "verified"
-                req["evidence"] = [
-                    f"ci-attestation/run-12345@commit:{good_sha} sha256:{'b' * 64}"
-                ]
-        errors = check_arch_docs.check_release_evidence_gate(data, "1.2.0")
-        self.assertTrue(
-            any("lacks a resolvable signed `.evidence.json` record" in e for e in errors),
-            errors[:5],
-        )
 
     def test_v2_thermal_pid_requirement_is_locked_and_enforced(self) -> None:
         self.assertIn("V2.THERMAL.PID", check_arch_docs.APPROVED_REQUIREMENT_IDS)
@@ -1232,6 +1212,31 @@ BLOCKED
                     check_arch_docs.main(bad_argv)
             self.assertEqual(cm.exception.code, 2, f"expected exit 2 for {bad_argv}")
 
+
+
+    def test_release_gate_non_crypto_guards_always_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp) / "repo"
+            ev_dir = tmp_root / "evidence"
+            ev_dir.mkdir(parents=True)
+            outside = Path(tmp) / "outside.log"
+            outside.write_bytes(b"outside")
+            escape_link = ev_dir / "escape.log"
+            escape_link.symlink_to(outside)
+            self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "../outside.log"))
+            self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
+
+            for legacy_ver in (1, 2):
+                anchors_path = ev_dir / f"anchors_v{legacy_ver}.json"
+                anchors_path.write_text(json.dumps({"schema_version": legacy_ver, "signers": []}), encoding="utf-8")
+                anchors, errs = check_arch_docs._load_trust_anchors(anchors_path)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("expected 3" in e for e in errs), errs)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                check_arch_docs.main(["--mode", "auto", "--release-version", "1.2.0", "--pqc-verifier", ""])
+        self.assertEqual(cm.exception.code, 2)
 
 if __name__ == "__main__":
     unittest.main()

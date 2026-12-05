@@ -19,7 +19,7 @@ provides=('uwcc-driver')
 install=uwcc-dkms.install
 # Release tarball checksum is populated by `cargo xtask release` (or overridden via UCC_TARBALL_SHA256).
 # In-tree builds (including scripts/build_arch_repo.sh) and UCC_SOURCE_DIR builds bypass tarball download.
-_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'
+_release_sha256='99c96d98ea1ecd3c3f864145612ec965a20b8e648767506425975f21cf7268a6'
 if [[ -n "${UCC_SOURCE_DIR:-}" || -f "${startdir:-$PWD}/../../Kbuild" ]]; then
 	source=()
 	sha256sums=()

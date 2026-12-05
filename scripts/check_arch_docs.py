@@ -633,7 +633,9 @@ def _resolve_pqc_verifier_cmd(repo_root: Path | None, pqc_verifier_bin: Path | N
             "tools/target/debug/ucc-e6-verify",
             "tools/target/debug/ucc-e6-verify.exe",
             "target/release/ucc-e6-verify",
+            "target/release/ucc-e6-verify.exe",
             "target/debug/ucc-e6-verify",
+            "target/debug/ucc-e6-verify.exe",
         ):
             cand = repo_root / rel
             if cand.is_file():
@@ -1658,7 +1660,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--trust-anchors",
         default=None,
-        help="Optional path to Ed25519 trust_anchors.json for `--mode release-gate`.",
+        help="Optional path to hybrid ML-DSA-87 + Ed25519 trust_anchors.json (schema_version=3) for `--mode release-gate`.",
     )
     parser.add_argument(
         "--expected-revision",

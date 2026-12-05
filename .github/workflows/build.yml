@@ -26,6 +26,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 2
+          persist-credentials: false
       - name: Detect PKGBUILD _release_sha256-only PR
         id: detect
         run: |
@@ -33,9 +34,13 @@ jobs:
             echo "pkgbuild_sha_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          python3 scripts/check_pkgbuild_sha_only.py \
-            --event-name "${{ github.event_name }}" \
-            --github-output "$GITHUB_OUTPUT"
+          if git cat-file -e HEAD^1:scripts/check_pkgbuild_sha_only.py 2>/dev/null; then
+            git show HEAD^1:scripts/check_pkgbuild_sha_only.py | python3 - \
+              --event-name "${{ github.event_name }}" \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            echo "pkgbuild_sha_only=false" >> "$GITHUB_OUTPUT"
+          fi
 
   docs-hygiene:
     name: Repo hygiene, shellcheck, SPDX & JSON validation
@@ -310,6 +315,8 @@ jobs:
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast
+          cargo build --manifest-path tools/Cargo.toml --bin ucc-e6-verify --locked
+          UCC_E6_VERIFY_BIN="tools/target/debug/ucc-e6-verify" python3 -m unittest tests/test_arch_docs.py -v
       - name: Clippy
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -412,6 +419,7 @@ jobs:
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'
       - name: Phase 2/3 simulation workspace tests (MSRV)
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cargo test --manifest-path tools/Cargo.toml --workspace --locked --no-fail-fast
 
   build:

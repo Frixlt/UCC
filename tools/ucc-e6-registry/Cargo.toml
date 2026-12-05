@@ -15,7 +15,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 ucc-sim-runtime = { workspace = true }
-zeroize = { version = "1.9", default-features = false }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true

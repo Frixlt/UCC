@@ -7,7 +7,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -354,9 +354,39 @@ fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
 fn is_allowed_origin(origin: &str, bound_addr: SocketAddr) -> bool {
     let port = bound_addr.port();
     let orig_lc = origin.trim().to_ascii_lowercase();
-    orig_lc == format!("http://127.0.0.1:{port}")
+    if orig_lc == format!("http://127.0.0.1:{port}")
         || orig_lc == format!("http://localhost:{port}")
         || orig_lc == format!("http://[::1]:{port}")
+    {
+        return true;
+    }
+    if port == 80 {
+        return orig_lc == "http://127.0.0.1"
+            || orig_lc == "http://localhost"
+            || orig_lc == "http://[::1]";
+    }
+    false
+}
+
+fn is_valid_http_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            )
+        })
+}
+
+fn update_read_deadline(stream: &TcpStream, deadline: Instant) -> bool {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => {
+            let _ = stream.set_read_timeout(Some(rem));
+            true
+        }
+        _ => false,
+    }
 }
 
 fn handle_http_connection(
@@ -364,6 +394,7 @@ fn handle_http_connection(
     bound_addr: SocketAddr,
     controller: &mut InteractiveGuiController,
 ) -> io::Result<()> {
+    let deadline = Instant::now() + SOCKET_IO_TIMEOUT;
     let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
 
@@ -383,6 +414,19 @@ fn handle_http_connection(
                 br#"{"error":"request line too large"}"#,
             );
         }
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            return write_http_response(
+                &mut stream,
+                "408 Request Timeout",
+                "application/json",
+                br#"{"error":"request timeout"}"#,
+            );
+        }
         Err(_) => {
             return write_http_response(
                 &mut stream,
@@ -392,10 +436,37 @@ fn handle_http_connection(
             );
         }
     };
-
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
+    if !request_line.ends_with('\n') {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"incomplete request line"}"#,
+        );
+    }
+    let req_stripped = request_line
+        .strip_suffix("\r\n")
+        .or_else(|| request_line.strip_suffix('\n'))
+        .unwrap_or(&request_line);
+    let mut parts = req_stripped.split(' ');
+    let (Some(method), Some(path), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"malformed request line"}"#,
+        );
+    };
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"unsupported HTTP version"}"#,
+        );
+    }
 
     let mut content_length: Option<usize> = None;
     let mut host_header: Option<String> = None;
@@ -405,6 +476,14 @@ fn handle_http_connection(
     let mut header_count = 0usize;
 
     loop {
+        if !update_read_deadline(&stream, deadline) {
+            return write_http_response(
+                &mut stream,
+                "408 Request Timeout",
+                "application/json",
+                br#"{"error":"request deadline exceeded"}"#,
+            );
+        }
         let remaining = MAX_HTTP_HEAD_BYTES.saturating_sub(total_head_bytes);
         if remaining == 0 {
             return write_http_response(
@@ -457,8 +536,19 @@ fn handle_http_connection(
                 );
             }
         };
-        let trimmed = header.trim();
-        if trimmed.is_empty() {
+        if !header.ends_with('\n') {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                br#"{"error":"premature EOF in HTTP headers"}"#,
+            );
+        }
+        let line = header
+            .strip_suffix("\r\n")
+            .or_else(|| header.strip_suffix('\n'))
+            .unwrap_or(&header);
+        if line.is_empty() {
             break;
         }
         if header_count >= MAX_HTTP_HEADERS {
@@ -470,7 +560,7 @@ fn handle_http_connection(
             );
         }
         header_count += 1;
-        let Some((name, val)) = trimmed.split_once(':') else {
+        let Some((name, val)) = line.split_once(':') else {
             return write_http_response(
                 &mut stream,
                 "400 Bad Request",
@@ -478,6 +568,14 @@ fn handle_http_connection(
                 br#"{"error":"malformed header syntax"}"#,
             );
         };
+        if !is_valid_http_token(name) {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                br#"{"error":"invalid header name"}"#,
+            );
+        }
         let val_trimmed = val.trim();
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return write_http_response(
@@ -691,6 +789,7 @@ mod tests {
 
     fn http_request(addr: SocketAddr, req: &str) -> (String, String) {
         let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
         s.write_all(req.as_bytes()).unwrap();
         s.flush().unwrap();
         let mut resp = String::new();

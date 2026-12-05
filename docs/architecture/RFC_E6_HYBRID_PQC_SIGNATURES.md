@@ -18,13 +18,13 @@
 
 ### 2.2. Формат публичного ключа и подписей
 
-- **`SigningKeyRecordV3`** хранит композитный публичный ключ:
+- **`SigningKeyRecord`** (v3) хранит композитный публичный ключ:
   - `ed25519_public_key_hex`: 64 строчных hex-символа (32 байта)
   - `ml_dsa_87_public_key_hex`: 5184 строчных hex-символа (2592 байта по FIPS 204)
   - `key_fingerprint_sha256`: `SHA-256(lp("ed25519") || pk_ed25519 || lp("ml-dsa-87") || pk_mldsa87)`
   - Неизменяемые метаданные: `owner_role`, `created_at_epoch`, `expires_at_epoch`, `allowed_capability_prefixes`.
   - Монотонно изменяемое состояние жизненного цикла: `status` (`Active` → `RotatedOut` → `Revoked`), `revocation_reason`.
-- **`HybridSignatureV3`** в `SignedEvidenceRecord` и `RegistryBundle`:
+- **`HybridSignature`** (v3) в `SignedEvidenceRecord` и `RegistryBundle`:
   - `ed25519_signature_hex`: 128 строчных hex-символов (64 байта)
   - `ml_dsa_87_signature_hex`: 9254 строчных hex-символа (4627 байт по FIPS 204)
 - **Правило верификации (строгое логическое `И`):**
@@ -38,7 +38,7 @@
 
 1. `v1` (dev HMAC-SHA256) — уже запрещён fail-closed начиная с `schema_version = 2` (Issue #39).
 2. **Переходный конверт `UCC-E6-UPGRADE-V2-TO-V3`:**
-   - Выпускается выделенный переходный бандл с монотонным `registry_epoch > current_epoch`, содержащий новые композитные `SigningKeyRecordV3` (и сохраняющий все исторические `RotatedOut`/`Revoked` `v2`-якоря через версионированный enum `VersionedKeyRecord::{V2, V3}`, чтобы исключить снятие отзывов).
+   - Выпускается выделенный переходный бандл с монотонным `registry_epoch > current_epoch`, содержащий новые композитные `SigningKeyRecord` (v3) (и сохраняющий все исторические `RotatedOut`/`Revoked` `v2`-якоря через версионированный enum `VersionedKeyRecord::{V2, V3}`, чтобы исключить снятие отзывов).
    - Канонический payload переходного конверта покрывает **оба** поля `ml_dsa_87_public_key_hex` и `ed25519_public_key_hex` и подписывается: (а) текущим активным неограниченным `v2`-ключом (доказывая преемственность от доверенного корня) и (б) self-attestation гибридной `v3`-подписью нового ключа.
    - Исторические `v2`-записи либо переподписываются новым `v3`-ключом до перехода, либо отбрасываются после перехода в строгий `v3`-режим.
 3. **Durable Anti-Downgrade Floor (`C05` / `C10`):**

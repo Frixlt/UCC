@@ -27,6 +27,7 @@ Requires:       dbus
 Requires:       hicolor-icon-theme
 Requires:       qt6-qtbase >= 6.0
 Requires:       qt6-qtcharts
+Requires:       qt6-qtsvg
 Requires:       polkit
 Recommends:     (uwcc-dkms >= 1.1.3 or tuxedo-drivers)
 Requires(post): systemd
@@ -62,6 +63,7 @@ elif [ -n "${RUSTFLAGS:-}" ]; then
   for flag in ${RUSTFLAGS}; do
     ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${flag}"
   done
+  set +f
 fi
 ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}--remap-path-prefix=%{_builddir}=.${SEP}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 unset RUSTFLAGS

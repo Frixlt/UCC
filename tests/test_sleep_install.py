@@ -61,9 +61,11 @@ class SleepInstallTest(unittest.TestCase):
         return out
 
     def test_disabled_stays_disabled_despite_compatibility_alias(self):
-        res = self._run_sleep_sequence(check_enabled=True, migrate=False)
+        res = self._run_sleep_sequence(check_enabled=True, migrate=True)
         self.assertEqual(res['ENABLED'], '1')
         self.assertEqual(res['BEFORE'], 'disabled')
+        self.assertEqual(res['AFTER'], 'disabled')
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
 
     def test_existing_canonical_hook_is_migrated(self):
         self.unit_link('etc/systemd/system/suspend.target.wants/uccd-sleep.service',

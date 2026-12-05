@@ -26,6 +26,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 2
+          persist-credentials: false
       - name: Detect PKGBUILD _release_sha256-only PR
         id: detect
         run: |
@@ -33,9 +34,13 @@ jobs:
             echo "pkgbuild_sha_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          python3 scripts/check_pkgbuild_sha_only.py \
-            --event-name "${{ github.event_name }}" \
-            --github-output "$GITHUB_OUTPUT"
+          if git cat-file -e HEAD^1:scripts/check_pkgbuild_sha_only.py 2>/dev/null; then
+            git show HEAD^1:scripts/check_pkgbuild_sha_only.py | python3 - \
+              --event-name "${{ github.event_name }}" \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            echo "pkgbuild_sha_only=false" >> "$GITHUB_OUTPUT"
+          fi
 
   linux-contract-tests:
     name: Linux Windows-seam contract tests
@@ -92,9 +97,11 @@ jobs:
       #   modules in crates/ucc-hardware/src/lib.rs; Windows hardware/service seams are covered by
       #   linux-contract-tests until those modules are #[cfg(target_os = "linux")]-gated.
       # - ucc-desktop, ucc-session-agent: Linux XDG/SNI/systemd user session daemons.
-      - name: Cross-check Windows-supported crates (including CLI) for Windows GNU
+      - name: Cross-check Windows-supported crates (including CLI & Phase 3 tools) for Windows GNU
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
-        run: cargo check -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --target x86_64-pc-windows-gnu --locked
+        run: |
+          cargo check -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --target x86_64-pc-windows-gnu --locked
+          cargo check --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --target x86_64-pc-windows-gnu --locked
 
   windows-msvc-check:
     name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)

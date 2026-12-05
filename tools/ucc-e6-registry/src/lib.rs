@@ -29,6 +29,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ed25519_dalek::{
     Signature as Ed25519Signature, Signer as Ed25519Signer, SigningKey as Ed25519SigningKey,
@@ -700,22 +701,26 @@ impl DurableTrustFloor {
         })
     }
 
-    /// Atomically persists the floor to `path` (`write` + `sync_all` + `rename`).
+    /// Atomically persists the floor to `path` (`create_new` + `write` + `sync_all` + `rename` + parent dir `sync_all`).
     pub fn save_atomic(&self, path: &Path) -> Result<(), RegistryError> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let json = serde_json::to_string_pretty(self).map_err(|e| RegistryError::IoError {
             reason: e.to_string(),
         })?;
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("e6_trust_floor.json");
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-        {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let write_res: Result<(), RegistryError> = (|| {
             let mut f = OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .open(&tmp_path)
                 .map_err(|e| RegistryError::IoError {
                     reason: e.to_string(),
@@ -727,10 +732,23 @@ impl DurableTrustFloor {
             f.sync_all().map_err(|e| RegistryError::IoError {
                 reason: e.to_string(),
             })?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        fs::rename(&tmp_path, path).map_err(|e| RegistryError::IoError {
-            reason: e.to_string(),
-        })
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(RegistryError::IoError {
+                reason: e.to_string(),
+            });
+        }
+        #[cfg(unix)]
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 
     /// Loads a persisted trust floor from `path` (fail-closed on malformed JSON or downgrade).
@@ -887,15 +905,80 @@ impl UpgradeBundleV2ToV3 {
                             inner_id: v2.key_id.clone(),
                         });
                     }
-                    if v2.key_id == trusted_v2_key_id {
-                        saw_v2_anchor = true;
-                        if matches!(v2.status, KeyStatus::Active) {
+                    validate_identifier_field("key_id", &v2.key_id)?;
+                    let v2_rec_pk = decode_hex_fixed::<ED25519_PUBLIC_KEY_LEN>(
+                        &v2.ed25519_public_key_hex,
+                        "ed25519_public_key_hex",
+                    )?;
+                    let _ = parse_canonical_ed25519_vk(&v2_rec_pk, &v2.key_id)?;
+                    if v2.created_at_epoch == 0 || v2.created_at_epoch > self.registry_epoch {
+                        return Err(RegistryError::IllegalKeyTransition {
+                            key_id: v2.key_id.clone(),
+                            reason: format!(
+                                "invalid legacy v2 created_at_epoch {}",
+                                v2.created_at_epoch
+                            ),
+                        });
+                    }
+                    match v2.status {
+                        KeyStatus::Active => {
                             return Err(RegistryError::IllegalKeyTransition {
                                 key_id: v2.key_id.clone(),
                                 reason: "legacy v2 key must be RotatedOut or Revoked after upgrade"
                                     .to_string(),
                             });
                         }
+                        KeyStatus::RotatedOut { rotated_at_epoch } => {
+                            if rotated_at_epoch < v2.created_at_epoch
+                                || rotated_at_epoch >= self.registry_epoch
+                            {
+                                return Err(RegistryError::IllegalKeyTransition {
+                                    key_id: v2.key_id.clone(),
+                                    reason: format!(
+                                        "invalid legacy v2 rotated_at_epoch {rotated_at_epoch}"
+                                    ),
+                                });
+                            }
+                            if v2.revocation_reason.is_some() {
+                                return Err(RegistryError::IllegalKeyTransition {
+                                    key_id: v2.key_id.clone(),
+                                    reason: "rotated v2 key cannot carry revocation_reason"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                        KeyStatus::Revoked { revoked_at_epoch } => {
+                            if revoked_at_epoch < v2.created_at_epoch
+                                || revoked_at_epoch > self.registry_epoch
+                            {
+                                return Err(RegistryError::IllegalKeyTransition {
+                                    key_id: v2.key_id.clone(),
+                                    reason: format!(
+                                        "invalid legacy v2 revoked_at_epoch {revoked_at_epoch}"
+                                    ),
+                                });
+                            }
+                            match &v2.revocation_reason {
+                                Some(reason) => validate_text_field("revocation_reason", reason)?,
+                                None => {
+                                    return Err(RegistryError::IllegalKeyTransition {
+                                        key_id: v2.key_id.clone(),
+                                        reason: "revoked v2 key must include revocation_reason"
+                                            .to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if v2.key_id == trusted_v2_key_id {
+                        if v2.ed25519_public_key_hex != trusted_v2_ed25519_pk_hex {
+                            return Err(RegistryError::IllegalKeyTransition {
+                                key_id: v2.key_id.clone(),
+                                reason: "v2 anchor public key does not match trusted v2 root"
+                                    .to_string(),
+                            });
+                        }
+                        saw_v2_anchor = true;
                     }
                 }
                 VersionedKeyRecord::V3(v3) => {
@@ -903,6 +986,15 @@ impl UpgradeBundleV2ToV3 {
                         return Err(RegistryError::MapKeyMismatch {
                             map_key: map_key.clone(),
                             inner_id: v3.key_id.clone(),
+                        });
+                    }
+                    if v3.created_at_epoch <= current_v2_epoch {
+                        return Err(RegistryError::IllegalKeyTransition {
+                            key_id: v3.key_id.clone(),
+                            reason: format!(
+                                "new v3 key created_at_epoch {} must exceed legacy epoch {current_v2_epoch}",
+                                v3.created_at_epoch
+                            ),
                         });
                     }
                     if !seen_ed_pks.insert(v3.ed25519_public_key_hex.as_str()) {
@@ -943,6 +1035,15 @@ impl UpgradeBundleV2ToV3 {
                 key_id: v3_attestor.key_id.clone(),
                 capability_id: "<upgrade-v2-to-v3>".to_string(),
             });
+        }
+        if let Some(exp) = v3_attestor.expires_at_epoch {
+            if self.registry_epoch > exp {
+                return Err(RegistryError::KeyExpired {
+                    key_id: v3_attestor.key_id.clone(),
+                    expires_at_epoch: exp,
+                    target_epoch: self.registry_epoch,
+                });
+            }
         }
         let (ed_vk, ml_vk) = v3_attestor.verifying_keys()?;
         verify_with_parsed_keys(
@@ -1081,16 +1182,47 @@ impl TrustedE6Registry {
 
     /// Initializes a cold-boot verifier constrained by a persisted [`DurableTrustFloor`].
     pub fn with_durable_floor(floor: DurableTrustFloor) -> Result<Self, RegistryError> {
+        Self::with_durable_floor_and_anchors(floor, BTreeMap::new())
+    }
+
+    /// Initializes a cold-boot verifier from a persisted [`DurableTrustFloor`] and public trust
+    /// anchors without incrementing `registry_epoch` or altering `created_at_epoch`, allowing
+    /// subsequent valid bundles (`epoch > floor.last_registry_epoch`) to be verified cleanly.
+    pub fn with_durable_floor_and_anchors(
+        floor: DurableTrustFloor,
+        anchors: BTreeMap<String, SigningKeyRecord>,
+    ) -> Result<Self, RegistryError> {
         if floor.min_schema_version < E6_REGISTRY_SCHEMA_VERSION {
             return Err(RegistryError::UnsupportedSchemaVersion {
                 found: floor.min_schema_version,
                 expected: E6_REGISTRY_SCHEMA_VERSION,
             });
         }
+        let mut seen_ed_pks = BTreeSet::new();
+        let mut seen_ml_pks = BTreeSet::new();
+        for (map_key, key_rec) in &anchors {
+            if map_key != &key_rec.key_id {
+                return Err(RegistryError::MapKeyMismatch {
+                    map_key: map_key.clone(),
+                    inner_id: key_rec.key_id.clone(),
+                });
+            }
+            if !seen_ed_pks.insert(key_rec.ed25519_public_key_hex.as_str()) {
+                return Err(RegistryError::DuplicatePublicKey {
+                    public_key_hex: key_rec.ed25519_public_key_hex.clone(),
+                });
+            }
+            if !seen_ml_pks.insert(key_rec.ml_dsa_87_public_key_hex.as_str()) {
+                return Err(RegistryError::DuplicatePublicKey {
+                    public_key_hex: key_rec.ml_dsa_87_public_key_hex.clone(),
+                });
+            }
+            validate_key_record(key_rec, floor.last_registry_epoch)?;
+        }
         Ok(Self {
             registry_epoch: floor.last_registry_epoch,
             min_schema_version: floor.min_schema_version,
-            keys: BTreeMap::new(),
+            keys: anchors,
             records: BTreeMap::new(),
         })
     }
@@ -1777,6 +1909,15 @@ fn validate_key_record(key: &SigningKeyRecord, bundle_epoch: u64) -> Result<(), 
                     key_id: key.key_id.clone(),
                     reason: format!("invalid rotated_at_epoch {rotated_at_epoch}"),
                 });
+            }
+            if let Some(exp) = key.expires_at_epoch {
+                if rotated_at_epoch > exp {
+                    return Err(RegistryError::KeyExpired {
+                        key_id: key.key_id.clone(),
+                        expires_at_epoch: exp,
+                        target_epoch: rotated_at_epoch,
+                    });
+                }
             }
             if key.revocation_reason.is_some() {
                 return Err(RegistryError::IllegalKeyTransition {
@@ -2518,13 +2659,6 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_json_keys_illegal_transitions_and_preserves_atomicity() {
-        // Duplicate JSON keys inside bundle.keys rejected fail-closed.
-        let dup_json = r#"{"schema_version":3,"registry_epoch":2,"keys":{"k1":{},"k1":{}},"records":{},"bundle_signer_key_id":"k1","signature_algorithm":"hybrid-ed25519-ml-dsa-87","bundle_signature":{"ed25519_signature_hex":"00","ml_dsa_87_signature_hex":"00"}}"#;
-        assert!(matches!(
-            RegistryBundle::from_json_str(dup_json),
-            Err(RegistryError::MalformedBundleJson { .. })
-        ));
-
         let k1 = MaintainerSigner::from_seed_bytes("k1", [0x71; 32], [0xA7; 32]).unwrap();
         let k2 = MaintainerSigner::from_seed_bytes("k2", [0x72; 32], [0xA8; 32]).unwrap();
         let mut client = TrustedE6Registry::new();
@@ -2538,6 +2672,27 @@ mod tests {
                 vec![],
             )
             .unwrap();
+
+        // Duplicate JSON keys inside bundle.keys (with valid SigningKeyRecord payload so first entry parses) rejected fail-closed.
+        let valid_k1_json = serde_json::to_string(client.keys().get("k1").unwrap()).unwrap();
+        let dup_json = format!(
+            r#"{{"schema_version":3,"registry_epoch":2,"keys":{{"k1":{valid_k1_json},"k1":{valid_k1_json}}},"records":{{}},"bundle_signer_key_id":"k1","signature_algorithm":"hybrid-ed25519-ml-dsa-87","bundle_signature":{{"ed25519_signature_hex":"00","ml_dsa_87_signature_hex":"00"}}}}"#
+        );
+        assert!(matches!(
+            RegistryBundle::from_json_str(&dup_json),
+            Err(RegistryError::MalformedBundleJson { reason }) if reason.contains("duplicate JSON object key")
+        ));
+
+        // Cold-boot restore with_durable_floor_and_anchors accepts epoch+1 bundle and rejects rollback.
+        let floor = client.durable_floor();
+        let mut cold_boot =
+            TrustedE6Registry::with_durable_floor_and_anchors(floor, client.keys().clone())
+                .unwrap();
+        let next_bundle = k1
+            .sign_bundle(2, client.keys().clone(), BTreeMap::new())
+            .unwrap();
+        cold_boot.apply_verified_bundle(next_bundle).unwrap();
+        assert_eq!(cold_boot.registry_epoch(), 2);
         let before_epoch = client.registry_epoch();
 
         // 1. Removing existing trust anchor rejected & client state unchanged.

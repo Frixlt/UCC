@@ -159,7 +159,15 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
     let dist_pos = workflow
         .find("\n  dist:\n")
         .expect("R17: release.yml must define a dist job");
+    let publish_pos = workflow
+        .find(
+            "
+  publish:
+",
+        )
+        .expect("R17: release.yml must define a publish job");
     let verify_block = &workflow[verify_pos..dist_pos];
+    let dist_only = &workflow[dist_pos..publish_pos];
     let dist_block = &workflow[dist_pos..];
 
     let checks_tag = |block: &str| {
@@ -173,13 +181,7 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
         "R17: release.yml verify job must validate the git tag against Cargo.toml manifest version"
     );
     assert!(
-        dist_block.contains("needs: [verify]")
-            || dist_block.contains("needs: verify")
-            || checks_tag(dist_block),
-        "R17: release.yml dist job must depend on verify or validate the git tag itself"
-    );
-    assert!(
-        dist_block.contains("needs: [verify]") || dist_block.contains("needs: verify"),
+        dist_only.contains("needs: [verify]") || dist_only.contains("needs: verify"),
         "R17: release.yml dist job must gate artifact upload on verify via needs: [verify]"
     );
     assert!(
@@ -278,10 +280,11 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         for (idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
-            let Some(rest) = trimmed
-                .strip_prefix("uses:")
-                .or_else(|| trimmed.strip_prefix("- uses:"))
-            else {
+            let without_dash = trimmed
+                .strip_prefix('-')
+                .map(str::trim_start)
+                .unwrap_or(trimmed);
+            let Some(rest) = without_dash.strip_prefix("uses:") else {
                 continue;
             };
             let spec = rest.split_whitespace().next().unwrap_or("");
@@ -453,12 +456,16 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         "release.yml publish-arch-repo must upload release assets before the freshness check and Pages deployment"
     );
 
-    let mut in_run = false;
+    let mut run_indent: Option<usize> = None;
     for (idx, line) in workflow.lines().enumerate() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
-        if trimmed.starts_with("run:") || trimmed.starts_with("- run:") {
-            in_run = true;
+        let without_dash = trimmed
+            .strip_prefix('-')
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if without_dash.starts_with("run:") {
+            run_indent = Some(indent);
             assert!(
                 !line.contains("${{ secrets."),
                 "release.yml:{} must pass secrets via env:, not run:",
@@ -466,9 +473,9 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
             );
             continue;
         }
-        if in_run {
-            if !trimmed.is_empty() && indent <= 8 {
-                in_run = false;
+        if let Some(ri) = run_indent {
+            if !trimmed.is_empty() && indent <= ri {
+                run_indent = None;
             } else {
                 assert!(
                     !line.contains("${{ secrets."),
@@ -548,7 +555,7 @@ fn issue53_release_workflow_routes_rc_staging_and_protects_ga_and_pages_channels
     assert!(
         pages_block.contains(
             "if [[ \"$VERSION\" == *-* ]]; then\n            echo \"::notice::Skipping Pages deploy for prerelease ${VERSION} (GitHub Release assets remain updated)\"\n            echo \"deploy_pages=false\" >> \"$GITHUB_OUTPUT\"\n            exit 0\n          fi"
-        ) && pages_block.contains("if: steps.freshness.outputs.deploy_pages == 'true'"),
+        ) && pages_block.matches("if: steps.freshness.outputs.deploy_pages == 'true'").count() >= 3,
         "publish-arch-repo job must prevent prerelease tags from deploying to production Pages"
     );
 }
