@@ -198,10 +198,21 @@ async fn acquire_lane_permit(
         if let Some((conn, Some(sender))) = live_check {
             if now.saturating_duration_since(wait_start) > Duration::from_millis(25) {
                 let alive_timeout = Duration::from_secs(4).min(dl.saturating_duration_since(now));
-                if !sender_is_alive_with_timeout(conn, sender, alive_timeout).await {
-                    return Err(format!(
-                        "{label} caller {sender} disconnected before {lane:?} execution"
-                    ));
+                match sender_is_alive_with_timeout(conn, sender, alive_timeout).await {
+                    SenderLiveness::Alive => {}
+                    SenderLiveness::TimedOut => {
+                        return Err(format!("{label} offload lane {lane:?} busy after deadline"));
+                    }
+                    SenderLiveness::Disconnected => {
+                        if lanes.clock.now() >= dl {
+                            return Err(format!(
+                                "{label} offload lane {lane:?} busy after deadline"
+                            ));
+                        }
+                        return Err(format!(
+                            "{label} caller {sender} disconnected before {lane:?} execution"
+                        ));
+                    }
                 }
             }
         }
@@ -250,34 +261,46 @@ fn sanitize_log_arg(s: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SenderLiveness {
+    Alive,
+    Disconnected,
+    TimedOut,
+}
+
 async fn sender_is_alive(conn: &zbus::Connection, sender: &str) -> bool {
-    sender_is_alive_with_timeout(conn, sender, Duration::from_secs(4)).await
+    matches!(
+        sender_is_alive_with_timeout(conn, sender, Duration::from_secs(4)).await,
+        SenderLiveness::Alive
+    )
 }
 
 async fn sender_is_alive_with_timeout(
     conn: &zbus::Connection,
     sender: &str,
     timeout: Duration,
-) -> bool {
+) -> SenderLiveness {
     if sender.is_empty() {
-        return false;
+        return SenderLiveness::Disconnected;
     }
     if !sender.starts_with(':') {
-        return true;
+        return SenderLiveness::Alive;
     }
     let Ok(unique) = zbus::names::BusName::try_from(sender) else {
-        return false;
+        return SenderLiveness::Disconnected;
     };
-    matches!(
-        tokio::time::timeout(timeout, async {
-            let Ok(proxy) = crate::auth::get_or_create_dbus_proxy(conn).await else {
-                return false;
-            };
-            matches!(proxy.name_has_owner(unique).await, Ok(true))
-        })
-        .await,
-        Ok(true)
-    )
+    match tokio::time::timeout(timeout, async {
+        let Ok(proxy) = crate::auth::get_or_create_dbus_proxy(conn).await else {
+            return false;
+        };
+        matches!(proxy.name_has_owner(unique).await, Ok(true))
+    })
+    .await
+    {
+        Ok(true) => SenderLiveness::Alive,
+        Ok(false) => SenderLiveness::Disconnected,
+        Err(_) => SenderLiveness::TimedOut,
+    }
 }
 
 const MAX_OFFLOAD_WORKERS: usize = 48;

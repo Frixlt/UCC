@@ -505,13 +505,10 @@ pub struct LiveUccdBackend {
     pub(super) facade: Arc<crate::facade::UccdFacade>,
     pub(super) tx_journal: Arc<ucc_daemon_core::TxJournal>,
     pub(super) next_journal_tx_id: AtomicU64,
-    /// Leaf lock serializing `TxJournal` intent/outcome writes and clean runtime compaction so
-    /// compaction can never race with a concurrent `NotStarted` intent write (`#57`).
-    /// Holds the count of active in-flight journal transactions so `finish()` skips redundant
-    /// compaction checks while another transaction is still open.
-    pub(super) tx_journal_io_lock: Mutex<usize>,
-    /// Cached readiness of `tx_journal.path().parent()` to avoid per-transaction `stat` syscalls.
-    pub(super) journal_dir_ready: AtomicBool,
+    /// Leaf lock serializing `TxJournal` directory setup, intent/outcome writes, and clean runtime
+    /// compaction so compaction can never race with a concurrent `NotStarted` intent write (`#57`).
+    /// Tuple state: `(in_flight_or_unresolved_txs, journal_dir_ready)`.
+    pub(super) tx_journal_io_lock: Mutex<(usize, bool)>,
     pub(super) p0_shutdown_done: AtomicBool,
     pub(super) sysfs: Arc<dyn Sysfs>,
     pub(super) sys_root: PathBuf,
@@ -863,8 +860,7 @@ impl LiveUccdBackend {
             )),
             tx_journal,
             next_journal_tx_id: AtomicU64::new(seed_tx_id),
-            tx_journal_io_lock: Mutex::new(0),
-            journal_dir_ready: AtomicBool::new(false),
+            tx_journal_io_lock: Mutex::new((0, false)),
             p0_shutdown_done: AtomicBool::new(false),
             sysfs: deps.sysfs,
             sys_root: deps.sys_root,

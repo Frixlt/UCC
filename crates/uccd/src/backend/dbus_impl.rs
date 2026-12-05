@@ -2034,8 +2034,11 @@ impl UccdBackend for LiveUccdBackend {
         };
 
         // #56: Check the exact ingress deadline immediately without re-anchoring, skipping
-        // monotonic clock reads on non-deadline calls.
-        let now_mono = deadline.map(|_| self.clock.now());
+        // clock reads only when neither transport nor payload carries a deadline.
+        let needs_deadline_clock = deadline.is_some()
+            || remaining_budget.is_some()
+            || request_json.contains("deadline_ms");
+        let now_mono = needs_deadline_clock.then(|| self.clock.now());
         let effective_remaining = match (deadline, remaining_budget) {
             (Some(dl), Some(rem)) => {
                 let now = now_mono.unwrap();
@@ -2068,13 +2071,10 @@ impl UccdBackend for LiveUccdBackend {
             return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
         }
 
-        // Capture awake_now BEFORE prepare_action_envelope when a transport deadline/budget is
-        // present so parsing/prep time is charged against the single ingress budget.
-        let entry_awake_ns = if effective_remaining.is_some() {
-            Some(self.facade.clock().awake_now().as_nanos())
-        } else {
-            None
-        };
+        // Capture awake_now BEFORE prepare_action_envelope whenever a transport or payload
+        // deadline is present so parsing/prep time is charged against the single ingress budget.
+        let entry_awake_ns =
+            needs_deadline_clock.then(|| self.facade.clock().awake_now().as_nanos());
 
         let env = match self.facade.prepare_action_envelope(
             request_json,
