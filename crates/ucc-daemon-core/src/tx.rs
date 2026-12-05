@@ -460,10 +460,13 @@ impl ProfileTxEngine {
                 .iter()
                 .any(|e| e.state == WriteState::ConfirmedApplied);
         let latest_gen = self.latest_profile_gen.load(Ordering::Acquire);
+        use PersistOutcome as P;
+        let committed = matches!(persist, P::Durable | P::AppliedButDurabilityUnknown { .. });
+        let compact_ok = !committed || !any_hw_applied || journal_write_degraded;
+        let degraded = journal_write_degraded
+            || (!compact_ok && self.journal.compact_skipped(tx_id, &entries).is_err());
         match persist {
             PersistOutcome::Durable => {
-                let degraded = journal_write_degraded
-                    || (any_hw_applied && self.journal.compact_skipped(tx_id, &entries).is_err());
                 let (mut pending, mut dur_unknown) = (false, degraded);
                 self.state_store.commit_transition(|st| {
                     let is_newest_desired = req.generation >= st.desired.revisions.profile_gen

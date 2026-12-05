@@ -729,6 +729,14 @@ impl LightbarController {
         self.lid_logo_animating = false;
         self.lid_logo_anim_started = None;
         self.lid_logo_consecutive_anim_errors = 0;
+        self.flash_off = prev.managed
+            && matches!(
+                prev.profile(self.power_mode).mode,
+                LightbarAnimation::Flash | LightbarAnimation::PulseOff
+            );
+        self.last_written_color = None;
+        self.last_written_brightness = None;
+        self.lid_logo_last_written_color = None;
         self.config = prev;
     }
 
@@ -1018,9 +1026,19 @@ impl LightbarController {
                 && logo.notify_enabled
                 && !logo.silent_mode
                 && !dnd_blocked
-                && self.start_lid_logo_animation(&logo)?
             {
-                started_any = true;
+                match self.start_lid_logo_animation(&logo) {
+                    Ok(true) => started_any = true,
+                    Ok(false) => {}
+                    Err(err) => {
+                        if started_any {
+                            self.animating = false;
+                            self.anim_started = None;
+                            self.consecutive_anim_errors = 0;
+                        }
+                        return Err(err);
+                    }
+                }
             }
         }
         Ok(started_any)
@@ -1328,34 +1346,46 @@ impl LightbarController {
                 }
             }
         } else if let Some(elapsed_ms) = front_elapsed {
-            if logo_turn_off_handled && !shared_zone_logo && self.config.managed {
-                let prof = *self.current_profile();
-                if prof.brightness_val > 0 {
-                    if let Err(err) = self.write_brightness_result(prof.brightness_val) {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
-                }
-            }
+            let restore_br = logo_turn_off_handled && !shared_zone_logo && self.config.managed;
             let frame_rgb = self.active_animation.frame(elapsed_ms, self.base_color);
-            if self.last_written_color != Some(frame_rgb) {
-                match self.write_color_result(frame_rgb) {
-                    Ok(()) => {
-                        self.consecutive_anim_errors = 0;
-                    }
-                    Err(err) => {
-                        self.consecutive_anim_errors =
-                            self.consecutive_anim_errors.saturating_add(1);
-                        if self.consecutive_anim_errors >= MAX_CONSECUTIVE_ANIM_ERRORS {
-                            self.animating = false;
-                            self.anim_started = None;
+            let write_frame_color = |this: &mut Self, first_err: &mut Option<LightingError>| {
+                if this.last_written_color != Some(frame_rgb) {
+                    match this.write_color_result(frame_rgb) {
+                        Ok(()) => {
+                            this.consecutive_anim_errors = 0;
                         }
-                        if first_err.is_none() {
-                            first_err = Some(err);
+                        Err(err) => {
+                            this.consecutive_anim_errors =
+                                this.consecutive_anim_errors.saturating_add(1);
+                            if this.consecutive_anim_errors >= MAX_CONSECUTIVE_ANIM_ERRORS {
+                                this.animating = false;
+                                this.anim_started = None;
+                            }
+                            if first_err.is_none() {
+                                *first_err = Some(err);
+                            }
                         }
                     }
                 }
+            };
+            let restore_brightness = |this: &mut Self, first_err: &mut Option<LightingError>| {
+                if restore_br {
+                    let prof = *this.current_profile();
+                    if prof.brightness_val > 0 {
+                        if let Err(err) = this.write_brightness_result(prof.brightness_val) {
+                            if first_err.is_none() {
+                                *first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            };
+            if frame_rgb == RgbColor::BLACK {
+                write_frame_color(self, &mut first_err);
+                restore_brightness(self, &mut first_err);
+            } else {
+                restore_brightness(self, &mut first_err);
+                write_frame_color(self, &mut first_err);
             }
         } else if logo_turn_off_handled && !shared_zone_logo && self.config.managed {
             // Front lightbar was idle (not animating) when 048D:7001 lid_logo turned off via stop_fx:

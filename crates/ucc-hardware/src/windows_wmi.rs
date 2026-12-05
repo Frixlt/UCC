@@ -996,7 +996,11 @@ impl WindowsWmiEcBackend {
 
     /// Reads the dGPU cTGP offset in watts (`0x0744`).
     pub fn read_ctgp_offset_watts(&self) -> Result<u8, PlatformError> {
-        self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS)
+        let raw = self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok(raw)
     }
 
     /// Writes the dGPU cTGP offset in watts (`0x0744`) and latches `0x0743` (`BIT(2)` only),
@@ -1036,13 +1040,22 @@ impl WindowsWmiEcBackend {
 
     /// Reads the dGPU Dynamic Boost budget in watts (`0x0746`).
     pub fn read_dynamic_boost_watts(&self) -> Result<u8, PlatformError> {
-        self.transport.read_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS)
+        let raw = self.transport.read_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok(raw)
     }
 
     /// Writes the dGPU Dynamic Boost budget in watts (`0x0746`), updates `0x0745` (`DB_TPP_TARGET`),
     /// and latches `0x0743` (`BIT(0) | BIT(1)` when enabling, clearing `BIT(1)` when `0`),
     /// rolling back on error.
     pub fn set_dynamic_boost_watts(&self, watts: u8) -> Result<(), PlatformError> {
+        if watts == u8::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "Dynamic Boost watts must be 0..=254",
+            ));
+        }
         let guard = self.lock_ec();
         let tpp_target: u8 = if watts > 0 { 0xFF } else { 0x00 };
         let prev_tpp = self.transport.read_ec_byte(ec_reg::DB_TPP_TARGET).ok();
