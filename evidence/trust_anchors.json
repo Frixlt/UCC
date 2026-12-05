@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "signers": [
+    {
+      "key_id": "maintainer-hil-signer-v1",
+      "algorithm": "ed25519",
+      "public_key_hex": "5d6e43de12d8e5c7290a1a23f153c76f8d9fea29dfda2a00d0a700ca20a8abfc",
+      "status": "active",
+      "allowed_workflows": [
+        "local-hil-tier2-attestation"
+      ]
+    }
+  ]
+}

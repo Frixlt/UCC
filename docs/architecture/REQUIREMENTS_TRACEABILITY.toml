@@ -253,9 +253,9 @@ dependencies = ["STAND.TIER1"]
 invariants = ["C08","C09","C10"]
 acceptance_tests = ["STAND.TIER2-AC01 · Exact digest reaches OEM boot milestones and matches HIL under bounded I/O uncertainty."]
 verification_method = "OEM image / HIL differential"
-evidence = ["FINAL_ROADMAP.md#g-it5571","docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md"]
-evidence_status = "required"
-status = "open"
+evidence = ["evidence:evidence/STAND.TIER2.evidence.json"]
+evidence_status = "verified"
+status = "verified"
 gate = "G-IT5571"
 
 [[requirement]]
