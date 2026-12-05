@@ -1247,7 +1247,7 @@ mod tests {
         assert_eq!(dm.last_seq(), 7);
         let new_deadline = dm.deadline_ns();
 
-        // Manual fan write at or past deadline is rejected with Stale.
+        // Manual fan write at or past deadline trips the switch and is rejected with Stale.
         assert_eq!(
             dm.can_write_manual_fan(nz(42), 0x1804, 150, new_deadline - 1),
             Ok(())
@@ -1256,18 +1256,33 @@ mod tests {
             dm.can_write_manual_fan(nz(42), 0x1804, 150, new_deadline),
             Err(DeadmanError::Stale)
         );
+        assert!(dm.is_tripped());
+        assert!(!dm.is_armed());
+        assert!(dm.is_restore_pending());
+        assert_eq!(dm.owner_id(), None);
         assert_eq!(
             dm.can_write_manual_fan(nz(42), 0x1804, 150, new_deadline + 1),
             Err(DeadmanError::Stale)
         );
-        // Heartbeat at or past deadline trips the switch and marks restore_pending.
+
+        // Heartbeat at or past deadline on an active armed lease trips the switch directly.
+        dm.on_restore_complete();
+        let (tok2, _) = dm
+            .claim(nz(42), 0, 10, 12_000, new_deadline + 10)
+            .expect("re-claim after restore");
+        assert_eq!(tok2, 2);
+        let deadline2 = dm.deadline_ns();
+        assert!(!dm.is_tripped());
+        assert!(dm.is_armed());
+        assert!(!dm.is_restore_pending());
         assert_eq!(
-            dm.heartbeat(nz(42), tok, 8, 12_000, new_deadline),
+            dm.heartbeat(nz(42), tok2, 11, 12_000, deadline2),
             Err(DeadmanError::Stale)
         );
         assert!(dm.is_tripped());
         assert!(!dm.is_armed());
         assert!(dm.is_restore_pending());
+        assert_eq!(dm.owner_id(), None);
     }
 
     #[test]
