@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["fast", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -91,6 +91,7 @@ impl HardwareApplicability {
 
 /// Lifecycle state of a public signing key in the trusted registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum KeyStatus {
     /// Key is currently active and accepted for signing new records (and bundles if unrestricted).
     Active,

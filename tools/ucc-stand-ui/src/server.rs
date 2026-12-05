@@ -249,7 +249,7 @@ function render(state) {
     makeCard('Branch', insp.active_branch),
     makeCard('Step / Total', `${insp.current_step} / ${insp.total_steps}`),
     makeCard('Playing', state.playing ? 'RUNNING' : 'PAUSED'),
-    makeCard('Oracle', insp.verdict)
+    makeCard('Oracle', typeof insp.verdict === 'string' ? insp.verdict : Object.keys(insp.verdict || {})[0] || JSON.stringify(insp.verdict))
   );
   document.getElementById('inspector').textContent = JSON.stringify(state.model, null, 2);
 }
