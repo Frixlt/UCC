@@ -183,11 +183,25 @@ impl TxJournal {
                 "injected ENOSPC on TxJournal::append_durable",
             ));
         }
-        let mut scratch = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        struct ScratchCleanup<'a>(&'a mut AppendScratch);
+        impl Drop for ScratchCleanup<'_> {
+            fn drop(&mut self) {
+                self.0.entry_buf.clear();
+                self.0.batch_buf.clear();
+                if self.0.entry_buf.capacity() > 64 * 1024 {
+                    self.0.entry_buf.shrink_to(64 * 1024);
+                }
+                if self.0.batch_buf.capacity() > 64 * 1024 {
+                    self.0.batch_buf.shrink_to(64 * 1024);
+                }
+            }
+        }
+        let mut scratch_guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cleanup = ScratchCleanup(&mut scratch_guard);
         let AppendScratch {
             entry_buf,
             batch_buf,
-        } = &mut *scratch;
+        } = &mut *cleanup.0;
         entry_buf.clear();
         batch_buf.clear();
         for entry in entries {
@@ -220,7 +234,7 @@ impl TxJournal {
             ));
         }
 
-        let write_res = file
+        if let Err(err) = file
             .write_all(batch_buf)
             .and_then(|()| file.sync_all())
             .and_then(|()| {
@@ -229,14 +243,8 @@ impl TxJournal {
                 } else {
                     Ok(())
                 }
-            });
-        if entry_buf.capacity() > 64 * 1024 {
-            entry_buf.shrink_to(64 * 1024);
-        }
-        if batch_buf.capacity() > 64 * 1024 {
-            batch_buf.shrink_to(64 * 1024);
-        }
-        if let Err(err) = write_res {
+            })
+        {
             let _ = file.set_len(prev_len);
             let _ = file.sync_all();
             return Err(err);

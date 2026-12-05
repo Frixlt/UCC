@@ -621,9 +621,6 @@ fn commit_arbiter_error<F>(
 ) where
     F: FnOnce(&mut crate::state::StateTransition<'_>),
 {
-    if health != HardwareHealth::Poisoned && committed_seq.load(Ordering::Acquire) > pre_seq {
-        return;
-    }
     let _ = state_store.try_commit_transition_result(None, |st| {
         if health != HardwareHealth::Poisoned && committed_seq.load(Ordering::Acquire) > pre_seq {
             return Err(());
@@ -646,9 +643,6 @@ fn commit_sequenced<F>(
 where
     F: FnOnce(&mut crate::state::StateTransition<'_>),
 {
-    if seq <= committed_seq.load(Ordering::Acquire) {
-        return state_store.load().published_revision;
-    }
     match state_store.try_commit_transition_result(None, |st| {
         if seq <= committed_seq.load(Ordering::Acquire) {
             return Err(());
