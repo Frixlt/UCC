@@ -38,7 +38,7 @@ fn uwcc_heartbeat_abi_layout_and_ioctl_number() {
     assert_eq!(nr, 0x09);
     assert_eq!(ty, UWCC_MAGIC);
     assert_eq!(size, 24);
-    assert_eq!(dir, 1, "UWCC_IOC_HEARTBEAT must be _IOW (dir == 1)");
+    assert_eq!(dir, 3, "UWCC_IOC_HEARTBEAT must be _IOWR (dir == 3)");
 }
 
 #[cfg(unix)]
@@ -113,7 +113,7 @@ fn deadman_fails_closed_without_capability_flag_or_on_enotty() {
 
     assert!(!transport.has_deadman());
     assert!(matches!(
-        transport.claim_fan_owner(1, UWCC_DEADMAN_DEFAULT_MS),
+        transport.claim_fan_owner(UWCC_DEADMAN_DEFAULT_MS),
         Err(PlatformError::Unsupported(_))
     ));
     assert!(matches!(
@@ -130,7 +130,7 @@ fn deadman_fails_closed_without_capability_flag_or_on_enotty() {
     assert!(enotty_transport.has_deadman());
     enotty_transport.set_fail_heartbeat_enotty(true);
     assert!(matches!(
-        enotty_transport.claim_fan_owner(7, UWCC_DEADMAN_DEFAULT_MS),
+        enotty_transport.claim_fan_owner(UWCC_DEADMAN_DEFAULT_MS),
         Err(PlatformError::Unsupported(_))
     ));
     assert!(matches!(
@@ -138,22 +138,38 @@ fn deadman_fails_closed_without_capability_flag_or_on_enotty() {
         Err(PlatformError::Unsupported(_))
     ));
 
-    // 3. Valid dead-man claim + heartbeat + timeout bounds enforcement.
+    // 3. Valid kernel-issued dead-man claim + heartbeat + timeout bounds + C03 caller-gen rejection.
     enotty_transport.set_fail_heartbeat_enotty(false);
-    enotty_transport
-        .claim_fan_owner(42, UWCC_DEADMAN_DEFAULT_MS)
-        .expect("claim_fan_owner should succeed");
-    enotty_transport
-        .send_fan_heartbeat(1, 42, UWCC_DEADMAN_MIN_MS)
-        .expect("send_fan_heartbeat should succeed");
+    // Caller-supplied non-zero owner_generation on CLAIM must be rejected.
     assert!(matches!(
-        enotty_transport.claim_fan_owner(42, UWCC_DEADMAN_MIN_MS - 1),
+        enotty_transport.heartbeat(UwccHeartbeat {
+            seq: 0,
+            owner_generation: 42,
+            timeout_ms: UWCC_DEADMAN_DEFAULT_MS,
+            flags: UWCC_HB_CLAIM,
+        }),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+    let token1 = enotty_transport
+        .claim_fan_owner(UWCC_DEADMAN_DEFAULT_MS)
+        .expect("claim_fan_owner should return kernel-issued token");
+    assert_eq!(token1, 1);
+    enotty_transport
+        .send_fan_heartbeat(1, token1, UWCC_DEADMAN_MIN_MS)
+        .expect("send_fan_heartbeat should succeed with kernel-issued token");
+    assert!(matches!(
+        enotty_transport.claim_fan_owner(UWCC_DEADMAN_MIN_MS - 1),
         Err(PlatformError::InvalidArgument(_))
     ));
     assert!(matches!(
-        enotty_transport.send_fan_heartbeat(2, 42, UWCC_DEADMAN_MAX_MS + 1),
+        enotty_transport.send_fan_heartbeat(2, token1, UWCC_DEADMAN_MAX_MS + 1),
         Err(PlatformError::InvalidArgument(_))
     ));
+    // Subsequent CLAIM issues strictly monotonic token 2.
+    let token2 = enotty_transport
+        .claim_fan_owner(UWCC_DEADMAN_DEFAULT_MS)
+        .expect("second claim_fan_owner should issue monotonic token");
+    assert_eq!(token2, 2);
 
     let journal = enotty_transport.journal();
     assert_eq!(
@@ -161,15 +177,21 @@ fn deadman_fails_closed_without_capability_flag_or_on_enotty() {
         vec![
             UwccTransportWrite::Heartbeat(UwccHeartbeat {
                 seq: 0,
-                owner_generation: 42,
+                owner_generation: 1,
                 timeout_ms: UWCC_DEADMAN_DEFAULT_MS,
                 flags: UWCC_HB_CLAIM,
             }),
             UwccTransportWrite::Heartbeat(UwccHeartbeat {
                 seq: 1,
-                owner_generation: 42,
+                owner_generation: 1,
                 timeout_ms: UWCC_DEADMAN_MIN_MS,
                 flags: 0,
+            }),
+            UwccTransportWrite::Heartbeat(UwccHeartbeat {
+                seq: 0,
+                owner_generation: 2,
+                timeout_ms: UWCC_DEADMAN_DEFAULT_MS,
+                flags: UWCC_HB_CLAIM,
             }),
         ]
     );
@@ -187,7 +209,7 @@ fn real_uwcc_device_on_regular_file_fails_closed_on_enotty() {
     // ioctl(UWCC_IOC_GET_INFO) on a regular file returns ENOTTY -> has_deadman() == false.
     assert!(!dev.has_deadman());
     assert!(matches!(
-        dev.claim_fan_owner(1, UWCC_DEADMAN_DEFAULT_MS),
+        dev.claim_fan_owner(UWCC_DEADMAN_DEFAULT_MS),
         Err(PlatformError::Unsupported(_))
     ));
     assert!(matches!(
@@ -306,7 +328,7 @@ fn deadman_disabled_when_api_version_mismatches() {
         "has_deadman() must return false when api_version != UWCC_API_VERSION"
     );
     assert!(matches!(
-        transport.claim_fan_owner(1, UWCC_DEADMAN_DEFAULT_MS),
+        transport.claim_fan_owner(UWCC_DEADMAN_DEFAULT_MS),
         Err(PlatformError::Unsupported(_))
     ));
 }
@@ -314,14 +336,15 @@ fn deadman_disabled_when_api_version_mismatches() {
 #[test]
 fn deadman_timeout_zero_requests_kernel_default() {
     let transport = MockUwccTransport::new();
-    transport
-        .claim_fan_owner(1, 0)
+    let tok = transport
+        .claim_fan_owner(0)
         .expect("timeout_ms == 0 must be accepted as kernel default (15000 ms)");
+    assert_eq!(tok, 1);
     transport
-        .send_fan_heartbeat(1, 1, 0)
+        .send_fan_heartbeat(1, tok, 0)
         .expect("heartbeat with timeout_ms == 0 must be accepted");
     assert!(matches!(
-        transport.claim_fan_owner(2, 1),
+        transport.claim_fan_owner(1),
         Err(PlatformError::InvalidArgument(_))
     ));
 }

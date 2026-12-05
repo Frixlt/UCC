@@ -642,19 +642,6 @@ impl UwccBackend {
         lease.claimed = false;
     }
 
-    /// Returns `true` when the transport returned `-ESTALE` (e.g. `UWCC_HB_CLAIM` generation behind kernel).
-    fn is_estale_error(err: &PlatformError) -> bool {
-        #[cfg(unix)]
-        {
-            Self::raw_os_error(err) == Some(libc::ESTALE)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = err;
-            false
-        }
-    }
-
     fn ensure_deadman_claimed(&self) -> Result<(), PlatformError> {
         if (self.info.flags & UWCC_FLAG_HAS_DEADMAN) == 0 {
             return Ok(());
@@ -663,33 +650,11 @@ impl UwccBackend {
         if lease.claimed {
             return Ok(());
         }
-        let mut next_gen = lease
-            .owner_generation
-            .checked_add(1)
-            .filter(|&g| g < u64::MAX)
-            .ok_or(PlatformError::InvalidArgument(
-                "dead-man owner_generation exhausted",
-            ))?;
-        let mut step: u64 = 1;
-        for attempt in 0..32u32 {
-            match self.transport.claim_fan_owner(next_gen, 0) {
-                Ok(()) => {
-                    lease.claimed = true;
-                    lease.owner_generation = next_gen;
-                    lease.next_seq = 1;
-                    return Ok(());
-                }
-                Err(err) if Self::is_estale_error(&err) && attempt + 1 < 32 => {
-                    next_gen = next_gen
-                        .checked_add(step)
-                        .filter(|&g| g < u64::MAX)
-                        .ok_or(err)?;
-                    step = step.saturating_mul(2).min(500_000);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(PlatformError::Unavailable)
+        let issued_gen = self.transport.claim_fan_owner(0)?;
+        lease.claimed = true;
+        lease.owner_generation = issued_gen;
+        lease.next_seq = 1;
+        Ok(())
     }
 
     /// Returns parsed `SMRW` factory power limits for this chassis.
@@ -2612,7 +2577,7 @@ mod tests {
             self.inner.pwup(enable, level)
         }
 
-        fn heartbeat(&self, req: UwccHeartbeat) -> Result<(), PlatformError> {
+        fn heartbeat(&self, req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
             self.inner.heartbeat(req)
         }
 

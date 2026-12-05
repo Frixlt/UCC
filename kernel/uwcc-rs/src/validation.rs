@@ -326,25 +326,28 @@ impl DeadmanState {
         }
     }
 
-    /// Handles a `CLAIM` (`flags & UWCC_HB_CLAIM`) request.
+    /// Handles a `CLAIM` (`flags & UWCC_HB_CLAIM`) request under C03.
     ///
-    /// Rejects `suspending`/`shutting_down` (`-EBUSY`), `owner_generation == 0 || u64::MAX`
-    /// (`-EINVAL`, Rev 4 P1-2), `restore_pending` (`-EAGAIN`), hijacking an active untripped
-    /// owner (`-EBUSY`, Rev 4 P0-5), and non-increasing `owner_generation` (`-ESTALE`).
-    /// On success, clears `DEADMAN_TRIPPED`, binds `caller_id`, and arms `deadline_ns`.
+    /// Rejects `suspending`/`shutting_down` (`-EBUSY`), non-zero caller-supplied
+    /// `owner_generation` or `seq == u64::MAX` (`-EINVAL`), `restore_pending` (`-EAGAIN`),
+    /// hijacking an active untripped owner (`-EBUSY`), and token exhaustion (`>= u64::MAX - 1`).
+    /// On success, issues a strictly monotonic kernel token (`owner_generation + 1`),
+    /// clears `DEADMAN_TRIPPED`, binds `caller_id`, arms `deadline_ns`, and returns
+    /// `(issued_generation, eff_timeout_ms)`.
     pub(crate) fn claim(
         &mut self,
         caller_id: core::num::NonZeroU64,
-        owner_generation: u64,
+        caller_owner_generation: u64,
         seq: u64,
         timeout_ms: u32,
         now_ns: u64,
-    ) -> Result<u32, DeadmanError> {
+    ) -> Result<(u64, u32), DeadmanError> {
+        let _ = UWCC_DEADMAN_MAX_GEN_JUMP;
         let eff_timeout = Self::validate_timeout_ms(timeout_ms)?;
         if self.suspending || self.shutting_down {
             return Err(DeadmanError::Busy);
         }
-        if owner_generation == 0 || owner_generation == u64::MAX || seq == u64::MAX {
+        if caller_owner_generation != 0 || seq == u64::MAX {
             return Err(DeadmanError::InvalidArgument);
         }
         if self.restore_pending {
@@ -360,20 +363,18 @@ impl DeadmanState {
             }
             return Err(DeadmanError::Busy);
         }
-        if owner_generation <= self.owner_generation {
-            return Err(DeadmanError::Stale);
-        }
-        if (owner_generation - self.owner_generation) > UWCC_DEADMAN_MAX_GEN_JUMP {
+        if self.owner_generation >= u64::MAX - 1 {
             return Err(DeadmanError::InvalidArgument);
         }
+        let issued_gen = self.owner_generation + 1;
         self.owner_id = Some(caller_id);
-        self.owner_generation = owner_generation;
+        self.owner_generation = issued_gen;
         self.last_seq = seq;
         self.timeout_ms = eff_timeout;
         self.deadline_ns = now_ns.saturating_add(u64::from(eff_timeout) * 1_000_000);
         self.armed = true;
         self.tripped = false;
-        Ok(eff_timeout)
+        Ok((issued_gen, eff_timeout))
     }
 
     /// Handles a regular `HEARTBEAT` (`flags == 0`) request.
@@ -399,7 +400,10 @@ impl DeadmanState {
         if !self.armed {
             return Err(DeadmanError::BrokenLease);
         }
-        if self.owner_id != Some(caller_id) || self.owner_generation != owner_generation {
+        if self.owner_id != Some(caller_id)
+            || owner_generation == 0
+            || self.owner_generation != owner_generation
+        {
             return Err(DeadmanError::Stale);
         }
         if now_ns >= self.deadline_ns {
@@ -1081,7 +1085,7 @@ mod tests {
     }
 
     #[test]
-    fn deadman_claim_u64_max_dos_and_active_owner_hijack_protection() {
+    fn deadman_claim_kernel_issued_token_and_active_owner_hijack_protection() {
         let mut dm = DeadmanState::new();
         // Regular heartbeat without CLAIM fails with BrokenLease (-EPIPE).
         assert_eq!(
@@ -1089,9 +1093,9 @@ mod tests {
             Err(DeadmanError::BrokenLease)
         );
 
-        // Generation 0 and u64::MAX are invalid on CLAIM (Rev 4 P1-2 DoS protection).
+        // C03: Caller-supplied non-zero owner_generation or seq == u64::MAX is rejected on CLAIM.
         assert_eq!(
-            dm.claim(nz(100), 0, 0, 0, 1_000),
+            dm.claim(nz(100), 1, 0, 0, 1_000),
             Err(DeadmanError::InvalidArgument)
         );
         assert_eq!(
@@ -1099,13 +1103,13 @@ mod tests {
             Err(DeadmanError::InvalidArgument)
         );
         assert_eq!(
-            dm.claim(nz(100), 1, u64::MAX, 0, 1_000),
+            dm.claim(nz(100), 0, u64::MAX, 0, 1_000),
             Err(DeadmanError::InvalidArgument)
         );
 
-        // First CLAIM with generation 1 and default timeout (0 -> 15000 ms).
+        // First CLAIM with owner_generation == 0 and default timeout (0 -> 15000 ms) issues token 1.
         let t0 = 1_000_000_000u64;
-        assert_eq!(dm.claim(nz(100), 1, 0, 0, t0), Ok(15_000));
+        assert_eq!(dm.claim(nz(100), 0, 0, 0, t0), Ok((1, 15_000)));
         assert!(dm.is_armed());
         assert!(!dm.is_tripped());
         assert_eq!(dm.owner_id(), Some(nz(100)));
@@ -1127,9 +1131,9 @@ mod tests {
             Ok(())
         );
 
-        // Rev 4 P0-5: another caller cannot hijack an active untripped lease even with higher gen.
+        // Another caller cannot hijack an active untripped lease.
         assert_eq!(
-            dm.claim(nz(200), 2, 10, 10_000, t0 + 2_000),
+            dm.claim(nz(200), 0, 10, 10_000, t0 + 2_000),
             Err(DeadmanError::Busy)
         );
         assert_eq!(dm.owner_id(), Some(nz(100)));
@@ -1137,26 +1141,25 @@ mod tests {
 
         // Active owner cannot re-CLAIM while armed (must renew via HEARTBEAT).
         assert_eq!(
-            dm.claim(nz(100), 1, 0, 10_000, t0 + 3_000),
-            Err(DeadmanError::Busy)
-        );
-        assert_eq!(
-            dm.claim(nz(100), 2, 5, 10_000, t0 + 4_000),
+            dm.claim(nz(100), 0, 0, 10_000, t0 + 3_000),
             Err(DeadmanError::Busy)
         );
         assert_eq!(dm.owner_generation(), 1);
 
-        // Once active owner releases and restore completes, another daemon can claim gen 3.
+        // Once active owner releases and restore completes, another daemon receives monotonic token 2.
         assert!(dm.on_owner_release(nz(100)));
         assert!(dm.is_restore_pending());
         assert_eq!(
-            dm.claim(nz(200), 3, 10, 10_000, t0 + 5_000),
+            dm.claim(nz(200), 0, 10, 10_000, t0 + 5_000),
             Err(DeadmanError::TryAgain)
         );
         dm.on_restore_complete();
-        assert_eq!(dm.claim(nz(200), 3, 10, 10_000, t0 + 6_000), Ok(10_000));
+        assert_eq!(
+            dm.claim(nz(200), 0, 10, 10_000, t0 + 6_000),
+            Ok((2, 10_000))
+        );
         assert_eq!(dm.owner_id(), Some(nz(200)));
-        assert_eq!(dm.owner_generation(), 3);
+        assert_eq!(dm.owner_generation(), 2);
         assert_eq!(
             dm.can_write_manual_fan(nz(200), 0x1804, 120, t0 + 7_000),
             Ok(())
@@ -1165,14 +1168,23 @@ mod tests {
             dm.can_write_manual_fan(nz(100), 0x1804, 120, t0 + 7_000),
             Err(DeadmanError::Busy)
         );
-        // Old owner heartbeat is rejected as Stale.
+        // Old owner heartbeat with old token is rejected as Stale.
+        assert_eq!(
+            dm.heartbeat(nz(100), 1, 11, 10_000, t0 + 7_000),
+            Err(DeadmanError::Stale)
+        );
+        // Even if old owner guesses token 2, wrong fd ctx is rejected.
         assert_eq!(
             dm.heartbeat(nz(100), 2, 11, 10_000, t0 + 7_000),
             Err(DeadmanError::Stale)
         );
-        // Even if old owner guesses generation 3, wrong fd ctx is rejected.
+        // Current owner with token 0 or stale token 1 is rejected as Stale.
         assert_eq!(
-            dm.heartbeat(nz(100), 3, 11, 10_000, t0 + 7_000),
+            dm.heartbeat(nz(200), 0, 11, 10_000, t0 + 7_000),
+            Err(DeadmanError::Stale)
+        );
+        assert_eq!(
+            dm.heartbeat(nz(200), 1, 11, 10_000, t0 + 7_000),
             Err(DeadmanError::Stale)
         );
     }
@@ -1181,38 +1193,38 @@ mod tests {
     fn deadman_heartbeat_strict_seq_deadline_and_inherited_fd() {
         let mut dm = DeadmanState::new();
         let t0 = 5_000_000_000u64;
-        assert_eq!(dm.claim(nz(42), 1, 5, 10_000, t0), Ok(10_000));
+        let (tok, eff) = dm.claim(nz(42), 0, 5, 10_000, t0).expect("claim");
+        assert_eq!((tok, eff), (1, 10_000));
         let deadline = dm.deadline_ns();
 
         // Strict progression: seq == last_seq or seq < last_seq is rejected.
         assert_eq!(
-            dm.heartbeat(nz(42), 1, 5, 10_000, t0 + 1_000),
+            dm.heartbeat(nz(42), tok, 5, 10_000, t0 + 1_000),
             Err(DeadmanError::InvalidArgument)
         );
         assert_eq!(
-            dm.heartbeat(nz(42), 1, 4, 10_000, t0 + 1_000),
+            dm.heartbeat(nz(42), tok, 4, 10_000, t0 + 1_000),
             Err(DeadmanError::InvalidArgument)
         );
-        assert_eq!(dm.heartbeat(nz(42), 1, 6, 8_000, t0 + 2_000), Ok(8_000));
+        assert_eq!(dm.heartbeat(nz(42), tok, 6, 8_000, t0 + 2_000), Ok(8_000));
         assert_eq!(dm.last_seq(), 6);
         assert_eq!(dm.timeout_ms(), 8_000);
         assert_ne!(dm.deadline_ns(), deadline);
 
-        // Inherited fd (e.g. forked child sharing owner_id=42 and generation=1)
-        // replaying stale seq=6 without progressing seq cannot extend the lease.
+        // Inherited fd replaying stale seq=6 cannot extend the lease.
         assert_eq!(
-            dm.heartbeat(nz(42), 1, 6, 30_000, t0 + 3_000),
+            dm.heartbeat(nz(42), tok, 6, 30_000, t0 + 3_000),
             Err(DeadmanError::InvalidArgument)
         );
         assert_eq!(dm.timeout_ms(), 8_000);
         assert_eq!(dm.last_seq(), 6);
 
         // Next strictly increasing seq succeeds before deadline.
-        assert_eq!(dm.heartbeat(nz(42), 1, 7, 12_000, t0 + 4_000), Ok(12_000));
+        assert_eq!(dm.heartbeat(nz(42), tok, 7, 12_000, t0 + 4_000), Ok(12_000));
         assert_eq!(dm.last_seq(), 7);
         let new_deadline = dm.deadline_ns();
 
-        // Manual fan write at or past deadline is rejected with Stale (Rev 4 P0-1).
+        // Manual fan write at or past deadline is rejected with Stale.
         assert_eq!(
             dm.can_write_manual_fan(nz(42), 0x1804, 150, new_deadline - 1),
             Ok(())
@@ -1227,7 +1239,7 @@ mod tests {
         );
         // Heartbeat at or past deadline trips the switch and marks restore_pending.
         assert_eq!(
-            dm.heartbeat(nz(42), 1, 8, 12_000, new_deadline),
+            dm.heartbeat(nz(42), tok, 8, 12_000, new_deadline),
             Err(DeadmanError::Stale)
         );
         assert!(dm.is_tripped());
@@ -1239,8 +1251,9 @@ mod tests {
     fn deadman_timeout_trip_and_restore_pending_gate() {
         let mut dm = DeadmanState::new();
         let t0 = 10_000_000_000u64;
-        assert_eq!(dm.claim(nz(7), 3, 1, 5_000, t0), Ok(5_000));
-        assert_eq!(dm.heartbeat(nz(7), 3, 2, 5_000, t0 + 1_000), Ok(5_000));
+        let (tok1, eff1) = dm.claim(nz(7), 0, 1, 5_000, t0).expect("claim 1");
+        assert_eq!((tok1, eff1), (1, 5_000));
+        assert_eq!(dm.heartbeat(nz(7), tok1, 2, 5_000, t0 + 1_000), Ok(5_000));
 
         // Watchdog expires -> DEADMAN_TRIPPED + restore_pending.
         dm.on_timeout();
@@ -1264,7 +1277,7 @@ mod tests {
 
         // CLAIM while restore_pending returns TryAgain (-EAGAIN).
         assert_eq!(
-            dm.claim(nz(7), 4, 0, 15_000, t0 + 2_000),
+            dm.claim(nz(7), 0, 0, 15_000, t0 + 2_000),
             Err(DeadmanError::TryAgain)
         );
         dm.on_restore_complete();
@@ -1272,29 +1285,25 @@ mod tests {
 
         // Regular heartbeat cannot clear DEADMAN_TRIPPED.
         assert_eq!(
-            dm.heartbeat(nz(7), 3, 3, 5_000, t0 + 3_000),
+            dm.heartbeat(nz(7), tok1, 3, 5_000, t0 + 3_000),
             Err(DeadmanError::Stale)
         );
         assert!(dm.is_tripped());
 
-        // CLAIM with old or equal generation cannot clear DEADMAN_TRIPPED.
-        assert_eq!(
-            dm.claim(nz(7), 2, 0, 5_000, t0 + 3_000),
-            Err(DeadmanError::Stale)
-        );
-        assert_eq!(
-            dm.claim(nz(7), 3, 0, 5_000, t0 + 3_000),
-            Err(DeadmanError::Stale)
-        );
-        assert!(dm.is_tripped());
-
-        // Explicit CLAIM with strictly newer generation clears trip and re-arms.
-        assert_eq!(dm.claim(nz(7), 4, 0, 15_000, t0 + 4_000), Ok(15_000));
+        // Explicit CLAIM issues strictly newer token (2), clears trip, and re-arms.
+        let (tok2, eff2) = dm.claim(nz(7), 0, 0, 15_000, t0 + 4_000).expect("claim 2");
+        assert_eq!((tok2, eff2), (2, 15_000));
+        assert!(tok2 > tok1);
         assert!(!dm.is_tripped());
         assert!(dm.is_armed());
         assert_eq!(
             dm.can_write_manual_fan(nz(7), 0x1804, 100, t0 + 5_000),
             Ok(())
+        );
+        // Old token is rejected after re-CLAIM.
+        assert_eq!(
+            dm.heartbeat(nz(7), tok1, 1, 15_000, t0 + 5_000),
+            Err(DeadmanError::Stale)
         );
     }
 
@@ -1302,8 +1311,12 @@ mod tests {
     fn deadman_pm_suspend_shutdown_and_owner_release() {
         let mut dm = DeadmanState::new();
         let t0 = 20_000_000_000u64;
-        assert_eq!(dm.claim(nz(11), 1, 0, 15_000, t0), Ok(15_000));
-        assert_eq!(dm.heartbeat(nz(11), 1, 1, 15_000, t0 + 1_000), Ok(15_000));
+        let (tok1, _) = dm.claim(nz(11), 0, 0, 15_000, t0).expect("claim 1");
+        assert_eq!(tok1, 1);
+        assert_eq!(
+            dm.heartbeat(nz(11), tok1, 1, 15_000, t0 + 1_000),
+            Ok(15_000)
+        );
 
         // PM_SUSPEND_PREPARE closes admission (suspending=true), disarms, sets tripped + restore_pending.
         dm.on_suspend();
@@ -1316,11 +1329,11 @@ mod tests {
             Err(DeadmanError::Busy)
         );
         assert_eq!(
-            dm.claim(nz(11), 2, 0, 15_000, t0 + 2_000),
+            dm.claim(nz(11), 0, 0, 15_000, t0 + 2_000),
             Err(DeadmanError::Busy)
         );
         assert_eq!(
-            dm.heartbeat(nz(11), 1, 2, 15_000, t0 + 2_000),
+            dm.heartbeat(nz(11), tok1, 2, 15_000, t0 + 2_000),
             Err(DeadmanError::Busy)
         );
         // During suspend/shutdown, all EC writes (including safe auto reset) return Busy.
@@ -1333,23 +1346,19 @@ mod tests {
         dm.on_resume();
         assert!(!dm.is_suspending());
         assert_eq!(
-            dm.claim(nz(11), 2, 0, 15_000, t0 + 3_000),
+            dm.claim(nz(11), 0, 0, 15_000, t0 + 3_000),
             Err(DeadmanError::TryAgain)
         );
         dm.on_restore_complete();
 
-        // Post-resume regular heartbeat or old-gen claim must fail with Stale.
+        // Post-resume regular heartbeat must fail with Stale.
         assert_eq!(
-            dm.heartbeat(nz(11), 1, 2, 15_000, t0 + 4_000),
-            Err(DeadmanError::Stale)
-        );
-        assert_eq!(
-            dm.claim(nz(11), 1, 0, 15_000, t0 + 4_000),
+            dm.heartbeat(nz(11), tok1, 2, 15_000, t0 + 4_000),
             Err(DeadmanError::Stale)
         );
 
-        // Explicit CLAIM with new generation restores control after resume.
-        assert_eq!(dm.claim(nz(11), 2, 0, 15_000, t0 + 5_000), Ok(15_000));
+        // Explicit CLAIM issues fresh kernel token (2) and restores control after resume.
+        assert_eq!(dm.claim(nz(11), 0, 0, 15_000, t0 + 5_000), Ok((2, 15_000)));
         assert!(!dm.is_tripped());
         assert!(dm.is_armed());
 
@@ -1373,7 +1382,7 @@ mod tests {
         dm.on_shutdown();
         assert!(dm.is_shutting_down());
         assert_eq!(
-            dm.claim(nz(11), 3, 0, 15_000, t0 + 7_000),
+            dm.claim(nz(11), 0, 0, 15_000, t0 + 7_000),
             Err(DeadmanError::Busy)
         );
         assert_eq!(
@@ -1397,20 +1406,20 @@ mod tests {
     }
 
     #[test]
-    fn test_deadman_claim_rejects_generation_jump_dos() {
+    fn test_deadman_claim_rejects_caller_supplied_gen_and_exhaustion() {
         let mut dm = DeadmanState::new();
         let owner = core::num::NonZeroU64::new(1).unwrap();
-        assert_eq!(dm.claim(owner, 1, 0, 15_000, 1_000), Ok(15_000));
-        // Release & restore before testing generation jump cap on re-CLAIM
-        assert!(dm.on_owner_release(owner));
-        dm.on_restore_complete();
-        // Jump of exactly 1_000_000 is allowed
-        assert_eq!(dm.claim(owner, 1_000_001, 1, 15_000, 2_000), Ok(15_000));
-        assert!(dm.on_owner_release(owner));
-        dm.on_restore_complete();
-        // Jump of 1_000_001 (> 1_000_000) is rejected as InvalidArgument
         assert_eq!(
-            dm.claim(owner, 2_000_002, 2, 15_000, 3_000),
+            dm.claim(owner, 42, 0, 15_000, 1_000),
+            Err(DeadmanError::InvalidArgument)
+        );
+        assert_eq!(dm.claim(owner, 0, 0, 15_000, 1_000), Ok((1, 15_000)));
+        assert!(dm.on_owner_release(owner));
+        dm.on_restore_complete();
+        // Simulate near-exhaustion token boundary: u64::MAX - 1 cannot increment further.
+        dm.owner_generation = u64::MAX - 1;
+        assert_eq!(
+            dm.claim(owner, 0, 1, 15_000, 2_000),
             Err(DeadmanError::InvalidArgument)
         );
     }
@@ -1419,11 +1428,11 @@ mod tests {
     fn deadman_rejects_same_owner_reclaim_before_and_after_deadline() {
         let owner = core::num::NonZeroU64::new(1).unwrap();
         let mut st = DeadmanState::new();
-        assert_eq!(st.claim(owner, 1, 0, 5_000, 1_000_000_000), Ok(5_000));
+        assert_eq!(st.claim(owner, 0, 0, 5_000, 1_000_000_000), Ok((1, 5_000)));
 
         // Same owner re-CLAIM before deadline must fail with Busy (must use heartbeat).
         assert_eq!(
-            st.claim(owner, 2, 0, 5_000, 2_000_000_000),
+            st.claim(owner, 0, 0, 5_000, 2_000_000_000),
             Err(DeadmanError::Busy)
         );
         assert!(st.is_armed());
@@ -1431,15 +1440,15 @@ mod tests {
 
         // Same owner re-CLAIM after deadline (before timer fires) must trip and return Stale.
         assert_eq!(
-            st.claim(owner, 2, 0, 5_000, 7_000_000_000),
+            st.claim(owner, 0, 0, 5_000, 7_000_000_000),
             Err(DeadmanError::Stale)
         );
         assert!(st.is_tripped());
         assert!(st.is_restore_pending());
         assert!(!st.is_armed());
 
-        // Once restore finishes, explicit CLAIM with higher generation succeeds.
+        // Once restore finishes, explicit CLAIM issues monotonic token 2.
         st.on_restore_complete();
-        assert_eq!(st.claim(owner, 2, 0, 5_000, 8_000_000_000), Ok(5_000));
+        assert_eq!(st.claim(owner, 0, 0, 5_000, 8_000_000_000), Ok((2, 5_000)));
     }
 }

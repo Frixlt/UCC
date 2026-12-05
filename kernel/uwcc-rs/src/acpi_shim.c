@@ -1031,8 +1031,22 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 	return ret;
 }
 
+static void uwcc_deadman_abort_claim(struct uwcc_file_ctx *ctx, u64 issued_gen)
+{
+	spin_lock(&uwcc_deadman_lock);
+	if (uwcc_deadman.armed && uwcc_deadman.owner_ctx == ctx &&
+	    uwcc_deadman.owner_generation == issued_gen) {
+		uwcc_deadman.owner_ctx = NULL;
+		uwcc_deadman.owner_tgid = 0;
+		uwcc_deadman.armed = false;
+		uwcc_deadman.tripped = true;
+		uwcc_deadman_schedule_restore_locked(false, 0);
+	}
+	spin_unlock(&uwcc_deadman_lock);
+}
+
 static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
-					const struct uwcc_heartbeat *hb)
+					struct uwcc_heartbeat *hb)
 {
 	u32 eff_timeout_ms;
 	bool is_claim;
@@ -1064,8 +1078,11 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (is_claim) {
-		if (hb->owner_generation == 0ULL || hb->owner_generation == U64_MAX ||
-		    hb->seq == U64_MAX) {
+		/*
+		 * C03: CLAIM is kernel-issued. Caller MUST pass owner_generation == 0;
+		 * kernel issues a monotonic token bound to ctx and returns it via _IOWR.
+		 */
+		if (hb->owner_generation != 0ULL || hb->seq == U64_MAX) {
 			ret = -EINVAL;
 		} else if (uwcc_deadman.restore_pending) {
 			ret = -EAGAIN;
@@ -1081,15 +1098,13 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 				/* Active owner MUST renew via HEARTBEAT, not repeated CLAIM. */
 				ret = -EBUSY;
 			}
-		} else if (hb->owner_generation <= uwcc_deadman.owner_generation) {
-			ret = -ESTALE;
-		} else if ((hb->owner_generation - uwcc_deadman.owner_generation) > UWCC_DEADMAN_MAX_GEN_JUMP) {
-			/* Prevent single-call generation exhaustion DoS (U64_MAX - 1). */
+		} else if (uwcc_deadman.owner_generation >= (U64_MAX - 1ULL)) {
+			/* Prevent token wraparound / exhaustion. */
 			ret = -EINVAL;
 		} else {
+			uwcc_deadman.owner_generation += 1ULL;
 			uwcc_deadman.owner_ctx = ctx;
 			uwcc_deadman.owner_tgid = task_tgid_nr(current);
-			uwcc_deadman.owner_generation = hb->owner_generation;
 			uwcc_deadman.last_seq = hb->seq;
 			uwcc_deadman.timeout_ms = eff_timeout_ms;
 			uwcc_deadman.deadline = new_deadline;
@@ -1097,6 +1112,7 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 			uwcc_deadman.armed = true;
 			uwcc_deadman.tripped = false;
 			uwcc_deadman.backoff_step = 0;
+			hb->owner_generation = uwcc_deadman.owner_generation;
 			mod_delayed_work(system_wq, &uwcc_deadman_work,
 					 msecs_to_jiffies(eff_timeout_ms));
 		}
@@ -1106,6 +1122,7 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 		} else if (!uwcc_deadman.armed) {
 			ret = -EPIPE;
 		} else if (uwcc_deadman.owner_ctx != ctx ||
+			   hb->owner_generation == 0ULL ||
 			   hb->owner_generation != uwcc_deadman.owner_generation) {
 			ret = -ESTALE;
 		} else if (!ktime_before(now, uwcc_deadman.deadline)) {
@@ -1706,7 +1723,15 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			return -EPERM;
 		if (copy_from_user(&hb, argp, sizeof(hb)))
 			return -EFAULT;
-		return uwcc_deadman_ioctl_heartbeat(ctx, &hb);
+		ret = uwcc_deadman_ioctl_heartbeat(ctx, &hb);
+		if (ret)
+			return ret;
+		if (copy_to_user(argp, &hb, sizeof(hb))) {
+			if ((hb.flags & UWCC_HB_CLAIM) != 0U)
+				uwcc_deadman_abort_claim(ctx, hb.owner_generation);
+			return -EFAULT;
+		}
+		return 0;
 	}
 
 	default:

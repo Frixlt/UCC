@@ -987,7 +987,10 @@ fn uwcc_backend_smrw_fallback_on_corrupt_or_unavailable_table() {
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.0.pwup(enable, level)
         }
-        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+        fn heartbeat(
+            &self,
+            req: ucc_hardware::uwcc::UwccHeartbeat,
+        ) -> Result<ucc_hardware::uwcc::UwccHeartbeat, PlatformError> {
             self.0.heartbeat(req)
         }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
@@ -1747,7 +1750,10 @@ fn uwcc_set_fans_auto_clears_manual_mode_even_when_ramfan_restore_fails() {
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.0.pwup(enable, level)
         }
-        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+        fn heartbeat(
+            &self,
+            req: ucc_hardware::uwcc::UwccHeartbeat,
+        ) -> Result<ucc_hardware::uwcc::UwccHeartbeat, PlatformError> {
             self.0.heartbeat(req)
         }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
@@ -2144,7 +2150,10 @@ fn chassis_0x1a_fan_boost_hysteresis_and_custom_mode_0706() {
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.0.pwup(enable, level)
         }
-        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+        fn heartbeat(
+            &self,
+            req: ucc_hardware::uwcc::UwccHeartbeat,
+        ) -> Result<ucc_hardware::uwcc::UwccHeartbeat, PlatformError> {
             self.0.heartbeat(req)
         }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
@@ -2265,7 +2274,10 @@ fn regression_gpu_power_live_0x0788_0x07d5_and_fallbacks() {
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.inner.pwup(enable, level)
         }
-        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+        fn heartbeat(
+            &self,
+            req: ucc_hardware::uwcc::UwccHeartbeat,
+        ) -> Result<ucc_hardware::uwcc::UwccHeartbeat, PlatformError> {
             self.inner.heartbeat(req)
         }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
@@ -2379,7 +2391,10 @@ fn regression_tear_free_rpm_retry_and_ramfan_10pt_padding_and_zero_verify() {
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.inner.pwup(enable, level)
         }
-        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+        fn heartbeat(
+            &self,
+            req: ucc_hardware::uwcc::UwccHeartbeat,
+        ) -> Result<ucc_hardware::uwcc::UwccHeartbeat, PlatformError> {
             self.inner.heartbeat(req)
         }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
@@ -2472,7 +2487,10 @@ fn regression_set_fan_speed_percent_propagates_rmw_errors_and_non_0x1a_drop_clea
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.0.pwup(enable, level)
         }
-        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+        fn heartbeat(
+            &self,
+            req: ucc_hardware::uwcc::UwccHeartbeat,
+        ) -> Result<ucc_hardware::uwcc::UwccHeartbeat, PlatformError> {
             self.0.heartbeat(req)
         }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
@@ -2672,7 +2690,10 @@ fn set_ctgp_and_db_readback_succeeds_when_live_0x0788_0x07d5_lag() {
         fn set_gpu_power(&self, _op: u32, _value: u32) -> Result<(), PlatformError> {
             Err(PlatformError::Unavailable)
         }
-        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+        fn heartbeat(
+            &self,
+            req: ucc_hardware::uwcc::UwccHeartbeat,
+        ) -> Result<ucc_hardware::uwcc::UwccHeartbeat, PlatformError> {
             self.0.heartbeat(req)
         }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
@@ -2832,7 +2853,10 @@ fn regression_webcam_toctou_ramfan_gpu_zero_verify_tcc_sentinels_and_pl4_fallbac
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.0.pwup(enable, level)
         }
-        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+        fn heartbeat(
+            &self,
+            req: ucc_hardware::uwcc::UwccHeartbeat,
+        ) -> Result<ucc_hardware::uwcc::UwccHeartbeat, PlatformError> {
             self.0.heartbeat(req)
         }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {

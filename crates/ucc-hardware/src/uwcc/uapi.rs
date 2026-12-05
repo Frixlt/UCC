@@ -16,7 +16,7 @@ use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 #[cfg(unix)]
 use std::sync::OnceLock;
@@ -225,7 +225,7 @@ pub const UWCC_IOC_MUX_SET: u64 = nix::request_code_write!(
 ) as u64;
 
 #[cfg(unix)]
-pub const UWCC_IOC_HEARTBEAT: u64 = nix::request_code_write!(
+pub const UWCC_IOC_HEARTBEAT: u64 = nix::request_code_readwrite!(
     UWCC_MAGIC,
     UWCC_NR_HEARTBEAT,
     std::mem::size_of::<UwccHeartbeat>()
@@ -294,7 +294,7 @@ pub const UWCC_IOC_MUX_SET: u64 = linux_ioc(
 
 #[cfg(not(unix))]
 pub const UWCC_IOC_HEARTBEAT: u64 = linux_ioc(
-    1,
+    3,
     UWCC_MAGIC,
     UWCC_NR_HEARTBEAT,
     std::mem::size_of::<UwccHeartbeat>(),
@@ -337,8 +337,11 @@ pub trait UwccTransport: Send + Sync {
         Err(PlatformError::Unsupported("Display MUX unsupported"))
     }
 
-    /// Dispatches a raw `UWCC_IOC_HEARTBEAT` ioctl (`0x09`).
-    fn heartbeat(&self, _req: UwccHeartbeat) -> Result<(), PlatformError> {
+    /// Dispatches a raw `UWCC_IOC_HEARTBEAT` ioctl (`0x09`, `_IOWR`).
+    ///
+    /// On `UWCC_HB_CLAIM`, caller passes `owner_generation == 0` and the kernel
+    /// returns the issued monotonic lease token in the returned [`UwccHeartbeat`].
+    fn heartbeat(&self, _req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
         Err(PlatformError::Unsupported(
             "Dead-man heartbeat ioctl unsupported",
         ))
@@ -352,11 +355,12 @@ pub trait UwccTransport: Send + Sync {
         })
     }
 
-    /// Claims fan dead-man ownership (`UWCC_HB_CLAIM`, `seq = 0`) on `/dev/uwcc`.
+    /// Claims fan dead-man ownership (`UWCC_HB_CLAIM`, `seq = 0`, `owner_generation = 0`)
+    /// on `/dev/uwcc` and returns the kernel-issued monotonic lease token (`>= 1`).
     ///
     /// Fails closed with [`PlatformError::Unsupported`] when `UWCC_FLAG_HAS_DEADMAN`
     /// is absent or the kernel returns `ENOTTY`.
-    fn claim_fan_owner(&self, owner_generation: u64, timeout_ms: u32) -> Result<(), PlatformError> {
+    fn claim_fan_owner(&self, timeout_ms: u32) -> Result<u64, PlatformError> {
         if !self.has_deadman() {
             return Err(PlatformError::Unsupported(
                 "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN; fail-closed",
@@ -367,15 +371,22 @@ pub trait UwccTransport: Send + Sync {
                 "Dead-man heartbeat timeout_ms must be 0 (default 15000) or 5000..=30000",
             ));
         }
-        self.heartbeat(UwccHeartbeat {
+        let resp = self.heartbeat(UwccHeartbeat {
             seq: 0,
-            owner_generation,
+            owner_generation: 0,
             timeout_ms,
             flags: UWCC_HB_CLAIM,
-        })
+        })?;
+        if resp.owner_generation == 0 || resp.owner_generation == u64::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "Kernel /dev/uwcc returned invalid dead-man lease token on CLAIM",
+            ));
+        }
+        Ok(resp.owner_generation)
     }
 
-    /// Sends a periodic dead-man watchdog heartbeat (`flags = 0`) for an active fan owner.
+    /// Sends a periodic dead-man watchdog heartbeat (`flags = 0`) for an active fan owner
+    /// using the kernel-issued `owner_generation` lease token.
     ///
     /// Fails closed with [`PlatformError::Unsupported`] when `UWCC_FLAG_HAS_DEADMAN`
     /// is absent or the kernel returns `ENOTTY`.
@@ -390,6 +401,11 @@ pub trait UwccTransport: Send + Sync {
                 "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN; fail-closed",
             ));
         }
+        if owner_generation == 0 || owner_generation == u64::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token",
+            ));
+        }
         if timeout_ms != 0 && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&timeout_ms) {
             return Err(PlatformError::InvalidArgument(
                 "Dead-man heartbeat timeout_ms must be 0 (default 15000) or 5000..=30000",
@@ -400,7 +416,8 @@ pub trait UwccTransport: Send + Sync {
             owner_generation,
             timeout_ms,
             flags: 0,
-        })
+        })?;
+        Ok(())
     }
 
     /// Non-blocking poll for the next queued WMI event.
@@ -586,7 +603,7 @@ impl UwccTransport for UwccDevice {
         Ok(())
     }
 
-    fn heartbeat(&self, mut req: UwccHeartbeat) -> Result<(), PlatformError> {
+    fn heartbeat(&self, mut req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
         if req.timeout_ms != 0
             && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&req.timeout_ms)
         {
@@ -594,9 +611,9 @@ impl UwccTransport for UwccDevice {
                 "Dead-man heartbeat timeout_ms must be 0 (default 15000) or 5000..=30000",
             ));
         }
-        // SAFETY: `UWCC_IOC_HEARTBEAT` expects a valid `*mut UwccHeartbeat` per `uapi/uwcc.h`.
+        // SAFETY: `UWCC_IOC_HEARTBEAT` (`_IOWR`) expects a valid `*mut UwccHeartbeat` per `uapi/uwcc.h`.
         match unsafe { self.ioctl_ptr(UWCC_IOC_HEARTBEAT, &mut req) } {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(req),
             Err(PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 ref source, ..
             })) if source.raw_os_error() == Some(libc::ENOTTY) => Err(PlatformError::Unsupported(
@@ -686,7 +703,7 @@ impl UwccTransport for UwccDevice {
         Err(PlatformError::Unavailable)
     }
 
-    fn heartbeat(&self, _req: UwccHeartbeat) -> Result<(), PlatformError> {
+    fn heartbeat(&self, _req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
         Err(PlatformError::Unavailable)
     }
 
@@ -712,6 +729,7 @@ pub struct MockUwccTransport {
     available: AtomicBool,
     fail_writes: AtomicBool,
     fail_heartbeat_enotty: AtomicBool,
+    deadman_generation: AtomicU64,
     info: Mutex<UwccInfo>,
     regs: Mutex<BTreeMap<u16, u8>>,
     smrw_table: Mutex<BTreeMap<u16, [u8; UWCC_SMRW_MAX_LEN]>>,
@@ -733,6 +751,7 @@ impl MockUwccTransport {
             available: AtomicBool::new(true),
             fail_writes: AtomicBool::new(false),
             fail_heartbeat_enotty: AtomicBool::new(false),
+            deadman_generation: AtomicU64::new(0),
             info: Mutex::new(UwccInfo {
                 api_version: UWCC_API_VERSION,
                 project_id: super::CHASSIS_PROJECT_0X1A,
@@ -984,13 +1003,18 @@ impl UwccTransport for MockUwccTransport {
         Ok(())
     }
 
-    fn heartbeat(&self, req: UwccHeartbeat) -> Result<(), PlatformError> {
+    fn heartbeat(&self, mut req: UwccHeartbeat) -> Result<UwccHeartbeat, PlatformError> {
         if !self.is_available() || self.fail_writes.load(Ordering::SeqCst) {
             return Err(PlatformError::Unavailable);
         }
         if self.fail_heartbeat_enotty.load(Ordering::SeqCst) {
             return Err(PlatformError::Unsupported(
                 "Kernel /dev/uwcc driver does not support UWCC_IOC_HEARTBEAT (ENOTTY); fail-closed",
+            ));
+        }
+        if (req.flags & !UWCC_HB_CLAIM) != 0 {
+            return Err(PlatformError::InvalidArgument(
+                "Unknown UWCC_IOC_HEARTBEAT flags",
             ));
         }
         if req.timeout_ms != 0
@@ -1000,11 +1024,31 @@ impl UwccTransport for MockUwccTransport {
                 "Dead-man heartbeat timeout_ms must be 0 (default 15000) or 5000..=30000",
             ));
         }
+        if (req.flags & UWCC_HB_CLAIM) != 0 {
+            if req.owner_generation != 0 || req.seq == u64::MAX {
+                return Err(PlatformError::InvalidArgument(
+                    "C03 CLAIM requires owner_generation == 0 and seq != u64::MAX",
+                ));
+            }
+            let issued = self
+                .deadman_generation
+                .fetch_add(1, Ordering::AcqRel)
+                .checked_add(1)
+                .filter(|&g| g < u64::MAX)
+                .ok_or(PlatformError::InvalidArgument(
+                    "Dead-man kernel lease token exhausted",
+                ))?;
+            req.owner_generation = issued;
+        } else if req.owner_generation == 0 || req.owner_generation == u64::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token",
+            ));
+        }
         self.journal
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(UwccTransportWrite::Heartbeat(req));
-        Ok(())
+        Ok(req)
     }
 
     fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
