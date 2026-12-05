@@ -298,7 +298,22 @@ impl InteractiveGuiServer {
     /// malformed or aborted client connection never crashes the server.
     pub fn serve_forever(&mut self) -> io::Result<()> {
         loop {
-            let (stream, _) = self.listener.accept()?;
+            let stream = match self.listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    let _ = writeln!(io::stderr(), "GUI accept transient error (ignored): {err}");
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if let Err(err) = handle_http_connection(stream, self.bound_addr, &mut self.controller)
             {
                 let _ = writeln!(io::stderr(), "GUI connection error (ignored): {err}");
@@ -391,7 +406,7 @@ fn handle_http_connection(
 
     loop {
         let remaining = MAX_HTTP_HEAD_BYTES.saturating_sub(total_head_bytes);
-        if remaining == 0 || header_count >= MAX_HTTP_HEADERS {
+        if remaining == 0 {
             return write_http_response(
                 &mut stream,
                 "431 Request Header Fields Too Large",
@@ -404,13 +419,33 @@ fn handle_http_connection(
                 total_head_bytes += h.len();
                 h
             }
-            Ok(None) => break,
+            Ok(None) => {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"premature EOF in HTTP headers"}"#,
+                );
+            }
             Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
                 return write_http_response(
                     &mut stream,
                     "431 Request Header Fields Too Large",
                     "application/json",
                     br#"{"error":"request headers exceed limit"}"#,
+                );
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return write_http_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "application/json",
+                    br#"{"error":"request header timeout"}"#,
                 );
             }
             Err(_) => {
@@ -425,6 +460,14 @@ fn handle_http_connection(
         let trimmed = header.trim();
         if trimmed.is_empty() {
             break;
+        }
+        if header_count >= MAX_HTTP_HEADERS {
+            return write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "application/json",
+                br#"{"error":"request headers exceed limit"}"#,
+            );
         }
         header_count += 1;
         let Some((name, val)) = trimmed.split_once(':') else {
@@ -464,26 +507,64 @@ fn handle_http_connection(
                 }
             }
         } else if name.eq_ignore_ascii_case("host") {
+            if host_header.is_some() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"duplicate Host header"}"#,
+                );
+            }
             host_header = Some(val_trimmed.to_string());
         } else if name.eq_ignore_ascii_case("origin") {
+            if origin_header.is_some() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"duplicate Origin header"}"#,
+                );
+            }
             origin_header = Some(val_trimmed.to_string());
         } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            if sec_fetch_site.is_some() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"duplicate Sec-Fetch-Site header"}"#,
+                );
+            }
             sec_fetch_site = Some(val_trimmed.to_ascii_lowercase());
         } else if name.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"duplicate Content-Type header"}"#,
+                );
+            }
             content_type = Some(val_trimmed.to_ascii_lowercase());
         }
     }
 
-    // DNS rebinding & CSRF guards
-    if let Some(ref host) = host_header {
-        if !is_allowed_host(host, bound_addr) {
-            return write_http_response(
-                &mut stream,
-                "403 Forbidden",
-                "application/json",
-                br#"{"error":"forbidden Host header"}"#,
-            );
-        }
+    // DNS rebinding & CSRF guards (fail-closed: Host header is mandatory)
+    let Some(ref host) = host_header else {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"missing Host header"}"#,
+        );
+    };
+    if !is_allowed_host(host, bound_addr) {
+        return write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "application/json",
+            br#"{"error":"forbidden Host header"}"#,
+        );
     }
     if let Some(ref origin) = origin_header {
         if !is_allowed_origin(origin, bound_addr) {
@@ -521,7 +602,9 @@ fn handle_http_connection(
         ("POST", "/api/action") => {
             let ct_ok = content_type
                 .as_deref()
-                .is_some_and(|ct| ct.starts_with("application/json"));
+                .and_then(|ct| ct.split(';').next())
+                .map(str::trim)
+                == Some("application/json");
             if !ct_ok {
                 return write_http_response(
                     &mut stream,
@@ -623,7 +706,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
 
         let handle = thread::spawn(move || {
-            for _ in 0..7 {
+            for _ in 0..8 {
                 server.serve_one().unwrap();
             }
         });
@@ -705,15 +788,31 @@ mod tests {
         );
         assert!(h6.starts_with("HTTP/1.1 403 Forbidden"));
 
-        // 7. Cross-origin POST without application/json rejected with 415/403
+        // 7. Cross-origin POST rejected with 403 Forbidden
         let (h7, _) = http_request(
             addr,
             &format!(
-                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}",
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
                 addr.port()
             ),
         );
-        assert!(h7.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(
+            h7.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403, got: {h7}"
+        );
+
+        // 8. Same-origin POST with non-JSON Content-Type rejected with 415 Unsupported Media Type
+        let (h8, _) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{{}}",
+                addr.port()
+            ),
+        );
+        assert!(
+            h8.starts_with("HTTP/1.1 415 Unsupported Media Type"),
+            "expected 415, got: {h8}"
+        );
 
         handle.join().unwrap();
     }

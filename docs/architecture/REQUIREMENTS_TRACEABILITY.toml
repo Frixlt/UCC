@@ -320,7 +320,7 @@ gate = "G-E6"
 
 [[requirement]]
 id = "STAND.EVIDENCE"
-requirement = "E0–E6 provenance, tuple и аппаратная применимость на capability."
+requirement = "E0–E6 provenance, tuple, аппаратная применимость и гибридная подпись ML-DSA-87 + Ed25519 (schema_version=3)."
 adr = ["ADR-18"]
 component = "Evidence Graph"
 release = "1.2.0"
@@ -335,13 +335,13 @@ gate = "G-E6"
 
 [[requirement]]
 id = "STAND.TRUSTED-E6"
-requirement = "Подписанный registry, key rotation/revocation и защита rollback."
+requirement = "Гибридно подписанный registry (schema_version=3, ML-DSA-87 + Ed25519, public trust anchors, algorithm binding), key rotation/revocation и anti-downgrade."
 adr = ["ADR-18"]
 component = "Trusted E6 Registry"
 release = "1.2.0"
 dependencies = ["STAND.INGEST"]
 invariants = ["C06","C10"]
-acceptance_tests = ["STAND.TRUSTED-E6-AC01 · Stale/expired/revoked snapshots и downgrade cold boot tests."]
+acceptance_tests = ["STAND.TRUSTED-E6-AC01 · FIPS 204 ML-DSA-87 + Ed25519 dual verification, algorithm binding, stale/expired/revoked snapshots и v1/v2 downgrade cold boot tests."]
 verification_method = "repository + hardware evidence review"
 evidence = ["FINAL_ROADMAP.md#g-e6","docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md"]
 evidence_status = "required"

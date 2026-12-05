@@ -140,7 +140,7 @@ jobs:
       - name: Run cargo deny check
         run: |
           cargo deny --locked check
-          cargo deny --manifest-path tools/Cargo.toml --locked check
+          cargo deny --config deny.toml --manifest-path tools/Cargo.toml --locked check
 
   uwcc-kernel-uapi:
     name: uwcc-rs UAPI ABI (C11/C++20), no_std tests & packaging

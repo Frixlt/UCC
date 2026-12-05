@@ -58,6 +58,7 @@ ENCODED_RUSTFLAGS=""
 if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
   ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}"
 elif [ -n "${RUSTFLAGS:-}" ]; then
+  set -f
   for flag in ${RUSTFLAGS}; do
     ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${flag}"
   done

@@ -145,7 +145,7 @@ post_upgrade() {
     systemctl daemon-reload 2>/dev/null || true
     systemctl reload dbus.service 2>/dev/null || true
     if systemctl is-active --quiet uccd.service 2>/dev/null; then
-      if [ -n "$old_ver" ] && [ -n "$new_ver" ]; then
+      if [ -n "$old_ver" ] && [ -n "$new_ver" ] && [ "$old_ver" != "$new_ver" ]; then
         echo ":: uccd.service is still running from ${old_ver} while ${new_ver} is now installed."
       else
         echo ":: uccd.service is still running the previous binary."

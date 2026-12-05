@@ -103,7 +103,7 @@ jobs:
       - name: Smoke-test Windows ucc-cli binary
         shell: bash
         run: |
-          cargo run -p ucc-cli --locked -- --help >/dev/null
+          cargo run -p ucc-cli --locked -- --help | grep -qi 'usage'
       - name: Clippy & test stand UI and E6 registry on Windows MSVC
         shell: bash
         run: |
@@ -112,5 +112,6 @@ jobs:
       - name: Smoke-test Windows ucc-stand-ui deliverables (TUI & GUI export)
         shell: bash
         run: |
-          cargo run --manifest-path tools/Cargo.toml -p ucc-stand-ui --locked -- --mode tui --steps 3 >/dev/null
-          cargo run --manifest-path tools/Cargo.toml -p ucc-stand-ui --locked -- --mode gui-html --steps 3 >/dev/null
+          cargo run --manifest-path tools/Cargo.toml -p ucc-stand-ui --locked -- --mode tui --steps 3 | grep -q 'UCC'
+          cargo run --manifest-path tools/Cargo.toml -p ucc-stand-ui --locked -- --mode gui-html --steps 3 | grep -qi '<html'
+          cargo run --manifest-path tools/Cargo.toml --bin ucc-e6-verify --locked -- --help | grep -qi 'verify-hybrid'

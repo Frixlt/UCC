@@ -65,11 +65,11 @@ _extract_makeflags_jobs() {
   read -r -a tokens <<< "$raw"
   for token in "${tokens[@]}"; do
     if (( expect_val )); then
+      expect_val=0
       if [[ "$token" =~ ^[1-9][0-9]*$ ]]; then
         jobs="$token"
+        continue
       fi
-      expect_val=0
-      continue
     fi
     case "$token" in
       -j|--jobs)

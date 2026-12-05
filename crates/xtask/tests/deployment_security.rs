@@ -183,8 +183,12 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
         "R17: release.yml dist job must gate artifact upload on verify via needs: [verify]"
     );
     assert!(
-        !workflow.contains("fetch-depth: 0"),
-        "release.yml should use default shallow checkout instead of full-history fetch-depth: 0"
+        verify_block.contains("fetch-depth: 0"),
+        "release.yml verify job must fetch full git history (fetch-depth: 0) for release-gate commit ancestry verification"
+    );
+    assert!(
+        !dist_block.contains("fetch-depth: 0"),
+        "release.yml downstream jobs (dist/publish/arch-packages) should stay shallow"
     );
     let win_check =
         fs::read_to_string(workspace_root().join(".github/workflows/windows-check.yml"))
@@ -264,7 +268,10 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
 
     for entry in fs::read_dir(&workflows_dir).expect("read .github/workflows") {
         let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("yml") {
+        if !matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml" | "yaml")
+        ) {
             continue;
         }
         let content = fs::read_to_string(&path)
@@ -533,12 +540,15 @@ fn issue53_release_workflow_routes_rc_staging_and_protects_ga_and_pages_channels
         "publish job must mark prerelease tags with --prerelease on GitHub Releases"
     );
     assert!(
-        publish_block.contains("Skipping main PKGBUILD sync for prerelease"),
-        "publish job must skip syncing main PKGBUILD on prerelease tags"
+        publish_block.contains(
+            "if [[ \"$VERSION\" == *-* ]]; then\n            echo \"Skipping main PKGBUILD sync for prerelease ${VERSION}\"\n            exit 0\n          fi"
+        ),
+        "publish job must skip syncing main PKGBUILD on prerelease tags with exit 0"
     );
     assert!(
-        pages_block.contains("Skipping Pages deploy for prerelease")
-            && pages_block.contains("deploy_pages=false"),
+        pages_block.contains(
+            "if [[ \"$VERSION\" == *-* ]]; then\n            echo \"::notice::Skipping Pages deploy for prerelease ${VERSION} (GitHub Release assets remain updated)\"\n            echo \"deploy_pages=false\" >> \"$GITHUB_OUTPUT\"\n            exit 0\n          fi"
+        ) && pages_block.contains("if: steps.freshness.outputs.deploy_pages == 'true'"),
         "publish-arch-repo job must prevent prerelease tags from deploying to production Pages"
     );
 }

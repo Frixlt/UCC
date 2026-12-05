@@ -88,9 +88,10 @@ class SleepInstallTest(unittest.TestCase):
         self.unit_link('etc/systemd/system/uccd-sleep.service', '/dev/null')
         self.unit_link('etc/systemd/system/suspend.target.wants/uccd-pre-sleep.service',
                        '/usr/lib/systemd/system/uccd-pre-sleep.service')
-        res = self._run_sleep_sequence(check_enabled=True, migrate=False)
+        res = self._run_sleep_sequence(check_enabled=True, migrate=True)
         self.assertEqual(res['ENABLED'], '1')
         self.assertEqual(res['BEFORE'], 'masked')
+        self.assertEqual(res['AFTER'], 'masked')
 
     def test_runtime_enabled_hook_stays_runtime_without_persistent_enable(self):
         self.unit_link('run/systemd/system/sleep.target.requires/uccd-sleep.service',
@@ -166,7 +167,7 @@ class PkgbuildParallelismTest(unittest.TestCase):
         return parsed['CARGO'], parsed['CMAKE']
 
     def test_makeflags_limits_both_cargo_and_cmake_stages(self):
-        for mf in ('-j2', '-j 2', '--jobs=2', '--jobs 2', '-l4 -j2', '-j4 -j2'):
+        for mf in ('-j2', '-j 2', '--jobs=2', '--jobs 2', '-l4 -j2', '-j4 -j2', '-j -j2', '-j --jobs=2'):
             cargo_jobs, cmake_jobs = self._resolve_jobs({'MAKEFLAGS': mf})
             self.assertEqual((cargo_jobs, cmake_jobs), ('2', '2'), f'failed for MAKEFLAGS={mf!r}')
 
@@ -184,7 +185,7 @@ class PkgbuildParallelismTest(unittest.TestCase):
         )
 
     def test_invalid_or_empty_settings_fall_back_to_nproc(self):
-        expected = str(os.cpu_count() or 1)
+        expected = str(len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1))
         for overrides in (
             {},
             {'MAKEFLAGS': '-j'},

@@ -459,12 +459,18 @@ pub fn run_interactive_tui<R: BufRead, W: Write>(
         })();
         match render_res {
             Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                playing = false;
+                break;
+            }
             Err(err) => return Err(err),
         }
 
         let line = match read_bounded_tui_line(&mut input)? {
-            None => break,
+            None => {
+                playing = false;
+                break;
+            }
             Some(Err(())) => {
                 commands_processed += 1;
                 status_msg = format!("ERR: command exceeds {MAX_TUI_LINE_BYTES} bytes");
@@ -651,10 +657,14 @@ mod tests {
         let mut session = StandSession::new(5, "tui-broken-pipe-test");
         let cmds = b"n\nq\n";
         let mut writer = BrokenPipeWriter {
-            fail_after: 1,
+            fail_after: 2,
             writes: 0,
         };
         let summary = run_interactive_tui(&mut session, &cmds[..], &mut writer, 80, true).unwrap();
+        assert!(
+            writer.writes >= 2,
+            "must pass TerminalGuard::enter and hit loop BrokenPipe"
+        );
         assert!(
             !summary.terminal_restored,
             "failed restore write must report terminal_restored = false"

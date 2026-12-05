@@ -8,11 +8,14 @@ license.workspace = true
 publish = false
 
 [dependencies]
+curve25519-dalek = { version = "5.1.0", default-features = false }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["zeroize"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 ucc-sim-runtime = { workspace = true }
+zeroize = { version = "1.9", default-features = false }
 
 [lints]
 workspace = true

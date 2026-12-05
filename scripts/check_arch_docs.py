@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -573,12 +574,15 @@ def check_doc_gate_references(doc_path: Path, valid_gates: set[str], label: str)
     return _check_gate_references_text(doc_path.read_text(encoding="utf-8"), valid_gates, label)
 
 
-EVIDENCE_SCHEMA_VERSION = 1
-EVIDENCE_SIGNING_DOMAIN = "UCC-RELEASE-EVIDENCE-V1"
+EVIDENCE_SCHEMA_VERSION = 3
+EVIDENCE_SIGNING_DOMAIN = "UCC-RELEASE-EVIDENCE-V3"
+EVIDENCE_SIGNATURE_ALGORITHM = "hybrid-ed25519-ml-dsa-87"
 TRUST_ANCHORS_REL = "evidence/trust_anchors.json"
 HEX_40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 HEX_128_RE = re.compile(r"\A[0-9a-f]{128}\Z")
+HEX_5184_RE = re.compile(r"\A[0-9a-f]{5184}\Z")
+HEX_9254_RE = re.compile(r"\A[0-9a-f]{9254}\Z")
 PLACEHOLDER_TOKEN_RE = re.compile(r"(?i)(?:\b(?:todo|tbd|fake|dummy|placeholder)\b|(?<![a-z0-9])n/a(?![a-z0-9]))")
 
 
@@ -586,8 +590,19 @@ def _lp_bytes(data: bytes) -> bytes:
     return len(data).to_bytes(8, "big") + data
 
 
+def compute_hybrid_key_fingerprint(ed25519_pk_hex: str, ml_dsa_87_pk_hex: str) -> str:
+    """Compute RFC §2.2 composite key fingerprint: SHA-256(lp('ed25519')||pk_ed||lp('ml-dsa-87')||pk_ml)."""
+    payload = (
+        _lp_bytes(b"ed25519")
+        + bytes.fromhex(ed25519_pk_hex)
+        + _lp_bytes(b"ml-dsa-87")
+        + bytes.fromhex(ml_dsa_87_pk_hex)
+    )
+    return hashlib.sha256(payload).hexdigest()
+
+
 def canonical_evidence_payload(record: dict) -> bytes:
-    """Build deterministic length-prefixed canonical payload covered by an evidence Ed25519 signature."""
+    """Build deterministic length-prefixed canonical payload covered by hybrid ML-DSA-87 + Ed25519 signatures."""
     parts = [
         _lp_bytes(EVIDENCE_SIGNING_DOMAIN.encode("utf-8")),
         int(record["schema_version"]).to_bytes(4, "big"),
@@ -604,32 +619,92 @@ def canonical_evidence_payload(record: dict) -> bytes:
     return b"".join(parts)
 
 
-def verify_ed25519_signature(public_key_hex: str, payload: bytes, signature_hex: str) -> bool:
-    """Verify an Ed25519 signature over `payload` using a 32-byte public key (fail-closed)."""
-    if not HEX_64_RE.match(public_key_hex) or not HEX_128_RE.match(signature_hex):
+def _resolve_pqc_verifier_cmd(repo_root: Path | None, pqc_verifier_bin: Path | None) -> list[str] | None:
+    if pqc_verifier_bin is not None:
+        return [str(pqc_verifier_bin)] if pqc_verifier_bin.is_file() else None
+    env_bin = os.environ.get("UCC_E6_VERIFY_BIN", "").strip()
+    if env_bin:
+        cand = Path(env_bin)
+        return [str(cand)] if cand.is_file() else None
+    if repo_root is not None:
+        for rel in (
+            "tools/target/release/ucc-e6-verify",
+            "tools/target/release/ucc-e6-verify.exe",
+            "tools/target/debug/ucc-e6-verify",
+            "tools/target/debug/ucc-e6-verify.exe",
+            "target/release/ucc-e6-verify",
+            "target/debug/ucc-e6-verify",
+        ):
+            cand = repo_root / rel
+            if cand.is_file():
+                return [str(cand)]
+        tools_manifest = repo_root / "tools" / "Cargo.toml"
+        if tools_manifest.is_file():
+            return [
+                "cargo",
+                "run",
+                "--quiet",
+                "--manifest-path",
+                str(tools_manifest),
+                "--bin",
+                "ucc-e6-verify",
+                "--locked",
+                "--",
+            ]
+    return None
+
+
+def verify_hybrid_pqc_signature(
+    ed25519_public_key_hex: str,
+    ml_dsa_87_public_key_hex: str,
+    payload: bytes,
+    ed25519_signature_hex: str,
+    ml_dsa_87_signature_hex: str,
+    *,
+    repo_root: Path | None = None,
+    pqc_verifier_bin: Path | None = None,
+) -> bool:
+    """Verify BOTH Ed25519 (RFC 8032 strict) and ML-DSA-87 (FIPS 204, ctx=b'') via `ucc-e6-verify` (fail-closed)."""
+    if (
+        not HEX_64_RE.match(ed25519_public_key_hex)
+        or not HEX_5184_RE.match(ml_dsa_87_public_key_hex)
+        or not HEX_128_RE.match(ed25519_signature_hex)
+        or not HEX_9254_RE.match(ml_dsa_87_signature_hex)
+    ):
         return False
-    try:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    except Exception:
+    base_cmd = _resolve_pqc_verifier_cmd(repo_root, pqc_verifier_bin)
+    if base_cmd is None:
         return False
+    cmd = base_cmd + [
+        "verify-hybrid",
+        "--ed25519-pk",
+        ed25519_public_key_hex,
+        "--mldsa87-pk",
+        ml_dsa_87_public_key_hex,
+        "--ed25519-sig",
+        ed25519_signature_hex,
+        "--mldsa87-sig",
+        ml_dsa_87_signature_hex,
+    ]
     try:
-        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
-        pub.verify(bytes.fromhex(signature_hex), payload)
-        return True
-    except Exception:
+        proc = subprocess.run(cmd, input=payload, capture_output=True, check=False, timeout=60)
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
 def _load_trust_anchors(path: Path) -> tuple[dict[str, dict], list[str]]:
-    """Load public Ed25519 trust anchors for release evidence verification."""
+    """Load composite public trust anchors (`ML-DSA-87 + Ed25519`, schema_version=3) for release evidence verification."""
     try:
         if not path.is_file():
             return {}, [f"trust anchors file not found: `{path}`."]
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         return {}, [f"invalid trust anchors JSON `{path}`: {exc}."]
-    if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw.get("schema_version") != 1:
-        return {}, [f"unsupported trust anchors schema_version in `{path}` (expected 1)."]
+    if not isinstance(raw, dict) or type(raw.get("schema_version")) is not int or raw.get("schema_version") != EVIDENCE_SCHEMA_VERSION:
+        return {}, [
+            f"unsupported trust anchors schema_version `{raw.get('schema_version') if isinstance(raw, dict) else None}` in `{path}` (expected {EVIDENCE_SCHEMA_VERSION}; legacy v1/v2 anchors rejected fail-closed)."
+        ]
     signers_list = raw.get("signers")
     if not isinstance(signers_list, list) or not signers_list:
         return {}, [f"trust anchors `{path}` must contain a non-empty `signers` list."]
@@ -640,7 +715,9 @@ def _load_trust_anchors(path: Path) -> tuple[dict[str, dict], list[str]]:
             errors.append(f"trust anchors `{path}` entry #{idx} must be an object.")
             continue
         key_id = entry.get("key_id")
-        pub_hex = entry.get("public_key_hex")
+        ed_pub_hex = entry.get("ed25519_public_key_hex")
+        ml_pub_hex = entry.get("ml_dsa_87_public_key_hex")
+        fp_hex = entry.get("key_fingerprint_sha256")
         alg = entry.get("algorithm")
         status = entry.get("status")
         if not isinstance(key_id, str) or not key_id.strip():
@@ -649,8 +726,23 @@ def _load_trust_anchors(path: Path) -> tuple[dict[str, dict], list[str]]:
         if key_id in anchors:
             errors.append(f"trust anchors `{path}` duplicate `key_id`: `{key_id}`.")
             continue
-        if alg != "ed25519" or not isinstance(pub_hex, str) or not HEX_64_RE.match(pub_hex):
-            errors.append(f"trust anchors `{path}` signer `{key_id}` has invalid Ed25519 public key.")
+        if (
+            alg != EVIDENCE_SIGNATURE_ALGORITHM
+            or not isinstance(ed_pub_hex, str)
+            or not HEX_64_RE.match(ed_pub_hex)
+            or not isinstance(ml_pub_hex, str)
+            or not HEX_5184_RE.match(ml_pub_hex)
+            or not isinstance(fp_hex, str)
+            or not HEX_64_RE.match(fp_hex)
+        ):
+            errors.append(
+                f"trust anchors `{path}` signer `{key_id}` has invalid `{EVIDENCE_SIGNATURE_ALGORITHM}` composite public key or fingerprint."
+            )
+            continue
+        if compute_hybrid_key_fingerprint(ed_pub_hex, ml_pub_hex) != fp_hex:
+            errors.append(
+                f"trust anchors `{path}` signer `{key_id}` composite `key_fingerprint_sha256` mismatch."
+            )
             continue
         if status not in ("active", "revoked"):
             errors.append(f"trust anchors `{path}` signer `{key_id}` has invalid status `{status}`.")
@@ -716,6 +808,7 @@ def _verify_signed_evidence_record(
     expected_revision: str | None,
     has_git: bool,
     git_cache: dict[str, bool],
+    pqc_verifier_bin: Path | None = None,
 ) -> list[str]:
     prefix = f"BLOCKED [{target_release}] `{req_id}` (`{evidence_rel}`)"
     ev_path = _resolve_repo_relative_file(repo_root, evidence_rel)
@@ -731,7 +824,9 @@ def _verify_signed_evidence_record(
     errs: list[str] = []
     sv = rec.get("schema_version")
     if type(sv) is not int or sv != EVIDENCE_SCHEMA_VERSION:
-        errs.append(f"{prefix}: unsupported schema_version `{sv}` (expected {EVIDENCE_SCHEMA_VERSION}).")
+        errs.append(
+            f"{prefix}: unsupported schema_version `{sv}` (expected {EVIDENCE_SCHEMA_VERSION}; legacy v1/v2 downgrade rejected)."
+        )
     if rec.get("requirement_id") != req_id:
         errs.append(f"{prefix}: requirement_id mismatch (`{rec.get('requirement_id')}` != `{req_id}`).")
     rec_rel = rec.get("target_release")
@@ -777,9 +872,16 @@ def _verify_signed_evidence_record(
 
     signer_id = rec.get("signer_key_id")
     alg = rec.get("signature_algorithm")
-    sig_hex = rec.get("signature_hex")
-    if alg != "ed25519" or not isinstance(sig_hex, str) or not HEX_128_RE.match(sig_hex):
-        errs.append(f"{prefix}: missing or invalid Ed25519 signature.")
+    ed_sig_hex = rec.get("ed25519_signature_hex")
+    ml_sig_hex = rec.get("ml_dsa_87_signature_hex")
+    if (
+        alg != EVIDENCE_SIGNATURE_ALGORITHM
+        or not isinstance(ed_sig_hex, str)
+        or not HEX_128_RE.match(ed_sig_hex)
+        or not isinstance(ml_sig_hex, str)
+        or not HEX_9254_RE.match(ml_sig_hex)
+    ):
+        errs.append(f"{prefix}: missing or invalid `{EVIDENCE_SIGNATURE_ALGORITHM}` hybrid signature.")
     elif not isinstance(signer_id, str) or signer_id not in anchors:
         errs.append(f"{prefix}: untrusted signer `{signer_id}`.")
     else:
@@ -791,8 +893,18 @@ def _verify_signed_evidence_record(
             errs.append(f"{prefix}: signer `{signer_id}` is not authorized for workflow `{workflow}`.")
         if not errs:
             payload = canonical_evidence_payload(rec)
-            if not verify_ed25519_signature(anchor["public_key_hex"], payload, sig_hex):
-                errs.append(f"{prefix}: Ed25519 signature verification failed for signer `{signer_id}`.")
+            if not verify_hybrid_pqc_signature(
+                anchor["ed25519_public_key_hex"],
+                anchor["ml_dsa_87_public_key_hex"],
+                payload,
+                ed_sig_hex,
+                ml_sig_hex,
+                repo_root=repo_root,
+                pqc_verifier_bin=pqc_verifier_bin,
+            ):
+                errs.append(
+                    f"{prefix}: hybrid ML-DSA-87 + Ed25519 signature verification failed for signer `{signer_id}`."
+                )
     return errs
 
 
@@ -818,6 +930,7 @@ def check_release_evidence_gate(
     repo_root: Path | None = None,
     trust_anchors_path: Path | None = None,
     expected_revision: str | None = None,
+    pqc_verifier_bin: Path | None = None,
 ) -> list[str]:
     """Real release promotion gate: enforces machine-verifiable Ed25519-signed evidence & artifact provenance."""
     if not isinstance(target_release, str) or target_release not in RELEASE_ORDER:
@@ -933,6 +1046,7 @@ def check_release_evidence_gate(
                 expected_revision=expected_revision,
                 has_git=has_git,
                 git_cache=git_cache,
+                pqc_verifier_bin=pqc_verifier_bin,
             )
             if ev_errs:
                 req_ev_errors.extend(ev_errs)
@@ -1179,21 +1293,24 @@ def _has_valid_image_magic(suffix: str, data: bytes, check_acpi: bool = True) ->
 
 def _list_tracked_files(repo_root: Path) -> list[str]:
     """Return git-tracked and untracked non-ignored relative paths (or walk repo_root)."""
-    proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo_root),
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode == 0:
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        proc = None
+    if proc is not None and proc.returncode == 0:
         raw = proc.stdout.decode("utf-8", errors="surrogateescape")
         return list(dict.fromkeys(rel for rel in raw.split("\0") if rel))
     rels: list[str] = []
@@ -1306,6 +1423,7 @@ def check_repo_consistency(
     target_release: str | None = None,
     trust_anchors_path: Path | None = None,
     expected_revision: str | None = None,
+    pqc_verifier_bin: Path | None = None,
 ) -> list[str]:
     errors: list[str] = []
 
@@ -1479,14 +1597,15 @@ def check_repo_consistency(
         if not target_release:
             errors.append("`--target-release` is required when `--mode release-gate` is selected.")
         elif toml_data is not None:
-            errors.extend(check_release_evidence_gate(toml_data, target_release, repo_root=repo_root, trust_anchors_path=trust_anchors_path, expected_revision=expected_revision))
+            errors.extend(check_release_evidence_gate(toml_data, target_release, repo_root=repo_root, trust_anchors_path=trust_anchors_path, expected_revision=expected_revision, pqc_verifier_bin=pqc_verifier_bin))
 
     return errors
 
 
 SEMVER_RELEASE_RE = re.compile(
     r"\Av?(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)"
-    r"(?:-(?P<prerelease>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:-(?P<prerelease>(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
     r"(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
 )
 
@@ -1546,6 +1665,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional expected 40-hex Git commit SHA for `--mode release-gate`.",
     )
+    parser.add_argument(
+        "--pqc-verifier",
+        default=None,
+        help="Optional path to `ucc-e6-verify` binary for hybrid ML-DSA-87 + Ed25519 verification.",
+    )
     args = parser.parse_args(argv)
     if args.mode == "design":
         if args.target_release is not None:
@@ -1574,12 +1698,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 1
 
+    if args.trust_anchors is not None and not args.trust_anchors.strip():
+        parser.error("--trust-anchors must be a non-empty path")
+    if args.pqc_verifier is not None and not args.pqc_verifier.strip():
+        parser.error("--pqc-verifier must be a non-empty path")
     errors = check_repo_consistency(
         Path(args.repo_root).resolve(),
         mode=effective_mode,
         target_release=effective_target,
-        trust_anchors_path=Path(args.trust_anchors).resolve() if args.trust_anchors else None,
+        trust_anchors_path=Path(args.trust_anchors).resolve() if args.trust_anchors is not None else None,
         expected_revision=args.expected_revision,
+        pqc_verifier_bin=Path(args.pqc_verifier).resolve() if args.pqc_verifier is not None else None,
     )
     if errors:
         for err in errors:

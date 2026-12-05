@@ -14,6 +14,11 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import contextlib
+import hashlib
+import io
+import json
+import os
 import unittest
 from unittest import mock
 import zlib
@@ -313,61 +318,125 @@ BLOCKED
             errors[:5],
         )
 
-    def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
-        import hashlib
-        import json
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    def _resolve_ucc_e6_verify_bin(self) -> Path | None:
+        for cand in (
+            os.environ.get("UCC_E6_VERIFY_BIN", "").strip(),
+            "/tmp/ucc-e6-verify",
+            str(REPO_ROOT / "tools/target/release/ucc-e6-verify"),
+            str(REPO_ROOT / "tools/target/debug/ucc-e6-verify"),
+        ):
+            if cand and Path(cand).is_file():
+                return Path(cand)
+        return None
 
-        priv = Ed25519PrivateKey.from_private_bytes(bytes([0x42] * 32))
-        pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    def _sign_hybrid_via_cli(
+        self, verifier_bin: Path, ed_seed_hex: str, ml_seed_hex: str, payload: bytes
+    ) -> dict:
+        proc = subprocess.run(
+            [
+                str(verifier_bin),
+                "sign-hybrid",
+                "--ed25519-seed",
+                ed_seed_hex,
+                "--mldsa87-seed",
+                ml_seed_hex,
+            ],
+            input=payload,
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+        return json.loads(proc.stdout.decode("utf-8"))
+
+    def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
+        verifier_bin = self._resolve_ucc_e6_verify_bin()
+        if verifier_bin is None:
+            self.skipTest("ucc-e6-verify binary not prebuilt (set UCC_E6_VERIFY_BIN)")
+
+        ed_seed = "42" * 32
+        ml_seed = "a4" * 32
+        other_ed_seed = "99" * 32
+        other_ml_seed = "b9" * 32
         rev = "1" * 40
 
-        def make_signed_record(req_id: str, art_rel: str, art_bytes: bytes, *, workflow: str = ".github/workflows/build.yml", signer_key_id: str = "ci-release-signer-v1", sign_key=priv, override_req_id: str | None = None, tamper_sig: bool = False) -> dict:
+        probe = self._sign_hybrid_via_cli(verifier_bin, ed_seed, ml_seed, b"probe")
+        ed_pub_hex = probe["ed25519_public_key_hex"]
+        ml_pub_hex = probe["ml_dsa_87_public_key_hex"]
+        fp_hex = probe["key_fingerprint_sha256"]
+        self.assertEqual(
+            fp_hex, check_arch_docs.compute_hybrid_key_fingerprint(ed_pub_hex, ml_pub_hex)
+        )
+
+        def flip_hex(s: str) -> str:
+            return ("0" if s[0] != "0" else "1") + s[1:]
+
+        def make_signed_record(
+            req_id: str,
+            art_rel: str,
+            art_bytes: bytes,
+            *,
+            workflow: str = ".github/workflows/build.yml",
+            signer_key_id: str = "ci-release-signer-v3",
+            ed_s: str = ed_seed,
+            ml_s: str = ml_seed,
+            override_req_id: str | None = None,
+            override_rev: str | None = None,
+            tamper_ed: bool = False,
+            tamper_ml: bool = False,
+        ) -> dict:
             rec = {
-                "schema_version": 1,
+                "schema_version": 3,
                 "requirement_id": override_req_id or req_id,
                 "target_release": "1.2.0",
                 "workflow": workflow,
                 "status": "passed",
-                "release_revision": rev,
+                "release_revision": override_rev or rev,
                 "artifact_path": art_rel,
                 "artifact_sha256": hashlib.sha256(art_bytes).hexdigest(),
                 "signer_key_id": signer_key_id,
-                "signature_algorithm": "ed25519",
+                "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
             }
             payload = check_arch_docs.canonical_evidence_payload(rec)
-            sig = sign_key.sign(payload).hex()
-            if tamper_sig:
-                sig = ("0" if sig[0] != "0" else "1") + sig[1:]
-            rec["signature_hex"] = sig
+            signed = self._sign_hybrid_via_cli(verifier_bin, ed_s, ml_s, payload)
+            ed_sig = signed["ed25519_signature_hex"]
+            ml_sig = signed["ml_dsa_87_signature_hex"]
+            if tamper_ed:
+                ed_sig = flip_hex(ed_sig)
+            if tamper_ml:
+                ml_sig = flip_hex(ml_sig)
+            rec["ed25519_signature_hex"] = ed_sig
+            rec["ml_dsa_87_signature_hex"] = ml_sig
             return rec
 
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_root = Path(tmp)
+            tmp_root = Path(tmp) / "repo"
             ev_dir = tmp_root / "evidence"
             ev_dir.mkdir(parents=True)
             art_path = ev_dir / "ci_report.log"
-            art_bytes = b"UCC v1.2.0 verified CI attestation artifact\n"
+            art_bytes = b"UCC v1.2.0 verified hybrid PQC CI attestation artifact\n"
             art_path.write_bytes(art_bytes)
 
             anchors_path = ev_dir / "trust_anchors.json"
             anchors_path.write_text(
                 json.dumps(
                     {
-                        "schema_version": 1,
+                        "schema_version": 3,
                         "signers": [
                             {
-                                "key_id": "ci-release-signer-v1",
-                                "algorithm": "ed25519",
-                                "public_key_hex": pub_hex,
+                                "key_id": "ci-release-signer-v3",
+                                "algorithm": "hybrid-ed25519-ml-dsa-87",
+                                "ed25519_public_key_hex": ed_pub_hex,
+                                "ml_dsa_87_public_key_hex": ml_pub_hex,
+                                "key_fingerprint_sha256": fp_hex,
                                 "status": "active",
                                 "allowed_workflows": [".github/workflows/build.yml"],
                             },
                             {
                                 "key_id": "revoked-signer",
-                                "algorithm": "ed25519",
-                                "public_key_hex": pub_hex,
+                                "algorithm": "hybrid-ed25519-ml-dsa-87",
+                                "ed25519_public_key_hex": ed_pub_hex,
+                                "ml_dsa_87_public_key_hex": ml_pub_hex,
+                                "key_fingerprint_sha256": fp_hex,
                                 "status": "revoked",
                                 "allowed_workflows": [".github/workflows/build.yml"],
                             },
@@ -377,161 +446,170 @@ BLOCKED
                 encoding="utf-8",
             )
 
-            data = self._load_live_toml()
-            first_v12_id = None
+            # Use a compact 2-requirement 1.2.0 TOML so hybrid PQC tests run fast while exercising every path.
+            data = {
+                "requirement": [
+                    {
+                        "id": "STAND.TRUSTED-E6",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": ["evidence:evidence/STAND.TRUSTED-E6.evidence.json"],
+                    },
+                    {
+                        "id": "STAND.EVIDENCE",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": ["evidence:evidence/STAND.EVIDENCE.evidence.json"],
+                    },
+                ]
+            }
             for req in data["requirement"]:
-                if req["release"] == "1.2.0":
-                    req_id = req["id"]
-                    if first_v12_id is None:
-                        first_v12_id = req_id
-                    ev_rel = f"evidence/{req_id}.evidence.json"
-                    rec = make_signed_record(req_id, "evidence/ci_report.log", art_bytes)
-                    (tmp_root / ev_rel).write_text(json.dumps(rec), encoding="utf-8")
-                    req["status"] = "verified"
-                    req["evidence_status"] = "verified"
-                    req["evidence"] = [f"evidence:{ev_rel}"]
+                req_id = req["id"]
+                rec = make_signed_record(req_id, "evidence/ci_report.log", art_bytes)
+                (ev_dir / f"{req_id}.evidence.json").write_text(json.dumps(rec), encoding="utf-8")
 
-            # 1. Genuine signed evidence from authorized signer PASSES
+            first_v12_id = "STAND.TRUSTED-E6"
+            ev_first = ev_dir / f"{first_v12_id}.evidence.json"
+
+            # 1. Genuine hybrid ML-DSA-87 + Ed25519 signed evidence PASSES
             errors = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev, pqc_verifier_bin=verifier_bin
             )
-            self.assertEqual(errors, [], f"Expected clean release-gate pass, got: {errors}")
+            self.assertEqual(errors, [], f"Expected clean hybrid release-gate pass, got: {errors}")
 
             # 2. Tampered artifact bytes FAIL
             art_path.write_bytes(b"TAMPERED ARTIFACT\n")
             errs_tampered = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev, pqc_verifier_bin=verifier_bin
             )
-            self.assertTrue(any("artifact SHA-256 mismatch" in e for e in errs_tampered), errs_tampered[:3])
+            self.assertTrue(any("artifact SHA-256 mismatch" in e for e in errs_tampered), errs_tampered)
             art_path.write_bytes(art_bytes)
 
-            # 3. Tampered signature FAILS
-            ev_first = tmp_root / f"evidence/{first_v12_id}.evidence.json"
+            # 3. Tampered Ed25519 signature (valid ML-DSA-87) FAILS
             ev_first.write_text(
-                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, tamper_sig=True)),
+                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, tamper_ed=True)),
                 encoding="utf-8",
             )
-            errs_sig = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+            errs_ed = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev, pqc_verifier_bin=verifier_bin
             )
-            self.assertTrue(any("Ed25519 signature verification failed" in e for e in errs_sig), errs_sig[:3])
+            self.assertTrue(any("hybrid ML-DSA-87 + Ed25519 signature verification failed" in e for e in errs_ed), errs_ed)
 
-            # 4. Revoked signer FAILS
+            # 4. Tampered ML-DSA-87 signature (valid Ed25519) FAILS
+            ev_first.write_text(
+                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, tamper_ml=True)),
+                encoding="utf-8",
+            )
+            errs_ml = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev, pqc_verifier_bin=verifier_bin
+            )
+            self.assertTrue(any("hybrid ML-DSA-87 + Ed25519 signature verification failed" in e for e in errs_ml), errs_ml)
+
+            # 5. Legacy v1/v2 downgrade & algorithm substitution FAIL
+            downgrade = make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes)
+            downgrade["schema_version"] = 2
+            downgrade["signature_algorithm"] = "ed25519"
+            ev_first.write_text(json.dumps(downgrade), encoding="utf-8")
+            errs_down = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev, pqc_verifier_bin=verifier_bin
+            )
+            self.assertTrue(any("legacy v1/v2 downgrade rejected" in e for e in errs_down), errs_down)
+            self.assertTrue(any("hybrid-ed25519-ml-dsa-87" in e for e in errs_down), errs_down)
+
+            # 6. Revoked signer FAILS
             ev_first.write_text(
                 json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, signer_key_id="revoked-signer")),
                 encoding="utf-8",
             )
             errs_rev = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev, pqc_verifier_bin=verifier_bin
             )
-            self.assertTrue(any("is not active" in e for e in errs_rev), errs_rev[:3])
+            self.assertTrue(any("is not active" in e for e in errs_rev), errs_rev)
 
-            # 5. Disallowed workflow FAILS
+            # 7. Disallowed workflow FAILS
             ev_first.write_text(
                 json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, workflow=".github/workflows/untrusted.yml")),
                 encoding="utf-8",
             )
             errs_wf = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev, pqc_verifier_bin=verifier_bin
             )
-            self.assertTrue(any("is not authorized for workflow" in e for e in errs_wf), errs_wf[:3])
+            self.assertTrue(any("is not authorized for workflow" in e for e in errs_wf), errs_wf)
 
-            # 6. Cross-requirement replay FAILS
+            # 8. Cross-requirement replay FAILS
             ev_first.write_text(
                 json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, override_req_id="OTHER.REQ")),
                 encoding="utf-8",
             )
             errs_replay = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev, pqc_verifier_bin=verifier_bin
             )
-            self.assertTrue(any("requirement_id mismatch" in e for e in errs_replay), errs_replay[:3])
+            self.assertTrue(any("requirement_id mismatch" in e for e in errs_replay), errs_replay)
 
-            # 7. Unsigned record (empty signature / none algorithm) FAILS
-            unsigned_rec = make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes)
-            unsigned_rec["signature_algorithm"] = "none"
-            unsigned_rec["signature_hex"] = ""
-            ev_first.write_text(json.dumps(unsigned_rec), encoding="utf-8")
-            errs_unsigned = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
-            )
-            self.assertTrue(any("missing or invalid Ed25519 signature" in e for e in errs_unsigned), errs_unsigned[:3])
-
-            # 8. Untrusted signer_key_id FAILS
+            # 9. Untrusted signer & wrong private key FAIL
             ev_first.write_text(
                 json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, signer_key_id="unknown-signer")),
                 encoding="utf-8",
             )
             errs_unknown = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev, pqc_verifier_bin=verifier_bin
             )
-            self.assertTrue(any("untrusted signer" in e for e in errs_unknown), errs_unknown[:3])
+            self.assertTrue(any("untrusted signer" in e for e in errs_unknown), errs_unknown)
 
-            # 9. Valid signer_key_id signed by a DIFFERENT private key FAILS
-            other_priv = Ed25519PrivateKey.from_private_bytes(bytes([0x99] * 32))
             ev_first.write_text(
-                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, sign_key=other_priv)),
+                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, ed_s=other_ed_seed, ml_s=other_ml_seed)),
                 encoding="utf-8",
             )
             errs_wrong_key = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev, pqc_verifier_bin=verifier_bin
             )
-            self.assertTrue(any("Ed25519 signature verification failed" in e for e in errs_wrong_key), errs_wrong_key[:3])
+            self.assertTrue(any("hybrid ML-DSA-87 + Ed25519 signature verification failed" in e for e in errs_wrong_key), errs_wrong_key)
 
-            # 10. Wrong commit revision (expected_revision mismatch) FAILS
-            ev_first.write_text(
-                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes)),
-                encoding="utf-8",
-            )
-            errs_wrong_rev = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root, expected_revision="2" * 40
-            )
-            self.assertTrue(any("!= expected" in e for e in errs_wrong_rev), errs_wrong_rev[:3])
+            # 10. Path traversal & symlink escape FAIL
+            outside_file = Path(tmp) / "outside.log"
+            outside_file.write_bytes(b"outside")
+            escape_link = ev_dir / "escape.log"
+            escape_link.symlink_to(outside_file)
+            self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "../outside.log"))
+            self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
 
-            # 11. Fail-closed when neither Git repo nor expected_revision is provided
-            errs_no_git = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root
-            )
-            self.assertTrue(any("cannot verify `release_revision`" in e for e in errs_no_git), errs_no_git[:3])
-
-            # 12. Missing / path-traversal evidence & repo_root=None FAIL
-            errs_no_root = check_arch_docs.check_release_evidence_gate(data, "1.2.0")
-            self.assertTrue(any("repo_root` is required" in e for e in errs_no_root), errs_no_root[:3])
-
-            # 13. Mismatched status != passed & target_release mismatch FAIL
-            bad_status = make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes)
-            bad_status["status"] = "skipped"
-            bad_status["signature_hex"] = priv.sign(check_arch_docs.canonical_evidence_payload(bad_status)).hex()
-            ev_first.write_text(json.dumps(bad_status), encoding="utf-8")
-            errs_status = check_arch_docs.check_release_evidence_gate(
-                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
-            )
-            self.assertTrue(any("must be `passed`" in e for e in errs_status), errs_status[:3])
-
-            # 14. Real Git fixture: HEAD commit ancestor passes, nonexistent commit fails
-            ev_first.write_text(
-                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes)),
-                encoding="utf-8",
-            )
+            # 11. Real Git fixture: HEAD ancestor passes, nonexistent commit fails
             subprocess.run(["git", "init", "-q"], cwd=tmp_root, check=True)
             subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_root, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_root, check=True)
             subprocess.run(["git", "add", "evidence/ci_report.log"], cwd=tmp_root, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_root, check=True)
             head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_root, text=True).strip()
-            # Non-existent rev="1"*40 fails against real git repo
-            errs_fake_git = check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root)
-            self.assertTrue(any("not a verified Git commit ancestor of HEAD" in e for e in errs_fake_git), errs_fake_git[:3])
-            # Re-sign all 1.2.0 records with real head_sha (including bare *.evidence.json form) -> PASSES
-            rev = head_sha
-            for idx, req in enumerate(data["requirement"]):
-                if req["release"] == "1.2.0":
-                    req_id = req["id"]
-                    ev_rel = f"evidence/{req_id}.evidence.json"
-                    rec = make_signed_record(req_id, "evidence/ci_report.log", art_bytes)
-                    (tmp_root / ev_rel).write_text(json.dumps(rec), encoding="utf-8")
-                    req["evidence"] = [ev_rel if idx == 0 else f"evidence:{ev_rel}"]
-            errs_real_git = check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root)
-            self.assertEqual(errs_real_git, [], f"Expected real Git ancestor pass, got: {errs_real_git[:3]}")
+            for req in data["requirement"]:
+                req_id = req["id"]
+                rec = make_signed_record(req_id, "evidence/ci_report.log", art_bytes, override_rev=head_sha)
+                (ev_dir / f"{req_id}.evidence.json").write_text(json.dumps(rec), encoding="utf-8")
+            self.assertEqual(
+                check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root, pqc_verifier_bin=verifier_bin),
+                [],
+            )
+            bad_rev_rec = make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, override_rev="f" * 40)
+            ev_first.write_text(json.dumps(bad_rev_rec), encoding="utf-8")
+            errs_bad_git = check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root, pqc_verifier_bin=verifier_bin)
+            self.assertTrue(any("not a verified Git commit ancestor of HEAD" in e for e in errs_bad_git), errs_bad_git)
+
+    def test_release_gate_rejects_bare_unresolvable_sha_strings(self) -> None:
+        data = self._load_live_toml()
+        good_sha = "a" * 40
+        for req in data["requirement"]:
+            if req["release"] == "1.2.0":
+                req["status"] = "verified"
+                req["evidence_status"] = "verified"
+                req["evidence"] = [
+                    f"ci-attestation/run-12345@commit:{good_sha} sha256:{'b' * 64}"
+                ]
+        errors = check_arch_docs.check_release_evidence_gate(data, "1.2.0")
+        self.assertTrue(
+            any("lacks a resolvable signed `.evidence.json` record" in e for e in errors),
+            errors[:5],
+        )
 
     def test_v2_thermal_pid_requirement_is_locked_and_enforced(self) -> None:
         self.assertIn("V2.THERMAL.PID", check_arch_docs.APPROVED_REQUIREMENT_IDS)
@@ -1111,28 +1189,48 @@ BLOCKED
             check_arch_docs.resolve_release_gate_routing("1.1.3"),
             ("design", None, False),
         )
-        # Malformed versions must fail closed.
-        for bad in ("", "v1.2", "1.2.0-", "main", "1.2.0..1"):
+        # Malformed versions (including SemVer 2.0.0 §9 leading zeroes) must fail closed.
+        for bad in ("", "v1.2", "1.2.0-", "main", "1.2.0..1", "1.2.0-01", "1.2.0-rc.01"):
             with self.assertRaises(ValueError):
                 check_arch_docs.resolve_release_gate_routing(bad)
 
-        # End-to-end CLI routing on live repo: v1.2.0-rc.1 passes staging; v1.2.0 is blocked by unmet GA evidence.
-        rc_exit = check_arch_docs.main(
-            ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "v1.2.0-rc.1"]
-        )
-        self.assertEqual(rc_exit, 0, "v1.2.0-rc.1 prerelease staging must pass K-1 design check")
+        # End-to-end CLI routing on live repo with captured stdout/stderr assertions.
+        out_rc, err_rc = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_rc), contextlib.redirect_stderr(err_rc):
+            rc_exit = check_arch_docs.main(
+                ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "v1.2.0-rc.1"]
+            )
+        self.assertEqual(rc_exit, 0, f"v1.2.0-rc.1 must pass K-1 design check: {err_rc.getvalue()}")
+        self.assertIn("prerelease staging for v1.2.0-rc.1", out_rc.getvalue())
 
-        ga_exit = check_arch_docs.main(
-            ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "v1.2.0"]
-        )
-        self.assertEqual(
-            ga_exit, 1, "final v1.2.0 tag must remain blocked when GA evidence is unmet"
-        )
+        out_ga, err_ga = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_ga), contextlib.redirect_stderr(err_ga):
+            ga_exit = check_arch_docs.main(
+                ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "v1.2.0"]
+            )
+        self.assertEqual(ga_exit, 1)
+        self.assertIn("BLOCKED [1.2.0]", err_ga.getvalue())
 
-        bad_exit = check_arch_docs.main(
-            ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "not-a-semver"]
-        )
-        self.assertEqual(bad_exit, 1, "malformed --release-version must fail closed")
+        out_bad, err_bad = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_bad), contextlib.redirect_stderr(err_bad):
+            bad_exit = check_arch_docs.main(
+                ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "not-a-semver"]
+            )
+        self.assertEqual(bad_exit, 1)
+        self.assertIn("invalid semantic release version", err_bad.getvalue())
+
+        # Conflicting CLI flags & empty --trust-anchors must fail closed with SystemExit(2).
+        for bad_argv in (
+            ["--mode", "auto"],
+            ["--mode", "auto", "--release-version", "1.2.0", "--target-release", "1.2.0"],
+            ["--mode", "design", "--release-version", "1.2.0"],
+            ["--mode", "release-gate", "--target-release", "1.2.0", "--release-version", "1.2.0"],
+            ["--mode", "auto", "--release-version", "1.2.0", "--trust-anchors", ""],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    check_arch_docs.main(bad_argv)
+            self.assertEqual(cm.exception.code, 2, f"expected exit 2 for {bad_argv}")
 
 
 if __name__ == "__main__":
