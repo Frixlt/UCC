@@ -644,6 +644,11 @@ impl UwccBackend {
 
     fn ensure_deadman_claimed(&self) -> Result<(), PlatformError> {
         if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
+            if (self.info.flags & UWCC_FLAG_HAS_DEADMAN) != 0 {
+                return Err(PlatformError::Unsupported(
+                    "Loaded uwcc_rs kernel module uses legacy dead-man UAPI; upgrade/reload uwcc-rs DKMS for C03 token support (fail-closed)",
+                ));
+            }
             return Ok(());
         }
         let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());

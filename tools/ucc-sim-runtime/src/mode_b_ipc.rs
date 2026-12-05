@@ -137,6 +137,7 @@ pub struct ModeBProcessReport {
     pub total_committed_ops: usize,
     pub abrupt_disconnect_cleanups: usize,
     pub sigkill_cleanups: usize,
+    pub final_active_leases: usize,
     pub positive_witness: bool,
     pub liveness_ok: bool,
     pub witnessed_interleavings: Vec<IpcInterleavingEvent>,
@@ -201,10 +202,9 @@ impl ChildGuard {
 
     fn kill_and_wait(&mut self) -> Result<(), String> {
         if let Some(mut child) = self.child.take() {
-            child
-                .kill()
-                .map_err(|e| format!("SIGKILL worker child pid {}: {e}", self.pid))?;
+            let kill_res = child.kill();
             let _ = child.wait();
+            kill_res.map_err(|e| format!("SIGKILL worker child pid {}: {e}", self.pid))?;
         }
         Ok(())
     }
@@ -289,22 +289,61 @@ fn send_json_line<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<(), 
 }
 
 #[cfg(unix)]
-fn read_json_line<T: for<'de> Deserialize<'de>>(
+enum IpcReadOutcome<T> {
+    Message(T),
+    Disconnected,
+    TimedOut,
+    ProtocolError(String),
+}
+
+#[cfg(unix)]
+fn read_json_line_outcome<T: for<'de> Deserialize<'de>>(
     reader: &mut BufReader<UnixStream>,
-) -> Result<Option<T>, String> {
+) -> IpcReadOutcome<T> {
     let mut buf = String::new();
     match reader.read_line(&mut buf) {
-        Ok(0) => Ok(None),
+        Ok(0) => IpcReadOutcome::Disconnected,
         Ok(_) => {
             let trimmed = buf.trim();
             if trimmed.is_empty() {
-                return Ok(None);
+                return IpcReadOutcome::Disconnected;
             }
-            serde_json::from_str::<T>(trimmed)
-                .map(Some)
-                .map_err(|e| format!("deserialize ipc msg: {e}"))
+            match serde_json::from_str::<T>(trimmed) {
+                Ok(msg) => IpcReadOutcome::Message(msg),
+                Err(e) => IpcReadOutcome::ProtocolError(format!("deserialize ipc msg: {e}")),
+            }
         }
-        Err(e) => Err(format!("read ipc msg: {e}")),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            IpcReadOutcome::TimedOut
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            IpcReadOutcome::Disconnected
+        }
+        Err(e) => IpcReadOutcome::ProtocolError(format!("read ipc msg: {e}")),
+    }
+}
+
+#[cfg(unix)]
+fn read_json_line<T: for<'de> Deserialize<'de>>(
+    reader: &mut BufReader<UnixStream>,
+) -> Result<Option<T>, String> {
+    match read_json_line_outcome(reader) {
+        IpcReadOutcome::Message(m) => Ok(Some(m)),
+        IpcReadOutcome::Disconnected => Ok(None),
+        IpcReadOutcome::TimedOut => Err("read ipc msg: timed out".to_owned()),
+        IpcReadOutcome::ProtocolError(e) => Err(e),
     }
 }
 
@@ -497,13 +536,14 @@ fn handle_ipc_connection(
     }
 
     let mut clean_goodbye = false;
+    let mut real_disconnect = false;
     loop {
-        match read_json_line::<IpcWireRequest>(&mut reader) {
-            Ok(Some(IpcWireRequest::SetTempProfile {
+        match read_json_line_outcome::<IpcWireRequest>(&mut reader) {
+            IpcReadOutcome::Message(IpcWireRequest::SetTempProfile {
                 seq,
                 profile_id,
                 idem_key,
-            })) => {
+            }) => {
                 harness.clock.advance_awake(Duration::from_millis(1));
                 let corr = ((worker_id as u64 + 1) << 32) | (seq as u64 + 1);
                 let payload = ActionPayload::Core(CoreCommand::SetTempProfile { profile_id });
@@ -550,13 +590,14 @@ fn handle_ipc_connection(
                     break;
                 }
             }
-            Ok(Some(IpcWireRequest::HoldForSigkill)) => {
+            IpcReadOutcome::Message(IpcWireRequest::HoldForSigkill) => {
                 if send_json_line(&mut stream, &IpcWireResponse::ReadyForSigkill).is_err() {
+                    real_disconnect = true;
                     break;
                 }
                 let _ = sigkill_ready_tx.send(worker_pid);
             }
-            Ok(Some(IpcWireRequest::Goodbye)) => {
+            IpcReadOutcome::Message(IpcWireRequest::Goodbye) => {
                 clean_goodbye = true;
                 let _ = send_json_line(&mut stream, &IpcWireResponse::Ack);
                 let _ = harness.lease_manager.revoke_session(&session);
@@ -569,8 +610,12 @@ fn handle_ipc_connection(
                 );
                 break;
             }
-            Ok(Some(IpcWireRequest::Hello { .. })) => break,
-            Ok(None) | Err(_) => break,
+            IpcReadOutcome::Message(IpcWireRequest::Hello { .. }) => break,
+            IpcReadOutcome::Disconnected => {
+                real_disconnect = true;
+                break;
+            }
+            IpcReadOutcome::TimedOut | IpcReadOutcome::ProtocolError(_) => break,
         }
     }
 
@@ -615,13 +660,13 @@ fn handle_ipc_connection(
 
         let kind = match mode {
             WorkerBehaviorMode::SigkillTarget => {
-                if none_remaining && fenced {
+                if real_disconnect && none_remaining && fenced {
                     sigkill_cleanups.fetch_add(1, Ordering::AcqRel);
                 }
                 IpcInterleavingEventKind::SessionRevokedOnSigkill
             }
             _ => {
-                if none_remaining && fenced {
+                if real_disconnect && none_remaining && fenced {
                     abrupt_disconnect_cleanups.fetch_add(1, Ordering::AcqRel);
                 }
                 IpcInterleavingEventKind::SessionRevokedOnDisconnect
@@ -715,6 +760,7 @@ pub fn run_mode_b_multiprocess_ipc(
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(2));
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
@@ -820,6 +866,7 @@ pub fn run_mode_b_multiprocess_ipc(
         total_committed_ops,
         abrupt_disconnect_cleanups: disc_cleanups,
         sigkill_cleanups: kill_cleanups,
+        final_active_leases: harness.active_leases_dto().leases.len(),
         positive_witness: total_committed_ops >= normal_workers.saturating_mul(ops),
         liveness_ok,
         witnessed_interleavings,

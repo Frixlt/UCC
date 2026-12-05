@@ -38,7 +38,9 @@ ifeq ($(HAS_SPACES),y)
 modules: check-rust
 	@set -eu; \
 	STAGE_BASE="$${TMPDIR:-/tmp}"; \
+	case "$$STAGE_BASE" in /*) ;; *) STAGE_BASE=/tmp ;; esac; \
 	case "$$STAGE_BASE" in *[[:space:]]*) STAGE_BASE=/tmp ;; esac; \
+	[ -d "$$STAGE_BASE" ] || STAGE_BASE=/tmp; \
 	STAGE_DIR=$$(mktemp -d "$$STAGE_BASE/uwcc-rs-build.XXXXXX"); \
 	trap 'rm -rf "$$STAGE_DIR"' EXIT; \
 	trap 'rm -rf "$$STAGE_DIR"; exit 130' INT; \
@@ -49,7 +51,7 @@ modules: check-rust
 	cp -a "$(SRC_DIR)/include/uapi/uwcc.h" "$$STAGE_DIR/include/uapi/"; \
 	cp -a "$(SRC_DIR)/src/." "$$STAGE_DIR/src/"; \
 	echo "uwcc-rs: source path contains spaces; staging kbuild in $$STAGE_DIR"; \
-	$(MAKE) -C "$(KDIR)" M="$$STAGE_DIR" modules; \
+	TMPDIR="$$STAGE_BASE" $(MAKE) -C "$(KDIR)" M="$$STAGE_DIR" modules; \
 	for art in uwcc_rs.ko Module.symvers modules.order; do \
 		if [ -f "$$STAGE_DIR/$$art" ]; then \
 			cp -a "$$STAGE_DIR/$$art" "$(SRC_DIR)/"; \
@@ -59,7 +61,9 @@ modules: check-rust
 modules_install: check-rust
 	@set -eu; \
 	STAGE_BASE="$${TMPDIR:-/tmp}"; \
+	case "$$STAGE_BASE" in /*) ;; *) STAGE_BASE=/tmp ;; esac; \
 	case "$$STAGE_BASE" in *[[:space:]]*) STAGE_BASE=/tmp ;; esac; \
+	[ -d "$$STAGE_BASE" ] || STAGE_BASE=/tmp; \
 	STAGE_DIR=$$(mktemp -d "$$STAGE_BASE/uwcc-rs-build.XXXXXX"); \
 	trap 'rm -rf "$$STAGE_DIR"' EXIT; \
 	trap 'rm -rf "$$STAGE_DIR"; exit 130' INT; \
@@ -70,20 +74,21 @@ modules_install: check-rust
 	cp -a "$(SRC_DIR)/include/uapi/uwcc.h" "$$STAGE_DIR/include/uapi/"; \
 	cp -a "$(SRC_DIR)/src/." "$$STAGE_DIR/src/"; \
 	echo "uwcc-rs: source path contains spaces; staging kbuild install in $$STAGE_DIR"; \
-	$(MAKE) -C "$(KDIR)" M="$$STAGE_DIR" modules; \
-	$(MAKE) -C "$(KDIR)" M="$$STAGE_DIR" modules_install; \
-	depmod -a "$(KVER)"
+	TMPDIR="$$STAGE_BASE" $(MAKE) -C "$(KDIR)" M="$$STAGE_DIR" modules; \
+	TMPDIR="$$STAGE_BASE" $(MAKE) -C "$(KDIR)" M="$$STAGE_DIR" modules_install; \
+	if [ -z "$${INSTALL_MOD_PATH:-}" ]; then depmod -a "$(KVER)"; fi
 
 clean:
 	rm -rf "$(SRC_DIR)/uwcc_rs.ko" "$(SRC_DIR)/Module.symvers" "$(SRC_DIR)/modules.order" \
-		"$(SRC_DIR)"/*.o "$(SRC_DIR)"/*.mod* "$(SRC_DIR)"/.*.cmd "$(SRC_DIR)/.tmp_versions"
+		"$(SRC_DIR)"/*.o "$(SRC_DIR)"/*.mod* "$(SRC_DIR)"/.*.cmd "$(SRC_DIR)/.tmp_versions" \
+		"$(SRC_DIR)/src"/*.o "$(SRC_DIR)/src"/*.mod* "$(SRC_DIR)/src"/.*.cmd "$(SRC_DIR)/src"/*.rmeta "$(SRC_DIR)/src"/*.d
 else
 modules: check-rust
 	$(MAKE) -C "$(KDIR)" M="$(SRC_DIR)" modules
 
 modules_install:
 	$(MAKE) -C "$(KDIR)" M="$(SRC_DIR)" modules_install
-	depmod -a "$(KVER)"
+	@if [ -z "$${INSTALL_MOD_PATH:-}" ]; then depmod -a "$(KVER)"; fi
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(SRC_DIR)" clean

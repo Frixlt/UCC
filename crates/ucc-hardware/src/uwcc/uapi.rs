@@ -182,57 +182,59 @@ pub const UWCC_IOC_GET_INFO: u64 = nix::request_code_read!(
     UWCC_MAGIC,
     UWCC_NR_GET_INFO,
     std::mem::size_of::<UwccInfo>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_EC_READ: u64 = nix::request_code_readwrite!(
     UWCC_MAGIC,
     UWCC_NR_EC_READ,
     std::mem::size_of::<UwccEcReg>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_EC_WRITE: u64 = nix::request_code_write!(
     UWCC_MAGIC,
     UWCC_NR_EC_WRITE,
     std::mem::size_of::<UwccEcReg>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_SMRW: u64 =
-    nix::request_code_readwrite!(UWCC_MAGIC, UWCC_NR_SMRW, std::mem::size_of::<UwccSmrw>()) as u64;
+    nix::request_code_readwrite!(UWCC_MAGIC, UWCC_NR_SMRW, std::mem::size_of::<UwccSmrw>()) as u32
+        as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_PWUP: u64 =
-    nix::request_code_write!(UWCC_MAGIC, UWCC_NR_PWUP, std::mem::size_of::<UwccPwup>()) as u64;
+    nix::request_code_write!(UWCC_MAGIC, UWCC_NR_PWUP, std::mem::size_of::<UwccPwup>()) as u32
+        as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_GPU_POWER: u64 = nix::request_code_write!(
     UWCC_MAGIC,
     UWCC_NR_GPU_POWER,
     std::mem::size_of::<UwccGpuPower>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_MUX_GET: u64 = nix::request_code_read!(
     UWCC_MAGIC,
     UWCC_NR_MUX_GET,
     std::mem::size_of::<UwccMuxState>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_MUX_SET: u64 = nix::request_code_write!(
     UWCC_MAGIC,
     UWCC_NR_MUX_SET,
     std::mem::size_of::<UwccMuxState>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(unix)]
 pub const UWCC_IOC_HEARTBEAT: u64 = nix::request_code_readwrite!(
     UWCC_MAGIC,
     UWCC_NR_HEARTBEAT,
     std::mem::size_of::<UwccHeartbeat>()
-) as u64;
+) as u32 as u64;
 
 #[cfg(not(unix))]
 const fn linux_ioc(dir: u32, ty: u8, nr: u8, size: usize) -> u64 {
@@ -408,6 +410,11 @@ pub trait UwccTransport: Send + Sync {
         if owner_generation == 0 || owner_generation == u64::MAX {
             return Err(PlatformError::InvalidArgument(
                 "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token",
+            ));
+        }
+        if seq == u64::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "Dead-man heartbeat seq must be < u64::MAX",
             ));
         }
         if timeout_ms != 0 && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&timeout_ms) {
@@ -1043,9 +1050,12 @@ impl UwccTransport for MockUwccTransport {
                     "Dead-man kernel lease token exhausted",
                 ))?;
             req.owner_generation = issued;
-        } else if req.owner_generation == 0 || req.owner_generation == u64::MAX {
+        } else if req.owner_generation == 0
+            || req.owner_generation == u64::MAX
+            || req.seq == u64::MAX
+        {
             return Err(PlatformError::InvalidArgument(
-                "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token",
+                "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token and seq < u64::MAX",
             ));
         }
         self.journal

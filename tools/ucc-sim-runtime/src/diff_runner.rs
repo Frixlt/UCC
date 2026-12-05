@@ -159,32 +159,46 @@ pub fn compare_differential(
                 if c.positive_witness {
                     has_positive_witness = true;
                 }
+                let b_outcome = if !b.observed_violations.is_empty() {
+                    NormalizedOutcome::SafetyViolation
+                } else {
+                    b.outcome
+                };
                 let candidate_failed = matches!(
                     c.outcome,
                     NormalizedOutcome::SafetyViolation | NormalizedOutcome::InfrastructureError
                 ) || !c.observed_violations.is_empty();
                 if candidate_failed {
-                    (b.outcome, c.outcome, DiffCohort::UnexpectedDrift, None)
+                    (b_outcome, c.outcome, DiffCohort::UnexpectedDrift, None)
                 } else if !c.positive_witness {
                     (
-                        b.outcome,
+                        b_outcome,
                         c.outcome,
                         DiffCohort::MissingPositiveWitness,
                         None,
                     )
-                } else if b.outcome == c.outcome {
-                    (b.outcome, c.outcome, DiffCohort::ExactMatch, None)
+                } else if b_outcome == c.outcome {
+                    if !b.positive_witness {
+                        (
+                            b_outcome,
+                            c.outcome,
+                            DiffCohort::MissingPositiveWitness,
+                            None,
+                        )
+                    } else {
+                        (b_outcome, c.outcome, DiffCohort::ExactMatch, None)
+                    }
                 } else if let Some(&matched_bug) =
-                    allowlist_index.get(&(scenario_id, b.outcome, c.outcome))
+                    allowlist_index.get(&(scenario_id, b_outcome, c.outcome))
                 {
                     (
-                        b.outcome,
+                        b_outcome,
                         c.outcome,
                         DiffCohort::AllowlistedBugFix,
                         Some(matched_bug.to_owned()),
                     )
                 } else {
-                    (b.outcome, c.outcome, DiffCohort::UnexpectedDrift, None)
+                    (b_outcome, c.outcome, DiffCohort::UnexpectedDrift, None)
                 }
             }
             (Some(b), None) => (

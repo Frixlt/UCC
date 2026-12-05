@@ -86,6 +86,17 @@ fn stand_mode_b_real_multiprocess_ipc_disconnect_sigkill_and_liveness() {
         .witnessed_interleavings
         .iter()
         .any(|e| e.kind == IpcInterleavingEventKind::SessionRevokedOnSigkill));
+    assert!(
+        !report
+            .witnessed_interleavings
+            .iter()
+            .any(|e| e.kind == IpcInterleavingEventKind::ActionRejected),
+        "no worker action should be rejected during healthy IPC run"
+    );
+    assert_eq!(
+        report.final_active_leases, 0,
+        "all SessionBound leases must be cleaned up by end of multi-process IPC run"
+    );
     let distinct_event_pids: BTreeSet<u32> = report
         .witnessed_interleavings
         .iter()

@@ -3203,12 +3203,46 @@ fn uwcc_backend_claims_deadman_on_manual_writes_and_sends_heartbeats() {
     transport_tdp.set_reg(uwcc_ec_reg::FAN_MANUAL_MODE, 0x00);
     let backend_tdp = UwccBackend::new(transport_tdp.clone(), None, None);
     backend_tdp.set_tdp(0, 65).unwrap();
+    let tdp_journal = transport_tdp.journal();
+    let tdp_claim_idx = tdp_journal
+        .iter()
+        .position(|w| {
+            matches!(
+                w,
+                UwccTransportWrite::Heartbeat(hb)
+                    if hb.seq == 0 && hb.owner_generation == 1 && hb.flags == UWCC_HB_CLAIM
+            )
+        })
+        .expect("0x1A set_tdp must issue UWCC_HB_CLAIM");
+    let tdp_ufme_idx = tdp_journal
+        .iter()
+        .position(|w| {
+            matches!(
+                w,
+                UwccTransportWrite::EcWrite {
+                    addr: uwcc_ec_reg::FAN_MANUAL_MODE,
+                    ..
+                }
+            )
+        })
+        .expect("0x1A set_tdp must write 0x0751 UFME");
     assert!(
-        transport_tdp.journal().iter().any(|w| matches!(
+        tdp_claim_idx < tdp_ufme_idx,
+        "0x1A set_tdp must claim dead-man before writing 0x0751 UFME"
+    );
+
+    // After reset_deadman_lease (e.g. suspend/resume), next manual write must re-CLAIM token 2.
+    backend.reset_deadman_lease();
+    backend.set_fan_speed_percent(0, 55).unwrap();
+    let reclaim_ok = transport.journal().iter().any(|w| {
+        matches!(
             w,
             UwccTransportWrite::Heartbeat(hb)
-                if hb.seq == 0 && hb.owner_generation == 1 && hb.flags == UWCC_HB_CLAIM
-        )),
-        "0x1A set_tdp must claim dead-man before writing 0x0751 UFME"
+                if hb.seq == 0 && hb.owner_generation == 2 && hb.flags == UWCC_HB_CLAIM
+        )
+    });
+    assert!(
+        reclaim_ok,
+        "reset_deadman_lease must trigger fresh kernel-issued CLAIM token 2 on next manual write"
     );
 }

@@ -425,13 +425,16 @@ impl DeadmanState {
     /// Transitions the state machine when the watchdog timer expires.
     #[inline]
     pub(crate) fn on_timeout(&mut self) {
+        if self.shutting_down || !self.armed || self.tripped {
+            return;
+        }
         self.owner_id = None;
         self.armed = false;
         self.tripped = true;
         self.restore_pending = true;
     }
 
-    /// Transitions the state machine on `PM_SUSPEND_PREPARE` / `PM_HIBERNATION_PREPARE`.
+    /// Transitions the state machine on `PM_SUSPEND_PREPARE` / `PM_HIBERNATION_PREPARE` / `PM_RESTORE_PREPARE`.
     ///
     /// Closes admission (`suspending = true`), disarms the lease, schedules restore, and
     /// latches `DEADMAN_TRIPPED` so resume requires an explicit `CLAIM(owner_generation=0)`.
@@ -444,7 +447,7 @@ impl DeadmanState {
         self.restore_pending = true;
     }
 
-    /// Transitions the state machine on `PM_POST_SUSPEND` / `PM_POST_HIBERNATION`.
+    /// Transitions the state machine on `PM_POST_SUSPEND` / `PM_POST_HIBERNATION` / `PM_POST_RESTORE`.
     ///
     /// Re-opens `CLAIM` admission while keeping `tripped = true` until explicit `CLAIM`.
     #[inline]
@@ -452,14 +455,26 @@ impl DeadmanState {
         self.suspending = false;
     }
 
-    /// Transitions the state machine on `SYS_RESTART` / `SYS_HALT` / `SYS_POWER_OFF`.
+    /// Transitions the state machine on `SYS_RESTART` / `SYS_HALT` / `SYS_POWER_OFF`
+    /// (`uwcc_reboot_notify`: closes admission via `suspending = true` while keeping
+    /// `shutting_down = false` so deferred restore retries are not suppressed).
+    #[inline]
+    pub(crate) fn on_reboot(&mut self) {
+        self.suspending = true;
+        self.owner_id = None;
+        self.armed = false;
+        self.tripped = true;
+        self.restore_pending = true;
+    }
+
+    /// Transitions the state machine on module teardown (`uwcc_acpi_exit`).
     #[inline]
     pub(crate) fn on_shutdown(&mut self) {
         self.shutting_down = true;
         self.owner_id = None;
         self.armed = false;
         self.tripped = true;
-        self.restore_pending = true;
+        self.restore_pending = false;
     }
 
     /// Clears `restore_pending` once the EC auto-fan restore finishes.
@@ -490,8 +505,8 @@ impl DeadmanState {
     /// All other manual fan writes require an active, non-expired, non-restoring owner lease
     /// with no legacy `owner_generation == 0` bypass (Rev 4 P0-1, P0-4).
     #[inline]
-    pub(crate) const fn can_write_manual_fan(
-        &self,
+    pub(crate) fn can_write_manual_fan(
+        &mut self,
         caller_id: core::num::NonZeroU64,
         addr: u16,
         val: u8,
@@ -514,6 +529,10 @@ impl DeadmanState {
                 if now_ns < self.deadline_ns {
                     Ok(())
                 } else {
+                    self.owner_id = None;
+                    self.armed = false;
+                    self.tripped = true;
+                    self.restore_pending = true;
                     Err(DeadmanError::Stale)
                 }
             }
@@ -1036,7 +1055,7 @@ mod tests {
 
     #[test]
     fn deadman_no_legacy_bypass_and_safe_auto_reset() {
-        let dm = DeadmanState::new();
+        let mut dm = DeadmanState::new();
         assert!(!dm.is_armed());
         assert!(!dm.is_tripped());
         assert_eq!(dm.owner_generation(), 0);
@@ -1197,7 +1216,11 @@ mod tests {
         assert_eq!((tok, eff), (1, 10_000));
         let deadline = dm.deadline_ns();
 
-        // Strict progression: seq == last_seq or seq < last_seq is rejected.
+        // Strict progression: seq == last_seq, seq < last_seq, and seq == u64::MAX are rejected.
+        assert_eq!(
+            dm.heartbeat(nz(42), tok, u64::MAX, 10_000, t0 + 1_000),
+            Err(DeadmanError::InvalidArgument)
+        );
         assert_eq!(
             dm.heartbeat(nz(42), tok, 5, 10_000, t0 + 1_000),
             Err(DeadmanError::InvalidArgument)
@@ -1377,10 +1400,17 @@ mod tests {
             Err(DeadmanError::Stale)
         );
 
-        // Shutdown permanently closes admission with Busy (-EBUSY).
+        // Reboot closes admission via suspending=true while scheduling restore_pending=true.
         dm.on_restore_complete();
+        dm.on_reboot();
+        assert!(dm.is_suspending());
+        assert!(dm.is_restore_pending());
+        assert!(!dm.is_shutting_down());
+
+        // Module exit / shutdown permanently closes admission and clears restore_pending.
         dm.on_shutdown();
         assert!(dm.is_shutting_down());
+        assert!(!dm.is_restore_pending());
         assert_eq!(
             dm.claim(nz(11), 0, 0, 15_000, t0 + 7_000),
             Err(DeadmanError::Busy)
@@ -1416,10 +1446,17 @@ mod tests {
         assert_eq!(dm.claim(owner, 0, 0, 15_000, 1_000), Ok((1, 15_000)));
         assert!(dm.on_owner_release(owner));
         dm.on_restore_complete();
-        // Simulate near-exhaustion token boundary: u64::MAX - 1 cannot increment further.
-        dm.owner_generation = u64::MAX - 1;
+        // Last valid token boundary: u64::MAX - 2 increments to u64::MAX - 1.
+        dm.owner_generation = u64::MAX - 2;
         assert_eq!(
             dm.claim(owner, 0, 1, 15_000, 2_000),
+            Ok((u64::MAX - 1, 15_000))
+        );
+        assert!(dm.on_owner_release(owner));
+        dm.on_restore_complete();
+        // Exhaustion boundary: u64::MAX - 1 cannot increment further.
+        assert_eq!(
+            dm.claim(owner, 0, 2, 15_000, 3_000),
             Err(DeadmanError::InvalidArgument)
         );
     }

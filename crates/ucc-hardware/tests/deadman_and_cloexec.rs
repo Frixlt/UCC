@@ -151,6 +151,42 @@ fn deadman_fails_closed_without_capability_flag_or_on_enotty() {
         }),
         Err(PlatformError::InvalidArgument(_))
     ));
+    assert!(matches!(
+        enotty_transport.heartbeat(UwccHeartbeat {
+            seq: u64::MAX,
+            owner_generation: 0,
+            timeout_ms: UWCC_DEADMAN_DEFAULT_MS,
+            flags: UWCC_HB_CLAIM,
+        }),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        enotty_transport.heartbeat(UwccHeartbeat {
+            seq: 1,
+            owner_generation: 0,
+            timeout_ms: UWCC_DEADMAN_DEFAULT_MS,
+            flags: 0,
+        }),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        enotty_transport.heartbeat(UwccHeartbeat {
+            seq: u64::MAX,
+            owner_generation: 1,
+            timeout_ms: UWCC_DEADMAN_DEFAULT_MS,
+            flags: 0,
+        }),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        enotty_transport.heartbeat(UwccHeartbeat {
+            seq: 0,
+            owner_generation: 0,
+            timeout_ms: UWCC_DEADMAN_DEFAULT_MS,
+            flags: 1 << 1,
+        }),
+        Err(PlatformError::InvalidArgument(_))
+    ));
     let token1 = enotty_transport
         .claim_fan_owner(UWCC_DEADMAN_DEFAULT_MS)
         .expect("claim_fan_owner should return kernel-issued token");
@@ -282,6 +318,10 @@ fn uwcc_backend_fails_closed_when_deadman_flag_absent() {
         backend.set_fan_speed_percent(0, 50),
         Err(PlatformError::Unsupported(_))
     ));
+    assert!(matches!(
+        backend.set_fan_boost(true),
+        Err(PlatformError::Unsupported(_))
+    ));
     let curve = RamFanCurve::balanced_default();
     assert!(matches!(
         backend.apply_ramfan_curve(&curve),
@@ -318,7 +358,7 @@ fn uwcc_backend_without_deadman_keeps_telemetry_and_set_fans_auto() {
 
 #[test]
 fn deadman_disabled_when_api_version_mismatches() {
-    let transport = MockUwccTransport::new();
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
     let mut info = transport.get_info().expect("get_info");
     info.api_version = info.api_version.wrapping_add(1);
     info.flags = UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN_TOKEN;
@@ -332,6 +372,9 @@ fn deadman_disabled_when_api_version_mismatches() {
         transport.claim_fan_owner(UWCC_DEADMAN_DEFAULT_MS),
         Err(PlatformError::Unsupported(_))
     ));
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    assert!(!backend.capabilities().device.fan_control);
+    assert!(backend.set_fan_speed_percent(0, 50).is_err());
 }
 
 #[test]

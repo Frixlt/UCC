@@ -238,9 +238,15 @@ pub fn run_mode_b_concurrent(config: ModeBConfig) -> ModeBReport {
     });
 
     let total_requests = committed_ops + rejected_or_degraded_ops;
+    let disconnect_after_seq = if ops >= 2 { ops / 2 } else { 1 };
+    let expected_requests = if config.inject_abrupt_disconnect {
+        disconnect_after_seq + (workers - 1) * ops
+    } else {
+        workers * ops
+    };
     let positive_witness = committed_ops > 0;
-    let liveness_ok =
-        total_requests > 0 && (!config.inject_abrupt_disconnect || abrupt_disconnects_handled == 1);
+    let liveness_ok = total_requests == expected_requests
+        && (!config.inject_abrupt_disconnect || abrupt_disconnects_handled == 1);
 
     ModeBReport {
         worker_threads: workers,

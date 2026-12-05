@@ -88,7 +88,6 @@
 #define UWCC_EC_REG_PWM1         0x075BU
 #define UWCC_EC_REG_PWM2         0x075CU
 #define UWCC_EC_PWM_MAX_RAW      200U
-#define UWCC_DEADMAN_MAX_GEN_JUMP	1000000ULL
 
 #define UWCC_EC_MAX_RETRIES     3U
 #define UWCC_HWMON_CACHE_TTL_MS 350U
@@ -1071,10 +1070,10 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 	}
 
 	is_claim = (hb->flags & UWCC_HB_CLAIM) != 0U;
-	now = ktime_get_boottime();
-	new_deadline = ktime_add_ms(now, eff_timeout_ms);
 
 	spin_lock(&uwcc_deadman_lock);
+	now = ktime_get_boottime();
+	new_deadline = ktime_add_ms(now, eff_timeout_ms);
 	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (is_claim) {
@@ -1726,9 +1725,8 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		ret = uwcc_deadman_ioctl_heartbeat(ctx, &hb);
 		if (ret)
 			return ret;
-		if (copy_to_user(argp, &hb, sizeof(hb))) {
-			if ((hb.flags & UWCC_HB_CLAIM) != 0U)
-				uwcc_deadman_abort_claim(ctx, hb.owner_generation);
+		if ((hb.flags & UWCC_HB_CLAIM) != 0U && copy_to_user(argp, &hb, sizeof(hb))) {
+			uwcc_deadman_abort_claim(ctx, hb.owner_generation);
 			return -EFAULT;
 		}
 		return 0;

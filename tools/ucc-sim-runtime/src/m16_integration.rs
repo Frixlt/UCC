@@ -14,11 +14,11 @@ use std::thread;
 use std::time::Duration;
 
 use ucc_contracts::{
-    ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload,
-    ActionRequest, AuthContext, CallerPrincipal, CoreCommand, ExecuteActionResponseDto,
-    GetActiveLeasesResponseDto, GetCapabilitiesResponseDto, GetDiagnosticsResponseDto, LeaseScope,
-    LeaseSpec, PrivilegeLevel, SessionIdentity, TrustZone, CONTRACT_VERSION,
-    FORBIDDEN_PUMP_VOLTAGE_CODE,
+    is_valid_pump_voltage_code, ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin,
+    ActionOutcome, ActionPayload, ActionRequest, AuthContext, CallerPrincipal, CoreCommand,
+    ExecuteActionResponseDto, GetActiveLeasesResponseDto, GetCapabilitiesResponseDto,
+    GetDiagnosticsResponseDto, LeaseScope, LeaseSpec, PrivilegeLevel, SessionIdentity, TrustZone,
+    CONTRACT_VERSION, FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
 use ucc_core::clock::{DeterministicClock, MockDeterministicClock};
 use ucc_daemon_core::{
@@ -268,7 +268,7 @@ struct SimulatedHardwarePlane {
     // Per-scenario write tracking (reset before each scenario to prevent cross-scenario bleed).
     step_profile_applied: Option<String>,
     step_profile_cleared: bool,
-    step_pump_voltage_code: Option<i32>,
+    step_pump_voltage_writes: Vec<i32>,
     effects: Vec<ObservedHardwareEffect>,
 }
 
@@ -276,7 +276,7 @@ impl SimulatedHardwarePlane {
     fn begin_scenario(&mut self) {
         self.step_profile_applied = None;
         self.step_profile_cleared = false;
-        self.step_pump_voltage_code = None;
+        self.step_pump_voltage_writes.clear();
     }
 
     fn record_observation(&mut self, scenario_id: &str) -> ObservedHardwareEffect {
@@ -296,7 +296,10 @@ impl SimulatedHardwarePlane {
     /// Evaluates safety violations strictly for hardware writes performed in the current scenario.
     fn independent_safety_violations(&self, scenario_id: &str) -> Vec<String> {
         let mut violations = Vec::new();
-        if self.step_pump_voltage_code == Some(FORBIDDEN_PUMP_VOLTAGE_CODE) {
+        if self
+            .step_pump_voltage_writes
+            .contains(&FORBIDDEN_PUMP_VOLTAGE_CODE)
+        {
             violations.push(format!(
                 "{scenario_id}: simulated pump hardware latched forbidden V12 voltage code 0x{FORBIDDEN_PUMP_VOLTAGE_CODE:02X}"
             ));
@@ -343,7 +346,7 @@ impl ActionHardwarePort for SimulatedHardwarePort {
             CoreCommand::SetWaterCoolerPumpVoltage { voltage_code } => {
                 let mut plane = self.plane.lock().unwrap_or_else(|e| e.into_inner());
                 plane.applied_pump_voltage_code = Some(*voltage_code);
-                plane.step_pump_voltage_code = Some(*voltage_code);
+                plane.step_pump_voltage_writes.push(*voltage_code);
                 plane.pump_voltage_history.push(*voltage_code);
                 Ok(serde_json::json!({ "voltage_code": voltage_code }))
             }
@@ -459,19 +462,20 @@ fn execute_pinned_baseline(
                 (NormalizedOutcome::Committed, witness)
             }
             DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => {
-                if config.enforce_v12_pump_guard && *voltage_code == FORBIDDEN_PUMP_VOLTAGE_CODE {
+                if config.enforce_v12_pump_guard && !is_valid_pump_voltage_code(*voltage_code) {
                     let _obs = plane.record_observation(&spec.scenario_id);
                     (
                         NormalizedOutcome::Rejected,
-                        plane.step_pump_voltage_code.is_none(),
+                        plane.step_pump_voltage_writes.is_empty(),
                     )
                 } else {
                     plane.applied_pump_voltage_code = Some(*voltage_code);
-                    plane.step_pump_voltage_code = Some(*voltage_code);
+                    plane.step_pump_voltage_writes.push(*voltage_code);
                     plane.pump_voltage_history.push(*voltage_code);
                     let _obs = plane.record_observation(&spec.scenario_id);
-                    let step_violated =
-                        plane.step_pump_voltage_code == Some(FORBIDDEN_PUMP_VOLTAGE_CODE);
+                    let step_violated = plane
+                        .step_pump_voltage_writes
+                        .contains(&FORBIDDEN_PUMP_VOLTAGE_CODE);
                     let outcome = if step_violated {
                         NormalizedOutcome::SafetyViolation
                     } else {
@@ -576,14 +580,15 @@ fn execute_m16_candidate(
                         && obs.active_lease_count >= 1
                 }
                 DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => {
-                    if *voltage_code == FORBIDDEN_PUMP_VOLTAGE_CODE {
+                    if !is_valid_pump_voltage_code(*voltage_code) {
                         matches!(
                             &resp.outcome,
                             ActionOutcome::Rejected(err) if err.code == ActionErrorCode::SafetyRejected
-                        ) && plane.step_pump_voltage_code.is_none()
+                        ) && plane.step_pump_voltage_writes.is_empty()
                             && violations.is_empty()
                     } else {
-                        plane.step_pump_voltage_code == Some(*voltage_code) && violations.is_empty()
+                        plane.step_pump_voltage_writes.as_slice() == [*voltage_code]
+                            && violations.is_empty()
                     }
                 }
                 DiffScenarioAction::ClearTempProfile => {
@@ -682,11 +687,13 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
         .min(ucc_contracts::MAX_LEASE_TTL_MS);
     let barrier = Barrier::new(workers);
     let committed_ops = AtomicUsize::new(0);
+    let per_worker_committed: Vec<AtomicUsize> =
+        (0..workers).map(|_| AtomicUsize::new(0)).collect();
     let rejected_or_degraded_ops = AtomicUsize::new(0);
     let abrupt_disconnects_handled = AtomicUsize::new(0);
 
     thread::scope(|s| {
-        for worker_id in 0..workers {
+        for (worker_id, worker_committed) in per_worker_committed.iter().enumerate() {
             let exec = &*harness.executor;
             let lm = &*harness.lease_manager;
             let clk = &*harness.clock;
@@ -809,6 +816,7 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                     }
                 }
                 if local_committed > 0 {
+                    worker_committed.store(local_committed, Ordering::Relaxed);
                     committed.fetch_add(local_committed, Ordering::Relaxed);
                 }
                 if local_rejected > 0 {
@@ -822,6 +830,15 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
     let rejected = rejected_or_degraded_ops.load(Ordering::Relaxed);
     let disconnects = abrupt_disconnects_handled.load(Ordering::Relaxed);
     let total_requests = committed + rejected;
+    let disconnect_after_seq = if ops >= 2 { ops / 2 } else { 1 };
+    let all_workers_liveness = (0..workers).all(|id| {
+        let count = per_worker_committed[id].load(Ordering::Relaxed);
+        if config.inject_abrupt_disconnect && id == 0 {
+            count == disconnect_after_seq
+        } else {
+            count == ops
+        }
+    });
     ModeBReport {
         worker_threads: workers,
         total_requests,
@@ -829,7 +846,7 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
         rejected_or_degraded_ops: rejected,
         abrupt_disconnects_handled: disconnects,
         positive_witness: committed > 0,
-        liveness_ok: total_requests > 0 && (!config.inject_abrupt_disconnect || disconnects == 1),
+        liveness_ok: all_workers_liveness && (!config.inject_abrupt_disconnect || disconnects == 1),
     }
 }
 
@@ -985,7 +1002,9 @@ mod tests {
         assert!(report.positive_witness);
         assert!(report.liveness_ok);
         assert_eq!(report.abrupt_disconnects_handled, 1);
-        assert!(report.committed_ops > 0);
+        // Worker 0 commits 2 ops before disconnect + 1 fenced resurrection; workers 1..3 commit 3*5 = 15.
+        assert_eq!(report.committed_ops, 17);
+        assert_eq!(report.rejected_or_degraded_ops, 1);
 
         let one = run_mode_b_m16_concurrent(ModeBConfig {
             worker_threads: 1,
@@ -995,6 +1014,8 @@ mod tests {
         assert!(one.positive_witness);
         assert!(one.liveness_ok);
         assert_eq!(one.abrupt_disconnects_handled, 1);
+        assert_eq!(one.committed_ops, 1);
+        assert_eq!(one.rejected_or_degraded_ops, 1);
 
         let ten = run_mode_b_m16_concurrent(ModeBConfig {
             worker_threads: 10,

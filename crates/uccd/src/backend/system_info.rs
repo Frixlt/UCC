@@ -836,6 +836,7 @@ pub(super) fn classify_uwcc_deadman_health(
     match uwcc_info {
         Some(info)
             if info.api_version == ucc_hardware::uwcc::UWCC_API_VERSION
+                && (info.flags & ucc_hardware::uwcc::UWCC_FLAG_HAS_EC) != 0
                 && (info.flags & ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0 =>
         {
             (true, "supported", "")
@@ -907,13 +908,25 @@ mod deadman_health_tests {
             ec_version: 0x0105,
             flags: UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN_TOKEN,
         };
-        assert_eq!(
-            classify_uwcc_deadman_health(Some(version_mismatch)).1,
-            "unsupported_dkms_upgrade_required"
-        );
-        assert_eq!(
-            classify_uwcc_deadman_health(None).1,
-            "unsupported_dkms_upgrade_required"
-        );
+        let (vm_sup, vm_status, vm_warn) = classify_uwcc_deadman_health(Some(version_mismatch));
+        assert!(!vm_sup);
+        assert_eq!(vm_status, "unsupported_dkms_upgrade_required");
+        assert!(!vm_warn.is_empty());
+
+        let no_ec = UwccInfo {
+            api_version: UWCC_API_VERSION,
+            project_id: 0x1A,
+            ec_version: 0x0105,
+            flags: UWCC_FLAG_HAS_DEADMAN_TOKEN,
+        };
+        let (ne_sup, ne_status, ne_warn) = classify_uwcc_deadman_health(Some(no_ec));
+        assert!(!ne_sup);
+        assert_eq!(ne_status, "unsupported_dkms_upgrade_required");
+        assert!(!ne_warn.is_empty());
+
+        let (none_sup, none_status, none_warn) = classify_uwcc_deadman_health(None);
+        assert!(!none_sup);
+        assert_eq!(none_status, "unsupported_dkms_upgrade_required");
+        assert!(!none_warn.is_empty());
     }
 }
