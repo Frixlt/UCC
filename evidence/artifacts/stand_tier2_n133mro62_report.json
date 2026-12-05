@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "requirement_id": "STAND.TIER2",
+  "gate_id": "G-IT5571",
+  "status": "passed",
+  "firmware_tuple": {
+    "board_name": "YAOSHI Series-X6AR55xY",
+    "bios_version": "N.1.33MRO62",
+    "ec_rom_sha256": "7a614426830e52b01691da1652dff1c8dd465262b93daf21847eca131a73e773",
+    "dsdt_aml_sha256": "3ea94980f98b3e2267ae397711a9388a8615ec158541f2d14d28bfdb68f501d1",
+    "dsdt_dsl_sha256": "c0a437c7c08254bacf1c05e1d2b82ddefcd2bcd9d059117b12c7eddfaa92e7c7",
+    "ssdt_count": 26
+  },
+  "execution": {
+    "steps": 5000000,
+    "cycles": 7751561,
+    "boot_ns": 968945125,
+    "irq_count": 1697,
+    "illegal_opcodes": 0,
+    "visited_banks": [0, 1, 2],
+    "host_ap_oem_injected": true,
+    "host_ap_oem_ack_observed": false,
+    "final_xram_sha256": "40bf393a28d729c84ce8497c2796dfc974ee92db90c939bdf0acdcb1f0c830c3"
+  },
+  "milestones": [
+    {"name": "reset_vector_entered", "reached": true, "step": 0, "boot_ns": 0, "detail": "PC=0x0000 reset state"},
+    {"name": "banked_execution_reached", "reached": true, "step": 50000, "boot_ns": 11267000, "detail": "Keil P1[2:0] code banks executed"},
+    {"name": "ec_chip_identity_initialized", "reached": true, "step": 530000, "boot_ns": 101386625, "detail": "0x0450..=0x0452 populated from IT5571 CHIPID"},
+    {"name": "ec_version_initialized", "reached": true, "step": 530000, "boot_ns": 101386625, "detail": "0x0454/0x0455/0x047D firmware revision populated"},
+    {"name": "project_id_initialized", "reached": true, "step": 530000, "boot_ns": 101386625, "detail": "0x0740 == 0x1A (X6AR55xY)"},
+    {"name": "capability_flags_initialized", "reached": true, "step": 530000, "boot_ns": 101386625, "detail": "0x0742/0x078E capability masks populated"},
+    {"name": "ec_power_state_initialized", "reached": true, "step": 550000, "boot_ns": 105247500, "detail": "0x06E6 steady S-state reached (0x05=S5 cold-boot idle or 0x01=S0)"},
+    {"name": "timer_interrupts_serviced", "reached": true, "step": 30000, "boot_ns": 7065000, "detail": "timer IRQ + RETI loop active"}
+  ],
+  "hil_comparison": {
+    "compared": true,
+    "all_passed": true,
+    "checks": [
+      {"addr": "0x0450", "label": "CHIPID_LO", "tier2_value": "0x71", "hil_value": "0x71", "tolerance": "exact", "passed": true},
+      {"addr": "0x0451", "label": "CHIPID_HI", "tier2_value": "0x55", "hil_value": "0x55", "tolerance": "exact", "passed": true},
+      {"addr": "0x0452", "label": "CHIP_VER", "tier2_value": "0x07", "hil_value": "0x07", "tolerance": "exact", "passed": true},
+      {"addr": "0x0454", "label": "EC_VER_MAJOR", "tier2_value": "0x86", "hil_value": "0x86", "tolerance": "exact", "passed": true},
+      {"addr": "0x0455", "label": "EC_VER_MINOR", "tier2_value": "0x00", "hil_value": "0x00", "tolerance": "exact", "passed": true},
+      {"addr": "0x047D", "label": "EC_SUBVER", "tier2_value": "0x00", "hil_value": "0x00", "tolerance": "exact", "passed": true},
+      {"addr": "0x0740", "label": "PROJECT_ID", "tier2_value": "0x1A", "hil_value": "0x1A", "tolerance": "exact", "passed": true},
+      {"addr": "0x0742", "label": "EC_CAPS_0742_PD_BIT", "tier2_value": "0x22", "hil_value": "0x22", "tolerance": "bitmask_0x20", "passed": true},
+      {"addr": "0x078E", "label": "EC_CAPS_078E_RAMFAN_OR_LED", "tier2_value": "0xEC", "hil_value": "0xFC", "tolerance": "bitmask_0x80", "passed": true}
+    ]
+  }
+}

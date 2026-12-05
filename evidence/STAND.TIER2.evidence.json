@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "requirement_id": "STAND.TIER2",
+  "target_release": "1.2.0",
+  "workflow": "local-hil-tier2-attestation",
+  "status": "passed",
+  "release_revision": "0a1b68b2a39ca1645f6bdcf82c45cd266c3cafbd",
+  "artifact_path": "evidence/artifacts/stand_tier2_n133mro62_report.json",
+  "artifact_sha256": "c308377685157aca809dd399ec5c1f7d0485e6eecd68c5e2001efdffc5878f02",
+  "signer_key_id": "maintainer-hil-signer-v1",
+  "signature_algorithm": "ed25519",
+  "signature_hex": "9967d1d40fad218b6f03d3d921490ed6316628bdfc0355f0d0242fa3fb1f20442adac17847b3acb91ca5a47daa06cac785028d086eca77364574a3ce3e6d5a05"
+}
