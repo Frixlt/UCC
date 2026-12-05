@@ -144,22 +144,29 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let output = match mode {
-        CliMode::Tui => render_tui_frame(&session, 80),
-        CliMode::GuiHtml => render_gui_html(&session),
-        CliMode::Inspect => match serde_json::to_string_pretty(&build_gui_frame_model(&session)) {
-            Ok(mut json) => {
-                json.push('\n');
-                json
-            }
-            Err(err) => {
+    match mode {
+        CliMode::Tui => write_stdout_clean(render_tui_frame(&session, 80).as_bytes()),
+        CliMode::GuiHtml => write_stdout_clean(render_gui_html(&session).as_bytes()),
+        CliMode::Inspect => {
+            let model = build_gui_frame_model(&session);
+            let mut writer = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+            if let Err(err) = serde_json::to_writer_pretty(&mut writer, &model) {
+                if err.io_error_kind() == Some(io::ErrorKind::BrokenPipe) {
+                    return ExitCode::SUCCESS;
+                }
                 let _ = writeln!(io::stderr(), "JSON serialization error: {err}");
                 return ExitCode::FAILURE;
             }
-        },
-    };
-
-    write_stdout_clean(output.as_bytes())
+            match writer.write_all(b"\n").and_then(|()| writer.flush()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "Output error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -66,6 +66,9 @@ jobs:
         with:
           shared-key: rust-primary-1.99.1
           save-if: "false"
+          workspaces: |
+            . -> target
+            tools -> tools/target
 
       - name: Verify version parity, architecture gates & Leak-Guard
         run: |
@@ -185,7 +188,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-dist-1.99.1
+          shared-key: rust-primary-1.99.1
+          save-if: "false"
+          workspaces: |
+            . -> target
+            tools -> tools/target
 
       - name: Build vendored release source archive
         run: make dist

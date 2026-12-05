@@ -18,7 +18,7 @@ use std::hint::black_box;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use ucc_sim_runtime::{digest_to_hex, sha256, sha256_hex};
+use ucc_sim_runtime::{digest_to_hex, sha256, sha256_hex, Sha256Hasher};
 
 /// Schema version for serialized [`RegistryBundle`] payloads.
 pub const E6_REGISTRY_SCHEMA_VERSION: u32 = 1;
@@ -121,6 +121,14 @@ pub struct SignedEvidenceRecord {
     pub summary: String,
 }
 
+const RECORD_SIGNING_DOMAIN: &str = "UCC-E6-RECORD-V1";
+const BUNDLE_SIGNING_DOMAIN: &str = "UCC-E6-BUNDLE-V1";
+
+#[inline]
+fn lp_len(len: usize) -> usize {
+    8 + len
+}
+
 fn push_lp_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
     buf.extend_from_slice(bytes);
@@ -130,23 +138,68 @@ fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
     push_lp_bytes(buf, s.as_bytes());
 }
 
+fn hash_lp_bytes(hasher: &mut Sha256Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_lp_str(hasher: &mut Sha256Hasher, s: &str) {
+    hash_lp_bytes(hasher, s.as_bytes());
+}
+
 impl SignedEvidenceRecord {
+    fn canonical_signing_payload_len(&self) -> usize {
+        lp_len(RECORD_SIGNING_DOMAIN.len())
+            + lp_len(self.record_id.len())
+            + lp_len(self.capability_id.len())
+            + 1
+            + lp_len(self.applicability.board_id.len())
+            + lp_len(self.applicability.ec_model.len())
+            + lp_len(self.applicability.firmware_revision.len())
+            + lp_len(self.applicability.os_platform.len())
+            + lp_len(self.artifact_sha256.len())
+            + lp_len(self.git_commit_sha.len())
+            + lp_len(self.signer_key_id.len())
+            + 8
+            + lp_len(self.summary.len())
+    }
+
+    fn write_canonical_signing_payload(&self, out: &mut Vec<u8>) {
+        push_lp_str(out, RECORD_SIGNING_DOMAIN);
+        push_lp_str(out, &self.record_id);
+        push_lp_str(out, &self.capability_id);
+        out.push(self.evidence_level as u8);
+        push_lp_str(out, &self.applicability.board_id);
+        push_lp_str(out, &self.applicability.ec_model);
+        push_lp_str(out, &self.applicability.firmware_revision);
+        push_lp_str(out, &self.applicability.os_platform);
+        push_lp_str(out, &self.artifact_sha256);
+        push_lp_str(out, &self.git_commit_sha);
+        push_lp_str(out, &self.signer_key_id);
+        out.extend_from_slice(&self.registry_epoch.to_be_bytes());
+        push_lp_str(out, &self.summary);
+    }
+
+    fn feed_canonical_signing_payload(&self, hasher: &mut Sha256Hasher) {
+        hash_lp_str(hasher, RECORD_SIGNING_DOMAIN);
+        hash_lp_str(hasher, &self.record_id);
+        hash_lp_str(hasher, &self.capability_id);
+        hasher.update(&[self.evidence_level as u8]);
+        hash_lp_str(hasher, &self.applicability.board_id);
+        hash_lp_str(hasher, &self.applicability.ec_model);
+        hash_lp_str(hasher, &self.applicability.firmware_revision);
+        hash_lp_str(hasher, &self.applicability.os_platform);
+        hash_lp_str(hasher, &self.artifact_sha256);
+        hash_lp_str(hasher, &self.git_commit_sha);
+        hash_lp_str(hasher, &self.signer_key_id);
+        hasher.update(&self.registry_epoch.to_be_bytes());
+        hash_lp_str(hasher, &self.summary);
+    }
+
     /// Produces the deterministic, length-prefixed canonical byte payload covered by `signature_hex`.
     pub fn canonical_signing_payload(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256);
-        push_lp_str(&mut out, "UCC-E6-RECORD-V1");
-        push_lp_str(&mut out, &self.record_id);
-        push_lp_str(&mut out, &self.capability_id);
-        out.push(self.evidence_level as u8);
-        push_lp_str(&mut out, &self.applicability.board_id);
-        push_lp_str(&mut out, &self.applicability.ec_model);
-        push_lp_str(&mut out, &self.applicability.firmware_revision);
-        push_lp_str(&mut out, &self.applicability.os_platform);
-        push_lp_str(&mut out, &self.artifact_sha256);
-        push_lp_str(&mut out, &self.git_commit_sha);
-        push_lp_str(&mut out, &self.signer_key_id);
-        out.extend_from_slice(&self.registry_epoch.to_be_bytes());
-        push_lp_str(&mut out, &self.summary);
+        let mut out = Vec::with_capacity(self.canonical_signing_payload_len());
+        self.write_canonical_signing_payload(&mut out);
         out
     }
 }
@@ -163,10 +216,82 @@ pub struct RegistryBundle {
 }
 
 impl RegistryBundle {
+    fn canonical_signing_payload_len(&self) -> usize {
+        let mut len = lp_len(BUNDLE_SIGNING_DOMAIN.len())
+            + 4
+            + 8
+            + lp_len(self.bundle_signer_key_id.len())
+            + 8;
+        for (map_key, key_rec) in &self.keys {
+            len += lp_len(map_key.len())
+                + lp_len(key_rec.key_id.len())
+                + lp_len(key_rec.key_fingerprint_sha256.len())
+                + lp_len(key_rec.owner_role.len())
+                + match key_rec.status {
+                    KeyStatus::Active => 1,
+                    KeyStatus::RotatedOut { .. } | KeyStatus::Revoked { .. } => 9,
+                }
+                + 8
+                + match &key_rec.revocation_reason {
+                    None => 1,
+                    Some(reason) => 1 + lp_len(reason.len()),
+                };
+        }
+        len += 8;
+        for (map_key, rec) in &self.records {
+            len += lp_len(map_key.len())
+                + lp_len(rec.canonical_signing_payload_len())
+                + lp_len(rec.signature_hex.len());
+        }
+        len
+    }
+
+    fn feed_canonical_signing_payload(&self, hasher: &mut Sha256Hasher) {
+        hash_lp_str(hasher, BUNDLE_SIGNING_DOMAIN);
+        hasher.update(&self.schema_version.to_be_bytes());
+        hasher.update(&self.registry_epoch.to_be_bytes());
+        hash_lp_str(hasher, &self.bundle_signer_key_id);
+
+        hasher.update(&(self.keys.len() as u64).to_be_bytes());
+        for (map_key, key_rec) in &self.keys {
+            hash_lp_str(hasher, map_key);
+            hash_lp_str(hasher, &key_rec.key_id);
+            hash_lp_str(hasher, &key_rec.key_fingerprint_sha256);
+            hash_lp_str(hasher, &key_rec.owner_role);
+            match key_rec.status {
+                KeyStatus::Active => hasher.update(&[0u8]),
+                KeyStatus::RotatedOut { rotated_at_epoch } => {
+                    hasher.update(&[1u8]);
+                    hasher.update(&rotated_at_epoch.to_be_bytes());
+                }
+                KeyStatus::Revoked { revoked_at_epoch } => {
+                    hasher.update(&[2u8]);
+                    hasher.update(&revoked_at_epoch.to_be_bytes());
+                }
+            }
+            hasher.update(&key_rec.created_at_epoch.to_be_bytes());
+            match &key_rec.revocation_reason {
+                None => hasher.update(&[0u8]),
+                Some(reason) => {
+                    hasher.update(&[1u8]);
+                    hash_lp_str(hasher, reason);
+                }
+            }
+        }
+
+        hasher.update(&(self.records.len() as u64).to_be_bytes());
+        for (map_key, rec) in &self.records {
+            hash_lp_str(hasher, map_key);
+            hasher.update(&(rec.canonical_signing_payload_len() as u64).to_be_bytes());
+            rec.feed_canonical_signing_payload(hasher);
+            hash_lp_str(hasher, &rec.signature_hex);
+        }
+    }
+
     /// Produces the deterministic, length-prefixed canonical byte payload covered by `bundle_signature_hex`.
     pub fn canonical_signing_payload(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(512);
-        push_lp_str(&mut out, "UCC-E6-BUNDLE-V1");
+        let mut out = Vec::with_capacity(self.canonical_signing_payload_len());
+        push_lp_str(&mut out, BUNDLE_SIGNING_DOMAIN);
         out.extend_from_slice(&self.schema_version.to_be_bytes());
         out.extend_from_slice(&self.registry_epoch.to_be_bytes());
         push_lp_str(&mut out, &self.bundle_signer_key_id);
@@ -201,7 +326,8 @@ impl RegistryBundle {
         out.extend_from_slice(&(self.records.len() as u64).to_be_bytes());
         for (map_key, rec) in &self.records {
             push_lp_str(&mut out, map_key);
-            push_lp_bytes(&mut out, &rec.canonical_signing_payload());
+            out.extend_from_slice(&(rec.canonical_signing_payload_len() as u64).to_be_bytes());
+            rec.write_canonical_signing_payload(&mut out);
             push_lp_str(&mut out, &rec.signature_hex);
         }
 
@@ -263,8 +389,7 @@ pub enum RegistryError {
     Serialization(String),
 }
 
-/// Pure-Rust RFC 2104 HMAC-SHA256 using `ucc_sim_runtime::sha256`.
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+fn hmac_sha256_stream(key: &[u8], feed: impl FnOnce(&mut Sha256Hasher)) -> [u8; 32] {
     const BLOCK_SIZE: usize = 64;
     let mut k_block = [0u8; BLOCK_SIZE];
     if key.len() > BLOCK_SIZE {
@@ -275,16 +400,22 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
         k_block[..key.len()].copy_from_slice(key);
     }
 
-    let mut i_pad = Vec::with_capacity(BLOCK_SIZE + message.len());
-    let mut o_pad = Vec::with_capacity(BLOCK_SIZE + 32);
-    for &b in &k_block {
-        i_pad.push(b ^ 0x36);
-        o_pad.push(b ^ 0x5c);
+    let mut i_pad = [0u8; BLOCK_SIZE];
+    let mut o_pad = [0u8; BLOCK_SIZE];
+    for ((ip, op), &b) in i_pad.iter_mut().zip(o_pad.iter_mut()).zip(k_block.iter()) {
+        *ip = b ^ 0x36;
+        *op = b ^ 0x5c;
     }
-    i_pad.extend_from_slice(message);
-    let mut inner = sha256(&i_pad);
-    o_pad.extend_from_slice(&inner);
-    let mac = sha256(&o_pad);
+
+    let mut inner_hasher = Sha256Hasher::new();
+    inner_hasher.update(&i_pad);
+    feed(&mut inner_hasher);
+    let mut inner = inner_hasher.finalize();
+
+    let mut outer_hasher = Sha256Hasher::new();
+    outer_hasher.update(&o_pad);
+    outer_hasher.update(&inner);
+    let mac = outer_hasher.finalize();
 
     zeroize_bytes(&mut k_block);
     zeroize_bytes(&mut i_pad);
@@ -292,6 +423,11 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     zeroize_bytes(&mut inner);
 
     mac
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 using `ucc_sim_runtime::Sha256Hasher`.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    hmac_sha256_stream(key, |h| h.update(message))
 }
 
 /// Constant-time byte slice equality to prevent timing leaks on MAC verification.
@@ -708,9 +844,20 @@ impl TrustedE6Registry {
             summary,
         };
         Self::validate_record_fields(&record)?;
-        let mac = hmac_sha256(secret.as_slice(), &record.canonical_signing_payload());
+        if next_epoch < key_rec.created_at_epoch {
+            return Err(RegistryError::InvalidField {
+                field: "registry_epoch".to_string(),
+                reason: format!(
+                    "record `{}` epoch {} precedes signer key `{}` creation epoch {}",
+                    record.record_id, next_epoch, key_rec.key_id, key_rec.created_at_epoch
+                ),
+            });
+        }
+        Self::verify_secret_fingerprint(key_rec, secret)?;
+        let mac = hmac_sha256_stream(secret.as_slice(), |h| {
+            record.feed_canonical_signing_payload(h);
+        });
         record.signature_hex = digest_to_hex(&mac);
-        self.verify_record_at_epoch(&record, next_epoch)?;
 
         self.registry_epoch = next_epoch;
         self.records.insert(record_id, record.clone());
@@ -758,16 +905,37 @@ impl TrustedE6Registry {
         Ok(())
     }
 
-    fn verify_record_at_epoch(
-        &self,
+    fn verify_secret_fingerprint(
+        key_rec: &SigningKeyRecord,
+        secret: &SecretBytes,
+    ) -> Result<(), RegistryError> {
+        let secret_fingerprint = sha256_hex(secret.as_slice());
+        if !ct_eq(
+            secret_fingerprint.as_bytes(),
+            key_rec.key_fingerprint_sha256.as_bytes(),
+        ) {
+            return Err(RegistryError::InvalidField {
+                field: "key_fingerprint_sha256".to_string(),
+                reason: format!(
+                    "secret material fingerprint mismatch for key `{}`",
+                    key_rec.key_id
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn verify_record_core(
+        keys: &BTreeMap<String, SigningKeyRecord>,
+        key_secrets: &BTreeMap<String, SecretBytes>,
         record: &SignedEvidenceRecord,
         max_epoch: u64,
+        check_fingerprint: impl FnOnce(&SigningKeyRecord, &SecretBytes) -> Result<(), RegistryError>,
     ) -> Result<(), RegistryError> {
         Self::validate_record_fields(record)?;
         let provided_mac = decode_lower_hex_32(&record.signature_hex)
             .ok_or_else(|| RegistryError::InvalidSignature(record.record_id.clone()))?;
-        let key_rec = self
-            .keys
+        let key_rec = keys
             .get(&record.signer_key_id)
             .ok_or_else(|| RegistryError::UnknownKey(record.signer_key_id.clone()))?;
         if record.registry_epoch < key_rec.created_at_epoch {
@@ -809,33 +977,44 @@ impl TrustedE6Registry {
                 });
             }
         }
-        let secret = self
-            .key_secrets
+        let secret = key_secrets
             .get(&record.signer_key_id)
             .ok_or_else(|| RegistryError::MissingKeySecret(record.signer_key_id.clone()))?;
-        let secret_fingerprint = sha256_hex(secret.as_slice());
-        if !ct_eq(
-            secret_fingerprint.as_bytes(),
-            key_rec.key_fingerprint_sha256.as_bytes(),
-        ) {
-            return Err(RegistryError::InvalidField {
-                field: "key_fingerprint_sha256".to_string(),
-                reason: format!(
-                    "secret material fingerprint mismatch for key `{}`",
-                    key_rec.key_id
-                ),
-            });
-        }
-        let expected_mac = hmac_sha256(secret.as_slice(), &record.canonical_signing_payload());
+        check_fingerprint(key_rec, secret)?;
+        let expected_mac = hmac_sha256_stream(secret.as_slice(), |h| {
+            record.feed_canonical_signing_payload(h);
+        });
         if !ct_eq(&provided_mac, &expected_mac) {
             return Err(RegistryError::InvalidSignature(record.record_id.clone()));
         }
         Ok(())
     }
 
+    fn verify_record_with_state(
+        keys: &BTreeMap<String, SigningKeyRecord>,
+        key_secrets: &BTreeMap<String, SecretBytes>,
+        record: &SignedEvidenceRecord,
+        max_epoch: u64,
+        verify_fingerprint: bool,
+    ) -> Result<(), RegistryError> {
+        Self::verify_record_core(keys, key_secrets, record, max_epoch, |key_rec, secret| {
+            if verify_fingerprint {
+                Self::verify_secret_fingerprint(key_rec, secret)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     /// Cryptographically and structurally verifies a single [`SignedEvidenceRecord`].
     pub fn verify_record(&self, record: &SignedEvidenceRecord) -> Result<(), RegistryError> {
-        self.verify_record_at_epoch(record, self.registry_epoch)
+        Self::verify_record_with_state(
+            &self.keys,
+            &self.key_secrets,
+            record,
+            self.registry_epoch,
+            true,
+        )
     }
 
     /// Exports the registry as an HMAC-authenticated canonical [`RegistryBundle`] signed by an `Active` key.
@@ -898,7 +1077,9 @@ impl TrustedE6Registry {
             bundle_signer_key_id: signer_key_id.to_string(),
             bundle_signature_hex: String::new(),
         };
-        let mac = hmac_sha256(secret.as_slice(), &bundle.canonical_signing_payload());
+        let mac = hmac_sha256_stream(secret.as_slice(), |h| {
+            bundle.feed_canonical_signing_payload(h);
+        });
         bundle.bundle_signature_hex = digest_to_hex(&mac);
         Ok(bundle)
     }
@@ -1051,7 +1232,9 @@ impl TrustedE6Registry {
                 ),
             });
         }
-        let expected_mac = hmac_sha256(secret.as_slice(), &bundle.canonical_signing_payload());
+        let expected_mac = hmac_sha256_stream(secret.as_slice(), |h| {
+            bundle.feed_canonical_signing_payload(h);
+        });
         if !ct_eq(&provided_mac, &expected_mac) {
             return Err(RegistryError::InvalidSignature(format!(
                 "bundle:{}",
@@ -1300,13 +1483,7 @@ impl TrustedE6Registry {
             candidate_secrets.insert(key_id.to_string(), SecretBytes(secret.to_vec()));
         }
 
-        let candidate = TrustedE6Registry {
-            registry_epoch: bundle.registry_epoch,
-            keys: bundle.keys.clone(),
-            key_secrets: candidate_secrets,
-            records: bundle.records.clone(),
-        };
-        for (map_key, record) in &candidate.records {
+        for (map_key, record) in &bundle.records {
             if map_key != &record.record_id {
                 return Err(RegistryError::InvalidField {
                     field: "records".to_string(),
@@ -1316,13 +1493,19 @@ impl TrustedE6Registry {
                     ),
                 });
             }
-            candidate.verify_record(record)?;
+            Self::verify_record_with_state(
+                &bundle.keys,
+                &candidate_secrets,
+                record,
+                bundle.registry_epoch,
+                false,
+            )?;
         }
 
-        self.registry_epoch = candidate.registry_epoch;
-        self.keys = candidate.keys;
-        self.key_secrets = candidate.key_secrets;
-        self.records = candidate.records;
+        self.registry_epoch = bundle.registry_epoch;
+        self.keys = bundle.keys.clone();
+        self.key_secrets = candidate_secrets;
+        self.records = bundle.records.clone();
         Ok(())
     }
 
@@ -1333,52 +1516,96 @@ impl TrustedE6Registry {
         required_capabilities: &[&str],
         min_level: EvidenceLevel,
     ) -> BTreeMap<String, CapabilityEvidenceVerdict> {
-        let mut report = BTreeMap::new();
-        for &cap in required_capabilities {
-            let mut best_verified: Option<(&SignedEvidenceRecord, EvidenceLevel)> = None;
-            let mut best_insufficient: Option<EvidenceLevel> = None;
-            let mut last_rejection: Option<String> = None;
+        #[derive(Default)]
+        struct CapAcc<'a> {
+            best_verified: Option<(&'a SignedEvidenceRecord, EvidenceLevel)>,
+            best_insufficient: Option<EvidenceLevel>,
+            last_rejection: Option<String>,
+        }
 
-            for rec in self.records.values() {
-                if rec.capability_id != cap || &rec.applicability != target {
-                    continue;
-                }
-                match self.verify_record(rec) {
-                    Ok(()) => {
-                        if rec.evidence_level >= min_level {
-                            let replace = best_verified.is_none_or(|(prev, lvl)| {
-                                rec.evidence_level > lvl
-                                    || (rec.evidence_level == lvl
-                                        && rec.registry_epoch > prev.registry_epoch)
-                            });
-                            if replace {
-                                best_verified = Some((rec, rec.evidence_level));
-                            }
-                        } else {
-                            best_insufficient = Some(
-                                best_insufficient
-                                    .map_or(rec.evidence_level, |p| p.max(rec.evidence_level)),
-                            );
+        let mut accs: BTreeMap<&str, CapAcc<'_>> = BTreeMap::new();
+        for &cap in required_capabilities {
+            accs.entry(cap).or_default();
+        }
+
+        let mut report = BTreeMap::new();
+        if accs.is_empty() {
+            return report;
+        }
+
+        let mut fingerprint_cache: BTreeMap<&str, bool> = BTreeMap::new();
+
+        for rec in self.records.values() {
+            if &rec.applicability != target {
+                continue;
+            }
+            let Some(acc) = accs.get_mut(rec.capability_id.as_str()) else {
+                continue;
+            };
+            let verify_res = Self::verify_record_core(
+                &self.keys,
+                &self.key_secrets,
+                rec,
+                self.registry_epoch,
+                |key_rec, secret| {
+                    let ok = *fingerprint_cache
+                        .entry(rec.signer_key_id.as_str())
+                        .or_insert_with(|| {
+                            let secret_fingerprint = sha256_hex(secret.as_slice());
+                            ct_eq(
+                                secret_fingerprint.as_bytes(),
+                                key_rec.key_fingerprint_sha256.as_bytes(),
+                            )
+                        });
+                    if !ok {
+                        return Err(RegistryError::InvalidField {
+                            field: "key_fingerprint_sha256".to_string(),
+                            reason: format!(
+                                "secret material fingerprint mismatch for key `{}`",
+                                key_rec.key_id
+                            ),
+                        });
+                    }
+                    Ok(())
+                },
+            );
+            match verify_res {
+                Ok(()) => {
+                    if rec.evidence_level >= min_level {
+                        let replace = acc.best_verified.is_none_or(|(prev, lvl)| {
+                            rec.evidence_level > lvl
+                                || (rec.evidence_level == lvl
+                                    && rec.registry_epoch > prev.registry_epoch)
+                        });
+                        if replace {
+                            acc.best_verified = Some((rec, rec.evidence_level));
                         }
+                    } else {
+                        acc.best_insufficient = Some(
+                            acc.best_insufficient
+                                .map_or(rec.evidence_level, |p| p.max(rec.evidence_level)),
+                        );
                     }
-                    Err(err) => {
-                        last_rejection = Some(err.to_string());
-                    }
+                }
+                Err(err) => {
+                    acc.last_rejection = Some(err.to_string());
                 }
             }
+        }
 
-            let verdict = if let Some((rec, level)) = best_verified {
+        for (cap, acc) in accs {
+            let verdict = if let Some((rec, level)) = acc.best_verified {
                 CapabilityEvidenceVerdict::Verified {
                     record_id: rec.record_id.clone(),
                     level,
                     registry_epoch: rec.registry_epoch,
                 }
-            } else if let Some(found) = best_insufficient {
+            } else if let Some(found) = acc.best_insufficient {
                 CapabilityEvidenceVerdict::InsufficientLevel {
                     found,
                     required: min_level,
                 }
-            } else if let Some(reason) = last_rejection {
+            } else if let Some(reason) = acc.last_rejection {
                 CapabilityEvidenceVerdict::Rejected { reason }
             } else {
                 CapabilityEvidenceVerdict::Missing

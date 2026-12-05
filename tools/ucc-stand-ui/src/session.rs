@@ -161,8 +161,8 @@ impl StandSession {
         let digest = snapshot.digest_sha256_hex();
         let awake_ns = snapshot.scheduler_state.clock.awake.as_nanos();
         let boot_ns = snapshot.scheduler_state.clock.boot.boot_ns;
-        let fault_state = runtime.faults.snapshot_state();
-        let pending_fault_rules: Vec<FaultRule> = fault_state
+        let pending_fault_rules: Vec<FaultRule> = snapshot
+            .fault_state
             .rules
             .values()
             .filter(|r| r.remaining_triggers != Some(0))
@@ -244,10 +244,15 @@ impl StandSession {
 
     /// Builds deterministic profile transaction steps covering all active (pending) fault rules
     /// so `FaultEngine::check_fault()` is exercised deterministically during `step_forward`.
-    fn build_pending_fault_tx_steps(runtime: &SimRuntime) -> Vec<ProfileTxStep> {
-        let fault_state = runtime.faults.snapshot_state();
+    fn build_pending_fault_tx_steps(
+        runtime: &SimRuntime,
+        pending_rules: &[FaultRule],
+    ) -> Vec<ProfileTxStep> {
+        if pending_rules.is_empty() {
+            return Vec::new();
+        }
         let mut target_keys: BTreeSet<ResourceKey> = BTreeSet::new();
-        for rule in fault_state.rules.values() {
+        for rule in pending_rules {
             if rule.remaining_triggers == Some(0) {
                 continue;
             }
@@ -313,42 +318,29 @@ impl StandSession {
     /// Advances the active branch by one deterministic step (if cursor is at tail, simulates a new
     /// step; if cursor is rewound, replays the next recorded frame).
     pub fn step_forward(&mut self) -> Result<&TimelineFrame, StandUiError> {
-        let (is_replay, next_idx, replay_snap, current_len) = {
-            let branch = self
-                .branches
-                .get(&self.active_branch)
-                .expect("active branch must exist");
-            if branch.cursor + 1 < branch.frames.len() {
-                let idx = branch.cursor + 1;
-                (
-                    true,
-                    idx,
-                    Some(branch.frames[idx].snapshot.clone()),
-                    branch.frames.len(),
-                )
-            } else {
-                (false, branch.frames.len(), None, branch.frames.len())
-            }
-        };
+        let branch = self
+            .branches
+            .get_mut(&self.active_branch)
+            .expect("active branch must exist");
 
-        if is_replay {
-            let snap = replay_snap.expect("replay snapshot must exist");
-            let restored = SimRuntime::try_restore(&snap).map_err(StandUiError::RestoreFailed)?;
+        if branch.cursor + 1 < branch.frames.len() {
+            let next_idx = branch.cursor + 1;
+            let restored = SimRuntime::try_restore(&branch.frames[next_idx].snapshot)
+                .map_err(StandUiError::RestoreFailed)?;
             self.runtime = restored;
-            let branch = self
-                .branches
-                .get_mut(&self.active_branch)
-                .expect("active branch must exist");
             branch.cursor = next_idx;
             return Ok(branch.frames[next_idx].as_ref());
         }
 
+        let current_len = branch.frames.len();
         if current_len >= self.max_frames_per_branch {
             return Err(StandUiError::FrameLimitExceeded {
                 branch: self.active_branch.clone(),
                 max_frames: self.max_frames_per_branch,
             });
         }
+        let next_idx = current_len;
+        let cur_cursor = branch.cursor;
 
         let start_awake_ns = self.runtime.clock.awake_now().as_nanos();
         let target_awake_ns = start_awake_ns
@@ -359,62 +351,70 @@ impl StandSession {
             .checked_add(self.step_dt_ns)
             .ok_or(StandUiError::ClockOverflow)?;
 
-        let mut next_runtime = self.runtime.clone();
+        let pending_rules = &branch.frames[cur_cursor].pending_fault_rules;
+        let tx_deadline = if !pending_rules.is_empty() {
+            let tx_deadline_ns = target_awake_ns
+                .checked_add(self.step_dt_ns)
+                .ok_or(StandUiError::ClockOverflow)?;
+            Some(OpDeadline::Awake(AwakeInstant(tx_deadline_ns)))
+        } else {
+            None
+        };
 
-        // Advance coupled 2-node + shared-heatsink plant directly inside SimRuntime so
-        // ports.hardware.cpu_temp_c, oracle.observed_max_temp_c, and WorldSnapshot stay synced.
-        next_runtime
-            .step_adversarial_plant(start_boot_ns, target_boot_ns, &[])
-            .map_err(|verdict| StandUiError::SimulationFailed(format!("{verdict:?}")))?;
+        let step_result: Result<(), StandUiError> = (|| {
+            // Advance coupled 2-node + shared-heatsink plant directly inside SimRuntime so
+            // ports.hardware.cpu_temp_c, oracle.observed_max_temp_c, and WorldSnapshot stay synced.
+            self.runtime
+                .step_adversarial_plant(start_boot_ns, target_boot_ns, &[])
+                .map_err(|verdict| StandUiError::SimulationFailed(format!("{verdict:?}")))?;
 
-        next_runtime
-            .schedule(
-                target_awake_ns,
-                SimPhase::SensorSample,
-                0,
-                2,
-                SimEventPayload::SensorSample,
-            )
-            .map_err(|err| StandUiError::SimulationFailed(format!("schedule failed: {err}")))?;
-        next_runtime
-            .schedule(
-                target_awake_ns,
-                SimPhase::OracleAudit,
-                0,
-                3,
-                SimEventPayload::OracleAudit,
-            )
-            .map_err(|err| StandUiError::SimulationFailed(format!("schedule failed: {err}")))?;
+            self.runtime
+                .schedule(
+                    target_awake_ns,
+                    SimPhase::SensorSample,
+                    0,
+                    2,
+                    SimEventPayload::SensorSample,
+                )
+                .map_err(|err| StandUiError::SimulationFailed(format!("schedule failed: {err}")))?;
+            self.runtime
+                .schedule(
+                    target_awake_ns,
+                    SimPhase::OracleAudit,
+                    0,
+                    3,
+                    SimEventPayload::OracleAudit,
+                )
+                .map_err(|err| StandUiError::SimulationFailed(format!("schedule failed: {err}")))?;
 
-        let verdict = next_runtime.run_until(target_awake_ns);
-        if matches!(
-            verdict,
-            Verdict::InfrastructureError { .. } | Verdict::Inconclusive { .. }
-        ) {
-            return Err(StandUiError::SimulationFailed(format!(
-                "runtime failed: {verdict:?}"
-            )));
+            let verdict = self.runtime.run_until(target_awake_ns);
+            if matches!(
+                verdict,
+                Verdict::InfrastructureError { .. } | Verdict::Inconclusive { .. }
+            ) {
+                return Err(StandUiError::SimulationFailed(format!(
+                    "runtime failed: {verdict:?}"
+                )));
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = step_result {
+            self.runtime = SimRuntime::try_restore(&branch.frames[cur_cursor].snapshot)
+                .map_err(StandUiError::RestoreFailed)?;
+            return Err(err);
         }
 
         // Dispatch each pending-fault target resource in its own single-step transaction so an
         // indefinite fault (`max_fires: None`) on an earlier resource never starves later ones.
-        let tx_steps = Self::build_pending_fault_tx_steps(&next_runtime);
-        if !tx_steps.is_empty() {
-            let tx_deadline_ns = target_awake_ns
-                .checked_add(self.step_dt_ns)
-                .ok_or(StandUiError::ClockOverflow)?;
-            let tx_deadline = OpDeadline::Awake(AwakeInstant(tx_deadline_ns));
+        if let Some(tx_deadline) = tx_deadline {
+            let tx_steps = Self::build_pending_fault_tx_steps(&self.runtime, pending_rules);
             for step in tx_steps {
-                let _ = next_runtime.execute_profile_tx(&[step], tx_deadline);
+                let _ = self.runtime.execute_profile_tx(&[step], tx_deadline);
             }
         }
 
-        let frame = Self::capture_frame(next_idx, &next_runtime);
-        self.runtime = next_runtime;
-        let branch = self
-            .branches
-            .get_mut(&self.active_branch)
-            .expect("active branch must exist");
+        let frame = Self::capture_frame(next_idx, &self.runtime);
         branch.frames.push(frame);
         branch.cursor = next_idx;
         Ok(branch.frames[next_idx].as_ref())
@@ -430,25 +430,19 @@ impl StandSession {
 
     /// Seeks to any recorded `step` index on the active branch, restoring bit-exact `WorldSnapshot`.
     pub fn seek_to_step(&mut self, step: usize) -> Result<&TimelineFrame, StandUiError> {
-        let snap = {
-            let branch = self
-                .branches
-                .get(&self.active_branch)
-                .expect("active branch must exist");
-            if step >= branch.frames.len() {
-                return Err(StandUiError::StepOutOfRange {
-                    step,
-                    max_step: branch.frames.len().saturating_sub(1),
-                });
-            }
-            branch.frames[step].snapshot.clone()
-        };
-        let restored = SimRuntime::try_restore(&snap).map_err(StandUiError::RestoreFailed)?;
-        self.runtime = restored;
         let branch = self
             .branches
             .get_mut(&self.active_branch)
             .expect("active branch must exist");
+        if step >= branch.frames.len() {
+            return Err(StandUiError::StepOutOfRange {
+                step,
+                max_step: branch.frames.len().saturating_sub(1),
+            });
+        }
+        let restored = SimRuntime::try_restore(&branch.frames[step].snapshot)
+            .map_err(StandUiError::RestoreFailed)?;
+        self.runtime = restored;
         branch.cursor = step;
         Ok(branch.frames[step].as_ref())
     }
@@ -493,26 +487,24 @@ impl StandSession {
 
     /// Switches atomically to an existing branch and restores its cursor snapshot bit-exactly.
     pub fn switch_branch(&mut self, name: &str) -> Result<&TimelineFrame, StandUiError> {
-        let (target_cursor, target_snap) = {
-            let target_branch = self
-                .branches
-                .get(name)
-                .ok_or_else(|| StandUiError::UnknownBranch(name.to_string()))?;
-            let cursor = target_branch.cursor;
-            let frame = target_branch
+        let target_branch = self
+            .branches
+            .get(name)
+            .ok_or_else(|| StandUiError::UnknownBranch(name.to_string()))?;
+        let target_cursor = target_branch.cursor;
+        let frame =
+            target_branch
                 .frames
-                .get(cursor)
+                .get(target_cursor)
                 .ok_or(StandUiError::StepOutOfRange {
-                    step: cursor,
+                    step: target_cursor,
                     max_step: target_branch.frames.len().saturating_sub(1),
                 })?;
-            (cursor, frame.snapshot.clone())
-        };
         let restored =
-            SimRuntime::try_restore(&target_snap).map_err(StandUiError::RestoreFailed)?;
+            SimRuntime::try_restore(&frame.snapshot).map_err(StandUiError::RestoreFailed)?;
         self.runtime = restored;
         self.active_branch = name.to_string();
-        Ok(self.branches[&self.active_branch].frames[target_cursor].as_ref())
+        Ok(frame.as_ref())
     }
 
     /// Injects a causal fault rule into the live runtime, truncating any rewound future frames
@@ -573,19 +565,21 @@ impl StandSession {
     /// Clears all pending fault rules from the live runtime, truncating rewound future frames
     /// and re-capturing the current cursor frame only when at least one rule was removed.
     pub fn clear_faults(&mut self) {
-        let rule_ids: Vec<u64> = self
-            .runtime
-            .faults
-            .snapshot_state()
-            .rules
-            .iter()
-            .filter(|(_, rule)| rule.remaining_triggers != Some(0))
-            .map(|(id, _)| *id)
-            .collect();
-        if !rule_ids.is_empty() {
-            for id in rule_ids {
-                self.runtime.faults.remove_rule(id);
+        let mut removed_any = false;
+        {
+            let branch = self
+                .branches
+                .get(&self.active_branch)
+                .expect("active branch must exist");
+            let frame = &branch.frames[branch.cursor];
+            for rule in &frame.pending_fault_rules {
+                if rule.remaining_triggers != Some(0) {
+                    self.runtime.faults.remove_rule(rule.rule_id);
+                    removed_any = true;
+                }
             }
+        }
+        if removed_any {
             self.commit_live_mutation_to_cursor();
         }
     }

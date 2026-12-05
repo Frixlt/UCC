@@ -15,6 +15,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 import zlib
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -59,28 +60,53 @@ def _copy_minimal_repo_fixture(dst_root: Path) -> None:
 
 
 class ArchDocsConsistencyTests(unittest.TestCase):
-    def _load_live_toml(self) -> dict:
-        return tomllib.loads(
+    _LIVE_TOML: dict
+    _LIVE_CONTRACTS: set[str]
+    _LIVE_GATES: set[str]
+    _live_leak_guard_errors: list[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._LIVE_TOML = tomllib.loads(
             (REPO_ROOT / check_arch_docs.TRACEABILITY_REL).read_text(encoding="utf-8")
         )
-
-    def _valid_contracts_and_gates(self) -> tuple[set[str], set[str]]:
-        contracts = check_arch_docs.parse_contract_ids(
+        cls._LIVE_CONTRACTS = check_arch_docs.parse_contract_ids(
             (REPO_ROOT / check_arch_docs.CONTRACTS_REL).read_text(encoding="utf-8")
         )
-        gates = check_arch_docs.parse_roadmap_gates(
+        cls._LIVE_GATES = check_arch_docs.parse_roadmap_gates(
             (REPO_ROOT / check_arch_docs.ROADMAP_REL).read_text(encoding="utf-8")
         )
-        return contracts, gates
+        cls._live_leak_guard_errors = check_arch_docs.check_firmware_leak_guard(REPO_ROOT)
+
+    def _load_live_toml(self) -> dict:
+        return copy.deepcopy(self._LIVE_TOML)
+
+    def _valid_contracts_and_gates(self) -> tuple[set[str], set[str]]:
+        return set(self._LIVE_CONTRACTS), set(self._LIVE_GATES)
+
+    @contextlib.contextmanager
+    def _cached_live_leak_guard(self):
+        real_fn = check_arch_docs.check_firmware_leak_guard
+
+        def _wrapper(repo_root: Path, tracked_files: list[str] | None = None) -> list[str]:
+            if tracked_files is None and Path(repo_root).resolve() == REPO_ROOT:
+                return list(self._live_leak_guard_errors)
+            return real_fn(repo_root, tracked_files=tracked_files)
+
+        with mock.patch.object(check_arch_docs, "check_firmware_leak_guard", side_effect=_wrapper):
+            yield
 
     def test_live_repo_passes_k1_design_check(self) -> None:
-        errors = check_arch_docs.check_repo_consistency(REPO_ROOT, mode="design")
+        with self._cached_live_leak_guard():
+            errors = check_arch_docs.check_repo_consistency(REPO_ROOT, mode="design")
         self.assertEqual(errors, [], f"Unexpected K-1 design errors: {errors}")
 
     def test_live_repo_release_gate_is_blocked_until_evidence_verified(self) -> None:
-        errors = check_arch_docs.check_repo_consistency(
-            REPO_ROOT, mode="release-gate", target_release="1.2.0"
-        )
+        with self._cached_live_leak_guard():
+            errors = check_arch_docs.check_repo_consistency(
+                REPO_ROOT, mode="release-gate", target_release="1.2.0"
+            )
         self.assertTrue(errors, "Live repo must be BLOCKED on release-gate before evidence is verified.")
         self.assertTrue(any("BLOCKED [1.2.0]" in e for e in errors), errors[:5])
 
@@ -206,7 +232,7 @@ BLOCKED
 
     def test_negative_deleting_mandatory_requirement_is_blocked(self) -> None:
         contracts, gates = self._valid_contracts_and_gates()
-        data = copy.deepcopy(self._load_live_toml())
+        data = self._load_live_toml()
         data["requirement"] = [r for r in data["requirement"] if r["id"] != "STAND.TIER2"]
         errors = check_arch_docs.check_traceability_graph(data, contracts, gates)
         self.assertTrue(
@@ -216,7 +242,7 @@ BLOCKED
 
     def test_negative_substituting_gate_id_is_blocked(self) -> None:
         contracts, gates = self._valid_contracts_and_gates()
-        data = copy.deepcopy(self._load_live_toml())
+        data = self._load_live_toml()
         data["requirement"][0]["gate"] = "G-FAKE-GATE"
         errors = check_arch_docs.check_traceability_graph(data, contracts, gates)
         self.assertTrue(
@@ -226,7 +252,7 @@ BLOCKED
 
     def test_traceability_validates_status_enums_and_acceptance_tests_in_design_mode(self) -> None:
         contracts, gates = self._valid_contracts_and_gates()
-        data = copy.deepcopy(self._load_live_toml())
+        data = self._load_live_toml()
         data["requirement"][0]["status"] = "shipped_maybe"
         data["requirement"][1]["evidence_status"] = "trust_me"
         data["requirement"][2]["acceptance_tests"] = ["valid", "   "]
@@ -241,7 +267,7 @@ BLOCKED
 
     def test_negative_cycle_and_cross_release_dependency_are_blocked(self) -> None:
         contracts, gates = self._valid_contracts_and_gates()
-        data = copy.deepcopy(self._load_live_toml())
+        data = self._load_live_toml()
         by_id = {r["id"]: r for r in data["requirement"]}
         # Inject cross-release dependency: 1.2.0 -> 2.0.0
         by_id["M16.CORE"]["dependencies"] = ["V2.GUI.RUST"]
@@ -253,7 +279,7 @@ BLOCKED
         self.assertTrue(any("dependency cycle" in e for e in errors), errors)
 
     def test_negative_fake_or_doc_only_evidence_is_blocked_in_release_gate(self) -> None:
-        data = copy.deepcopy(self._load_live_toml())
+        data = self._load_live_toml()
         fake_sha = "4" * 40
         for req in data["requirement"]:
             if req["release"] == "1.2.0":
@@ -272,7 +298,7 @@ BLOCKED
         self.assertTrue(any("lacks a verifiable 40-char commit SHA" in e for e in errors), errors[:5])
 
     def test_release_gate_passes_only_with_verified_sha_evidence(self) -> None:
-        data = copy.deepcopy(self._load_live_toml())
+        data = self._load_live_toml()
         good_sha = "a" * 40
         for req in data["requirement"]:
             if req["release"] == "1.2.0":
@@ -287,7 +313,7 @@ BLOCKED
     def test_v2_thermal_pid_requirement_is_locked_and_enforced(self) -> None:
         self.assertIn("V2.THERMAL.PID", check_arch_docs.APPROVED_REQUIREMENT_IDS)
         contracts, gates = self._valid_contracts_and_gates()
-        data = copy.deepcopy(self._load_live_toml())
+        data = self._load_live_toml()
         by_id = {r["id"]: r for r in data["requirement"]}
         self.assertIn("V2.THERMAL.PID", by_id)
         req = by_id["V2.THERMAL.PID"]
@@ -315,7 +341,7 @@ BLOCKED
         subprocess.run(["git", "-C", str(root), "add", "."], check=True)
 
     def test_leak_guard_live_repo_passes(self) -> None:
-        errors = check_arch_docs.check_firmware_leak_guard(REPO_ROOT)
+        errors = list(self._live_leak_guard_errors)
         self.assertEqual(errors, [], f"Unexpected Leak-Guard (B5) errors in live repo: {errors}")
 
     def test_leak_guard_positive_clean_repo_and_cleanroom_stubs(self) -> None:
@@ -779,7 +805,7 @@ BLOCKED
             f"README.md@commit:{sha}",
             f"[README.md](commit:{sha})",
         ):
-            data = copy.deepcopy(self._load_live_toml())
+            data = self._load_live_toml()
             for req in data["requirement"]:
                 if req["release"] == "1.2.0":
                     req["status"] = "verified"

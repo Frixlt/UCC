@@ -544,29 +544,25 @@ fn t_pkg_09_gui_ldd_invariant_script_and_ci_wiring() {
 
     #[cfg(unix)]
     {
-        use std::process::Command;
-        let ok = Command::new("bash")
-            .arg(&script_path)
-            .env(
-                "UCC_LDD_OUTPUT",
-                "\tlibQt6Widgets.so.6 => /usr/lib/libQt6Widgets.so.6\n\tlibc.so.6 => /usr/lib/libc.so.6\n",
-            )
-            .output()
-            .expect("run check_gui_ldd.sh clean");
-        assert!(ok.status.success(), "clean ldd output must exit 0");
+        use std::process::{Command, Stdio};
 
-        let empty = Command::new("bash")
-            .arg(&script_path)
-            .env("UCC_LDD_OUTPUT", "   \n\t  ")
-            .output()
-            .expect("run check_gui_ldd.sh empty");
-        assert_eq!(
-            empty.status.code(),
-            Some(1),
-            "whitespace-only ldd output must exit 1"
+        let spawn_case = |ldd_output: &str, label: &str| {
+            Command::new("bash")
+                .arg(&script_path)
+                .env("UCC_LDD_OUTPUT", ldd_output)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap_or_else(|e| panic!("run check_gui_ldd.sh {label}: {e}"))
+        };
+
+        let mut ok_child = spawn_case(
+            "\tlibQt6Widgets.so.6 => /usr/lib/libQt6Widgets.so.6\n\tlibc.so.6 => /usr/lib/libc.so.6\n",
+            "clean",
         );
+        let mut empty_child = spawn_case("   \n\t  ", "empty");
 
-        for bad_line in [
+        let bad_children: Vec<_> = [
             "\tlibfoo.so.1 => not found",
             "\tlibKF6WidgetsAddons.so.6 => /usr/lib/libKF6WidgetsAddons.so.6",
             "\tlibQt6Qml.so.6 => /usr/lib/libQt6Qml.so.6",
@@ -574,17 +570,32 @@ fn t_pkg_09_gui_ldd_invariant_script_and_ci_wiring() {
             "\tlibQt6Bluetooth.so.6 => /usr/lib/libQt6Bluetooth.so.6",
             "\tlibucc-dbus.so => /usr/lib/libucc-dbus.so",
             "\tlibucc-dbus-preview.so => /usr/lib/libucc-dbus-preview.so",
-        ] {
-            let bad = Command::new("bash")
-                .arg(&script_path)
-                .env(
-                    "UCC_LDD_OUTPUT",
-                    format!("\tlibc.so.6 => /usr/lib/libc.so.6\n{bad_line}\n"),
-                )
-                .output()
-                .expect("run check_gui_ldd.sh bad");
+        ]
+        .into_iter()
+        .map(|bad_line| {
+            let ldd_output = format!("\tlibc.so.6 => /usr/lib/libc.so.6\n{bad_line}\n");
+            (bad_line, spawn_case(&ldd_output, "bad"))
+        })
+        .collect();
+
+        let ok_status = ok_child.wait().expect("wait check_gui_ldd.sh clean");
+        let empty_status = empty_child.wait().expect("wait check_gui_ldd.sh empty");
+        let bad_statuses: Vec<_> = bad_children
+            .into_iter()
+            .map(|(bad_line, mut child)| {
+                (bad_line, child.wait().expect("wait check_gui_ldd.sh bad"))
+            })
+            .collect();
+
+        assert!(ok_status.success(), "clean ldd output must exit 0");
+        assert_eq!(
+            empty_status.code(),
+            Some(1),
+            "whitespace-only ldd output must exit 1"
+        );
+        for (bad_line, status) in bad_statuses {
             assert_eq!(
-                bad.status.code(),
+                status.code(),
                 Some(1),
                 "forbidden ldd line must exit 1: {bad_line}"
             );

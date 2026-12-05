@@ -11,7 +11,9 @@
 //! 5. `REQUIREMENTS_TRACEABILITY_PRESENT`: `docs/architecture/REQUIREMENTS_TRACEABILITY.toml` has `>= 47` valid
 //!    `release = "1.2.0"` requirements with unique non-empty `id`, `component`, `acceptance_tests`, and `evidence`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -48,6 +50,27 @@ pub struct Phase3CheckReport {
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     collect_all_rs_files(dir, None, out)
+}
+
+fn collect_tools_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            if path.file_name() == Some(OsStr::new("target")) {
+                continue;
+            }
+            collect_tools_rs_files(&path, out)?;
+        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 /// Counts non-test, non-empty, non-comment lines of Rust code by reusing
@@ -688,7 +711,9 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
             Ok(content) => {
                 let cleaned = preprocess_rust_source(&content, true, true);
                 collect_type_and_use_aliases(&cleaned, &mut aliases);
-                cleaned_files.push((rel, cleaned));
+                if cleaned.contains("UccdFacade") {
+                    cleaned_files.push((rel, cleaned));
+                }
             }
             Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
         }
@@ -715,25 +740,6 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
         items_checked: checked,
         violations,
     }
-}
-
-fn has_ident_token(cleaned: &str, target: &str) -> bool {
-    let bytes = cleaned.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        if is_ident_start(bytes[i]) {
-            if let Some((ident, end)) = read_ident(bytes, i) {
-                if ident == target {
-                    return true;
-                }
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    false
 }
 
 /// Checks whether preprocessed (comment/string/`#[cfg(test)]`-stripped) Rust source
@@ -808,67 +814,101 @@ fn contains_lint_item(args: &str, target: &str) -> bool {
     false
 }
 
-/// Checks whether preprocessed Rust source contains `allow(...)`, `expect(...)`, or `warn(...)`
-/// overriding `clippy::disallowed_types`, or `allow(...)`/`expect(...)` suppressing it via
-/// `clippy::style`, `clippy::all`, or `warnings`.
-fn has_allow_disallowed_types(cleaned: &str) -> bool {
-    let compact: String = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
-    let bytes = compact.as_bytes();
-    for (needle, targets) in [
-        (
-            "allow(",
-            &[
-                "clippy::disallowed_types",
-                "clippy::style",
-                "clippy::all",
-                "warnings",
-            ][..],
-        ),
-        (
-            "expect(",
-            &[
-                "clippy::disallowed_types",
-                "clippy::style",
-                "clippy::all",
-                "warnings",
-            ][..],
-        ),
-        ("warn(", &["clippy::disallowed_types"][..]),
-    ] {
-        let mut offset = 0usize;
-        while let Some(rel) = compact[offset..].find(needle) {
-            let idx = offset + rel;
-            let prev_ok =
-                idx == 0 || (!is_ident_continue(bytes[idx - 1]) && bytes[idx - 1] != b'.');
-            let after_start = idx + needle.len();
-            if !prev_ok {
-                offset = after_start;
-                continue;
-            }
-            let after = &compact[after_start..];
-            let mut depth = 1usize;
-            let mut end = after.len();
-            for (pos, ch) in after.char_indices() {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = pos;
-                            break;
+/// Single-pass zero-full-file-allocation scan over preprocessed Rust source returning
+/// `(has_hash_collection, has_allow_disallowed_types)`:
+/// - `has_hash_collection`: whether `HashMap` or `HashSet` identifier token appears.
+/// - `has_allow_disallowed_types`: whether `allow(...)`, `expect(...)`, or `warn(...)`
+///   overrides `clippy::disallowed_types`, or `allow(...)`/`expect(...)` suppresses it via
+///   `clippy::style`, `clippy::all`, or `warnings`.
+fn scan_tools_hygiene_tokens(cleaned: &str) -> (bool, bool) {
+    const ALLOW_OR_EXPECT_TARGETS: &[&str] = &[
+        "clippy::disallowed_types",
+        "clippy::style",
+        "clippy::all",
+        "warnings",
+    ];
+    const WARN_TARGETS: &[&str] = &["clippy::disallowed_types"];
+
+    let bytes = cleaned.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut has_hash_collection = false;
+    let mut has_allow_override = false;
+
+    while i < len {
+        if is_ident_start(bytes[i]) {
+            let start = i;
+            if let Some((ident, end)) = read_ident(bytes, start) {
+                match ident {
+                    "HashMap" | "HashSet" => {
+                        has_hash_collection = true;
+                    }
+                    "allow" | "expect" | "warn" if !has_allow_override => {
+                        let mut prev = start;
+                        while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+                            prev -= 1;
+                        }
+                        let prev_ok = prev == 0
+                            || (!is_ident_continue(bytes[prev - 1]) && bytes[prev - 1] != b'.');
+                        if prev_ok {
+                            let p_open = skip_ws(bytes, end);
+                            if p_open < len && bytes[p_open] == b'(' {
+                                let mut depth = 1usize;
+                                let mut k = p_open + 1;
+                                let mut close = len;
+                                while k < len {
+                                    match bytes[k] {
+                                        b'(' => depth += 1,
+                                        b')' => {
+                                            depth -= 1;
+                                            if depth == 0 {
+                                                close = k;
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    k += 1;
+                                }
+                                let args_raw = &cleaned[p_open + 1..close];
+                                let args: Cow<'_, str> = if args_raw
+                                    .bytes()
+                                    .any(|b| b.is_ascii_whitespace())
+                                {
+                                    Cow::Owned(
+                                        args_raw.chars().filter(|c| !c.is_whitespace()).collect(),
+                                    )
+                                } else {
+                                    Cow::Borrowed(args_raw)
+                                };
+                                let targets = if ident == "warn" {
+                                    WARN_TARGETS
+                                } else {
+                                    ALLOW_OR_EXPECT_TARGETS
+                                };
+                                if targets.iter().any(|t| contains_lint_item(&args, t)) {
+                                    has_allow_override = true;
+                                }
+                            }
                         }
                     }
                     _ => {}
                 }
+                if has_hash_collection && has_allow_override {
+                    break;
+                }
+                i = end;
+                continue;
             }
-            let args = &after[..end];
-            if targets.iter().any(|t| contains_lint_item(args, t)) {
-                return true;
-            }
-            offset = after_start + end;
         }
+        i += 1;
     }
-    false
+    (has_hash_collection, has_allow_override)
+}
+
+#[cfg(test)]
+fn has_allow_disallowed_types(cleaned: &str) -> bool {
+    scan_tools_hygiene_tokens(cleaned).1
 }
 
 /// Combines multi-line TOML array statements returned by `decode_toml_statements`.
@@ -1176,9 +1216,9 @@ fn check_tools_clippy_toml(tools_dir: &Path, violations: &mut Vec<String>) {
     }
 }
 
-fn crate_inherits_workspace_lints(manifest_content: &str) -> bool {
+fn crate_inherits_workspace_lints(stmts: &[(usize, String)]) -> bool {
     let mut section = String::new();
-    for (_, stmt) in decode_toml_statements(manifest_content) {
+    for (_, stmt) in stmts {
         if stmt.starts_with('[') && stmt.ends_with(']') {
             section = stmt
                 .trim_start_matches('[')
@@ -1198,7 +1238,11 @@ fn crate_inherits_workspace_lints(manifest_content: &str) -> bool {
     false
 }
 
-fn collect_crate_root_targets(cdir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_crate_root_targets_with_statements(
+    cdir: &Path,
+    manifest_stmts: Option<&[(usize, String)]>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     for rel in ["src/lib.rs", "src/main.rs", "build.rs"] {
         let candidate = cdir.join(rel);
         if candidate.is_file() {
@@ -1226,13 +1270,24 @@ fn collect_crate_root_targets(cdir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
         bins.sort();
         out.extend(bins);
     }
-    let manifest_path = cdir.join("Cargo.toml");
-    if manifest_path.is_file() {
-        let manifest = fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("read {} failed: {e}", manifest_path.display()))?;
+    let decoded_owned;
+    let stmts_opt = if let Some(stmts) = manifest_stmts {
+        Some(stmts)
+    } else {
+        let manifest_path = cdir.join("Cargo.toml");
+        if manifest_path.is_file() {
+            let manifest = fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("read {} failed: {e}", manifest_path.display()))?;
+            decoded_owned = decode_toml_statements(&manifest);
+            Some(decoded_owned.as_slice())
+        } else {
+            None
+        }
+    };
+    if let Some(stmts) = stmts_opt {
         let mut section = String::new();
         let mut explicit_targets = Vec::new();
-        for (_, stmt) in decode_toml_statements(&manifest) {
+        for (_, stmt) in stmts {
             if stmt.starts_with('[') && stmt.ends_with(']') {
                 section = stmt
                     .trim_start_matches('[')
@@ -1242,8 +1297,8 @@ fn collect_crate_root_targets(cdir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
                 continue;
             }
             let rel_target = match section.as_str() {
-                "lib" | "bin" => parse_toml_string_field(&stmt, "path"),
-                "package" => parse_toml_string_field(&stmt, "build"),
+                "lib" | "bin" => parse_toml_string_field(stmt, "path"),
+                "package" => parse_toml_string_field(stmt, "build"),
                 _ => None,
             };
             if let Some(rel) = rel_target {
@@ -1264,6 +1319,11 @@ fn collect_crate_root_targets(cdir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn collect_crate_root_targets(cdir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    collect_crate_root_targets_with_statements(cdir, None, out)
 }
 
 fn resolve_workspace_member_dirs(
@@ -1357,6 +1417,7 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
         violations.push("tools/: no workspace crates found".to_string());
     }
 
+    let mut root_targets: BTreeSet<PathBuf> = BTreeSet::new();
     for cdir in &crate_dirs {
         let manifest_path = cdir.join("Cargo.toml");
         let manifest_rel = manifest_path
@@ -1364,22 +1425,31 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
             .unwrap_or(&manifest_path)
             .to_string_lossy()
             .replace('\\', "/");
-        match fs::read_to_string(&manifest_path) {
+        let manifest_stmts = match fs::read_to_string(&manifest_path) {
             Ok(cargo_toml) => {
-                if !crate_inherits_workspace_lints(&cargo_toml) {
+                let stmts = decode_toml_statements(&cargo_toml);
+                if !crate_inherits_workspace_lints(&stmts) {
                     violations.push(format!(
                         "{manifest_rel}: missing `[lints]` `workspace = true`"
                     ));
                 }
+                Some(stmts)
             }
-            Err(err) => violations.push(format!("{manifest_rel}: failed reading file: {err}")),
-        }
+            Err(err) => {
+                violations.push(format!("{manifest_rel}: failed reading file: {err}"));
+                None
+            }
+        };
 
-        let mut root_targets = Vec::new();
-        if let Err(err) = collect_crate_root_targets(cdir, &mut root_targets) {
+        let mut crate_root_targets = Vec::new();
+        if let Err(err) = collect_crate_root_targets_with_statements(
+            cdir,
+            Some(manifest_stmts.as_deref().unwrap_or(&[])),
+            &mut crate_root_targets,
+        ) {
             violations.push(err);
         }
-        if root_targets.is_empty() {
+        if crate_root_targets.is_empty() {
             let cdir_rel = cdir
                 .strip_prefix(repo_root)
                 .unwrap_or(cdir)
@@ -1389,44 +1459,22 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
                 "{cdir_rel}: no crate root targets (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs`, `src/bin/*/main.rs`, `build.rs`) found"
             ));
         }
-        for target in root_targets {
-            let rel = target
-                .strip_prefix(repo_root)
-                .unwrap_or(&target)
-                .to_string_lossy()
-                .replace('\\', "/");
-            match fs::read_to_string(&target) {
-                Ok(content) => {
-                    let cleaned = preprocess_rust_source(&content, true, true);
-                    if !has_forbid_unsafe_code(&cleaned) {
-                        violations.push(format!(
-                            "{rel}: missing crate-level `#![forbid(unsafe_code)]`"
-                        ));
-                    }
-                }
-                Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
-            }
-        }
+        root_targets.extend(crate_root_targets);
     }
 
-    // Scan all `.rs` files in `tools/` (excluding `target/` directories) for SPDX headers,
-    // `HashMap`/`HashSet`, and `allow(clippy::disallowed_types)`.
+    // Scan all `.rs` files in `tools/` (early-pruning any `target/` directory) for SPDX headers,
+    // crate-level `#![forbid(unsafe_code)]` on root targets, `HashMap`/`HashSet`, and
+    // `allow(clippy::disallowed_types)`.
     let mut all_tools_rs = Vec::new();
-    let skip_target = tools_dir.join("target");
-    if let Err(err) = collect_all_rs_files(&tools_dir, Some(&skip_target), &mut all_tools_rs) {
+    if let Err(err) = collect_tools_rs_files(&tools_dir, &mut all_tools_rs) {
         violations.push(format!("tools/: {err}"));
     }
-    all_tools_rs.retain(|p| {
-        !p.strip_prefix(&tools_dir)
-            .unwrap_or(p)
-            .components()
-            .any(|c| c.as_os_str() == "target")
-    });
     all_tools_rs.sort();
     all_tools_rs.dedup();
 
     for file in all_tools_rs {
         checked += 1;
+        let is_root_target = root_targets.remove(&file);
         let rel = file
             .strip_prefix(repo_root)
             .unwrap_or(&file)
@@ -1441,14 +1489,39 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
                     ));
                 }
                 let cleaned = preprocess_rust_source(&content, false, true);
-                if has_ident_token(&cleaned, "HashMap") || has_ident_token(&cleaned, "HashSet") {
+                if is_root_target && !has_forbid_unsafe_code(&cleaned) {
+                    violations.push(format!(
+                        "{rel}: missing crate-level `#![forbid(unsafe_code)]`"
+                    ));
+                }
+                let (has_hash_collection, has_allow_override) = scan_tools_hygiene_tokens(&cleaned);
+                if has_hash_collection {
                     violations.push(format!(
                         "{rel}: forbidden non-deterministic `HashMap`/`HashSet` usage in tools workspace"
                     ));
                 }
-                if has_allow_disallowed_types(&cleaned) {
+                if has_allow_override {
                     violations.push(format!(
                         "{rel}: forbidden `allow`/`expect(clippy::disallowed_types)` override in tools workspace"
+                    ));
+                }
+            }
+            Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
+        }
+    }
+
+    for target in root_targets {
+        let rel = target
+            .strip_prefix(repo_root)
+            .unwrap_or(&target)
+            .to_string_lossy()
+            .replace('\\', "/");
+        match fs::read_to_string(&target) {
+            Ok(content) => {
+                let cleaned = preprocess_rust_source(&content, false, true);
+                if !has_forbid_unsafe_code(&cleaned) {
+                    violations.push(format!(
+                        "{rel}: missing crate-level `#![forbid(unsafe_code)]`"
                     ));
                 }
             }

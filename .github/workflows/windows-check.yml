@@ -74,8 +74,11 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
-          targets: x86_64-pc-windows-msvc
           components: clippy
+      - name: Verify native Windows MSVC host target
+        shell: bash
+        run: |
+          rustc -vV | grep -q 'host: x86_64-pc-windows-msvc'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: win-msvc-native
@@ -86,8 +89,8 @@ jobs:
       # via ucc-hardware) still has unconditional Unix modules in crates/ucc-hardware/src/lib.rs.
       - name: Clippy on Windows MSVC
         shell: bash
-        run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
+        run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --all-targets --locked -- -D warnings
       - name: Test portable crates on Windows MSVC
-        run: cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --target x86_64-pc-windows-msvc --locked --no-fail-fast
+        run: cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --locked --no-fail-fast
       - name: Check ucc-stand-ui on Windows MSVC
-        run: cargo check --manifest-path tools/Cargo.toml -p ucc-stand-ui --target x86_64-pc-windows-msvc --locked
+        run: cargo check --manifest-path tools/Cargo.toml -p ucc-stand-ui --locked

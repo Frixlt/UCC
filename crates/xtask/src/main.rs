@@ -7,7 +7,7 @@
 use clap_complete::Shell;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -71,8 +71,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     target.join("debug")
                 }
             });
-            install_runtime(&dest, &bins)?;
-            stage_dist_assets(&dest)?;
+            let precomputed = install_runtime_and_hash(&dest, &bins)?;
+            stage_dist_assets(&dest, Some(&precomputed))?;
             println!("Distribution assets staged in {}", dest.display());
         }
         "install-runtime" => {
@@ -322,8 +322,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let man_dir = dest.join("share/man/man1");
     fs::create_dir_all(&man_dir)?;
-    let mut man_file = fs::File::create(man_dir.join("ucc-cli.1"))?;
-    ucc_cli::cli::generate_manpage(&mut man_file)?;
+    let mut man_writer = io::BufWriter::new(fs::File::create(man_dir.join("ucc-cli.1"))?);
+    ucc_cli::cli::generate_manpage(&mut man_writer)?;
+    man_writer.flush()?;
 
     let man8_dir = dest.join("share/man/man8");
     fs::create_dir_all(&man8_dir)?;
@@ -338,14 +339,20 @@ fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut f = fs::File::create(&out_path)?;
-        ucc_cli::cli::generate_completions(shell, &mut f);
+        let mut writer = io::BufWriter::new(fs::File::create(&out_path)?);
+        ucc_cli::cli::generate_completions(shell, &mut writer);
+        writer.flush()?;
     }
 
     Ok(())
 }
 
-fn stage_dist_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
+type BinaryDigest = (String, u64, String);
+
+fn stage_dist_assets(
+    dest: &Path,
+    precomputed_hashes: Option<&[BinaryDigest]>,
+) -> Result<(), Box<dyn std::error::Error>> {
     stage_cli_assets(dest)?;
     let root = repo_root();
     for (src_rel, dst_rel) in [
@@ -387,12 +394,11 @@ fn stage_dist_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
         &sleep_alias,
     )?;
     maintenance::install_user_systemd_units(&root, dest).map_err(io::Error::other)?;
-    stage_release_metadata(&root, dest)?;
+    stage_release_metadata(&root, dest, precomputed_hashes)?;
     Ok(())
 }
 
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn push_json_escaped(out: &mut String, input: &str) {
     for ch in input.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -407,6 +413,11 @@ fn json_escape(input: &str) -> String {
             c => out.push(c),
         }
     }
+}
+
+fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    push_json_escaped(&mut out, input);
     out
 }
 
@@ -660,22 +671,22 @@ fn parse_capture_gallery_args(
     })
 }
 
-struct LockPkg {
-    name: String,
-    version: String,
-    source: Option<String>,
-    checksum: Option<String>,
+struct LockPkg<'a> {
+    name: &'a str,
+    version: &'a str,
+    source: Option<&'a str>,
+    checksum: Option<&'a str>,
 }
 
-fn parse_cargo_lock_packages(lock_content: &str) -> Vec<LockPkg> {
-    let mut pkgs = Vec::new();
-    let mut current: Option<LockPkg> = None;
-    let extract_quoted = |line: &str, key: &str| -> Option<String> {
+fn parse_cargo_lock_packages(lock_content: &str) -> Vec<LockPkg<'_>> {
+    fn extract_quoted<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         line.strip_prefix(key)
             .and_then(|rest| rest.trim().strip_prefix('"'))
             .and_then(|rest| rest.strip_suffix('"'))
-            .map(ToString::to_string)
-    };
+    }
+
+    let mut pkgs = Vec::new();
+    let mut current: Option<LockPkg<'_>> = None;
     for raw in lock_content.lines() {
         let line = raw.trim();
         if line == "[[package]]" {
@@ -685,8 +696,8 @@ fn parse_cargo_lock_packages(lock_content: &str) -> Vec<LockPkg> {
                 }
             }
             current = Some(LockPkg {
-                name: String::new(),
-                version: String::new(),
+                name: "",
+                version: "",
                 source: None,
                 checksum: None,
             });
@@ -716,35 +727,38 @@ pub fn generate_sbom_json(
     root: &Path,
     app_version: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+
     let lock_raw = fs::read_to_string(root.join("Cargo.lock"))?;
     let pkgs = parse_cargo_lock_packages(&lock_raw);
-    let mut out = String::from("{\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.5\",\n  \"metadata\": {\n    \"component\": {\n      \"type\": \"application\",\n      \"name\": \"ucc-rusted\",\n      \"version\": \"");
-    out.push_str(&json_escape(app_version));
+    let mut out = String::with_capacity(lock_raw.len().saturating_mul(2));
+    out.push_str(
+        "{\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.5\",\n  \"metadata\": {\n    \"component\": {\n      \"type\": \"application\",\n      \"name\": \"ucc-rusted\",\n      \"version\": \"",
+    );
+    push_json_escaped(&mut out, app_version);
     out.push_str("\"\n    }\n  },\n  \"components\": [\n");
     for (idx, pkg) in pkgs.iter().enumerate() {
+        out.push_str("    {\"type\": \"library\", \"name\": \"");
+        push_json_escaped(&mut out, pkg.name);
+        out.push_str("\", \"version\": \"");
+        push_json_escaped(&mut out, pkg.version);
+        out.push_str("\", \"purl\": \"pkg:cargo/");
+        push_json_escaped(&mut out, pkg.name);
+        out.push('@');
+        push_json_escaped(&mut out, pkg.version);
+        out.push('"');
+        if let Some(source) = pkg.source {
+            out.push_str(", \"description\": \"");
+            push_json_escaped(&mut out, source);
+            out.push('"');
+        }
+        if let Some(checksum) = pkg.checksum {
+            out.push_str(", \"hashes\": [{\"alg\": \"SHA-256\", \"content\": \"");
+            push_json_escaped(&mut out, checksum);
+            out.push_str("\"}]");
+        }
         let comma = if idx + 1 < pkgs.len() { "," } else { "" };
-        let purl = format!("pkg:cargo/{}@{}", pkg.name, pkg.version);
-        let source_line = pkg
-            .source
-            .as_ref()
-            .map(|s| format!(", \"description\": \"{}\"", json_escape(s)))
-            .unwrap_or_default();
-        let hash_line = pkg
-            .checksum
-            .as_ref()
-            .map(|h| {
-                format!(
-                    ", \"hashes\": [{{\"alg\": \"SHA-256\", \"content\": \"{}\"}}]",
-                    json_escape(h)
-                )
-            })
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "    {{\"type\": \"library\", \"name\": \"{}\", \"version\": \"{}\", \"purl\": \"{}\"{source_line}{hash_line}}}{comma}\n",
-            json_escape(&pkg.name),
-            json_escape(&pkg.version),
-            json_escape(&purl),
-        ));
+        let _ = writeln!(out, "}}{comma}");
     }
     out.push_str("  ]\n}\n");
     Ok(out)
@@ -777,7 +791,11 @@ fn current_git_short_sha(root: &Path) -> String {
     "unknown".to_string()
 }
 
-fn stage_release_metadata(root: &Path, dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn stage_release_metadata(
+    root: &Path,
+    dest: &Path,
+    precomputed_hashes: Option<&[BinaryDigest]>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let cargo_raw = fs::read_to_string(root.join("Cargo.toml"))?;
     let version = parse_manifest_version(ManifestKind::CargoToml, &cargo_raw)?;
     let commit = current_git_short_sha(root);
@@ -789,37 +807,40 @@ fn stage_release_metadata(root: &Path, dest: &Path) -> Result<(), Box<dyn std::e
         json_escape(&version),
         json_escape(&commit)
     );
-    let hashed: Vec<io::Result<(String, u64, String)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = RUNTIME_BINARIES
-            .iter()
-            .map(|(name, subdir)| {
-                s.spawn(move || -> io::Result<(String, u64, String)> {
-                    let filename = bin_filename(name);
-                    let rel = format!("{subdir}/{filename}");
-                    let file = fs::File::open(dest.join(&rel))?;
-                    let (byte_len, digest) = sha256_reader(file)?;
-                    Ok((rel, byte_len, digest))
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err(io::Error::other("sha256 worker panicked")))
-            })
-            .collect()
-    });
-    for (idx, entry) in hashed.into_iter().enumerate() {
-        let (rel, byte_len, digest) = entry?;
-        let comma = if idx + 1 < RUNTIME_BINARIES.len() {
-            ","
-        } else {
-            ""
-        };
+    let computed;
+    let entries: &[BinaryDigest] = match precomputed_hashes {
+        Some(entries) => entries,
+        None => {
+            let hashed: Vec<io::Result<BinaryDigest>> = std::thread::scope(|s| {
+                let handles: Vec<_> = RUNTIME_BINARIES
+                    .iter()
+                    .map(|&(name, subdir)| {
+                        s.spawn(move || -> io::Result<BinaryDigest> {
+                            let filename = bin_filename(name);
+                            let rel = format!("{subdir}/{filename}");
+                            let file = fs::File::open(dest.join(&rel))?;
+                            let (byte_len, digest) = sha256_reader(file)?;
+                            Ok((rel, byte_len, digest))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err(io::Error::other("sha256 worker panicked")))
+                    })
+                    .collect()
+            });
+            computed = hashed.into_iter().collect::<io::Result<Vec<_>>>()?;
+            &computed
+        }
+    };
+    for (idx, (rel, byte_len, digest)) in entries.iter().enumerate() {
+        let comma = if idx + 1 < entries.len() { "," } else { "" };
         manifest.push_str(&format!(
             "    {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}}{comma}\n",
-            json_escape(&rel),
+            json_escape(rel),
             byte_len,
             digest
         ));
@@ -848,7 +869,22 @@ fn is_executable_file(path: &Path) -> bool {
     })
 }
 
-fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
+struct CopyHashReader<R, W> {
+    reader: R,
+    writer: W,
+}
+
+impl<R: io::Read, W: io::Write> io::Read for CopyHashReader<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        if n > 0 {
+            self.writer.write_all(&buf[..n])?;
+        }
+        Ok(n)
+    }
+}
+
+fn check_runtime_binaries_present(bins: &Path) -> io::Result<()> {
     for (name, _) in RUNTIME_BINARIES {
         let src = bins.join(bin_filename(name));
         if !is_executable_file(&src) {
@@ -858,6 +894,25 @@ fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
             )));
         }
     }
+    Ok(())
+}
+
+fn copy_and_hash_file(src: &Path, dst: &Path) -> io::Result<(u64, String)> {
+    let src_file = fs::File::open(src)?;
+    let perms = src_file.metadata()?.permissions();
+    let dst_file = fs::File::create(dst)?;
+    let mut dst_writer = io::BufWriter::with_capacity(64 * 1024, dst_file);
+    let (byte_len, digest) = sha256_reader(CopyHashReader {
+        reader: src_file,
+        writer: &mut dst_writer,
+    })?;
+    dst_writer.flush()?;
+    dst_writer.get_ref().set_permissions(perms)?;
+    Ok((byte_len, digest))
+}
+
+fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
+    check_runtime_binaries_present(bins)?;
     for (name, subdir) in RUNTIME_BINARIES {
         let filename = bin_filename(name);
         let out = dest.join(subdir);
@@ -865,6 +920,36 @@ fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
         fs::copy(bins.join(&filename), out.join(&filename))?;
     }
     Ok(())
+}
+
+fn install_runtime_and_hash(dest: &Path, bins: &Path) -> io::Result<Vec<BinaryDigest>> {
+    check_runtime_binaries_present(bins)?;
+    for (_, subdir) in RUNTIME_BINARIES {
+        fs::create_dir_all(dest.join(subdir))?;
+    }
+    let results: Vec<io::Result<BinaryDigest>> = std::thread::scope(|s| {
+        let handles: Vec<_> = RUNTIME_BINARIES
+            .iter()
+            .map(|&(name, subdir)| {
+                s.spawn(move || -> io::Result<BinaryDigest> {
+                    let filename = bin_filename(name);
+                    let src = bins.join(&filename);
+                    let rel = format!("{subdir}/{filename}");
+                    let dst = dest.join(&rel);
+                    let (byte_len, digest) = copy_and_hash_file(&src, &dst)?;
+                    Ok((rel, byte_len, digest))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("copy+hash worker panicked")))
+            })
+            .collect()
+    });
+    results.into_iter().collect()
 }
 
 fn generate_all_completions(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -878,8 +963,9 @@ fn generate_all_completions(out_dir: &Path) -> Result<(), Box<dyn std::error::Er
 
     for (shell, filename) in shells {
         let path = out_dir.join(filename);
-        let mut file = fs::File::create(&path)?;
-        ucc_cli::cli::generate_completions(shell, &mut file);
+        let mut writer = io::BufWriter::new(fs::File::create(&path)?);
+        ucc_cli::cli::generate_completions(shell, &mut writer);
+        writer.flush()?;
         println!("Generated completion: {}", path.display());
     }
 
@@ -890,8 +976,9 @@ fn generate_all_manpages(out_dir: &Path) -> Result<(), Box<dyn std::error::Error
     fs::create_dir_all(out_dir)?;
 
     let path = out_dir.join("ucc-cli.1");
-    let mut file = fs::File::create(&path)?;
-    ucc_cli::cli::generate_manpage(&mut file)?;
+    let mut writer = io::BufWriter::new(fs::File::create(&path)?);
+    ucc_cli::cli::generate_manpage(&mut writer)?;
+    writer.flush()?;
     println!("Generated man page: {}", path.display());
 
     let daemon_man = out_dir.join("uccd.8");
@@ -1733,13 +1820,21 @@ mod tests {
             fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
         }
         install_runtime(&dest, &bins).unwrap();
-        stage_dist_assets(&dest).unwrap();
+        stage_dist_assets(&dest, None).unwrap();
 
         let manifest =
             fs::read_to_string(dest.join("share/doc/ucc/RELEASE_MANIFEST.json")).unwrap();
         assert!(manifest.contains("\"package\": \"ucc-rusted\""));
         assert!(manifest.contains("lib/ucc/ucc-sleep"));
         assert!(dest.join("share/doc/ucc/SBOM.json").is_file());
+
+        let dest_single_pass = tmp.path().join("dist-single-pass");
+        let precomputed = install_runtime_and_hash(&dest_single_pass, &bins).unwrap();
+        stage_dist_assets(&dest_single_pass, Some(&precomputed)).unwrap();
+        let manifest_single_pass =
+            fs::read_to_string(dest_single_pass.join("share/doc/ucc/RELEASE_MANIFEST.json"))
+                .unwrap();
+        assert_eq!(manifest, manifest_single_pass);
     }
 
     #[test]

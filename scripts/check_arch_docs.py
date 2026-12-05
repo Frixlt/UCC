@@ -337,28 +337,39 @@ def parse_writestate_variants(plan_text: str) -> set[str]:
     return variants
 
 
+_TRANSITION_NODE_PAT = r"(?:\{[A-Za-z0-9_,\s]+\}|[A-Z][A-Za-z0-9_]*(?:\s*\|\s*[A-Z][A-Za-z0-9_]*)*)"
+TRANSITION_RE = re.compile(rf"({_TRANSITION_NODE_PAT})\s*(?:→|->)\s*(?=({_TRANSITION_NODE_PAT}))")
+TRANSITION_RHS_ONLY_RE = re.compile(rf"(?:→|->)\s*({_TRANSITION_NODE_PAT})")
+EXPLICIT_TRANSITION_RE = re.compile(r"\bTransition\s*:")
+TRANSITION_RHS_CHECK_RE = re.compile(r"(?:→|->)\s*[*`]*(?:[A-Z][A-Za-z0-9_]*|\{)")
+PARENTHETICAL_RE = re.compile(r"\([^)]*\)")
+GATE_ID_RE = re.compile(r"\bG-[A-Z0-9-]+\b")
+
+
 def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> list[str]:
     """Verify that explicit state transition lines never reference undeclared states."""
     errors: list[str] = []
     allowed_states = declared_writestate | DECLARED_AUX_STATES
-    node_pat = r"(?:\{[A-Za-z0-9_,\s]+\}|[A-Z][A-Za-z0-9_]*(?:\s*\|\s*[A-Z][A-Za-z0-9_]*)*)"
-    transition_re = re.compile(rf"({node_pat})\s*(?:→|->)\s*(?=({node_pat}))")
-    rhs_only_re = re.compile(rf"(?:→|->)\s*({node_pat})")
+    writestate_re = (
+        re.compile(r"\b(?:" + "|".join(re.escape(v) for v in sorted(declared_writestate)) + r")\b")
+        if declared_writestate
+        else None
+    )
 
     for lineno, raw_line in enumerate(plan_text.splitlines(), start=1):
         line = raw_line.strip()
         if "→" not in line and "->" not in line:
             continue
 
-        is_explicit_transition = bool(re.search(r"\bTransition\s*:", line))
-        is_writestate_line = any(
-            re.search(rf"\b{re.escape(v)}\b", line) for v in declared_writestate
-        ) and bool(re.search(r"(?:→|->)\s*[*`]*(?:[A-Z][A-Za-z0-9_]*|\{)", line))
+        is_explicit_transition = EXPLICIT_TRANSITION_RE.search(line) is not None
+        if not is_explicit_transition:
+            if writestate_re is None or not (
+                writestate_re.search(line) is not None
+                and TRANSITION_RHS_CHECK_RE.search(line) is not None
+            ):
+                continue
 
-        if not (is_explicit_transition or is_writestate_line):
-            continue
-
-        cleaned = re.sub(r"\([^)]*\)", " ", line)
+        cleaned = PARENTHETICAL_RE.sub(" ", line)
         cleaned = cleaned.replace("`", "").replace("*", "")
 
         seen_bad_states: set[str] = set()
@@ -375,11 +386,11 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
                         f"Undeclared state `{state}` referenced in transition at line {lineno}: {line}"
                     )
 
-        for m in transition_re.finditer(cleaned):
+        for m in TRANSITION_RE.finditer(cleaned):
             _validate_raw_side(m.group(1))
             _validate_raw_side(m.group(2))
 
-        for m in rhs_only_re.finditer(cleaned):
+        for m in TRANSITION_RHS_ONLY_RE.finditer(cleaned):
             _validate_raw_side(m.group(1))
 
     return errors
@@ -543,16 +554,21 @@ def check_traceability_graph(
     return errors
 
 
-def check_doc_gate_references(doc_path: Path, valid_gates: set[str], label: str) -> list[str]:
-    """Verify every G-* gate ID mentioned in a document exists in FINAL_ROADMAP.md."""
+def _check_gate_references_text(doc_text: str, valid_gates: set[str], label: str) -> list[str]:
+    """Verify every G-* gate ID mentioned in document text exists in FINAL_ROADMAP.md."""
     errors: list[str] = []
-    found = sorted(set(re.findall(r"\bG-[A-Z0-9-]+\b", doc_path.read_text(encoding="utf-8"))))
+    found = sorted(set(GATE_ID_RE.findall(doc_text)))
     unknown = [g for g in found if g not in valid_gates]
     if unknown:
         errors.append(
             f"{label}: references undefined gate ID(s) not present in {ROADMAP_REL}: {', '.join(unknown)}"
         )
     return errors
+
+
+def check_doc_gate_references(doc_path: Path, valid_gates: set[str], label: str) -> list[str]:
+    """Verify every G-* gate ID mentioned in a document exists in FINAL_ROADMAP.md."""
+    return _check_gate_references_text(doc_path.read_text(encoding="utf-8"), valid_gates, label)
 
 
 def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[str]:
@@ -654,13 +670,14 @@ def _find_acpi_binary_signature(data: bytes) -> str | None:
     return None
 
 
-def _is_valid_png_structure(data: bytes) -> bool:
+def _is_valid_png_structure(data: bytes, check_acpi: bool = True) -> bool:
     """Verify strict PNG structure: IHDR first, standard chunks, CRC32, >=1 IDAT, IEND at exact EOF, no embedded ACPI."""
     if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
         return False
-    if _find_acpi_binary_signature(data) is not None:
+    if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
 
+    mv = memoryview(data)
     offset = 8
     saw_ihdr = False
     saw_idat = False
@@ -668,7 +685,7 @@ def _is_valid_png_structure(data: bytes) -> bool:
     total = len(data)
 
     while offset + 12 <= total:
-        length = struct.unpack(">I", data[offset : offset + 4])[0]
+        length = struct.unpack_from(">I", mv, offset)[0]
         chunk_type = data[offset + 4 : offset + 8]
         payload_start = offset + 8
         payload_end = payload_start + length
@@ -677,9 +694,8 @@ def _is_valid_png_structure(data: bytes) -> bool:
             return False
         if chunk_type not in PNG_STANDARD_CHUNK_TYPES:
             return False
-        payload = data[payload_start:payload_end]
-        expected_crc = struct.unpack(">I", data[payload_end:chunk_end])[0]
-        if (zlib.crc32(chunk_type + payload) & 0xFFFFFFFF) != expected_crc:
+        expected_crc = struct.unpack_from(">I", mv, payload_end)[0]
+        if (zlib.crc32(mv[offset + 4 : payload_end]) & 0xFFFFFFFF) != expected_crc:
             return False
         if not saw_ihdr:
             if chunk_type != b"IHDR" or length != 13:
@@ -759,12 +775,12 @@ def _is_valid_jpeg_structure(data: bytes) -> bool:
     return False
 
 
-def _is_valid_ico_structure(data: bytes) -> bool:
+def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
     """Validate ICONDIR header, entry bounds, entry payloads (PNG or DIB), non-overlapping spans, and EOF coverage."""
     total = len(data)
     if total < 22 or data[:4] != b"\x00\x00\x01\x00":
         return False
-    count = struct.unpack("<H", data[4:6])[0]
+    count = struct.unpack_from("<H", data, 4)[0]
     if count == 0:
         return False
     dir_end = 6 + count * 16
@@ -773,13 +789,13 @@ def _is_valid_ico_structure(data: bytes) -> bool:
     spans: list[tuple[int, int]] = []
     for idx in range(count):
         entry_off = 6 + idx * 16
-        size, img_offset = struct.unpack("<II", data[entry_off + 8 : entry_off + 16])
+        size, img_offset = struct.unpack_from("<II", data, entry_off + 8)
         if size == 0 or img_offset < dir_end or img_offset + size > total:
             return False
-        entry = data[img_offset : img_offset + size]
-        is_png = entry.startswith(b"\x89PNG\r\n\x1a\n") and _is_valid_png_structure(entry)
-        is_dib = len(entry) >= 40 and struct.unpack("<I", entry[:4])[0] == 40
-        if not (is_png or is_dib):
+        if data.startswith(b"\x89PNG\r\n\x1a\n", img_offset, img_offset + size):
+            if not _is_valid_png_structure(data[img_offset : img_offset + size], check_acpi=check_acpi):
+                return False
+        elif not (size >= 40 and struct.unpack_from("<I", data, img_offset)[0] == 40):
             return False
         spans.append((img_offset, img_offset + size))
     spans.sort()
@@ -819,12 +835,12 @@ def _is_valid_webp_structure(data: bytes) -> bool:
     return saw_bitstream and offset == total
 
 
-def _is_valid_icns_structure(data: bytes) -> bool:
+def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
     """Walk ICNS elements to exact EOF, validating ASCII OSTypes and embedded PNG payloads."""
     total = len(data)
     if total < 8 or data[:4] != b"icns":
         return False
-    if struct.unpack(">I", data[4:8])[0] != total:
+    if struct.unpack_from(">I", data, 4)[0] != total:
         return False
     offset = 8
     elem_count = 0
@@ -834,29 +850,32 @@ def _is_valid_icns_structure(data: bytes) -> bool:
         ostype = data[offset : offset + 4]
         if not all(0x20 <= b <= 0x7E for b in ostype):
             return False
-        elem_len = struct.unpack(">I", data[offset + 4 : offset + 8])[0]
+        elem_len = struct.unpack_from(">I", data, offset + 4)[0]
         if elem_len < 8 or offset + elem_len > total:
             return False
-        payload = data[offset + 8 : offset + elem_len]
-        if payload.startswith(b"\x89PNG\r\n\x1a\n") and not _is_valid_png_structure(payload):
+        payload_start = offset + 8
+        payload_end = offset + elem_len
+        if data.startswith(b"\x89PNG\r\n\x1a\n", payload_start, payload_end) and not _is_valid_png_structure(
+            data[payload_start:payload_end], check_acpi=check_acpi
+        ):
             return False
-        offset += elem_len
+        offset = payload_end
         elem_count += 1
     return elem_count >= 1 and offset == total
 
 
-def _has_valid_image_magic(suffix: str, data: bytes) -> bool:
+def _has_valid_image_magic(suffix: str, data: bytes, check_acpi: bool = True) -> bool:
     """Validate magic bytes and structural integrity for allowlisted image extensions."""
     if suffix == ".png":
-        return _is_valid_png_structure(data)
+        return _is_valid_png_structure(data, check_acpi=check_acpi)
     if suffix in (".jpg", ".jpeg"):
         return _is_valid_jpeg_structure(data)
     if suffix == ".webp":
         return _is_valid_webp_structure(data)
     if suffix == ".ico":
-        return _is_valid_ico_structure(data)
+        return _is_valid_ico_structure(data, check_acpi=check_acpi)
     if suffix == ".icns":
-        return _is_valid_icns_structure(data)
+        return _is_valid_icns_structure(data, check_acpi=check_acpi)
     return False
 
 
@@ -921,7 +940,8 @@ def check_firmware_leak_guard(
             continue
 
         data = path.read_bytes()
-        if b"\x00" in data:
+        has_nul = b"\x00" in data
+        if has_nul:
             is_binary = True
         else:
             try:
@@ -930,7 +950,8 @@ def check_firmware_leak_guard(
             except UnicodeDecodeError:
                 is_binary = True
 
-        if rel_posix.startswith(LEAK_GUARD_CLEANROOM_PREFIX):
+        is_cleanroom = rel_posix.startswith(LEAK_GUARD_CLEANROOM_PREFIX)
+        if is_cleanroom:
             if is_binary:
                 errors.append(f"Leak-Guard (B5): binary file forbidden in cleanroom stubs: `{rel_posix}`.")
             if len(data) >= LEAK_GUARD_CLEANROOM_MAX_BYTES:
@@ -946,7 +967,9 @@ def check_firmware_leak_guard(
                 errors.append(
                     f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) outside allowed directories: `{rel_posix}`."
                 )
-            elif suffix not in LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS or not _has_valid_image_magic(suffix, data):
+            elif suffix not in LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS or not _has_valid_image_magic(
+                suffix, data, check_acpi=False
+            ):
                 errors.append(
                     f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) in allowed directory lacks allowlisted image extension/magic bytes: `{rel_posix}`."
                 )
@@ -959,14 +982,17 @@ def check_firmware_leak_guard(
                 )
 
         # Strip NUL bytes to catch UTF-16LE/BE-encoded ASL leaks before regex scanning.
-        asl_scan_bytes = data if b"\x00" not in data else data.replace(b"\x00", b"")
-        if DEFINITION_BLOCK_RE.search(asl_scan_bytes):
+        asl_scan_bytes = data.replace(b"\x00", b"") if has_nul else data
+        asl_lower = asl_scan_bytes.lower()
+        if b"definitionblock" in asl_lower and DEFINITION_BLOCK_RE.search(asl_scan_bytes):
             errors.append(
                 f"Leak-Guard (B5): ASL `DefinitionBlock` signature detected: `{rel_posix}`."
             )
 
-        if not rel_posix.startswith(LEAK_GUARD_CLEANROOM_PREFIX) and OPERATION_REGION_EC_RE.search(
-            asl_scan_bytes
+        if (
+            not is_cleanroom
+            and b"operationregion" in asl_lower
+            and OPERATION_REGION_EC_RE.search(asl_scan_bytes)
         ):
             errors.append(
                 f"Leak-Guard (B5): ASL EmbeddedControl OperationRegion forbidden outside `{LEAK_GUARD_CLEANROOM_PREFIX}`: `{rel_posix}`."
@@ -1004,12 +1030,14 @@ def check_repo_consistency(
         "docs/rust/execution/decisions/ADR-16-kernel-deadman-switch-and-os-isolation.md",
         "docs/architecture/PHASE_0B_FEASIBILITY_REPORT.md",
     )
+    v11_texts: dict[str, str] = {}
     for extra_rel in v11_architecture_docs:
         extra_path = repo_root / extra_rel
         if not extra_path.is_file():
             errors.append(f"Missing required v1.1 architecture doc: `{extra_rel}`.")
         else:
             extra_text = extra_path.read_text(encoding="utf-8")
+            v11_texts[extra_rel] = extra_text
             for phrase in FORBIDDEN_CONTRADICTION_PHRASES:
                 if phrase in extra_text:
                     errors.append(f"{extra_rel} contains forbidden contradiction phrase: {phrase!r}")
@@ -1060,12 +1088,11 @@ def check_repo_consistency(
         errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
 
     # 4. Verify all gate IDs referenced in Master Plan, Migration Plan & v1.1 ADRs/Feasibility exist in FINAL_ROADMAP.md
-    errors.extend(check_doc_gate_references(plan_path, valid_gates, PLAN_REL))
-    errors.extend(check_doc_gate_references(repo_root / MIGRATION_REL, valid_gates, MIGRATION_REL))
-    for v11_rel in v11_architecture_docs:
-        v11_path = repo_root / v11_rel
-        if v11_path.is_file():
-            errors.extend(check_doc_gate_references(v11_path, valid_gates, v11_rel))
+    migration_text = (repo_root / MIGRATION_REL).read_text(encoding="utf-8")
+    errors.extend(_check_gate_references_text(plan_text, valid_gates, PLAN_REL))
+    errors.extend(_check_gate_references_text(migration_text, valid_gates, MIGRATION_REL))
+    for v11_rel, v11_text in v11_texts.items():
+        errors.extend(_check_gate_references_text(v11_text, valid_gates, v11_rel))
 
     # 5. Check live D-Bus method/signal parity across Master Plan, M16 plan, and Migration Plan
     dbus = badge_stats.parse_dbus_interface(
@@ -1079,11 +1106,11 @@ def check_repo_consistency(
     if f"{dbus.methods} D-Bus/IPC методов и {dbus.signals} сигналов" not in m16_text:
         errors.append(f"{M16_REL} out of sync with live D-Bus count ({dbus.methods}/{dbus.signals}).")
 
-    migration_text = (repo_root / MIGRATION_REL).read_text(encoding="utf-8")
     if expected_dbus not in migration_text:
         errors.append(f"{MIGRATION_REL} missing exact live D-Bus count `{expected_dbus}`.")
 
     # 6. Check dynamic VERSIONED_MANIFESTS count parity in AGENTS.md, Master Plan & Migration Plan
+    agents_text: str | None = None
     xtask_path = repo_root / XTASK_MAIN_REL
     if not xtask_path.is_file():
         errors.append(f"Missing {XTASK_MAIN_REL} required for VERSIONED_MANIFESTS parity check.")
@@ -1121,17 +1148,28 @@ def check_repo_consistency(
     if (repo_root / "docs/architecture" / OLD_PLAN_NAME).exists():
         errors.append(f"Old versioned plan file still exists: docs/architecture/{OLD_PLAN_NAME}")
 
-    scan_paths = [
-        repo_root / "README.md",
-        repo_root / "README.ru.md",
-        repo_root / "AGENTS.md",
-        repo_root / "docs/ARCHITECTURE.md",
-        repo_root / "docs/AI_AGENT_GUIDE.md",
-        repo_root / MIGRATION_REL,
-    ]
-    for path in scan_paths:
-        if path.is_file() and OLD_PLAN_NAME in path.read_text(encoding="utf-8"):
-            errors.append(f"Stale reference to `{OLD_PLAN_NAME}` in {path.relative_to(repo_root)}")
+    cached_scan_texts: dict[str, str] = {MIGRATION_REL: migration_text}
+    if agents_text is not None:
+        cached_scan_texts[AGENTS_REL] = agents_text
+
+    scan_rels = (
+        "README.md",
+        "README.ru.md",
+        AGENTS_REL,
+        "docs/ARCHITECTURE.md",
+        "docs/AI_AGENT_GUIDE.md",
+        MIGRATION_REL,
+    )
+    for rel in scan_rels:
+        if rel in cached_scan_texts:
+            scan_text = cached_scan_texts[rel]
+        else:
+            path = repo_root / rel
+            if not path.is_file():
+                continue
+            scan_text = path.read_text(encoding="utf-8")
+        if OLD_PLAN_NAME in scan_text:
+            errors.append(f"Stale reference to `{OLD_PLAN_NAME}` in {Path(rel)}")
 
     # 8. Firmware/AML Leak-Guard (B5 / C07) over git-tracked files
     errors.extend(check_firmware_leak_guard(repo_root))
