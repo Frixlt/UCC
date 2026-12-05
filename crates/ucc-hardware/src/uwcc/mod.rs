@@ -24,13 +24,13 @@ pub use uapi::{
     MockUwccTransport, UwccDevice, UwccEcReg, UwccGpuPower, UwccHeartbeat, UwccInfo, UwccMuxState,
     UwccPwup, UwccSmrw, UwccTransport, UwccTransportWrite, UwccWmiEvent, UWCC_API_VERSION,
     UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_DEVICE_PATH,
-    UWCC_FLAG_GPU_POWER_EIGHTH_WATTS, UWCC_FLAG_HAS_DEADMAN, UWCC_FLAG_HAS_EC, UWCC_FLAG_HAS_HWMON,
-    UWCC_FLAG_HAS_MUX, UWCC_FLAG_HAS_PWBT, UWCC_FLAG_HAS_PWDB, UWCC_FLAG_HAS_PWUP,
-    UWCC_FLAG_HAS_SMRW, UWCC_FLAG_HAS_WMI_EVENTS, UWCC_GPU_POWER_OP_BASE_TGP,
-    UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_HB_CLAIM, UWCC_IOC_EC_READ, UWCC_IOC_EC_WRITE,
-    UWCC_IOC_GET_INFO, UWCC_IOC_GPU_POWER, UWCC_IOC_HEARTBEAT, UWCC_IOC_MUX_GET, UWCC_IOC_MUX_SET,
-    UWCC_IOC_PWUP, UWCC_IOC_SMRW, UWCC_MAGIC, UWCC_MUX_ACTIVE_DGPU, UWCC_MUX_ACTIVE_IGPU,
-    UWCC_MUX_ACTIVE_UNKNOWN, UWCC_MUX_MODE_DGPU_ONLY, UWCC_MUX_MODE_DYNAMIC,
+    UWCC_FLAG_GPU_POWER_EIGHTH_WATTS, UWCC_FLAG_HAS_DEADMAN, UWCC_FLAG_HAS_DEADMAN_TOKEN,
+    UWCC_FLAG_HAS_EC, UWCC_FLAG_HAS_HWMON, UWCC_FLAG_HAS_MUX, UWCC_FLAG_HAS_PWBT,
+    UWCC_FLAG_HAS_PWDB, UWCC_FLAG_HAS_PWUP, UWCC_FLAG_HAS_SMRW, UWCC_FLAG_HAS_WMI_EVENTS,
+    UWCC_GPU_POWER_OP_BASE_TGP, UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_HB_CLAIM, UWCC_IOC_EC_READ,
+    UWCC_IOC_EC_WRITE, UWCC_IOC_GET_INFO, UWCC_IOC_GPU_POWER, UWCC_IOC_HEARTBEAT, UWCC_IOC_MUX_GET,
+    UWCC_IOC_MUX_SET, UWCC_IOC_PWUP, UWCC_IOC_SMRW, UWCC_MAGIC, UWCC_MUX_ACTIVE_DGPU,
+    UWCC_MUX_ACTIVE_IGPU, UWCC_MUX_ACTIVE_UNKNOWN, UWCC_MUX_MODE_DGPU_ONLY, UWCC_MUX_MODE_DYNAMIC,
     UWCC_MUX_MODE_IGPU_ONLY, UWCC_MUX_MODE_MSHYBRID, UWCC_MUX_MODE_UNKNOWN, UWCC_NR_EC_READ,
     UWCC_NR_EC_WRITE, UWCC_NR_GET_INFO, UWCC_NR_GPU_POWER, UWCC_NR_HEARTBEAT, UWCC_NR_MUX_GET,
     UWCC_NR_MUX_SET, UWCC_NR_PWUP, UWCC_NR_SMRW, UWCC_SMRW_MAX_LEN, UWCC_WMI_RING_CAPACITY,
@@ -568,8 +568,8 @@ impl UwccBackend {
                 device_id,
                 number_of_fans: if has_ec { 2 } else { 0 },
                 fans_min_speed: if has_ec { 20 } else { 0 },
-                fans_off_available: has_ec && (info.flags & UWCC_FLAG_HAS_DEADMAN) != 0,
-                fan_control: has_ec && (info.flags & UWCC_FLAG_HAS_DEADMAN) != 0,
+                fans_off_available: has_ec && (info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0,
+                fan_control: has_ec && (info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0,
                 tdp_control: has_ec,
                 charging_thresholds: has_ec,
                 ctgp_supported: has_ec,
@@ -643,7 +643,7 @@ impl UwccBackend {
     }
 
     fn ensure_deadman_claimed(&self) -> Result<(), PlatformError> {
-        if (self.info.flags & UWCC_FLAG_HAS_DEADMAN) == 0 {
+        if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
             return Ok(());
         }
         let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
@@ -2489,7 +2489,7 @@ impl PlatformBackend for UwccBackend {
     }
 
     fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
-        if (self.info.flags & UWCC_FLAG_HAS_DEADMAN) == 0 {
+        if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
             return Ok(());
         }
         let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());

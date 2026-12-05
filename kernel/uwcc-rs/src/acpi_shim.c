@@ -2302,7 +2302,8 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 		return -ENODEV;
 	}
 
-	flags |= UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN;
+	/* C03: advertise UWCC_FLAG_HAS_DEADMAN_TOKEN (not legacy UWCC_FLAG_HAS_DEADMAN) so stale clients fail closed. */
+	flags |= UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN_TOKEN;
 	if (uwcc_smrw_handle)
 		flags |= UWCC_FLAG_HAS_SMRW;
 	if (uwcc_pwup_handle)

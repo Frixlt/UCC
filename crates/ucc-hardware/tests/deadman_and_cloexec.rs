@@ -2,14 +2,14 @@
 //! Tests for Phase 0a-Kernel & Windows Preview Safety:
 //! - `UwccHeartbeat` ABI size/alignment (`24` / `8`) and `UWCC_IOC_HEARTBEAT` (`0x09`)
 //! - `O_CLOEXEC` (`FD_CLOEXEC`) on opened descriptors and `dup()` descriptor isolation
-//! - Fail-closed dead-man behavior without `UWCC_FLAG_HAS_DEADMAN` or on `ENOTTY`
+//! - Fail-closed dead-man behavior without `UWCC_FLAG_HAS_DEADMAN_TOKEN` or on `ENOTTY`
 //! - Windows preview `C03` / `M16.WIN-PREVIEW-SAFETY` fail-closed manual fan control
 
 use std::sync::Arc;
 use ucc_hardware::uwcc::uapi::{
     MockUwccTransport, UwccHeartbeat, UwccTransport, UwccTransportWrite, UWCC_DEADMAN_DEFAULT_MS,
-    UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_FLAG_HAS_DEADMAN, UWCC_FLAG_HAS_EC,
-    UWCC_HB_CLAIM, UWCC_IOC_HEARTBEAT, UWCC_MAGIC, UWCC_NR_HEARTBEAT,
+    UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_FLAG_HAS_DEADMAN, UWCC_FLAG_HAS_DEADMAN_TOKEN,
+    UWCC_FLAG_HAS_EC, UWCC_HB_CLAIM, UWCC_IOC_HEARTBEAT, UWCC_MAGIC, UWCC_NR_HEARTBEAT,
 };
 use ucc_hardware::uwcc::{uwcc_ec_reg, RamFanCurve, UwccBackend};
 use ucc_hardware::windows_wmi::{
@@ -23,6 +23,7 @@ fn uwcc_heartbeat_abi_layout_and_ioctl_number() {
     assert_eq!(std::mem::align_of::<UwccHeartbeat>(), 8);
 
     assert_eq!(UWCC_FLAG_HAS_DEADMAN, 1 << 9);
+    assert_eq!(UWCC_FLAG_HAS_DEADMAN_TOKEN, 1 << 10);
     assert_eq!(UWCC_HB_CLAIM, 1 << 0);
     assert_eq!(UWCC_DEADMAN_MIN_MS, 5000);
     assert_eq!(UWCC_DEADMAN_MAX_MS, 30000);
@@ -105,10 +106,10 @@ fn open_with_cloexec_sets_fd_cloexec_and_dup_preserves_original_control() {
 
 #[test]
 fn deadman_fails_closed_without_capability_flag_or_on_enotty() {
-    // 1. Missing UWCC_FLAG_HAS_DEADMAN -> fail-closed.
+    // 1. Missing UWCC_FLAG_HAS_DEADMAN_TOKEN -> fail-closed.
     let transport = MockUwccTransport::new();
     let mut info = transport.get_info().expect("get_info");
-    info.flags = UWCC_FLAG_HAS_EC; // explicitly omit UWCC_FLAG_HAS_DEADMAN
+    info.flags = UWCC_FLAG_HAS_EC; // explicitly omit UWCC_FLAG_HAS_DEADMAN_TOKEN
     transport.set_info(info);
 
     assert!(!transport.has_deadman());
@@ -122,7 +123,7 @@ fn deadman_fails_closed_without_capability_flag_or_on_enotty() {
     ));
     assert!(
         transport.journal().is_empty(),
-        "no heartbeat ioctl should be emitted when UWCC_FLAG_HAS_DEADMAN is absent"
+        "no heartbeat ioctl should be emitted when UWCC_FLAG_HAS_DEADMAN_TOKEN is absent"
     );
 
     // 2. Kernel advertises flag, but ioctl returns ENOTTY -> fail-closed Unsupported.
@@ -263,7 +264,7 @@ fn uwcc_backend_fails_closed_when_deadman_flag_absent() {
         uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
     );
     let mut info = transport.get_info().expect("get_info");
-    info.flags &= !UWCC_FLAG_HAS_DEADMAN;
+    info.flags &= !(UWCC_FLAG_HAS_DEADMAN | UWCC_FLAG_HAS_DEADMAN_TOKEN);
     transport.set_info(info);
 
     let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
@@ -271,11 +272,11 @@ fn uwcc_backend_fails_closed_when_deadman_flag_absent() {
 
     assert!(
         !backend.capabilities().device.fan_control,
-        "UwccBackend must report fan_control == false when UWCC_FLAG_HAS_DEADMAN is absent"
+        "UwccBackend must report fan_control == false when UWCC_FLAG_HAS_DEADMAN_TOKEN is absent"
     );
     assert!(
         !backend.capabilities().device.fans_off_available,
-        "UwccBackend must report fans_off_available == false when UWCC_FLAG_HAS_DEADMAN is absent"
+        "UwccBackend must report fans_off_available == false when UWCC_FLAG_HAS_DEADMAN_TOKEN is absent"
     );
     assert!(matches!(
         backend.set_fan_speed_percent(0, 50),
@@ -297,13 +298,13 @@ fn uwcc_backend_fails_closed_when_deadman_flag_absent() {
 fn uwcc_backend_without_deadman_keeps_telemetry_and_set_fans_auto() {
     let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
     let mut info = transport.get_info().expect("get_info");
-    info.flags &= !UWCC_FLAG_HAS_DEADMAN;
+    info.flags &= !(UWCC_FLAG_HAS_DEADMAN | UWCC_FLAG_HAS_DEADMAN_TOKEN);
     transport.set_info(info);
 
     let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
     assert!(
         !backend.capabilities().device.fan_control,
-        "manual fan_control must be fail-closed without UWCC_FLAG_HAS_DEADMAN"
+        "manual fan_control must be fail-closed without UWCC_FLAG_HAS_DEADMAN_TOKEN"
     );
     // Fan telemetry remains readable
     let _pct = backend
@@ -320,7 +321,7 @@ fn deadman_disabled_when_api_version_mismatches() {
     let transport = MockUwccTransport::new();
     let mut info = transport.get_info().expect("get_info");
     info.api_version = info.api_version.wrapping_add(1);
-    info.flags = UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN;
+    info.flags = UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN_TOKEN;
     transport.set_info(info);
 
     assert!(
@@ -347,4 +348,65 @@ fn deadman_timeout_zero_requests_kernel_default() {
         transport.claim_fan_owner(1),
         Err(PlatformError::InvalidArgument(_))
     ));
+}
+
+#[test]
+fn deadman_uapi_upgrade_compatibility_matrix() {
+    // 1. New userspace + old kernel (legacy UWCC_FLAG_HAS_DEADMAN only, no UWCC_FLAG_HAS_DEADMAN_TOKEN):
+    //    must report unsupported protected fan control BEFORE attempting to arm, while keeping
+    //    telemetry and safe return-to-auto working.
+    let old_kernel = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    old_kernel.set_reg(
+        uwcc_ec_reg::FAN_CTRL_CAPS,
+        uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+    );
+    let mut old_info = old_kernel.get_info().expect("get_info");
+    old_info.flags = (old_info.flags & !UWCC_FLAG_HAS_DEADMAN_TOKEN) | UWCC_FLAG_HAS_DEADMAN;
+    old_kernel.set_info(old_info);
+
+    assert!(
+        !old_kernel.has_deadman(),
+        "new userspace must not negotiate deadman against legacy _IOW kernel flag"
+    );
+    let backend_old_kern = UwccBackend::new(Arc::clone(&old_kernel) as _, None, None);
+    let journal_before = old_kernel.journal().len();
+    assert!(!backend_old_kern.capabilities().device.fan_control);
+    assert!(!backend_old_kern.capabilities().device.fans_off_available);
+    assert!(matches!(
+        backend_old_kern.set_fan_speed_percent(0, 50),
+        Err(PlatformError::Unsupported(_))
+    ));
+    assert_eq!(
+        old_kernel.journal().len(),
+        journal_before,
+        "fail-closed against legacy kernel must not emit any heartbeat or EC write"
+    );
+    // Safe telemetry & return-to-auto remain compatible across the upgrade boundary.
+    backend_old_kern
+        .read_fan_speed_percent(0)
+        .expect("telemetry must remain supported on legacy kernel");
+    backend_old_kern
+        .set_fans_auto()
+        .expect("set_fans_auto must remain supported on legacy kernel");
+
+    // 2. Old userspace + new kernel:
+    //    new kernel advertises UWCC_FLAG_HAS_DEADMAN_TOKEN and explicitly omits legacy
+    //    UWCC_FLAG_HAS_DEADMAN so pre-C03 userspace fails closed before arming.
+    let new_kernel = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let new_info = new_kernel.get_info().expect("get_info");
+    assert_ne!(new_info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN, 0);
+    assert_eq!(
+        new_info.flags & UWCC_FLAG_HAS_DEADMAN,
+        0,
+        "new kernel must NOT advertise legacy UWCC_FLAG_HAS_DEADMAN bit"
+    );
+
+    // 3. Matched new userspace + new kernel:
+    //    protected fan control is supported and uses kernel-issued monotonic token CLAIM.
+    assert!(new_kernel.has_deadman());
+    let backend_matched = UwccBackend::new(Arc::clone(&new_kernel) as _, None, None);
+    assert!(backend_matched.capabilities().device.fan_control);
+    backend_matched
+        .set_fan_speed_percent(0, 60)
+        .expect("matched build must allow protected manual fan control");
 }

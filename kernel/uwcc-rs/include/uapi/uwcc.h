@@ -44,7 +44,10 @@
 #define UWCC_FLAG_HAS_PWDB       (1U << 6)
 #define UWCC_FLAG_HAS_MUX        (1U << 7)
 #define UWCC_FLAG_GPU_POWER_EIGHTH_WATTS (1U << 8)
-#define UWCC_FLAG_HAS_DEADMAN    (1U << 9)
+/* Legacy write-only (_IOW) caller-generation dead-man flag (superseded by C03). */
+#define UWCC_FLAG_HAS_DEADMAN       (1U << 9)
+/* C03 read/write (_IOWR) kernel-issued monotonic token dead-man capability. */
+#define UWCC_FLAG_HAS_DEADMAN_TOKEN (1U << 10)
 
 /* Operations for UWCC_IOC_GPU_POWER (NVIDIA NPCF PWBT / PWDB) */
 #define UWCC_GPU_POWER_OP_BASE_TGP      1U

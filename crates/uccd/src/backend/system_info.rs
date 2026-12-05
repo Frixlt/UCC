@@ -665,31 +665,18 @@ impl LiveUccdBackend {
                 issues.join("\n")
             )
         };
-        let deadman_supported = if is_uwcc {
-            match self.uwcc_info {
-                Some(info) => {
-                    info.api_version == ucc_hardware::uwcc::UWCC_API_VERSION
-                        && (info.flags & ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN) != 0
-                }
-                None => false,
-            }
-        } else {
-            !is_windows_wmi && self.platform.capabilities().device.fan_control
-        };
-        let (deadman_status, deadman_warning) = if deadman_supported {
-            ("supported", "")
-        } else if is_uwcc {
-            (
-                "unsupported_dkms_upgrade_required",
-                "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed).",
-            )
+        let (deadman_supported, deadman_status, deadman_warning) = if is_uwcc {
+            classify_uwcc_deadman_health(self.uwcc_info)
         } else if is_windows_wmi {
             (
+                false,
                 "unsupported_windows_preview_fail_closed",
                 "Windows preview fail-closed: manual fan control disabled until signed KMDF driver / HIL G-WIN-FAN.",
             )
+        } else if self.platform.capabilities().device.fan_control {
+            (true, "supported", "")
         } else {
-            ("not_applicable", "")
+            (false, "not_applicable", "")
         };
         json!({
             "healthy": healthy,
@@ -773,5 +760,93 @@ impl LiveUccdBackend {
             "powerDraw": -1.0,
         })
         .to_string()
+    }
+}
+
+pub(super) fn classify_uwcc_deadman_health(
+    uwcc_info: Option<ucc_hardware::uwcc::UwccInfo>,
+) -> (bool, &'static str, &'static str) {
+    match uwcc_info {
+        Some(info)
+            if info.api_version == ucc_hardware::uwcc::UWCC_API_VERSION
+                && (info.flags & ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0 =>
+        {
+            (true, "supported", "")
+        }
+        Some(info)
+            if info.api_version == ucc_hardware::uwcc::UWCC_API_VERSION
+                && (info.flags & ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN) != 0 =>
+        {
+            (
+                false,
+                "unsupported_legacy_deadman_upgrade_required",
+                "Loaded uwcc_rs kernel module uses legacy dead-man UAPI; upgrade/reload uwcc-rs DKMS for C03 kernel-issued token support (manual fan control disabled fail-closed).",
+            )
+        }
+        _ => (
+            false,
+            "unsupported_dkms_upgrade_required",
+            "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed).",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod deadman_health_tests {
+    use super::classify_uwcc_deadman_health;
+    use ucc_hardware::uwcc::{
+        UwccInfo, UWCC_API_VERSION, UWCC_FLAG_HAS_DEADMAN, UWCC_FLAG_HAS_DEADMAN_TOKEN,
+        UWCC_FLAG_HAS_EC,
+    };
+
+    #[test]
+    fn uwcc_deadman_health_distinguishes_c03_legacy_and_missing() {
+        let matched = UwccInfo {
+            api_version: UWCC_API_VERSION,
+            project_id: 0x1A,
+            ec_version: 0x0105,
+            flags: UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN_TOKEN,
+        };
+        assert_eq!(
+            classify_uwcc_deadman_health(Some(matched)),
+            (true, "supported", "")
+        );
+
+        let legacy = UwccInfo {
+            api_version: UWCC_API_VERSION,
+            project_id: 0x1A,
+            ec_version: 0x0105,
+            flags: UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN,
+        };
+        let (supported, status, warning) = classify_uwcc_deadman_health(Some(legacy));
+        assert!(!supported);
+        assert_eq!(status, "unsupported_legacy_deadman_upgrade_required");
+        assert!(warning.contains("C03"));
+
+        let missing = UwccInfo {
+            api_version: UWCC_API_VERSION,
+            project_id: 0x1A,
+            ec_version: 0x0105,
+            flags: UWCC_FLAG_HAS_EC,
+        };
+        let (supported, status, warning) = classify_uwcc_deadman_health(Some(missing));
+        assert!(!supported);
+        assert_eq!(status, "unsupported_dkms_upgrade_required");
+        assert!(!warning.is_empty());
+
+        let version_mismatch = UwccInfo {
+            api_version: UWCC_API_VERSION + 1,
+            project_id: 0x1A,
+            ec_version: 0x0105,
+            flags: UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN_TOKEN,
+        };
+        assert_eq!(
+            classify_uwcc_deadman_health(Some(version_mismatch)).1,
+            "unsupported_dkms_upgrade_required"
+        );
+        assert_eq!(
+            classify_uwcc_deadman_health(None).1,
+            "unsupported_dkms_upgrade_required"
+        );
     }
 }

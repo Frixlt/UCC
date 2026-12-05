@@ -434,7 +434,7 @@ impl DeadmanState {
     /// Transitions the state machine on `PM_SUSPEND_PREPARE` / `PM_HIBERNATION_PREPARE`.
     ///
     /// Closes admission (`suspending = true`), disarms the lease, schedules restore, and
-    /// latches `DEADMAN_TRIPPED` so resume requires an explicit `CLAIM(new_owner_generation)`.
+    /// latches `DEADMAN_TRIPPED` so resume requires an explicit `CLAIM(owner_generation=0)`.
     #[inline]
     pub(crate) fn on_suspend(&mut self) {
         self.suspending = true;

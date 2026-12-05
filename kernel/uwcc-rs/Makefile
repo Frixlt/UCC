@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Out-of-tree and DKMS Makefile for uwcc-rs (Linux 7.3+, CONFIG_RUST=y).
 
-KVER    ?= $(shell uname -r)
-KDIR    ?= /lib/modules/$(KVER)/build
-SRC_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
-KCONFIG := $(firstword $(wildcard $(KDIR)/.config $(KDIR)/include/config/auto.conf))
+KVER       ?= $(shell uname -r)
+KDIR       ?= /lib/modules/$(KVER)/build
+SRC_DIR    := $(CURDIR)
+HAS_SPACES := $(if $(word 2,$(SRC_DIR)),y,)
+KCONFIG    := $(shell if [ -n "$(KDIR)" ] && [ -f "$(KDIR)/.config" ]; then printf '%s' "$(KDIR)/.config"; elif [ -n "$(KDIR)" ] && [ -f "$(KDIR)/include/config/auto.conf" ]; then printf '%s' "$(KDIR)/include/config/auto.conf"; fi)
 
 ifeq ($(origin LLVM),undefined)
   ifneq ($(KCONFIG),)
@@ -33,10 +34,52 @@ check-rust:
 		exit 1; \
 	fi
 
+ifeq ($(HAS_SPACES),y)
+modules: check-rust
+	@set -eu; \
+	STAGE_BASE="$${TMPDIR:-/tmp}"; \
+	case "$$STAGE_BASE" in *[[:space:]]*) STAGE_BASE=/tmp ;; esac; \
+	STAGE_DIR=$$(mktemp -d "$$STAGE_BASE/uwcc-rs-build.XXXXXX"); \
+	trap 'rm -rf "$$STAGE_DIR"' EXIT; \
+	trap 'rm -rf "$$STAGE_DIR"; exit 130' INT; \
+	trap 'rm -rf "$$STAGE_DIR"; exit 143' TERM; \
+	trap 'rm -rf "$$STAGE_DIR"; exit 129' HUP; \
+	mkdir -p "$$STAGE_DIR/include/uapi" "$$STAGE_DIR/src"; \
+	cp -a "$(SRC_DIR)/Kbuild" "$(SRC_DIR)/Makefile" "$(SRC_DIR)/dkms.conf" "$$STAGE_DIR/"; \
+	cp -a "$(SRC_DIR)/include/uapi/uwcc.h" "$$STAGE_DIR/include/uapi/"; \
+	cp -a "$(SRC_DIR)/src/." "$$STAGE_DIR/src/"; \
+	echo "uwcc-rs: source path contains spaces; staging kbuild in $$STAGE_DIR"; \
+	$(MAKE) -C "$(KDIR)" M="$$STAGE_DIR" modules; \
+	for art in uwcc_rs.ko Module.symvers modules.order; do \
+		if [ -f "$$STAGE_DIR/$$art" ]; then \
+			cp -a "$$STAGE_DIR/$$art" "$(SRC_DIR)/"; \
+		fi; \
+	done
+
+modules_install: check-rust
+	@set -eu; \
+	STAGE_BASE="$${TMPDIR:-/tmp}"; \
+	case "$$STAGE_BASE" in *[[:space:]]*) STAGE_BASE=/tmp ;; esac; \
+	STAGE_DIR=$$(mktemp -d "$$STAGE_BASE/uwcc-rs-build.XXXXXX"); \
+	trap 'rm -rf "$$STAGE_DIR"' EXIT; \
+	trap 'rm -rf "$$STAGE_DIR"; exit 130' INT; \
+	trap 'rm -rf "$$STAGE_DIR"; exit 143' TERM; \
+	trap 'rm -rf "$$STAGE_DIR"; exit 129' HUP; \
+	mkdir -p "$$STAGE_DIR/include/uapi" "$$STAGE_DIR/src"; \
+	cp -a "$(SRC_DIR)/Kbuild" "$(SRC_DIR)/Makefile" "$(SRC_DIR)/dkms.conf" "$$STAGE_DIR/"; \
+	cp -a "$(SRC_DIR)/include/uapi/uwcc.h" "$$STAGE_DIR/include/uapi/"; \
+	cp -a "$(SRC_DIR)/src/." "$$STAGE_DIR/src/"; \
+	echo "uwcc-rs: source path contains spaces; staging kbuild install in $$STAGE_DIR"; \
+	$(MAKE) -C "$(KDIR)" M="$$STAGE_DIR" modules; \
+	$(MAKE) -C "$(KDIR)" M="$$STAGE_DIR" modules_install; \
+	depmod -a "$(KVER)"
+
+clean:
+	rm -rf "$(SRC_DIR)/uwcc_rs.ko" "$(SRC_DIR)/Module.symvers" "$(SRC_DIR)/modules.order" \
+		"$(SRC_DIR)"/*.o "$(SRC_DIR)"/*.mod* "$(SRC_DIR)"/.*.cmd "$(SRC_DIR)/.tmp_versions"
+else
 modules: check-rust
 	$(MAKE) -C "$(KDIR)" M="$(SRC_DIR)" modules
-
-install: modules_install
 
 modules_install:
 	$(MAKE) -C "$(KDIR)" M="$(SRC_DIR)" modules_install
@@ -44,6 +87,9 @@ modules_install:
 
 clean:
 	$(MAKE) -C "$(KDIR)" M="$(SRC_DIR)" clean
+endif
+
+install: modules_install
 
 dkms-install:
 	install -d "$(DKMS_SRC_DIR)/include/uapi" "$(DKMS_SRC_DIR)/src"

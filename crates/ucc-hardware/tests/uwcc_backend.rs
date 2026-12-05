@@ -1708,7 +1708,7 @@ fn uwcc_backend_api_version_and_capability_flags_enforcement() {
 
     let ec_and_deadman = Arc::new(MockUwccTransport::chassis_0x1a_default());
     let mut info_dm = ec_and_deadman.get_info().unwrap();
-    info_dm.flags = UWCC_FLAG_HAS_EC | ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN;
+    info_dm.flags = UWCC_FLAG_HAS_EC | ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN_TOKEN;
     ec_and_deadman.set_info(info_dm);
     let ec_dm_backend = UwccBackend::new(ec_and_deadman, None, None);
     assert!(ec_dm_backend.capabilities().device.fan_control);

@@ -49,7 +49,10 @@ pub const UWCC_FLAG_HAS_PWBT: u32 = 1 << 5;
 pub const UWCC_FLAG_HAS_PWDB: u32 = 1 << 6;
 pub const UWCC_FLAG_HAS_MUX: u32 = 1 << 7;
 pub const UWCC_FLAG_GPU_POWER_EIGHTH_WATTS: u32 = 1 << 8;
+/// Legacy write-only (`_IOW`) dead-man capability bit (pre-C03 kernel modules).
 pub const UWCC_FLAG_HAS_DEADMAN: u32 = 1 << 9;
+/// C03 read/write (`_IOWR`) kernel-issued monotonic token dead-man capability bit.
+pub const UWCC_FLAG_HAS_DEADMAN_TOKEN: u32 = 1 << 10;
 
 /// Heartbeat flags and timeout bounds for `UWCC_IOC_HEARTBEAT` (`0x09`).
 pub const UWCC_HB_CLAIM: u32 = 1 << 0;
@@ -347,23 +350,24 @@ pub trait UwccTransport: Send + Sync {
         ))
     }
 
-    /// Returns `true` when the kernel driver advertises `UWCC_FLAG_HAS_DEADMAN`
-    /// for the current UAPI version. Fails closed (`false`) if `get_info` fails.
+    /// Returns `true` when the kernel driver advertises C03 kernel-issued token support
+    /// (`UWCC_FLAG_HAS_DEADMAN_TOKEN`) for the current UAPI version. Fails closed (`false`)
+    /// if `get_info` fails or the loaded module only advertises the legacy `_IOW` bit.
     fn has_deadman(&self) -> bool {
         self.get_info().is_ok_and(|info| {
-            info.api_version == UWCC_API_VERSION && (info.flags & UWCC_FLAG_HAS_DEADMAN) != 0
+            info.api_version == UWCC_API_VERSION && (info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0
         })
     }
 
     /// Claims fan dead-man ownership (`UWCC_HB_CLAIM`, `seq = 0`, `owner_generation = 0`)
     /// on `/dev/uwcc` and returns the kernel-issued monotonic lease token (`>= 1`).
     ///
-    /// Fails closed with [`PlatformError::Unsupported`] when `UWCC_FLAG_HAS_DEADMAN`
+    /// Fails closed with [`PlatformError::Unsupported`] when `UWCC_FLAG_HAS_DEADMAN_TOKEN`
     /// is absent or the kernel returns `ENOTTY`.
     fn claim_fan_owner(&self, timeout_ms: u32) -> Result<u64, PlatformError> {
         if !self.has_deadman() {
             return Err(PlatformError::Unsupported(
-                "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN; fail-closed",
+                "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN_TOKEN (C03); upgrade/reload uwcc-rs DKMS (fail-closed)",
             ));
         }
         if timeout_ms != 0 && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&timeout_ms) {
@@ -388,7 +392,7 @@ pub trait UwccTransport: Send + Sync {
     /// Sends a periodic dead-man watchdog heartbeat (`flags = 0`) for an active fan owner
     /// using the kernel-issued `owner_generation` lease token.
     ///
-    /// Fails closed with [`PlatformError::Unsupported`] when `UWCC_FLAG_HAS_DEADMAN`
+    /// Fails closed with [`PlatformError::Unsupported`] when `UWCC_FLAG_HAS_DEADMAN_TOKEN`
     /// is absent or the kernel returns `ENOTTY`.
     fn send_fan_heartbeat(
         &self,
@@ -398,7 +402,7 @@ pub trait UwccTransport: Send + Sync {
     ) -> Result<(), PlatformError> {
         if !self.has_deadman() {
             return Err(PlatformError::Unsupported(
-                "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN; fail-closed",
+                "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN_TOKEN (C03); upgrade/reload uwcc-rs DKMS (fail-closed)",
             ));
         }
         if owner_generation == 0 || owner_generation == u64::MAX {
@@ -765,7 +769,7 @@ impl MockUwccTransport {
                     | UWCC_FLAG_HAS_PWDB
                     | UWCC_FLAG_HAS_MUX
                     | UWCC_FLAG_GPU_POWER_EIGHTH_WATTS
-                    | UWCC_FLAG_HAS_DEADMAN,
+                    | UWCC_FLAG_HAS_DEADMAN_TOKEN,
             }),
             regs: Mutex::new(BTreeMap::new()),
             smrw_table: Mutex::new(BTreeMap::new()),
