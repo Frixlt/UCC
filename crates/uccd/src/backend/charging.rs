@@ -666,6 +666,8 @@ impl LiveUccdBackend {
                         }
                     }
                 }
+            } else if explicit_start || explicit_end {
+                return Err(Box::new(rb));
             }
         }
 
@@ -1537,8 +1539,9 @@ impl LiveUccdBackend {
         true
     }
 
-    /// Best-effort charging wrapper used by shutdown restore (`ISSUE-08`, `ISSUE-24`).
+    /// Best-effort charging wrapper used by shutdown/AC/resume restore (`ISSUE-08`, `ISSUE-24`).
     pub(super) fn apply_charging_settings_for_profile(&self, profile: &UccProfile) {
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         match self.apply_charging_settings_checked(profile, None, None, ChargingSkipMask::default())
         {
             Ok(rb) => self.record_committed_charging_for_profile(profile, Some(&rb)),

@@ -1445,8 +1445,11 @@ impl LiveUccdBackend {
                 self.apply_wakeup_policy_from_settings(&val);
             }
         }
-        if self.power_devices.revision() == committed_pd_rev {
-            *self.lock_mutex(&self.last_power_device_revision) = Some(committed_pd_rev);
+        {
+            let mut last_rev = self.lock_mutex(&self.last_power_device_revision);
+            if self.power_devices.revision() == committed_pd_rev {
+                *last_rev = Some(committed_pd_rev);
+            }
         }
         if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0 {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);

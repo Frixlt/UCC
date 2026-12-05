@@ -1173,13 +1173,18 @@ impl LiveUccdBackend {
             }
 
             let has_other_in_flight_tx = self.in_flight_profile_txs.load(Ordering::SeqCst) > 1;
+            let managed_tdp_len = if has_tdps { target_tdps.len() } else { 0 };
             let mut rewrote_odm_in_phase3 = false;
             if self.write_aborted_by_shutdown() {
                 return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
             }
             if let Some(code) = target_odm_code {
-                if self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq {
-                    let odm_ok = if hw_odm_prev_present
+                let odm_dirty = self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq;
+                let tdp_dirty_for_odm = managed_tdp_len < self.capabilities.tdp_channels
+                    && self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq;
+                if odm_dirty || tdp_dirty_for_odm {
+                    let odm_ok = if !tdp_dirty_for_odm
+                        && hw_odm_prev_present
                         && matches!(self.platform.read_perf_profile(), Ok(actual) if actual == code)
                     {
                         true
@@ -1224,7 +1229,6 @@ impl LiveUccdBackend {
             }
             let tdp_dirty = rewrote_odm_in_phase3
                 || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq;
-            let managed_tdp_len = if has_tdps { target_tdps.len() } else { 0 };
             if tdp_dirty && has_tdps {
                 for (idx, &target_w) in target_tdps.iter().enumerate() {
                     if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
@@ -1243,7 +1247,7 @@ impl LiveUccdBackend {
             }
             if (tdp_dirty || has_other_in_flight_tx)
                 && managed_tdp_len < self.capabilities.tdp_channels
-                && committed_profile.odm_profile_name.is_none()
+                && target_odm_code.is_none()
             {
                 for idx in managed_tdp_len..self.capabilities.tdp_channels {
                     if let Some(base_w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
@@ -1682,9 +1686,7 @@ impl LiveUccdBackend {
 
             let hw_tdps = (0..self.capabilities.tdp_channels)
                 .map(|idx| {
-                    if idx < committed_profile.odm_power_limits.len()
-                        || committed_profile.odm_profile_name.is_some()
-                    {
+                    if idx < committed_profile.odm_power_limits.len() || target_odm_code.is_some() {
                         let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
                         inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
                         drop(inflight);
@@ -1694,7 +1696,7 @@ impl LiveUccdBackend {
                     }
                 })
                 .collect();
-            let hw_odm = if committed_profile.odm_profile_name.is_some() {
+            let hw_odm = if target_odm_code.is_some() {
                 let mut inflight = self.lock_mutex(&self.in_flight_odm_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
                 drop(inflight);
@@ -2364,7 +2366,10 @@ impl LiveUccdBackend {
                             if self.write_aborted_by_shutdown() {
                                 return true;
                             }
-                            if self.read_rw(&self.active_profile).id == fallback_profile.id {
+                            let active_now = self.read_rw(&self.active_profile).clone();
+                            if active_now.id == fallback_profile.id
+                                && active_now.odm_power_limits.is_empty()
+                            {
                                 let init_tdps = self.lock_mutex(&self.initial_tdp_defaults).clone();
                                 let channels = prev_active
                                     .odm_power_limits
@@ -2417,7 +2422,9 @@ impl LiveUccdBackend {
                                     let mut latest =
                                         self.lock_mutex(&self.latest_committed_profile);
                                     if let Some(ref mut rec) = *latest {
-                                        if rec.profile.id == fallback_profile.id {
+                                        if rec.profile.id == fallback_profile.id
+                                            && rec.profile.odm_power_limits.is_empty()
+                                        {
                                             rec.hw_tdps = refreshed_tdps;
                                         }
                                     }

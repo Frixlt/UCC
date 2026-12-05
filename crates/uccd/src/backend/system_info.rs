@@ -305,10 +305,23 @@ impl LiveUccdBackend {
             gpus.push((vendor, base_class, bus, is_boot_vga, model));
         }
 
-        let has_discrete_gpu = gpus
+        let is_amd_dgpu_name = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            [
+                "radeon rx",
+                "radeon pro",
+                "navi",
+                "firepro",
+                "instinct",
+                "radeon vii",
+            ]
             .iter()
-            .any(|(vendor, _, bus, _, _)| *vendor == 0x10de || (*vendor == 0x8086 && *bus != 0));
+            .any(|kw| lower.contains(kw))
+        };
         let is_amd_apu_name = |name: &str| {
+            if is_amd_dgpu_name(name) {
+                return false;
+            }
             let lower = name.to_ascii_lowercase();
             [
                 "radeon graphics",
@@ -334,6 +347,15 @@ impl LiveUccdBackend {
             .iter()
             .any(|kw| lower.contains(kw))
         };
+        let has_intel_igpu = gpus
+            .iter()
+            .any(|(vendor, _, bus, _, _)| *vendor == 0x8086 && *bus == 0);
+        let has_non_amd_dgpu = gpus
+            .iter()
+            .any(|(vendor, _, bus, _, _)| *vendor == 0x10de || (*vendor == 0x8086 && *bus != 0));
+        let has_named_amd_apu = gpus.iter().any(|(vendor, base_class, bus, _, model)| {
+            *vendor == 0x1002 && (*bus == 0 || (*base_class == 0x030000 && is_amd_apu_name(model)))
+        });
 
         let mut igpu_model = String::new();
         let mut dgpu_model = String::new();
@@ -341,9 +363,15 @@ impl LiveUccdBackend {
             let is_igpu = match vendor {
                 0x8086 => bus == 0,
                 0x1002 => {
-                    bus == 0
-                        || (base_class == 0x030000
-                            && (is_boot_vga || has_discrete_gpu || is_amd_apu_name(&model)))
+                    if bus == 0 {
+                        true
+                    } else if has_intel_igpu || is_amd_dgpu_name(&model) {
+                        false
+                    } else {
+                        base_class == 0x030000
+                            && (is_amd_apu_name(&model)
+                                || (!has_named_amd_apu && (is_boot_vga || has_non_amd_dgpu)))
+                    }
                 }
                 _ => false,
             };

@@ -516,13 +516,21 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
   ++m_activeProfileRequestSeq;
   const QString qId = QString::fromStdString( profileId );
 
-  if ( !qId.isEmpty() && m_activeProfileId != qId )
+  const bool activeIdChanged = !qId.isEmpty() && m_activeProfileId != qId;
+  if ( activeIdChanged )
   {
     m_activeProfileId = qId;
     m_activeAutoControlWC.reset();
-    emit activeProfileChanged();
     qDebug() << "Active profile updated from signal:" << qId;
   }
+
+  if ( m_defaultProfilesData.isEmpty() )
+    updateProfiles( false );
+  else
+    updateActiveProfileIndex();
+
+  if ( activeIdChanged )
+    emit activeProfileChanged();
 
   // Propagate keyboard / fan sub-profile changes regardless of whether the
   // top-level profile ID changed. Clients that only care about sub-profiles
@@ -542,11 +550,6 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
     emit activeFanProfileChanged( fpId );
     qDebug() << "Active fan profile updated from signal:" << fpId;
   }
-
-  if ( m_defaultProfilesData.isEmpty() )
-    updateProfiles( false );
-  else
-    updateActiveProfileIndex();
 }
 
 void ProfileManager::onPowerStateChanged( const QString &state )

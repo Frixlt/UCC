@@ -17,6 +17,13 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
+
+const _HAS_BOX_ORIENTATION = 'orientation' in St.BoxLayout.prototype;
+function boxOrientationProps(vertical) {
+    return _HAS_BOX_ORIENTATION
+        ? { orientation: vertical ? Clutter.Orientation.VERTICAL : Clutter.Orientation.HORIZONTAL }
+        : { vertical };
+}
 import Shell from 'gi://Shell';
 
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -312,7 +319,7 @@ class UccIndicator extends PanelMenu.Button {
 
     _buildDashboardTab() {
         const box = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL,
+            ...boxOrientationProps(true),
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -332,7 +339,7 @@ class UccIndicator extends PanelMenu.Button {
         });
         box.add_child(this._cpuTitleLabel);
 
-        const cpuGrid = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, style_class: 'ucc-grid' });
+        const cpuGrid = new St.BoxLayout({ ...boxOrientationProps(true), style_class: 'ucc-grid' });
         this._lCpuTemp  = labelRow('Temp');   cpuGrid.add_child(this._lCpuTemp.box);
         this._lCpuFreq  = labelRow('Freq');   cpuGrid.add_child(this._lCpuFreq.box);
         this._lCpuPower = labelRow('Power');  cpuGrid.add_child(this._lCpuPower.box);
@@ -346,7 +353,7 @@ class UccIndicator extends PanelMenu.Button {
         });
         box.add_child(this._gpuTitleLabel);
 
-        const gpuGrid = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, style_class: 'ucc-grid' });
+        const gpuGrid = new St.BoxLayout({ ...boxOrientationProps(true), style_class: 'ucc-grid' });
         this._lGpuTemp  = labelRow('Temp');   gpuGrid.add_child(this._lGpuTemp.box);
         this._lGpuFreq  = labelRow('Freq');   gpuGrid.add_child(this._lGpuFreq.box);
         this._lGpuPower = labelRow('Power');  gpuGrid.add_child(this._lGpuPower.box);
@@ -354,7 +361,7 @@ class UccIndicator extends PanelMenu.Button {
         box.add_child(gpuGrid);
 
         // Water cooler metrics (hidden until supported)
-        this._wcMetricsBox = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, style_class: 'ucc-cpu-gpu-model' });
+        this._wcMetricsBox = new St.BoxLayout({ ...boxOrientationProps(true), style_class: 'ucc-cpu-gpu-model' });
         this._wcMetricsBox.visible = false;
         this._wcMetricsBox.add_child(new St.Label({ text: 'Water Cooler', style_class: 'ucc-section-title' }));
         this._lWcFan  = labelRow('Fan');   this._wcMetricsBox.add_child(this._lWcFan.box);
@@ -377,7 +384,7 @@ class UccIndicator extends PanelMenu.Button {
             overlay_scrollbars: true,
         });
         const box = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL,
+            ...boxOrientationProps(true),
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -386,7 +393,7 @@ class UccIndicator extends PanelMenu.Button {
         // System Profile
         box.add_child(new St.Label({ text: 'System Profile', style_class: 'ucc-section-title' }));
         this._profileListBox = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL,
+            ...boxOrientationProps(true),
             style_class: 'ucc-chooser-list',
             x_expand: true,
         });
@@ -396,7 +403,7 @@ class UccIndicator extends PanelMenu.Button {
         this._fanProfileHeader = new St.Label({ text: 'Fan Profile', style_class: 'ucc-section-title' });
         box.add_child(this._fanProfileHeader);
         this._fanProfileListBox = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL,
+            ...boxOrientationProps(true),
             style_class: 'ucc-chooser-list',
             x_expand: true,
         });
@@ -406,7 +413,7 @@ class UccIndicator extends PanelMenu.Button {
         this._kbProfileHeader = new St.Label({ text: 'Keyboard Profile', style_class: 'ucc-section-title' });
         box.add_child(this._kbProfileHeader);
         this._kbProfileListBox = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL,
+            ...boxOrientationProps(true),
             style_class: 'ucc-chooser-list',
             x_expand: true,
         });
@@ -419,7 +426,7 @@ class UccIndicator extends PanelMenu.Button {
 
     _buildHardwareTab() {
         const box = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL,
+            ...boxOrientationProps(true),
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -546,7 +553,7 @@ class UccIndicator extends PanelMenu.Button {
 
     _buildWaterCoolerTab() {
         const box = new St.BoxLayout({
-            orientation: Clutter.Orientation.VERTICAL,
+            ...boxOrientationProps(true),
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -621,7 +628,7 @@ class UccIndicator extends PanelMenu.Button {
         // Ordered as Off / 7V / 8V / 11V to match KDE applet
         box.add_child(new St.Label({ text: 'Pump Voltage', style_class: 'ucc-section-title' }));
         this._pumpVoltageBox = new St.BoxLayout({
-            orientation: Clutter.Orientation.HORIZONTAL,
+            ...boxOrientationProps(false),
             style_class: 'ucc-combo-row',
             x_expand: true,
         });
@@ -913,7 +920,7 @@ class UccIndicator extends PanelMenu.Button {
                 } else if (this._tabButtons['watercooler']) {
                     this._tabButtons['watercooler'].visible = false;
                     if (this._activeTab === 'watercooler') {
-                        this._selectTab('overview');
+                        this._selectTab('dashboard');
                     }
                 }
             }
@@ -1011,7 +1018,11 @@ class UccIndicator extends PanelMenu.Button {
                     s.activeProfileId = activeProfileObj.id ?? '';
                     s.activeProfileName = activeProfileObj.name ?? '';
                     s.activeProfileFanId = activeProfileObj.fan?.fanProfile ?? '';
+                    const oldAutoControl = s.wcAutoControl;
                     s.wcAutoControl = activeProfileObj.fan?.autoControlWC ?? true;
+                    if (oldAutoControl !== s.wcAutoControl) {
+                        this._updateWaterCoolerControlsEnabled();
+                    }
                 } catch { /* ignore */ }
             }
 
@@ -1256,6 +1267,7 @@ class UccIndicator extends PanelMenu.Button {
                     setLabelText(this._brightnessValueLabel, `${br}%`);
                 }
             } else if (br !== null && br < 0) {
+                s.displayBrightness = -1;
                 if (this._brightnessSlider.reactive) this._brightnessSlider.reactive = false;
                 if (this._brightnessSlider.opacity !== 128) this._brightnessSlider.opacity = 128;
                 setLabelText(this._brightnessValueLabel, '—');

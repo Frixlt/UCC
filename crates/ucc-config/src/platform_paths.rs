@@ -45,10 +45,15 @@ where
 
     match platform {
         PathPlatform::Unix => {
+            let abs_env = |key: &str| {
+                get_env(key)
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
+            };
             let system_config_dir = PathBuf::from("/etc/ucc");
-            let user_config_dir = non_empty("XDG_CONFIG_HOME")
+            let user_config_dir = abs_env("XDG_CONFIG_HOME")
                 .map(|p| PathBuf::from(p).join("ucc"))
-                .or_else(|| non_empty("HOME").map(|h| Path::new(&h).join(".config").join("ucc")))
+                .or_else(|| abs_env("HOME").map(|h| Path::new(&h).join(".config").join("ucc")))
                 .unwrap_or_else(|| PathBuf::from("/var/lib/ucc/user-config"));
             let runtime_dir = PathBuf::from("/run/ucc");
             PlatformPaths {

@@ -10,6 +10,7 @@
 #include <QScrollArea>
 #include <QSpinBox>
 #include <QJsonDocument>
+#include <QSet>
 #include <QSignalBlocker>
 #include <QWheelEvent>
 #include <algorithm>
@@ -490,11 +491,13 @@ void PowerDevicesTab::showStatus(const QString &json) {
   if(m_status->text()!=statusText)
     m_status->setText(statusText);
 
+  QSet<QString> seenPaths;
   for(const auto &value:status[QStringLiteral("devices")].toArray()) {
     const auto result=value.toObject();
     const QString path=result[QStringLiteral("path")].toString();
     const auto it=m_rowByPath.constFind(path);
     if(it==m_rowByPath.constEnd()) continue;
+    seenPaths.insert(path);
     auto *item=m_devices->item(it.value(),4);
     if(!item) continue;
     const QString text=result[QStringLiteral("ok")].toBool()
@@ -505,6 +508,13 @@ void PowerDevicesTab::showStatus(const QString &json) {
       ? QStringLiteral("NVIDIA D0 workaround overrides auto")
       : path;
     if(item->toolTip()!=tip) item->setToolTip(tip);
+  }
+  for(auto it=m_rowByPath.constBegin();it!=m_rowByPath.constEnd();++it) {
+    if(seenPaths.contains(it.key())) continue;
+    if(auto *item=m_devices->item(it.value(),4)) {
+      if(item->text()!=QStringLiteral("—")) item->setText(QStringLiteral("—"));
+      if(item->toolTip()!=it.key()) item->setToolTip(it.key());
+    }
   }
 }
 }

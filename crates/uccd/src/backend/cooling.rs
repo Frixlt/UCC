@@ -1689,6 +1689,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn delete_custom_fan_profile_impl(&self, id: &str) -> bool {
+        let id = id.trim();
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };

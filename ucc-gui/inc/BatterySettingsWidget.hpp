@@ -76,11 +76,14 @@ public:
     const auto ends=QJsonDocument::fromJson(data.value(QStringLiteral("GetChargeEndAvailableThresholds")).toString().toUtf8()).array();
     m_hasStartThreshold=!starts.isEmpty();
     m_thresholds=!ends.isEmpty();
-    m_form->setRowVisible(m_limit,m_thresholds);
+    const int start=data.value(QStringLiteral("GetChargeStartThreshold"),-1).toInt(),end=data.value(QStringLiteral("GetChargeEndThreshold"),-1).toInt();
+    const QString chargeType=data.value(QStringLiteral("GetChargeType")).toString();
+    m_hasChargeType=!chargeType.isEmpty();
     m_limit->clear();
-    m_limit->addItem(QStringLiteral("Full capacity (100%)"),QStringLiteral("full"));
+    const bool fullOk = m_hasChargeType || ends.contains(100);
     const bool reducedOk = ends.contains(90) && (!m_hasStartThreshold || starts.contains(60));
     const bool stationaryOk = ends.contains(80) && (!m_hasStartThreshold || starts.contains(40));
+    if(fullOk) m_limit->addItem(QStringLiteral("Full capacity (100%)"),QStringLiteral("full"));
     if(m_hasStartThreshold) {
       if(reducedOk) m_limit->addItem(QStringLiteral("Reduced (60–90%)"),QStringLiteral("reduced"));
       if(stationaryOk) m_limit->addItem(QStringLiteral("Stationary (40–80%)"),QStringLiteral("stationary"));
@@ -88,9 +91,6 @@ public:
       if(reducedOk) m_limit->addItem(QStringLiteral("Reduced (90%)"),QStringLiteral("reduced"));
       if(stationaryOk) m_limit->addItem(QStringLiteral("Stationary (80%)"),QStringLiteral("stationary"));
     }
-    const int start=data.value(QStringLiteral("GetChargeStartThreshold"),-1).toInt(),end=data.value(QStringLiteral("GetChargeEndThreshold"),-1).toInt();
-    const QString chargeType=data.value(QStringLiteral("GetChargeType")).toString();
-    m_hasChargeType=!chargeType.isEmpty();
     const bool custom=m_hasChargeType ? (chargeType==QLatin1String("Custom")) : (end>=0 && end<100);
     QString preset=QStringLiteral("full");
     if(m_hasStartThreshold) {
@@ -101,14 +101,16 @@ public:
       if(custom && preset==QLatin1String("full") && end>=0) {m_limit->addItem(QStringLiteral("Current (%1%)").arg(end),QStringLiteral("current"));preset=QStringLiteral("current");}
     }
     int presetIdx = m_limit->findData(preset);
-    if(presetIdx < 0 && custom && end >= 0) {
+    if(presetIdx < 0 && end >= 0) {
       const QString label = (m_hasStartThreshold && start >= 0)
         ? QStringLiteral("Current (%1–%2%)").arg(start).arg(end)
         : QStringLiteral("Current (%1%)").arg(end);
       m_limit->addItem(label, QStringLiteral("current"));
       presetIdx = m_limit->findData(QStringLiteral("current"));
     }
-    m_limit->setCurrentIndex(presetIdx >= 0 ? presetIdx : 0);
+    m_thresholds = m_thresholds && m_limit->count() > 0;
+    m_form->setRowVisible(m_limit,m_thresholds);
+    if(m_limit->count() > 0) m_limit->setCurrentIndex(presetIdx >= 0 ? presetIdx : 0);
     const bool available=m_mode->count()>0 || m_priority->count()>0 || m_thresholds;
     setControlsEnabled(available);
     if(!statusOverride.isEmpty()) setStatusText(statusOverride);
@@ -148,7 +150,10 @@ private:
           if(m_current.value(QStringLiteral("GetChargeType")).toString()!=QLatin1String("Standard")) {
             ops.push_back({[this](auto cb){ m_client->setChargeTypeAsync("Standard", this, std::move(cb)); }});
           }
-        } else if(ends.contains(100) && curEnd!=100) {
+        } else if(!ends.contains(100)) {
+          setStatusText(QStringLiteral("This charge limit is not supported by the battery."));
+          return;
+        } else if(curEnd!=100) {
           ops.push_back({[this](auto cb){ m_client->setChargeEndThresholdAsync(100, this, std::move(cb)); }});
         }
       } else {

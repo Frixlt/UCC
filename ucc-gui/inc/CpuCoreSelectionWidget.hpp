@@ -40,6 +40,10 @@ public:
     m_status=new QLabel("Loading CPU types…");m_status->setWordWrap(true);m_status->setObjectName("muted");layout->addWidget(m_status);
     connect(m_mode,&QComboBox::currentIndexChanged,this,[this]{updateControls();if(!m_loading) emit selectionChanged();});
     updateControls();
+    reloadTopology();
+  }
+  bool isAvailable() const {return m_available;}
+  void reloadTopology() {
     readUccdAsync(this,"GetCpuTopologyJSON",{},[this](std::optional<QVariant> reply){
       setTopology(reply ? QJsonDocument::fromJson(reply->toString().toUtf8()).array() : QJsonArray{});
     });
@@ -49,6 +53,7 @@ public:
   void setEditable(bool editable) {m_editable=editable && !readOnlyPreview;updateControls();}
   void setProfile(const QJsonObject& cpu) {
     m_loaded=cpu;m_loading=true;
+    clearMissingCpus();
     if(m_available) for(const auto& id:cpu["enabledCores"].toArray()) { const int cid=id.toInt(-1); if(cid>=0 && !m_checks.contains(cid)) addCpu(cid,"missing",false,{}); }
     m_mode->setCurrentIndex(cpu["enabledCores"].isArray() ? 1 : 0);
     applyLoadedSelection();m_loading=false;updateControls();
@@ -74,15 +79,27 @@ protected:
     emit contentHeightChanged(event->size().height());
   }
 private:
+  void clearMissingCpus() {
+    QList<int> toRemove;
+    for(auto it=m_types.cbegin();it!=m_types.cend();++it) if(it.value()==QLatin1String("missing")) toRemove.append(it.key());
+    for(int id:toRemove) {
+      if(auto* check=m_checks.take(id)) { m_grid->removeWidget(check); delete check; }
+      m_types.remove(id);
+    }
+  }
   void setTopology(const QJsonArray& topology) {
     m_loading=true;
+    clearMissingCpus();
     for(const auto& value:topology) {
       const auto row=value.toObject();const int id=row["id"].toInt(-1);if(id<0 || m_checks.contains(id)) continue;
       addCpu(id,row["type"].toString(),!row["hotpluggable"].toBool(),row);
     }
-    // Retain saved IDs from a different topology until the user removes them.
-    for(const auto& id:m_loaded["enabledCores"].toArray()) { const int cid=id.toInt(-1); if(cid>=0 && !m_checks.contains(cid)) addCpu(cid,"missing",false,{}); }
-    m_available=!topology.isEmpty();applyLoadedSelection();m_loading=false;updateControls();
+    m_available=!topology.isEmpty();
+    // Retain saved IDs from a different topology only when local topology is known.
+    if(m_available) {
+      for(const auto& id:m_loaded["enabledCores"].toArray()) { const int cid=id.toInt(-1); if(cid>=0 && !m_checks.contains(cid)) addCpu(cid,"missing",false,{}); }
+    }
+    applyLoadedSelection();m_loading=false;updateControls();
     m_status->setText(m_available ? "P = performance core · E = efficient core" : "Individual CPU selection requires CPU topology from the updated daemon.");
   }
   void addCpu(int id,const QString& type,bool mandatory,const QJsonObject& info) {
@@ -98,7 +115,7 @@ private:
     });
   }
   void applyLoadedSelection() {
-    QSet<int> ids;const auto mask=m_loaded["enabledCores"].toArray();for(const auto& id:mask) ids.insert(id.toInt());
+    QSet<int> ids;const auto mask=m_loaded["enabledCores"].toArray();for(const auto& id:mask) { const int cid=id.toInt(-1); if(cid>=0) ids.insert(cid); }
     const int count=m_loaded["onlineCores"].toInt(static_cast<int>(m_checks.size()));int index=0;
     for(auto it=m_checks.begin();it!=m_checks.end();++it) {
       const QSignalBlocker guard(it.value());
@@ -126,7 +143,7 @@ private:
   }
   void updateControls() {
     m_panel->setVisible(individual());m_mode->setEnabled(m_editable && m_available);
-    for(auto it=m_checks.begin();it!=m_checks.end();++it) it.value()->setEnabled(m_editable && !m_mandatory.contains(it.key()));
+    for(auto it=m_checks.begin();it!=m_checks.end();++it) it.value()->setEnabled(m_editable && m_available && !m_mandatory.contains(it.key()));
     for(auto it=m_presets.begin();it!=m_presets.end();++it) it.value()->setEnabled(m_editable && m_available && (it.key()=="All" || m_types.values().contains(it.key())));
     layout()->invalidate();
     setMinimumHeight(layout()->totalSizeHint().height());

@@ -1408,7 +1408,7 @@ void MainWindow::connectSignals()
 
   connect( m_profileManager.get(), &ProfileManager::activeProfileChanged,
            this, [this]() {
-    if ( m_initializing ) return;  // defer to onAllProfilesChanged after init
+    if ( m_initializing || m_profileChanged || m_saveInProgress ) return;  // defer to init or preserve in-progress edits
     qDebug() << "activeProfileChanged signal received, updating UI";
     loadProfileDetails( m_profileManager->activeProfileId() );
   } );
@@ -2473,6 +2473,11 @@ void MainWindow::onPrepareForSleep( bool goingToSleep )
 
 void MainWindow::onActiveProfileIndexChanged()
 {
+  if ( m_profileChanged || m_saveInProgress )
+  {
+    updateButtonStates();
+    return;
+  }
   int activeIndex = m_profileManager->activeProfileIndex();
   if ( m_profileCombo->currentIndex() != activeIndex )
   {
@@ -4361,6 +4366,8 @@ void MainWindow::onUccdConnectionChanged( bool connected )
       m_cpuCoresSlider->setMaximum( nCores );
     }
   }
+  if ( m_cpuCoreSelection && !m_cpuCoreSelection->isAvailable() )
+    m_cpuCoreSelection->reloadTopology();
 
   // Repopulate driver-reported option lists
   const bool willReloadProfile = !m_currentLoadedProfile.isEmpty() && !m_profileChanged && !m_saveInProgress;
