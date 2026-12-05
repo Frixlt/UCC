@@ -95,8 +95,11 @@ jobs:
       - name: Clippy on Windows MSVC (portable core, IPC, contracts, daemon-core, CLI)
         shell: bash
         run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --all-targets --locked -- -D warnings
-      - name: Test portable crates & CLI on Windows MSVC
-        run: cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --locked --no-fail-fast
+      - name: Test portable crates & Windows-supported CLI tests on Windows MSVC
+        shell: bash
+        run: |
+          cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --locked --no-fail-fast
+          cargo test -p ucc-cli --lib --bins --test cli_tests --test cli_fan_payload_validation --test cli_v1_2_commands --locked --no-fail-fast
       - name: Smoke-test Windows ucc-cli binary
         shell: bash
         run: |

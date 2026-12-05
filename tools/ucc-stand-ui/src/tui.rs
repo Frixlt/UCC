@@ -2,7 +2,7 @@
 //! Interactive Terminal UI (TUI) renderer and command dispatcher (`STAND.TUI`).
 
 use std::fmt::Write as _;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 use crate::session::{StandSession, StandUiError};
 
@@ -338,7 +338,8 @@ pub struct TuiRunSummary {
     pub terminal_restored: bool,
 }
 
-const ANSI_ENTER_ALT_SCREEN: &str = "\x1b[?1049h\x1b[?25l";
+const MAX_TUI_LINE_BYTES: usize = 4096;
+const ANSI_ENTER_ALT_SCREEN: &str = "\x1b[?1049h";
 const ANSI_CLEAR_HOME: &str = "\x1b[2J\x1b[H";
 const ANSI_RESTORE_TERMINAL: &str = "\x1b[?25h\x1b[?1049l";
 
@@ -350,15 +351,29 @@ struct TerminalGuard<'a, W: Write> {
 
 impl<'a, W: Write> TerminalGuard<'a, W> {
     fn enter(writer: &'a mut W, use_ansi: bool) -> io::Result<Self> {
-        if use_ansi {
-            writer.write_all(ANSI_ENTER_ALT_SCREEN.as_bytes())?;
-            writer.flush()?;
-        }
-        Ok(Self {
+        // Construct guard BEFORE writing so Drop always attempts restoration on partial write / flush error.
+        let guard = Self {
             writer,
             use_ansi,
             entered: use_ansi,
-        })
+        };
+        if use_ansi {
+            guard.writer.write_all(ANSI_ENTER_ALT_SCREEN.as_bytes())?;
+            guard.writer.flush()?;
+        }
+        Ok(guard)
+    }
+
+    fn restore(mut self) -> bool {
+        if !self.use_ansi || !self.entered {
+            self.entered = false;
+            return true;
+        }
+        self.entered = false;
+        self.writer
+            .write_all(ANSI_RESTORE_TERMINAL.as_bytes())
+            .and_then(|()| self.writer.flush())
+            .is_ok()
     }
 }
 
@@ -371,8 +386,33 @@ impl<W: Write> Drop for TerminalGuard<'_, W> {
     }
 }
 
+fn read_bounded_tui_line<R: BufRead>(input: &mut R) -> io::Result<Option<Result<String, ()>>> {
+    let mut buf = Vec::new();
+    let n = input
+        .by_ref()
+        .take((MAX_TUI_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_TUI_LINE_BYTES {
+        // Drain remainder of overlong line until newline or EOF.
+        let mut discard = Vec::new();
+        while !buf.ends_with(b"\n") {
+            discard.clear();
+            let more = input.by_ref().take(4096).read_until(b'\n', &mut discard)?;
+            if more == 0 || discard.ends_with(b"\n") {
+                break;
+            }
+        }
+        return Ok(Some(Err(())));
+    }
+    Ok(Some(Ok(String::from_utf8_lossy(&buf).into_owned())))
+}
+
 /// Runs an interactive TUI command/render loop over `input` and `output`,
-/// guaranteeing terminal restoration on normal exit, I/O error, or panic.
+/// sanitizing status messages, bounding line reads, handling `BrokenPipe` cleanly,
+/// and guaranteeing terminal restoration on normal exit, I/O error, or panic.
 pub fn run_interactive_tui<R: BufRead, W: Write>(
     session: &mut StandSession,
     mut input: R,
@@ -382,60 +422,94 @@ pub fn run_interactive_tui<R: BufRead, W: Write>(
 ) -> io::Result<TuiRunSummary> {
     let mut commands_processed = 0usize;
     let mut playing = false;
-    {
-        let guard = TerminalGuard::enter(&mut output, use_ansi)?;
-        let mut status_msg = String::from("READY (play/pause/replay/n/p/seek/branch/switch/q)");
-        loop {
+    let clamped_w = width.clamp(60, 512);
+
+    let guard = match TerminalGuard::enter(&mut output, use_ansi) {
+        Ok(g) => g,
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+            return Ok(TuiRunSummary {
+                commands_processed: 0,
+                playing: false,
+                final_step: session.current_step(),
+                terminal_restored: false,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
+    let mut status_msg = String::from("READY (play/pause/replay/n/p/seek/branch/switch/q)");
+    loop {
+        let render_res: io::Result<()> = (|| {
             if guard.use_ansi {
                 guard.writer.write_all(ANSI_CLEAR_HOME.as_bytes())?;
             }
-            let frame = render_tui_frame(session, width);
+            let frame = render_tui_frame(session, clamped_w);
             guard.writer.write_all(frame.as_bytes())?;
             let state_tag = if playing { "PLAYING" } else { "PAUSED" };
-            writeln!(guard.writer, "[{state_tag}] {status_msg}\ncmd> ")?;
-            guard.writer.flush()?;
+            let safe_status = sanitize_terminal_text(&status_msg);
+            let mut status_line = String::with_capacity(clamped_w + 1);
+            push_truncated_line(
+                &mut status_line,
+                &format!("[{state_tag}] {safe_status}"),
+                clamped_w,
+            );
+            guard.writer.write_all(status_line.as_bytes())?;
+            write!(guard.writer, "cmd> ")?;
+            guard.writer.flush()
+        })();
+        match render_res {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(err) => return Err(err),
+        }
 
-            let mut line = String::new();
-            let read_bytes = input.read_line(&mut line)?;
-            if read_bytes == 0 {
-                break;
+        let line = match read_bounded_tui_line(&mut input)? {
+            None => break,
+            Some(Err(())) => {
+                commands_processed += 1;
+                status_msg = format!("ERR: command exceeds {MAX_TUI_LINE_BYTES} bytes");
+                continue;
             }
-            commands_processed += 1;
-            let trimmed = line.trim();
-            match parse_tui_command(trimmed) {
-                Some(action) => {
-                    match &action {
-                        TuiAction::Play(_) => playing = true,
-                        TuiAction::Pause
-                        | TuiAction::Replay
-                        | TuiAction::Seek(_)
-                        | TuiAction::StepBack => {
-                            playing = false;
-                        }
-                        _ => {}
+            Some(Ok(s)) => s,
+        };
+        commands_processed += 1;
+        let trimmed = line.trim();
+        match parse_tui_command(trimmed) {
+            Some(action) => {
+                match &action {
+                    TuiAction::Play(_) => playing = true,
+                    TuiAction::Pause
+                    | TuiAction::Replay
+                    | TuiAction::Seek(_)
+                    | TuiAction::StepBack
+                    | TuiAction::Quit => {
+                        playing = false;
                     }
-                    match apply_tui_action(session, action) {
-                        Ok(true) => {
-                            status_msg = format!("OK (step={})", session.current_step());
-                        }
-                        Ok(false) => break,
-                        Err(err) => {
-                            playing = false;
-                            status_msg = format!("ERR: {err}");
-                        }
+                    _ => {}
+                }
+                match apply_tui_action(session, action) {
+                    Ok(true) => {
+                        status_msg = format!("OK (step={})", session.current_step());
+                    }
+                    Ok(false) => break,
+                    Err(err) => {
+                        playing = false;
+                        status_msg = format!("ERR: {err}");
                     }
                 }
-                None => {
-                    status_msg = format!("Unknown command: `{trimmed}`");
-                }
+            }
+            None => {
+                status_msg = format!("Unknown command: `{trimmed}`");
             }
         }
     }
+
+    let terminal_restored = guard.restore();
     Ok(TuiRunSummary {
         commands_processed,
         playing,
         final_step: session.current_step(),
-        terminal_restored: true,
+        terminal_restored,
     })
 }
 

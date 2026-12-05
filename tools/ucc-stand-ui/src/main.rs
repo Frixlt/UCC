@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! CLI entry point for `ucc-stand-ui` (`--mode tui|gui-html|inspect --steps N --seed S`).
+//! CLI entry point for `ucc-stand-ui` (`--mode tui|tui-interactive|gui-html|gui-serve|inspect --steps N --seed S --bind ADDR`).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types)]
@@ -34,7 +34,7 @@ enum CliAction {
         mode: CliMode,
         steps: usize,
         seed: u64,
-        bind: String,
+        bind: SocketAddr,
     },
 }
 
@@ -46,7 +46,10 @@ where
     let mut mode_str = "tui".to_string();
     let mut steps: usize = 5;
     let mut seed: u64 = 1;
-    let mut bind = "127.0.0.1:8787".to_string();
+    let mut bind: SocketAddr = "127.0.0.1:8787"
+        .parse()
+        .expect("valid default loopback addr");
+    let mut bind_explicit = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -84,7 +87,11 @@ where
                 let Some(raw) = iter.next() else {
                     return Err("Missing value for --bind".to_owned());
                 };
-                bind = raw.as_ref().to_owned();
+                bind = raw
+                    .as_ref()
+                    .parse::<SocketAddr>()
+                    .map_err(|_| format!("Invalid --bind socket address `{}`", raw.as_ref()))?;
+                bind_explicit = true;
             }
             "-h" | "--help" => return Ok(CliAction::Help),
             other => return Err(format!("Unknown argument: {other}")),
@@ -104,6 +111,9 @@ where
         }
     };
 
+    if bind_explicit && mode != CliMode::GuiServe {
+        return Err("--bind is only valid with --mode gui-serve".to_owned());
+    }
     Ok(CliAction::Run {
         mode,
         steps,
@@ -175,6 +185,7 @@ fn main() -> ExitCode {
             let stdout = io::stdout();
             match run_interactive_tui(&mut session, stdin.lock(), stdout.lock(), 80, use_ansi) {
                 Ok(_) => ExitCode::SUCCESS,
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
                 Err(err) => {
                     let _ = writeln!(io::stderr(), "Interactive TUI error: {err}");
                     ExitCode::FAILURE
@@ -183,15 +194,8 @@ fn main() -> ExitCode {
         }
         CliMode::GuiHtml => write_stdout_clean(render_gui_html(&session).as_bytes()),
         CliMode::GuiServe => {
-            let addr: SocketAddr = match bind.parse() {
-                Ok(addr) => addr,
-                Err(err) => {
-                    let _ = writeln!(io::stderr(), "Invalid --bind address `{bind}`: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
             let controller = InteractiveGuiController::from_session(session);
-            let mut server = match InteractiveGuiServer::bind(addr, controller) {
+            let mut server = match InteractiveGuiServer::bind(bind, controller) {
                 Ok(server) => server,
                 Err(err) => {
                     let _ = writeln!(io::stderr(), "Failed to bind GUI server: {err}");
@@ -248,6 +252,9 @@ mod tests {
         assert!(parse_cli_args(["--seed"]).is_err());
         assert!(parse_cli_args(["--seed", "-1"]).is_err());
         assert!(parse_cli_args(["--unknown"]).is_err());
+        assert!(parse_cli_args(["--bind"]).is_err());
+        assert!(parse_cli_args(["--mode", "gui-serve", "--bind", "not-an-addr"]).is_err());
+        assert!(parse_cli_args(["--mode", "tui", "--bind", "127.0.0.1:9000"]).is_err());
     }
 
     #[test]
@@ -259,7 +266,7 @@ mod tests {
                 mode: CliMode::GuiHtml,
                 steps: 10,
                 seed: 42,
-                bind: "127.0.0.1:8787".to_string(),
+                bind: "127.0.0.1:8787".parse().unwrap(),
             }
         );
         assert_eq!(
@@ -268,7 +275,7 @@ mod tests {
                 mode: CliMode::Inspect,
                 steps: MAX_CLI_STEPS,
                 seed: 1,
-                bind: "127.0.0.1:8787".to_string(),
+                bind: "127.0.0.1:8787".parse().unwrap(),
             }
         );
         assert_eq!(
@@ -277,7 +284,7 @@ mod tests {
                 mode: CliMode::Tui,
                 steps: 5,
                 seed: 1,
-                bind: "127.0.0.1:8787".to_string(),
+                bind: "127.0.0.1:8787".parse().unwrap(),
             }
         );
     }

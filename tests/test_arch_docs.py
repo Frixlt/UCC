@@ -446,6 +446,93 @@ BLOCKED
             )
             self.assertTrue(any("requirement_id mismatch" in e for e in errs_replay), errs_replay[:3])
 
+            # 7. Unsigned record (empty signature / none algorithm) FAILS
+            unsigned_rec = make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes)
+            unsigned_rec["signature_algorithm"] = "none"
+            unsigned_rec["signature_hex"] = ""
+            ev_first.write_text(json.dumps(unsigned_rec), encoding="utf-8")
+            errs_unsigned = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+            )
+            self.assertTrue(any("missing or invalid Ed25519 signature" in e for e in errs_unsigned), errs_unsigned[:3])
+
+            # 8. Untrusted signer_key_id FAILS
+            ev_first.write_text(
+                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, signer_key_id="unknown-signer")),
+                encoding="utf-8",
+            )
+            errs_unknown = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+            )
+            self.assertTrue(any("untrusted signer" in e for e in errs_unknown), errs_unknown[:3])
+
+            # 9. Valid signer_key_id signed by a DIFFERENT private key FAILS
+            other_priv = Ed25519PrivateKey.from_private_bytes(bytes([0x99] * 32))
+            ev_first.write_text(
+                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, sign_key=other_priv)),
+                encoding="utf-8",
+            )
+            errs_wrong_key = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+            )
+            self.assertTrue(any("Ed25519 signature verification failed" in e for e in errs_wrong_key), errs_wrong_key[:3])
+
+            # 10. Wrong commit revision (expected_revision mismatch) FAILS
+            ev_first.write_text(
+                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes)),
+                encoding="utf-8",
+            )
+            errs_wrong_rev = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision="2" * 40
+            )
+            self.assertTrue(any("!= expected" in e for e in errs_wrong_rev), errs_wrong_rev[:3])
+
+            # 11. Fail-closed when neither Git repo nor expected_revision is provided
+            errs_no_git = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root
+            )
+            self.assertTrue(any("cannot verify `release_revision`" in e for e in errs_no_git), errs_no_git[:3])
+
+            # 12. Missing / path-traversal evidence & repo_root=None FAIL
+            errs_no_root = check_arch_docs.check_release_evidence_gate(data, "1.2.0")
+            self.assertTrue(any("repo_root` is required" in e for e in errs_no_root), errs_no_root[:3])
+
+            # 13. Mismatched status != passed & target_release mismatch FAIL
+            bad_status = make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes)
+            bad_status["status"] = "skipped"
+            bad_status["signature_hex"] = priv.sign(check_arch_docs.canonical_evidence_payload(bad_status)).hex()
+            ev_first.write_text(json.dumps(bad_status), encoding="utf-8")
+            errs_status = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+            )
+            self.assertTrue(any("must be `passed`" in e for e in errs_status), errs_status[:3])
+
+            # 14. Real Git fixture: HEAD commit ancestor passes, nonexistent commit fails
+            ev_first.write_text(
+                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes)),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q"], cwd=tmp_root, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_root, check=True)
+            subprocess.run(["git", "add", "evidence/ci_report.log"], cwd=tmp_root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_root, check=True)
+            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_root, text=True).strip()
+            # Non-existent rev="1"*40 fails against real git repo
+            errs_fake_git = check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root)
+            self.assertTrue(any("not a verified Git commit ancestor of HEAD" in e for e in errs_fake_git), errs_fake_git[:3])
+            # Re-sign all 1.2.0 records with real head_sha (including bare *.evidence.json form) -> PASSES
+            rev = head_sha
+            for idx, req in enumerate(data["requirement"]):
+                if req["release"] == "1.2.0":
+                    req_id = req["id"]
+                    ev_rel = f"evidence/{req_id}.evidence.json"
+                    rec = make_signed_record(req_id, "evidence/ci_report.log", art_bytes)
+                    (tmp_root / ev_rel).write_text(json.dumps(rec), encoding="utf-8")
+                    req["evidence"] = [ev_rel if idx == 0 else f"evidence:{ev_rel}"]
+            errs_real_git = check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root)
+            self.assertEqual(errs_real_git, [], f"Expected real Git ancestor pass, got: {errs_real_git[:3]}")
+
     def test_v2_thermal_pid_requirement_is_locked_and_enforced(self) -> None:
         self.assertIn("V2.THERMAL.PID", check_arch_docs.APPROVED_REQUIREMENT_IDS)
         contracts, gates = self._valid_contracts_and_gates()
@@ -954,7 +1041,7 @@ BLOCKED
             )
             self.assertTrue(
                 any("lacks a resolvable signed `.evidence.json` record" in e for e in errors),
-                f"Expected missing SHA error for {bad_ev!r}, got: {errors[:5]}",
+                f"Expected missing signed .evidence.json error for {bad_ev!r}, got: {errors[:5]}",
             )
         # .md5 and .mdx are unaffected by DOC_PATH_SUFFIX_RE
         self.assertIsNone(check_arch_docs.DOC_PATH_SUFFIX_RE.search("checksums.md5"))
