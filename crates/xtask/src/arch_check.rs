@@ -4357,6 +4357,17 @@ fn validate_ec_write_clear_mask_body(
         .trim_start_matches("mut ")
         .trim();
     let trimmed = body.trim();
+    if rel_path == KERNEL_VALIDATION_REL_PATH
+        && !param_ident.is_empty()
+        && param_ident != "_"
+        && !code_contains_ident(body, "return")
+        && !body.contains(';')
+    {
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact == format!("super::validation_gen::ec_write_clear_mask_gen({param_ident})") {
+            return;
+        }
+    }
     if param_ident.is_empty()
         || param_ident == "_"
         || !trimmed.starts_with("match")
@@ -4554,6 +4565,80 @@ fn find_monitored_as_aliases<'a>(prod: &str, monitored: &[&'a str]) -> Vec<&'a s
         .collect()
 }
 
+fn extract_validation_gen_reexports(prod: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let bytes = prod.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    while i < n {
+        match bytes[i] {
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if brace_depth == 0
+            && i + 3 <= n
+            && &bytes[i..i + 3] == b"use"
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+            && (i + 3 == n || !is_ident_continue(bytes[i + 3]))
+        {
+            let mut j = i + 3;
+            while j < n && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let stmt_start = j;
+            let mut inner_depth = 0usize;
+            while j < n {
+                if bytes[j] == b'{' {
+                    inner_depth += 1;
+                } else if bytes[j] == b'}' {
+                    inner_depth = inner_depth.saturating_sub(1);
+                } else if bytes[j] == b';' && inner_depth == 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if j < n && bytes[j] == b';' {
+                let compact: String = prod[stmt_start..j]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if let Some(rest) = compact.strip_prefix("super::validation_gen::") {
+                    if let Some(group) = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+                        for item in group.split(',') {
+                            let item = item.trim();
+                            if !item.is_empty()
+                                && item != "*"
+                                && item.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                out.insert(item.to_string());
+                            }
+                        }
+                    } else if !rest.is_empty()
+                        && rest != "*"
+                        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        out.insert(rest.to_string());
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn validate_kernel_validation_source(
     rel_path: &str,
     clear_mask_fn: &str,
@@ -4636,6 +4721,12 @@ fn validate_kernel_validation_source(
         ));
     }
 
+    let allow_ssot_delegation = rel_path == KERNEL_VALIDATION_REL_PATH;
+    let gen_reexports = if allow_ssot_delegation {
+        extract_validation_gen_reexports(&prod)
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let parsed_consts = parse_unique_rust_consts_u64(&prod, &monitored[..14]);
     let mut extracted_vals = std::collections::BTreeMap::<&str, u64>::new();
 
@@ -4655,15 +4746,24 @@ fn validate_kernel_validation_source(
         match parsed_consts.get(name) {
             Some(Ok(Some(actual))) => {
                 extracted_vals.insert(name, *actual);
+                if allow_ssot_delegation && gen_reexports.contains(name) {
+                    violations.push(format!(
+                        "{rel_path}: duplicate safety constant `{name}` (both re-exported and redefined)"
+                    ));
+                }
                 if *actual > max_allowed {
                     violations.push(format!(
                         "{rel_path}: `{name}` relaxed to {actual} (max permitted {max_allowed})"
                     ));
                 }
             }
-            Some(Ok(None)) | None => violations.push(format!(
-                "{rel_path}: missing required safety constant `{name}`"
-            )),
+            Some(Ok(None)) | None => {
+                if !(allow_ssot_delegation && gen_reexports.contains(name)) {
+                    violations.push(format!(
+                        "{rel_path}: missing required safety constant `{name}`"
+                    ));
+                }
+            }
             Some(Err(err)) => violations.push(format!("{rel_path}: {err}")),
         }
     }
@@ -4684,15 +4784,24 @@ fn validate_kernel_validation_source(
                     ));
                 }
             }
-            Some(Ok(None)) | None => violations.push(format!(
-                "{rel_path}: missing required safety constant `{name}`"
-            )),
+            Some(Ok(None)) | None => {
+                if !(allow_ssot_delegation && gen_reexports.contains(name)) {
+                    violations.push(format!(
+                        "{rel_path}: missing required safety constant `{name}`"
+                    ));
+                }
+            }
             Some(Err(err)) => violations.push(format!("{rel_path}: {err}")),
         }
     }
 
     match parsed_consts.get("UWCC_DEADMAN_DEFAULT_MS") {
         Some(Ok(Some(default_ms))) => {
+            if allow_ssot_delegation && gen_reexports.contains("UWCC_DEADMAN_DEFAULT_MS") {
+                violations.push(format!(
+                    "{rel_path}: duplicate safety constant `UWCC_DEADMAN_DEFAULT_MS` (both re-exported and redefined)"
+                ));
+            }
             if let (Some(&min_ms), Some(&max_ms)) = (
                 extracted_vals.get("UWCC_DEADMAN_MIN_MS"),
                 extracted_vals.get("UWCC_DEADMAN_MAX_MS"),
@@ -4704,9 +4813,13 @@ fn validate_kernel_validation_source(
                 }
             }
         }
-        Some(Ok(None)) | None => violations.push(format!(
-            "{rel_path}: missing required safety constant `UWCC_DEADMAN_DEFAULT_MS`"
-        )),
+        Some(Ok(None)) | None => {
+            if !(allow_ssot_delegation && gen_reexports.contains("UWCC_DEADMAN_DEFAULT_MS")) {
+                violations.push(format!(
+                    "{rel_path}: missing required safety constant `UWCC_DEADMAN_DEFAULT_MS`"
+                ));
+            }
+        }
         Some(Err(err)) => violations.push(format!("{rel_path}: {err}")),
     }
 
@@ -5392,14 +5505,40 @@ pub const INV: SafetyInvariant = SafetyInvariant {
             "live kernel validation.rs should pass bounds: {ok:?}"
         );
 
-        // Relaxing PWBT ceiling or dropping 0x07C5 force-clear must fail closed.
-        let relaxed = live
+        // Dropping an SSOT re-export or breaking ec_write_clear_mask delegation must fail closed.
+        let broken_delegation = live.replace("UWCC_PWBT_MAX_WATTS,", "").replace(
+            "super::validation_gen::ec_write_clear_mask_gen(addr)",
+            "0x00",
+        );
+        let bad_delegation =
+            validate_kernel_validation_content(&broken_delegation, KernelSafetyBounds::default());
+        assert!(bad_delegation
+            .iter()
+            .any(|v| v.contains("UWCC_PWBT_MAX_WATTS")));
+        assert!(bad_delegation
+            .iter()
+            .any(|v| v.contains("ec_write_clear_mask")));
+
+        // Relaxing PWBT ceiling or dropping 0x07C5 force-clear in validation_gen.rs must fail closed.
+        let gen_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(VALIDATION_GEN_REL_PATH);
+        let live_gen = fs::read_to_string(&gen_path).expect("read live validation_gen.rs");
+        let relaxed = live_gen
             .replace(
                 "UWCC_PWBT_MAX_WATTS: u32 = 2400;",
                 "UWCC_PWBT_MAX_WATTS: u32 = 3200;",
             )
             .replace("0x07C5 => 0x10,", "0x07C5 => 0x00,");
-        let bad = validate_kernel_validation_content(&relaxed, KernelSafetyBounds::default());
+        let bad = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &relaxed,
+            KernelSafetyBounds::default(),
+        );
         assert!(bad.iter().any(|v| v.contains("UWCC_PWBT_MAX_WATTS")));
         assert!(bad.iter().any(|v| v.contains("0x07C5 => 0x10")));
     }
@@ -5483,22 +5622,27 @@ pub fn mk() -> (SafetyInvariant, SafetyInvariant, SafetyInvariant, SafetyInvaria
 
     #[test]
     fn phase2_gate4_blocks_comment_spoof_test_spoof_inverted_range_and_default_oob() {
-        let live_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let gen_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
-            .join(KERNEL_VALIDATION_REL_PATH);
-        let live = fs::read_to_string(&live_path).expect("read live validation.rs");
+            .join(VALIDATION_GEN_REL_PATH);
+        let live = fs::read_to_string(&gen_path).expect("read live validation_gen.rs");
 
-        // Spoofing `0x07C5 => 0x10` in a comment while clearing it in ec_write_clear_mask must fail.
+        // Spoofing `0x07C5 => 0x10` in a comment while clearing it in ec_write_clear_mask_gen must fail.
         let spoofed = live
             .replace("0x07C5 => 0x10,", "/* 0x07C5 => 0x10 */ 0x07C5 => 0x00,")
             .replace(
-                "UWCC_DEADMAN_DEFAULT_MS: u32 = 15_000;",
+                "UWCC_DEADMAN_DEFAULT_MS: u32 = 15000;",
                 "UWCC_DEADMAN_DEFAULT_MS: u32 = 99_000;",
             );
-        let bad = validate_kernel_validation_content(&spoofed, KernelSafetyBounds::default());
+        let bad = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &spoofed,
+            KernelSafetyBounds::default(),
+        );
         assert!(
             bad.iter().any(|v| v.contains("0x07C5 => 0x10")),
             "got: {bad:?}"
@@ -5559,20 +5703,25 @@ pub fn f() {
         );
         assert_eq!(cit_violations.len(), 3, "got: {cit_violations:?}");
 
-        let live_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let gen_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
-            .join(KERNEL_VALIDATION_REL_PATH);
-        let live = fs::read_to_string(&live_path).expect("read live validation.rs");
+            .join(VALIDATION_GEN_REL_PATH);
+        let live = fs::read_to_string(&gen_path).expect("read live validation_gen.rs");
         let bypass4 = live
             .replace(
                 "UWCC_PWBT_MAX_WATTS: u32 = 2400;",
                 "UWCC_PWBT_MAX_WATTS: u32 = 3200 + 0;",
             )
             .replace("0x07C5 => 0x10,", "0x07C5 => 0x10 & 0,");
-        let bad4 = validate_kernel_validation_content(&bypass4, KernelSafetyBounds::default());
+        let bad4 = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &bypass4,
+            KernelSafetyBounds::default(),
+        );
         assert!(
             bad4.iter().any(|m| m.contains("UWCC_PWBT_MAX_WATTS")),
             "got: {bad4:?}"
@@ -5619,18 +5768,33 @@ pub fn f() {
         );
         assert_eq!(cit_v.len(), 2, "got: {cit_v:?}");
 
-        let live_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let gen_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
-            .join(KERNEL_VALIDATION_REL_PATH);
-        let live = fs::read_to_string(&live_path).expect("read live validation.rs");
-        let shadowed = live.replace(
-            "match addr {\n        0x07B9 => 0x80,\n        0x07C5 => 0x10,\n        _ => 0x00,\n    }",
+            .join(VALIDATION_GEN_REL_PATH);
+        let live = fs::read_to_string(&gen_path).expect("read live validation_gen.rs");
+        let match_start = live
+            .find("fn ec_write_clear_mask_gen")
+            .and_then(|pos| live[pos..].find("match addr {").map(|off| pos + off))
+            .expect("find match addr in validation_gen.rs");
+        let match_end = live[match_start..]
+            .find("    }")
+            .map(|off| match_start + off + 5)
+            .expect("find match end in validation_gen.rs");
+        let orig_match = &live[match_start..match_end];
+        let shadowed = live.replacen(
+            orig_match,
             "match addr { _ => 0x00, 0x07B9 => 0x80, 0x07C5 => 0x10 }",
+            1,
         );
-        let bad = validate_kernel_validation_content(&shadowed, KernelSafetyBounds::default());
+        let bad = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &shadowed,
+            KernelSafetyBounds::default(),
+        );
         assert!(bad.iter().any(|m| m.contains("shadows")), "got: {bad:?}");
 
         let _ = check_safety_contract_manifest_content("a = \"\\u123é\\é\"\n");
@@ -5644,12 +5808,17 @@ pub fn f() {
         );
 
         // Wave 10 regressions: trailing `& { 0 }` after match, `&mut String::new()` / `&str_empty`, and escaped `\"` inside quoted TOML key.
-        let trailing_blk = live.replace(
-            "match addr {\n        0x07B9 => 0x80,\n        0x07C5 => 0x10,\n        _ => 0x00,\n    }",
+        let trailing_blk = live.replacen(
+            orig_match,
             "match addr { 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 } & { 0 }",
+            1,
         );
-        let bad_blk =
-            validate_kernel_validation_content(&trailing_blk, KernelSafetyBounds::default());
+        let bad_blk = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &trailing_blk,
+            KernelSafetyBounds::default(),
+        );
         assert!(
             bad_blk.iter().any(|m| m.contains("trailing blocks")),
             "got: {bad_blk:?}"
