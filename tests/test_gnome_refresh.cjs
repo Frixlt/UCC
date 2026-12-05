@@ -7,6 +7,7 @@ const source = fs.readFileSync(`${__dirname}/../ucc-gnome/extension.js`, 'utf8')
     .replace(/^import .*;\n/gm, '')
     .replace('export default class', 'class');
 const context = vm.createContext({
+    St: {BoxLayout: class {}},
     GObject: {registerClass: klass => klass},
     PanelMenu: {Button: class {destroy() {}}}, Extension: class {},
     console: { log() {}, warn() {}, error: (...args) => { throw args.find(a => a instanceof Error) ?? new Error(args.join(' ')); } },

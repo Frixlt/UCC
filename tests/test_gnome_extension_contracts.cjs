@@ -31,6 +31,7 @@ function loadExtensionIndicator() {
         .replace(/^import .*;\n/gm, '')
         .replace('export default class', 'class');
     const context = vm.createContext({
+        St: {BoxLayout: class {}},
         GObject: {registerClass: klass => klass},
         PanelMenu: {Button: class {destroy() {}}},
         Extension: class {},
