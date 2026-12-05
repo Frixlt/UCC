@@ -1,337 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `CapabilityRegistry` and the 6 leaf domain controllers (`TelemetryStore`, `LightingController`,
-//! `CpuDomainController`, `DisplayDeviceController`, `CoolingController`, `PowerThermalController`)
+//! Leaf domain controllers (`LightingController`, `CpuDomainController`,
+//! `DisplayDeviceController`, `CoolingController`, `PowerThermalController`)
 //! (`M16.CORE`, `M16 §1.1`, `§1.3`, `§1.4`, `§2.3`).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
-use ucc_contracts::{
-    validate_pump_voltage_code, CapabilityAvailability, CapabilityDescriptor, CapabilitySnapshot,
-};
+use ucc_contracts::validate_pump_voltage_code;
 
 use crate::arbiter::{ArbiterError, ArbiterPriority, HardwareArbiter, HardwareDomain};
 use crate::state::{
-    AppliedDomainStatus, HardwareHealth, Observation, StateStore, TelemetryPatchOutcome,
-    ThermalSafetyState, TransitionStatus,
+    AppliedDomainStatus, HardwareHealth, Observation, StateStore, ThermalSafetyState,
+    TransitionStatus,
 };
-
-/// Maximum elapsed awake time without a valid `1..=150 °C` temperature before sensor watchdog trips (`M16 §1.4`).
-pub const SENSOR_WATCHDOG_TIMEOUT_NS: u64 = 3_000_000_000;
-
-/// Safe recovery threshold (°C) to exit `ThermalSafetyState::SensorInvalid` (`M16 §1.4`).
-pub const SENSOR_RECOVERY_MAX_TEMP_C: f64 = 80.0;
-
-/// Validates whether a temperature reading is physically plausible (`1..=150 °C`, finite).
-#[must_use]
-pub fn is_valid_temperature_c(temp_c: f64) -> bool {
-    temp_c.is_finite() && (1.0..=150.0).contains(&temp_c)
-}
-
-/// Lock-free readable registry of dynamic `CapabilityDescriptor` entries (`ArcSwap<CapabilitySnapshot>`).
-pub struct CapabilityRegistry {
-    inner: ArcSwap<CapabilitySnapshot>,
-    writer_lock: Mutex<()>,
-}
-
-impl Default for CapabilityRegistry {
-    fn default() -> Self {
-        Self::new(CapabilitySnapshot::default())
-    }
-}
-
-impl CapabilityRegistry {
-    /// Creates a new `CapabilityRegistry` from an initial snapshot.
-    #[must_use]
-    pub fn new(initial: CapabilitySnapshot) -> Self {
-        Self {
-            inner: ArcSwap::from_pointee(initial),
-            writer_lock: Mutex::new(()),
-        }
-    }
-
-    /// Lock-free snapshot of all capabilities (`GetCapabilitiesJSON`).
-    #[must_use]
-    pub fn snapshot(&self) -> Arc<CapabilitySnapshot> {
-        self.inner.load_full()
-    }
-
-    /// Registers or updates a capability descriptor and publishes a new generation.
-    pub fn upsert(&self, descriptor: CapabilityDescriptor) -> u64 {
-        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let cur = self.inner.load_full();
-        let mut next = (*cur).clone();
-        next.entries.insert(descriptor.id.0.clone(), descriptor);
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .expect("CapabilityRegistry generation overflow");
-        let gen = next.generation;
-        self.inner.store(Arc::new(next));
-        gen
-    }
-
-    /// Marks an existing capability as `Degraded` with `reason`.
-    pub fn mark_degraded(&self, id: &str, reason: impl Into<String>) -> Option<u64> {
-        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let cur = self.inner.load_full();
-        if !cur.entries.contains_key(id) {
-            return None;
-        }
-        let mut next = (*cur).clone();
-        if let Some(entry) = next.entries.get_mut(id) {
-            entry.availability = CapabilityAvailability::Degraded {
-                reason: reason.into(),
-            };
-        }
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .expect("CapabilityRegistry generation overflow");
-        let gen = next.generation;
-        self.inner.store(Arc::new(next));
-        Some(gen)
-    }
-}
-
-/// 1. `TelemetryStore` — publishes P4 sensor samples and enforces the 3-second sensor watchdog (`M16 §1.3`, `§1.4`).
-pub struct TelemetryStore {
-    state_store: Arc<StateStore>,
-    watchdog_armed_at_ns: AtomicU64,
-    watchdog_tripped_at_ns: AtomicU64,
-    cpu_temp_seen: AtomicBool,
-    gpu_temp_seen: AtomicBool,
-}
-
-/// Raw telemetry sample produced by background P4 polling.
-#[derive(Debug, Clone, Default)]
-pub struct TelemetrySampleInput {
-    pub sample_started_at_ns: u64,
-    pub sampled_committed_gen: u64,
-    pub cancelled: bool,
-    pub cpu_temp_c: Option<f64>,
-    pub gpu_temp_c: Option<f64>,
-    pub cpu_power_draw_w: Option<f64>,
-    pub gpu_power_draw_w: Option<f64>,
-    pub fan_rpms: Vec<u32>,
-    pub pl1_w: Option<u32>,
-}
-
-impl TelemetryStore {
-    /// Creates a new `TelemetryStore` armed at `armed_at_ns = 0`.
-    #[must_use]
-    pub fn new(state_store: Arc<StateStore>) -> Self {
-        Self {
-            state_store,
-            watchdog_armed_at_ns: AtomicU64::new(0),
-            watchdog_tripped_at_ns: AtomicU64::new(0),
-            cpu_temp_seen: AtomicBool::new(false),
-            gpu_temp_seen: AtomicBool::new(false),
-        }
-    }
-
-    /// Arms or re-arms the 3-second sensor watchdog grace window (e.g., on startup or resume).
-    pub fn arm_watchdog(&self, now_awake_ns: u64) {
-        self.watchdog_armed_at_ns
-            .store(now_awake_ns, Ordering::Release);
-    }
-
-    /// Publishes a P4 telemetry sample into `StateStore` with stale-commit protection.
-    pub fn publish_sample(&self, sample: TelemetrySampleInput) -> TelemetryPatchOutcome {
-        let ts = sample.sample_started_at_ns;
-        let tripped_ref = &self.watchdog_tripped_at_ns;
-        if !sample.cancelled {
-            if sample.cpu_temp_c.is_some() {
-                self.cpu_temp_seen.store(true, Ordering::Release);
-            }
-            if sample.gpu_temp_c.is_some() {
-                self.gpu_temp_seen.store(true, Ordering::Release);
-            }
-        }
-        let cpu_seen = self.cpu_temp_seen.load(Ordering::Acquire);
-        let gpu_seen = self.gpu_temp_seen.load(Ordering::Acquire);
-        self.state_store.patch_observed(
-            ts,
-            sample.sampled_committed_gen,
-            sample.cancelled,
-            move |obs| {
-                let tripped_at = tripped_ref.load(Ordering::Acquire);
-                obs.freshness.last_tick_attempt_ns = Some(ts);
-                let mut cpu_valid = false;
-                let mut gpu_valid = false;
-                let mut max_valid_temp: f64 = 0.0;
-
-                if let Some(t) = sample.cpu_temp_c {
-                    if is_valid_temperature_c(t) {
-                        obs.cpu_temp_c = Observation::verified(t, ts, "telemetry_p4", 0);
-                        cpu_valid = true;
-                        max_valid_temp = max_valid_temp.max(t);
-                    } else {
-                        obs.cpu_temp_c = Observation::Unavailable;
-                    }
-                }
-                if let Some(t) = sample.gpu_temp_c {
-                    if is_valid_temperature_c(t) {
-                        obs.gpu_temp_c = Observation::verified(t, ts, "telemetry_p4", 0);
-                        gpu_valid = true;
-                        max_valid_temp = max_valid_temp.max(t);
-                    } else {
-                        obs.gpu_temp_c = Observation::Unavailable;
-                    }
-                }
-                // Require all sampled temperature sensors to be valid (at least one present).
-                let temp_ok = match (sample.cpu_temp_c.is_some(), sample.gpu_temp_c.is_some()) {
-                    (true, true) => cpu_valid && gpu_valid,
-                    (true, false) => cpu_valid,
-                    (false, true) => gpu_valid,
-                    (false, false) => false,
-                };
-                if temp_ok {
-                    let omitted_unavailable = (sample.cpu_temp_c.is_none()
-                        && cpu_seen
-                        && matches!(obs.cpu_temp_c, Observation::Unavailable))
-                        || (sample.gpu_temp_c.is_none()
-                            && gpu_seen
-                            && matches!(obs.gpu_temp_c, Observation::Unavailable));
-                    if !omitted_unavailable {
-                        obs.freshness.last_valid_temperature_ns = Some(ts);
-                    }
-                    obs.freshness.last_device_contact_ns = Some(ts);
-                    // Exit SensorInvalid only on a sample strictly at/after the watchdog trip with
-                    // temp < 80 °C AND no previously observed omitted sensor Unavailable/Stale/pre-trip/>= 80 °C.
-                    let obs_unsafe = |o: &Observation<f64>| match o {
-                        Observation::Verified {
-                            value,
-                            measured_at_ns,
-                            ..
-                        } => *value >= SENSOR_RECOVERY_MAX_TEMP_C || *measured_at_ns < tripped_at,
-                        Observation::UnverifiedWriteThrough {
-                            value,
-                            written_at_ns,
-                            ..
-                        } => *value >= SENSOR_RECOVERY_MAX_TEMP_C || *written_at_ns < tripped_at,
-                        Observation::Unavailable
-                        | Observation::Stale { .. }
-                        | Observation::Unknown
-                        | Observation::Unsupported => true,
-                    };
-                    let omitted_sensor_unsafe = (sample.cpu_temp_c.is_none()
-                        && cpu_seen
-                        && obs_unsafe(&obs.cpu_temp_c))
-                        || (sample.gpu_temp_c.is_none() && gpu_seen && obs_unsafe(&obs.gpu_temp_c));
-                    if obs.thermal_safety == ThermalSafetyState::SensorInvalid
-                        && ts >= tripped_at
-                        && max_valid_temp < SENSOR_RECOVERY_MAX_TEMP_C
-                        && !omitted_sensor_unsafe
-                    {
-                        obs.thermal_safety = ThermalSafetyState::Normal;
-                    }
-                }
-                if let Some(w) = sample.cpu_power_draw_w {
-                    if w.is_finite() && w >= 0.0 {
-                        obs.cpu_power_draw_w = Observation::verified(w, ts, "telemetry_p4", 0);
-                    } else {
-                        obs.cpu_power_draw_w = Observation::Unavailable;
-                    }
-                }
-                if let Some(w) = sample.gpu_power_draw_w {
-                    if w.is_finite() && w >= 0.0 {
-                        obs.gpu_power_draw_w = Observation::verified(w, ts, "telemetry_p4", 0);
-                    } else {
-                        obs.gpu_power_draw_w = Observation::Unavailable;
-                    }
-                }
-                if !sample.fan_rpms.is_empty() {
-                    obs.fan_rpms = sample.fan_rpms;
-                }
-            },
-            move |obs| {
-                if let Some(pl1) = sample.pl1_w {
-                    obs.ec_live.pl1_w = Observation::verified(
-                        pl1,
-                        ts,
-                        "telemetry_p4",
-                        sample.sampled_committed_gen,
-                    );
-                    obs.freshness.last_verified_readback_ns = Some(ts);
-                }
-            },
-        )
-    }
-
-    /// Atomically evaluates the 3-second sensor watchdog at `now_awake_ns` (zero TOCTOU).
-    pub fn evaluate_sensor_watchdog(&self, now_awake_ns: u64) -> ThermalSafetyState {
-        self.evaluate_sensor_watchdog_with(now_awake_ns, || {})
-    }
-
-    /// Evaluates the 3-second sensor watchdog and invokes `on_escalate` once on transition into
-    /// `ThermalSafetyState::SensorInvalid` (for P0 fan/cooler failsafe escalation).
-    pub fn evaluate_sensor_watchdog_with<F>(
-        &self,
-        now_awake_ns: u64,
-        on_escalate: F,
-    ) -> ThermalSafetyState
-    where
-        F: FnOnce(),
-    {
-        let armed_at = self.watchdog_armed_at_ns.load(Ordering::Acquire);
-        let mut escalated = false;
-        let mut result_state = ThermalSafetyState::Normal;
-
-        // Fast read check before acquiring writer_lock if already converged.
-        let snap = self.state_store.load();
-        let last_ref = snap
-            .observed
-            .freshness
-            .last_valid_temperature_ns
-            .map_or(armed_at, |t| t.max(armed_at));
-        let expired = now_awake_ns.saturating_sub(last_ref) > SENSOR_WATCHDOG_TIMEOUT_NS;
-        if !expired {
-            return snap.observed.thermal_safety;
-        }
-        if matches!(
-            snap.observed.thermal_safety,
-            ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
-        ) {
-            return snap.observed.thermal_safety;
-        }
-        drop(snap);
-
-        // Re-check atomically under writer_lock; return Err to avoid no-op revision bumps on lost races.
-        let _ = self.state_store.try_commit_transition_result(None, |st| {
-            let cur_armed = self.watchdog_armed_at_ns.load(Ordering::Acquire);
-            let cur_ref = st
-                .observed
-                .freshness
-                .last_valid_temperature_ns
-                .map_or(cur_armed, |t| t.max(cur_armed));
-            if now_awake_ns.saturating_sub(cur_ref) > SENSOR_WATCHDOG_TIMEOUT_NS
-                && !matches!(
-                    st.observed.thermal_safety,
-                    ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
-                )
-            {
-                st.observed.thermal_safety = ThermalSafetyState::SensorInvalid;
-                self.watchdog_tripped_at_ns
-                    .fetch_max(now_awake_ns, Ordering::AcqRel);
-                escalated = true;
-                result_state = ThermalSafetyState::SensorInvalid;
-                Ok(())
-            } else {
-                result_state = st.observed.thermal_safety;
-                Err(())
-            }
-        });
-
-        if escalated {
-            on_escalate();
-        }
-        result_state
-    }
-}
+pub use crate::telemetry::{
+    is_valid_temperature_c, CapabilityRegistry, TelemetrySampleInput, TelemetryStore,
+    SENSOR_RECOVERY_MAX_TEMP_C, SENSOR_WATCHDOG_TIMEOUT_NS,
+};
 
 /// 2. `LightingController` — splits EC power-gate (`HardwareDomain::Ec`) from USB HID I/O
 ///    (`HardwareDomain::HidLighting`) and enforces the 64-profile quota (`M16 §1.1`, `§1.4`).
@@ -438,6 +125,10 @@ impl LightingController {
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
             st.applied.lighting_status = AppliedDomainStatus::Applied;
+            st.observed
+                .set_domain_health_preserving_poison("ec", HardwareHealth::Healthy);
+            st.observed
+                .set_domain_health_preserving_poison("hid_lighting", HardwareHealth::Healthy);
             st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
         });
         Ok(rev)
@@ -509,6 +200,7 @@ impl CpuDomainController {
     where
         F: FnOnce() -> Result<(), String> + Send + 'static,
     {
+        let pre_seq = self.hw_seq.load(Ordering::Acquire);
         let seq_counter = Arc::clone(&self.hw_seq);
         let res = self.arbiter.execute_sync(
             HardwareDomain::SysfsCpu,
@@ -550,12 +242,14 @@ impl CpuDomainController {
                 if let Some(health) =
                     arbiter_error_domain_health(&self.arbiter, HardwareDomain::SysfsCpu, &arb_err)
                 {
-                    self.state_store.commit_transition(|st| {
-                        st.applied.cpu_status = AppliedDomainStatus::Failed;
-                        st.observed
-                            .set_domain_health_preserving_poison("sysfs_cpu", health);
-                        *st.transition_status = TransitionStatus::PartialDegraded;
-                    });
+                    commit_arbiter_error(
+                        &self.state_store,
+                        &self.committed_seq,
+                        pre_seq,
+                        "sysfs_cpu",
+                        health,
+                        |st| st.applied.cpu_status = AppliedDomainStatus::Failed,
+                    );
                 }
                 Err(arb_err.to_string())
             }
@@ -596,6 +290,7 @@ impl DisplayDeviceController {
         if percent > 100 {
             return Err(format!("display brightness percent={percent} exceeds 100"));
         }
+        let pre_seq = self.hw_seq.load(Ordering::Acquire);
         let seq_counter = Arc::clone(&self.hw_seq);
         let res = self.arbiter.execute_sync(
             HardwareDomain::SysfsDevice,
@@ -620,6 +315,10 @@ impl DisplayDeviceController {
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
                     st.applied.display_status = AppliedDomainStatus::Applied;
+                    st.observed.set_domain_health_preserving_poison(
+                        "sysfs_device",
+                        HardwareHealth::Healthy,
+                    );
                     st.observed.ec_live.display_brightness = Observation::write_through(
                         percent,
                         now_awake_ns,
@@ -632,6 +331,7 @@ impl DisplayDeviceController {
             Ok((seq, Err(err))) => {
                 commit_sequenced(&self.state_store, &self.committed_seq, seq, |st| {
                     st.applied.display_status = AppliedDomainStatus::Failed;
+                    degrade_transition_status(st.transition_status);
                 });
                 Err(err)
             }
@@ -641,12 +341,14 @@ impl DisplayDeviceController {
                     HardwareDomain::SysfsDevice,
                     &arb_err,
                 ) {
-                    self.state_store.commit_transition(|st| {
-                        st.applied.display_status = AppliedDomainStatus::Failed;
-                        st.observed
-                            .set_domain_health_preserving_poison("sysfs_device", health);
-                        *st.transition_status = TransitionStatus::PartialDegraded;
-                    });
+                    commit_arbiter_error(
+                        &self.state_store,
+                        &self.committed_seq,
+                        pre_seq,
+                        "sysfs_device",
+                        health,
+                        |st| st.applied.display_status = AppliedDomainStatus::Failed,
+                    );
                 }
                 Err(arb_err.to_string())
             }
@@ -738,6 +440,8 @@ impl CoolingController {
             st.desired.revisions.cooling_gen = st.desired.revisions.cooling_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
+            st.observed
+                .set_domain_health_preserving_poison("ble_cooler", HardwareHealth::Healthy);
             st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
         });
         Ok(rev)
@@ -783,6 +487,7 @@ impl PowerThermalController {
                 "invalid charge thresholds start={start_percent} (20..=95) end={end_percent} (20..=100)"
             ));
         }
+        let pre_seq = self.hw_seq.load(Ordering::Acquire);
         let seq_counter = Arc::clone(&self.hw_seq);
         let res = self.arbiter.execute_sync(
             HardwareDomain::Ec,
@@ -806,6 +511,8 @@ impl PowerThermalController {
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
                     st.applied.charging_status = AppliedDomainStatus::Applied;
+                    st.observed
+                        .set_domain_health_preserving_poison("ec", HardwareHealth::Healthy);
                     st.observed.ec_live.charge_thresholds = Observation::write_through(
                         (start_percent, end_percent),
                         now_awake_ns,
@@ -818,6 +525,7 @@ impl PowerThermalController {
             Ok((seq, Err(err))) => {
                 commit_sequenced(&self.state_store, &self.committed_seq, seq, |st| {
                     st.applied.charging_status = AppliedDomainStatus::Failed;
+                    degrade_transition_status(st.transition_status);
                 });
                 Err(err)
             }
@@ -825,12 +533,14 @@ impl PowerThermalController {
                 if let Some(health) =
                     arbiter_error_domain_health(&self.arbiter, HardwareDomain::Ec, &arb_err)
                 {
-                    self.state_store.commit_transition(|st| {
-                        st.applied.charging_status = AppliedDomainStatus::Failed;
-                        st.observed
-                            .set_domain_health_preserving_poison("ec", health);
-                        *st.transition_status = TransitionStatus::PartialDegraded;
-                    });
+                    commit_arbiter_error(
+                        &self.state_store,
+                        &self.committed_seq,
+                        pre_seq,
+                        "ec",
+                        health,
+                        |st| st.applied.charging_status = AppliedDomainStatus::Failed,
+                    );
                 }
                 Err(arb_err.to_string())
             }
@@ -867,6 +577,37 @@ fn mirror_arbiter_domain_error(
             *st.transition_status = TransitionStatus::PartialDegraded;
         });
     }
+}
+
+fn degrade_transition_status(status: &mut TransitionStatus) {
+    if matches!(
+        *status,
+        TransitionStatus::Converged | TransitionStatus::InProgress
+    ) {
+        *status = TransitionStatus::PartialDegraded;
+    }
+}
+
+fn commit_arbiter_error<F>(
+    state_store: &StateStore,
+    committed_seq: &AtomicU64,
+    pre_seq: u64,
+    domain: &str,
+    health: HardwareHealth,
+    mark_failed: F,
+) where
+    F: FnOnce(&mut crate::state::StateTransition<'_>),
+{
+    let _ = state_store.try_commit_transition_result(None, |st| {
+        if health != HardwareHealth::Poisoned && committed_seq.load(Ordering::Acquire) > pre_seq {
+            return Err(());
+        }
+        mark_failed(st);
+        st.observed
+            .set_domain_health_preserving_poison(domain, health);
+        degrade_transition_status(st.transition_status);
+        Ok(())
+    });
 }
 
 fn commit_sequenced<F>(

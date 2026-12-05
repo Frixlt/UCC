@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `CapabilityRegistry` and `TelemetryStore` (P4 sensor ingestion & 3-second sensor watchdog)
+//! (`M16.CORE`, `M16 §1.3`, `§1.4`).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwap;
+use ucc_contracts::{CapabilityAvailability, CapabilityDescriptor, CapabilitySnapshot};
+
+use crate::state::{Observation, StateStore, TelemetryPatchOutcome, ThermalSafetyState};
+
+/// Maximum elapsed awake time without a valid `1..=150 °C` temperature before sensor watchdog trips (`M16 §1.4`).
+pub const SENSOR_WATCHDOG_TIMEOUT_NS: u64 = 3_000_000_000;
+
+/// Safe recovery threshold (°C) to exit `ThermalSafetyState::SensorInvalid` (`M16 §1.4`).
+pub const SENSOR_RECOVERY_MAX_TEMP_C: f64 = 80.0;
+
+/// Validates whether a temperature reading is physically plausible (`1..=150 °C`, finite).
+#[must_use]
+pub fn is_valid_temperature_c(temp_c: f64) -> bool {
+    temp_c.is_finite() && (1.0..=150.0).contains(&temp_c)
+}
+
+/// Lock-free readable registry of dynamic `CapabilityDescriptor` entries (`ArcSwap<CapabilitySnapshot>`).
+pub struct CapabilityRegistry {
+    inner: ArcSwap<CapabilitySnapshot>,
+    writer_lock: Mutex<()>,
+}
+
+impl Default for CapabilityRegistry {
+    fn default() -> Self {
+        Self::new(CapabilitySnapshot::default())
+    }
+}
+
+impl CapabilityRegistry {
+    /// Creates a new `CapabilityRegistry` from an initial snapshot.
+    #[must_use]
+    pub fn new(initial: CapabilitySnapshot) -> Self {
+        Self {
+            inner: ArcSwap::from_pointee(initial),
+            writer_lock: Mutex::new(()),
+        }
+    }
+
+    /// Lock-free snapshot of all capabilities (`GetCapabilitiesJSON`).
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<CapabilitySnapshot> {
+        self.inner.load_full()
+    }
+
+    /// Registers or updates a capability descriptor and publishes a new generation.
+    pub fn upsert(&self, descriptor: CapabilityDescriptor) -> u64 {
+        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.inner.load_full();
+        let mut next = (*cur).clone();
+        next.entries.insert(descriptor.id.0.clone(), descriptor);
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .expect("CapabilityRegistry generation overflow");
+        let gen = next.generation;
+        self.inner.store(Arc::new(next));
+        gen
+    }
+
+    /// Marks an existing capability as `Degraded` with `reason`.
+    pub fn mark_degraded(&self, id: &str, reason: impl Into<String>) -> Option<u64> {
+        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.inner.load_full();
+        if !cur.entries.contains_key(id) {
+            return None;
+        }
+        let mut next = (*cur).clone();
+        if let Some(entry) = next.entries.get_mut(id) {
+            entry.availability = CapabilityAvailability::Degraded {
+                reason: reason.into(),
+            };
+        }
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .expect("CapabilityRegistry generation overflow");
+        let gen = next.generation;
+        self.inner.store(Arc::new(next));
+        Some(gen)
+    }
+}
+
+/// 1. `TelemetryStore` — publishes P4 sensor samples and enforces the 3-second sensor watchdog (`M16 §1.3`, `§1.4`).
+pub struct TelemetryStore {
+    state_store: Arc<StateStore>,
+    watchdog_armed_at_ns: AtomicU64,
+    watchdog_tripped_at_ns: AtomicU64,
+    cpu_temp_seen: AtomicBool,
+    gpu_temp_seen: AtomicBool,
+}
+
+/// Raw telemetry sample produced by background P4 polling.
+#[derive(Debug, Clone, Default)]
+pub struct TelemetrySampleInput {
+    pub sample_started_at_ns: u64,
+    pub sampled_committed_gen: u64,
+    pub cancelled: bool,
+    pub cpu_temp_c: Option<f64>,
+    pub gpu_temp_c: Option<f64>,
+    pub cpu_power_draw_w: Option<f64>,
+    pub gpu_power_draw_w: Option<f64>,
+    pub fan_rpms: Vec<u32>,
+    pub pl1_w: Option<u32>,
+}
+
+impl TelemetryStore {
+    /// Creates a new `TelemetryStore` armed at `armed_at_ns = 0`.
+    #[must_use]
+    pub fn new(state_store: Arc<StateStore>) -> Self {
+        Self {
+            state_store,
+            watchdog_armed_at_ns: AtomicU64::new(0),
+            watchdog_tripped_at_ns: AtomicU64::new(0),
+            cpu_temp_seen: AtomicBool::new(false),
+            gpu_temp_seen: AtomicBool::new(false),
+        }
+    }
+
+    /// Arms or re-arms the 3-second sensor watchdog grace window (e.g., on startup or resume).
+    pub fn arm_watchdog(&self, now_awake_ns: u64) {
+        self.watchdog_armed_at_ns
+            .store(now_awake_ns, Ordering::Release);
+    }
+
+    /// Publishes a P4 telemetry sample into `StateStore` with stale-commit protection.
+    pub fn publish_sample(&self, sample: TelemetrySampleInput) -> TelemetryPatchOutcome {
+        let ts = sample.sample_started_at_ns;
+        let tripped_ref = &self.watchdog_tripped_at_ns;
+        let cpu_seen_ref = &self.cpu_temp_seen;
+        let gpu_seen_ref = &self.gpu_temp_seen;
+        self.state_store.patch_observed(
+            ts,
+            sample.sampled_committed_gen,
+            sample.cancelled,
+            move |obs| {
+                if sample.cpu_temp_c.is_some() {
+                    cpu_seen_ref.store(true, Ordering::Release);
+                }
+                if sample.gpu_temp_c.is_some() {
+                    gpu_seen_ref.store(true, Ordering::Release);
+                }
+                let cpu_seen = cpu_seen_ref.load(Ordering::Acquire);
+                let gpu_seen = gpu_seen_ref.load(Ordering::Acquire);
+                let tripped_at = tripped_ref.load(Ordering::Acquire);
+                obs.freshness.last_tick_attempt_ns = Some(ts);
+                let mut cpu_valid = false;
+                let mut gpu_valid = false;
+                let mut max_valid_temp: f64 = 0.0;
+
+                if let Some(t) = sample.cpu_temp_c {
+                    if is_valid_temperature_c(t) {
+                        obs.cpu_temp_c = Observation::verified(t, ts, "telemetry_p4", 0);
+                        cpu_valid = true;
+                        max_valid_temp = max_valid_temp.max(t);
+                    } else {
+                        obs.cpu_temp_c = Observation::Unavailable;
+                    }
+                }
+                if let Some(t) = sample.gpu_temp_c {
+                    if is_valid_temperature_c(t) {
+                        obs.gpu_temp_c = Observation::verified(t, ts, "telemetry_p4", 0);
+                        gpu_valid = true;
+                        max_valid_temp = max_valid_temp.max(t);
+                    } else {
+                        obs.gpu_temp_c = Observation::Unavailable;
+                    }
+                }
+                // Require all sampled temperature sensors to be valid (at least one present).
+                let temp_ok = match (sample.cpu_temp_c.is_some(), sample.gpu_temp_c.is_some()) {
+                    (true, true) => cpu_valid && gpu_valid,
+                    (true, false) => cpu_valid,
+                    (false, true) => gpu_valid,
+                    (false, false) => false,
+                };
+                if temp_ok {
+                    let omitted_unavailable = (sample.cpu_temp_c.is_none()
+                        && cpu_seen
+                        && matches!(obs.cpu_temp_c, Observation::Unavailable))
+                        || (sample.gpu_temp_c.is_none()
+                            && gpu_seen
+                            && matches!(obs.gpu_temp_c, Observation::Unavailable));
+                    if !omitted_unavailable {
+                        obs.freshness.last_valid_temperature_ns = Some(ts);
+                    }
+                    obs.freshness.last_device_contact_ns = Some(ts);
+                    // Exit SensorInvalid only on a sample strictly at/after the watchdog trip with
+                    // temp < 80 °C AND no previously observed omitted sensor Unavailable/Stale/pre-trip/>= 80 °C.
+                    let obs_unsafe = |o: &Observation<f64>| match o {
+                        Observation::Verified {
+                            value,
+                            measured_at_ns,
+                            ..
+                        } => *value >= SENSOR_RECOVERY_MAX_TEMP_C || *measured_at_ns < tripped_at,
+                        Observation::UnverifiedWriteThrough {
+                            value,
+                            written_at_ns,
+                            ..
+                        } => *value >= SENSOR_RECOVERY_MAX_TEMP_C || *written_at_ns < tripped_at,
+                        Observation::Unavailable
+                        | Observation::Stale { .. }
+                        | Observation::Unknown
+                        | Observation::Unsupported => true,
+                    };
+                    let omitted_sensor_unsafe = (sample.cpu_temp_c.is_none()
+                        && cpu_seen
+                        && obs_unsafe(&obs.cpu_temp_c))
+                        || (sample.gpu_temp_c.is_none() && gpu_seen && obs_unsafe(&obs.gpu_temp_c));
+                    if obs.thermal_safety == ThermalSafetyState::SensorInvalid
+                        && ts >= tripped_at
+                        && max_valid_temp < SENSOR_RECOVERY_MAX_TEMP_C
+                        && !omitted_sensor_unsafe
+                    {
+                        obs.thermal_safety = ThermalSafetyState::Normal;
+                    }
+                }
+                if let Some(w) = sample.cpu_power_draw_w {
+                    if w.is_finite() && w >= 0.0 {
+                        obs.cpu_power_draw_w = Observation::verified(w, ts, "telemetry_p4", 0);
+                    } else {
+                        obs.cpu_power_draw_w = Observation::Unavailable;
+                    }
+                }
+                if let Some(w) = sample.gpu_power_draw_w {
+                    if w.is_finite() && w >= 0.0 {
+                        obs.gpu_power_draw_w = Observation::verified(w, ts, "telemetry_p4", 0);
+                    } else {
+                        obs.gpu_power_draw_w = Observation::Unavailable;
+                    }
+                }
+                if !sample.fan_rpms.is_empty() {
+                    obs.fan_rpms = sample.fan_rpms;
+                }
+            },
+            move |obs| {
+                if let Some(pl1) = sample.pl1_w {
+                    obs.ec_live.pl1_w = Observation::verified(
+                        pl1,
+                        ts,
+                        "telemetry_p4",
+                        sample.sampled_committed_gen,
+                    );
+                    obs.freshness.last_verified_readback_ns = Some(ts);
+                }
+            },
+        )
+    }
+
+    /// Atomically evaluates the 3-second sensor watchdog at `now_awake_ns` (zero TOCTOU).
+    pub fn evaluate_sensor_watchdog(&self, now_awake_ns: u64) -> ThermalSafetyState {
+        self.evaluate_sensor_watchdog_with(now_awake_ns, || {})
+    }
+
+    /// Evaluates the 3-second sensor watchdog and invokes `on_escalate` once on transition into
+    /// `ThermalSafetyState::SensorInvalid` (for P0 fan/cooler failsafe escalation).
+    pub fn evaluate_sensor_watchdog_with<F>(
+        &self,
+        now_awake_ns: u64,
+        on_escalate: F,
+    ) -> ThermalSafetyState
+    where
+        F: FnOnce(),
+    {
+        let armed_at = self.watchdog_armed_at_ns.load(Ordering::Acquire);
+        let mut escalated = false;
+        let mut result_state = ThermalSafetyState::Normal;
+
+        // Fast read check before acquiring writer_lock if already converged.
+        let snap = self.state_store.load();
+        let last_ref = snap
+            .observed
+            .freshness
+            .last_valid_temperature_ns
+            .map_or(armed_at, |t| t.max(armed_at));
+        let expired = now_awake_ns.saturating_sub(last_ref) > SENSOR_WATCHDOG_TIMEOUT_NS;
+        if !expired {
+            return snap.observed.thermal_safety;
+        }
+        if matches!(
+            snap.observed.thermal_safety,
+            ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
+        ) {
+            return snap.observed.thermal_safety;
+        }
+        drop(snap);
+
+        // Re-check atomically under writer_lock; return Err to avoid no-op revision bumps on lost races.
+        let _ = self.state_store.try_commit_transition_result(None, |st| {
+            let cur_armed = self.watchdog_armed_at_ns.load(Ordering::Acquire);
+            let cur_ref = st
+                .observed
+                .freshness
+                .last_valid_temperature_ns
+                .map_or(cur_armed, |t| t.max(cur_armed));
+            if now_awake_ns.saturating_sub(cur_ref) > SENSOR_WATCHDOG_TIMEOUT_NS
+                && !matches!(
+                    st.observed.thermal_safety,
+                    ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
+                )
+            {
+                st.observed.thermal_safety = ThermalSafetyState::SensorInvalid;
+                self.watchdog_tripped_at_ns
+                    .fetch_max(now_awake_ns, Ordering::AcqRel);
+                escalated = true;
+                result_state = ThermalSafetyState::SensorInvalid;
+                Ok(())
+            } else {
+                result_state = st.observed.thermal_safety;
+                Err(())
+            }
+        });
+
+        if escalated {
+            on_escalate();
+        }
+        result_state
+    }
+}

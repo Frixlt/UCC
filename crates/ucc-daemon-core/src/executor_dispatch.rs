@@ -313,26 +313,49 @@ impl ActionExecutor {
                 match self.lease_manager.acquire_with_previous(lease_req, now_ns) {
                     Ok((handle, prev_snapshot)) => {
                         if is_temp_profile {
-                            if let Err(err) = self.reconcile_temp_profile_locked(now_ns) {
-                                if let Some(prev) = prev_snapshot {
-                                    self.lease_manager.restore_snapshot(prev);
-                                } else {
-                                    let _ = self.lease_manager.release_authorized(
-                                        handle.lease_id,
-                                        &env.auth,
-                                        now_ns,
-                                    );
+                            let effective = self
+                                .lease_manager
+                                .effective_lease(&LeaseResource::TempProfile, now_ns);
+                            let fallback_base =
+                                base_to_preserve.as_deref().unwrap_or(&cur_base_profile);
+                            let effective_id =
+                                effective_temp_or_base(effective.as_ref(), fallback_base);
+                            let profile_changed = effective_id != cur_active_profile;
+                            if profile_changed {
+                                if let Some(port) = self.hardware_port.as_ref() {
+                                    if let Err(err) = port.apply_temp_profile(&effective_id) {
+                                        if let Some(prev) = prev_snapshot {
+                                            self.lease_manager.restore_snapshot(prev);
+                                        } else {
+                                            let _ = self.lease_manager.release_authorized(
+                                                handle.lease_id,
+                                                &env.auth,
+                                                now_ns,
+                                            );
+                                        }
+                                        return ActionOutcome::Rejected(err);
+                                    }
                                 }
-                                return ActionOutcome::Rejected(err);
                             }
-                            if let Some(base) = base_to_preserve {
-                                self.state_store.commit_transition(|st| {
+                            let (rev, _) = self.state_store.commit_transition(|st| {
+                                if let Some(base) = base_to_preserve {
                                     if st.desired.base_profile_id.is_empty() {
                                         st.desired.base_profile_id = base;
                                     }
-                                });
+                                }
+                                if profile_changed {
+                                    st.desired.active_profile_id = effective_id.clone();
+                                    st.desired.revisions.profile_gen =
+                                        st.desired.revisions.profile_gen.saturating_add(1);
+                                }
+                                st.applied.committed_gen =
+                                    st.applied.committed_gen.saturating_add(1);
+                                st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                                *st.transition_status = TransitionStatus::Converged;
+                            });
+                            if profile_changed {
+                                self.publish_profile_applied(effective_id, rev);
                             }
-                            let rev = self.state_store.load().published_revision;
                             return ActionOutcome::Applied {
                                 generation: rev,
                                 data: json!({ "lease_id": handle.lease_id }),
@@ -453,7 +476,12 @@ pub(crate) fn effective_temp_or_base(
     base_profile_id: &str,
 ) -> String {
     lease
-        .and_then(|h| h.payload.get("profile_id").and_then(|v| v.as_str()))
+        .and_then(|h| {
+            h.payload
+                .get("profile_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
         .map_or_else(|| base_profile_id.to_string(), ToString::to_string)
 }
 

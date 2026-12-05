@@ -792,23 +792,16 @@ fn round2_p1_arbiter_p2_queue_timeout_does_not_poison_state_store() {
 
 #[test]
 fn round2_p1_journal_fail_closed_eof_corruption_and_schema_prefix() {
-    let dir = std::env::temp_dir().join(format!(
-        "ucc_round2_journal_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::TempDir::new().expect("tempdir");
 
     // 1. Newline-terminated corrupt JSON at EOF must fail closed (InvalidData)
-    let p1 = dir.join("corrupt_eof_nl.jsonl");
+    let p1 = tmp.path().join("corrupt_eof_nl.jsonl");
     std::fs::write(&p1, "{\"schema_version\":1,\"tx_id\":1,BROKEN}\n").unwrap();
     let j1 = TxJournal::new(&p1);
-    assert!(j1.replay_and_recover().is_err());
+    let err1 = j1.replay_and_recover().expect_err("must fail closed");
+    assert_eq!(err1.kind(), std::io::ErrorKind::InvalidData);
 
-    // 2. Unterminated future/invalid schema_version prefixes must fail closed
+    // 2. Unterminated future/invalid schema_version prefixes must fail closed (InvalidData)
     for (name, payload) in [
         ("undelimited_v2", b"{\"schema_version\":2".as_slice()),
         ("float_v", b"{\"schema_version\":1.5,\"tx_id\":1".as_slice()),
@@ -818,14 +811,198 @@ fn round2_p1_journal_fail_closed_eof_corruption_and_schema_prefix() {
             b"{\"schema_version\":2,\"k\":\"caf\xc3".as_slice(),
         ),
     ] {
-        let p = dir.join(format!("{name}.jsonl"));
+        let p = tmp.path().join(format!("{name}.jsonl"));
         std::fs::write(&p, payload).unwrap();
         let j = TxJournal::new(&p);
-        assert!(
-            j.replay_and_recover().is_err(),
-            "case {name} must fail closed"
+        let err = j
+            .replay_and_recover()
+            .expect_err(&format!("case {name} must fail closed"));
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData,
+            "case {name} expected InvalidData, got {err:?}"
         );
     }
+}
 
-    let _ = std::fs::remove_dir_all(&dir);
+#[test]
+fn round3_idempotency_in_flight_deadline_exceeded_under_mock_clock() {
+    use std::sync::Barrier;
+
+    struct BlockingPort {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+    impl ActionHardwarePort for BlockingPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            self.entered.wait();
+            self.release.wait();
+            Ok(())
+        }
+    }
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let clock = Arc::new(MockDeterministicClock::new(
+        [2u8; 16], 1_000_000, 1_000_000, 0,
+    ));
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    store.commit_transition(|st| {
+        st.observed.lifecycle = LifecycleState::Running;
+    });
+    let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
+    let _ = arbiter.claim_ownership();
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        store,
+        Arc::new(LeaseManager::new(LeaseQuotas::default())),
+        arbiter,
+        Arc::new(CapabilityRegistry::new(Default::default())),
+        Arc::new(EventBus::new()),
+        clock,
+        false,
+        Arc::new(BlockingPort {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }),
+    ));
+
+    let mut env1 = env_for(
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 60 }),
+        None,
+        None,
+        None,
+        TrustZone::Zone3UserSession,
+    );
+    env1.request.idempotency_key = Some("idem-inflight-1".to_string());
+    let mut env2 = env1.clone();
+    env2.request.deadline_ms = Some(30);
+
+    let exec_t = Arc::clone(&exec);
+    let t1 = std::thread::spawn(move || exec_t.execute(env1));
+    entered.wait();
+
+    // Even with a frozen MockDeterministicClock, wall wait_timeout must break out with DeadlineExceeded.
+    let res2 = exec.execute(env2);
+    match res2.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::DeadlineExceeded);
+        }
+        other => panic!("expected DeadlineExceeded, got {other:?}"),
+    }
+
+    release.wait();
+    assert!(matches!(
+        t1.join().unwrap().outcome,
+        ActionOutcome::Applied { .. }
+    ));
+}
+
+#[test]
+fn round3_arbiter_eviction_and_shutdown_drop_outside_lock_survives_panicking_drop() {
+    use std::sync::Barrier;
+    use ucc_daemon_core::ArbiterPriority;
+
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("intentional drop panic");
+        }
+    }
+
+    let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
+    let _ = arbiter.claim_ownership();
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let e_c = Arc::clone(&entered);
+    let r_c = Arc::clone(&release);
+    let arb_c = Arc::clone(&arbiter);
+    let blocker = std::thread::spawn(move || {
+        let _ = arb_c.execute_sync(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P1ProfileTx,
+            None,
+            Duration::from_secs(2),
+            move |_| {
+                e_c.wait();
+                r_c.wait();
+            },
+        );
+    });
+    entered.wait();
+
+    // Enqueue a P2 task whose captured guard panics on Drop when coalesced.
+    let arb_t1 = Arc::clone(&arbiter);
+    let t1 = std::thread::spawn(move || {
+        let guard = PanicOnDrop;
+        arb_t1.execute_sync(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            Some("k".to_string()),
+            Duration::from_secs(2),
+            move |_| {
+                let _g = guard;
+                1u32
+            },
+        )
+    });
+    while arbiter.queued_count(HardwareDomain::SysfsDevice) == 0 {
+        std::thread::yield_now();
+    }
+
+    // Second P2 with same coalesce key evicts t1; PanicOnDrop must be caught outside exec.queue lock.
+    let arb_t2 = Arc::clone(&arbiter);
+    let t2 = std::thread::spawn(move || {
+        arb_t2.execute_sync(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            Some("k".to_string()),
+            Duration::from_secs(2),
+            move |_| 2u32,
+        )
+    });
+
+    release.wait();
+    assert!(t1.join().unwrap().is_err());
+    assert_eq!(t2.join().unwrap().unwrap(), 2);
+    blocker.join().unwrap();
+    arbiter.shutdown_workers();
+}
+
+#[test]
+fn round3_lease_restore_snapshot_does_not_resurrect_revoked_session() {
+    let lm = LeaseManager::new(LeaseQuotas::default());
+    let sess = SessionIdentity {
+        connection_id: ":1.99".to_string(),
+        generation: 1,
+        principal: "uid:1000".to_string(),
+    };
+    let req1 = ucc_contracts::LeaseRequest {
+        resource: ucc_contracts::LeaseResource::TempProfile,
+        scope: LeaseScope::SessionBound,
+        priority: ucc_contracts::LeasePriority::User,
+        principal: CallerPrincipal::unix_uid(1000, Some(":1.99".to_string())),
+        session: Some(sess.clone()),
+        ttl_ms: None,
+        revoke_on_power_state_change: true,
+        is_active_console: false,
+        payload: json!({ "profile_id": "quiet" }),
+    };
+    let (h1, prev1) = lm.acquire_with_previous(req1.clone(), 1_000).unwrap();
+    assert!(prev1.is_none());
+
+    let mut req2 = req1;
+    req2.payload = json!({ "profile_id": "turbo" });
+    let (h2, prev2) = lm.acquire_with_previous(req2, 2_000).unwrap();
+    assert_eq!(h1.lease_id, h2.lease_id);
+    let snap = prev2.expect("upsert must return previous snapshot");
+    assert_eq!(snap.handle().payload["profile_id"], "quiet");
+
+    // Session disconnects while hardware apply is in flight.
+    let revoked = lm.revoke_session(&sess);
+    assert_eq!(revoked.len(), 1);
+
+    // Late rollback must NOT resurrect the revoked session's lease!
+    lm.restore_snapshot(snap);
+    assert_eq!(lm.active_count(3_000), 0);
 }

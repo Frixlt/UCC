@@ -590,15 +590,29 @@ fn telemetry_arm_watchdog_after_resume_stale_p4_and_executor_redaction_and_gates
             Ok(())
         })
     });
-    // Synchronize start and allow pump_thread to pass the outer fast check and enqueue on BleCooler
-    // while ble_blocker holds the worker, then trip SensorInvalid before releasing ble_blocker.
+    // Synchronize start and deterministically wait until pump_thread passes the outer fast check
+    // and enqueues on BleCooler while ble_blocker holds the worker.
     pump_entered.wait();
-    std::thread::sleep(Duration::from_millis(25));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while arb_cool.queued_count(HardwareDomain::BleCooler) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pump_thread failed to enqueue on BleCooler"
+        );
+        std::thread::yield_now();
+    }
     ss_cool.commit_transition(|st| {
         st.observed.thermal_safety = ThermalSafetyState::SensorInvalid;
     });
     ble_release.wait();
-    assert!(pump_thread.join().expect("pump join").is_err());
+    let err = pump_thread
+        .join()
+        .expect("pump join")
+        .expect_err("inner Safety Plane check must reject pump write");
+    assert!(
+        err.contains("blocked by Safety Plane"),
+        "expected Safety Plane rejection, got: {err}"
+    );
     assert_eq!(hw_writes.load(Ordering::Acquire), 0);
     ble_blocker.join().expect("ble blocker join");
 }

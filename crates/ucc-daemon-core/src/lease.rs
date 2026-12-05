@@ -30,12 +30,22 @@ pub struct LeaseQuotas {
     pub max_ttl_ms: u64,
 }
 
-/// Snapshot of an overwritten lease handle returned by [`LeaseManager::acquire_with_previous`],
-/// carrying its original core-slot membership so rollback cannot spoof core reservation.
-#[derive(Debug, Clone, PartialEq)]
+/// Single-use rollback token for an overwritten lease returned by
+/// [`LeaseManager::acquire_with_previous`], carrying its original core-slot membership and the
+/// replacing `acquired_seq` so rollback cannot spoof core slots or resurrect revoked leases.
+#[derive(Debug, PartialEq)]
 pub struct LeaseSnapshot {
-    pub handle: LeaseHandle,
+    handle: LeaseHandle,
     is_core: bool,
+    replaced_by_seq: u64,
+}
+
+impl LeaseSnapshot {
+    /// Returns a read-only view of the overwritten lease handle.
+    #[must_use]
+    pub fn handle(&self) -> &LeaseHandle {
+        &self.handle
+    }
 }
 
 impl Default for LeaseQuotas {
@@ -131,8 +141,8 @@ impl LeaseManager {
 
     /// Acquires or upserts a lease at `now_awake_ns` (monotonic awake clock).
     ///
-    /// Priority is strictly server-validated: non-core callers (`uid != Some(0)` and not
-    /// `internal:*`) cannot obtain `Safety` or `HardwareKey`.
+    /// Priority is strictly server-validated: only internal core callers (`internal:*` with
+    /// `uid == Some(0)` and `transport_id.is_none()`) can obtain `Safety` or `HardwareKey`.
     pub fn acquire(&self, req: LeaseRequest, now_awake_ns: u64) -> Result<LeaseHandle, LeaseError> {
         self.acquire_with_previous(req, now_awake_ns)
             .map(|(handle, _)| handle)
@@ -317,6 +327,7 @@ impl LeaseManager {
             .map(|prev_handle| LeaseSnapshot {
                 handle: prev_handle,
                 is_core: prev_is_core,
+                replaced_by_seq: acquired_seq,
             });
         if is_core {
             st.core_lease_ids.insert(lease_id);
@@ -514,9 +525,17 @@ impl LeaseManager {
 
     /// Restores a previously snapshotted lease returned by [`Self::acquire_with_previous`]
     /// after a failed upsert mutation, preserving its exact `is_core` slot membership.
+    /// No-ops if the replaced lease was already revoked, released, or superseded by a newer upsert.
     pub fn restore_snapshot(&self, snapshot: LeaseSnapshot) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let lease_id = snapshot.handle.lease_id;
+        if !st
+            .leases
+            .get(&lease_id)
+            .is_some_and(|cur| cur.acquired_seq == snapshot.replaced_by_seq)
+        {
+            return;
+        }
         if let Some(exp) = snapshot.handle.expires_at_awake_ns {
             st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
         }

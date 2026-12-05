@@ -197,78 +197,112 @@ impl DomainQueue {
         }
     }
 
-    /// Removes already-aborted timed-out entries from all priority queues, returning how many
-    /// `P0Safety` entries were pruned so the caller can decrement `p0_pending`.
-    pub(crate) fn prune_aborted(&mut self) -> usize {
-        let p0_before = self.p0.len();
-        self.p0.retain(|t| !t.is_aborted());
-        let pruned_p0 = p0_before.saturating_sub(self.p0.len());
-        self.p1.retain(|t| !t.is_aborted());
-        self.p2.retain(|t| !t.is_aborted());
-        self.p3.retain(|t| !t.is_aborted());
-        self.p4.retain(|t| !t.is_aborted());
-        pruned_p0
+    pub(crate) fn total_len(&self) -> usize {
+        self.p0.len() + self.p1.len() + self.p2.len() + self.p3.len() + self.p4.len()
     }
 
-    fn pop_live(q: &mut VecDeque<QueuedTask>) -> Option<QueuedTask> {
-        while let Some(t) = q.pop_front() {
-            if !t.is_aborted() {
-                return Some(t);
+    fn drain_aborted_lane(q: &mut VecDeque<QueuedTask>, aborted: &mut Vec<QueuedTask>) -> usize {
+        let mut removed = 0usize;
+        let len = q.len();
+        for _ in 0..len {
+            if let Some(t) = q.pop_front() {
+                if t.is_aborted() {
+                    aborted.push(t);
+                    removed += 1;
+                } else {
+                    q.push_back(t);
+                }
             }
+        }
+        removed
+    }
+
+    /// Removes already-aborted timed-out entries from all priority queues without dropping
+    /// them under lock, returning `(pruned_p0_count, aborted_tasks)`.
+    pub(crate) fn prune_aborted(&mut self) -> (usize, Vec<QueuedTask>) {
+        let mut aborted = Vec::new();
+        let pruned_p0 = Self::drain_aborted_lane(&mut self.p0, &mut aborted);
+        let _ = Self::drain_aborted_lane(&mut self.p1, &mut aborted);
+        let _ = Self::drain_aborted_lane(&mut self.p2, &mut aborted);
+        let _ = Self::drain_aborted_lane(&mut self.p3, &mut aborted);
+        let _ = Self::drain_aborted_lane(&mut self.p4, &mut aborted);
+        (pruned_p0, aborted)
+    }
+
+    fn pop_live(q: &mut VecDeque<QueuedTask>, aborted: &mut Vec<QueuedTask>) -> Option<QueuedTask> {
+        while let Some(t) = q.pop_front() {
+            if t.is_aborted() {
+                aborted.push(t);
+                continue;
+            }
+            return Some(t);
         }
         None
     }
 
     /// Priority scheduling with anti-starvation budgets for P3 (after 8 P1/P2) and P4 (after 16 non-P4).
-    /// Returns `(pruned_p0_count, next_live_task)`.
-    pub(crate) fn pop_next(&mut self) -> (usize, Option<(ArbiterPriority, QueuedTask)>) {
+    /// Returns `(pruned_p0_count, aborted_tasks_to_drop_outside_lock, next_live_task)`.
+    pub(crate) fn pop_next(
+        &mut self,
+    ) -> (
+        usize,
+        Vec<QueuedTask>,
+        Option<(ArbiterPriority, QueuedTask)>,
+    ) {
         let mut pruned_p0 = 0usize;
+        let mut aborted = Vec::new();
         while let Some(t) = self.p0.pop_front() {
             if t.is_aborted() {
                 pruned_p0 += 1;
+                aborted.push(t);
                 continue;
             }
-            return (pruned_p0, Some((ArbiterPriority::P0Safety, t)));
+            return (pruned_p0, aborted, Some((ArbiterPriority::P0Safety, t)));
         }
         if self.consecutive_above_p4 >= 16 {
-            if let Some(t) = Self::pop_live(&mut self.p4) {
+            if let Some(t) = Self::pop_live(&mut self.p4, &mut aborted) {
                 self.consecutive_high_pri = 0;
                 self.consecutive_above_p4 = 0;
-                return (pruned_p0, Some((ArbiterPriority::P4Telemetry, t)));
+                return (pruned_p0, aborted, Some((ArbiterPriority::P4Telemetry, t)));
             }
         }
         if self.consecutive_high_pri >= 8 {
-            if let Some(t) = Self::pop_live(&mut self.p3) {
+            if let Some(t) = Self::pop_live(&mut self.p3, &mut aborted) {
                 self.consecutive_high_pri = 0;
                 self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
-                return (pruned_p0, Some((ArbiterPriority::P3Periodic, t)));
+                return (pruned_p0, aborted, Some((ArbiterPriority::P3Periodic, t)));
             }
-            if let Some(t) = Self::pop_live(&mut self.p4) {
+            if let Some(t) = Self::pop_live(&mut self.p4, &mut aborted) {
                 self.consecutive_high_pri = 0;
                 self.consecutive_above_p4 = 0;
-                return (pruned_p0, Some((ArbiterPriority::P4Telemetry, t)));
+                return (pruned_p0, aborted, Some((ArbiterPriority::P4Telemetry, t)));
             }
         }
-        if let Some(t) = Self::pop_live(&mut self.p1) {
+        if let Some(t) = Self::pop_live(&mut self.p1, &mut aborted) {
             self.consecutive_high_pri = self.consecutive_high_pri.saturating_add(1);
             self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
-            return (pruned_p0, Some((ArbiterPriority::P1ProfileTx, t)));
+            return (pruned_p0, aborted, Some((ArbiterPriority::P1ProfileTx, t)));
         }
-        if let Some(t) = Self::pop_live(&mut self.p2) {
+        if let Some(t) = Self::pop_live(&mut self.p2, &mut aborted) {
             self.consecutive_high_pri = self.consecutive_high_pri.saturating_add(1);
             self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
-            return (pruned_p0, Some((ArbiterPriority::P2Interactive, t)));
+            return (
+                pruned_p0,
+                aborted,
+                Some((ArbiterPriority::P2Interactive, t)),
+            );
         }
-        if let Some(t) = Self::pop_live(&mut self.p3) {
+        if let Some(t) = Self::pop_live(&mut self.p3, &mut aborted) {
             self.consecutive_high_pri = 0;
             self.consecutive_above_p4 = self.consecutive_above_p4.saturating_add(1);
-            return (pruned_p0, Some((ArbiterPriority::P3Periodic, t)));
+            return (pruned_p0, aborted, Some((ArbiterPriority::P3Periodic, t)));
         }
-        if let Some(t) = Self::pop_live(&mut self.p4) {
+        if let Some(t) = Self::pop_live(&mut self.p4, &mut aborted) {
+            self.consecutive_high_pri = 0;
             self.consecutive_above_p4 = 0;
-            return (pruned_p0, Some((ArbiterPriority::P4Telemetry, t)));
+            return (pruned_p0, aborted, Some((ArbiterPriority::P4Telemetry, t)));
         }
-        (pruned_p0, None)
+        (pruned_p0, aborted, None)
     }
 
     /// Removes all queued tasks from every priority lane so callers can cancel and drop

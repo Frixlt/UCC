@@ -562,26 +562,32 @@ impl ProfileTxEngine {
                     detail: format!("recovery required: {reason}"),
                 }
             }
-            PersistOutcome::NotApplied { reason } => TxExecutionReport {
-                tx_id,
-                outcome: TxOutcome::RolledBack,
-                superseded: false,
-                durability_unknown: journal_write_degraded,
-                mode_reapply_pending: false,
-                entries,
-                detail: format!("software-only persist not applied: {reason}"),
-            },
-            PersistOutcome::StaleRevision { expected, actual } => TxExecutionReport {
-                tx_id,
-                outcome: TxOutcome::RolledBack,
-                superseded: false,
-                durability_unknown: journal_write_degraded,
-                mode_reapply_pending: false,
-                entries,
-                detail: format!(
-                    "software-only stale revision (expected {expected}, actual {actual})"
-                ),
-            },
+            PersistOutcome::NotApplied { reason } => {
+                let snap = self.state_store.load();
+                TxExecutionReport {
+                    tx_id,
+                    outcome: TxOutcome::RolledBack,
+                    superseded: false,
+                    durability_unknown: snap.applied.durability_unknown || journal_write_degraded,
+                    mode_reapply_pending: snap.applied.mode_reapply_pending,
+                    entries,
+                    detail: format!("software-only persist not applied: {reason}"),
+                }
+            }
+            PersistOutcome::StaleRevision { expected, actual } => {
+                let snap = self.state_store.load();
+                TxExecutionReport {
+                    tx_id,
+                    outcome: TxOutcome::RolledBack,
+                    superseded: false,
+                    durability_unknown: snap.applied.durability_unknown || journal_write_degraded,
+                    mode_reapply_pending: snap.applied.mode_reapply_pending,
+                    entries,
+                    detail: format!(
+                        "software-only stale revision (expected {expected}, actual {actual})"
+                    ),
+                }
+            }
         }
     }
 
@@ -686,7 +692,16 @@ impl ProfileTxEngine {
             }
             *st.transition_status = match outcome {
                 TxOutcome::Unknown => TransitionStatus::Unknown,
-                TxOutcome::PartiallyApplied => TransitionStatus::PartialDegraded,
+                TxOutcome::PartiallyApplied => {
+                    if matches!(
+                        *st.transition_status,
+                        TransitionStatus::Converged | TransitionStatus::InProgress
+                    ) {
+                        TransitionStatus::PartialDegraded
+                    } else {
+                        *st.transition_status
+                    }
+                }
                 TxOutcome::RolledBack | TxOutcome::Committed => {
                     if st.applied.mode_reapply_pending {
                         *st.transition_status
@@ -799,7 +814,12 @@ impl ProfileTxEngine {
                         );
                     }
                     *st.transition_status = TransitionStatus::Unknown;
-                } else if prior_comp_failure || has_reconcile_work {
+                } else if (prior_comp_failure || has_reconcile_work)
+                    && matches!(
+                        *st.transition_status,
+                        TransitionStatus::Converged | TransitionStatus::InProgress
+                    )
+                {
                     *st.transition_status = TransitionStatus::PartialDegraded;
                 }
                 effective_dur_unknown = st.applied.durability_unknown;

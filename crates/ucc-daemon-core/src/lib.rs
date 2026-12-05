@@ -20,6 +20,7 @@ pub mod lifecycle;
 pub mod odm_tdp;
 pub mod ports;
 pub mod state;
+pub mod telemetry;
 pub mod tx;
 
 pub use arbiter::{

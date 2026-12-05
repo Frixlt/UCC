@@ -262,24 +262,31 @@ impl HardwareArbiter {
         let dom_idx = domain as usize;
         let (lock, cvar) = queue;
         loop {
-            let queued = {
+            let (queued, aborted_to_drop, stopped) = {
                 let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    let (pruned_p0, next) = q.pop_next();
+                    let (pruned_p0, aborted, next) = q.pop_next();
                     if pruned_p0 > 0 {
                         fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
                     }
                     if let Some((_pri, item)) = next {
-                        break Some(item);
+                        break (Some(item), aborted, false);
                     }
                     if q.stopped {
-                        break None;
+                        break (None, aborted, true);
+                    }
+                    if !aborted.is_empty() {
+                        break (None, aborted, false);
                     }
                     q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            drop_tasks_safely(aborted_to_drop);
             let Some(item) = queued else {
-                break;
+                if stopped {
+                    break;
+                }
+                continue;
             };
             struct P0PendingGuard<'a> {
                 is_p0: bool,
@@ -426,6 +433,13 @@ impl HardwareArbiter {
         u8_to_health(self.fence.health[domain as usize].load(Ordering::Acquire))
     }
 
+    /// Returns the total number of queued tasks currently waiting on `domain`.
+    #[must_use]
+    pub fn queued_count(&self, domain: HardwareDomain) -> usize {
+        let (lock, _) = &*self.executors[domain as usize].queue;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).total_len()
+    }
+
     /// Returns a map of all 6 domain health statuses.
     #[must_use]
     pub fn all_domain_health(&self) -> BTreeMap<String, HardwareHealth> {
@@ -526,87 +540,99 @@ impl HardwareArbiter {
             },
         );
 
-        {
+        let mut boxed_opt = Some(boxed);
+        let (enqueue_res, aborted_to_drop, evicted_to_cancel) = {
             let (lock, cvar) = &*exec.queue;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             if q.stopped || self.fence.shutting_down.load(Ordering::Acquire) {
-                return Err(ArbiterError::WorkerStopped { domain: dom });
-            }
-            if self.fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
-                return Err(ArbiterError::DomainPoisoned { domain: dom });
-            }
-            let pruned_p0 = q.prune_aborted();
-            if pruned_p0 > 0 {
-                self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
-            }
-
-            let stored_key = if priority == ArbiterPriority::P2Interactive {
-                if let Some(key) = coalesce_key.as_deref() {
-                    if let Some(pos) =
-                        q.p2.iter()
-                            .position(|t| t.coalesce_key.as_deref() == Some(key))
-                    {
-                        if let Some(evicted) = q.p2.remove(pos) {
-                            evicted.cancel(&self.fence, ArbiterError::Coalesced { domain: dom });
-                        }
-                    }
-                }
-                coalesce_key
+                (
+                    Err(ArbiterError::WorkerStopped { domain: dom }),
+                    Vec::new(),
+                    None,
+                )
+            } else if self.fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
+                (
+                    Err(ArbiterError::DomainPoisoned { domain: dom }),
+                    Vec::new(),
+                    None,
+                )
             } else {
-                None
-            };
+                let (pruned_p0, aborted) = q.prune_aborted();
+                if pruned_p0 > 0 {
+                    self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
+                }
 
-            let item = QueuedTask {
-                issued_epoch,
-                is_p0: priority == ArbiterPriority::P0Safety,
-                coalesce_key: stored_key,
-                slot_state: slot_state_for_queue,
-                task: boxed,
-            };
-
-            match priority {
-                ArbiterPriority::P0Safety => {
-                    self.fence.p0_pending[dom_idx].fetch_add(1, Ordering::AcqRel);
-                    q.p0.push_back(item);
-                }
-                ArbiterPriority::P1ProfileTx if q.p1.len() >= self.limits.p1_limit => {
-                    return Err(ArbiterError::QueueFull {
-                        domain: dom,
-                        priority,
-                    });
-                }
-                ArbiterPriority::P1ProfileTx => q.p1.push_back(item),
-                ArbiterPriority::P2Interactive if q.p2.len() >= self.limits.p2_limit => {
-                    return Err(ArbiterError::QueueFull {
-                        domain: dom,
-                        priority,
-                    });
-                }
-                ArbiterPriority::P2Interactive => q.p2.push_back(item),
-                ArbiterPriority::P3Periodic if self.limits.p3_limit == 0 => {
-                    return Err(ArbiterError::QueueFull {
-                        domain: dom,
-                        priority,
-                    });
-                }
-                ArbiterPriority::P3Periodic => {
-                    if q.p3.len() >= self.limits.p3_limit {
-                        if let Some(evicted) = q.p3.pop_front() {
-                            evicted.cancel(&self.fence, ArbiterError::CancelledBeforeStart);
+                let mut evicted: Option<(QueuedTask, ArbiterError)> = None;
+                let stored_key = if priority == ArbiterPriority::P2Interactive {
+                    if let Some(key) = coalesce_key.as_deref() {
+                        if let Some(pos) =
+                            q.p2.iter()
+                                .position(|t| t.coalesce_key.as_deref() == Some(key))
+                        {
+                            if let Some(old) = q.p2.remove(pos) {
+                                evicted = Some((old, ArbiterError::Coalesced { domain: dom }));
+                            }
                         }
                     }
-                    q.p3.push_back(item);
+                    coalesce_key
+                } else {
+                    None
+                };
+
+                let full = match priority {
+                    ArbiterPriority::P0Safety => false,
+                    ArbiterPriority::P1ProfileTx => q.p1.len() >= self.limits.p1_limit,
+                    ArbiterPriority::P2Interactive => q.p2.len() >= self.limits.p2_limit,
+                    ArbiterPriority::P3Periodic => self.limits.p3_limit == 0,
+                    ArbiterPriority::P4Telemetry => q.p4.len() >= self.limits.p4_limit,
+                };
+                if full {
+                    (
+                        Err(ArbiterError::QueueFull {
+                            domain: dom,
+                            priority,
+                        }),
+                        aborted,
+                        evicted,
+                    )
+                } else {
+                    let item = QueuedTask {
+                        issued_epoch,
+                        is_p0: priority == ArbiterPriority::P0Safety,
+                        coalesce_key: stored_key,
+                        slot_state: slot_state_for_queue,
+                        task: boxed_opt.take().expect("task present"),
+                    };
+                    match priority {
+                        ArbiterPriority::P0Safety => {
+                            self.fence.p0_pending[dom_idx].fetch_add(1, Ordering::AcqRel);
+                            q.p0.push_back(item);
+                        }
+                        ArbiterPriority::P1ProfileTx => q.p1.push_back(item),
+                        ArbiterPriority::P2Interactive => q.p2.push_back(item),
+                        ArbiterPriority::P3Periodic => {
+                            if q.p3.len() >= self.limits.p3_limit {
+                                if let Some(old) = q.p3.pop_front() {
+                                    evicted = Some((old, ArbiterError::CancelledBeforeStart));
+                                }
+                            }
+                            q.p3.push_back(item);
+                        }
+                        ArbiterPriority::P4Telemetry => q.p4.push_back(item),
+                    }
+                    cvar.notify_one();
+                    (Ok(()), aborted, evicted)
                 }
-                ArbiterPriority::P4Telemetry if q.p4.len() >= self.limits.p4_limit => {
-                    return Err(ArbiterError::QueueFull {
-                        domain: dom,
-                        priority,
-                    });
-                }
-                ArbiterPriority::P4Telemetry => q.p4.push_back(item),
             }
-            cvar.notify_one();
+        };
+        drop_tasks_safely(aborted_to_drop);
+        if let Some((old, err)) = evicted_to_cancel {
+            let _ = catch_unwind(AssertUnwindSafe(|| old.cancel(&self.fence, err)));
         }
+        if let Some(unused_task) = boxed_opt {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(unused_task)));
+        }
+        enqueue_res?;
 
         let guard = slot.result.lock().unwrap_or_else(|e| e.into_inner());
         let (mut guard, wait_res) = slot
@@ -629,12 +655,16 @@ impl HardwareArbiter {
                 )
                 .unwrap_or_else(|actual| actual);
             if prev == TASK_PENDING {
-                let (lock, _) = &*exec.queue;
-                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let pruned_p0 = q.prune_aborted();
-                if pruned_p0 > 0 {
-                    self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
-                }
+                let aborted_to_drop = {
+                    let (lock, _) = &*exec.queue;
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (pruned_p0, aborted) = q.prune_aborted();
+                    if pruned_p0 > 0 {
+                        self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
+                    }
+                    aborted
+                };
+                drop_tasks_safely(aborted_to_drop);
             }
             if prev == TASK_STARTED
                 || (domain == HardwareDomain::Ec && priority == ArbiterPriority::P0Safety)
@@ -654,12 +684,15 @@ impl HardwareArbiter {
     pub fn shutdown_workers(&self) {
         self.fence.shutting_down.store(true, Ordering::Release);
         let current_tid = thread::current().id();
-        {
-            let mut done = self
+        let to_cancel_opt = {
+            let mut started = self
                 .shutdown_completed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !*done {
+            if *started {
+                None
+            } else {
+                *started = true;
                 let mut to_cancel = Vec::new();
                 for (idx, exec) in self.executors.iter().enumerate() {
                     let domain = HardwareDomain::ALL[idx];
@@ -678,22 +711,23 @@ impl HardwareArbiter {
                         to_cancel.push((domain.as_str(), tasks));
                     }
                 }
-                for (dom, tasks) in to_cancel {
-                    let err = ArbiterError::WorkerStopped { domain: dom };
-                    for task in tasks {
-                        let _ = catch_unwind(AssertUnwindSafe(|| {
-                            task.cancel(&self.fence, err.clone())
-                        }));
-                    }
-                }
-                let total = self.executors.len();
-                let (cnt_lock, cnt_cv) = &*self.exited_workers;
-                let guard = cnt_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = cnt_cv
-                    .wait_timeout_while(guard, Duration::from_millis(200), |cnt| *cnt < total)
-                    .unwrap_or_else(|e| e.into_inner());
-                *done = true;
+                Some(to_cancel)
             }
+        };
+        if let Some(to_cancel) = to_cancel_opt {
+            for (dom, tasks) in to_cancel {
+                let err = ArbiterError::WorkerStopped { domain: dom };
+                for task in tasks {
+                    let _ =
+                        catch_unwind(AssertUnwindSafe(|| task.cancel(&self.fence, err.clone())));
+                }
+            }
+            let total = self.executors.len();
+            let (cnt_lock, cnt_cv) = &*self.exited_workers;
+            let guard = cnt_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cnt_cv
+                .wait_timeout_while(guard, Duration::from_millis(200), |cnt| *cnt < total)
+                .unwrap_or_else(|e| e.into_inner());
         }
         for exec in &self.executors {
             if exec.exited.load(Ordering::Acquire) {
@@ -704,6 +738,12 @@ impl HardwareArbiter {
                 }
             }
         }
+    }
+}
+
+fn drop_tasks_safely(tasks: Vec<QueuedTask>) {
+    for task in tasks {
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(task)));
     }
 }
 
