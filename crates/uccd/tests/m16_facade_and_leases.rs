@@ -1533,13 +1533,33 @@ fn issue_57_systemd_unit_grants_var_lib_ucc_and_journal_writes() {
     let torn_tmp = tempfile::tempdir().unwrap();
     let torn_journal_path = torn_tmp.path().join("var/lib/ucc/tx_journal.json");
     std::fs::create_dir_all(torn_journal_path.parent().unwrap()).unwrap();
-    let first_line_only = valid_pair.lines().next().expect("NotStarted line");
-    let mut torn_buf = big_buf.clone();
-    // Append an unmatched NotStarted record with a fresh tx_id (999999) so replay sees an unresolved tx.
-    let unmatched = first_line_only.replace(r#""tx_id":1"#, r#""tx_id":999999"#);
-    torn_buf.push_str(&unmatched);
-    torn_buf.push('\n');
-    std::fs::write(&torn_journal_path, &torn_buf).unwrap();
+    std::fs::write(&torn_journal_path, &big_buf).unwrap();
+    let torn_journal = ucc_daemon_core::TxJournal::new(torn_journal_path.clone());
+    // Append a checksum-valid unmatched NotStarted record so replay returns Ok with unresolved_tx_ids == [999999].
+    let unresolved_entry = ucc_contracts::JournalEntry {
+        op_id: ucc_contracts::OpId(1),
+        resource: ucc_contracts::ResourceKey::new(format!(
+            "profile:{}",
+            ucc_config::PROFILE_ID_OFFICE
+        )),
+        expected_resource_rev: 1,
+        baseline_value: ucc_contracts::ResourceValue::Text(
+            ucc_config::PROFILE_ID_QUIET.to_string(),
+        ),
+        target_value: ucc_contracts::ResourceValue::Text(ucc_config::PROFILE_ID_OFFICE.to_string()),
+        state: ucc_contracts::WriteState::NotStarted,
+    };
+    torn_journal
+        .append_durable(999999, &unresolved_entry)
+        .expect("appending checksum-valid unmatched NotStarted entry must succeed");
+    let torn_replay = torn_journal
+        .replay_and_recover()
+        .expect("torn journal with valid checksums must replay as Ok(report), not checksum Err");
+    assert_eq!(
+        torn_replay.unresolved_tx_ids,
+        vec![999999],
+        "replay must report tx_id 999999 as unresolved"
+    );
     let torn_len_before = std::fs::metadata(&torn_journal_path).unwrap().len();
     let torn_backend = make_test_backend_with_sysfs(
         torn_tmp.path(),
