@@ -1406,7 +1406,7 @@ fn dispatch_inner(
             };
             let deadline = parsed
                 .deadline_ms
-                .map(|ms| ingress_now + std::time::Duration::from_millis(ms));
+                .and_then(|ms| ingress_now.checked_add(std::time::Duration::from_millis(ms)));
             let remaining_budget = deadline.map(|dl| dl.saturating_duration_since(clock.now()));
             if remaining_budget.is_some_and(|rem| rem.is_zero()) {
                 let dto = ucc_contracts::ExecuteActionResponseDto {

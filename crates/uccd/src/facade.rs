@@ -697,7 +697,9 @@ impl UccdFacade {
             return None;
         }
         let target = active_lease_target.unwrap_or_else(|| base_profile_id.to_string());
-        if *cur == target {
+        if *cur == target
+            && (!snap.applied.mode_reapply_pending || self.is_profile_journal_blocked())
+        {
             return None;
         }
         Some(target)
@@ -831,9 +833,16 @@ impl UccdFacade {
         granted: PrivilegeLevel,
         is_named_pipe: bool,
     ) -> String {
+        let entry_awake_ns = self.clock.awake_now().as_nanos();
         let dto =
             match self.prepare_action_envelope(request_json, caller, uid, granted, is_named_pipe) {
-                Ok(env) => self.execute_envelope(env),
+                Ok(env) => {
+                    let deadline_awake_ns = env
+                        .request
+                        .deadline_ms
+                        .map(|ms| entry_awake_ns.saturating_add(ms.saturating_mul(1_000_000)));
+                    self.execute_envelope_with_deadline(env, deadline_awake_ns)
+                }
                 Err(err_dto) => err_dto,
             };
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())

@@ -483,6 +483,9 @@ pub trait UccdBackend: Send + Sync + 'static {
     /// monotonic `deadline` (`Instant`) and the remaining budget (`Duration`) so the backend
     /// enforces the exact single ingress deadline through admission and hardware dispatch without
     /// re-anchoring to a fresh clock reading (`#56`).
+    ///
+    /// Callers using an independent mock clock epoch from the backend should pass
+    /// `deadline: None, remaining_budget: Some(rem)`.
     #[allow(clippy::too_many_arguments)]
     fn execute_action_json_with_deadline(
         &self,
@@ -491,16 +494,20 @@ pub trait UccdBackend: Send + Sync + 'static {
         uid: Option<u32>,
         granted: ucc_contracts::PrivilegeLevel,
         is_named_pipe: bool,
-        _deadline: Option<std::time::Instant>,
+        deadline: Option<std::time::Instant>,
         remaining_budget: Option<std::time::Duration>,
     ) -> String {
+        let effective_remaining = remaining_budget.or_else(|| {
+            let now = crate::clock::MonotonicClock::now(&crate::clock::RealDbusClock);
+            deadline.map(|dl| dl.saturating_duration_since(now))
+        });
         self.execute_action_json_with_remaining_budget(
             request_json,
             caller,
             uid,
             granted,
             is_named_pipe,
-            remaining_budget,
+            effective_remaining,
         )
     }
 

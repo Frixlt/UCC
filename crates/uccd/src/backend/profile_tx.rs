@@ -220,7 +220,7 @@ impl LiveUccdBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_profile_txn_with_resume(
+    pub(super) fn apply_profile_txn_with_resume(
         &self,
         profile: &UccProfile,
         emit_signal: bool,
@@ -2229,9 +2229,10 @@ impl LiveUccdBackend {
                         if decision_matches && stored_matches {
                             *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
                             applied_profile_now = true;
-                            let _ = self
-                                .facade
-                                .commit_reconciled_temp_profile(&target_profile.id, &base_id);
+                            let _ = self.facade.commit_reconciled_temp_profile(
+                                &target_profile.id,
+                                &target_profile.id,
+                            );
                             break;
                         }
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
@@ -2239,10 +2240,8 @@ impl LiveUccdBackend {
                     }
                     ApplyOutcome::SupersededReconciled => {
                         *self.lock_mutex(&self.reconcile_backoff) = None;
+                        self.set_mode_reapply_pending(false);
                         applied_profile_now = true;
-                        let _ = self
-                            .facade
-                            .commit_reconciled_temp_profile(&target_profile.id, &base_id);
                         break;
                     }
                     ApplyOutcome::StaleRevision => {
@@ -2252,6 +2251,19 @@ impl LiveUccdBackend {
                     ApplyOutcome::Failed => {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                         self.set_mode_reapply_pending(true);
+                        let _ =
+                            self.facade
+                                .state_store()
+                                .try_commit_transition_result(None, |st| {
+                                    st.applied.mode_reapply_pending = true;
+                                    if *st.transition_status
+                                        != ucc_daemon_core::TransitionStatus::Unknown
+                                    {
+                                        *st.transition_status =
+                                            ucc_daemon_core::TransitionStatus::PartialDegraded;
+                                    }
+                                    Ok::<_, ()>(())
+                                });
                         let cur_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
                         let mut slot = self.lock_mutex(&self.reconcile_backoff);
                         let prev_failures = slot

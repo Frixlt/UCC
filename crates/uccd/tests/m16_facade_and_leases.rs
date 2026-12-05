@@ -707,12 +707,11 @@ fn issue_61_m16_admission_revision_idempotency_before_hardware() {
     let mock = Arc::new(MockPlatformBackend::new(caps));
     mock.set_webcam(true).unwrap();
 
-    let clock = Arc::new(MockClock::new());
     let backend = make_test_backend_with_sysfs(
         tmp.path(),
         Arc::clone(&mock),
         Arc::new(MockSysfs::new()),
-        Arc::clone(&clock),
+        Arc::new(MockClock::new()),
     );
     backend.facade().mark_running(false);
 
@@ -1433,17 +1432,38 @@ fn issue_57_systemd_unit_grants_var_lib_ucc_and_journal_writes() {
     let nix_path = manifest_dir.join("../../nix/nixos-module.nix");
     let nix = std::fs::read_to_string(&nix_path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", nix_path.display()));
+    let uccd_nix_block = nix
+        .split("systemd.services.uccd-sleep")
+        .next()
+        .expect("nix/nixos-module.nix must define systemd.services.uccd before uccd-sleep");
+    let nix_lines: Vec<&str> = uccd_nix_block
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .collect();
     assert!(
-        nix.contains(r#"StateDirectory = "ucc";"#),
-        "nix/nixos-module.nix must declare StateDirectory = ucc (#57)"
+        nix_lines.contains(&r#"ProtectSystem = "strict";"#),
+        "nix/nixos-module.nix uccd service must keep ProtectSystem = strict (#57)"
     );
     assert!(
-        nix.contains(r#"StateDirectoryMode = "0700";"#),
-        "nix/nixos-module.nix must declare StateDirectoryMode = 0700 (#57)"
+        nix_lines.contains(&r#"StateDirectory = "ucc";"#),
+        "nix/nixos-module.nix uccd service must declare StateDirectory = ucc (#57)"
     );
     assert!(
-        nix.contains(r#""/var/lib/ucc""#),
-        "nix/nixos-module.nix ReadWritePaths must include /var/lib/ucc (#57)"
+        nix_lines.contains(&r#"StateDirectoryMode = "0700";"#),
+        "nix/nixos-module.nix uccd service must declare StateDirectoryMode = 0700 (#57)"
+    );
+    let rw_idx = nix_lines
+        .iter()
+        .position(|l| l.starts_with("ReadWritePaths = ["))
+        .expect("nix/nixos-module.nix uccd service must define ReadWritePaths");
+    let rw_end = nix_lines[rw_idx..]
+        .iter()
+        .position(|l| l.contains("];"))
+        .expect("nix/nixos-module.nix ReadWritePaths must terminate with ];");
+    assert!(
+        nix_lines[rw_idx..=rw_idx + rw_end].contains(&r#""/var/lib/ucc""#),
+        "nix/nixos-module.nix uccd ReadWritePaths must include /var/lib/ucc (#57)"
     );
 
     // 2. Verify live profile apply writes a clean durable record to var/lib/ucc/tx_journal.json.
@@ -1489,6 +1509,7 @@ fn issue_35_m16_set_mux_boot_mode_routes_all_three_modes() {
     struct MuxRecordingPlatform {
         inner: MockPlatformBackend,
         mux_writes: Mutex<Vec<MuxBootMode>>,
+        fail_mux: std::sync::atomic::AtomicBool,
     }
     impl PlatformBackend for MuxRecordingPlatform {
         fn kind(&self) -> ucc_hardware::PlatformBackendKind {
@@ -1531,6 +1552,12 @@ fn issue_35_m16_set_mux_boot_mode_routes_all_three_modes() {
             self.inner.set_mode(mode)
         }
         fn set_mux_boot_mode(&self, mode: MuxBootMode) -> Result<(), PlatformError> {
+            if self.fail_mux.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(PlatformError::Io {
+                    context: "mux",
+                    source: std::io::Error::other("injected mux write fault"),
+                });
+            }
             self.mux_writes.lock().unwrap().push(mode);
             Ok(())
         }
@@ -1545,6 +1572,7 @@ fn issue_35_m16_set_mux_boot_mode_routes_all_three_modes() {
     let platform = Arc::new(MuxRecordingPlatform {
         inner: MockPlatformBackend::new(caps),
         mux_writes: Mutex::new(Vec::new()),
+        fail_mux: std::sync::atomic::AtomicBool::new(false),
     });
     let backend = LiveUccdBackend::new(UccdDependencies {
         device_name: "TestMuxDevice".to_string(),
@@ -1660,6 +1688,41 @@ fn issue_35_m16_set_mux_boot_mode_routes_all_three_modes() {
             "SetMuxBootMode({mode}) must dispatch {expected_hw:?} to PlatformBackend"
         );
     }
+    assert_eq!(
+        platform.mux_writes.lock().unwrap().len(),
+        3,
+        "positive loop must perform exactly 3 hardware MUX writes"
+    );
+
+    // Hardware write failure must map cleanly to ActionErrorCode::HardwareUnavailable.
+    platform
+        .fail_mux
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let fail_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.display.set_mux_boot_mode"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetMuxBootMode { mode: 0 }),
+        lease: None,
+    })
+    .unwrap();
+    let fail_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &fail_req,
+        ":1.35",
+        Some(1000),
+        PrivilegeLevel::ManageHardware,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(
+            fail_resp.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::HardwareUnavailable
+        ),
+        "platform MUX write error must return HardwareUnavailable, got {fail_resp:?}"
+    );
 }
 
 #[test]
@@ -1771,35 +1834,39 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
             | ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN_TOKEN,
         ..Default::default()
     };
+    let ok_mock = Arc::new(MockPlatformBackend::new(uwcc_caps));
     let ok_backend = make_test_backend_with_sysfs(
         tmp_ok.path(),
-        Arc::new(MockPlatformBackend::new(uwcc_caps)),
+        Arc::clone(&ok_mock),
         Arc::new(MockSysfs::new()),
         Arc::new(MockClock::new()),
     )
     .with_uwcc_info(verified_info);
-    ok_backend.facade().mark_running(false);
+    // Even after activate_hardware() in auto-fan mode, if the kernel dead-man lease is NOT
+    // claimed (is_deadman_lease_claimed() == false), diagnostics must report Free + unavailable.
+    ok_backend.activate_hardware();
     let diag_unclaimed: GetDiagnosticsResponseDto =
         serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
     assert_eq!(
         diag_unclaimed.ownership,
         OwnershipState::Free,
-        "C03 driver without an active claimed daemon lease must report Free, got {:?}",
+        "C03 driver without a claimed kernel dead-man lease must report Free, got {:?}",
         diag_unclaimed.ownership
     );
     assert_eq!(
         diag_unclaimed.domain_health.get("ec").map(String::as_str),
         Some("unavailable"),
-        "C03 driver without an active claimed daemon lease must not report healthy EC"
+        "C03 driver without a claimed kernel dead-man lease must not report healthy EC"
     );
     assert_ne!(diag_unclaimed.transition_status, "converged");
 
-    ok_backend.activate_hardware();
+    // Once the kernel dead-man lease is claimed, diagnostics report Claimed + healthy.
+    ok_mock.set_mock_deadman_lease_claimed(true);
     let diag_ok: GetDiagnosticsResponseDto =
         serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
     assert!(
         matches!(diag_ok.ownership, OwnershipState::Claimed(_)),
-        "verified live Uwcc EC after lease claim must report Claimed ownership, got {:?}",
+        "verified live Uwcc EC with claimed lease must report Claimed ownership, got {:?}",
         diag_ok.ownership
     );
     assert_eq!(
@@ -1807,6 +1874,7 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
         Some("healthy")
     );
 
+    // Suspend resets the dead-man lease and drops Claimed / healthy.
     ok_backend.on_system_suspend();
     let diag_after_susp: GetDiagnosticsResponseDto =
         serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
@@ -1818,6 +1886,58 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
     assert_eq!(
         diag_after_susp.domain_health.get("ec").map(String::as_str),
         Some("unavailable")
+    );
+
+    // Resume + re-claim restores Claimed + healthy; shutdown drops it back to Free + unavailable.
+    ok_backend.on_system_resume();
+    ok_mock.set_mock_deadman_lease_claimed(true);
+    let diag_resumed: GetDiagnosticsResponseDto =
+        serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
+    assert!(matches!(diag_resumed.ownership, OwnershipState::Claimed(_)));
+    assert_eq!(
+        diag_resumed.domain_health.get("ec").map(String::as_str),
+        Some("healthy")
+    );
+    ok_backend.shutdown();
+    let diag_stopped: GetDiagnosticsResponseDto =
+        serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_stopped.ownership, OwnershipState::Free);
+    assert_eq!(
+        diag_stopped.domain_health.get("ec").map(String::as_str),
+        Some("unavailable")
+    );
+
+    // 4. TuxedoIo reports Free before activate_hardware() and Claimed after activate_hardware().
+    let tmp_tux = tempfile::tempdir().unwrap();
+    let mut tux_caps = PlatformCapabilities {
+        backend: ucc_hardware::PlatformBackendKind::TuxedoIo,
+        ..Default::default()
+    };
+    tux_caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    let tux_backend = make_test_backend_with_sysfs(
+        tmp_tux.path(),
+        Arc::new(MockPlatformBackend::new(tux_caps)),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    tux_backend.facade().mark_running(false);
+    let diag_tux_pre: GetDiagnosticsResponseDto =
+        serde_json::from_str(&tux_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_tux_pre.ownership, OwnershipState::Free);
+    assert_eq!(
+        diag_tux_pre.domain_health.get("ec").map(String::as_str),
+        Some("unavailable")
+    );
+    tux_backend.activate_hardware();
+    let diag_tux_post: GetDiagnosticsResponseDto =
+        serde_json::from_str(&tux_backend.get_diagnostics_json()).unwrap();
+    assert!(matches!(
+        diag_tux_post.ownership,
+        OwnershipState::Claimed(_)
+    ));
+    assert_eq!(
+        diag_tux_post.domain_health.get("ec").map(String::as_str),
+        Some("healthy")
     );
 }
 
@@ -1984,25 +2104,43 @@ fn issue_55_temp_profile_rollback_overlap_and_power_change_revocation() {
     ))
     .unwrap();
     assert!(matches!(short_resp.outcome, ActionOutcome::Applied { .. }));
+    let mut susp_rx = backend.facade().event_bus().subscribe_state();
     backend.on_system_suspend();
+    // Two-phase suspend must NOT emit premature ProfileApplied before resume hardware rollback.
+    let mut saw_susp_applied = false;
+    while let Ok(ev) = susp_rx.try_recv() {
+        if matches!(ev, ucc_contracts::SystemEvent::ProfileApplied { .. }) {
+            saw_susp_applied = true;
+        }
+    }
+    assert!(
+        !saw_susp_applied,
+        "on_system_suspend must not emit premature SystemEvent::ProfileApplied"
+    );
     clock.advance(std::time::Duration::from_secs(5));
     backend.on_system_resume();
-    let leases_after_resume: ucc_contracts::GetActiveLeasesResponseDto =
-        serde_json::from_str(&backend.get_active_leases_json(":1.55c", Some(1002))).unwrap();
+    // Assert StateStore and active_temp_profile_lease_target BEFORE calling get_active_leases_json
+    // (which itself triggers reconcile_expired_temp_profile_leases).
     assert!(
-        leases_after_resume.leases.is_empty(),
-        "on_system_resume must expire and revoke due TempProfile leases"
-    );
-    assert_ne!(
         backend
             .facade()
-            .state_store()
-            .snapshot()
-            .desired
-            .active_profile_id,
+            .active_temp_profile_lease_target()
+            .is_none(),
+        "on_system_resume must expire and revoke due TempProfile leases before mark_running"
+    );
+    let snap_after_resume = backend.facade().state_store().snapshot();
+    assert_ne!(
+        snap_after_resume.desired.active_profile_id,
         ucc_config::PROFILE_ID_QUIET,
         "on_system_resume must restore base profile after temp-profile lease expiry"
     );
+    assert!(
+        !snap_after_resume.applied.mode_reapply_pending,
+        "on_system_resume rollback must succeed cleanly without leaving mode_reapply_pending"
+    );
+    let leases_after_resume: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.55c", Some(1002))).unwrap();
+    assert!(leases_after_resume.leases.is_empty());
 
     // Failed rollback must NOT emit ProfileApplied, must leave temp profile active in StateStore
     // with mode_reapply_pending=true, and MUST retry and succeed once the hardware fault clears.
@@ -2209,5 +2347,62 @@ fn issue_56_unified_ingress_deadline_propagates_to_execution() {
         mock.journal().len(),
         writes_before_11ms,
         "expired 10 ms command at 11 ms must perform zero webcam hardware writes"
+    );
+
+    // End-to-end IPC dispatch path: anchor 10 ms deadline via ucc_dbus::ipc::dispatch_json_rpc_with_identity_and_clock
+    // with a shared MonotonicClock that advances to 11 ms between ingress and backend execution,
+    // verifying neither transport nor backend re-anchors the window and webcam stays untouched.
+    struct SharedMockDbusClock {
+        inner: Arc<MockClock>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl ucc_dbus::MonotonicClock for SharedMockDbusClock {
+        fn now(&self) -> std::time::Instant {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 1 {
+                self.inner.advance(Duration::from_millis(11));
+            }
+            ucc_hardware::Clock::now(self.inner.as_ref())
+        }
+    }
+    let ipc_clock = SharedMockDbusClock {
+        inner: Arc::clone(&clock),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let ipc_req = ucc_dbus::ipc::IpcRequest {
+        id: 56,
+        method: "ExecuteActionJSON".to_string(),
+        params: serde_json::json!({ "request_json": short_req }),
+    };
+    let caller = ucc_dbus::ipc::CallerIdentity::privileged("S-1-5-21-56");
+    let writes_before_ipc = mock.journal().len();
+    let ipc_resp = ucc_dbus::ipc::dispatch_json_rpc_with_identity_and_clock(
+        &backend,
+        &ipc_req,
+        &caller,
+        &ipc_clock,
+        ucc_dbus::MonotonicClock::now(&ipc_clock),
+    );
+    let ipc_json = ipc_resp
+        .result
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .expect("IPC response must contain ExecuteActionResponseDto JSON");
+    let ipc_dto: ExecuteActionResponseDto = serde_json::from_str(ipc_json).unwrap();
+    assert!(
+        matches!(
+            ipc_dto.outcome,
+            ActionOutcome::CancelledBeforeExecution
+                | ActionOutcome::Rejected(ucc_contracts::ActionError {
+                    code: ucc_contracts::ActionErrorCode::DeadlineExceeded,
+                    ..
+                })
+        ),
+        "IPC 10 ms deadline expired at 11 ms must cancel before hardware, got {ipc_dto:?}"
+    );
+    assert_eq!(
+        mock.journal().len(),
+        writes_before_ipc,
+        "IPC-expired 10 ms command must perform zero webcam hardware writes"
     );
 }

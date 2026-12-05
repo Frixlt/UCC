@@ -730,99 +730,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_temp_profile(&self, profile_name: &str) -> bool {
-        if !self.facade.allows_mutation() {
-            return false;
-        }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        if profile_name.trim().is_empty() {
-            if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
-                return false;
-            }
-            if self.is_vendor_unsupported() {
-                let phys_src = self.detect_physical_power_source();
-                let committed_profile = {
-                    let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                    let dec = self.current_decision_state_for(phys_src);
-                    let apply_state = dec.profile_state.as_str().to_string();
-                    let phys_fallback = dec.effective.as_str().to_string();
-                    let target_profile = {
-                        let s = self.read_rw(&self.settings);
-                        match s.get_active_profile_for_mode_with_fallback(
-                            &apply_state,
-                            Some(&phys_fallback),
-                        ) {
-                            Some(p) => p.clone(),
-                            None => {
-                                let cur = self.read_rw(&self.active_profile).clone();
-                                if s.profiles.contains_key(&cur.id) {
-                                    cur
-                                } else {
-                                    default_high_performance_profile()
-                                }
-                            }
-                        }
-                    };
-                    if target_profile.validate().is_err() {
-                        return false;
-                    }
-                    let committed = self.resolve_profile_with_fan_preset(&target_profile);
-                    *self.write_rw(&self.active_profile) = committed.clone();
-                    *self.write_rw(&self.temp_profile_name) = None;
-                    *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
-                    self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
-                    committed
-                };
-                self.emit_profile_changed(&committed_profile);
-                let policy_json = self.current_decision_for(phys_src).status.to_string();
-                *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
-                self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
-                return true;
-            }
-            let (start_epoch, prev_temp, prev_applied_state) = {
-                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
-                let prev_temp = self.write_rw(&self.temp_profile_name).take();
-                let prev_applied_state = self.lock_mutex(&self.last_applied_profile_state).take();
-                (start_epoch, prev_temp, prev_applied_state)
-            };
-            if !self.reconcile_power_state_checked(true) {
-                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                if self.profile_commit_epoch.load(Ordering::SeqCst) == start_epoch {
-                    let had_temp = prev_temp.is_some();
-                    *self.write_rw(&self.temp_profile_name) = prev_temp;
-                    if had_temp {
-                        *self.lock_mutex(&self.last_applied_profile_state) = prev_applied_state;
-                    }
-                }
-                return false;
-            }
-            return true;
-        }
-        for _ in 0..3 {
-            let found = {
-                let settings = self.read_rw(&self.settings);
-                settings.get_profile(profile_name).cloned()
-            };
-            let Some(prof) = found else {
-                return false;
-            };
-            match self.apply_profile_internal(
-                &prof,
-                true,
-                None,
-                None,
-                None,
-                Some(&prof),
-                TempProfileOp::Set(prof.id.clone()),
-            ) {
-                ApplyOutcome::Committed => return true,
-                ApplyOutcome::SupersededReconciled | ApplyOutcome::Failed => return false,
-                ApplyOutcome::StaleRevision => continue,
-            }
-        }
-        false
+        self.set_temp_profile_with_resume(profile_name, false)
     }
 
     fn set_active_profile(&self, id: &str) -> bool {
@@ -2098,7 +2006,7 @@ impl UccdBackend for LiveUccdBackend {
         is_named_pipe: bool,
         remaining_budget: Option<std::time::Duration>,
     ) -> String {
-        let deadline = remaining_budget.map(|rem| self.clock.now() + rem);
+        let deadline = remaining_budget.and_then(|rem| self.clock.now().checked_add(rem));
         self.execute_action_json_with_deadline(
             request_json,
             caller,
@@ -2187,7 +2095,7 @@ impl UccdBackend for LiveUccdBackend {
         let effective_deadline = deadline.or_else(|| {
             env.request
                 .deadline_ms
-                .map(|ms| now_mono + std::time::Duration::from_millis(ms))
+                .and_then(|ms| now_mono.checked_add(std::time::Duration::from_millis(ms)))
         });
         let deadline_awake_ns = if let Some(rem) = effective_remaining {
             let rem_ns = rem.as_nanos().min(u64::MAX as u128) as u64;
@@ -2316,16 +2224,15 @@ impl UccdBackend for LiveUccdBackend {
     fn get_diagnostics_json(&self) -> String {
         let mut dto = self.facade.get_diagnostics_dto();
         let hw_available = self.platform.is_available()
-            && self.platform.kind() != ucc_hardware::PlatformBackendKind::Unsupported;
+            && self.platform.kind() != ucc_hardware::PlatformBackendKind::Unsupported
+            && !self.is_vendor_unsupported();
         let ro_preview = ucc_config::is_read_only_preview();
-        // #52: Agree with GetDriverHealthJSON across all backend kinds (fail closed on missing
-        // Uwcc info/deadman and on WindowsWmi preview).
         // #52: Driver capability alone is not EC ownership — Uwcc also requires an active
-        // claimed dead-man lease, and TuxedoIo requires completed hardware activation.
+        // claimed dead-man lease, and TuxedoIo/Mock require completed hardware activation.
         let driver_ec_verified = match self.platform.kind() {
             ucc_hardware::PlatformBackendKind::Uwcc => {
                 super::system_info::classify_uwcc_deadman_health(self.uwcc_info).0
-                    && self.deadman_lease_active.load(Ordering::Acquire)
+                    && self.platform.is_deadman_lease_claimed()
             }
             ucc_hardware::PlatformBackendKind::WindowsWmi => false,
             ucc_hardware::PlatformBackendKind::TuxedoIo
@@ -2334,7 +2241,11 @@ impl UccdBackend for LiveUccdBackend {
             }
             ucc_hardware::PlatformBackendKind::Unsupported => false,
         };
-        let ec_live_owned = hw_available && !ro_preview && driver_ec_verified;
+        let ec_live_owned = hw_available
+            && !ro_preview
+            && driver_ec_verified
+            && !self.is_shutting_down()
+            && matches!(dto.ownership, ucc_contracts::OwnershipState::Claimed(_));
         // #52: Keep process lifecycle (`Running`) distinct from physical EC ownership and EC
         // domain availability without clobbering unrelated non-EC domains (sysfs/NVML/HID/BLE).
         if !ec_live_owned {
@@ -2360,6 +2271,115 @@ impl UccdBackend for LiveUccdBackend {
 }
 
 impl LiveUccdBackend {
+    /// Internal resume-aware temp-profile setter shared by `UccdBackend::set_temp_profile`
+    /// (`allow_during_resume = false`) and `apply_reconciled_lease_profile` (`#55`).
+    pub(super) fn set_temp_profile_with_resume(
+        &self,
+        profile_name: &str,
+        allow_during_resume: bool,
+    ) -> bool {
+        let allowed = if allow_during_resume {
+            self.facade.allows_resume_reconcile()
+        } else {
+            self.facade.allows_mutation()
+        };
+        if !allowed {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
+        if profile_name.trim().is_empty() {
+            if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+                return false;
+            }
+            if self.is_vendor_unsupported() {
+                let phys_src = self.detect_physical_power_source();
+                let committed_profile = {
+                    let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                    let dec = self.current_decision_state_for(phys_src);
+                    let apply_state = dec.profile_state.as_str().to_string();
+                    let phys_fallback = dec.effective.as_str().to_string();
+                    let target_profile = {
+                        let s = self.read_rw(&self.settings);
+                        match s.get_active_profile_for_mode_with_fallback(
+                            &apply_state,
+                            Some(&phys_fallback),
+                        ) {
+                            Some(p) => p.clone(),
+                            None => {
+                                let cur = self.read_rw(&self.active_profile).clone();
+                                if s.profiles.contains_key(&cur.id) {
+                                    cur
+                                } else {
+                                    default_high_performance_profile()
+                                }
+                            }
+                        }
+                    };
+                    if target_profile.validate().is_err() {
+                        return false;
+                    }
+                    let committed = self.resolve_profile_with_fan_preset(&target_profile);
+                    *self.write_rw(&self.active_profile) = committed.clone();
+                    *self.write_rw(&self.temp_profile_name) = None;
+                    *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
+                    self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
+                    committed
+                };
+                self.emit_profile_changed(&committed_profile);
+                let policy_json = self.current_decision_for(phys_src).status.to_string();
+                *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
+                self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+                return true;
+            }
+            let (start_epoch, prev_temp, prev_applied_state) = {
+                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                let prev_temp = self.write_rw(&self.temp_profile_name).take();
+                let prev_applied_state = self.lock_mutex(&self.last_applied_profile_state).take();
+                (start_epoch, prev_temp, prev_applied_state)
+            };
+            if !self.reconcile_power_state_checked(true) {
+                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self.profile_commit_epoch.load(Ordering::SeqCst) == start_epoch {
+                    let had_temp = prev_temp.is_some();
+                    *self.write_rw(&self.temp_profile_name) = prev_temp;
+                    if had_temp {
+                        *self.lock_mutex(&self.last_applied_profile_state) = prev_applied_state;
+                    }
+                }
+                return false;
+            }
+            return true;
+        }
+        for _ in 0..3 {
+            let found = {
+                let settings = self.read_rw(&self.settings);
+                settings.get_profile(profile_name).cloned()
+            };
+            let Some(prof) = found else {
+                return false;
+            };
+            match self.apply_profile_txn_with_resume(
+                &prof,
+                true,
+                None,
+                None,
+                None,
+                Some(&prof),
+                None,
+                TempProfileOp::Set(prof.id.clone()),
+                allow_during_resume,
+            ) {
+                ApplyOutcome::Committed => return true,
+                ApplyOutcome::SupersededReconciled | ApplyOutcome::Failed => return false,
+                ApplyOutcome::StaleRevision => continue,
+            }
+        }
+        false
+    }
+
     /// Atomically updates `power_policy` and `power_request_expiries` under `disconnected_senders`
     /// -> `power_policy` -> `power_request_expiries` lock order (`W3-R2 P2-3`).
     pub(super) fn register_power_request_with_sender_and_ttl(

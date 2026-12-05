@@ -565,7 +565,6 @@ pub struct LiveUccdBackend {
     pub(super) telemetry_poll_in_flight: AtomicBool,
     pub(super) hardware_activation_pending: AtomicBool,
     pub(super) hardware_activated: AtomicBool,
-    pub(super) deadman_lease_active: AtomicBool,
     pub(super) activation_wait: Arc<(Mutex<bool>, Condvar)>,
     pub(super) activation_waiters: AtomicUsize,
     pub(super) in_flight_ops_wait: Arc<(Mutex<usize>, Condvar)>,
@@ -644,10 +643,19 @@ impl LiveUccdBackend {
         let tx_journal = Arc::new(ucc_daemon_core::TxJournal::new(
             self.sys_root.join("var/lib/ucc/tx_journal.json"),
         ));
-        let seed_tx_id = tx_journal
-            .replay_and_recover()
-            .map(|r| r.max_tx_id.saturating_add(1).max(1))
-            .unwrap_or(1);
+        let seed_tx_id = match tx_journal.replay_and_recover() {
+            Ok(r) => {
+                if r.unresolved_tx_ids.is_empty()
+                    && std::fs::metadata(tx_journal.path())
+                        .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
+                        .unwrap_or(false)
+                {
+                    let _ = tx_journal.compact(&[]);
+                }
+                r.max_tx_id.saturating_add(1).max(1)
+            }
+            Err(_) => 1,
+        };
         self.facade = Arc::new(crate::facade::UccdFacade::from_hardware_clock_with_journal(
             Arc::clone(&clock),
             Arc::clone(&tx_journal),
@@ -831,10 +839,19 @@ impl LiveUccdBackend {
             deps.sys_root.join("var/lib/ucc/tx_journal.json"),
         ));
 
-        let seed_tx_id = tx_journal
-            .replay_and_recover()
-            .map(|r| r.max_tx_id.saturating_add(1).max(1))
-            .unwrap_or(1);
+        let seed_tx_id = match tx_journal.replay_and_recover() {
+            Ok(r) => {
+                if r.unresolved_tx_ids.is_empty()
+                    && std::fs::metadata(tx_journal.path())
+                        .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
+                        .unwrap_or(false)
+                {
+                    let _ = tx_journal.compact(&[]);
+                }
+                r.max_tx_id.saturating_add(1).max(1)
+            }
+            Err(_) => 1,
+        };
         Self {
             device_name: deps.device_name,
             platform: deps.platform,
@@ -902,7 +919,6 @@ impl LiveUccdBackend {
             telemetry_poll_in_flight: AtomicBool::new(false),
             hardware_activation_pending: AtomicBool::new(false),
             hardware_activated: AtomicBool::new(false),
-            deadman_lease_active: AtomicBool::new(false),
             activation_wait: Arc::new((Mutex::new(false), Condvar::new())),
             activation_waiters: AtomicUsize::new(0),
             in_flight_ops_wait: Arc::new((Mutex::new(0), Condvar::new())),
@@ -2097,12 +2113,6 @@ impl LiveUccdBackend {
             return;
         };
         self.hardware_activated.store(true, Ordering::SeqCst);
-        if self.platform.kind() == ucc_hardware::PlatformBackendKind::Uwcc
-            && system_info::classify_uwcc_deadman_health(self.uwcc_info).0
-        {
-            let claimed = self.platform.heartbeat_deadman().is_ok();
-            self.deadman_lease_active.store(claimed, Ordering::SeqCst);
-        }
         self.capture_initial_cpu_defaults();
         self.capture_initial_tdp_defaults();
 
@@ -2209,12 +2219,16 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn base_profile_id_for_current_power_state(&self) -> String {
-        let state_key = ucc_dbus::UccdBackend::get_power_state(self);
+        // Read decision state directly (without calling `get_power_state`, which can trigger
+        // re-entrant `reconcile_power_state(false)`) and honor WC/Type-C fallbacks (`#55`).
+        let dec = self.current_decision_state_for(self.detect_physical_power_source());
+        let state_key = dec.profile_state.as_str();
+        let phys_fallback = dec.effective.as_str();
         let settings = self.read_rw(&self.settings);
-        if let Some(mapped_id) = settings.state_map.get(&state_key) {
-            if settings.get_profile(mapped_id).is_some() {
-                return mapped_id.clone();
-            }
+        if let Some(prof) =
+            settings.get_active_profile_for_mode_with_fallback(state_key, Some(phys_fallback))
+        {
+            return prof.id.clone();
         }
         if self.read_rw(&self.temp_profile_name).is_none() {
             return self.read_rw(&self.active_profile).id.clone();
@@ -2277,31 +2291,51 @@ impl LiveUccdBackend {
         base_id: &str,
         allow_during_resume: bool,
     ) -> bool {
-        if ucc_config::is_read_only_preview()
-            || (!allow_during_resume && !self.facade.allows_mutation())
-        {
-            return false;
-        }
-        // Guard against a concurrent M16 SetTempProfile/AcquireLease that already installed a
-        // newer active TempProfile lease with a different target.
-        let active_target_now = self
-            .facade
-            .active_temp_profile_lease_target()
-            .unwrap_or_else(|| base_id.to_string());
-        if active_target_now != target_id {
-            return false;
-        }
-        let ok = if target_id.is_empty() || target_id == base_id {
-            ucc_dbus::UccdBackend::set_temp_profile(self, "")
+        let lifecycle_ok = if allow_during_resume {
+            self.facade.allows_resume_reconcile()
         } else {
-            let resolved = self.resolve_temp_profile_alias(target_id);
-            ucc_dbus::UccdBackend::set_temp_profile(self, &resolved)
+            self.facade.allows_mutation()
         };
-        if ok {
-            let _ = self
-                .facade
-                .commit_reconciled_temp_profile(target_id, base_id);
-        } else {
+        if ucc_config::is_read_only_preview() || !lifecycle_ok {
+            return false;
+        }
+        let mut cur_target = target_id.to_string();
+        for _attempt in 0..2 {
+            // Check live effective TempProfile lease to avoid TOCTOU clobbering a concurrent
+            // SetTempProfile/AcquireLease AND to avoid calling `set_temp_profile("")` when a
+            // surviving lease happens to match `base_id` (which would recurse into
+            // `reconcile_power_state_checked(true)`).
+            let active_lease = self.facade.active_temp_profile_lease_target();
+            let active_target_now = active_lease.clone().unwrap_or_else(|| base_id.to_string());
+            if active_target_now != cur_target {
+                return false;
+            }
+            let ok = if active_lease.is_none() && (cur_target.is_empty() || cur_target == base_id) {
+                self.set_temp_profile_with_resume("", allow_during_resume)
+            } else {
+                let resolved = self.resolve_temp_profile_alias(&cur_target);
+                self.set_temp_profile_with_resume(&resolved, allow_during_resume)
+            };
+            if ok {
+                self.set_mode_reapply_pending(false);
+                if self
+                    .facade
+                    .commit_reconciled_temp_profile(&cur_target, base_id)
+                {
+                    return true;
+                }
+                // If a concurrent M16 action changed the effective lease while we were writing
+                // hardware, converge hardware to the newer effective lease target on retry.
+                let latest = self
+                    .facade
+                    .active_temp_profile_lease_target()
+                    .unwrap_or_else(|| base_id.to_string());
+                if latest == cur_target {
+                    return true;
+                }
+                cur_target = latest;
+                continue;
+            }
             self.set_mode_reapply_pending(true);
             let _ = self
                 .facade
@@ -2313,8 +2347,9 @@ impl LiveUccdBackend {
                     }
                     Ok::<_, ()>(())
                 });
+            return false;
         }
-        ok
+        false
     }
 
     /// Runs one synchronous hardware telemetry poll and stores latest snapshot + history.
@@ -2410,9 +2445,13 @@ impl LiveUccdBackend {
             return;
         }
         let base_id = self.base_profile_id_for_current_power_state();
-        let _ = self.facade.revoke_power_state_bound_leases(&base_id);
-        self.deadman_lease_active.store(false, Ordering::SeqCst);
+        // #55: Revoke power-state-bound leases without prematurely committing StateStore or
+        // emitting ProfileApplied before post-resume hardware reconciliation.
+        let _ = self
+            .facade
+            .pending_power_change_temp_profile_target(&base_id);
         self.cooler_suspending.store(true, Ordering::SeqCst);
+        self.platform.reset_deadman_lease();
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(true);
         if self.water_cooler_connected.swap(false, Ordering::SeqCst) {
@@ -2469,7 +2508,6 @@ impl LiveUccdBackend {
         }
         self.facade.mark_resuming();
         self.platform.reset_deadman_lease();
-        self.deadman_lease_active.store(false, Ordering::SeqCst);
         self.invalidate_nvml_power_caches();
         self.lock_mutex(&self.telemetry).reset_energy_baselines();
         self.cooler_suspending.store(false, Ordering::SeqCst);
@@ -2545,15 +2583,13 @@ impl LiveUccdBackend {
             self.apply_charging_settings_for_profile(&active);
         }
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
-            if !ucc_config::is_read_only_preview()
-                && !self.is_vendor_unsupported()
-                && self.platform.kind() == ucc_hardware::PlatformBackendKind::Uwcc
-                && system_info::classify_uwcc_deadman_health(self.uwcc_info).0
-            {
-                let claimed = self.platform.heartbeat_deadman().is_ok();
-                self.deadman_lease_active.store(claimed, Ordering::SeqCst);
-            }
             self.facade.mark_running(self.is_vendor_unsupported());
+            // If ownership was Fenced during Resuming (so pre-mark_running hardware apply was
+            // skipped or !reconcile_power), complete expired/revoked temp-profile rollback now
+            // that ownership is re-claimed under sleep_op_lock (#55).
+            if !applied_profile {
+                self.reconcile_expired_temp_profile_leases();
+            }
         }
     }
 
@@ -2663,6 +2699,7 @@ impl LiveUccdBackend {
     /// Bounded hardware cleanup on shutdown (`M8.3`, `#37`).
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.platform.reset_deadman_lease();
         self.fan_control_enabled.store(false, Ordering::SeqCst);
         let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
         if !skip_hw {

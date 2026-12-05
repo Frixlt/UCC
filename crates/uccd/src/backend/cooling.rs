@@ -795,14 +795,8 @@ impl LiveUccdBackend {
                 });
         }
         let ts = super::unix_ms();
-        match self.platform.heartbeat_deadman() {
-            Ok(()) => {
-                if self.hardware_activated.load(Ordering::Acquire) {
-                    self.deadman_lease_active.store(true, Ordering::SeqCst);
-                }
-            }
-            Err(err) => {
-                self.deadman_lease_active.store(false, Ordering::SeqCst);
+        if !self.is_vendor_unsupported() && !ucc_config::is_read_only_preview() {
+            if let Err(err) = self.platform.heartbeat_deadman() {
                 tracing::warn!(%err, "Kernel dead-man watchdog heartbeat failed");
             }
         }

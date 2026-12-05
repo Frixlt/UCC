@@ -164,12 +164,20 @@ async fn acquire_lane_permit(
     lane: OffloadLane,
     label: &'static str,
     live_check: Option<(&zbus::Connection, Option<&str>)>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<OwnedSemaphorePermit, String> {
     if let Ok(permit) = lanes.semaphore(lane).try_acquire_owned() {
         return Ok(permit);
     }
     let wait_start = lanes.clock.now();
-    let timeout = offload_queue_timeout();
+    let base_timeout = offload_queue_timeout();
+    let timeout = match deadline {
+        Some(dl) => base_timeout.min(dl.saturating_duration_since(wait_start)),
+        None => base_timeout,
+    };
+    if timeout.is_zero() {
+        return Err(format!("{label} offload lane {lane:?} busy after 0ms"));
+    }
     let permit = match tokio::time::timeout(timeout, lanes.semaphore(lane).acquire_owned()).await {
         Ok(Ok(permit)) => permit,
         Ok(Err(_)) => {
@@ -394,7 +402,7 @@ where
     G: FnOnce() -> R,
     R: Send + 'static,
 {
-    let permit = match acquire_lane_permit(lanes, lane, label, live_check).await {
+    let permit = match acquire_lane_permit(lanes, lane, label, live_check, None).await {
         Ok(permit) => permit,
         Err(reason) => {
             tracing::warn!("{reason}");
@@ -433,6 +441,7 @@ async fn offload_try_impl<B, F, R>(
     lane: OffloadLane,
     label: &'static str,
     live_check: Option<(&zbus::Connection, Option<&str>)>,
+    deadline: Option<std::time::Instant>,
     f: F,
 ) -> Result<R, String>
 where
@@ -440,7 +449,7 @@ where
     F: FnOnce(&B) -> R + Send + 'static,
     R: Send + 'static,
 {
-    let permit = acquire_lane_permit(lanes, lane, label, live_check).await?;
+    let permit = acquire_lane_permit(lanes, lane, label, live_check, deadline).await?;
     let backend = Arc::clone(backend);
     let (tx, rx) = tokio::sync::oneshot::channel();
     lanes
@@ -478,7 +487,7 @@ where
     B: UccdBackend,
     F: FnOnce(&B) + Send + 'static,
 {
-    let permit = match acquire_lane_permit(lanes, lane, label, live_check).await {
+    let permit = match acquire_lane_permit(lanes, lane, label, live_check, None).await {
         Ok(permit) => permit,
         Err(reason) => {
             tracing::warn!("{reason}");
@@ -529,7 +538,7 @@ where
     B: UccdBackend,
     F: FnOnce(&B) -> Result<(), String> + Send + 'static,
 {
-    let permit = match acquire_lane_permit(lanes, lane, label, live_check).await {
+    let permit = match acquire_lane_permit(lanes, lane, label, live_check, None).await {
         Ok(permit) => permit,
         Err(reason) => {
             tracing::warn!("{reason}");
@@ -579,6 +588,13 @@ pub struct UccdInterface<B: UccdBackend = DefaultUccdBackend> {
 impl<B: UccdBackend> UccdInterface<B> {
     pub fn new(backend: B) -> Self {
         Self::with_authorizer(backend, Arc::new(PolkitAuthorizer::new()))
+    }
+
+    /// Overrides the monotonic clock used by this interface's offload lanes and deadline checks
+    /// (allowing tests to share a single `MockClock` across transport and backend, `#56`).
+    pub fn with_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.lanes.clock = clock;
+        self
     }
 
     pub fn with_authorizer(backend: B, authorizer: Arc<dyn Authorizer>) -> Self {
@@ -669,12 +685,28 @@ impl<B: UccdBackend> UccdInterface<B> {
         F: FnOnce(&B) -> R + Send + 'static,
         R: Send + 'static,
     {
+        self.offload_try_with_deadline(lane, live_check, None, f)
+            .await
+    }
+
+    async fn offload_try_with_deadline<F, R>(
+        &self,
+        lane: OffloadLane,
+        live_check: Option<(&zbus::Connection, Option<&str>)>,
+        deadline: Option<std::time::Instant>,
+        f: F,
+    ) -> Result<R, String>
+    where
+        F: FnOnce(&B) -> R + Send + 'static,
+        R: Send + 'static,
+    {
         offload_try_impl(
             &self.backend,
             &self.lanes,
             lane,
             "UccdInterface",
             live_check,
+            deadline,
             f,
         )
         .await
@@ -739,6 +771,13 @@ pub struct UccdLegacyInterface<B: UccdBackend = DefaultUccdBackend> {
 impl<B: UccdBackend> UccdLegacyInterface<B> {
     pub fn new(backend: B) -> Self {
         Self::with_authorizer(backend, Arc::new(PolkitAuthorizer::new()))
+    }
+
+    /// Overrides the monotonic clock used by this interface's offload lanes and deadline checks
+    /// (allowing tests to share a single `MockClock` across transport and backend, `#56`).
+    pub fn with_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.lanes.clock = clock;
+        self
     }
 
     pub fn with_authorizer(backend: B, authorizer: Arc<dyn Authorizer>) -> Self {
@@ -826,12 +865,28 @@ impl<B: UccdBackend> UccdLegacyInterface<B> {
         F: FnOnce(&B) -> R + Send + 'static,
         R: Send + 'static,
     {
+        self.offload_try_with_deadline(lane, live_check, None, f)
+            .await
+    }
+
+    async fn offload_try_with_deadline<F, R>(
+        &self,
+        lane: OffloadLane,
+        live_check: Option<(&zbus::Connection, Option<&str>)>,
+        deadline: Option<std::time::Instant>,
+        f: F,
+    ) -> Result<R, String>
+    where
+        F: FnOnce(&B) -> R + Send + 'static,
+        R: Send + 'static,
+    {
         offload_try_impl(
             &self.backend,
             &self.lanes,
             lane,
             "UccdLegacyInterface",
             live_check,
+            deadline,
             f,
         )
         .await
@@ -3995,7 +4050,7 @@ macro_rules! impl_uccd_methods {
                 }
                 let deadline = parsed
                     .deadline_ms
-                    .map(|ms| ingress_now + std::time::Duration::from_millis(ms));
+                    .and_then(|ms| ingress_now.checked_add(std::time::Duration::from_millis(ms)));
                 if deadline.is_some_and(|dl| ingress_clock.now() >= dl) {
                     let dto = ucc_contracts::ExecuteActionResponseDto {
                         contract_version: ucc_contracts::CONTRACT_VERSION,
@@ -4009,7 +4064,7 @@ macro_rules! impl_uccd_methods {
                 let caller = sender_str.to_owned();
                 let worker_clock = std::sync::Arc::clone(&ingress_clock);
                 let out = match self
-                    .offload_try(lane, Some((conn, Some(sender_str))), move |b| {
+                    .offload_try_with_deadline(lane, Some((conn, Some(sender_str))), deadline, move |b| {
                         let remaining_budget = deadline.map(|dl| {
                             dl.saturating_duration_since(worker_clock.now())
                         });
