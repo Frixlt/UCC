@@ -92,21 +92,30 @@ where
     match val {
         serde_json::Value::Object(map) => {
             for (k, v) in map {
+                if k.trim().is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "customFanProfiles object key cannot be empty",
+                    ));
+                }
                 let entry = parse_entry(Some(&k), v).map_err(serde::de::Error::custom)?;
-                let key = if entry.id.is_empty() {
-                    k
-                } else {
-                    entry.id.clone()
-                };
-                out.insert(key, entry);
+                if !entry.id.is_empty() && entry.id != k {
+                    return Err(serde::de::Error::custom(format!(
+                        "customFanProfiles entry id '{}' does not match object key '{}'",
+                        entry.id, k
+                    )));
+                }
+                out.insert(k, entry);
             }
         }
         serde_json::Value::Array(arr) => {
             for v in arr {
                 let entry = parse_entry(None, v).map_err(serde::de::Error::custom)?;
-                if !entry.id.is_empty() {
-                    out.insert(entry.id.clone(), entry);
+                if entry.id.trim().is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "customFanProfiles array entry must have a non-empty id",
+                    ));
                 }
+                out.insert(entry.id.clone(), entry);
             }
         }
         other => {

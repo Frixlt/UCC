@@ -263,17 +263,18 @@ QString detectKeyboardLayout()
            QStringLiteral( "swaymsg" ),
            { QStringLiteral( "-t" ), QStringLiteral( "get_inputs" ) } ) )
     {
-      const QStringList supportedLayouts = { "tr", "fr", "es", "it", "ar", "de", "us", "en" };
+      const QString lower = output->toLower();
+      const QStringList supportedLayouts = { "tr", "fr", "es", "it", "ar", "de", "us" };
       for ( const QString &layout : supportedLayouts )
       {
-        if ( output->contains( "\"" + layout + "\"" ) || output->contains( "'" + layout + "'" ) ||
-             ( layout == "tr" && ( output->contains( "\"turkish\"" ) || output->contains( "'turkish'" ) || output->contains( "\"türkçe\"" ) || output->contains( "'türkçe'" ) ) ) ||
-             ( layout == "fr" && ( output->contains( "\"french\"" ) || output->contains( "'french'" ) || output->contains( "\"français\"" ) || output->contains( "'français'" ) ) ) ||
-             ( layout == "es" && ( output->contains( "\"spanish\"" ) || output->contains( "'spanish'" ) || output->contains( "\"español\"" ) || output->contains( "'español'" ) ) ) ||
-             ( layout == "it" && ( output->contains( "\"italian\"" ) || output->contains( "'italian'" ) || output->contains( "\"italiano\"" ) || output->contains( "'italiano'" ) ) ) ||
-             ( layout == "ar" && ( output->contains( "\"arabic\"" ) || output->contains( "'arabic'" ) || output->contains( "\"العربية\"" ) || output->contains( "'العربية'" ) ) ) ||
-             ( layout == "de" && ( output->contains( "\"deutsch\"" ) || output->contains( "'deutsch'" ) || output->contains( "\"german\"" ) || output->contains( "'german'" ) ) ) ||
-             ( layout == "us" && ( output->contains( "\"english\"" ) || output->contains( "'english'" ) || output->contains( "\"en\"" ) || output->contains( "'en'" ) ) ) )
+        if ( lower.contains( "\"" + layout + "\"" ) || lower.contains( "'" + layout + "'" ) ||
+             ( layout == "tr" && ( lower.contains( "turkish" ) || lower.contains( "türkçe" ) ) ) ||
+             ( layout == "fr" && ( lower.contains( "french" ) || lower.contains( "français" ) ) ) ||
+             ( layout == "es" && ( lower.contains( "spanish" ) || lower.contains( "español" ) ) ) ||
+             ( layout == "it" && ( lower.contains( "italian" ) || lower.contains( "italiano" ) ) ) ||
+             ( layout == "ar" && ( lower.contains( "arabic" ) || lower.contains( "العربية" ) ) ) ||
+             ( layout == "de" && ( lower.contains( "deutsch" ) || lower.contains( "german" ) ) ) ||
+             ( layout == "us" && ( lower.contains( "english" ) || lower.contains( "\"en\"" ) || lower.contains( "'en'" ) ) ) )
         {
           return layout;
         }

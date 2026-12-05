@@ -1676,7 +1676,6 @@ void MainWindow::connectSignals()
   connect( m_profileManager.get(), QOverload< const QString & >::of( &ProfileManager::error ),
            this, [this]( const QString &msg ) {
     statusBar()->showMessage( "Error: " + msg );
-    m_saveInProgress = false;
     updateButtonStates();
   } );
 
@@ -2450,14 +2449,24 @@ void MainWindow::onPrepareForSleep( bool goingToSleep )
 {
   if ( goingToSleep )
     return;
-  m_resumingFromSleep = true;
-  if ( m_resumeGraceTimer )
-    m_resumeGraceTimer->start();
-  if ( !m_UccdClient->isConnected() )
+  const bool connected = m_UccdClient && m_UccdClient->isConnected();
+  if ( !connected )
+  {
+    m_resumingFromSleep = true;
+    if ( m_resumeGraceTimer )
+      m_resumeGraceTimer->start();
     updateSidebarConnectionStatus( false );
-  if ( m_connectionLabel )
-    m_connectionLabel->setText( QStringLiteral( "Resuming from sleep…" ) );
-  statusBar()->showMessage( QStringLiteral( "Resuming from sleep…" ), 5000 );
+    if ( m_connectionLabel )
+      m_connectionLabel->setText( QStringLiteral( "Resuming from sleep…" ) );
+    statusBar()->showMessage( QStringLiteral( "Resuming from sleep…" ), 5000 );
+  }
+  else
+  {
+    m_resumingFromSleep = false;
+    if ( m_resumeGraceTimer )
+      m_resumeGraceTimer->stop();
+    updateConnectionStatusLabel();
+  }
   if ( m_profileManager )
     m_profileManager->refresh();
 }

@@ -145,46 +145,61 @@ void KeyboardVisualizerWidget::setupKeyboardLayout()
   {
     QFile file(":/keyboard/frixit-layout.json");
     if (file.open(QIODevice::ReadOnly)) {
-      const auto keys = QJsonDocument::fromJson(file.readAll()).object()["keys"].toArray();
-      QHash<int, int> ledToZone;
-      if (!m_ledIds.isEmpty()) {
-        ledToZone.reserve(m_ledIds.size());
-        for (qsizetype i = 0; i < m_ledIds.size(); ++i) {
-          const int id = m_ledIds[i].toInt(-1);
-          if (id >= 0 && !ledToZone.contains(id))
-            ledToZone.insert(id, static_cast<int>(i));
+      QJsonParseError parseErr;
+      const auto doc = QJsonDocument::fromJson(file.readAll(), &parseErr);
+      const auto keys = (parseErr.error == QJsonParseError::NoError && doc.isObject())
+        ? doc.object()["keys"].toArray()
+        : QJsonArray();
+      if (!keys.isEmpty()) {
+        QHash<int, int> ledToZone;
+        if (!m_ledIds.isEmpty()) {
+          ledToZone.reserve(m_ledIds.size());
+          for (qsizetype i = 0; i < m_ledIds.size(); ++i) {
+            const int id = m_ledIds[i].toInt(-1);
+            if (id >= 0 && !ledToZone.contains(id))
+              ledToZone.insert(id, static_cast<int>(i));
+          }
+        }
+        int added = 0;
+        for (const auto &value : keys) {
+          const auto key = value.toObject();
+          const int led = key["led"].toInt(-1);
+          if (led < 0) continue;
+          const int zone = m_ledIds.isEmpty() ? led : ledToZone.value(led, -1);
+          if (zone < 0 || zone >= m_zones) continue;
+          const auto label = key["label"].toString();
+          m_zoneMappings[zone] = label;
+          const int row = qMax(0, qRound(key["y"].toDouble()*4));
+          const int col = qMax(0, qRound(key["x"].toDouble()*4));
+          createKeyButton(zone, label, row, col,
+                          qMax(1,qRound(key["width"].toDouble()*4)),
+                          qMax(1,qRound(key["height"].toDouble()*4)));
+          if (auto *item = (m_layout->count() > 0) ? m_layout->itemAt(m_layout->count()-1) : nullptr) {
+            if (auto *button = qobject_cast<QPushButton *>(item->widget())) {
+              button->setProperty("ledId", led);
+              button->setProperty("physicalLabel", key["tooltip"].toString(label));
+              button->setToolTip(QString("LED #%1 — %2").arg(led).arg(key["tooltip"].toString(label)));
+            }
+          }
+          ++added;
+        }
+        if (added > 0) {
+          for (int column = 0; column < m_layout->columnCount(); ++column)
+            m_layout->setColumnStretch(column, 1);
+          m_scrollArea->setWidget(m_keyboardWidget);
+          mainLayout->addWidget(m_scrollArea);
+          auto *instructions = new QLabel("Click a key to choose its color. Hold Shift and drag to select several keys; Ctrl-click also selects multiple keys.");
+          instructions->setObjectName("muted");
+          instructions->setWordWrap(true);
+          mainLayout->addWidget(instructions);
+          return;
         }
       }
-      for (const auto &value : keys) {
-        const auto key = value.toObject();
-        const int led = key["led"].toInt(-1);
-        if (led < 0) continue;
-        const int zone = m_ledIds.isEmpty() ? led : ledToZone.value(led, -1);
-        if (zone < 0 || zone >= m_zones) continue;
-        const auto label = key["label"].toString();
-        m_zoneMappings[zone] = label;
-        createKeyButton(zone, label, qRound(key["y"].toDouble()*4),
-                        qRound(key["x"].toDouble()*4), qMax(1,qRound(key["width"].toDouble()*4)),
-                        qMax(1,qRound(key["height"].toDouble()*4)));
-        auto *button = qobject_cast<QPushButton *>(m_layout->itemAt(m_layout->count()-1)->widget());
-        button->setProperty("ledId", led);
-        button->setProperty("physicalLabel", key["tooltip"].toString(label));
-        button->setToolTip(QString("LED #%1 — %2").arg(led).arg(key["tooltip"].toString(label)));
-      }
-      for (int column = 0; column < m_layout->columnCount(); ++column)
-        m_layout->setColumnStretch(column, 1);
-      m_scrollArea->setWidget(m_keyboardWidget);
-      mainLayout->addWidget(m_scrollArea);
-      auto *instructions = new QLabel("Click a key to choose its color. Hold Shift and drag to select several keys; Ctrl-click also selects multiple keys.");
-      instructions->setObjectName("muted");
-      instructions->setWordWrap(true);
-      mainLayout->addWidget(instructions);
-      return;
     }
   }
 
   // Multi-zone keyboards (e.g. 3/4-zone): build a clean grid of m_zones buttons with valid zone IDs
-  if ( !m_calibratedLayout && m_zones < 126 )
+  if ( m_zones < 126 )
   {
     const int cols = ( m_zones <= 4 ) ? qMax( 1, m_zones ) : ( m_zones <= 12 ? 4 : 8 );
     for ( int i = 0; i < m_zones; ++i )

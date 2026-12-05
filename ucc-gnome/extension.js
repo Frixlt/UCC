@@ -312,7 +312,7 @@ class UccIndicator extends PanelMenu.Button {
 
     _buildDashboardTab() {
         const box = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -332,7 +332,7 @@ class UccIndicator extends PanelMenu.Button {
         });
         box.add_child(this._cpuTitleLabel);
 
-        const cpuGrid = new St.BoxLayout({ vertical: true, style_class: 'ucc-grid' });
+        const cpuGrid = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, style_class: 'ucc-grid' });
         this._lCpuTemp  = labelRow('Temp');   cpuGrid.add_child(this._lCpuTemp.box);
         this._lCpuFreq  = labelRow('Freq');   cpuGrid.add_child(this._lCpuFreq.box);
         this._lCpuPower = labelRow('Power');  cpuGrid.add_child(this._lCpuPower.box);
@@ -346,7 +346,7 @@ class UccIndicator extends PanelMenu.Button {
         });
         box.add_child(this._gpuTitleLabel);
 
-        const gpuGrid = new St.BoxLayout({ vertical: true, style_class: 'ucc-grid' });
+        const gpuGrid = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, style_class: 'ucc-grid' });
         this._lGpuTemp  = labelRow('Temp');   gpuGrid.add_child(this._lGpuTemp.box);
         this._lGpuFreq  = labelRow('Freq');   gpuGrid.add_child(this._lGpuFreq.box);
         this._lGpuPower = labelRow('Power');  gpuGrid.add_child(this._lGpuPower.box);
@@ -354,7 +354,7 @@ class UccIndicator extends PanelMenu.Button {
         box.add_child(gpuGrid);
 
         // Water cooler metrics (hidden until supported)
-        this._wcMetricsBox = new St.BoxLayout({ vertical: true, style_class: 'ucc-cpu-gpu-model' });
+        this._wcMetricsBox = new St.BoxLayout({ orientation: Clutter.Orientation.VERTICAL, style_class: 'ucc-cpu-gpu-model' });
         this._wcMetricsBox.visible = false;
         this._wcMetricsBox.add_child(new St.Label({ text: 'Water Cooler', style_class: 'ucc-section-title' }));
         this._lWcFan  = labelRow('Fan');   this._wcMetricsBox.add_child(this._lWcFan.box);
@@ -377,7 +377,7 @@ class UccIndicator extends PanelMenu.Button {
             overlay_scrollbars: true,
         });
         const box = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -386,7 +386,7 @@ class UccIndicator extends PanelMenu.Button {
         // System Profile
         box.add_child(new St.Label({ text: 'System Profile', style_class: 'ucc-section-title' }));
         this._profileListBox = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: 'ucc-chooser-list',
             x_expand: true,
         });
@@ -396,7 +396,7 @@ class UccIndicator extends PanelMenu.Button {
         this._fanProfileHeader = new St.Label({ text: 'Fan Profile', style_class: 'ucc-section-title' });
         box.add_child(this._fanProfileHeader);
         this._fanProfileListBox = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: 'ucc-chooser-list',
             x_expand: true,
         });
@@ -406,7 +406,7 @@ class UccIndicator extends PanelMenu.Button {
         this._kbProfileHeader = new St.Label({ text: 'Keyboard Profile', style_class: 'ucc-section-title' });
         box.add_child(this._kbProfileHeader);
         this._kbProfileListBox = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: 'ucc-chooser-list',
             x_expand: true,
         });
@@ -419,7 +419,7 @@ class UccIndicator extends PanelMenu.Button {
 
     _buildHardwareTab() {
         const box = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -546,7 +546,7 @@ class UccIndicator extends PanelMenu.Button {
 
     _buildWaterCoolerTab() {
         const box = new St.BoxLayout({
-            vertical: true,
+            orientation: Clutter.Orientation.VERTICAL,
             style_class: 'ucc-tab-content',
             x_expand: true,
         });
@@ -621,7 +621,7 @@ class UccIndicator extends PanelMenu.Button {
         // Ordered as Off / 7V / 8V / 11V to match KDE applet
         box.add_child(new St.Label({ text: 'Pump Voltage', style_class: 'ucc-section-title' }));
         this._pumpVoltageBox = new St.BoxLayout({
-            vertical: false,
+            orientation: Clutter.Orientation.HORIZONTAL,
             style_class: 'ucc-combo-row',
             x_expand: true,
         });
@@ -896,13 +896,25 @@ class UccIndicator extends PanelMenu.Button {
                 this.visible = false;
                 return;
             }
+            if (!this.visible) {
+                this.visible = true;
+            }
 
             if (wc !== null && wc !== this._state.waterCoolerSupported) {
                 this._state.waterCoolerSupported = wc;
                 this._wcMetricsBox.visible = wc;
                 // Show/hide water cooler tab
-                if (wc && !this._tabButtons['watercooler']) {
-                    this._addTab('watercooler', 'Water Cooler');
+                if (wc) {
+                    if (!this._tabButtons['watercooler']) {
+                        this._addTab('watercooler', 'Water Cooler');
+                    } else {
+                        this._tabButtons['watercooler'].visible = true;
+                    }
+                } else if (this._tabButtons['watercooler']) {
+                    this._tabButtons['watercooler'].visible = false;
+                    if (this._activeTab === 'watercooler') {
+                        this._selectTab('overview');
+                    }
                 }
             }
 

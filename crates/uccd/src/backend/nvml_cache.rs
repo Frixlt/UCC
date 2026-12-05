@@ -158,6 +158,33 @@ impl LiveUccdBackend {
                 self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
             }
             Some(offset) => {
+                // If using the NVML path while the dGPU is suspended (D3cold), defer without
+                // counting this tick as a failure so we reapply cleanly once the dGPU wakes.
+                if self.nvidia_ctgp_sysfs_path().is_none()
+                    && self.platform.read_ctgp_limits().is_none()
+                {
+                    let dgpu_bdf = snap
+                        .and_then(|s| s.dgpu.as_ref())
+                        .and_then(|d| d.bdf.clone())
+                        .or_else(|| {
+                            self.read_rw(&self.latest_telemetry)
+                                .as_ref()
+                                .and_then(|s| s.dgpu.as_ref())
+                                .and_then(|d| d.bdf.clone())
+                        });
+                    if let Some(ref bdf) = dgpu_bdf {
+                        let status_path = self
+                            .sys_root
+                            .join("sys/bus/pci/devices")
+                            .join(bdf)
+                            .join("power/runtime_status");
+                        if let Ok(status) = self.sysfs.read(&status_path) {
+                            if status.trim() != "active" {
+                                return;
+                            }
+                        }
+                    }
+                }
                 if self.set_nvidia_power_offset_internal(offset) {
                     self.nvml_ctgp_reapply_pending
                         .store(false, Ordering::SeqCst);

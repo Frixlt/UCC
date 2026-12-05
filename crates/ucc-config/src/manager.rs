@@ -110,14 +110,16 @@ pub fn user_config_path() -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            if !xdg.trim().is_empty() {
-                return Some(resolve_user_config_in_base(Path::new(&xdg)));
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+                return Some(resolve_user_config_in_base(Path::new(trimmed)));
             }
         }
 
         if let Ok(home) = std::env::var("HOME") {
-            if !home.trim().is_empty() {
-                let base = PathBuf::from(home).join(".config");
+            let trimmed = home.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+                let base = PathBuf::from(trimmed).join(".config");
                 return Some(resolve_user_config_in_base(&base));
             }
         }
@@ -532,12 +534,24 @@ impl ConfigManager {
             }
         }
 
+        let mut permission_err: Option<ConfigError> = None;
         for bak_path in Self::backup_paths(path) {
-            if let Ok((settings, fallback_mode)) = Self::load_from_path_with_mode(&bak_path) {
-                let json = settings.to_json_pretty()?;
-                write_atomic_restore(path, json.as_bytes(), fallback_mode)?;
-                return Ok(settings);
+            match Self::load_from_path_with_mode(&bak_path) {
+                Ok((settings, fallback_mode)) => {
+                    let json = settings.to_json_pretty()?;
+                    write_atomic_restore(path, json.as_bytes(), fallback_mode)?;
+                    return Ok(settings);
+                }
+                Err(err @ ConfigError::PermissionDenied(_)) => {
+                    if permission_err.is_none() {
+                        permission_err = Some(err);
+                    }
+                }
+                Err(_) => {}
             }
+        }
+        if let Some(err) = permission_err {
+            return Err(err);
         }
         Err(ConfigError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,

@@ -49,7 +49,7 @@ public:
   void setEditable(bool editable) {m_editable=editable && !readOnlyPreview;updateControls();}
   void setProfile(const QJsonObject& cpu) {
     m_loaded=cpu;m_loading=true;
-    if(m_available) for(const auto& id:cpu["enabledCores"].toArray()) if(!m_checks.contains(id.toInt())) addCpu(id.toInt(),"missing",false,{});
+    if(m_available) for(const auto& id:cpu["enabledCores"].toArray()) { const int cid=id.toInt(-1); if(cid>=0 && !m_checks.contains(cid)) addCpu(cid,"missing",false,{}); }
     m_mode->setCurrentIndex(cpu["enabledCores"].isArray() ? 1 : 0);
     applyLoadedSelection();m_loading=false;updateControls();
   }
@@ -81,7 +81,7 @@ private:
       addCpu(id,row["type"].toString(),!row["hotpluggable"].toBool(),row);
     }
     // Retain saved IDs from a different topology until the user removes them.
-    for(const auto& id:m_loaded["enabledCores"].toArray()) if(!m_checks.contains(id.toInt())) addCpu(id.toInt(),"missing",false,{});
+    for(const auto& id:m_loaded["enabledCores"].toArray()) { const int cid=id.toInt(-1); if(cid>=0 && !m_checks.contains(cid)) addCpu(cid,"missing",false,{}); }
     m_available=!topology.isEmpty();applyLoadedSelection();m_loading=false;updateControls();
     m_status->setText(m_available ? "P = performance core · E = efficient core" : "Individual CPU selection requires CPU topology from the updated daemon.");
   }
@@ -100,9 +100,15 @@ private:
   void applyLoadedSelection() {
     QSet<int> ids;const auto mask=m_loaded["enabledCores"].toArray();for(const auto& id:mask) ids.insert(id.toInt());
     const int count=m_loaded["onlineCores"].toInt(static_cast<int>(m_checks.size()));int index=0;
-    for(auto it=m_checks.begin();it!=m_checks.end();++it,++index) {
+    for(auto it=m_checks.begin();it!=m_checks.end();++it) {
       const QSignalBlocker guard(it.value());
-      it.value()->setChecked(m_mandatory.contains(it.key()) || (m_loaded["enabledCores"].isArray() ? ids.contains(it.key()) : count<0 || index<count));
+      const bool isMissing = (m_types.value(it.key()) == QLatin1String("missing"));
+      if(m_loaded["enabledCores"].isArray()) {
+        it.value()->setChecked(m_mandatory.contains(it.key()) || ids.contains(it.key()));
+      } else {
+        it.value()->setChecked(m_mandatory.contains(it.key()) || (!isMissing && (count<0 || index<count)));
+        if(!isMissing) ++index;
+      }
     }
     if(!m_checks.isEmpty() && std::none_of(m_checks.cbegin(),m_checks.cend(),[](auto* c){return c->isChecked();})) m_checks.first()->setChecked(true);
     updateSummary();

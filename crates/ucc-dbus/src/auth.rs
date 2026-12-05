@@ -104,8 +104,14 @@ const MAX_TRACKED_AUTH_SENDERS: usize = 1024;
 const PER_SENDER_READ_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_PER_SENDER_INTERACTIVE_AUTH: usize = 2;
 const UNIX_USER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_CONCURRENT_UNIX_USER_LOOKUPS: usize = 32;
 const UNIX_USER_CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_CACHED_PROXY_CONNS: usize = 32;
+
+fn unix_user_lookup_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_UNIX_USER_LOOKUPS))
+}
 
 fn same_connection(a: &zbus::Connection, b: &zbus::Connection) -> bool {
     a.server_guid() == b.server_guid() && a.unique_name() == b.unique_name()
@@ -681,40 +687,55 @@ impl PolkitAuthorizer {
         let uid = if let Some(cached_uid) = cached_unix_user(server_guid, sender, &clock) {
             cached_uid
         } else {
-            let dbus_proxy = match get_or_create_dbus_proxy(conn).await {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("Failed to connect to D-Bus daemon for auth: {e}");
-                    return false;
-                }
-            };
-
-            let uid = match tokio::time::timeout(
-                UNIX_USER_LOOKUP_TIMEOUT,
-                dbus_proxy.get_connection_unix_user(bus_name),
+            let Ok(Ok(_lookup_permit)) = tokio::time::timeout(
+                PER_SENDER_READ_WAIT_TIMEOUT,
+                unix_user_lookup_semaphore().acquire(),
             )
             .await
-            {
-                Ok(Ok(u)) => u,
-                Ok(Err(e)) => {
-                    if matches!(e, zbus::fdo::Error::ZBus(ref ze) if !matches!(ze, zbus::Error::MethodError(..)))
-                    {
-                        invalidate_dbus_proxy(conn);
-                    }
-                    tracing::warn!("Failed to query Unix UID for sender '{sender}': {e}");
-                    return false;
-                }
-                Err(_) => {
-                    invalidate_dbus_proxy(conn);
-                    tracing::warn!(
-                        "Timed out querying Unix UID for sender '{sender}' after {:?}",
-                        UNIX_USER_LOOKUP_TIMEOUT
-                    );
-                    return false;
-                }
+            else {
+                tracing::warn!(
+                    "Rejecting auth for sender '{sender}': concurrent GetConnectionUnixUser limit exceeded"
+                );
+                return false;
             };
-            store_cached_unix_user(server_guid, sender, uid, &clock);
-            uid
+            if let Some(cached_uid) = cached_unix_user(server_guid, sender, &clock) {
+                cached_uid
+            } else {
+                let dbus_proxy = match get_or_create_dbus_proxy(conn).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!("Failed to connect to D-Bus daemon for auth: {e}");
+                        return false;
+                    }
+                };
+
+                let uid = match tokio::time::timeout(
+                    UNIX_USER_LOOKUP_TIMEOUT,
+                    dbus_proxy.get_connection_unix_user(bus_name),
+                )
+                .await
+                {
+                    Ok(Ok(u)) => u,
+                    Ok(Err(e)) => {
+                        if matches!(e, zbus::fdo::Error::ZBus(ref ze) if !matches!(ze, zbus::Error::MethodError(..)))
+                        {
+                            invalidate_dbus_proxy(conn);
+                        }
+                        tracing::warn!("Failed to query Unix UID for sender '{sender}': {e}");
+                        return false;
+                    }
+                    Err(_) => {
+                        invalidate_dbus_proxy(conn);
+                        tracing::warn!(
+                            "Timed out querying Unix UID for sender '{sender}' after {:?}",
+                            UNIX_USER_LOOKUP_TIMEOUT
+                        );
+                        return false;
+                    }
+                };
+                store_cached_unix_user(server_guid, sender, uid, &clock);
+                uid
+            }
         };
 
         // Root is always authorized

@@ -240,7 +240,8 @@ void MainWindow::updateKeyboardProfileButtonStates()
   bool hasSelection = hasProfile || !m_keyboardProfileCombo->currentText().trimmed().isEmpty();
   bool canRemove = ( m_keyboardProfileCombo->count() > 1 ); // Keep at least one profile
 
-  const bool canMutate = m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview;
+  const bool hwSupported = ( m_keyboardBrightnessSlider != nullptr || m_keyboardVisualizer != nullptr );
+  const bool canMutate = hwSupported && m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview;
 
   m_keyboardProfileCombo->setEnabled( canMutate );
   m_copyKeyboardProfileButton->setEnabled( hasProfile && canMutate );
@@ -482,23 +483,32 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
     statesArray = doc.array();
   }
 
+  int effectiveBrightness = brightness;
   if ( !statesArray.isEmpty() )
   {
-    if ( brightness >= 0 )
+    bool hasPerKeyBrightness = false;
+    int firstPerKeyBrightness = -1;
+    for ( int i = 0; i < statesArray.size(); ++i )
     {
-      for ( int i = 0; i < statesArray.size(); ++i )
+      if ( statesArray[i].isObject() )
       {
-        if ( statesArray[i].isObject() )
+        QJsonObject st = statesArray[i].toObject();
+        const int keyBr = st.contains( "brightness" ) ? st["brightness"].toInt( -1 ) : -1;
+        if ( keyBr >= 0 )
         {
-          QJsonObject st = statesArray[i].toObject();
-          if ( !st.contains( "brightness" ) || st["brightness"].toInt( -1 ) < 0 )
-          {
-            st["brightness"] = brightness;
-            statesArray[i] = st;
-          }
+          hasPerKeyBrightness = true;
+          if ( firstPerKeyBrightness < 0 )
+            firstPerKeyBrightness = keyBr;
+        }
+        else if ( brightness >= 0 )
+        {
+          st["brightness"] = brightness;
+          statesArray[i] = st;
         }
       }
     }
+    if ( hasPerKeyBrightness && firstPerKeyBrightness >= 0 )
+      effectiveBrightness = firstPerKeyBrightness;
     if ( statesArray.first().isObject() )
     {
       const QJsonObject first = statesArray.first().toObject();
@@ -507,12 +517,12 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
     }
   }
 
-  // Apply colors (and any top-level brightness override) to keyboard visualizer in one pass
+  // Apply colors to keyboard visualizer using per-key brightness (matching uccd hardware state)
   const bool visualizerUpdated = !statesArray.isEmpty() && m_keyboardVisualizer;
   if ( visualizerUpdated )
   {
     const QSignalBlocker blocker( m_keyboardVisualizer );
-    m_keyboardVisualizer->updateFromJSON( statesArray, brightness );
+    m_keyboardVisualizer->updateFromJSON( statesArray, -1 );
   }
 
   // Send the states to hardware, wrapped with the keyboard profile ID
@@ -539,19 +549,19 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
   }
 
   // Update brightness slider and visualizer
-  if ( brightness >= 0 )
+  if ( effectiveBrightness >= 0 )
   {
-    qDebug() << "[KBD PROFILE] applying brightness:" << brightness
+    qDebug() << "[KBD PROFILE] applying brightness:" << effectiveBrightness
              << "slider max:" << ( m_keyboardBrightnessSlider ? m_keyboardBrightnessSlider->maximum() : -1 );
     if ( m_keyboardBrightnessSlider )
     {
       const QSignalBlocker blocker( m_keyboardBrightnessSlider );
-      m_keyboardBrightnessSlider->setValue( brightness );
+      m_keyboardBrightnessSlider->setValue( effectiveBrightness );
     }
     if ( m_keyboardVisualizer && !visualizerUpdated )
     {
       const QSignalBlocker blocker( m_keyboardVisualizer );
-      m_keyboardVisualizer->setGlobalBrightness( brightness );
+      m_keyboardVisualizer->setGlobalBrightness( effectiveBrightness );
     }
   }
   updateKeyboardAppearanceLabels( true );
@@ -632,13 +642,15 @@ void MainWindow::onCopyKeyboardProfileClicked()
           QString json;
           if ( states )
           {
-            QJsonObject wrapper;
-            if ( m_keyboardBrightnessSlider )
-              wrapper["brightness"] = m_keyboardBrightnessSlider->value();
             QJsonDocument statesDoc = QJsonDocument::fromJson( states->toString().toUtf8() );
             if ( statesDoc.isArray() )
+            {
+              QJsonObject wrapper;
+              if ( m_keyboardBrightnessSlider )
+                wrapper["brightness"] = m_keyboardBrightnessSlider->value();
               wrapper["states"] = statesDoc.array();
-            json = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact );
+              json = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact );
+            }
           }
           finishCopy( json );
         } );
@@ -755,13 +767,15 @@ void MainWindow::onSaveKeyboardProfileClicked()
         QString json;
         if ( states )
         {
-          QJsonObject wrapper;
-          if ( m_keyboardBrightnessSlider )
-            wrapper["brightness"] = m_keyboardBrightnessSlider->value();
           QJsonDocument statesDoc = QJsonDocument::fromJson( states->toString().toUtf8() );
           if ( statesDoc.isArray() )
+          {
+            QJsonObject wrapper;
+            if ( m_keyboardBrightnessSlider )
+              wrapper["brightness"] = m_keyboardBrightnessSlider->value();
             wrapper["states"] = statesDoc.array();
-          json = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact );
+            json = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact );
+          }
         }
         finishSave( json );
       } );

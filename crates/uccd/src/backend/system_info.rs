@@ -228,8 +228,7 @@ impl LiveUccdBackend {
             return (String::new(), String::new());
         };
         entries.sort();
-        let mut igpu_model = String::new();
-        let mut dgpu_model = String::new();
+        let mut gpus: Vec<(u32, u32, u32, bool, String)> = Vec::new();
 
         for entry in entries {
             let Some(class) = self
@@ -303,9 +302,49 @@ impl LiveUccdBackend {
                 .sysfs
                 .read(&entry.join("boot_vga"))
                 .is_ok_and(|s| s.trim() == "1");
+            gpus.push((vendor, base_class, bus, is_boot_vga, model));
+        }
+
+        let has_discrete_gpu = gpus
+            .iter()
+            .any(|(vendor, _, bus, _, _)| *vendor == 0x10de || (*vendor == 0x8086 && *bus != 0));
+        let is_amd_apu_name = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            [
+                "radeon graphics",
+                "phoenix",
+                "rembrandt",
+                "raphael",
+                "hawk point",
+                "strix",
+                "cezanne",
+                "lucienne",
+                "renoir",
+                "vega",
+                "610m",
+                "660m",
+                "680m",
+                "740m",
+                "760m",
+                "780m",
+                "880m",
+                "890m",
+                "apu",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw))
+        };
+
+        let mut igpu_model = String::new();
+        let mut dgpu_model = String::new();
+        for (vendor, base_class, bus, is_boot_vga, model) in gpus {
             let is_igpu = match vendor {
                 0x8086 => bus == 0,
-                0x1002 => bus == 0 || (is_boot_vga && base_class == 0x030000),
+                0x1002 => {
+                    bus == 0
+                        || (base_class == 0x030000
+                            && (is_boot_vga || has_discrete_gpu || is_amd_apu_name(&model)))
+                }
                 _ => false,
             };
             if is_igpu {

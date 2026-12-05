@@ -79,12 +79,14 @@ public:
     m_form->setRowVisible(m_limit,m_thresholds);
     m_limit->clear();
     m_limit->addItem(QStringLiteral("Full capacity (100%)"),QStringLiteral("full"));
+    const bool reducedOk = ends.contains(90) && (!m_hasStartThreshold || starts.contains(60));
+    const bool stationaryOk = ends.contains(80) && (!m_hasStartThreshold || starts.contains(40));
     if(m_hasStartThreshold) {
-      m_limit->addItem(QStringLiteral("Reduced (60–90%)"),QStringLiteral("reduced"));
-      m_limit->addItem(QStringLiteral("Stationary (40–80%)"),QStringLiteral("stationary"));
+      if(reducedOk) m_limit->addItem(QStringLiteral("Reduced (60–90%)"),QStringLiteral("reduced"));
+      if(stationaryOk) m_limit->addItem(QStringLiteral("Stationary (40–80%)"),QStringLiteral("stationary"));
     } else {
-      m_limit->addItem(QStringLiteral("Reduced (90%)"),QStringLiteral("reduced"));
-      m_limit->addItem(QStringLiteral("Stationary (80%)"),QStringLiteral("stationary"));
+      if(reducedOk) m_limit->addItem(QStringLiteral("Reduced (90%)"),QStringLiteral("reduced"));
+      if(stationaryOk) m_limit->addItem(QStringLiteral("Stationary (80%)"),QStringLiteral("stationary"));
     }
     const int start=data.value(QStringLiteral("GetChargeStartThreshold"),-1).toInt(),end=data.value(QStringLiteral("GetChargeEndThreshold"),-1).toInt();
     const QString chargeType=data.value(QStringLiteral("GetChargeType")).toString();
@@ -98,7 +100,15 @@ public:
       preset=custom && end==80 ? QStringLiteral("stationary") : custom && end==90 ? QStringLiteral("reduced") : QStringLiteral("full");
       if(custom && preset==QLatin1String("full") && end>=0) {m_limit->addItem(QStringLiteral("Current (%1%)").arg(end),QStringLiteral("current"));preset=QStringLiteral("current");}
     }
-    m_limit->setCurrentIndex(m_limit->findData(preset));
+    int presetIdx = m_limit->findData(preset);
+    if(presetIdx < 0 && custom && end >= 0) {
+      const QString label = (m_hasStartThreshold && start >= 0)
+        ? QStringLiteral("Current (%1–%2%)").arg(start).arg(end)
+        : QStringLiteral("Current (%1%)").arg(end);
+      m_limit->addItem(label, QStringLiteral("current"));
+      presetIdx = m_limit->findData(QStringLiteral("current"));
+    }
+    m_limit->setCurrentIndex(presetIdx >= 0 ? presetIdx : 0);
     const bool available=m_mode->count()>0 || m_priority->count()>0 || m_thresholds;
     setControlsEnabled(available);
     if(!statusOverride.isEmpty()) setStatusText(statusOverride);

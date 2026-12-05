@@ -1563,7 +1563,8 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        if id.trim().is_empty() || json_str.trim().is_empty() {
+        let id = id.trim();
+        if id.is_empty() || json_str.trim().is_empty() {
             return false;
         }
         if self.is_builtin_fan_profile_key(id) || self.is_builtin_fan_profile_key(name) {

@@ -380,6 +380,7 @@ impl SettingsManager {
     /// Reads settings from disk (bounded to 8 MiB), falling back to `.bak`/`.backup`
     /// if the primary file is missing, corrupted, or oversized.
     pub fn read_settings(&self) -> Result<TccSettings, ConfigError> {
+        let mut primary_io_err: Option<std::io::Error> = None;
         match crate::persistence::read_bounded_nofollow(&self.settings_file) {
             Ok((buf, _)) => {
                 if let Ok(content) = String::from_utf8(buf) {
@@ -389,6 +390,9 @@ impl SettingsManager {
                 }
             }
             Err(err @ ConfigError::PermissionDenied(_)) => return Err(err),
+            Err(ConfigError::Io(io_err)) if io_err.kind() != std::io::ErrorKind::InvalidData => {
+                primary_io_err = Some(io_err);
+            }
             Err(_) => {}
         }
 
@@ -406,6 +410,10 @@ impl SettingsManager {
                     return Ok(settings);
                 }
             }
+        }
+
+        if let Some(io_err) = primary_io_err {
+            return Err(ConfigError::Io(io_err));
         }
 
         Err(ConfigError::ParseError)

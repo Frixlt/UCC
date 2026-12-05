@@ -1174,6 +1174,9 @@ impl LiveUccdBackend {
 
             let has_other_in_flight_tx = self.in_flight_profile_txs.load(Ordering::SeqCst) > 1;
             let mut rewrote_odm_in_phase3 = false;
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+            }
             if let Some(code) = target_odm_code {
                 if self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq {
                     let odm_ok = if hw_odm_prev_present
@@ -1216,6 +1219,9 @@ impl LiveUccdBackend {
                     }
                 }
             }
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+            }
             let tdp_dirty = rewrote_odm_in_phase3
                 || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq;
             let managed_tdp_len = if has_tdps { target_tdps.len() } else { 0 };
@@ -1237,6 +1243,7 @@ impl LiveUccdBackend {
             }
             if (tdp_dirty || has_other_in_flight_tx)
                 && managed_tdp_len < self.capabilities.tdp_channels
+                && committed_profile.odm_profile_name.is_none()
             {
                 for idx in managed_tdp_len..self.capabilities.tdp_channels {
                     if let Some(base_w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
@@ -1254,6 +1261,9 @@ impl LiveUccdBackend {
                         }
                     }
                 }
+            }
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
             }
             if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq {
                 // Restore unmanaged baselines first so a competing tx's uncommitted complementary
@@ -1308,6 +1318,9 @@ impl LiveUccdBackend {
                 let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
                 return ApplyOutcome::Failed;
             }
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+            }
             if self.ctgp_write_seq.load(Ordering::SeqCst) != post_phase2_ctgp_seq
                 || (has_other_in_flight_tx && target_ctgp_offset.is_none())
             {
@@ -1316,7 +1329,14 @@ impl LiveUccdBackend {
                         && !ucc_config::is_read_only_preview()
                         && self.has_ctgp_controller()
                     {
-                        self.set_nvidia_power_offset_internal(offset)
+                        if undo.prev_ctgp.is_none() {
+                            undo.prev_ctgp = self.snapshot_unmanaged_ctgp_baseline(tx_id);
+                        }
+                        let ok = self.set_nvidia_power_offset_internal(offset);
+                        if ok {
+                            undo.wrote_ctgp = true;
+                        }
+                        ok
                     } else {
                         true
                     }
@@ -1340,6 +1360,9 @@ impl LiveUccdBackend {
                     let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
                     return ApplyOutcome::Failed;
                 }
+            }
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
             }
             if self.kb_write_seq.load(Ordering::SeqCst) != post_phase2_kb_seq
                 || (has_other_in_flight_tx && !Self::profile_has_keyboard(&committed_profile))
@@ -1377,6 +1400,9 @@ impl LiveUccdBackend {
                     return ApplyOutcome::Failed;
                 }
             }
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+            }
             if self.cpu_write_seq.load(Ordering::SeqCst) != post_phase1_cpu_seq {
                 match self.apply_cpu_settings_deferred_rollback(profile) {
                     Ok(res) => {
@@ -1402,6 +1428,9 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                 }
+            }
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
             }
             if (self.tcc_write_seq.load(Ordering::SeqCst) != post_phase2_tcc_seq
                 || (has_other_in_flight_tx && committed_profile.cpu.max_temp_c.is_none()))
@@ -1441,6 +1470,9 @@ impl LiveUccdBackend {
                     }
                 }
             }
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+            }
             if (self.brightness_write_seq.load(Ordering::SeqCst) != post_phase2_brightness_seq
                 || (has_other_in_flight_tx && !profile.display.use_brightness))
                 && self.discover_backlight_device().is_some()
@@ -1472,6 +1504,9 @@ impl LiveUccdBackend {
                     }
                 }
             }
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+            }
             if (self.webcam_write_seq.load(Ordering::SeqCst) != post_phase2_webcam_seq
                 || (has_other_in_flight_tx && !profile.webcam.use_status))
                 && self.webcam_sw_available_impl()
@@ -1498,6 +1533,9 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                 }
+            }
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
             }
             if (self.dynamic_boost_write_seq.load(Ordering::SeqCst)
                 != post_phase2_dynamic_boost_seq
@@ -1644,7 +1682,9 @@ impl LiveUccdBackend {
 
             let hw_tdps = (0..self.capabilities.tdp_channels)
                 .map(|idx| {
-                    if idx < committed_profile.odm_power_limits.len() {
+                    if idx < committed_profile.odm_power_limits.len()
+                        || committed_profile.odm_profile_name.is_some()
+                    {
                         let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
                         inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
                         drop(inflight);
@@ -2288,7 +2328,7 @@ impl LiveUccdBackend {
                 }
                 let decision = self.current_decision();
                 let apply_state = decision.profile_state.as_str().to_string();
-                let fallback_profile = {
+                let (fallback_profile, fallback_from_settings) = {
                     let mut sim = self.read_rw(&self.settings).clone();
                     sim.profiles.remove(profile_id);
                     for target in sim.state_map.values_mut() {
@@ -2296,17 +2336,22 @@ impl LiveUccdBackend {
                             *target = fallback_id.clone();
                         }
                     }
-                    sim.get_active_profile_for_mode(&apply_state)
-                        .cloned()
-                        .unwrap_or_else(default_office_profile)
+                    match sim.get_active_profile_for_mode_with_fallback(
+                        &apply_state,
+                        Some(decision.effective.as_str()),
+                    ) {
+                        Some(p) => (p.clone(), true),
+                        None => (default_office_profile(), false),
+                    }
                 };
+                let expected_fallback = fallback_from_settings.then_some(&fallback_profile);
                 match self.apply_profile_txn(
                     &fallback_profile,
                     true,
                     None,
                     Some(&apply_state),
                     None,
-                    None,
+                    expected_fallback,
                     Some(profile_id),
                     TempProfileOp::Clear,
                 ) {
@@ -2329,6 +2374,19 @@ impl LiveUccdBackend {
                                 for idx in 0..channels {
                                     if self.write_aborted_by_shutdown() {
                                         return true;
+                                    }
+                                    // If fallback applied an ODM profile and the EC already reset
+                                    // this channel away from the deleted profile's custom wattage,
+                                    // preserve the ODM firmware default instead of clobbering it.
+                                    if fallback_profile.odm_profile_name.is_some() {
+                                        let prev_w =
+                                            i32::try_from(prev_active.odm_power_limits[idx]).ok();
+                                        if matches!(
+                                            (self.platform.read_tdp(idx).ok(), prev_w),
+                                            (Some(actual), Some(old_w)) if actual != old_w
+                                        ) {
+                                            continue;
+                                        }
                                     }
                                     let fallback_w = init_tdps
                                         .as_ref()

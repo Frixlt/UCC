@@ -121,10 +121,8 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if all_ok || !read_tdps.is_empty() {
+            if all_ok {
                 profile.odm_power_limits = read_tdps;
-            } else if preserve_empty_tdps {
-                profile.odm_power_limits.clear();
             }
         }
         if platform.is_available() && capabilities.perf_profiles_available > 0 {

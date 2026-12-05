@@ -1539,8 +1539,13 @@ impl LiveUccdBackend {
 
     /// Best-effort charging wrapper used by shutdown restore (`ISSUE-08`, `ISSUE-24`).
     pub(super) fn apply_charging_settings_for_profile(&self, profile: &UccProfile) {
-        let _ =
-            self.apply_charging_settings_checked(profile, None, None, ChargingSkipMask::default());
+        match self.apply_charging_settings_checked(profile, None, None, ChargingSkipMask::default())
+        {
+            Ok(rb) => self.record_committed_charging_for_profile(profile, Some(&rb)),
+            Err(rb) => {
+                let _ = self.restore_charging_rollback(&rb, None);
+            }
+        }
     }
 
     fn reconcile_platform_charging_profile(&self, fallback: &str) {

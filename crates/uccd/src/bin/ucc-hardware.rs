@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 use ucc_config::ConfigManager;
-use ucc_hardware::{DmiInfo, RealSysfs, Sysfs};
+use ucc_hardware::{DmiInfo, PlatformError, RealSysfs, Sysfs};
 use uccd::{select_platform_backend, ENV_PLATFORM_BACKEND};
 
 fn run() -> i32 {
@@ -44,21 +44,27 @@ fn run() -> i32 {
     }
 
     if args[1] == "--fan-auto" {
-        if let Err(err) = backend.set_pwup(false, 0) {
-            eprintln!("ucc-hardware: failed to disable PWUP during --fan-auto: {err}");
-        }
-        if let Err(err) = backend.set_mode_enable(false) {
-            eprintln!(
-                "ucc-hardware: failed to disable EC mode-enable (0x0741 BIT(0)) during --fan-auto: {err}"
-            );
-        }
-        let ok = match backend.set_fans_auto() {
-            Ok(()) => true,
+        let mut ok = true;
+        match backend.set_pwup(false, 0) {
+            Ok(()) | Err(PlatformError::Unsupported(_)) => {}
             Err(err) => {
-                eprintln!("ucc-hardware: failed to restore firmware fan auto control: {err}");
-                false
+                eprintln!("ucc-hardware: failed to disable PWUP during --fan-auto: {err}");
+                ok = false;
             }
-        };
+        }
+        match backend.set_mode_enable(false) {
+            Ok(()) | Err(PlatformError::Unsupported(_)) => {}
+            Err(err) => {
+                eprintln!(
+                    "ucc-hardware: failed to disable EC mode-enable (0x0741 BIT(0)) during --fan-auto: {err}"
+                );
+                ok = false;
+            }
+        }
+        if let Err(err) = backend.set_fans_auto() {
+            eprintln!("ucc-hardware: failed to restore firmware fan auto control: {err}");
+            ok = false;
+        }
         println!(
             "Firmware fan control restore: {}",
             if ok { "OK" } else { "FAILED" }

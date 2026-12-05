@@ -642,9 +642,11 @@ impl LiveUccdBackend {
                 self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
                 if res.is_err() {
                     ok = false;
-                } else if let Ok(actual) = self.platform.read_perf_profile() {
-                    if actual != code {
-                        ok = false;
+                } else {
+                    match self.platform.read_perf_profile() {
+                        Ok(actual) if actual == code => {}
+                        Err(PlatformError::Unsupported(_)) => {}
+                        _ => ok = false,
                     }
                 }
             } else {
@@ -775,10 +777,10 @@ impl LiveUccdBackend {
                         repair_ok = false;
                     } else {
                         wrote_odm_here = true;
-                        if let Ok(actual) = self.platform.read_perf_profile() {
-                            if actual != code {
-                                repair_ok = false;
-                            }
+                        match self.platform.read_perf_profile() {
+                            Ok(actual) if actual == code => {}
+                            Err(PlatformError::Unsupported(_)) => {}
+                            _ => repair_ok = false,
                         }
                     }
                 } else {
@@ -794,10 +796,10 @@ impl LiveUccdBackend {
                     repair_ok = false;
                 } else {
                     wrote_odm_here = true;
-                    if let Ok(actual) = self.platform.read_perf_profile() {
-                        if actual != code {
-                            repair_ok = false;
-                        }
+                    match self.platform.read_perf_profile() {
+                        Ok(actual) if actual == code => {}
+                        Err(PlatformError::Unsupported(_)) => {}
+                        _ => repair_ok = false,
                     }
                 }
             } else {

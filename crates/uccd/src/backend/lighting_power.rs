@@ -1436,9 +1436,14 @@ impl LiveUccdBackend {
             return false;
         }
         let effective_mode = self.current_decision().effective;
-        if !self.is_vendor_unsupported() && !self.write_aborted_by_shutdown() {
+        if !self.is_vendor_unsupported()
+            && !self.write_aborted_by_shutdown()
+            && self.power_devices.revision() == committed_pd_rev
+        {
             self.power_devices.apply(effective_mode.mode_name());
-            self.apply_wakeup_policy_from_settings(&val);
+            if self.power_devices.revision() == committed_pd_rev {
+                self.apply_wakeup_policy_from_settings(&val);
+            }
         }
         if self.power_devices.revision() == committed_pd_rev {
             *self.lock_mutex(&self.last_power_device_revision) = Some(committed_pd_rev);
