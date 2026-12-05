@@ -512,6 +512,8 @@ pub struct UwccBackend {
     capabilities: PlatformCapabilities,
 }
 
+type EcRmwRollbackLog = ([(u16, u8, u8); 5], usize);
+
 impl UwccBackend {
     /// Creates a new [`UwccBackend`] over `transport`, optional [`DmiInfo`], and optional
     /// [`Sysfs`] handle used for combined USB RGB+IR UVC webcam toggling.
@@ -695,7 +697,7 @@ impl UwccBackend {
         }
         let offset_raw = offset as u8;
         let _ec_guard = self.lock_ec_rmw();
-        let prev_offset = self.transport.ec_read(uwcc_ec_reg::CTGP_WATTS).ok();
+        let prev_offset = self.transport.ec_read(uwcc_ec_reg::CTGP_WATTS)?;
         let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CTGP_DB_CTRL)?;
         let next_ctrl = prev_ctrl | uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT;
 
@@ -708,13 +710,13 @@ impl UwccBackend {
                     .ec_write(uwcc_ec_reg::CTGP_DB_CTRL, prev_ctrl);
             }
             if mutated_offset {
-                if let Some(prev) = prev_offset {
-                    let _ = self.transport.ec_write(uwcc_ec_reg::CTGP_WATTS, prev);
-                }
+                let _ = self
+                    .transport
+                    .ec_write(uwcc_ec_reg::CTGP_WATTS, prev_offset);
             }
         };
 
-        if prev_offset != Some(offset_raw) {
+        if prev_offset != offset_raw {
             self.transport
                 .ec_write(uwcc_ec_reg::CTGP_WATTS, offset_raw)?;
             mutated_offset = true;
@@ -774,11 +776,8 @@ impl UwccBackend {
         let tpp_target: u8 = if raw > 0 { 0xFF } else { 0x00 };
 
         let _ec_guard = self.lock_ec_rmw();
-        let prev_tpp = self.transport.ec_read(uwcc_ec_reg::DB_TPP_TARGET).ok();
-        let prev_db = self
-            .transport
-            .ec_read(uwcc_ec_reg::DYNAMIC_BOOST_WATTS)
-            .ok();
+        let prev_tpp = self.transport.ec_read(uwcc_ec_reg::DB_TPP_TARGET)?;
+        let prev_db = self.transport.ec_read(uwcc_ec_reg::DYNAMIC_BOOST_WATTS)?;
         let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CTGP_DB_CTRL)?;
         let next_ctrl = if raw > 0 {
             prev_ctrl | uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT
@@ -797,25 +796,23 @@ impl UwccBackend {
                     .ec_write(uwcc_ec_reg::CTGP_DB_CTRL, prev_ctrl);
             }
             if mutated_db {
-                if let Some(prev) = prev_db {
-                    let _ = self
-                        .transport
-                        .ec_write(uwcc_ec_reg::DYNAMIC_BOOST_WATTS, prev);
-                }
+                let _ = self
+                    .transport
+                    .ec_write(uwcc_ec_reg::DYNAMIC_BOOST_WATTS, prev_db);
             }
             if mutated_tpp {
-                if let Some(prev) = prev_tpp {
-                    let _ = self.transport.ec_write(uwcc_ec_reg::DB_TPP_TARGET, prev);
-                }
+                let _ = self
+                    .transport
+                    .ec_write(uwcc_ec_reg::DB_TPP_TARGET, prev_tpp);
             }
         };
 
-        if prev_tpp != Some(tpp_target) {
+        if prev_tpp != tpp_target {
             self.transport
                 .ec_write(uwcc_ec_reg::DB_TPP_TARGET, tpp_target)?;
             mutated_tpp = true;
         }
-        if prev_db != Some(raw) {
+        if prev_db != raw {
             if let Err(err) = self
                 .transport
                 .ec_write(uwcc_ec_reg::DYNAMIC_BOOST_WATTS, raw)
@@ -959,41 +956,79 @@ impl UwccBackend {
         self.rmw_ec_bits_locked(&ec_guard, reg, set_mask, clear_mask)
     }
 
-    fn enable_custom_mode_0x1a_locked(
+    fn rollback_ec_rmw_entries(
         &self,
-        _ec_guard: &MutexGuard<'_, ()>,
-    ) -> Result<(), PlatformError> {
+        ec_guard: &MutexGuard<'_, ()>,
+        entries: &[(u16, u8, u8)],
+    ) -> bool {
+        let mut all_ok = true;
+        for &(reg, mask, prev_masked) in entries.iter().rev() {
+            let set_bits = prev_masked & mask;
+            let clear_bits = mask & !set_bits;
+            if self
+                .rmw_ec_bits_locked(ec_guard, reg, set_bits, clear_bits)
+                .is_err()
+            {
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+
+    fn enable_custom_mode_0x1a_locked_with_rollback(
+        &self,
+        ec_guard: &MutexGuard<'_, ()>,
+    ) -> Result<EcRmwRollbackLog, PlatformError> {
         let prev_ap_oem = self.transport.ec_read(uwcc_ec_reg::AP_OEM)?;
         let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
         let prev_cume = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
         let prev_fan_mode = self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
 
-        let mut mutated = [(0u16, 0u8); 5];
+        let fan_mode_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
+            | uwcc_ec_reg::FAN_MODE_TURBO_BIT
+            | uwcc_ec_reg::FAN_MODE_HIGH_BIT;
+        let next_fan_mode = (prev_fan_mode | uwcc_ec_reg::FAN_MODE_USER_BIT)
+            & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
+
+        if next_fan_mode != prev_fan_mode {
+            self.ensure_deadman_claimed()?;
+        }
+
+        let mut mutated = [(0u16, 0u8, 0u8); 5];
         let mut mutated_len = 0usize;
         let res = (|| -> Result<(), PlatformError> {
-            // 1. Latch AP_EXIST / ENABLE_MANUAL_CTRL (0x0741 BIT(0)) so EC keeps 0x0783..=0x0785.
             let next_ap_oem = prev_ap_oem | uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
             if next_ap_oem != prev_ap_oem {
                 self.transport.ec_write(uwcc_ec_reg::AP_OEM, next_ap_oem)?;
-                mutated[mutated_len] = (uwcc_ec_reg::AP_OEM, prev_ap_oem);
+                mutated[mutated_len] = (
+                    uwcc_ec_reg::AP_OEM,
+                    uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+                    prev_ap_oem & uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+                );
                 mutated_len += 1;
             }
-            // 2. Enable Custom power loop (0x0726 BIT(7)) and CUME (0x0727 BIT(6), preserving BIT(7) PL4D).
             let next_ctrl = prev_ctrl | uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT;
             if next_ctrl != prev_ctrl {
                 self.transport
                     .ec_write(uwcc_ec_reg::CUSTOM_MODE_CTRL, next_ctrl)?;
-                mutated[mutated_len] = (uwcc_ec_reg::CUSTOM_MODE_CTRL, prev_ctrl);
+                mutated[mutated_len] = (
+                    uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                    uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                    prev_ctrl & uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                );
                 mutated_len += 1;
             }
             let next_cume = prev_cume | uwcc_ec_reg::CUSTOM_MODE_CUME_BIT;
             if next_cume != prev_cume {
                 self.transport
                     .ec_write(uwcc_ec_reg::CUSTOM_MODE_ENABLE, next_cume)?;
-                mutated[mutated_len] = (uwcc_ec_reg::CUSTOM_MODE_ENABLE, prev_cume);
+                mutated[mutated_len] = (
+                    uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                    uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
+                    prev_cume & uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
+                );
                 mutated_len += 1;
             }
-            // Best-effort latch AC-replug CUME shadow (0x07E8 BIT(5)) so AC reconnect preserves Custom mode.
             if let Ok(prev_shadow) = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW) {
                 let next_shadow = prev_shadow | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
                 if next_shadow != prev_shadow {
@@ -1003,12 +1038,32 @@ impl UwccBackend {
                     {
                         tracing::debug!(%err, "Optional EC 0x07E8 AC-shadow latch skipped");
                     } else {
-                        mutated[mutated_len] = (uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW, prev_shadow);
+                        mutated[mutated_len] = (
+                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                            prev_shadow & uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                        );
                         mutated_len += 1;
                     }
                 }
             }
-            // 3. Best-effort latch CUSTOM_MODE (0x0706 = 0x41) when kernel allowlist permits it.
+            if next_fan_mode != prev_fan_mode {
+                if let Err(err) = self
+                    .transport
+                    .ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next_fan_mode)
+                {
+                    if Self::is_deadman_lease_lost(&err) {
+                        self.invalidate_deadman_lease();
+                    }
+                    return Err(err);
+                }
+                mutated[mutated_len] = (
+                    uwcc_ec_reg::FAN_MANUAL_MODE,
+                    fan_mode_mask,
+                    prev_fan_mode & fan_mode_mask,
+                );
+                mutated_len += 1;
+            }
             if !self.custom_mode_0706_unsupported.load(Ordering::Relaxed) {
                 if let Err(err) = self.transport.ec_write(
                     uwcc_ec_reg::CUSTOM_MODE_0706,
@@ -1034,33 +1089,22 @@ impl UwccBackend {
                     tracing::debug!(%err, "Optional EC 0x0706 custom-mode latch skipped");
                 }
             }
-            // 4. Set UFME (0x0751 BIT(7)) and clear TBME/HIGH so PMSC stays cleanly in Custom.
-            let next_fan_mode = (prev_fan_mode | uwcc_ec_reg::FAN_MODE_USER_BIT)
-                & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
-            if next_fan_mode != prev_fan_mode {
-                self.ensure_deadman_claimed()?;
-                if let Err(err) = self
-                    .transport
-                    .ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next_fan_mode)
-                {
-                    if Self::is_deadman_lease_lost(&err) {
-                        self.invalidate_deadman_lease();
-                    }
-                    return Err(err);
-                }
-                mutated[mutated_len] = (uwcc_ec_reg::FAN_MANUAL_MODE, prev_fan_mode);
-                mutated_len += 1;
-            }
             Ok(())
         })();
 
         if let Err(err) = res {
-            for &(reg, prev) in mutated[..mutated_len].iter().rev() {
-                let _ = self.transport.ec_write(reg, prev);
-            }
+            let _ = self.rollback_ec_rmw_entries(ec_guard, &mutated[..mutated_len]);
             return Err(err);
         }
-        Ok(())
+        Ok((mutated, mutated_len))
+    }
+
+    fn enable_custom_mode_0x1a_locked(
+        &self,
+        ec_guard: &MutexGuard<'_, ()>,
+    ) -> Result<(), PlatformError> {
+        self.enable_custom_mode_0x1a_locked_with_rollback(ec_guard)
+            .map(|_| ())
     }
 
     /// Activates real Uniwill `0x1A` Custom mode (white LED on mode button) so the EC applies
@@ -1458,6 +1502,7 @@ impl PlatformBackend for UwccBackend {
                             && (prev_fan_mode & uwcc_ec_reg::FAN_MODE_BOOST_BIT) == 0
                         {
                             self.explicit_fan_boost.store(false, Ordering::Release);
+                            ramfan_state.clear_cached_state(false, true);
                             false
                         } else {
                             explicit_boost
@@ -1499,6 +1544,7 @@ impl PlatformBackend for UwccBackend {
                         let boost_still_enabled = ramfan_state.is_fan_boost_enabled();
                         self.explicit_fan_boost
                             .store(boost_still_enabled, Ordering::Release);
+                        *targets_guard = [None, None];
                         rollback(
                             mutated_ctrl,
                             mutated_cume,
@@ -1528,20 +1574,42 @@ impl PlatformBackend for UwccBackend {
         // On Uniwill 0x1A, setting UFME (0x0751 BIT(7)) without CUME (0x0727 BIT(6)) forces
         // Office mode (45 W CPU cap). Latch Custom mode bits and disarm RamFan table latch.
         let mut should_invalidate_ramfan = false;
+        let mut should_clear_ramfan_boost = false;
         let legacy_res = {
-            let _ec_guard = self.lock_ec_rmw();
+            let ec_guard = self.lock_ec_rmw();
             let mut mutated_ctrl: Option<u8> = None;
             let mut mutated_cume: Option<u8> = None;
             let mut mutated_oem6: Option<u8> = None;
             let rollback_0x1a = |ctrl: Option<u8>, cume: Option<u8>, oem6: Option<u8>| {
                 if let Some(v) = oem6 {
-                    let _ = self.transport.ec_write(uwcc_ec_reg::AP_OEM_6, v);
+                    let mask = uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT;
+                    let set_bits = v & mask;
+                    let _ = self.rmw_ec_bits_locked(
+                        &ec_guard,
+                        uwcc_ec_reg::AP_OEM_6,
+                        set_bits,
+                        mask & !set_bits,
+                    );
                 }
                 if let Some(v) = cume {
-                    let _ = self.transport.ec_write(uwcc_ec_reg::CUSTOM_MODE_ENABLE, v);
+                    let mask = uwcc_ec_reg::CUSTOM_MODE_CUME_BIT;
+                    let set_bits = v & mask;
+                    let _ = self.rmw_ec_bits_locked(
+                        &ec_guard,
+                        uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                        set_bits,
+                        mask & !set_bits,
+                    );
                 }
                 if let Some(v) = ctrl {
-                    let _ = self.transport.ec_write(uwcc_ec_reg::CUSTOM_MODE_CTRL, v);
+                    let mask = uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT;
+                    let set_bits = v & mask;
+                    let _ = self.rmw_ec_bits_locked(
+                        &ec_guard,
+                        uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                        set_bits,
+                        mask & !set_bits,
+                    );
                 }
             };
             (|| -> Result<(), PlatformError> {
@@ -1597,6 +1665,7 @@ impl PlatformBackend for UwccBackend {
                     let effective_explicit_boost =
                         if explicit_boost && (prev & uwcc_ec_reg::FAN_MODE_BOOST_BIT) == 0 {
                             self.explicit_fan_boost.store(false, Ordering::Release);
+                            should_clear_ramfan_boost = true;
                             false
                         } else {
                             explicit_boost
@@ -1618,7 +1687,17 @@ impl PlatformBackend for UwccBackend {
                 if unset_peer {
                     if let Err(err) = self.transport.ec_write(peer_reg, percent_to_ec_duty(100)) {
                         if changed_mode {
-                            let _ = self.transport.ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, prev);
+                            let fan_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
+                                | uwcc_ec_reg::FAN_MODE_TURBO_BIT
+                                | uwcc_ec_reg::FAN_MODE_HIGH_BIT
+                                | uwcc_ec_reg::FAN_MODE_BOOST_BIT;
+                            let set_bits = prev & fan_mask;
+                            let _ = self.rmw_ec_bits_locked(
+                                &ec_guard,
+                                uwcc_ec_reg::FAN_MANUAL_MODE,
+                                set_bits,
+                                fan_mask & !set_bits,
+                            );
                         }
                         rollback_0x1a(mutated_ctrl, mutated_cume, mutated_oem6);
                         return Err(err);
@@ -1632,7 +1711,17 @@ impl PlatformBackend for UwccBackend {
                         }
                     }
                     if changed_mode {
-                        let _ = self.transport.ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, prev);
+                        let fan_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
+                            | uwcc_ec_reg::FAN_MODE_TURBO_BIT
+                            | uwcc_ec_reg::FAN_MODE_HIGH_BIT
+                            | uwcc_ec_reg::FAN_MODE_BOOST_BIT;
+                        let set_bits = prev & fan_mask;
+                        let _ = self.rmw_ec_bits_locked(
+                            &ec_guard,
+                            uwcc_ec_reg::FAN_MANUAL_MODE,
+                            set_bits,
+                            fan_mask & !set_bits,
+                        );
                     }
                     rollback_0x1a(mutated_ctrl, mutated_cume, mutated_oem6);
                     return Err(err);
@@ -1642,6 +1731,9 @@ impl PlatformBackend for UwccBackend {
         };
         if should_invalidate_ramfan {
             self.ramfan.invalidate_cache();
+        }
+        if should_clear_ramfan_boost {
+            self.ramfan.clear_cached_state(false, true);
         }
         if let Err(ref err) = legacy_res {
             if Self::is_deadman_lease_lost(err) {
@@ -1779,7 +1871,7 @@ impl PlatformBackend for UwccBackend {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     self.ramfan
-                        .with_state_and_ec_lock(|ramfan_state, _ec_guard| {
+                        .with_state_and_ec_lock(|ramfan_state, ec_guard| {
                             let prev_oem6 = self.transport.ec_read(uwcc_ec_reg::AP_OEM_6)?;
                             let prev_ctrl =
                                 self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
@@ -1788,12 +1880,13 @@ impl PlatformBackend for UwccBackend {
                             let prev_fan_mode =
                                 self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
 
-                            let mut mutated = [(0u16, 0u8); 5];
+                            let fan_mode_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
+                                | uwcc_ec_reg::FAN_MODE_TURBO_BIT
+                                | uwcc_ec_reg::FAN_MODE_HIGH_BIT
+                                | uwcc_ec_reg::FAN_MODE_BOOST_BIT;
+                            let mut mutated = [(0u16, 0u8, 0u8); 5];
                             let mut mutated_len = 0usize;
                             let res = (|| -> Result<(), PlatformError> {
-                                // Disarm RamFan 1.5 table latch (0x07C6 BIT(2)) first.
-                                // If whisper bits (BIT(1..0)) remain set, the write is not safe-auto
-                                // (`(val & 0x07) != 0`), so ensure the dead-man lease is claimed first.
                                 let next_oem6 =
                                     prev_oem6 & !uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT;
                                 if next_oem6 != prev_oem6 {
@@ -1801,7 +1894,11 @@ impl PlatformBackend for UwccBackend {
                                         self.ensure_deadman_claimed()?;
                                     }
                                     self.transport.ec_write(uwcc_ec_reg::AP_OEM_6, next_oem6)?;
-                                    mutated[mutated_len] = (uwcc_ec_reg::AP_OEM_6, prev_oem6);
+                                    mutated[mutated_len] = (
+                                        uwcc_ec_reg::AP_OEM_6,
+                                        uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+                                        prev_oem6 & uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+                                    );
                                     mutated_len += 1;
                                 }
                                 if profile_code == 1 {
@@ -1809,16 +1906,22 @@ impl PlatformBackend for UwccBackend {
                                     if next_cume != prev_cume {
                                         self.transport
                                             .ec_write(uwcc_ec_reg::CUSTOM_MODE_ENABLE, next_cume)?;
-                                        mutated[mutated_len] =
-                                            (uwcc_ec_reg::CUSTOM_MODE_ENABLE, prev_cume);
+                                        mutated[mutated_len] = (
+                                            uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                                            uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
+                                            prev_cume & uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
+                                        );
                                         mutated_len += 1;
                                     }
                                     let next_ctrl = prev_ctrl & !uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT;
                                     if next_ctrl != prev_ctrl {
                                         self.transport
                                             .ec_write(uwcc_ec_reg::CUSTOM_MODE_CTRL, next_ctrl)?;
-                                        mutated[mutated_len] =
-                                            (uwcc_ec_reg::CUSTOM_MODE_CTRL, prev_ctrl);
+                                        mutated[mutated_len] = (
+                                            uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                                            uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                                            prev_ctrl & uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                                        );
                                         mutated_len += 1;
                                     }
                                     let next_fan_mode = (prev_fan_mode
@@ -1837,40 +1940,47 @@ impl PlatformBackend for UwccBackend {
                                             }
                                             return Err(err);
                                         }
-                                        mutated[mutated_len] =
-                                            (uwcc_ec_reg::FAN_MANUAL_MODE, prev_fan_mode);
+                                        mutated[mutated_len] = (
+                                            uwcc_ec_reg::FAN_MANUAL_MODE,
+                                            fan_mode_mask,
+                                            prev_fan_mode & fan_mode_mask,
+                                        );
                                         mutated_len += 1;
                                     }
                                 } else {
-                                    // Clear UFME/TBME/HIGH/BOOST before CUME on profile 2.
-                                    let next_fan_mode = prev_fan_mode
-                                        & !(uwcc_ec_reg::FAN_MODE_USER_BIT
-                                            | uwcc_ec_reg::FAN_MODE_TURBO_BIT
-                                            | uwcc_ec_reg::FAN_MODE_HIGH_BIT
-                                            | uwcc_ec_reg::FAN_MODE_BOOST_BIT);
+                                    let next_fan_mode = prev_fan_mode & !fan_mode_mask;
                                     if next_fan_mode != prev_fan_mode {
                                         self.transport.ec_write(
                                             uwcc_ec_reg::FAN_MANUAL_MODE,
                                             next_fan_mode,
                                         )?;
-                                        mutated[mutated_len] =
-                                            (uwcc_ec_reg::FAN_MANUAL_MODE, prev_fan_mode);
+                                        mutated[mutated_len] = (
+                                            uwcc_ec_reg::FAN_MANUAL_MODE,
+                                            fan_mode_mask,
+                                            prev_fan_mode & fan_mode_mask,
+                                        );
                                         mutated_len += 1;
                                     }
                                     let next_cume = prev_cume & !uwcc_ec_reg::CUSTOM_MODE_CUME_BIT;
                                     if next_cume != prev_cume {
                                         self.transport
                                             .ec_write(uwcc_ec_reg::CUSTOM_MODE_ENABLE, next_cume)?;
-                                        mutated[mutated_len] =
-                                            (uwcc_ec_reg::CUSTOM_MODE_ENABLE, prev_cume);
+                                        mutated[mutated_len] = (
+                                            uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                                            uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
+                                            prev_cume & uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
+                                        );
                                         mutated_len += 1;
                                     }
                                     let next_ctrl = prev_ctrl & !uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT;
                                     if next_ctrl != prev_ctrl {
                                         self.transport
                                             .ec_write(uwcc_ec_reg::CUSTOM_MODE_CTRL, next_ctrl)?;
-                                        mutated[mutated_len] =
-                                            (uwcc_ec_reg::CUSTOM_MODE_CTRL, prev_ctrl);
+                                        mutated[mutated_len] = (
+                                            uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                                            uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                                            prev_ctrl & uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                                        );
                                         mutated_len += 1;
                                     }
                                 }
@@ -1884,8 +1994,11 @@ impl PlatformBackend for UwccBackend {
                                             uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
                                             next_shadow,
                                         )?;
-                                        mutated[mutated_len] =
-                                            (uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW, prev_shadow);
+                                        mutated[mutated_len] = (
+                                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                                            prev_shadow & uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                                        );
                                         mutated_len += 1;
                                     }
                                 }
@@ -1896,8 +2009,11 @@ impl PlatformBackend for UwccBackend {
                                 if Self::is_deadman_lease_lost(&err) {
                                     self.invalidate_deadman_lease();
                                 }
-                                for &(reg, prev) in mutated[..mutated_len].iter().rev() {
-                                    let _ = self.transport.ec_write(reg, prev);
+                                if !self.rollback_ec_rmw_entries(ec_guard, &mutated[..mutated_len])
+                                {
+                                    *targets_guard = [None, None];
+                                    self.explicit_fan_boost.store(false, Ordering::Release);
+                                    ramfan_state.clear_cached_state(true, true);
                                 }
                                 return Err(err);
                             }
@@ -2433,9 +2549,11 @@ impl PlatformBackend for UwccBackend {
         let explicit_boost = self.explicit_fan_boost.load(Ordering::Acquire);
         self.ramfan
             .with_state_and_ec_lock(|ramfan_state, ec_guard| {
-                if self.is_chassis_0x1a() {
-                    self.enable_custom_mode_0x1a_locked(ec_guard)?;
-                }
+                let custom_mode_rb = if self.is_chassis_0x1a() {
+                    Some(self.enable_custom_mode_0x1a_locked_with_rollback(ec_guard)?)
+                } else {
+                    None
+                };
                 if let Err(err) =
                     self.ramfan
                         .apply_curve_with_ec_lock(ramfan_state, ec_guard, curve)
@@ -2443,10 +2561,15 @@ impl PlatformBackend for UwccBackend {
                     if Self::is_deadman_lease_lost(&err) {
                         self.invalidate_deadman_lease();
                     }
+                    if let Some((entries, len)) = custom_mode_rb {
+                        let _ = self.rollback_ec_rmw_entries(ec_guard, &entries[..len]);
+                    }
+                    *targets_guard = [None, None];
                     self.explicit_fan_boost
                         .store(ramfan_state.is_fan_boost_enabled(), Ordering::Release);
                     return Err(err);
                 }
+                *targets_guard = [None, None];
                 if had_manual_targets && !explicit_boost {
                     if let Err(err) = self.rmw_ec_bits_locked(
                         ec_guard,
@@ -2460,7 +2583,6 @@ impl PlatformBackend for UwccBackend {
                         return Err(err);
                     }
                 }
-                *targets_guard = [None, None];
                 Ok(())
             })
     }

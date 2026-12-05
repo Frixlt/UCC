@@ -13,8 +13,9 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use ucc_cleanroom_sim::fw_manifest::{sha256_hex, LocalFwManifest};
 use ucc_cleanroom_sim::{It5571BoardConfig, Tier2It5571Vm};
@@ -37,6 +38,16 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut max_steps = DEFAULT_MAX_STEPS;
     let mut diagnose = false;
 
+    let validate_path_arg = |flag: &str, v: String| -> Result<PathBuf, String> {
+        if v.is_empty() || v.contains('\0') {
+            return Err(format!("{flag} requires a non-empty valid path"));
+        }
+        if v.starts_with('-') {
+            return Err(format!("{flag} requires a path value, got flag '{v}'"));
+        }
+        Ok(PathBuf::from(v))
+    };
+
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -44,19 +55,19 @@ fn parse_args() -> Result<CliArgs, String> {
                 let v = args
                     .next()
                     .ok_or_else(|| "--repo-root requires a path".to_string())?;
-                repo_root = PathBuf::from(v);
+                repo_root = validate_path_arg("--repo-root", v)?;
             }
             "--hil-snapshot" => {
                 let v = args
                     .next()
                     .ok_or_else(|| "--hil-snapshot requires a path".to_string())?;
-                hil_snapshot = Some(PathBuf::from(v));
+                hil_snapshot = Some(validate_path_arg("--hil-snapshot", v)?);
             }
             "--out-report" => {
                 let v = args
                     .next()
                     .ok_or_else(|| "--out-report requires a path".to_string())?;
-                out_report = Some(PathBuf::from(v));
+                out_report = Some(validate_path_arg("--out-report", v)?);
             }
             "--max-steps" => {
                 let v = args
@@ -65,6 +76,9 @@ fn parse_args() -> Result<CliArgs, String> {
                 max_steps = v
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --max-steps '{v}': {e}"))?;
+                if max_steps == 0 {
+                    return Err("--max-steps must be > 0".to_string());
+                }
             }
             "--diagnose" => {
                 diagnose = true;
@@ -103,63 +117,336 @@ struct HilSnapshot {
     ec_regs: BTreeMap<u16, u8>,
 }
 
+const MAX_HIL_SNAPSHOT_BYTES: usize = 256 * 1024;
+const MAX_ROM_READ_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+enum JsonVal {
+    Null,
+    Bool,
+    Num(u64),
+    Str(String),
+    Arr,
+    Obj(BTreeMap<String, JsonVal>),
+}
+
+struct StrictJsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> StrictJsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_root(&mut self) -> Result<JsonVal, String> {
+        let val = self.parse_value()?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err("trailing characters after JSON root".into());
+        }
+        Ok(val)
+    }
+
+    fn parse_value(&mut self) -> Result<JsonVal, String> {
+        self.skip_ws();
+        if self.depth >= 16 {
+            return Err("JSON nesting depth exceeded".into());
+        }
+        let &b = self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| "unexpected EOF in JSON".to_string())?;
+        match b {
+            b'{' => self.parse_object(),
+            b'[' => self.parse_array(),
+            b'"' => self.parse_string().map(JsonVal::Str),
+            b't' => {
+                if self.bytes[self.pos..].starts_with(b"true") {
+                    self.pos += 4;
+                    Ok(JsonVal::Bool)
+                } else {
+                    Err("invalid JSON literal".into())
+                }
+            }
+            b'f' => {
+                if self.bytes[self.pos..].starts_with(b"false") {
+                    self.pos += 5;
+                    Ok(JsonVal::Bool)
+                } else {
+                    Err("invalid JSON literal".into())
+                }
+            }
+            b'n' => {
+                if self.bytes[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Ok(JsonVal::Null)
+                } else {
+                    Err("invalid JSON literal".into())
+                }
+            }
+            b'0'..=b'9' => self.parse_u64().map(JsonVal::Num),
+            _ => Err(format!("unexpected JSON token byte 0x{b:02x}")),
+        }
+    }
+
+    fn parse_u64(&mut self) -> Result<u64, String> {
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in JSON number".to_string())?;
+        if s.len() > 1 && s.starts_with('0') {
+            return Err("leading zero in JSON number".into());
+        }
+        s.parse::<u64>()
+            .map_err(|e| format!("invalid unsigned JSON integer '{s}': {e}"))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("expected '\"' to start JSON string".into());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| "unterminated JSON escape".to_string())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if self.pos + 4 > self.bytes.len() {
+                            return Err("truncated \\uXXXX escape".into());
+                        }
+                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                            .map_err(|_| "invalid UTF-8 in \\uXXXX escape".to_string())?;
+                        let code = u32::from_str_radix(hex, 16)
+                            .map_err(|_| "invalid hex in \\uXXXX escape".to_string())?;
+                        let ch = char::from_u32(code).ok_or_else(|| {
+                            "invalid unicode scalar in \\uXXXX escape".to_string()
+                        })?;
+                        out.push(ch);
+                        self.pos += 4;
+                    }
+                    _ => return Err(format!("unsupported JSON escape '\\{}'", esc as char)),
+                }
+            } else if b < 0x20 {
+                return Err("unescaped control character in JSON string".into());
+            } else {
+                let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "unexpected EOF in JSON string".to_string())?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn parse_array(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1;
+        self.depth += 1;
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(JsonVal::Arr);
+        }
+        loop {
+            let _ = self.parse_value()?;
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(JsonVal::Arr);
+                }
+                _ => return Err("expected ',' or ']' in JSON array".into()),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1;
+        self.depth += 1;
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(JsonVal::Obj(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err("expected ':' after JSON object key".into());
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            if map.insert(key.clone(), val).is_some() {
+                return Err(format!("duplicate JSON key '{key}' in hil-snapshot"));
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(JsonVal::Obj(map));
+                }
+                _ => return Err("expected ',' or '}' in JSON object".into()),
+            }
+        }
+    }
+}
+
+fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("open {label}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("metadata {label}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{label} must be a regular file"));
+    }
+    let mut buf = Vec::new();
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {label}: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!("{label} exceeds {max_bytes}-byte bound"));
+    }
+    Ok(buf)
+}
+
+fn sanitize_report_metadata_field(field: &str, value: &str) -> Result<String, String> {
+    if value.len() > 128 {
+        return Err(format!(
+            "hil-snapshot '{field}' exceeds 128-character bound"
+        ));
+    }
+    if value.contains('/') || value.contains('\\') {
+        return Err(format!(
+            "hil-snapshot '{field}' must not contain filesystem path separators"
+        ));
+    }
+    if !value.chars().all(|c| c.is_ascii() && !c.is_ascii_control()) {
+        return Err(format!(
+            "hil-snapshot '{field}' must contain only printable ASCII characters"
+        ));
+    }
+    Ok(value.to_string())
+}
+
 fn parse_hil_snapshot(path: &Path, repo_root: &Path) -> Result<HilSnapshot, String> {
     if !path.is_absolute() {
         return Err("--hil-snapshot must be an absolute path outside the git repository".into());
     }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("--hil-snapshot must not contain '..' components".into());
+    }
     let canonical_repo =
         fs::canonicalize(repo_root).map_err(|e| format!("canonicalize repo_root: {e}"))?;
+    // Reject symlinks located inside the repository even if they point outside.
+    for ancestor in path.ancestors().skip(1) {
+        if let Ok(canon_anc) = fs::canonicalize(ancestor) {
+            if canon_anc.starts_with(&canonical_repo) {
+                return Err(
+                    "--hil-snapshot lexical path must live outside the git repository".into(),
+                );
+            }
+            break;
+        }
+    }
     let canonical_snap =
         fs::canonicalize(path).map_err(|e| format!("canonicalize hil-snapshot: {e}"))?;
     if canonical_snap.starts_with(&canonical_repo) {
         return Err("--hil-snapshot must live outside the git repository".into());
     }
+    let raw_bytes =
+        read_regular_file_bounded(&canonical_snap, MAX_HIL_SNAPSHOT_BYTES, "hil-snapshot")?;
     let text =
-        fs::read_to_string(&canonical_snap).map_err(|e| format!("read hil-snapshot: {e}"))?;
-    if text.len() > 256 * 1024 {
-        return Err("hil-snapshot exceeds 256 KiB bound".into());
-    }
+        String::from_utf8(raw_bytes).map_err(|_| "hil-snapshot is not valid UTF-8".to_string())?;
 
-    let extract_str = |key: &str| -> String {
-        let needle = format!("\"{key}\"");
-        if let Some(idx) = text.find(&needle) {
-            let rest = &text[idx + needle.len()..];
-            if let Some(colon) = rest.find(':') {
-                let after = rest[colon + 1..].trim_start();
-                if let Some(stripped) = after.strip_prefix('"') {
-                    if let Some(end) = stripped.find('"') {
-                        return stripped[..end].to_string();
-                    }
-                }
-            }
-        }
-        String::new()
+    let root = StrictJsonParser::new(&text).parse_root()?;
+    let JsonVal::Obj(root_obj) = root else {
+        return Err("hil-snapshot root must be a JSON object".into());
+    };
+
+    let dmi_board = match root_obj.get("board_name") {
+        Some(JsonVal::Str(s)) => sanitize_report_metadata_field("board_name", s)?,
+        None => String::new(),
+        Some(_) => return Err("hil-snapshot 'board_name' must be a JSON string".into()),
+    };
+    let dmi_bios = match root_obj.get("bios_version") {
+        Some(JsonVal::Str(s)) => sanitize_report_metadata_field("bios_version", s)?,
+        None => String::new(),
+        Some(_) => return Err("hil-snapshot 'bios_version' must be a JSON string".into()),
+    };
+
+    let Some(JsonVal::Obj(regs_obj)) = root_obj.get("ec_registers") else {
+        return Err("hil-snapshot missing 'ec_registers' JSON object".into());
     };
 
     let mut ec_regs = BTreeMap::new();
-    if let Some(idx) = text.find("\"ec_registers\"") {
-        let rest = &text[idx..];
-        if let Some(open) = rest.find('{') {
-            if let Some(close) = rest[open..].find('}') {
-                let block = &rest[open + 1..open + close];
-                for raw_line in block.lines() {
-                    let line = raw_line.trim().trim_end_matches(',');
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if let Some((k_raw, v_raw)) = line.split_once(':') {
-                        let k = k_raw.trim().trim_matches('"');
-                        let addr_str = k.strip_prefix("0x").or_else(|| k.strip_prefix("0X"));
-                        if let Some(hex) = addr_str {
-                            if let (Ok(addr), Ok(val)) =
-                                (u16::from_str_radix(hex, 16), v_raw.trim().parse::<u8>())
-                            {
-                                ec_regs.insert(addr, val);
-                            }
-                        }
-                    }
-                }
-            }
+    for (k, v) in regs_obj {
+        let hex = k
+            .strip_prefix("0x")
+            .or_else(|| k.strip_prefix("0X"))
+            .ok_or_else(|| format!("invalid ec_registers key '{k}': expected 0xXXXX"))?;
+        let addr = u16::from_str_radix(hex, 16)
+            .map_err(|_| format!("invalid hex address '{k}' in ec_registers"))?;
+        let JsonVal::Num(n) = v else {
+            return Err(format!("ec_registers['{k}'] must be an integer 0..=255"));
+        };
+        let val = u8::try_from(*n)
+            .map_err(|_| format!("ec_registers['{k}'] value {n} out of u8 range"))?;
+        if ec_regs.insert(addr, val).is_some() {
+            return Err(format!("duplicate EC register address 0x{addr:04X}"));
         }
     }
 
@@ -168,8 +455,8 @@ fn parse_hil_snapshot(path: &Path, repo_root: &Path) -> Result<HilSnapshot, Stri
     }
 
     Ok(HilSnapshot {
-        dmi_board: extract_str("board_name"),
-        dmi_bios: extract_str("bios_version"),
+        dmi_board,
+        dmi_bios,
         ec_regs,
     })
 }
@@ -215,8 +502,7 @@ fn run() -> Result<bool, String> {
     let manifest = LocalFwManifest::load_from_env(&cli.repo_root)
         .map_err(|e| format!("UCC_LOCAL_FW_MANIFEST validation failed: {e}"))?;
 
-    let rom = fs::read(&manifest.ec_rom.path)
-        .map_err(|e| format!("failed reading validated ec_rom: {e}"))?;
+    let rom = read_regular_file_bounded(&manifest.ec_rom.path, MAX_ROM_READ_BYTES, "ec_rom")?;
     let rom_sha = sha256_hex(&rom);
     if rom_sha != manifest.ec_rom.sha256.to_ascii_lowercase() {
         return Err("runtime ec_rom sha256 mismatch".into());
@@ -407,26 +693,29 @@ fn run() -> Result<bool, String> {
             (0x078E, "EC_CAPS_078E_RAMFAN_OR_LED", "bitmask_0x80"),
         ];
         for &(addr, label, mode) in checks {
-            if let Some(&hil_val) = snap.ec_regs.get(&addr) {
-                let tier2_val = vm.xdata_read(addr);
-                let passed = match mode {
-                    "exact" => tier2_val == hil_val,
-                    "bitmask_0x20" => (tier2_val & 0x20) == (hil_val & 0x20),
-                    "bitmask_0x80" => (tier2_val & 0x80) == (hil_val & 0x80),
-                    _ => false,
-                };
-                if !passed {
-                    hil_all_ok = false;
-                }
-                diffs.push(DiffRow {
-                    addr,
-                    label,
-                    tier2_val,
-                    hil_val,
-                    mode,
-                    passed,
-                });
+            let Some(&hil_val) = snap.ec_regs.get(&addr) else {
+                return Err(format!(
+                    "hil-snapshot missing required EC register 0x{addr:04X} ({label})"
+                ));
+            };
+            let tier2_val = vm.xdata_read(addr);
+            let passed = match mode {
+                "exact" => tier2_val == hil_val,
+                "bitmask_0x20" => (tier2_val & 0x20) == (hil_val & 0x20),
+                "bitmask_0x80" => (tier2_val & 0x80) == (hil_val & 0x80),
+                _ => false,
+            };
+            if !passed {
+                hil_all_ok = false;
             }
+            diffs.push(DiffRow {
+                addr,
+                label,
+                tier2_val,
+                hil_val,
+                mode,
+                passed,
+            });
         }
     }
 

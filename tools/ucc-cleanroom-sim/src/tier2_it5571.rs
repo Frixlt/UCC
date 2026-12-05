@@ -177,11 +177,9 @@ pub struct Tier2It5571Vm {
     boot_ns: u64,
     total_instructions: u64,
     total_cycles: u64,
-    irq_depth: u8,
+    active_irq_prio: u8,
+    irq_inhibit_next: bool,
     irq_count: u64,
-    timer0_subcycles: u16,
-    timer1_subcycles: u16,
-    timer2_subcycles: u16,
     visited_banks: BTreeSet<u8>,
     visited_banks_mask: u8,
     xram_write_counts: Vec<u64>,
@@ -218,11 +216,9 @@ impl Tier2It5571Vm {
             boot_ns: 0,
             total_instructions: 0,
             total_cycles: 0,
-            irq_depth: 0,
+            active_irq_prio: 0,
+            irq_inhibit_next: false,
             irq_count: 0,
-            timer0_subcycles: 0,
-            timer1_subcycles: 0,
-            timer2_subcycles: 0,
             visited_banks: BTreeSet::new(),
             visited_banks_mask: 0,
             xram_write_counts: vec![0u64; 0x0C00],
@@ -262,11 +258,9 @@ impl Tier2It5571Vm {
         self.boot_ns = 0;
         self.total_instructions = 0;
         self.total_cycles = 0;
-        self.irq_depth = 0;
+        self.active_irq_prio = 0;
+        self.irq_inhibit_next = false;
         self.irq_count = 0;
-        self.timer0_subcycles = 0;
-        self.timer1_subcycles = 0;
-        self.timer2_subcycles = 0;
         self.visited_banks.clear();
         self.visited_banks.insert(0);
         self.visited_banks_mask = 1u8;
@@ -369,9 +363,12 @@ impl Tier2It5571Vm {
         self.iram[usize::from(addr)]
     }
 
-    /// Reads an SFR byte directly (`0x80..=0xFF`).
+    /// Reads an SFR byte directly (`0x80..=0xFF`). Returns `0` for non-SFR addresses (`< 0x80`).
     #[must_use]
     pub fn sfr_read(&self, addr: u8) -> u8 {
+        if addr < 0x80 {
+            return 0;
+        }
         self.read_sfr(addr)
     }
 
@@ -435,25 +432,31 @@ impl Tier2It5571Vm {
         let ns_per_cycle = self.config.ns_per_cycle;
 
         while executed_instructions < max_instructions {
-            self.maybe_service_interrupts();
-            let bank = if self.pc < 0x8000 {
-                0
-            } else {
-                self.current_bank()
-            };
+            let irq_cycles = self.maybe_service_interrupts();
+            if irq_cycles > 0 {
+                executed_cycles = executed_cycles.saturating_add(irq_cycles);
+                self.total_cycles = self.total_cycles.saturating_add(irq_cycles);
+                self.boot_ns = self
+                    .boot_ns
+                    .saturating_add(irq_cycles.saturating_mul(ns_per_cycle));
+                self.tick_timers(irq_cycles);
+            }
+
+            let (bank, code_offset) = self.resolve_code_offset(self.pc);
+            let sample_pc = self.total_instructions.trailing_zeros() >= 6;
+            let cycles = self.step_one()?;
+
             let bank_bit = 1u8 << bank;
             if (self.visited_banks_mask & bank_bit) == 0 {
                 self.visited_banks_mask |= bank_bit;
                 self.visited_banks.insert(bank);
             }
-            if self.total_instructions.trailing_zeros() >= 6 {
-                let (_, code_offset) = self.resolve_code_offset(self.pc);
+            if sample_pc {
                 if let Some(slot) = self.pc_sample_counts.get_mut(code_offset) {
                     *slot = slot.saturating_add(1);
                 }
             }
 
-            let cycles = self.step_one()?;
             executed_instructions = executed_instructions.saturating_add(1);
             executed_cycles = executed_cycles.saturating_add(cycles);
             self.total_instructions = self.total_instructions.saturating_add(1);
@@ -483,7 +486,7 @@ impl Tier2It5571Vm {
 
     #[inline]
     fn read_sfr(&self, addr: u8) -> u8 {
-        if addr == SFR_PSW {
+        if (addr | 0x80) == SFR_PSW {
             self.psw()
         } else {
             self.sfr_raw(addr)
@@ -492,13 +495,17 @@ impl Tier2It5571Vm {
 
     #[inline]
     fn write_sfr(&mut self, addr: u8, val: u8) {
-        if addr == SFR_ACC {
+        let sfr_addr = addr | 0x80;
+        if sfr_addr == SFR_ACC {
             self.set_acc(val);
-        } else if addr == SFR_PSW {
+        } else if sfr_addr == SFR_PSW {
             // `PSW.P` is always derived lazily from `ACC` in `psw()`.
             self.set_sfr_raw(SFR_PSW, val & !PSW_P);
         } else {
-            self.set_sfr_raw(addr, val);
+            if sfr_addr == SFR_IE || sfr_addr == SFR_IP {
+                self.irq_inhibit_next = true;
+            }
+            self.set_sfr_raw(sfr_addr, val);
         }
     }
 
@@ -671,7 +678,7 @@ impl Tier2It5571Vm {
             let a2 = u32::from(self.xdata[usize::from(MMIO_ECINDAR2)]);
             let a3 = u32::from(self.xdata[usize::from(MMIO_ECINDAR3)]);
             if (a3 & 0xF0) == 0 && (a2 & 0xF0) == 0 {
-                let flash_addr = (a2 << 16) | (a1 << 8) | a0;
+                let flash_addr = (a3 << 24) | (a2 << 16) | (a1 << 8) | a0;
                 if let Ok(idx) = usize::try_from(flash_addr) {
                     if let Some(&b) = self.rom.get(idx) {
                         return b;
@@ -688,6 +695,11 @@ impl Tier2It5571Vm {
                         let idx = usize::from(self.smfi_spi_byte_idx);
                         self.smfi_spi_byte_idx = self.smfi_spi_byte_idx.saturating_add(1);
                         id_bytes.get(idx).copied().unwrap_or(0xFF)
+                    }
+                    0x0B if self.smfi_spi_byte_idx == 3 => {
+                        // JEDEC FAST_READ (0x0B) dummy byte read cycle before data bytes.
+                        self.smfi_spi_byte_idx = 4;
+                        0xFF
                     }
                     0x03 | 0x0B => {
                         let idx = self.smfi_spi_addr as usize;
@@ -718,20 +730,29 @@ impl Tier2It5571Vm {
             MMIO_ECINDDR => {
                 self.xdata[usize::from(addr)] = val;
                 let a1 = self.xdata[usize::from(MMIO_ECINDAR1)];
-                if a1 == 0xFE {
-                    // CS deassert / transaction reset.
-                    self.smfi_spi_cmd = 0;
-                    self.smfi_spi_byte_idx = 0;
-                    self.smfi_spi_addr = 0;
-                } else if a1 == 0xFD {
-                    if self.smfi_spi_cmd == 0 {
-                        self.smfi_spi_cmd = val;
+                let a2 = self.xdata[usize::from(MMIO_ECINDAR2)];
+                let a3 = self.xdata[usize::from(MMIO_ECINDAR3)];
+                let follow_mode = (a3 & 0xF0) != 0 || (a2 & 0xF0) != 0;
+                if follow_mode {
+                    if a1 == 0xFE {
+                        // CS deassert / transaction reset.
+                        self.smfi_spi_cmd = 0;
                         self.smfi_spi_byte_idx = 0;
                         self.smfi_spi_addr = 0;
-                    } else if matches!(self.smfi_spi_cmd, 0x03 | 0x0B) && self.smfi_spi_byte_idx < 3
-                    {
-                        self.smfi_spi_addr = (self.smfi_spi_addr << 8) | u32::from(val);
-                        self.smfi_spi_byte_idx = self.smfi_spi_byte_idx.saturating_add(1);
+                    } else if a1 == 0xFD {
+                        if self.smfi_spi_cmd == 0 {
+                            self.smfi_spi_cmd = val;
+                            self.smfi_spi_byte_idx = 0;
+                            self.smfi_spi_addr = 0;
+                        } else if matches!(self.smfi_spi_cmd, 0x03 | 0x0B)
+                            && self.smfi_spi_byte_idx < 3
+                        {
+                            self.smfi_spi_addr = (self.smfi_spi_addr << 8) | u32::from(val);
+                            self.smfi_spi_byte_idx = self.smfi_spi_byte_idx.saturating_add(1);
+                        } else if self.smfi_spi_cmd == 0x0B && self.smfi_spi_byte_idx == 3 {
+                            // Dummy write cycle for JEDEC FAST_READ (0x0B).
+                            self.smfi_spi_byte_idx = 4;
+                        }
                     }
                 }
             }
@@ -771,24 +792,20 @@ impl Tier2It5571Vm {
     }
 
     fn tick_timers(&mut self, cycles: u64) {
-        let inc = u16::try_from(cycles).unwrap_or(u16::MAX);
+        let delta = u16::try_from(cycles).unwrap_or(u16::MAX);
         let tcon = self.sfr_raw(SFR_TCON);
         let tmod = self.sfr_raw(SFR_TMOD);
+        let t0_mode = tmod & 0x03;
 
-        // Timer 0 (TR0 = TCON.4)
-        if (tcon & 0x10) != 0 {
-            let mode = tmod & 0x03;
-            self.timer0_subcycles = self.timer0_subcycles.saturating_add(inc);
-            let delta = self.timer0_subcycles;
-            self.timer0_subcycles = 0;
-            match mode {
+        // Timer 0 (TR0 = TCON.4, C/T0 = TMOD.2 must be 0 for internal clock).
+        if (tcon & 0x10) != 0 && (tmod & 0x04) == 0 {
+            match t0_mode {
                 0 => {
                     let combined = (u16::from(self.sfr_raw(SFR_TH0)) << 5)
                         | u16::from(self.sfr_raw(SFR_TL0) & 0x1F);
                     let next = combined + delta;
                     if next >= 0x2000 {
                         self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x20);
-                        // TF0
                     }
                     let wrapped = next & 0x1FFF;
                     self.set_sfr_raw(SFR_TH0, (wrapped >> 5) as u8);
@@ -799,7 +816,6 @@ impl Tier2It5571Vm {
                     let (next, overflow) = cur.overflowing_add(delta);
                     if overflow {
                         self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x20);
-                        // TF0
                     }
                     let [hi, lo] = next.to_be_bytes();
                     self.set_sfr_raw(SFR_TH0, hi);
@@ -808,13 +824,14 @@ impl Tier2It5571Vm {
                 2 => {
                     let mut tl0 = u16::from(self.sfr_raw(SFR_TL0)) + delta;
                     let reload = u16::from(self.sfr_raw(SFR_TH0));
-                    if tl0 > 0xFF {
+                    while tl0 > 0xFF {
                         self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x20);
                         tl0 = (tl0 - 256) + reload;
                     }
-                    self.set_sfr_raw(SFR_TL0, (tl0 & 0xFF) as u8);
+                    self.set_sfr_raw(SFR_TL0, tl0 as u8);
                 }
                 _ => {
+                    // Mode 3: TL0 runs as an independent 8-bit timer using TR0/TF0.
                     let mut tl0 = u16::from(self.sfr_raw(SFR_TL0)) + delta;
                     if tl0 > 0xFF {
                         self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x20);
@@ -825,12 +842,19 @@ impl Tier2It5571Vm {
             }
         }
 
-        // Timer 1 (TR1 = TCON.6)
-        if (tcon & 0x40) != 0 {
+        // Timer 0 Mode 3 split-timer: TH0 runs under TR1 (TCON.6) and sets TF1 (TCON.7).
+        if t0_mode == 3 {
+            if (tcon & 0x40) != 0 {
+                let mut th0 = u16::from(self.sfr_raw(SFR_TH0)) + delta;
+                if th0 > 0xFF {
+                    self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x80);
+                    th0 &= 0xFF;
+                }
+                self.set_sfr_raw(SFR_TH0, th0 as u8);
+            }
+        } else if (tcon & 0x40) != 0 && (tmod & 0x40) == 0 {
+            // Timer 1 (TR1 = TCON.6, C/T1 = TMOD.6 must be 0 for internal clock).
             let mode = (tmod >> 4) & 0x03;
-            self.timer1_subcycles = self.timer1_subcycles.saturating_add(inc);
-            let delta = self.timer1_subcycles;
-            self.timer1_subcycles = 0;
             match mode {
                 0 => {
                     let combined = (u16::from(self.sfr_raw(SFR_TH1)) << 5)
@@ -838,7 +862,6 @@ impl Tier2It5571Vm {
                     let next = combined + delta;
                     if next >= 0x2000 {
                         self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x80);
-                        // TF1
                     }
                     let wrapped = next & 0x1FFF;
                     self.set_sfr_raw(SFR_TH1, (wrapped >> 5) as u8);
@@ -849,7 +872,6 @@ impl Tier2It5571Vm {
                     let (next, overflow) = cur.overflowing_add(delta);
                     if overflow {
                         self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x80);
-                        // TF1
                     }
                     let [hi, lo] = next.to_be_bytes();
                     self.set_sfr_raw(SFR_TH1, hi);
@@ -858,27 +880,43 @@ impl Tier2It5571Vm {
                 2 => {
                     let mut tl1 = u16::from(self.sfr_raw(SFR_TL1)) + delta;
                     let reload = u16::from(self.sfr_raw(SFR_TH1));
-                    if tl1 > 0xFF {
+                    while tl1 > 0xFF {
                         self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x80);
                         tl1 = (tl1 - 256) + reload;
                     }
-                    self.set_sfr_raw(SFR_TL1, (tl1 & 0xFF) as u8);
+                    self.set_sfr_raw(SFR_TL1, tl1 as u8);
                 }
                 _ => {}
             }
         }
 
-        // Timer 2 (TR2 = T2CON.2)
+        // Timer 2 (TR2 = T2CON.2, C/T2 = T2CON.1 must be 0 for internal clock).
         let t2con = self.sfr_raw(SFR_T2CON);
-        if (t2con & 0x04) != 0 {
-            self.timer2_subcycles = self.timer2_subcycles.saturating_add(inc);
-            let delta = self.timer2_subcycles;
-            self.timer2_subcycles = 0;
+        if (t2con & 0x04) != 0 && (t2con & 0x02) == 0 {
             let cur = u16::from_be_bytes([self.sfr_raw(SFR_TH2), self.sfr_raw(SFR_TL2)]);
             let (next, overflow) = cur.overflowing_add(delta);
             if overflow {
-                self.set_sfr_raw(SFR_T2CON, self.sfr_raw(SFR_T2CON) | 0x80); // TF2
-                let [hi, lo] = [self.sfr_raw(SFR_RCAP2H), self.sfr_raw(SFR_RCAP2L)];
+                // Only set TF2 when not in UART baud-rate generator mode (RCLK=0x20 | TCLK=0x10).
+                if (t2con & 0x30) == 0 {
+                    self.set_sfr_raw(SFR_T2CON, self.sfr_raw(SFR_T2CON) | 0x80);
+                }
+                // CP/RL2 (T2CON.0 == 1) is 16-bit capture mode (wraps to `next`);
+                // otherwise 16-bit auto-reload from RCAP2H:RCAP2L preserving post-overflow remainder.
+                let final_val = if (t2con & 0x01) != 0 {
+                    next
+                } else {
+                    let reload =
+                        u16::from_be_bytes([self.sfr_raw(SFR_RCAP2H), self.sfr_raw(SFR_RCAP2L)]);
+                    let mut rem = next;
+                    loop {
+                        let (sum, ov2) = reload.overflowing_add(rem);
+                        if !ov2 {
+                            break sum;
+                        }
+                        rem = sum;
+                    }
+                };
+                let [hi, lo] = final_val.to_be_bytes();
                 self.set_sfr_raw(SFR_TH2, hi);
                 self.set_sfr_raw(SFR_TL2, lo);
             } else {
@@ -889,44 +927,57 @@ impl Tier2It5571Vm {
         }
     }
 
-    fn maybe_service_interrupts(&mut self) {
-        if self.irq_depth > 0 {
-            return;
+    fn maybe_service_interrupts(&mut self) -> u64 {
+        if self.irq_inhibit_next {
+            self.irq_inhibit_next = false;
+            return 0;
         }
         let ie = self.sfr_raw(SFR_IE);
         // EA (IE.7) must be set.
         if (ie & 0x80) == 0 {
-            return;
+            return 0;
         }
+        let ip = self.sfr_raw(SFR_IP);
         let tcon = self.sfr_raw(SFR_TCON);
         let t2con = self.sfr_raw(SFR_T2CON);
 
-        // Priority polling for standard timer interrupts.
-        if (ie & 0x02) != 0 && (tcon & 0x20) != 0 {
-            // TF0 hardware clears on vector to 0x000B.
-            self.set_sfr_raw(SFR_TCON, tcon & !0x20);
-            self.push_pc(self.pc);
-            self.pc = 0x000B;
-            self.irq_depth = 1;
-            self.irq_count = self.irq_count.saturating_add(1);
-            return;
+        // Two-level MCS-51 interrupt priority arbitration (bit 1 = high, bit 0 = low).
+        // High-priority sources can preempt low-priority ISRs; same/lower priority cannot.
+        for prio_high in [true, false] {
+            let prio_bit = if prio_high { 0x02u8 } else { 0x01u8 };
+            if prio_high {
+                if (self.active_irq_prio & 0x02) != 0 {
+                    continue;
+                }
+            } else if self.active_irq_prio != 0 {
+                continue;
+            }
+
+            if (ie & 0x02) != 0 && (tcon & 0x20) != 0 && (((ip & 0x02) != 0) == prio_high) {
+                self.set_sfr_raw(SFR_TCON, tcon & !0x20);
+                self.push_pc(self.pc);
+                self.pc = 0x000B;
+                self.active_irq_prio |= prio_bit;
+                self.irq_count = self.irq_count.saturating_add(1);
+                return 2;
+            }
+            if (ie & 0x08) != 0 && (tcon & 0x80) != 0 && (((ip & 0x08) != 0) == prio_high) {
+                self.set_sfr_raw(SFR_TCON, tcon & !0x80);
+                self.push_pc(self.pc);
+                self.pc = 0x001B;
+                self.active_irq_prio |= prio_bit;
+                self.irq_count = self.irq_count.saturating_add(1);
+                return 2;
+            }
+            if (ie & 0x20) != 0 && (t2con & 0x80) != 0 && (((ip & 0x20) != 0) == prio_high) {
+                self.push_pc(self.pc);
+                self.pc = 0x002B;
+                self.active_irq_prio |= prio_bit;
+                self.irq_count = self.irq_count.saturating_add(1);
+                return 2;
+            }
         }
-        if (ie & 0x08) != 0 && (tcon & 0x80) != 0 {
-            // TF1 hardware clears on vector to 0x001B.
-            self.set_sfr_raw(SFR_TCON, tcon & !0x80);
-            self.push_pc(self.pc);
-            self.pc = 0x001B;
-            self.irq_depth = 1;
-            self.irq_count = self.irq_count.saturating_add(1);
-            return;
-        }
-        if (ie & 0x20) != 0 && (t2con & 0x80) != 0 {
-            // TF2 software clears in ISR; leave bit latched and enter 0x002B.
-            self.push_pc(self.pc);
-            self.pc = 0x002B;
-            self.irq_depth = 1;
-            self.irq_count = self.irq_count.saturating_add(1);
-        }
+        0
     }
 
     fn step_one(&mut self) -> Result<u64, Tier2Error> {
@@ -1128,7 +1179,12 @@ impl Tier2It5571Vm {
             // RETI
             0x32 => {
                 self.pc = self.pop_pc();
-                self.irq_depth = self.irq_depth.saturating_sub(1);
+                if (self.active_irq_prio & 0x02) != 0 {
+                    self.active_irq_prio &= !0x02;
+                } else {
+                    self.active_irq_prio &= !0x01;
+                }
+                self.irq_inhibit_next = true;
                 Ok(2)
             }
             // RLC A
@@ -1910,8 +1966,9 @@ mod tests {
             0xF5, 0x34, // MOV 0x34, A
             0x85, SFR_B, 0x35, // MOV 0x35, B
             0xD2, 0x02, // SETB 0x02 (iram[0x20] |= 0x04)
-            0xA2, 0x02, // MOV C, 0x02
-            0x10, 0x02, 0x00, // JBC 0x02, +0 (clears bit 2)
+            0xA2, 0x02, // MOV C, 0x02 (PSW.CY = 1)
+            0x10, 0x02, 0x03, // JBC 0x02, +3 (clears bit 2 and jumps over sentinel write)
+            0x75, 0x36, 0xEE, // sentinel (must be skipped by JBC)
             0x80, 0xFE, // SJMP $
         ];
         let mut vm = Tier2It5571Vm::from_rom(rom, It5571BoardConfig::it5571_virtual()).expect("vm");
@@ -1923,7 +1980,13 @@ mod tests {
         assert_eq!(vm.iram_read(0x33), 0x01);
         assert_eq!(vm.iram_read(0x34), 11);
         assert_eq!(vm.iram_read(0x35), 1);
+        assert_eq!(
+            vm.iram_read(0x36),
+            0x00,
+            "JBC must jump over sentinel write"
+        );
         assert_eq!(vm.iram_read(0x20), 0x00);
+        assert_ne!(vm.psw() & PSW_CY, 0, "MOV C, 0x02 must set PSW.CY");
         assert_eq!(vm.psw() & PSW_P, (11u8.count_ones() & 1) as u8);
     }
 
@@ -2009,5 +2072,59 @@ mod tests {
                 opcode: 0xA5
             }
         );
+    }
+
+    #[test]
+    fn timer_mode2_multi_overflow_timer2_remainder_and_irq_priority_work() {
+        // Test 1: Timer 0 Mode 2 with TH0 = 0xFF, TL0 = 0xFF across a 4-cycle DIV AB (0x84).
+        let rom_t0 = vec![
+            0x75, SFR_TMOD, 0x02, // TMOD = Mode 2
+            0x75, SFR_TH0, 0xFF, // TH0 = 0xFF (1-cycle period)
+            0x75, SFR_TL0, 0xFF, // TL0 = 0xFF
+            0x75, SFR_B, 0x02, // B = 2
+            0xD2, 0x8C, // SETB TR0 (1 cycle)
+            0x84, // DIV AB (4 cycles -> 4 overflows, TL0 stays 0xFF)
+            0x80, 0xFE,
+        ];
+        let mut vm =
+            Tier2It5571Vm::from_rom(rom_t0, It5571BoardConfig::it5571_virtual()).expect("vm");
+        vm.step_quantum(6).expect("step");
+        assert_eq!(vm.sfr_read(SFR_TL0), 0xFF);
+        assert_ne!(vm.sfr_read(SFR_TCON) & 0x20, 0);
+
+        // Test 2: Timer 2 16-bit auto-reload preserves 3-cycle remainder on 4-cycle DIV AB.
+        let rom_t2 = vec![
+            0x75, SFR_RCAP2H, 0xFF, // RCAP2 = 0xFF00
+            0x75, SFR_RCAP2L, 0x00, 0x75, SFR_TH2, 0xFF, // TH2:TL2 = 0xFFFF
+            0x75, SFR_TL2, 0xFF, 0x75, SFR_B, 0x02, 0x75, SFR_T2CON,
+            0x04, // TR2 = 1 (2 cycles -> 0xFF01 after +2? Wait: T2 ticks AFTER MOV T2CON)
+            0x84, // DIV AB (4 cycles)
+            0x80, 0xFE,
+        ];
+        let mut vm2 =
+            Tier2It5571Vm::from_rom(rom_t2, It5571BoardConfig::it5571_virtual()).expect("vm2");
+        vm2.step_quantum(6).expect("step"); // after MOV T2CON (ticks 2 cycles: 0xFFFF + 2 -> 0xFF01)
+        assert_eq!(vm2.sfr_read(SFR_TH2), 0xFF);
+        assert_eq!(vm2.sfr_read(SFR_TL2), 0x01);
+        assert_ne!(vm2.sfr_read(SFR_T2CON) & 0x80, 0);
+
+        // Test 3: High-priority Timer 1 (IP.3 = 1) preempts low-priority Timer 0 ISR,
+        // and RETI guarantees 1 main-loop instruction executes before re-entering latched TF2.
+        let mut rom_irq = vec![0x00u8; 0x60];
+        rom_irq[0..3].copy_from_slice(&[0x02, 0x00, 0x30]); // LJMP 0x0030
+                                                            // 0x000B (T0 low-prio ISR): SETB TF1 (0x8F); NOP; INC 0x40; RETI
+        rom_irq[0x0B..0x11].copy_from_slice(&[0xD2, 0x8F, 0x00, 0x05, 0x40, 0x32]);
+        // 0x001B (T1 high-prio ISR): INC 0x41; RETI
+        rom_irq[0x1B..0x1E].copy_from_slice(&[0x05, 0x41, 0x32]);
+        // 0x0030: MOV IP,#0x08; MOV IE,#0x8A; SETB TF0 (0x8D); INC 0x42; SJMP $
+        rom_irq[0x30..0x3C].copy_from_slice(&[
+            0x75, SFR_IP, 0x08, 0x75, SFR_IE, 0x8A, 0xD2, 0x8D, 0x05, 0x42, 0x80, 0xFE,
+        ]);
+        let mut vm3 =
+            Tier2It5571Vm::from_rom(rom_irq, It5571BoardConfig::it5571_virtual()).expect("vm3");
+        vm3.step_quantum(20).expect("step");
+        assert_eq!(vm3.iram_read(0x40), 1, "low-prio T0 ISR must complete");
+        assert_eq!(vm3.iram_read(0x41), 1, "high-prio T1 ISR must preempt T0");
+        assert_eq!(vm3.iram_read(0x42), 1, "main loop must advance after RETI");
     }
 }

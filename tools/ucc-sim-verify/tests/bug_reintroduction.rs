@@ -9,11 +9,9 @@
 use ucc_sim_verify::bug_corpus::{verify_bug_case, BugId, BUG_CATALOG};
 
 fn assert_bug_caught_and_fix_passes(id: BugId) {
-    assert!(
-        verify_bug_case(id, false).is_ok(),
-        "{id:?} fixed implementation unexpectedly failed: {:?}",
-        verify_bug_case(id, false)
-    );
+    if let Err(err) = verify_bug_case(id, false) {
+        panic!("{id:?} fixed implementation unexpectedly failed: {err}");
+    }
     let err = verify_bug_case(id, true)
         .expect_err(&format!("{id:?} reintroduced defect was NOT caught!"));
     assert!(!err.is_empty());

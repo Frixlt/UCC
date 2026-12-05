@@ -311,11 +311,15 @@ fn check_bug_07_pump_v12_blocked(inject_bug: bool) -> Result<(), String> {
         PumpPoint::new(60, 4).validate().is_ok()
     };
 
+    let mut errors = Vec::new();
     if discrete_accepted {
-        return Err("BUG-07 caught: PumpVoltage::from_discrete_code(1) accepted V12".to_string());
+        errors.push("PumpVoltage::from_discrete_code(1) accepted V12");
     }
     if point_accepted {
-        return Err("BUG-07 caught: PumpPoint::new(60, 4).validate() accepted V12".to_string());
+        errors.push("PumpPoint::new(60, 4).validate() accepted V12");
+    }
+    if !errors.is_empty() {
+        return Err(format!("BUG-07 caught: {}", errors.join("; ")));
     }
     Ok(())
 }
@@ -455,20 +459,22 @@ fn check_bug_12_nvml_stale_cache_after_resume(inject_bug: bool) -> Result<(), St
 /// BUG-13: False `RolledBack` reported when `OutcomeUnknown` occurred.
 fn check_bug_13_false_rolled_back_on_unknown(inject_bug: bool) -> Result<(), String> {
     use crate::write_state::{ReconcileOutcome, WriteOp, WriteState, WriteStateMachine};
+    use ucc_core::execution::WriteState as CoreWriteState;
 
     let mut sm = WriteStateMachine::new();
     sm.apply(WriteOp::Dispatch);
     sm.apply(WriteOp::Dispatch); // -> Dispatched
     sm.apply(WriteOp::Timeout); // -> OutcomeUnknown (epoch_uncertain_taint = true)
 
-    let final_state = if inject_bug {
-        // Buggy v1.0 behavior: reported RolledBack despite OutcomeUnknown.
-        WriteState::RolledBack
+    let shadow_state = sm.apply(WriteOp::Reconcile(ReconcileOutcome::ConfirmedRolledBack));
+    // Exercise real production ucc_core::execution::WriteState::allows_rolled_back_outcome().
+    let prod_allows_rollback = if inject_bug {
+        true
     } else {
-        sm.apply(WriteOp::Reconcile(ReconcileOutcome::ConfirmedRolledBack))
+        CoreWriteState::OutcomeUnknown.allows_rolled_back_outcome()
     };
 
-    if final_state == WriteState::RolledBack {
+    if shadow_state == WriteState::RolledBack || prod_allows_rollback {
         return Err("BUG-13 caught: false RolledBack reported after OutcomeUnknown".to_string());
     }
     Ok(())
@@ -573,7 +579,12 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         ttl: 2,
     };
     let mut transitions = Vec::new();
-    next_transitions(st, FsmMutant::None, &mut transitions);
+    let fsm_mutant = if inject_bug {
+        FsmMutant::OwnershipTakeoverKeepsStaleDeadman
+    } else {
+        FsmMutant::None
+    };
+    next_transitions(st, fsm_mutant, &mut transitions);
     if transitions
         .iter()
         .any(|(a, _)| *a == FsmAction::DeadmanRenew)

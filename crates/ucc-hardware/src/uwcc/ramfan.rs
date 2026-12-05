@@ -466,7 +466,6 @@ impl RamFanController {
             Ok(val) => val,
             Err(err) => {
                 state.applied_tables = None;
-                state.custom_active = false;
                 return Err(err);
             }
         };

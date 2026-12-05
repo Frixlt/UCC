@@ -810,10 +810,10 @@ mod tests {
         let clean_trace = OracleTrace {
             samples: clean_samples,
             deadman_observations: vec![DeadmanObservation {
-                timestamp_ns: 2_000_000_000,
+                timestamp_ns: 0,
                 manual_fan_requested_or_active: true,
                 deadman_state: DeadmanState::Armed {
-                    lease_remaining_ms: 14_000,
+                    lease_remaining_ms: 15_000,
                 },
                 budget: Some(DeadmanBudget {
                     t_deadman_ms: 15_000,

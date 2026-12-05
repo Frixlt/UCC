@@ -320,6 +320,15 @@ fn prop_regression_file_replays_all_recorded_seeds() {
     )
     .is_err());
 
+    // Pin hardware-spec constants against literal spec values so SUT drift cannot mask property tests.
+    assert_eq!(limits::CHARGE_END_MIN_NONZERO, 20);
+    assert_eq!(limits::CHARGE_END_MAX, 100);
+    assert_eq!(mask::CHARGE_CTRL_REACHED_BIT7, 0x80);
+    assert_eq!(mask::THERMAL_DISABLE_07C5_BIT4, 0x10);
+    assert_eq!(limits::PWBT_MAX_EIGHTH_WATTS, 2400);
+    assert_eq!(limits::PWDB_MAX_EIGHTH_WATTS, 800);
+    assert_eq!(limits::PWUP_MAX_INDEX, 7);
+
     for (name, seed) in seeds {
         let cfg = PropConfig::new(seed, DEFAULT_PROP_CASES);
         let ran = match name.as_str() {
@@ -330,8 +339,15 @@ fn prop_regression_file_replays_all_recorded_seeds() {
                     let mode = ChargeMode07A6::from_index(mode_idx);
                     let next = rmw_charge_mode_07a6(initial, mode);
                     validate_charge_mode_07a6_transition(initial, next)
-                        .map(|_| ())
-                        .map_err(|e| format!("{e:?}"))
+                        .map_err(|e| format!("{e:?}"))?;
+                    if (next & 0x30) != mode.bits() {
+                        return Err(format!("0x07A6 mode bits mismatch: 0x{next:02X}"));
+                    }
+                    let bad_next = next ^ mask::TOUCHPAD_LED_07A6;
+                    if validate_charge_mode_07a6_transition(initial, bad_next).is_ok() {
+                        return Err("0x07A6 validator failed to reject touchpad LED flip".to_owned());
+                    }
+                    Ok(())
                 },
             )
             .map_err(|e| format!("{e:?}")),
@@ -368,13 +384,18 @@ fn prop_regression_file_replays_all_recorded_seeds() {
                 |&PairU8(raw_reg, flags)| {
                     let enable = (flags & 1) != 0;
                     let ctgp_next = rmw_ctgp_only_0743(raw_reg, enable);
-                    validate_ctgp_only_0743(raw_reg & mask::CTGP_DB_VALID_BITS, ctgp_next)
-                        .map(|_| ())
+                    validate_ctgp_only_0743(raw_reg & 0x07, ctgp_next)
                         .map_err(|e| format!("{e:?}"))?;
+                    if ((ctgp_next & 0x04) != 0) != enable {
+                        return Err(format!("0x0743 BIT(2) mismatch: 0x{ctgp_next:02X}"));
+                    }
                     let db_next = rmw_dynamic_boost_0743(raw_reg, enable);
                     validate_ctgp_db_0743(db_next)
-                        .map(|_| ())
-                        .map_err(|e| format!("{e:?}"))
+                        .map_err(|e| format!("{e:?}"))?;
+                    if (db_next & 0x01) == 0 || ((db_next & 0x02) != 0) != enable {
+                        return Err(format!("0x0743 DB bits mismatch: 0x{db_next:02X}"));
+                    }
+                    Ok(())
                 },
             )
             .map_err(|e| format!("{e:?}")),

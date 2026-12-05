@@ -81,8 +81,8 @@ impl SimTraceRecord {
     /// Deterministic byte-size accounting used to enforce the `<= 256 KiB` memory ceiling.
     #[must_use]
     pub fn estimate_bytes(category: &str, payload_json: &str) -> usize {
-        // Fixed struct header overhead (64 B) + string payloads.
-        64usize
+        // Fixed struct header overhead (80 B on 64-bit) + string payloads.
+        80usize
             .saturating_add(category.len())
             .saturating_add(payload_json.len())
     }
@@ -122,7 +122,7 @@ impl BlackBoxConfig {
 }
 
 /// Bounded `<= 256 KiB` opt-in ring buffer that records explicit [`TraceGapRecord`]s on overflow.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BlackBoxRingBuffer {
     config: BlackBoxConfig,
     records: VecDeque<SimTraceRecord>,
@@ -132,6 +132,70 @@ pub struct BlackBoxRingBuffer {
     total_dropped_records: u64,
     total_dropped_bytes: usize,
     private_filtered_count: u64,
+}
+
+impl<'de> Deserialize<'de> for BlackBoxRingBuffer {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawBlackBoxRingBuffer {
+            config: BlackBoxConfig,
+            records: VecDeque<SimTraceRecord>,
+            gaps: Vec<TraceGapRecord>,
+            used_bytes: usize,
+            next_seq: u64,
+            total_dropped_records: u64,
+            total_dropped_bytes: usize,
+            private_filtered_count: u64,
+        }
+        let raw = RawBlackBoxRingBuffer::deserialize(deserializer)?;
+        if raw.config.max_bytes > BLACK_BOX_MAX_BYTES {
+            return Err(serde::de::Error::custom(format!(
+                "BlackBoxRingBuffer max_bytes {} exceeds BLACK_BOX_MAX_BYTES ({BLACK_BOX_MAX_BYTES})",
+                raw.config.max_bytes
+            )));
+        }
+        if raw.gaps.len() > max_gaps_for(raw.config.max_bytes) {
+            return Err(serde::de::Error::custom(
+                "BlackBoxRingBuffer gap count exceeds configured budget",
+            ));
+        }
+        let mut recomputed_used = 0usize;
+        for rec in &raw.records {
+            if !raw.config.include_private && rec.privacy == TracePrivacyClass::RedactedPrivate {
+                return Err(serde::de::Error::custom(
+                    "BlackBoxRingBuffer contains RedactedPrivate record while include_private=false",
+                ));
+            }
+            let est = SimTraceRecord::estimate_bytes(&rec.category, &rec.payload_json);
+            if rec.approx_bytes != est {
+                return Err(serde::de::Error::custom(
+                    "BlackBoxRingBuffer record approx_bytes mismatch",
+                ));
+            }
+            recomputed_used = recomputed_used.saturating_add(est);
+        }
+        let gap_bytes = raw.gaps.len().saturating_mul(GAP_RECORD_EST_BYTES);
+        if recomputed_used != raw.used_bytes
+            || recomputed_used.saturating_add(gap_bytes) > raw.config.max_bytes
+        {
+            return Err(serde::de::Error::custom(
+                "BlackBoxRingBuffer used_bytes mismatch or exceeds max_bytes",
+            ));
+        }
+        Ok(Self {
+            config: raw.config,
+            records: raw.records,
+            gaps: raw.gaps,
+            used_bytes: recomputed_used,
+            next_seq: raw.next_seq,
+            total_dropped_records: raw.total_dropped_records,
+            total_dropped_bytes: raw.total_dropped_bytes,
+            private_filtered_count: raw.private_filtered_count,
+        })
+    }
 }
 
 impl Default for BlackBoxRingBuffer {
@@ -284,7 +348,10 @@ impl BlackBoxRingBuffer {
         }
 
         let category = category.into();
-        let payload_json = payload_json.into();
+        let mut category = category;
+        let mut payload_json = payload_json.into();
+        category.shrink_to_fit();
+        payload_json.shrink_to_fit();
         if serde_json::from_str::<serde::de::IgnoredAny>(&payload_json).is_err() {
             return false;
         }

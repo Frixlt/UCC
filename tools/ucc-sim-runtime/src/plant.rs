@@ -771,7 +771,6 @@ impl AdversarialPlantEnvelope {
 
         let a_sc = dt_s * (g_cs / p.c_sink_j_per_k);
         let a_sg = dt_s * (g_gs / p.c_sink_j_per_k);
-        let a_ss = 1.0 + dt_s * ((g_cs + g_gs + g_sa) / p.c_sink_j_per_k);
         let b_s = heatsink_temp_c + dt_s * (g_sa * ambient_temp_c / p.c_sink_j_per_k);
 
         if !a_cc.is_finite() || a_cc.abs() < 1e-18 || !a_gg.is_finite() || a_gg.abs() < 1e-18 {
@@ -782,9 +781,9 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        // Exact Schur-complement elimination of T_c and T_g into T_s (no pivoting ambiguity,
-        // bit-exact across x86_64/aarch64 without FMA).
-        let schur_s = a_ss - a_sc * (a_cs / a_cc) - a_sg * (a_gs / a_gg);
+        // Subtraction-free Schur complement (using a_cc - a_cs == 1.0 and a_gg - a_gs == 1.0)
+        // to eliminate catastrophic cancellation on stiff die-to-sink couplings.
+        let schur_s = 1.0 + dt_s * (g_sa / p.c_sink_j_per_k) + (a_sc / a_cc) + (a_sg / a_gg);
         if !schur_s.is_finite() || schur_s.abs() < 1e-18 {
             return Err(SolverError::SolverNonConvergence {
                 reason: "singular heatsink Schur complement".to_owned(),
@@ -837,6 +836,13 @@ impl AdversarialPlantEnvelope {
                 .max(gpu_temp_c.abs())
                 .max(heatsink_temp_c.abs());
             let tol = solver.abs_tol + solver.rel_tol * scale;
+            if !tol.is_finite() {
+                return Err(SolverError::SolverNonConvergence {
+                    reason: "non-finite thermal tolerance overflow".to_owned(),
+                    iter,
+                    residual: max_res.is_finite().then_some(max_res),
+                });
+            }
             if max_res <= tol {
                 converged = true;
                 break;
@@ -910,6 +916,8 @@ impl AdversarialPlantEnvelope {
             dt_s,
         )?;
 
+        let prev_cpu = canonicalize_f64(self.cpu_temp_c);
+        let prev_gpu = canonicalize_f64(self.gpu_temp_c);
         self.cpu_temp_c = t_c;
         self.gpu_temp_c = t_g;
         self.heatsink_temp_c = t_s;
@@ -919,8 +927,8 @@ impl AdversarialPlantEnvelope {
             cpu_temp_c: self.cpu_temp_c,
             gpu_temp_c: self.gpu_temp_c,
             heatsink_temp_c: self.heatsink_temp_c,
-            peak_cpu_temp_c: self.cpu_temp_c,
-            peak_gpu_temp_c: self.gpu_temp_c,
+            peak_cpu_temp_c: prev_cpu.max(self.cpu_temp_c),
+            peak_gpu_temp_c: prev_gpu.max(self.gpu_temp_c),
             substeps_executed: 1,
         })
     }
@@ -1029,6 +1037,7 @@ impl AdversarialPlantEnvelope {
                     cursor = ev.boot_ns;
                 }
                 next.apply_change(&ev.change);
+                next.validate_state(solver)?;
                 dirty_since_step = true;
             }
         } else {
@@ -1049,6 +1058,7 @@ impl AdversarialPlantEnvelope {
                     cursor = ev.boot_ns;
                 }
                 next.apply_change(&ev.change);
+                next.validate_state(solver)?;
                 dirty_since_step = true;
             }
         }

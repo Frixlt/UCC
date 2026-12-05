@@ -241,9 +241,24 @@ pub fn det_pow(base: f64, exp: f64) -> f64 {
         return if exp > 0.0 { 0.0 } else { f64::INFINITY };
     }
     if base < 0.0 {
-        // Only integer exponents are real-valued for negative bases.
+        if exp.is_infinite() {
+            if base == -1.0 {
+                return 1.0;
+            }
+            let gt_one = base.abs() > 1.0;
+            return if gt_one == exp.is_sign_positive() {
+                f64::INFINITY
+            } else {
+                0.0
+            };
+        }
+        // Only integer exponents are real-valued for finite negative bases;
+        // for -Inf base with non-integer finite exponent, IEEE-754 defines +Inf (exp>0) or 0.0 (exp<0).
         let truncated = exp.trunc();
-        if (exp - truncated).abs() > 0.0 || !exp.is_finite() {
+        if (exp - truncated).abs() > 0.0 {
+            if base == f64::NEG_INFINITY {
+                return if exp > 0.0 { f64::INFINITY } else { 0.0 };
+            }
             return canonicalize_f64(f64::NAN);
         }
         let mag = det_exp(exp * det_ln(-base));

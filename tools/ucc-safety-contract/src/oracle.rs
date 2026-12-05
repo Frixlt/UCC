@@ -1099,13 +1099,26 @@ impl FourWayOracle {
     fn is_deadman_armed_at(obs: &DeadmanObservation, sample_ts: u64) -> bool {
         match obs.deadman_state {
             DeadmanState::Armed { lease_remaining_ms } if lease_remaining_ms > 0 => {
-                let remaining_ns = lease_remaining_ms.saturating_mul(1_000_000);
-                let delta_ns = if sample_ts >= obs.timestamp_ns {
-                    sample_ts.saturating_sub(obs.timestamp_ns)
+                if sample_ts >= obs.timestamp_ns {
+                    let remaining_ns = lease_remaining_ms.saturating_mul(1_000_000);
+                    let delta_ns = sample_ts.saturating_sub(obs.timestamp_ns);
+                    delta_ns < remaining_ns
                 } else {
-                    obs.timestamp_ns.saturating_sub(sample_ts)
-                };
-                delta_ns < remaining_ns
+                    // For a single end-of-window summary observation after `sample_ts`,
+                    // `lease_remaining_ms` measures remaining FUTURE TTL, not elapsed past coverage.
+                    // Bound backward coverage strictly by elapsed armed time:
+                    // `t_deadman_ms - lease_remaining_ms` (fail-closed if budget is absent or inconsistent).
+                    let Some(budget) = obs.budget else {
+                        return false;
+                    };
+                    if lease_remaining_ms > budget.t_deadman_ms {
+                        return false;
+                    }
+                    let elapsed_armed_ms = budget.t_deadman_ms.saturating_sub(lease_remaining_ms);
+                    let elapsed_armed_ns = elapsed_armed_ms.saturating_mul(1_000_000);
+                    let delta_ns = obs.timestamp_ns.saturating_sub(sample_ts);
+                    delta_ns <= elapsed_armed_ns
+                }
             }
             _ => false,
         }

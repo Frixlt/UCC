@@ -204,6 +204,13 @@ impl BackwardEulerSolver {
             let abs_g = g.abs();
             last_residual = abs_g;
             let tol = self.abs_tol + self.rel_tol * y.abs().max(y_prev.abs());
+            if !abs_g.is_finite() || !tol.is_finite() {
+                return Err(SolverError::SolverNonConvergence {
+                    reason: "non-finite residual or tolerance overflow".to_owned(),
+                    iter,
+                    residual: None,
+                });
+            }
             if abs_g <= tol {
                 return Ok(canonicalize_f64(y));
             }
@@ -239,7 +246,15 @@ impl BackwardEulerSolver {
                     });
                 }
                 let final_g = (y - y_prev - dt * final_f).abs();
-                if final_g <= tol * 10.0 {
+                let final_tol = tol * 10.0;
+                if !final_g.is_finite() || !final_tol.is_finite() {
+                    return Err(SolverError::SolverNonConvergence {
+                        reason: "non-finite converged residual or tolerance overflow".to_owned(),
+                        iter,
+                        residual: None,
+                    });
+                }
+                if final_g <= final_tol {
                     return Ok(y);
                 }
                 last_residual = final_g;
@@ -268,6 +283,18 @@ impl BackwardEulerSolver {
         fan_duty_pct: u8,
         dt_s: f64,
     ) -> Result<f64, SolverError> {
+        if !self.abs_tol.is_finite()
+            || self.abs_tol <= 0.0
+            || !self.rel_tol.is_finite()
+            || self.rel_tol < 0.0
+            || self.max_iters == 0
+        {
+            return Err(SolverError::SolverNonConvergence {
+                reason: "invalid solver tolerances or max_iters".to_owned(),
+                iter: 0,
+                residual: None,
+            });
+        }
         if !t_next_s.is_finite()
             || !temp_prev_c.is_finite()
             || !ambient_c.is_finite()
