@@ -39,10 +39,10 @@ impl IdempotencyCache {
 
     pub(crate) fn reserve_in_flight(
         &mut self,
-        principal: Arc<str>,
-        key: Arc<str>,
+        principal: &str,
+        key: String,
         canonical_request: Vec<u8>,
-    ) -> Result<(), ActionError> {
+    ) -> Result<(Arc<str>, Arc<str>), ActionError> {
         if self.in_flight_global >= MAX_IDEMPOTENCY_GLOBAL {
             return Err(ActionError::retryable(
                 ActionErrorCode::QueueFull,
@@ -51,7 +51,7 @@ impl IdempotencyCache {
         }
         let p_in_flight = self
             .in_flight_per_principal
-            .get(principal.as_ref())
+            .get(principal)
             .copied()
             .unwrap_or(0);
         if p_in_flight >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
@@ -60,16 +60,30 @@ impl IdempotencyCache {
                 "per-principal in-flight idempotency reservation limit reached",
             ));
         }
+        let principal_arc = self
+            .entries
+            .get_key_value(principal)
+            .map(|(k, _)| k)
+            .or_else(|| {
+                self.per_principal_order
+                    .get_key_value(principal)
+                    .map(|(k, _)| k)
+            })
+            .map_or_else(|| Arc::from(principal), Arc::clone);
+        let key_arc: Arc<str> = Arc::from(key);
         self.in_flight_global += 1;
         *self
             .in_flight_per_principal
-            .entry(Arc::clone(&principal))
+            .entry(Arc::clone(&principal_arc))
             .or_insert(0) += 1;
         self.entries
-            .entry(principal)
+            .entry(Arc::clone(&principal_arc))
             .or_default()
-            .insert(key, IdempotencyEntry::InFlight { canonical_request });
-        Ok(())
+            .insert(
+                Arc::clone(&key_arc),
+                IdempotencyEntry::InFlight { canonical_request },
+            );
+        Ok((principal_arc, key_arc))
     }
 
     fn dec_in_flight(&mut self, principal: &str) {
@@ -111,19 +125,14 @@ impl IdempotencyCache {
         key: Arc<str>,
         outcome: ActionOutcome,
     ) {
-        let canonical_request = {
-            let Some(map) = self.entries.get_mut(principal.as_ref()) else {
-                return;
-            };
-            match map.get(key.as_ref()) {
-                Some(IdempotencyEntry::Completed { .. }) | None => return,
-                Some(IdempotencyEntry::InFlight { .. }) => {}
-            }
-            match map.remove(key.as_ref()) {
-                Some(IdempotencyEntry::InFlight { canonical_request }) => canonical_request,
-                _ => return,
-            }
-        };
+        if !matches!(
+            self.entries
+                .get(principal.as_ref())
+                .and_then(|map| map.get(key.as_ref())),
+            Some(IdempotencyEntry::InFlight { .. })
+        ) {
+            return;
+        }
         self.dec_in_flight(principal.as_ref());
 
         if let Some(p_order) = self.per_principal_order.get_mut(principal.as_ref()) {
@@ -168,16 +177,21 @@ impl IdempotencyCache {
             .checked_add(1)
             .expect("IdempotencyCache seq overflow");
 
-        self.entries
-            .entry(Arc::clone(&principal))
-            .or_default()
-            .insert(
-                Arc::clone(&key),
-                IdempotencyEntry::Completed {
-                    canonical_request,
-                    outcome,
-                },
-            );
+        let Some(slot) = self
+            .entries
+            .get_mut(principal.as_ref())
+            .and_then(|map| map.get_mut(key.as_ref()))
+        else {
+            return;
+        };
+        let canonical_request = match slot {
+            IdempotencyEntry::InFlight { canonical_request } => std::mem::take(canonical_request),
+            IdempotencyEntry::Completed { .. } => return,
+        };
+        *slot = IdempotencyEntry::Completed {
+            canonical_request,
+            outcome,
+        };
         self.global_order
             .insert(seq, (Arc::clone(&principal), Arc::clone(&key)));
         self.per_principal_order

@@ -357,12 +357,11 @@ impl ActionExecutor {
             .effective_lease(&LeaseResource::TempProfile, now_ns);
         let target_profile =
             effective_temp_or_base(next_lease.as_ref(), &snap.desired.base_profile_id);
-        let needs_change = snap.desired.active_profile_id != target_profile;
-        drop(snap);
-
-        if !needs_change {
+        if snap.desired.active_profile_id == target_profile {
             return Ok(None);
         }
+        let target_profile = target_profile.to_owned();
+        drop(snap);
 
         if let Some(port) = self.hardware_port.as_ref() {
             let io_res = if let Some(temp_id) = lease_temp_profile_id(next_lease.as_ref()) {
@@ -585,16 +584,14 @@ impl ActionExecutor {
                         }
                     }
                     None => {
-                        let principal_arc: Arc<str> =
-                            Arc::from(env.auth.principal.quota_key.as_str());
-                        let key_arc: Arc<str> = Arc::from(idem_key);
-                        if let Err(err) = cache.reserve_in_flight(
-                            Arc::clone(&principal_arc),
-                            Arc::clone(&key_arc),
+                        let (principal_arc, key_arc) = match cache.reserve_in_flight(
+                            env.auth.principal.quota_key.as_str(),
+                            idem_key,
                             canonical,
                         ) {
-                            return ActionOutcome::Rejected(err);
-                        }
+                            Ok(pair) => pair,
+                            Err(err) => return ActionOutcome::Rejected(err),
+                        };
                         break Some(IdemGuard {
                             exec: self,
                             principal: principal_arc,

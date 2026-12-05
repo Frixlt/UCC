@@ -41,8 +41,24 @@ impl ActionExecutor {
             return ActionOutcome::Rejected(journal_recovery_blocked_error());
         }
         let pub_rev = snap.published_revision;
-        let cur_active_profile = snap.desired.active_profile_id.clone();
-        let cur_base_profile = snap.desired.base_profile_id.clone();
+        let needs_profile_ids = matches!(
+            env.request.payload,
+            ActionPayload::Core(
+                CoreCommand::SetTempProfile { .. }
+                    | CoreCommand::AcquireLease {
+                        resource: LeaseResource::TempProfile,
+                        ..
+                    }
+            )
+        );
+        let (cur_active_profile, cur_base_profile) = if needs_profile_ids {
+            (
+                snap.desired.active_profile_id.clone(),
+                snap.desired.base_profile_id.clone(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         let durability_unknown = snap.applied.durability_unknown;
         drop(snap);
 
@@ -202,7 +218,8 @@ impl ActionExecutor {
                     .lease_manager
                     .effective_lease(&LeaseResource::TempProfile, now_ns);
                 let fallback_base = base_to_preserve.as_deref().unwrap_or(&cur_base_profile);
-                let effective_id = effective_temp_or_base(effective.as_ref(), fallback_base);
+                let effective_id =
+                    effective_temp_or_base(effective.as_ref(), fallback_base).to_owned();
                 let profile_changed = effective_id != cur_active_profile;
 
                 if profile_changed {
@@ -324,9 +341,14 @@ impl ActionExecutor {
                                 .effective_lease(&LeaseResource::TempProfile, now_ns);
                             let fallback_base =
                                 base_to_preserve.as_deref().unwrap_or(&cur_base_profile);
-                            let effective_id =
+                            let effective_id_str =
                                 effective_temp_or_base(effective.as_ref(), fallback_base);
-                            let profile_changed = effective_id != cur_active_profile;
+                            let profile_changed = effective_id_str != cur_active_profile;
+                            let effective_id = if profile_changed {
+                                effective_id_str.to_owned()
+                            } else {
+                                String::new()
+                            };
                             if profile_changed {
                                 if let Some(port) = self.hardware_port.as_ref() {
                                     let io_res = if let Some(temp_id) =
@@ -493,11 +515,11 @@ pub(crate) fn lease_temp_profile_id(lease: Option<&ucc_contracts::LeaseHandle>) 
     })
 }
 
-pub(crate) fn effective_temp_or_base(
-    lease: Option<&ucc_contracts::LeaseHandle>,
-    base_profile_id: &str,
-) -> String {
-    lease_temp_profile_id(lease).map_or_else(|| base_profile_id.to_string(), ToString::to_string)
+pub(crate) fn effective_temp_or_base<'a>(
+    lease: Option<&'a ucc_contracts::LeaseHandle>,
+    base_profile_id: &'a str,
+) -> &'a str {
+    lease_temp_profile_id(lease).unwrap_or(base_profile_id)
 }
 
 pub(crate) fn effective_domain_health(

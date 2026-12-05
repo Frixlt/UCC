@@ -263,6 +263,21 @@ impl ProfileTxEngine {
             }
         }
 
+        // Re-check Superseded after Phase 1 baseline reads to avoid 2 unnecessary fsyncs.
+        if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
+            let snap = self.state_store.load();
+            return TxExecutionReport {
+                tx_id,
+                outcome: TxOutcome::RolledBack,
+                superseded: true,
+                durability_unknown: snap.applied.durability_unknown,
+                mode_reapply_pending: snap.applied.mode_reapply_pending,
+                entries: Vec::new(),
+                detail: "superseded during Phase 1 baseline capture (0 hardware writes)"
+                    .to_string(),
+            };
+        }
+
         // Phase 2: Durable intent logging (batched single fsync) BEFORE any hardware dispatch (ENOSPC fail-closed).
         if let Err(io_err) = self.journal.append_durable_batch(tx_id, &entries) {
             let snap = self.state_store.load();

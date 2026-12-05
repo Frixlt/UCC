@@ -355,12 +355,23 @@ impl DisplayDeviceController {
         }
     }
 
-    /// Updates observed lid state.
+    /// Updates observed lid state (lock-free no-op when unchanged).
     pub fn set_lid_closed(&self, closed: bool) -> u64 {
-        let (rev, _) = self.state_store.commit_transition(|st| {
+        let snap = self.state_store.load();
+        if snap.observed.lid_closed == closed {
+            return snap.published_revision;
+        }
+        drop(snap);
+        match self.state_store.try_commit_transition_result(None, |st| {
+            if st.observed.lid_closed == closed {
+                return Err(());
+            }
             st.observed.lid_closed = closed;
-        });
-        rev
+            Ok(())
+        }) {
+            Ok((rev, _, ())) => rev,
+            Err(_) => self.state_store.load().published_revision,
+        }
     }
 }
 
@@ -610,6 +621,9 @@ fn commit_arbiter_error<F>(
 ) where
     F: FnOnce(&mut crate::state::StateTransition<'_>),
 {
+    if health != HardwareHealth::Poisoned && committed_seq.load(Ordering::Acquire) > pre_seq {
+        return;
+    }
     let _ = state_store.try_commit_transition_result(None, |st| {
         if health != HardwareHealth::Poisoned && committed_seq.load(Ordering::Acquire) > pre_seq {
             return Err(());
@@ -632,6 +646,9 @@ fn commit_sequenced<F>(
 where
     F: FnOnce(&mut crate::state::StateTransition<'_>),
 {
+    if seq <= committed_seq.load(Ordering::Acquire) {
+        return state_store.load().published_revision;
+    }
     match state_store.try_commit_transition_result(None, |st| {
         if seq <= committed_seq.load(Ordering::Acquire) {
             return Err(());

@@ -3,7 +3,7 @@
 //! per-principal & global quotas + Core reserved slots, TTL expiry, and monotonic `SessionIdentity`
 //! revocation) (`M16.LEASES`, `ADR-11`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
@@ -96,9 +96,10 @@ struct LeaseState {
     leases: BTreeMap<u64, LeaseHandle>,
     /// Lease IDs granted true `Zone1Core` status (prevents spoofed `internal:*` from consuming core slots).
     core_lease_ids: BTreeSet<u64>,
-    /// Bounded highest revoked generation per `connection_id` preventing resurrection (`ADR-11`).
-    revoked_sessions: BTreeMap<Arc<str>, u64>,
-    revoked_order: VecDeque<Arc<str>>,
+    /// Bounded highest revoked generation per `connection_id` with LRU ticket (`ADR-11`).
+    revoked_sessions: BTreeMap<Arc<str>, (u64, u64)>,
+    revoked_order: BTreeMap<u64, Arc<str>>,
+    next_revoked_ticket: u64,
 }
 
 impl Default for LeaseState {
@@ -111,7 +112,8 @@ impl Default for LeaseState {
             leases: BTreeMap::new(),
             core_lease_ids: BTreeSet::new(),
             revoked_sessions: BTreeMap::new(),
-            revoked_order: VecDeque::new(),
+            revoked_order: BTreeMap::new(),
+            next_revoked_ticket: 1,
         }
     }
 }
@@ -213,7 +215,9 @@ impl LeaseManager {
 
         if req.scope == LeaseScope::SessionBound {
             if let Some(ref sess) = req.session {
-                if let Some(&revoked_gen) = st.revoked_sessions.get(sess.connection_id.as_str()) {
+                if let Some(&(revoked_gen, _)) =
+                    st.revoked_sessions.get(sess.connection_id.as_str())
+                {
                     if sess.generation <= revoked_gen {
                         return Err(LeaseError::SessionRevoked {
                             connection_id: sess.connection_id.clone(),
@@ -264,17 +268,21 @@ impl LeaseManager {
                     (h.resource == LeaseResource::PowerInhibit) == is_power_inhibit
                         && !st.core_lease_ids.contains(&h.lease_id)
                 };
-                let user_total = st.leases.values().filter(|h| same_pool(h)).count();
+                let mut user_total = 0usize;
+                let mut principal_count = 0usize;
+                for h in st.leases.values() {
+                    if same_pool(h) {
+                        user_total += 1;
+                        if h.principal == req.principal.quota_key {
+                            principal_count += 1;
+                        }
+                    }
+                }
                 if user_total >= self.quotas.max_total_leases {
                     return Err(LeaseError::GlobalQuotaExceeded {
                         max: self.quotas.max_total_leases,
                     });
                 }
-                let principal_count = st
-                    .leases
-                    .values()
-                    .filter(|h| h.principal == req.principal.quota_key && same_pool(h))
-                    .count();
                 if principal_count >= self.quotas.max_leases_per_principal {
                     return Err(LeaseError::PrincipalQuotaExceeded {
                         principal: req.principal.quota_key,
@@ -438,32 +446,41 @@ impl LeaseManager {
         if session.connection_id.is_empty() {
             return Vec::new();
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = st.revoked_sessions.get_mut(session.connection_id.as_str()) {
-            if session.generation > *entry {
-                *entry = session.generation;
-                if let Some(pos) = st
-                    .revoked_order
-                    .iter()
-                    .position(|id| id.as_ref() == session.connection_id.as_str())
-                {
-                    if let Some(moved) = st.revoked_order.remove(pos) {
-                        st.revoked_order.push_back(moved);
-                    }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *guard;
+        let bump_ticket = |next_ticket: &mut u64| {
+            let t = *next_ticket;
+            *next_ticket = next_ticket
+                .checked_add(1)
+                .expect("LeaseManager revoked_ticket overflow");
+            t
+        };
+        if let Some((revoked_gen, old_ticket)) =
+            st.revoked_sessions.get_mut(session.connection_id.as_str())
+        {
+            if session.generation > *revoked_gen {
+                *revoked_gen = session.generation;
+                let prev_ticket = *old_ticket;
+                let new_ticket = bump_ticket(&mut st.next_revoked_ticket);
+                *old_ticket = new_ticket;
+                if let Some(moved) = st.revoked_order.remove(&prev_ticket) {
+                    st.revoked_order.insert(new_ticket, moved);
                 }
             }
         } else {
             if st.revoked_sessions.len() >= MAX_REVOKED_SESSIONS {
-                if let Some(oldest) = st.revoked_order.pop_front() {
+                if let Some((_, oldest)) = st.revoked_order.pop_first() {
                     st.revoked_sessions.remove(&oldest);
                 }
             }
+            let ticket = bump_ticket(&mut st.next_revoked_ticket);
             let conn_id: Arc<str> = Arc::from(session.connection_id.as_str());
-            st.revoked_order.push_back(Arc::clone(&conn_id));
-            st.revoked_sessions.insert(conn_id, session.generation);
+            st.revoked_order.insert(ticket, Arc::clone(&conn_id));
+            st.revoked_sessions
+                .insert(conn_id, (session.generation, ticket));
         }
 
-        let removed = Self::extract_matching(&mut st, |h| {
+        let removed = Self::extract_matching(st, |h| {
             h.scope == LeaseScope::SessionBound
                 && h.priority != LeasePriority::Safety
                 && h.session.as_ref().is_some_and(|s| {
@@ -687,7 +704,9 @@ impl LeaseManager {
         let mut removed = Vec::with_capacity(to_remove.len());
         for id in to_remove {
             if let Some(h) = st.leases.remove(&id) {
-                st.core_lease_ids.remove(&id);
+                if !st.core_lease_ids.is_empty() {
+                    st.core_lease_ids.remove(&id);
+                }
                 removed.push(h);
             }
         }

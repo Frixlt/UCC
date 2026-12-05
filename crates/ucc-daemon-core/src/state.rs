@@ -374,10 +374,13 @@ pub struct ObservedState {
 impl ObservedState {
     /// Updates a domain's health entry without ever downgrading `HardwareHealth::Poisoned`.
     pub fn set_domain_health_preserving_poison(&mut self, domain: &str, health: HardwareHealth) {
-        if self.domain_health.get(domain) == Some(&HardwareHealth::Poisoned) {
-            return;
+        if let Some(slot) = self.domain_health.get_mut(domain) {
+            if *slot != HardwareHealth::Poisoned {
+                *slot = health;
+            }
+        } else {
+            self.domain_health.insert(domain.to_string(), health);
         }
-        self.domain_health.insert(domain.to_string(), health);
     }
 
     /// Re-latches any `HardwareHealth::Poisoned` domain from `prev` so no commit or
@@ -385,8 +388,12 @@ impl ObservedState {
     pub(crate) fn preserve_poison_against(&mut self, prev: &Self) {
         for (domain, health) in &prev.domain_health {
             if *health == HardwareHealth::Poisoned {
-                self.domain_health
-                    .insert(domain.clone(), HardwareHealth::Poisoned);
+                if let Some(slot) = self.domain_health.get_mut(domain.as_str()) {
+                    *slot = HardwareHealth::Poisoned;
+                } else {
+                    self.domain_health
+                        .insert(domain.clone(), HardwareHealth::Poisoned);
+                }
             }
         }
     }

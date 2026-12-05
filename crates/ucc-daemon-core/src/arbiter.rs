@@ -149,11 +149,13 @@ impl<T> TaskSlot<T> {
     }
 
     fn complete(&self, out: Result<T, ArbiterError>) {
-        let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(out);
+        {
+            let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(out);
+            }
         }
-        self.cvar.notify_all();
+        self.cvar.notify_one();
     }
 }
 
@@ -549,7 +551,7 @@ impl HardwareArbiter {
 
         let mut boxed_opt = Some(boxed);
         let (enqueue_res, aborted_to_drop, evicted_to_cancel) = {
-            let (lock, cvar) = &*exec.queue;
+            let (lock, _) = &*exec.queue;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             if q.stopped || self.fence.shutting_down.load(Ordering::Acquire) {
                 (
@@ -627,11 +629,13 @@ impl HardwareArbiter {
                         }
                         ArbiterPriority::P4Telemetry => q.p4.push_back(item),
                     }
-                    cvar.notify_one();
                     (Ok(()), aborted, evicted)
                 }
             }
         };
+        if enqueue_res.is_ok() {
+            exec.queue.1.notify_one();
+        }
         drop_tasks_safely(aborted_to_drop);
         if let Some((old, err)) = evicted_to_cancel {
             let _ = catch_unwind(AssertUnwindSafe(|| old.cancel(&self.fence, err)));

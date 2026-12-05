@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use ucc_contracts::{compute_tx_outcome, JournalEntry, TxOutcome};
+use ucc_contracts::{
+    compute_tx_outcome, JournalEntry, OpId, ResourceKey, ResourceValue, TxOutcome, WriteState,
+};
 
 /// Schema version embedded in every `TxJournal` JSONL record (`C05`).
 pub const TX_JOURNAL_SCHEMA_VERSION: u16 = 1;
@@ -115,12 +117,18 @@ fn sync_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct AppendScratch {
+    entry_buf: Vec<u8>,
+    batch_buf: Vec<u8>,
+}
+
 /// Durable append-only `TxJournal` with per-record checksum, safe torn-tail recovery, and ENOSPC
 /// simulation hook (`C05`).
 pub struct TxJournal {
     path: PathBuf,
     inject_enospc: AtomicBool,
-    lock: Mutex<()>,
+    lock: Mutex<AppendScratch>,
 }
 
 /// Result of replaying `TxJournal` on startup (`C05`).
@@ -139,7 +147,7 @@ impl TxJournal {
         Self {
             path: path.into(),
             inject_enospc: AtomicBool::new(false),
-            lock: Mutex::new(()),
+            lock: Mutex::new(AppendScratch::default()),
         }
     }
 
@@ -175,13 +183,16 @@ impl TxJournal {
                 "injected ENOSPC on TxJournal::append_durable",
             ));
         }
-        let mut entry_buf = Vec::with_capacity(256);
-        let mut batch_buf = Vec::with_capacity(entries.len().saturating_mul(320));
+        let mut scratch = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let AppendScratch {
+            entry_buf,
+            batch_buf,
+        } = &mut *scratch;
+        entry_buf.clear();
+        batch_buf.clear();
         for entry in entries {
-            encode_record_line(tx_id, entry, &mut entry_buf, &mut batch_buf)?;
+            encode_record_line(tx_id, entry, entry_buf, batch_buf)?;
         }
-
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut opts = OpenOptions::new();
         opts.create(true).write(true).append(true);
         #[cfg(unix)]
@@ -209,8 +220,8 @@ impl TxJournal {
             ));
         }
 
-        if let Err(err) = file
-            .write_all(&batch_buf)
+        let write_res = file
+            .write_all(batch_buf)
             .and_then(|()| file.sync_all())
             .and_then(|()| {
                 if prev_len == 0 {
@@ -218,8 +229,14 @@ impl TxJournal {
                 } else {
                     Ok(())
                 }
-            })
-        {
+            });
+        if entry_buf.capacity() > 64 * 1024 {
+            entry_buf.shrink_to(64 * 1024);
+        }
+        if batch_buf.capacity() > 64 * 1024 {
+            batch_buf.shrink_to(64 * 1024);
+        }
+        if let Err(err) = write_res {
             let _ = file.set_len(prev_len);
             let _ = file.sync_all();
             return Err(err);
@@ -362,15 +379,15 @@ impl TxJournal {
             file.sync_all()?;
         }
 
-        // Collapse latest WriteState per (tx_id, op_id) by reference, then scan once in tx_id order.
-        let mut latest: BTreeMap<(u64, u64), &JournalEntry> = BTreeMap::new();
+        // Collapse latest WriteState per (tx_id, op_id) without cloning JournalEntry payloads.
+        let mut latest: BTreeMap<(u64, u64), WriteState> = BTreeMap::new();
         for (tx_id, entry) in &valid_entries {
-            latest.insert((*tx_id, entry.op_id.0), entry);
+            latest.insert((*tx_id, entry.op_id.0), entry.state);
         }
         let mut unresolved_tx_ids = Vec::new();
         let mut cur_tx: Option<u64> = None;
         let mut scratch: Vec<JournalEntry> = Vec::new();
-        for ((tx_id, _), entry) in latest {
+        for ((tx_id, op_id), state) in latest {
             if cur_tx != Some(tx_id) {
                 if let Some(prev_tx) = cur_tx {
                     let outcome = compute_tx_outcome(&scratch);
@@ -381,7 +398,14 @@ impl TxJournal {
                 }
                 cur_tx = Some(tx_id);
             }
-            scratch.push(entry.clone());
+            scratch.push(JournalEntry {
+                op_id: OpId(op_id),
+                resource: ResourceKey(String::new()),
+                expected_resource_rev: 0,
+                baseline_value: ResourceValue::Bool(false),
+                target_value: ResourceValue::Bool(false),
+                state,
+            });
         }
         if let Some(prev_tx) = cur_tx {
             let outcome = compute_tx_outcome(&scratch);
