@@ -2114,7 +2114,7 @@ async fn main() {
                 if let Ok(args) = sig.args() {
                     let policy_raw = args.json;
                     let mut source_changed = false;
-                    if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+                    if let Some(policy_val) = parse_non_empty_json_object(&policy_raw) {
                         policy_dirty = false;
                         state.policy_mode = Some(parse_policy_mode_value(&policy_val));
                         if power_alert.on_policy_value(&policy_val) {
@@ -2376,9 +2376,13 @@ async fn main() {
                     continue;
                 };
                 if let Ok(args) = sig.args() {
-                    if let Some(cfg) = LightbarNotifyConfig::from_json(&args.json) {
-                        state.lightbar_notify = Some(cfg);
-                        lightbar_dirty = false;
+                    if parse_non_empty_json_object(&args.json).is_some() {
+                        if let Some(cfg) = LightbarNotifyConfig::from_json(&args.json) {
+                            state.lightbar_notify = Some(cfg);
+                            lightbar_dirty = false;
+                        } else {
+                            lightbar_dirty = true;
+                        }
                     } else {
                         state.lightbar_notify = None;
                         lightbar_dirty = true;

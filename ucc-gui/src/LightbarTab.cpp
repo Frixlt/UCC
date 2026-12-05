@@ -184,7 +184,7 @@ void LightbarTab::reload() {
         mode.animation->setCurrentIndex(qMax(0,mode.animation->findText(source[QStringLiteral("mode")].toString())));
         const auto rgb=source[QStringLiteral("color_mode")].toArray();
         if(rgb.size()==3) {
-          mode.rgb=QColor(rgb[0].toInt(),rgb[1].toInt(),rgb[2].toInt());
+          mode.rgb=QColor(qBound(0,rgb[0].toInt(),255),qBound(0,rgb[1].toInt(),255),qBound(0,rgb[2].toInt(),255));
           const int preset=mode.color->findData(mode.rgb.name());
           mode.color->setCurrentIndex(preset<0 ? mode.color->findData(QStringLiteral("custom")) : preset);
         } else {

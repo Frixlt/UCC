@@ -665,17 +665,24 @@ impl LiveUccdBackend {
         let exe_deleted = is_host_root
             && std::fs::read_link("/proc/self/exe")
                 .ok()
-                .and_then(|p| p.to_str().map(|s| s.ends_with(" (deleted)")))
-                .unwrap_or(false);
-        let pending_restart = exe_deleted
-            || installed_uccd_version
-                .as_deref()
-                .is_some_and(|inst| inst != running_uccd_version);
+                .is_some_and(|p| p.to_string_lossy().ends_with(" (deleted)"));
+        let version_mismatch = installed_uccd_version
+            .as_deref()
+            .is_some_and(|inst| inst != running_uccd_version);
+        let pending_restart = exe_deleted || version_mismatch;
         if pending_restart {
-            let inst_label = installed_uccd_version.as_deref().unwrap_or("newer");
-            issues.push(format!(
-                "Запущена устаревшая версия uccd ({running_uccd_version}, установлена {inst_label}). Перезапустите uccd.service."
-            ));
+            if let Some(inst_ver) = installed_uccd_version
+                .as_deref()
+                .filter(|_| version_mismatch)
+            {
+                issues.push(format!(
+                    "Запущена устаревшая версия uccd ({running_uccd_version}, установлена {inst_ver}). Перезапустите uccd.service."
+                ));
+            } else {
+                issues.push(format!(
+                    "Исполняемый файл uccd ({running_uccd_version}) был обновлён на диске. Перезапустите uccd.service."
+                ));
+            }
         }
 
         let loaded_driver_srcversion = if is_uwcc {

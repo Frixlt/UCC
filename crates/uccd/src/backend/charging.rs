@@ -1725,7 +1725,7 @@ impl LiveUccdBackend {
                 "daemon is shutting down or hardware operations are fenced",
             ));
         };
-        if start > 100 || !(1..=100).contains(&end) || start >= end {
+        if !(1..=100).contains(&end) || start >= end {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::ValidationError,
                 format!("invalid charge threshold pair start={start}, end={end}"),

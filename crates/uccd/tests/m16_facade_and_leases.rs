@@ -252,7 +252,7 @@ fn m16_named_pipe_eof_auto_revokes_session_bound_lease_end_to_end() {
             resource: LeaseResource::TempProfile,
             scope: LeaseScope::SessionBound,
             ttl_ms: None,
-            payload: json!({ "profile_id": "gaming" }),
+            payload: json!({ "profile_id": ucc_config::PROFILE_ID_HIGH_PERFORMANCE }),
         }),
         lease: None,
     };
@@ -896,8 +896,10 @@ fn issue_56_55_52_58_65_50_production_regressions() {
     use ucc_hardware::{MockPlatformBackend, PlatformBackendKind};
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut uwcc_caps = PlatformCapabilities::default();
-    uwcc_caps.backend = PlatformBackendKind::Uwcc;
+    let mut uwcc_caps = PlatformCapabilities {
+        backend: PlatformBackendKind::Uwcc,
+        ..Default::default()
+    };
     uwcc_caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
     uwcc_caps.device.fan_control = true;
     uwcc_caps.device.tdp_control = true;
@@ -1134,4 +1136,73 @@ fn issue_64_startup_suspend_and_emergency_handoff_disable_pwup_without_duplicate
         emerg_pwup_offs, 1,
         "emergency_ec_handoff during Starting must execute PWUP off once"
     );
+}
+
+#[test]
+fn issue_65_same_edid_different_live_gpu_modes_and_issue_58_reverse_merge() {
+    use ucc_hardware::{MockPlatformBackend, PlatformBackendKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut caps = PlatformCapabilities {
+        backend: PlatformBackendKind::Uwcc,
+        ..Default::default()
+    };
+    caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    let mock = Arc::new(MockPlatformBackend::new(caps));
+    let sysfs = Arc::new(MockSysfs::new());
+
+    let drm_edp = tmp.path().join("sys/class/drm/card1-eDP-2");
+    sysfs.set_file(drm_edp.join("status"), "connected\n");
+    sysfs.set_file(drm_edp.join("enabled"), "enabled\n");
+    sysfs.set_file(drm_edp.join("modes"), "2560x1600\n");
+
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::clone(&sysfs),
+        Arc::new(MockClock::new()),
+    );
+    backend.facade().mark_running(false);
+
+    // MSHybrid live compositor exposes 240/60 (filtering out 300 Hz).
+    sysfs.set_file(
+        tmp.path().join("run/ucc/compositor_modes.json"),
+        r#"[{"name":"eDP-2","width":2560,"height":1600,"refreshRate":240.00,"availableModes":["2560x1600@240.00Hz","2560x1600@60.00Hz"]}]"#,
+    );
+    let mshybrid: serde_json::Value =
+        serde_json::from_str(&backend.get_display_modes_json()).unwrap();
+    assert_eq!(mshybrid["modeSource"], "compositor");
+    assert_eq!(
+        mshybrid["displayModes"][0]["refreshRates"],
+        serde_json::json!([240, 60])
+    );
+    assert_eq!(
+        mshybrid["activeMode"]["refreshRates"],
+        serde_json::json!([240])
+    );
+
+    // After switching to dGPU-only mode, live compositor exposes 300/240/60 with 300 Hz active.
+    sysfs.set_file(
+        tmp.path().join("run/ucc/compositor_modes.json"),
+        r#"[{"name":"eDP-2","width":2560,"height":1600,"refreshRate":300.00,"availableModes":["2560x1600@300.00Hz","2560x1600@240.00Hz","2560x1600@60.00Hz"]}]"#,
+    );
+    let dgpu: serde_json::Value = serde_json::from_str(&backend.get_display_modes_json()).unwrap();
+    assert_eq!(dgpu["modeSource"], "compositor");
+    assert_eq!(
+        dgpu["displayModes"][0]["refreshRates"],
+        serde_json::json!([300, 240, 60])
+    );
+    assert_eq!(dgpu["activeMode"]["refreshRates"], serde_json::json!([300]));
+
+    // #58 reverse direction: logo-only save followed by front-only save preserves lid_logo.
+    assert!(backend.set_lightbar_settings_json(
+        r#"{"lid_logo":{"enabled":true,"brightness":75,"color":[1,2,3]}}"#
+    ));
+    assert!(backend.set_lightbar_settings_json(r#"{"managed":true,"silent_mode":true}"#));
+    let lb: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_settings_json()).unwrap();
+    assert_eq!(lb["managed"], true);
+    assert_eq!(lb["silent_mode"], true);
+    assert_eq!(lb["lid_logo"]["enabled"], true);
+    assert_eq!(lb["lid_logo"]["brightness"], 75);
 }

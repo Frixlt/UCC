@@ -438,7 +438,7 @@ impl LiveUccdBackend {
         };
         entries.sort();
 
-        let mut candidates: Vec<(bool, String, PathBuf)> = Vec::new();
+        let mut candidates: Vec<(bool, bool, String, PathBuf)> = Vec::new();
         for entry in entries {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -452,11 +452,20 @@ impl LiveUccdBackend {
             let is_internal = conn_name.starts_with("eDP")
                 || conn_name.starts_with("LVDS")
                 || conn_name.starts_with("DSI");
-            candidates.push((!is_internal, conn_name.to_string(), entry));
+            let is_disabled = self
+                .sysfs
+                .read(&entry.join("enabled"))
+                .ok()
+                .is_some_and(|e| e.trim().eq_ignore_ascii_case("disabled"));
+            candidates.push((!is_internal, is_disabled, conn_name.to_string(), entry));
         }
-        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
 
-        for (_, display_name, entry) in candidates {
+        for (_, _, display_name, entry) in candidates {
             let Ok(status) = self.sysfs.read(&entry.join("status")) else {
                 continue;
             };

@@ -444,17 +444,17 @@ impl BoundedWorkerPool {
         shutdown: &AtomicBool,
     ) -> Option<WorkerPermit<'_>> {
         const SHUTDOWN_SLICE: Duration = Duration::from_millis(25);
-        let deadline = clock.now() + timeout;
+        let deadline = clock.now().checked_add(timeout);
         let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
         while *avail == 0 {
             if shutdown.load(Ordering::SeqCst) {
                 return None;
             }
             let now = clock.now();
-            if now >= deadline {
+            if deadline.is_some_and(|dl| now >= dl) {
                 return None;
             }
-            let remaining = deadline.saturating_duration_since(now);
+            let remaining = deadline.map_or(timeout, |dl| dl.saturating_duration_since(now));
             let wait_for = remaining.min(SHUTDOWN_SLICE);
             let (guard, _) = self
                 .cvar

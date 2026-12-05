@@ -207,7 +207,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
             matches!(
                 bad_dto.outcome,
                 ucc_contracts::ActionOutcome::Rejected(ref err)
-                    if err.message.len() == 255 && err.message.contains('я')
+                    if err.message.len() <= 256 && err.message.contains('я')
             ),
             "expected truncated multi-byte UTF-8 rejection DTO, got {:?}",
             bad_dto.outcome

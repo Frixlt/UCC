@@ -241,11 +241,13 @@ export class UccdClient {
     async getCpuFrequency() { return await this._call('GetCpuFrequencyMHz') ?? -1; }
 
     async getGpuFrequency() {
-        const parsed = await this._readJsonObject('GetDGpuInfoValuesJSON');
-        if (!parsed) return -1;
-        for (const key of ['coreFrequency', 'coreFreq']) {
-            const v = parsed[key];
-            if (typeof v === 'number' && v >= 0) return v;
+        for (const method of ['GetDGpuInfoValuesJSON', 'GetIGpuInfoValuesJSON']) {
+            const parsed = await this._readJsonObject(method);
+            if (!parsed) continue;
+            for (const key of ['coreFrequency', 'coreFreq']) {
+                const v = parsed[key];
+                if (typeof v === 'number' && v >= 0) return v;
+            }
         }
         return -1;
     }
@@ -262,18 +264,19 @@ export class UccdClient {
         };
 
         let gpuTemp = readNum(dgpu, 'temp');
-        const gpuFreq = readNum(dgpu, 'coreFrequency', 'coreFreq') ?? -1;
+        let gpuFreq = readNum(dgpu, 'coreFrequency', 'coreFreq');
         let gpuPower = readNum(dgpu, 'powerDraw');
 
-        if (gpuTemp === null || gpuPower === null) {
+        if (gpuTemp === null || gpuFreq === null || gpuPower === null) {
             const igpu = await this._readJsonObject('GetIGpuInfoValuesJSON');
             if (gpuTemp === null) gpuTemp = readNum(igpu, 'temp');
+            if (gpuFreq === null) gpuFreq = readNum(igpu, 'coreFrequency', 'coreFreq');
             if (gpuPower === null) gpuPower = readNum(igpu, 'powerDraw');
         }
 
         return {
             gpuTemp: gpuTemp ?? -1,
-            gpuFreq,
+            gpuFreq: gpuFreq ?? -1,
             gpuPower: gpuPower ?? -1,
         };
     }

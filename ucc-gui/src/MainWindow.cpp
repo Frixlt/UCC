@@ -2449,7 +2449,7 @@ void MainWindow::updateConnectionStatusLabel()
 
 void MainWindow::onPrepareForSleep( bool goingToSleep )
 {
-  if ( goingToSleep )
+  if ( goingToSleep || m_closing )
     return;
   m_resumingFromSleep = true;
   if ( m_resumeGraceTimer )
@@ -2466,7 +2466,7 @@ void MainWindow::onPrepareForSleep( bool goingToSleep )
   {
     updateConnectionStatusLabel();
   }
-  if ( m_profileManager )
+  if ( connected && m_profileManager )
     m_profileManager->refresh();
 }
 

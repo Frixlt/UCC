@@ -1494,20 +1494,20 @@ impl LiveUccdBackend {
     /// Records the current Unix timestamp (ms) of a daemon-initiated EC `set_win_lock` write
     /// so `uccd-worker-wmi` can suppress EC echo events for 400ms.
     pub(super) fn record_daemon_win_lock_write(&self) {
-        let now_ms = u64::try_from(unix_ms()).unwrap_or(0);
+        let now_ms = (self.clock.awake_now() / 1_000_000).max(1);
         self.last_daemon_win_lock_ms.store(now_ms, Ordering::SeqCst);
     }
 
-    /// Returns true if a daemon-initiated EC `set_win_lock` write occurred within `window_ms` ms.
+    /// Returns true if a daemon-initiated EC `set_win_lock` write occurred within `window_ms` ms
+    /// on the monotonic awake clock (`W-R1 P2-13`, `W-R4 P2-14`).
     pub fn is_recent_daemon_win_lock(&self, window_ms: u64) -> bool {
         let last = self.last_daemon_win_lock_ms.load(Ordering::SeqCst);
         if last == 0 {
             return false;
         }
-        let now_ms = u64::try_from(unix_ms()).unwrap_or(0);
+        let now_ms = (self.clock.awake_now() / 1_000_000).max(1);
         now_ms.saturating_sub(last) < window_ms
     }
-
     /// Executes a remapped WMI hotkey action off the 50ms WMI polling thread.
     pub fn handle_wmi_hotkey_action(
         &self,

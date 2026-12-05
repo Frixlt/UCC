@@ -212,17 +212,20 @@ pub fn read_durable_revocation_floor(
             path.display()
         ))
     })?;
-    let floor = val
-        .get(REVOCATION_FLOOR_KEY)
-        .or_else(|| val.get("durable_revocation_floor"))
-        .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(format!(
-                "'{}' missing integer '{}' field",
-                path.display(),
-                REVOCATION_FLOOR_KEY
-            ))
-        })?;
+    let f1 = val.get(REVOCATION_FLOOR_KEY).and_then(Value::as_u64);
+    let f2 = val.get("durable_revocation_floor").and_then(Value::as_u64);
+    let floor = match (f1, f2) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+    .ok_or_else(|| {
+        ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(format!(
+            "'{}' missing integer '{}' field",
+            path.display(),
+            REVOCATION_FLOOR_KEY
+        ))
+    })?;
     Ok(Some(floor))
 }
 
@@ -306,10 +309,6 @@ pub fn upgrade_settings_v1_0_to_v1_2(
     ))
 }
 
-/// Explicitly downgrades a [`UccSettings`] document from `v1.2` back to `v1.0`.
-///
-/// Enforces [`MigrationGuardState::validate_downgrade`] so downgrade is refused whenever a torn
-/// transaction journal exists or the durable revocation floor would roll back.
 /// Validates the optional `v12MigrationMeta` object and its `originalSchemaVersion` field.
 pub fn validate_v1_2_migration_meta(meta: &Value) -> Result<(), ConfigMigrationError> {
     let obj = meta.as_object().ok_or_else(|| {
@@ -335,6 +334,10 @@ pub fn validate_v1_2_migration_meta(meta: &Value) -> Result<(), ConfigMigrationE
     Ok(())
 }
 
+/// Explicitly downgrades a [`UccSettings`] document from `v1.2` back to `v1.0`.
+///
+/// Enforces [`MigrationGuardState::validate_downgrade`] so downgrade is refused whenever a torn
+/// transaction journal exists or the durable revocation floor would roll back.
 pub fn downgrade_settings_v1_2_to_v1_0(
     settings: &UccSettings,
     guard: &MigrationGuardState,
@@ -357,8 +360,26 @@ pub fn downgrade_settings_v1_2_to_v1_0(
             .and_then(|m| m.get("originalSchemaVersion"))
             .filter(|v| !v.is_null())
             .cloned();
+        let preserved_meta_floor = downgraded
+            .extra
+            .get(CONFIG_V1_2_META_KEY)
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(REVOCATION_FLOOR_KEY))
+            .and_then(Value::as_u64);
         let had_v1_2_fields = downgraded.extra.remove(CONFIG_SCHEMA_VERSION_KEY).is_some()
             | downgraded.extra.remove(CONFIG_V1_2_META_KEY).is_some();
+        if let Some(meta_floor) = preserved_meta_floor {
+            let cur_floor = downgraded
+                .extra
+                .get(REVOCATION_FLOOR_KEY)
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if meta_floor > cur_floor {
+                downgraded
+                    .extra
+                    .insert(REVOCATION_FLOOR_KEY.to_string(), Value::from(meta_floor));
+            }
+        }
         if let Some(orig) = original_schema {
             downgraded
                 .extra

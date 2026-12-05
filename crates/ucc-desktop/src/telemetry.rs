@@ -420,9 +420,12 @@ impl SessionReader {
 
         let mut processes = Vec::new();
         let mut truncated = false;
+        let mut processes_sampled = include_processes;
         if include_processes && (any_active || any_unknown) {
             let euid = unsafe { nix::libc::geteuid() };
-            if euid != 0 {
+            if euid == 0 {
+                processes_sampled = false;
+            } else {
                 if let Ok(entries) = fs::read_dir(&self.paths.proc) {
                     let mut pids: Vec<i64> = entries
                         .flatten()
@@ -478,7 +481,7 @@ impl SessionReader {
             gpu_cards,
             gpu_state,
             processes,
-            processes_sampled: include_processes,
+            processes_sampled,
             truncated,
             timestamp_ms,
         }

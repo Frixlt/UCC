@@ -2200,12 +2200,23 @@ impl LiveUccdBackend {
                         profile_id,
                     } => self.set_state_map(state_key, profile_id),
                     CoreCommand::SetBatchStateMap { entries } => {
-                        let map: serde_json::Map<String, serde_json::Value> = entries
-                            .iter()
-                            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                            .collect();
-                        let json_str = serde_json::Value::Object(map).to_string();
-                        self.set_batch_state_map(&json_str)
+                        let mut map = serde_json::Map::with_capacity(entries.len());
+                        let mut dup = false;
+                        for (k, v) in entries {
+                            if map
+                                .insert(k.clone(), serde_json::Value::String(v.clone()))
+                                .is_some()
+                            {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if dup {
+                            false
+                        } else {
+                            let json_str = serde_json::Value::Object(map).to_string();
+                            self.set_batch_state_map(&json_str)
+                        }
                     }
                     CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
                         self.apply_fan_profiles(fan_profiles_json)

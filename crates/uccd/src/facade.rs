@@ -594,7 +594,7 @@ impl UccdFacade {
                 };
             }
         }
-        self.executor.execute(env)
+        self.executor.execute_before(env, deadline_awake_ns)
     }
 
     /// Expires due leases, recomputes the effective `TempProfile` target (next eligible lease or

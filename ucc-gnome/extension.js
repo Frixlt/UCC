@@ -711,7 +711,7 @@ class UccIndicator extends PanelMenu.Button {
         });
         // Use GNOME Shell's own ornament-dot icons for a native look
         const dot = new St.Icon({
-            icon_name: isActive ? 'ornament-dot-checked-symbolic' : 'ornament-dot-unchecked-symbolic',
+            icon_name: isActive ? 'radio-checked-symbolic' : 'radio-symbolic',
             style_class: 'ucc-chooser-dot',
             icon_size: 16,
             y_align: Clutter.ActorAlign.CENTER,
@@ -724,7 +724,9 @@ class UccIndicator extends PanelMenu.Button {
         });
         row.add_child(dot);
         row.add_child(label);
-        row.connect('button-press-event', () => {
+        row.connect('button-press-event', (_actor, event) => {
+            if (event && typeof event.get_button === 'function' && event.get_button() !== Clutter.BUTTON_PRIMARY)
+                return Clutter.EVENT_PROPAGATE;
             onActivate();
             return Clutter.EVENT_STOP;
         });
@@ -1475,7 +1477,7 @@ class UccIndicator extends PanelMenu.Button {
 export default class UccExtension extends Extension {
     enable() {
         this._indicator = new UccIndicator();
-        Main.panel.addToStatusArea('ucc-indicator', this._indicator);
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
     }
 
     disable() {

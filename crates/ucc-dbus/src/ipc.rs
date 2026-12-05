@@ -1350,7 +1350,14 @@ fn dispatch_inner(
 
             let parsed = match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
                 Ok(parsed) => parsed,
-                Err(err) => {
+                Err(mut err) => {
+                    if err.message.len() > 256 {
+                        let mut cut = 256;
+                        while cut > 0 && !err.message.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        err.message.truncate(cut);
+                    }
                     let dto = ucc_contracts::ExecuteActionResponseDto {
                         contract_version: ucc_contracts::CONTRACT_VERSION,
                         correlation_id: 0,
