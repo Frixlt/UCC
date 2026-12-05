@@ -133,10 +133,10 @@ impl ActionExecutor {
         let now_ns = self.clock.awake_now().as_nanos();
         let mut active_changed = false;
         let (rev, _) = self.state_store.commit_transition(|st| {
-            let has_temp_lease = self
+            let effective_temp = self
                 .lease_manager
-                .effective_lease(&LeaseResource::TempProfile, now_ns)
-                .is_some();
+                .effective_lease(&LeaseResource::TempProfile, now_ns);
+            let has_temp_lease = lease_temp_profile_id(effective_temp.as_ref()).is_some();
             st.desired.base_profile_id = base_id.clone();
             if !has_temp_lease && st.desired.active_profile_id != base_id {
                 st.desired.active_profile_id = base_id.clone();

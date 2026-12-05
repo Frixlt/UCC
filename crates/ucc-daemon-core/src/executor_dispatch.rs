@@ -236,10 +236,10 @@ impl ActionExecutor {
                         st.desired.active_profile_id = effective_id.clone();
                         st.desired.revisions.profile_gen =
                             st.desired.revisions.profile_gen.saturating_add(1);
+                        *st.transition_status = TransitionStatus::Converged;
                     }
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                    *st.transition_status = TransitionStatus::Converged;
                 });
                 if profile_changed {
                     self.publish_profile_applied(effective_id.clone(), rev);
@@ -360,11 +360,11 @@ impl ActionExecutor {
                                     st.desired.active_profile_id = effective_id.clone();
                                     st.desired.revisions.profile_gen =
                                         st.desired.revisions.profile_gen.saturating_add(1);
+                                    *st.transition_status = TransitionStatus::Converged;
                                 }
                                 st.applied.committed_gen =
                                     st.applied.committed_gen.saturating_add(1);
                                 st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                                *st.transition_status = TransitionStatus::Converged;
                             });
                             if profile_changed {
                                 self.publish_profile_applied(effective_id, rev);
