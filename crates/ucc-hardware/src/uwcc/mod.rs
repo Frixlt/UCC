@@ -2020,11 +2020,11 @@ impl PlatformBackend for UwccBackend {
                 "CPU TCC offset must be 0..=40 C",
             ));
         }
-        let raw = if offset_c == 0 {
-            0x00
-        } else {
-            uwcc_ec_reg::TCC_OFFSET_ENABLE_BIT | offset_c
-        };
+        // Always set BIT(7) (`TCC_OFFSET_ENABLE_BIT`) for all 0..=40 °C offsets (including 0 °C =
+        // 105 °C TjMax -> 0x80). Writing 0x00 disables software override and falls back to the EC
+        // factory baseline (e.g. 0x07D9 = 25 -> 80 °C on Uniwill 0x1A); 0x00 is reserved strictly
+        // for teardown on exit (`UwccBackend::drop`).
+        let raw = uwcc_ec_reg::TCC_OFFSET_ENABLE_BIT | offset_c;
         self.ensure_deadman_claimed()?;
         let res = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw);
         if let Err(ref err) = res {

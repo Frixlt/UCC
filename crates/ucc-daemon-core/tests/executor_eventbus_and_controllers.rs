@@ -14,9 +14,9 @@ use ucc_contracts::{
 };
 use ucc_core::clock::{DeterministicClock, MockDeterministicClock};
 use ucc_daemon_core::{
-    ActionExecutor, ArbiterLimits, CapabilityRegistry, CoolingController, CpuDomainController,
-    DisplayDeviceController, EdgeEmitError, EventBus, HardwareArbiter, LeaseManager,
-    LightingController, PowerThermalController, SafetyLatchSnapshot, StateStore,
+    ActionExecutor, ActionHardwarePort, ArbiterLimits, CapabilityRegistry, CoolingController,
+    CpuDomainController, DisplayDeviceController, EdgeEmitError, EventBus, HardwareArbiter,
+    LeaseManager, LightingController, PowerThermalController, SafetyLatchSnapshot, StateStore,
     TelemetrySampleInput, TelemetryStore, ThermalSafetyState, MAX_IDEMPOTENCY_PER_PRINCIPAL,
     SENSOR_WATCHDOG_TIMEOUT_NS,
 };
@@ -179,7 +179,19 @@ fn action_executor_ingress_fifo_idempotency_read_only_cas_and_event_bus() {
         1_700_000_000_000_000_000,
     ));
 
-    let executor = ActionExecutor::new(
+    struct TestOkHardwarePort;
+    impl ActionHardwarePort for TestOkHardwarePort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ucc_contracts::ActionError> {
+            Ok(())
+        }
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ucc_contracts::ActionError> {
+            Ok(())
+        }
+        fn clear_temp_profile(&self) -> Result<(), ucc_contracts::ActionError> {
+            Ok(())
+        }
+    }
+    let executor = ActionExecutor::with_hardware_port(
         Arc::clone(&store),
         Arc::clone(&leases),
         Arc::clone(&arbiter),
@@ -187,6 +199,7 @@ fn action_executor_ingress_fifo_idempotency_read_only_cas_and_event_bus() {
         Arc::clone(&events),
         Arc::clone(&clock) as Arc<dyn DeterministicClock>,
         false,
+        Arc::new(TestOkHardwarePort),
     );
 
     let session = SessionIdentity::new(":1.99", 1, "uid:1000");

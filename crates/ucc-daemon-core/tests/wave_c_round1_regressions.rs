@@ -17,7 +17,9 @@ use ucc_daemon_core::arbiter::{ArbiterLimits, ArbiterPriority, HardwareArbiter, 
 use ucc_daemon_core::controllers::{
     CapabilityRegistry, CoolingController, TelemetrySampleInput, TelemetryStore,
 };
-use ucc_daemon_core::executor::{ActionExecutor, EventBus, SafetyLatchSnapshot};
+use ucc_daemon_core::executor::{
+    ActionExecutor, ActionHardwarePort, EventBus, SafetyLatchSnapshot,
+};
 use ucc_daemon_core::journal::TxJournal;
 use ucc_daemon_core::lease::{LeaseError, LeaseManager, LeaseQuotas};
 use ucc_daemon_core::lifecycle::{LifecycleCoordinator, P0SafetyHardwarePort};
@@ -446,7 +448,20 @@ fn telemetry_arm_watchdog_after_resume_stale_p4_and_executor_redaction_and_gates
         1_000,
         1_700_000_000_000_000_000,
     ));
-    let exec = ActionExecutor::new(
+
+    struct TestOkHardwarePort;
+    impl ActionHardwarePort for TestOkHardwarePort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ucc_contracts::ActionError> {
+            Ok(())
+        }
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ucc_contracts::ActionError> {
+            Ok(())
+        }
+        fn clear_temp_profile(&self) -> Result<(), ucc_contracts::ActionError> {
+            Ok(())
+        }
+    }
+    let exec = ActionExecutor::with_hardware_port(
         Arc::clone(&ss),
         Arc::clone(&lm),
         Arc::clone(&arb),
@@ -454,6 +469,7 @@ fn telemetry_arm_watchdog_after_resume_stale_p4_and_executor_redaction_and_gates
         eb,
         clock,
         false,
+        Arc::new(TestOkHardwarePort),
     );
 
     let alice = CallerPrincipal::unix_uid(1000, Some(":1.1".to_string()));

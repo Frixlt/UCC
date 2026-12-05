@@ -19,6 +19,7 @@ use ucc_core::clock::DeterministicClock;
 use crate::arbiter::{HardwareArbiter, HardwareDomain};
 use crate::controllers::CapabilityRegistry;
 use crate::lease::{LeaseError, LeaseManager};
+pub use crate::ports::{ActionHardwarePort, UnboundHardwarePort};
 use crate::state::{HardwareHealth, Observation, StateStore, TransitionStatus};
 
 /// Bounded per-principal idempotency cache limit (`M16 §4.3`).
@@ -184,6 +185,7 @@ pub struct ActionExecutor {
     event_bus: Arc<EventBus>,
     clock: Arc<dyn DeterministicClock>,
     read_only_preview: AtomicBool,
+    hardware_port: Option<Arc<dyn ActionHardwarePort>>,
     idempotency: Mutex<IdempotencyCache>,
     idempotency_cv: Condvar,
 }
@@ -208,6 +210,35 @@ impl ActionExecutor {
             event_bus,
             clock,
             read_only_preview: AtomicBool::new(read_only_preview),
+            hardware_port: None,
+            idempotency: Mutex::new(IdempotencyCache::default()),
+            idempotency_cv: Condvar::new(),
+        }
+    }
+
+    /// Creates an `ActionExecutor` bound to a production or recording [`ActionHardwarePort`]
+    /// (`M16.PORTS`, issues #34 and #35).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_hardware_port(
+        state_store: Arc<StateStore>,
+        lease_manager: Arc<LeaseManager>,
+        arbiter: Arc<HardwareArbiter>,
+        capabilities: Arc<CapabilityRegistry>,
+        event_bus: Arc<EventBus>,
+        clock: Arc<dyn DeterministicClock>,
+        read_only_preview: bool,
+        hardware_port: Arc<dyn ActionHardwarePort>,
+    ) -> Self {
+        Self {
+            state_store,
+            lease_manager,
+            arbiter,
+            capabilities,
+            event_bus,
+            clock,
+            read_only_preview: AtomicBool::new(read_only_preview),
+            hardware_port: Some(hardware_port),
             idempotency: Mutex::new(IdempotencyCache::default()),
             idempotency_cv: Condvar::new(),
         }
@@ -477,12 +508,16 @@ impl ActionExecutor {
                 }
             }
             ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent }) => {
+                let Some(port) = self.hardware_port.as_ref() else {
+                    return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
+                };
                 match self
                     .state_store
                     .try_commit_transition_result(expected_rev, |st| {
                         if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
                             return Err(hardware_unavailable_error());
                         }
+                        port.set_display_brightness(percent)?;
                         st.desired.display_brightness_overlay = Some(percent);
                         st.desired.revisions.display_gen =
                             st.desired.revisions.display_gen.saturating_add(1);
@@ -505,12 +540,16 @@ impl ActionExecutor {
                 }
             }
             ActionPayload::Core(CoreCommand::SetWebcam { enabled }) => {
+                let Some(port) = self.hardware_port.as_ref() else {
+                    return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
+                };
                 match self
                     .state_store
                     .try_commit_transition_result(expected_rev, |st| {
                         if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
                             return Err(hardware_unavailable_error());
                         }
+                        port.set_webcam(enabled)?;
                         st.desired.webcam_overlay = Some(enabled);
                         st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                         st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
@@ -527,12 +566,16 @@ impl ActionExecutor {
                 }
             }
             ActionPayload::Core(CoreCommand::SetFnLockStatus { enabled }) => {
+                let Some(port) = self.hardware_port.as_ref() else {
+                    return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
+                };
                 match self
                     .state_store
                     .try_commit_transition_result(expected_rev, |st| {
                         if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
                             return Err(hardware_unavailable_error());
                         }
+                        port.set_fn_lock_status(enabled)?;
                         st.desired.fn_lock_overlay = Some(enabled);
                         st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                         st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
@@ -575,6 +618,9 @@ impl ActionExecutor {
                         if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
                             return Err(hardware_unavailable_error());
                         }
+                        if let Some(port) = self.hardware_port.as_ref() {
+                            port.apply_temp_profile(&profile_id)?;
+                        }
                         let handle = self
                             .lease_manager
                             .acquire(lease_req, now_ns)
@@ -609,6 +655,9 @@ impl ActionExecutor {
                     .try_commit_transition_result(expected_rev, |st| {
                         if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
                             return Err(hardware_unavailable_error());
+                        }
+                        if let Some(port) = self.hardware_port.as_ref() {
+                            port.clear_temp_profile()?;
                         }
                         let revoked = self
                             .lease_manager
@@ -683,9 +732,9 @@ impl ActionExecutor {
                     "ManagePlugins is reserved in v1.1/v1.2",
                 ))
             }
-            // Hardware/HAL-backed commands require facade/controller wiring (never silently return Applied!).
+            // Hardware/HAL/config domain commands route through ActionHardwarePort (issues #34/#35).
             ActionPayload::Core(
-                CoreCommand::SetActiveProfile { .. }
+                cmd @ (CoreCommand::SetActiveProfile { .. }
                 | CoreCommand::ApplyProfile { .. }
                 | CoreCommand::AddCustomProfile { .. }
                 | CoreCommand::SaveCustomProfile { .. }
@@ -708,14 +757,36 @@ impl ActionExecutor {
                 | CoreCommand::SetWaterCoolerAutoControl { .. }
                 | CoreCommand::EnableWaterCooler { .. }
                 | CoreCommand::RegisterPowerRequest { .. }
-                | CoreCommand::UnregisterPowerRequest { .. },
-            ) => ActionOutcome::Rejected(ActionError::non_retryable(
-                ActionErrorCode::CapabilityUnavailable,
-                format!(
-                    "action '{}' requires hardware controller binding in facade",
-                    env.request.id.as_str()
-                ),
-            )),
+                | CoreCommand::UnregisterPowerRequest { .. }),
+            ) => {
+                let Some(port) = self.hardware_port.as_ref() else {
+                    return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
+                };
+                let snap = self.state_store.load();
+                let pub_rev = snap.published_revision;
+                if let Some(exp) = expected_rev {
+                    if pub_rev != exp {
+                        return stale_rev_outcome(exp, pub_rev);
+                    }
+                }
+                if is_state_blocked(snap.observed.lifecycle, snap.observed.ownership) {
+                    return ActionOutcome::Rejected(hardware_unavailable_error());
+                }
+                drop(snap);
+                match port.execute_domain_command(
+                    &cmd,
+                    &env.auth,
+                    env.session.as_ref(),
+                    env.request.lease.as_ref(),
+                    now_ns,
+                ) {
+                    Ok(data) => ActionOutcome::Applied {
+                        generation: self.state_store.load().published_revision,
+                        data,
+                    },
+                    Err(err) => ActionOutcome::Rejected(err),
+                }
+            }
         };
 
         // Commit terminal Applied outcomes (otherwise IdemGuard aborts InFlight on drop).
@@ -751,6 +822,13 @@ fn is_state_blocked(lifecycle: LifecycleState, ownership: OwnershipState) -> boo
     ) || matches!(
         ownership,
         OwnershipState::Fenced(_) | OwnershipState::Revoking(_)
+    )
+}
+
+fn unbound_hw_error(action_id: &str) -> ActionError {
+    ActionError::non_retryable(
+        ActionErrorCode::CapabilityUnavailable,
+        format!("action '{action_id}' requires hardware controller binding in facade"),
     )
 }
 

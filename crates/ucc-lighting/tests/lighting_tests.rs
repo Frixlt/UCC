@@ -461,6 +461,7 @@ fn lightbar_settings_normalize_json_invalid_types_and_roundtrip() {
             enabled: true,
             brightness: 180,
             color: RgbColor::new(0, 200, 255),
+            ..LidLogoSettings::default()
         })
     );
     assert_eq!(

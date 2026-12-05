@@ -15,6 +15,7 @@ pub mod journal;
 pub mod lease;
 pub mod lifecycle;
 pub mod odm_tdp;
+pub mod ports;
 pub mod state;
 pub mod tx;
 
@@ -36,6 +37,7 @@ pub use lifecycle::{
     LifecycleCoordinator, LifecycleError, P0SafetyHardwarePort, P0TriadReport, MAX_P0_TIMEOUT,
     MIN_P0_TIMEOUT,
 };
+pub use ports::{ActionHardwarePort, UnboundHardwarePort};
 pub use state::{
     AppliedDomainStatus, AppliedState, DesiredState, DomainRevisions, EcLiveSnapshot,
     FreshnessMetrics, HardwareHealth, Observation, ObservedState, StateSnapshot, StateStore,

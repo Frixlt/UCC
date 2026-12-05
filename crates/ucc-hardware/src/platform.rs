@@ -1442,7 +1442,7 @@ impl PlatformBackend for MockPlatformBackend {
         self.ensure_write_ready()?;
         if offset_c > crate::uwcc::MAX_TCC_OFFSET_C {
             return Err(PlatformError::InvalidArgument(
-                "CPU TCC offset must be 0..=63 C",
+                "CPU TCC offset must be 0..=40 C",
             ));
         }
         self.tcc_offset.store(offset_c, Ordering::SeqCst);

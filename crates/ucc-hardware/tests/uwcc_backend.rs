@@ -200,9 +200,10 @@ fn uwcc_backend_tcc_offset_0x0786_0x0463_and_pwup() {
     transport.set_reg(uwcc_ec_reg::TCC_OFFSET_READ, 0x80 | 15);
     assert_eq!(backend.read_tcc_offset().unwrap(), 15);
 
-    // Boundary 0 (writes 0x00 to disable EC override) and 40 are accepted; 41 is rejected.
+    // Boundary 0 (writes 0x80 with BIT(7) enable so EC applies 105 C instead of falling back to
+    // 80 C baseline — issue #25) and 40 are accepted; 41 is rejected.
     backend.set_tcc_offset(0).unwrap();
-    assert_eq!(transport.get_reg(uwcc_ec_reg::TCC_OFFSET_C), Some(0x00));
+    assert_eq!(transport.get_reg(uwcc_ec_reg::TCC_OFFSET_C), Some(0x80));
     backend.set_tcc_offset(40).unwrap();
     assert_eq!(
         transport.get_reg(uwcc_ec_reg::TCC_OFFSET_C),
