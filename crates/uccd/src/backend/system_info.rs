@@ -396,48 +396,41 @@ impl LiveUccdBackend {
             cpu_model,
             pci_igpu,
             pci_dgpu,
-        ) = {
-            let mut cache = self.lock_mutex(&self.cached_system_info);
-            if let Some(ref c) = *cache {
-                c.clone()
-            } else {
-                let sv = self.read_dmi_field("sys_vendor");
-                let bv = self.read_dmi_field("board_vendor");
-                let bn = self.read_dmi_field("board_name");
-                let sku = self.read_dmi_field("product_sku");
-                let mfg = classify_manufacturer(&sv, &bv);
-                let cpu = self.read_cpu_model();
-                let (igpu, dgpu) = self.detect_pci_gpus();
-                let tuple = (sv, bv, bn, sku, mfg, cpu, igpu, dgpu);
-                *cache = Some(tuple.clone());
-                tuple
-            }
-        };
+        ) = self.cached_system_info.get_or_init(|| {
+            let sv = self.read_dmi_field("sys_vendor");
+            let bv = self.read_dmi_field("board_vendor");
+            let bn = self.read_dmi_field("board_name");
+            let sku = self.read_dmi_field("product_sku");
+            let mfg = classify_manufacturer(&sv, &bv);
+            let cpu = self.read_cpu_model();
+            let (igpu, dgpu) = self.detect_pci_gpus();
+            (sv, bv, bn, sku, mfg, cpu, igpu, dgpu)
+        });
 
         let latest = if pci_dgpu.is_empty() || pci_igpu.is_empty() {
             self.read_rw(&self.latest_telemetry).clone()
         } else {
             None
         };
-        let dgpu_model = if !pci_dgpu.is_empty() {
-            pci_dgpu
+        let dgpu_model: &str = if !pci_dgpu.is_empty() {
+            pci_dgpu.as_str()
         } else {
             latest
                 .as_ref()
                 .and_then(|s| s.dgpu.as_ref())
-                .map(|d| d.vendor.as_str().to_string())
-                .filter(|v| v != "unknown")
-                .unwrap_or_default()
+                .map(|d| d.vendor.as_str())
+                .filter(|&v| v != "unknown")
+                .unwrap_or("")
         };
-        let igpu_model = if !pci_igpu.is_empty() {
-            pci_igpu
+        let igpu_model: &str = if !pci_igpu.is_empty() {
+            pci_igpu.as_str()
         } else {
             latest
                 .as_ref()
                 .and_then(|s| s.igpu.as_ref())
-                .map(|g| g.vendor.as_str().to_string())
-                .filter(|v| v != "unknown")
-                .unwrap_or_default()
+                .map(|g| g.vendor.as_str())
+                .filter(|&v| v != "unknown")
+                .unwrap_or("")
         };
         let laptop_model = self.get_device_name_impl();
         let mut payload = json!({
@@ -603,13 +596,12 @@ impl LiveUccdBackend {
                 );
             }
 
-            let cached_board_name = self
-                .lock_mutex(&self.cached_system_info)
-                .as_ref()
-                .map(|c| c.2.clone());
-            let board_name = cached_board_name.unwrap_or_else(|| self.read_dmi_field("board_name"));
+            let board_name: std::borrow::Cow<'_, str> = match self.cached_system_info.get() {
+                Some(c) => std::borrow::Cow::Borrowed(c.2.as_str()),
+                None => std::borrow::Cow::Owned(self.read_dmi_field("board_name")),
+            };
             if matches!(
-                board_name.as_str(),
+                board_name.as_ref(),
                 "YAOSHI Series-X6AR55xY" | "X6AR55xY" | "X6AR5xxY"
             ) {
                 let leds_dir = self.sys_root.join("sys/class/leds");

@@ -1506,13 +1506,24 @@ fn issue_57_systemd_unit_grants_var_lib_ucc_and_journal_writes() {
     let compact_tmp = tempfile::tempdir().unwrap();
     let big_journal_path = compact_tmp.path().join("var/lib/ucc/tx_journal.json");
     std::fs::create_dir_all(big_journal_path.parent().unwrap()).unwrap();
-    let valid_pair = std::fs::read_to_string(&journal_path).unwrap();
-    assert!(!valid_pair.is_empty());
-    let mut big_buf = String::with_capacity(ucc_daemon_core::MAX_JOURNAL_BYTES / 2 + 4096);
-    while big_buf.len() < ucc_daemon_core::MAX_JOURNAL_BYTES / 2 + 1024 {
-        big_buf.push_str(&valid_pair);
-    }
-    std::fs::write(&big_journal_path, &big_buf).unwrap();
+    // Build a single checksum-valid committed 2-record transaction >= MAX_JOURNAL_BYTES/2
+    // (avoids ~8,400 redundant JSON parses per replay in debug test builds while exercising the
+    // exact same streaming read, checksum, and size-threshold compaction paths).
+    let pad = "x".repeat(ucc_daemon_core::MAX_JOURNAL_BYTES / 8 + 512);
+    let big_not_started = ucc_contracts::JournalEntry {
+        op_id: ucc_contracts::OpId(1),
+        resource: ucc_contracts::ResourceKey::new("profile:office".to_string()),
+        expected_resource_rev: 1,
+        baseline_value: ucc_contracts::ResourceValue::Text(pad.clone()),
+        target_value: ucc_contracts::ResourceValue::Text(pad.clone()),
+        state: ucc_contracts::WriteState::NotStarted,
+    };
+    let mut big_committed = big_not_started.clone();
+    big_committed.state = ucc_contracts::WriteState::ConfirmedApplied;
+    ucc_daemon_core::TxJournal::new(big_journal_path.clone())
+        .append_durable_batch(1, &[big_not_started, big_committed])
+        .expect("seeding >= MAX_JOURNAL_BYTES/2 clean journal must succeed");
+    let big_buf = std::fs::read(&big_journal_path).unwrap();
     assert!(
         std::fs::metadata(&big_journal_path).unwrap().len() as usize
             >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2

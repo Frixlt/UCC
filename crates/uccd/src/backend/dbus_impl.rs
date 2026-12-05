@@ -2033,15 +2033,19 @@ impl UccdBackend for LiveUccdBackend {
             ExecuteActionResponseDto, CONTRACT_VERSION,
         };
 
-        // #56: Check the exact ingress deadline immediately without re-anchoring.
-        let now_mono = self.clock.now();
+        // #56: Check the exact ingress deadline immediately without re-anchoring, skipping
+        // monotonic clock reads on non-deadline calls.
+        let now_mono = deadline.map(|_| self.clock.now());
         let effective_remaining = match (deadline, remaining_budget) {
-            (Some(dl), Some(rem)) => Some(dl.saturating_duration_since(now_mono).min(rem)),
-            (Some(dl), None) => Some(dl.saturating_duration_since(now_mono)),
+            (Some(dl), Some(rem)) => {
+                let now = now_mono.unwrap();
+                Some(dl.saturating_duration_since(now).min(rem))
+            }
+            (Some(dl), None) => Some(dl.saturating_duration_since(now_mono.unwrap())),
             (None, Some(rem)) => Some(rem),
             (None, None) => None,
         };
-        if deadline.is_some_and(|dl| now_mono >= dl)
+        if deadline.is_some_and(|dl| now_mono.unwrap() >= dl)
             || effective_remaining.is_some_and(|rem| rem.is_zero())
         {
             let dto = ExecuteActionResponseDto {
@@ -2051,10 +2055,6 @@ impl UccdBackend for LiveUccdBackend {
             };
             return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
         }
-
-        // Capture awake_now BEFORE prepare_action_envelope so parsing/prep time is charged
-        // against the single ingress budget instead of re-anchoring after prep.
-        let entry_awake_ns = self.facade.clock().awake_now().as_nanos();
 
         if self.is_shutting_down() {
             let dto = ExecuteActionResponseDto {
@@ -2067,6 +2067,14 @@ impl UccdBackend for LiveUccdBackend {
             };
             return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
         }
+
+        // Capture awake_now BEFORE prepare_action_envelope when a transport deadline/budget is
+        // present so parsing/prep time is charged against the single ingress budget.
+        let entry_awake_ns = if effective_remaining.is_some() {
+            Some(self.facade.clock().awake_now().as_nanos())
+        } else {
+            None
+        };
 
         let env = match self.facade.prepare_action_envelope(
             request_json,
@@ -2093,17 +2101,22 @@ impl UccdBackend for LiveUccdBackend {
             ActionPayload::Core(CoreCommand::SetTempProfile { .. })
         );
         let effective_deadline = deadline.or_else(|| {
-            env.request
-                .deadline_ms
-                .and_then(|ms| now_mono.checked_add(std::time::Duration::from_millis(ms)))
+            env.request.deadline_ms.and_then(|ms| {
+                let anchor = now_mono.unwrap_or_else(|| self.clock.now());
+                anchor.checked_add(std::time::Duration::from_millis(ms))
+            })
         });
         let deadline_awake_ns = if let Some(rem) = effective_remaining {
             let rem_ns = rem.as_nanos().min(u64::MAX as u128) as u64;
-            Some(entry_awake_ns.saturating_add(rem_ns))
+            let awake =
+                entry_awake_ns.unwrap_or_else(|| self.facade.clock().awake_now().as_nanos());
+            Some(awake.saturating_add(rem_ns))
         } else {
-            env.request
-                .deadline_ms
-                .map(|ms| entry_awake_ns.saturating_add(ms.saturating_mul(1_000_000)))
+            env.request.deadline_ms.map(|ms| {
+                let awake =
+                    entry_awake_ns.unwrap_or_else(|| self.facade.clock().awake_now().as_nanos());
+                awake.saturating_add(ms.saturating_mul(1_000_000))
+            })
         };
 
         // #61: Route ALL M16 commands through the single `ActionExecutor` pipeline so pre-auth,
@@ -2228,29 +2241,36 @@ impl UccdBackend for LiveUccdBackend {
 
     fn get_diagnostics_json(&self) -> String {
         let mut dto = self.facade.get_diagnostics_dto();
-        let hw_available = self.platform.is_available()
-            && self.platform.kind() != ucc_hardware::PlatformBackendKind::Unsupported
-            && !self.is_vendor_unsupported();
-        let ro_preview = ucc_config::is_read_only_preview();
+        let kind = self.platform.kind();
+        let hw_available = !matches!(
+            kind,
+            ucc_hardware::PlatformBackendKind::Unsupported
+                | ucc_hardware::PlatformBackendKind::WindowsWmi
+        ) && !self.is_vendor_unsupported()
+            && self.platform.is_available();
         // #52: Driver capability alone is not EC ownership — Uwcc also requires an active
         // claimed dead-man lease, and TuxedoIo/Mock require completed hardware activation.
-        let driver_ec_verified = match self.platform.kind() {
-            ucc_hardware::PlatformBackendKind::Uwcc => {
-                super::system_info::classify_uwcc_deadman_health(self.uwcc_info).0
-                    && self.platform.is_deadman_lease_claimed()
+        let driver_ec_verified = if !hw_available {
+            false
+        } else {
+            match kind {
+                ucc_hardware::PlatformBackendKind::Uwcc => {
+                    super::system_info::classify_uwcc_deadman_health(self.uwcc_info).0
+                        && self.platform.is_deadman_lease_claimed()
+                }
+                ucc_hardware::PlatformBackendKind::TuxedoIo
+                | ucc_hardware::PlatformBackendKind::Mock => {
+                    self.hardware_activated.load(Ordering::Acquire)
+                }
+                ucc_hardware::PlatformBackendKind::WindowsWmi
+                | ucc_hardware::PlatformBackendKind::Unsupported => false,
             }
-            ucc_hardware::PlatformBackendKind::WindowsWmi => false,
-            ucc_hardware::PlatformBackendKind::TuxedoIo
-            | ucc_hardware::PlatformBackendKind::Mock => {
-                self.hardware_activated.load(Ordering::Acquire)
-            }
-            ucc_hardware::PlatformBackendKind::Unsupported => false,
         };
         let ec_live_owned = hw_available
-            && !ro_preview
             && driver_ec_verified
             && !self.is_shutting_down()
-            && matches!(dto.ownership, ucc_contracts::OwnershipState::Claimed(_));
+            && matches!(dto.ownership, ucc_contracts::OwnershipState::Claimed(_))
+            && !ucc_config::is_read_only_preview();
         // #52: Keep process lifecycle (`Running`) distinct from physical EC ownership and EC
         // domain availability without clobbering unrelated non-EC domains (sysfs/NVML/HID/BLE).
         if !ec_live_owned {
@@ -2423,6 +2443,8 @@ impl LiveUccdBackend {
                         .awake_now()
                         .saturating_add(ms.saturating_mul(1_000_000));
                     expiries.insert(key, deadline_ns);
+                    self.next_power_request_expiry_ns
+                        .fetch_min(deadline_ns, Ordering::Release);
                 } else {
                     expiries.remove(&key);
                 }

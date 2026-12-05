@@ -445,13 +445,13 @@ impl UccdFacade {
         if self.journal_recovery_blocked.load(Ordering::Acquire) {
             return true;
         }
-        self.state_store.snapshot().applied.durability_unknown
+        self.state_store.load().applied.durability_unknown
     }
 
     /// Returns `true` when the M16 lifecycle state permits hardware/state mutations (`#36`).
     #[must_use]
     pub fn allows_mutation(&self) -> bool {
-        let snap = self.state_store.snapshot();
+        let snap = self.state_store.load();
         !matches!(
             snap.observed.lifecycle,
             ucc_contracts::LifecycleState::Suspending
@@ -469,16 +469,17 @@ impl UccdFacade {
     /// (`allows_mutation()` or `LifecycleState::Resuming` while not fenced/revoking) (`W3-R2 P1-1`).
     #[must_use]
     pub fn allows_resume_reconcile(&self) -> bool {
-        if self.allows_mutation() {
-            return true;
-        }
-        let snap = self.state_store.snapshot();
-        snap.observed.lifecycle == ucc_contracts::LifecycleState::Resuming
-            && !matches!(
-                self.arbiter.ownership(),
-                ucc_contracts::OwnershipState::Fenced(_)
-                    | ucc_contracts::OwnershipState::Revoking(_)
-            )
+        let snap = self.state_store.load();
+        !matches!(
+            snap.observed.lifecycle,
+            ucc_contracts::LifecycleState::Suspending
+                | ucc_contracts::LifecycleState::Suspended
+                | ucc_contracts::LifecycleState::ShuttingDown
+                | ucc_contracts::LifecycleState::Stopped
+        ) && !matches!(
+            self.arbiter.ownership(),
+            ucc_contracts::OwnershipState::Fenced(_) | ucc_contracts::OwnershipState::Revoking(_)
+        )
     }
 
     /// Parses, authorizes, and wraps an `ExecuteActionJSON` request into an `ActionEnvelope`.
@@ -643,8 +644,47 @@ impl UccdFacade {
     #[must_use]
     pub fn pending_expired_temp_profile_target(&self, base_profile_id: &str) -> Option<String> {
         let now_ns = self.clock.awake_now().as_nanos();
-        let _expired = self.lease_manager.expire_due(now_ns);
         self.compute_pending_temp_profile_target(now_ns, base_profile_id)
+    }
+
+    /// Lazily resolves `base_profile_id` only when an active state transition or reconciliation is
+    /// actually needed, avoiding sysfs/policy reads on idle ticks (`#55`).
+    #[must_use]
+    pub fn pending_expired_temp_profile_target_lazy(
+        &self,
+        base_profile_id_fn: impl FnOnce() -> String,
+    ) -> Option<(String, String)> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        // `effective_lease` prunes expired leases in-place under a single mutex acquisition.
+        let active_lease_target = self
+            .lease_manager
+            .effective_lease(&LeaseResource::TempProfile, now_ns)
+            .and_then(|h| {
+                h.payload
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let snap = self.state_store.load();
+        let cur = &snap.desired.active_profile_id;
+        if cur.is_empty() && active_lease_target.is_none() {
+            return None;
+        }
+        let converged_without_reapply =
+            !snap.applied.mode_reapply_pending || self.is_profile_journal_blocked();
+        if let Some(lease_target) = active_lease_target {
+            if *cur == lease_target && converged_without_reapply {
+                return None;
+            }
+            let base_id = base_profile_id_fn();
+            return Some((lease_target, base_id));
+        }
+        let base_id = base_profile_id_fn();
+        if *cur == base_id && converged_without_reapply {
+            return None;
+        }
+        Some((base_id.clone(), base_id))
     }
 
     /// Revokes power-state-bound leases and computes the target profile ID WITHOUT committing
@@ -656,7 +696,6 @@ impl UccdFacade {
     ) -> Option<String> {
         let _removed = self.lease_manager.revoke_power_state_bound();
         let now_ns = self.clock.awake_now().as_nanos();
-        let _expired = self.lease_manager.expire_due(now_ns);
         self.compute_pending_temp_profile_target(now_ns, base_profile_id)
     }
 
@@ -675,25 +714,33 @@ impl UccdFacade {
                     .filter(|s| !s.trim().is_empty())
                     .map(ToOwned::to_owned)
             });
-        let snap = self.state_store.snapshot();
+        let snap = self.state_store.load();
         let cur = &snap.desired.active_profile_id;
         if cur.is_empty() && active_lease_target.is_none() {
             return None;
         }
-        let target = active_lease_target.unwrap_or_else(|| base_profile_id.to_string());
-        if *cur == target
+        let target_ref = active_lease_target.as_deref().unwrap_or(base_profile_id);
+        if cur == target_ref
             && (!snap.applied.mode_reapply_pending || self.is_profile_journal_blocked())
         {
             return None;
         }
-        Some(target)
+        Some(active_lease_target.unwrap_or_else(|| base_profile_id.to_string()))
     }
 
     /// Commits a previously applied temp-profile rollback to `StateStore` and emits
     /// `SystemEvent::ProfileApplied` ONLY after hardware application succeeded (`#55`).
     pub fn commit_reconciled_temp_profile(&self, target_id: &str, base_profile_id: &str) -> bool {
+        let snap = self.state_store.load();
+        if snap.desired.active_profile_id == target_id && !snap.applied.mode_reapply_pending {
+            return false;
+        }
+        drop(snap);
         let now_ns = self.clock.awake_now().as_nanos();
         let commit_res = self.state_store.try_commit_transition_result(None, |st| {
+            if st.desired.active_profile_id == target_id && !st.applied.mode_reapply_pending {
+                return Err(());
+            }
             let active_lease_target = self
                 .lease_manager
                 .effective_lease(&LeaseResource::TempProfile, now_ns)
@@ -704,11 +751,8 @@ impl UccdFacade {
                         .filter(|s| !s.trim().is_empty())
                         .map(ToOwned::to_owned)
                 });
-            let expected = active_lease_target.unwrap_or_else(|| base_profile_id.to_string());
+            let expected = active_lease_target.as_deref().unwrap_or(base_profile_id);
             if expected != target_id {
-                return Err(());
-            }
-            if st.desired.active_profile_id == target_id && !st.applied.mode_reapply_pending {
                 return Err(());
             }
             st.desired.active_profile_id = target_id.to_string();
@@ -744,7 +788,7 @@ impl UccdFacade {
                 Ok::<_, ()>(())
             })
             .map(|(rev, _, _)| rev)
-            .unwrap_or_else(|_| self.state_store.snapshot().published_revision);
+            .unwrap_or_else(|_| self.state_store.load().published_revision);
         ExecuteActionResponseDto {
             contract_version: CONTRACT_VERSION,
             correlation_id,

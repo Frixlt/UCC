@@ -507,7 +507,11 @@ pub struct LiveUccdBackend {
     pub(super) next_journal_tx_id: AtomicU64,
     /// Leaf lock serializing `TxJournal` intent/outcome writes and clean runtime compaction so
     /// compaction can never race with a concurrent `NotStarted` intent write (`#57`).
-    pub(super) tx_journal_io_lock: Mutex<()>,
+    /// Holds the count of active in-flight journal transactions so `finish()` skips redundant
+    /// compaction checks while another transaction is still open.
+    pub(super) tx_journal_io_lock: Mutex<usize>,
+    /// Cached readiness of `tx_journal.path().parent()` to avoid per-transaction `stat` syscalls.
+    pub(super) journal_dir_ready: AtomicBool,
     pub(super) p0_shutdown_done: AtomicBool,
     pub(super) sysfs: Arc<dyn Sysfs>,
     pub(super) sys_root: PathBuf,
@@ -557,6 +561,9 @@ pub struct LiveUccdBackend {
     pub(super) power_devices: PowerDeviceController,
     pub(super) power_policy: RwLock<PowerPolicy>,
     pub(super) power_request_expiries: Mutex<HashMap<(String, String), u64>>,
+    /// Earliest monotonic awake expiry timestamp (`u64::MAX` when empty) so idle ticks avoid
+    /// acquiring an exclusive `power_policy` write-lock.
+    pub(super) next_power_request_expiry_ns: AtomicU64,
     pub(super) lid_controller: Mutex<LidController>,
 
     pub(super) sensor_data_collection: AtomicBool,
@@ -586,7 +593,7 @@ pub struct LiveUccdBackend {
     pub(super) initial_tdp_defaults: Mutex<Option<Vec<Option<i32>>>>,
     pub(super) cached_real_topology: Mutex<Option<CpuTopology>>,
     pub(super) cached_mock_core_types: Mutex<HashMap<u32, String>>,
-    pub(super) cached_system_info: Mutex<Option<SystemInfoStaticCache>>,
+    pub(super) cached_system_info: OnceLock<SystemInfoStaticCache>,
     pub(super) prime_state_cache: Mutex<Option<(Instant, String)>>,
     pub(super) profile_commit_epoch: AtomicU64,
     pub(super) next_profile_tx_id: AtomicU64,
@@ -638,37 +645,19 @@ pub struct LiveUccdBackend {
 impl LiveUccdBackend {
     /// Builds a backend from explicit dependencies (`MockPlatformBackend`, `MockSysfs`, temp config, etc.).
     pub fn new(deps: UccdDependencies) -> Self {
-        Self::new_with_preloaded_config(deps, None, None)
+        Self::new_with_preloaded_config(deps, None, None, None)
     }
 
     /// Overrides the monotonic clock used by this backend (useful for deterministic tests).
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        let tx_journal = Arc::new(ucc_daemon_core::TxJournal::new(
-            self.sys_root.join("var/lib/ucc/tx_journal.json"),
-        ));
-        let seed_tx_id = match tx_journal.replay_and_recover() {
-            Ok(r) => {
-                if !ucc_config::is_read_only_preview()
-                    && r.unresolved_tx_ids.is_empty()
-                    && std::fs::metadata(tx_journal.path())
-                        .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
-                        .unwrap_or(false)
-                {
-                    let _ = tx_journal.compact(&[]);
-                }
-                r.max_tx_id.saturating_add(1).max(1)
-            }
-            Err(_) => 1,
-        };
+        // Reuse the `TxJournal` already replayed and compacted by `new_with_preloaded_config`
+        // instead of allocating a second handle and re-replaying the journal file on startup.
         self.facade = Arc::new(crate::facade::UccdFacade::from_hardware_clock_with_journal(
             Arc::clone(&clock),
-            Arc::clone(&tx_journal),
+            Arc::clone(&self.tx_journal),
             crate::facade::capability_snapshot_from_platform(&self.capabilities),
             ucc_config::is_read_only_preview(),
         ));
-        self.next_journal_tx_id
-            .fetch_max(seed_tx_id, Ordering::AcqRel);
-        self.tx_journal = tx_journal;
         self.clock = clock;
         self
     }
@@ -688,9 +677,12 @@ impl LiveUccdBackend {
         deps: UccdDependencies,
         preloaded: Option<(UccSettings, bool, bool)>,
         uwcc_info: Option<UwccInfo>,
+        preloaded_dmi: Option<DmiInfo>,
     ) -> Self {
         let capabilities = deps.platform.capabilities();
-        let chassis_dmi = if deps.sys_root == Path::new("/") {
+        let chassis_dmi = if let Some(dmi) = preloaded_dmi {
+            dmi
+        } else if deps.sys_root == Path::new("/") {
             DmiInfo::read_from_sysfs(deps.sysfs.as_ref())
         } else {
             let mut dmi = DmiInfo::read_from_sysfs(deps.sysfs.as_ref());
@@ -871,7 +863,8 @@ impl LiveUccdBackend {
             )),
             tx_journal,
             next_journal_tx_id: AtomicU64::new(seed_tx_id),
-            tx_journal_io_lock: Mutex::new(()),
+            tx_journal_io_lock: Mutex::new(0),
+            journal_dir_ready: AtomicBool::new(false),
             p0_shutdown_done: AtomicBool::new(false),
             sysfs: deps.sysfs,
             sys_root: deps.sys_root,
@@ -916,6 +909,7 @@ impl LiveUccdBackend {
             power_devices: deps.power_devices,
             power_policy: RwLock::new(power_policy),
             power_request_expiries: Mutex::new(HashMap::new()),
+            next_power_request_expiry_ns: AtomicU64::new(u64::MAX),
             lid_controller: Mutex::new(LidController::new(deps.lid_policy)),
             sensor_data_collection: AtomicBool::new(initial_sensor_collection),
             dgpu_d0_metrics: AtomicBool::new(initial_dgpu_d0_metrics),
@@ -943,7 +937,7 @@ impl LiveUccdBackend {
             initial_tdp_defaults: Mutex::new(None),
             cached_real_topology: Mutex::new(None),
             cached_mock_core_types: Mutex::new(HashMap::new()),
-            cached_system_info: Mutex::new(None),
+            cached_system_info: OnceLock::new(),
             prime_state_cache: Mutex::new(None),
             profile_commit_epoch: AtomicU64::new(0),
             next_profile_tx_id: AtomicU64::new(0),
@@ -1045,6 +1039,7 @@ impl LiveUccdBackend {
             },
             Some((settings, recovered, has_persisted_config)),
             uwcc_info,
+            Some(dmi),
         );
         backend.load_aquaris_saved_state_from(Path::new(cooling::AQUARIS_CONFIG_PATH));
 
@@ -2225,10 +2220,10 @@ impl LiveUccdBackend {
         self.activate_hardware();
     }
 
-    pub(super) fn base_profile_id_for_current_power_state(&self) -> String {
-        // Read decision state directly (without calling `get_power_state`, which can trigger
-        // re-entrant `reconcile_power_state(false)`) and honor WC/Type-C fallbacks (`#55`).
-        let dec = self.current_decision_state_for(self.detect_physical_power_source());
+    pub(super) fn base_profile_id_for_decision(
+        &self,
+        dec: &ucc_core::PolicyStateDecision,
+    ) -> String {
         let state_key = dec.profile_state.as_str();
         let phys_fallback = dec.effective.as_str();
         let settings = self.read_rw(&self.settings);
@@ -2243,13 +2238,28 @@ impl LiveUccdBackend {
         ucc_config::PROFILE_ID_OFFICE.to_string()
     }
 
+    pub(super) fn base_profile_id_for_current_power_state(&self) -> String {
+        // Read decision state directly (without calling `get_power_state`, which can trigger
+        // re-entrant `reconcile_power_state(false)`) and honor WC/Type-C fallbacks (`#55`).
+        let dec = self.current_decision_state_for(self.detect_physical_power_source());
+        self.base_profile_id_for_decision(&dec)
+    }
+
     /// Expires any `RegisterPowerRequest` entries whose monotonic awake `ttl_ms` has elapsed
     /// atomically under `power_policy` -> `power_request_expiries` lock order (`W2-R2 P2-6`, `W3-R1 P2-1`).
     pub(super) fn expire_due_power_requests(&self) -> bool {
+        let next_exp = self.next_power_request_expiry_ns.load(Ordering::Acquire);
+        if next_exp == u64::MAX {
+            return false;
+        }
         let now_ns = self.clock.awake_now();
+        if now_ns < next_exp {
+            return false;
+        }
         let mut policy = self.write_rw(&self.power_policy);
         let mut map = self.lock_mutex(&self.power_request_expiries);
         let mut removed_any = false;
+        let mut next_min = u64::MAX;
         map.retain(|(owner, app_id), &mut deadline_ns| {
             if now_ns >= deadline_ns {
                 if policy.unregister_request(owner, app_id) {
@@ -2257,9 +2267,12 @@ impl LiveUccdBackend {
                 }
                 false
             } else {
+                next_min = next_min.min(deadline_ns);
                 true
             }
         });
+        self.next_power_request_expiry_ns
+            .store(next_min, Ordering::Release);
         removed_any
     }
 
@@ -2274,8 +2287,11 @@ impl LiveUccdBackend {
         if self.expire_due_power_requests() && self.facade.allows_mutation() {
             self.reconcile_power_state(false);
         }
-        let base_id = self.base_profile_id_for_current_power_state();
-        if let Some(target_id) = self.facade.pending_expired_temp_profile_target(&base_id) {
+        if let Some((target_id, base_id)) =
+            self.facade.pending_expired_temp_profile_target_lazy(|| {
+                self.base_profile_id_for_current_power_state()
+            })
+        {
             let _ = self.apply_reconciled_lease_profile(&target_id, &base_id, false);
         }
     }

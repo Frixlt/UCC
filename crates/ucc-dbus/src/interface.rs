@@ -189,7 +189,23 @@ async fn acquire_lane_permit(
             ));
         }
     };
-    if let Some((conn, Some(sender))) = live_check {
+    if let Some(dl) = deadline {
+        let now = lanes.clock.now();
+        if now >= dl {
+            drop(permit);
+            return Err(format!("{label} offload lane {lane:?} busy after deadline"));
+        }
+        if let Some((conn, Some(sender))) = live_check {
+            if now.saturating_duration_since(wait_start) > Duration::from_millis(25) {
+                let alive_timeout = Duration::from_secs(4).min(dl.saturating_duration_since(now));
+                if !sender_is_alive_with_timeout(conn, sender, alive_timeout).await {
+                    return Err(format!(
+                        "{label} caller {sender} disconnected before {lane:?} execution"
+                    ));
+                }
+            }
+        }
+    } else if let Some((conn, Some(sender))) = live_check {
         if lanes.clock.elapsed_since(wait_start) > Duration::from_millis(25)
             && !sender_is_alive(conn, sender).await
         {
@@ -235,6 +251,14 @@ fn sanitize_log_arg(s: &str) -> String {
 }
 
 async fn sender_is_alive(conn: &zbus::Connection, sender: &str) -> bool {
+    sender_is_alive_with_timeout(conn, sender, Duration::from_secs(4)).await
+}
+
+async fn sender_is_alive_with_timeout(
+    conn: &zbus::Connection,
+    sender: &str,
+    timeout: Duration,
+) -> bool {
     if sender.is_empty() {
         return false;
     }
@@ -245,7 +269,7 @@ async fn sender_is_alive(conn: &zbus::Connection, sender: &str) -> bool {
         return false;
     };
     matches!(
-        tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::time::timeout(timeout, async {
             let Ok(proxy) = crate::auth::get_or_create_dbus_proxy(conn).await else {
                 return false;
             };
@@ -3979,8 +4003,6 @@ macro_rules! impl_uccd_methods {
                         "requestJson exceeds 256 KiB payload limit",
                     ));
                 }
-                let ingress_clock = std::sync::Arc::clone(&self.lanes.clock);
-                let ingress_now = ingress_clock.now();
                 let parsed = match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
                     Ok(req) => req,
                     Err(mut err) => {
@@ -3994,6 +4016,14 @@ macro_rules! impl_uccd_methods {
                         return reject_json(err);
                     }
                 };
+                // Anchor monotonic ingress timestamp immediately after cheap synchronous JSON
+                // parsing (before any async Polkit/UID/liveness/queue awaits) only when requested.
+                let deadline = parsed.deadline_ms.and_then(|ms| {
+                    self.lanes
+                        .clock
+                        .now()
+                        .checked_add(std::time::Duration::from_millis(ms))
+                });
                 let required = effective_required_privilege(&parsed.payload);
                 let (auth_action, granted) = match required {
                     ucc_contracts::PrivilegeLevel::Read => {
@@ -4048,10 +4078,7 @@ macro_rules! impl_uccd_methods {
                         "D-Bus caller disconnected before SessionBound lease acquisition",
                     ));
                 }
-                let deadline = parsed
-                    .deadline_ms
-                    .and_then(|ms| ingress_now.checked_add(std::time::Duration::from_millis(ms)));
-                if deadline.is_some_and(|dl| ingress_clock.now() >= dl) {
+                if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
                     let dto = ucc_contracts::ExecuteActionResponseDto {
                         contract_version: ucc_contracts::CONTRACT_VERSION,
                         correlation_id: 0,
@@ -4062,11 +4089,11 @@ macro_rules! impl_uccd_methods {
                 let lane = offload_lane_for_action(&parsed.payload);
                 let req_owned = request_json.to_owned();
                 let caller = sender_str.to_owned();
-                let worker_clock = std::sync::Arc::clone(&ingress_clock);
+                let worker_clock = deadline.map(|_| std::sync::Arc::clone(&self.lanes.clock));
                 let out = match self
                     .offload_try_with_deadline(lane, Some((conn, Some(sender_str))), deadline, move |b| {
-                        let remaining_budget = deadline.map(|dl| {
-                            dl.saturating_duration_since(worker_clock.now())
+                        let remaining_budget = deadline.zip(worker_clock.as_ref()).map(|(dl, clk)| {
+                            dl.saturating_duration_since(clk.now())
                         });
                         if remaining_budget.is_some_and(|rem| rem.is_zero()) {
                             let dto = ucc_contracts::ExecuteActionResponseDto {
@@ -4091,7 +4118,7 @@ macro_rules! impl_uccd_methods {
                 {
                     Ok(out) => out,
                     Err(msg) if msg.contains("busy") => {
-                        if deadline.is_some_and(|dl| ingress_clock.now() >= dl) {
+                        if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
                             let dto = ucc_contracts::ExecuteActionResponseDto {
                                 contract_version: ucc_contracts::CONTRACT_VERSION,
                                 correlation_id: 0,

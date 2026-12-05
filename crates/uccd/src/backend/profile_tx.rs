@@ -2061,14 +2061,11 @@ impl LiveUccdBackend {
                 .get("power_wc")
                 .is_some_and(|id| !id.is_empty());
         let effective_profile_changed = wc_uses_effective_fallback && effective_changed;
-        let base_id = self.base_profile_id_for_current_power_state();
         if prev_state_was_some && (state_changed || effective_profile_changed) {
             // #55: Revoke power-state-bound TempProfile leases when the physical or effective
             // power state changes (including WC fallback transitions), deferring StateStore
             // commit and ProfileApplied until hardware rollback succeeds.
-            let _ = self
-                .facade
-                .pending_power_change_temp_profile_target(&base_id);
+            let _ = self.facade.lease_manager().revoke_power_state_bound();
         }
         // If a non-power-state-bound TempProfile lease survives (e.g. Safety or
         // revoke_on_power_state_change == false), preserve and apply it instead of clobbering
@@ -2136,6 +2133,7 @@ impl LiveUccdBackend {
                 || force_apply
                 || self.read_rw(&self.temp_profile_name).is_none()
             {
+                let base_id = self.base_profile_id_for_decision(&policy_state_dec);
                 applied_profile_now =
                     self.apply_reconciled_lease_profile(lease_profile_id, &base_id, force_apply);
             }
@@ -2722,7 +2720,8 @@ impl LiveUccdBackend {
 
 struct DurableProfileJournalGuard<'a> {
     journal: &'a ucc_daemon_core::TxJournal,
-    io_lock: &'a std::sync::Mutex<()>,
+    io_lock: &'a std::sync::Mutex<usize>,
+    dir_ready: &'a std::sync::atomic::AtomicBool,
     facade: &'a crate::facade::UccdFacade,
     tx_id: u64,
     entry: ucc_contracts::JournalEntry,
@@ -2735,28 +2734,31 @@ impl DurableProfileJournalGuard<'_> {
             return;
         }
         self.finished = true;
-        let mut final_entry = self.entry.clone();
-        final_entry.state = final_state;
-        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.entry.state = final_state;
+        let mut in_flight = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = self
             .journal
-            .append_durable_batch(self.tx_id, &[final_entry])
+            .append_durable_batch(self.tx_id, std::slice::from_ref(&self.entry))
         {
+            self.dir_ready.store(false, Ordering::Release);
             warn!(
                 tx_id = self.tx_id,
                 error = %err,
                 "Failed to persist terminal TxJournal outcome record; latching durability_unknown"
             );
             self.facade.mark_journal_durability_unknown();
-        } else if !ucc_config::is_read_only_preview()
-            && std::fs::metadata(self.journal.path())
-                .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
-                .unwrap_or(false)
-        {
-            if let Ok(r) = self.journal.replay_and_recover() {
-                if r.unresolved_tx_ids.is_empty() {
-                    let _ = self.journal.compact(&[]);
-                }
+        } else {
+            *in_flight = in_flight.saturating_sub(1);
+            if *in_flight == 0
+                && !self.facade.is_profile_journal_blocked()
+                && !ucc_config::is_read_only_preview()
+                && std::fs::metadata(self.journal.path())
+                    .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
+                    .unwrap_or(false)
+            {
+                // `TxJournal::compact` runs `replay_and_recover_locked()` internally and fails
+                // closed on corrupt/future-schema journals, avoiding a duplicate >= 2 MiB replay.
+                let _ = self.journal.compact(&[]);
             }
         }
     }
@@ -2781,43 +2783,51 @@ impl LiveUccdBackend {
         &self,
         target_profile_id: &str,
     ) -> Option<DurableProfileJournalGuard<'_>> {
-        if let Some(parent) = self.tx_journal.path().parent() {
-            if !parent.exists() {
-                if let Err(err) = std::fs::create_dir_all(parent) {
-                    warn!(path = %parent.display(), error = %err, "Cannot create TxJournal directory");
-                    return None;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        if !self.journal_dir_ready.load(Ordering::Acquire) {
+            if let Some(parent) = self.tx_journal.path().parent() {
+                if !parent.exists() {
+                    if let Err(err) = std::fs::create_dir_all(parent) {
+                        warn!(path = %parent.display(), error = %err, "Cannot create TxJournal directory");
+                        return None;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            parent,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
                 }
             }
+            self.journal_dir_ready.store(true, Ordering::Release);
         }
         let tx_id = self.next_journal_tx_id.fetch_add(1, Ordering::AcqRel);
         let prev_profile_id = self.read_rw(&self.active_profile).id.clone();
         let entry = ucc_contracts::JournalEntry {
             op_id: ucc_contracts::OpId(1),
             resource: ucc_contracts::ResourceKey::new(format!("profile:{target_profile_id}")),
-            expected_resource_rev: self.facade.state_store().snapshot().published_revision,
+            expected_resource_rev: self.facade.state_store().load().published_revision,
             baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id),
             target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
             state: ucc_contracts::WriteState::NotStarted,
         };
         {
-            let _io_guard = self.lock_mutex(&self.tx_journal_io_lock);
+            let mut in_flight = self.lock_mutex(&self.tx_journal_io_lock);
             if let Err(err) = self
                 .tx_journal
                 .append_durable_batch(tx_id, std::slice::from_ref(&entry))
             {
+                self.journal_dir_ready.store(false, Ordering::Release);
                 warn!(tx_id, error = %err, "Durable TxJournal intent write failed");
                 return None;
             }
+            *in_flight = in_flight.saturating_add(1);
         }
         Some(DurableProfileJournalGuard {
             journal: self.tx_journal.as_ref(),
             io_lock: &self.tx_journal_io_lock,
+            dir_ready: &self.journal_dir_ready,
             facade: self.facade.as_ref(),
             tx_id,
             entry,
