@@ -125,6 +125,8 @@ in
         RuntimeDirectoryPreserve = "yes";
         ConfigurationDirectory = "ucc";
         ConfigurationDirectoryMode = "0755";
+        StateDirectory = "ucc";
+        StateDirectoryMode = "0700";
         User = "root";
         StandardOutput = "journal";
         StandardError = "journal";
@@ -137,6 +139,7 @@ in
         ReadWritePaths = [
           "/etc/ucc"
           "/run/ucc"
+          "/var/lib/ucc"
           "/sys/devices"
           "-/proc/sys/kernel/nmi_watchdog"
           "-/proc/sys/vm/dirty_writeback_centisecs"

@@ -2052,13 +2052,6 @@ impl LiveUccdBackend {
             let guard = self.lock_mutex(&self.last_power_state);
             (guard.is_some(), guard.as_deref() != Some(state_str))
         };
-        if prev_state_was_some && state_changed {
-            // #55: Revoke power-state-bound TempProfile leases when the physical/effective power state changes.
-            let base_id = self.base_profile_id_for_current_power_state();
-            if let Some(target_id) = self.facade.revoke_power_state_bound_leases(&base_id) {
-                self.apply_reconciled_lease_profile(&target_id, &base_id);
-            }
-        }
         let prev_effective = *self.lock_mutex(&self.last_effective_mode);
         let effective_changed = prev_effective != Some(effective_mode);
         let wc_uses_effective_fallback = policy_state_dec.profile_state == ProfileState::Wc
@@ -2068,19 +2061,33 @@ impl LiveUccdBackend {
                 .get("power_wc")
                 .is_some_and(|id| !id.is_empty());
         let effective_profile_changed = wc_uses_effective_fallback && effective_changed;
+        let base_id = self.base_profile_id_for_current_power_state();
+        if prev_state_was_some && (state_changed || effective_profile_changed) {
+            // #55: Revoke power-state-bound TempProfile leases when the physical or effective
+            // power state changes (including WC fallback transitions), deferring StateStore
+            // commit and ProfileApplied until hardware rollback succeeds.
+            let _ = self
+                .facade
+                .pending_power_change_temp_profile_target(&base_id);
+        }
+        // If a non-power-state-bound TempProfile lease survives (e.g. Safety or
+        // revoke_on_power_state_change == false), preserve and apply it instead of clobbering
+        // hardware with TempProfileOp::Clear; when all leases were revoked, let the single
+        // transaction below restore the base profile cleanly without re-entrant double apply.
+        let surviving_lease_target = self.facade.active_temp_profile_lease_target();
         let has_temp_profile = self.read_rw(&self.temp_profile_name).is_some();
         // Skip periodic 200ms state_map overwrite while a temporary profile override is active
         // and neither the power state changed nor a forced re-apply was requested.
-        let profile_pending =
-            if has_temp_profile && !state_changed && !effective_profile_changed && !force_apply {
-                false
-            } else {
-                force_apply
-                    || state_changed
-                    || effective_profile_changed
-                    || self.lock_mutex(&self.last_applied_profile_state).as_deref()
-                        != Some(state_str)
-            };
+        let profile_pending = if surviving_lease_target.is_some()
+            || (has_temp_profile && !state_changed && !effective_profile_changed && !force_apply)
+        {
+            false
+        } else {
+            force_apply
+                || state_changed
+                || effective_profile_changed
+                || self.lock_mutex(&self.last_applied_profile_state).as_deref() != Some(state_str)
+        };
         let wc_connected = policy_state_dec.water_cooler_connected;
         let (prev_policy_was_some, policy_json_to_commit) = {
             let prev_guard = self.lock_mutex(&self.last_policy_json);
@@ -2123,6 +2130,16 @@ impl LiveUccdBackend {
         }
 
         let mut applied_profile_now = false;
+        if let Some(ref lease_profile_id) = surviving_lease_target {
+            if state_changed
+                || effective_profile_changed
+                || force_apply
+                || self.read_rw(&self.temp_profile_name).is_none()
+            {
+                applied_profile_now =
+                    self.apply_reconciled_lease_profile(lease_profile_id, &base_id, force_apply);
+            }
+        }
         if profile_pending {
             let temp_op = if state_changed || effective_profile_changed || force_apply {
                 TempProfileOp::Clear
@@ -2212,6 +2229,9 @@ impl LiveUccdBackend {
                         if decision_matches && stored_matches {
                             *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
                             applied_profile_now = true;
+                            let _ = self
+                                .facade
+                                .commit_reconciled_temp_profile(&target_profile.id, &base_id);
                             break;
                         }
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
@@ -2220,6 +2240,9 @@ impl LiveUccdBackend {
                     ApplyOutcome::SupersededReconciled => {
                         *self.lock_mutex(&self.reconcile_backoff) = None;
                         applied_profile_now = true;
+                        let _ = self
+                            .facade
+                            .commit_reconciled_temp_profile(&target_profile.id, &base_id);
                         break;
                     }
                     ApplyOutcome::StaleRevision => {

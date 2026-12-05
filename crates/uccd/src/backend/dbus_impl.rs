@@ -2098,12 +2098,44 @@ impl UccdBackend for LiveUccdBackend {
         is_named_pipe: bool,
         remaining_budget: Option<std::time::Duration>,
     ) -> String {
+        let deadline = remaining_budget.map(|rem| self.clock.now() + rem);
+        self.execute_action_json_with_deadline(
+            request_json,
+            caller,
+            uid,
+            granted,
+            is_named_pipe,
+            deadline,
+            remaining_budget,
+        )
+    }
+
+    fn execute_action_json_with_deadline(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: ucc_contracts::PrivilegeLevel,
+        is_named_pipe: bool,
+        deadline: Option<std::time::Instant>,
+        remaining_budget: Option<std::time::Duration>,
+    ) -> String {
         use ucc_contracts::{
             ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand,
             ExecuteActionResponseDto, CONTRACT_VERSION,
         };
 
-        if remaining_budget.is_some_and(|rem| rem.is_zero()) {
+        // #56: Check the exact ingress deadline immediately without re-anchoring.
+        let now_mono = self.clock.now();
+        let effective_remaining = match (deadline, remaining_budget) {
+            (Some(dl), Some(rem)) => Some(dl.saturating_duration_since(now_mono).min(rem)),
+            (Some(dl), None) => Some(dl.saturating_duration_since(now_mono)),
+            (None, Some(rem)) => Some(rem),
+            (None, None) => None,
+        };
+        if deadline.is_some_and(|dl| now_mono >= dl)
+            || effective_remaining.is_some_and(|rem| rem.is_zero())
+        {
             let dto = ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
                 correlation_id: 0,
@@ -2111,6 +2143,10 @@ impl UccdBackend for LiveUccdBackend {
             };
             return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
         }
+
+        // Capture awake_now BEFORE prepare_action_envelope so parsing/prep time is charged
+        // against the single ingress budget instead of re-anchoring after prep.
+        let entry_awake_ns = self.facade.clock().awake_now().as_nanos();
 
         if self.is_shutting_down() {
             let dto = ExecuteActionResponseDto {
@@ -2148,23 +2184,18 @@ impl UccdBackend for LiveUccdBackend {
             &env.request.payload,
             ActionPayload::Core(CoreCommand::SetTempProfile { .. })
         );
-        let deadline_awake_ns = if let Some(rem) = remaining_budget {
+        let effective_deadline = deadline.or_else(|| {
+            env.request
+                .deadline_ms
+                .map(|ms| now_mono + std::time::Duration::from_millis(ms))
+        });
+        let deadline_awake_ns = if let Some(rem) = effective_remaining {
             let rem_ns = rem.as_nanos().min(u64::MAX as u128) as u64;
-            Some(
-                self.facade
-                    .clock()
-                    .awake_now()
-                    .as_nanos()
-                    .saturating_add(rem_ns),
-            )
+            Some(entry_awake_ns.saturating_add(rem_ns))
         } else {
-            env.request.deadline_ms.map(|ms| {
-                self.facade
-                    .clock()
-                    .awake_now()
-                    .as_nanos()
-                    .saturating_add(ms.saturating_mul(1_000_000))
-            })
+            env.request
+                .deadline_ms
+                .map(|ms| entry_awake_ns.saturating_add(ms.saturating_mul(1_000_000)))
         };
 
         // #61: Route ALL M16 commands through the single `ActionExecutor` pipeline so pre-auth,
@@ -2180,60 +2211,73 @@ impl UccdBackend for LiveUccdBackend {
             });
 
             while let Ok(envelope) = req_rx.recv() {
-                let res = match envelope.req {
-                    M16HardwareDispatchReq::SetDisplayBrightness(percent) => {
-                        if self.set_display_brightness(i32::from(percent)) {
-                            Ok(serde_json::json!({ "percent": percent }))
-                        } else {
-                            Err(ActionError::retryable(
-                                ActionErrorCode::HardwareUnavailable,
-                                "display brightness hardware unavailable or write failed",
-                            ))
+                // #56: Final pre-hardware deadline gate against BOTH the un-reanchored ingress
+                // monotonic deadline and awake deadline so expired commands never touch hardware.
+                let hw_deadline_expired = effective_deadline
+                    .is_some_and(|dl| self.clock.now() >= dl)
+                    || deadline_awake_ns
+                        .is_some_and(|dl_ns| self.facade.clock().awake_now().as_nanos() >= dl_ns);
+                let res = if hw_deadline_expired {
+                    Err(ActionError::retryable(
+                        ActionErrorCode::DeadlineExceeded,
+                        "action deadline expired before hardware dispatch",
+                    ))
+                } else {
+                    match envelope.req {
+                        M16HardwareDispatchReq::SetDisplayBrightness(percent) => {
+                            if self.set_display_brightness(i32::from(percent)) {
+                                Ok(serde_json::json!({ "percent": percent }))
+                            } else {
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "display brightness hardware unavailable or write failed",
+                                ))
+                            }
                         }
-                    }
-                    M16HardwareDispatchReq::SetWebcam(enabled) => {
-                        if self.set_webcam(enabled) {
-                            Ok(serde_json::json!({ "webcam_enabled": enabled }))
-                        } else {
-                            Err(ActionError::retryable(
-                                ActionErrorCode::HardwareUnavailable,
-                                "webcam hardware switch unavailable or write failed",
-                            ))
+                        M16HardwareDispatchReq::SetWebcam(enabled) => {
+                            if self.set_webcam(enabled) {
+                                Ok(serde_json::json!({ "webcam_enabled": enabled }))
+                            } else {
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "webcam hardware switch unavailable or write failed",
+                                ))
+                            }
                         }
-                    }
-                    M16HardwareDispatchReq::SetFnLockStatus(enabled) => {
-                        match self.set_fn_lock_status(enabled) {
-                            Ok(()) => Ok(serde_json::json!({ "fn_lock_enabled": enabled })),
-                            Err(err) => Err(ActionError::retryable(
-                                ActionErrorCode::HardwareUnavailable,
-                                format!("fn_lock hardware write failed: {err}"),
-                            )),
+                        M16HardwareDispatchReq::SetFnLockStatus(enabled) => {
+                            match self.set_fn_lock_status(enabled) {
+                                Ok(()) => Ok(serde_json::json!({ "fn_lock_enabled": enabled })),
+                                Err(err) => Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    format!("fn_lock hardware write failed: {err}"),
+                                )),
+                            }
                         }
-                    }
-                    M16HardwareDispatchReq::ApplyTempProfile(profile_id) => {
-                        let resolved = self.resolve_temp_profile_alias(&profile_id);
-                        if self.set_temp_profile(&resolved) {
-                            applied_temp_hw = true;
-                            Ok(serde_json::json!({ "profile_id": resolved }))
-                        } else {
-                            Err(ActionError::retryable(
-                                ActionErrorCode::HardwareUnavailable,
-                                "temporary profile hardware transaction failed",
-                            ))
+                        M16HardwareDispatchReq::ApplyTempProfile(profile_id) => {
+                            let resolved = self.resolve_temp_profile_alias(&profile_id);
+                            if self.set_temp_profile(&resolved) {
+                                applied_temp_hw = true;
+                                Ok(serde_json::json!({ "profile_id": resolved }))
+                            } else {
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "temporary profile hardware transaction failed",
+                                ))
+                            }
                         }
-                    }
-                    M16HardwareDispatchReq::ClearTempProfile => {
-                        if self.set_temp_profile("") {
-                            Ok(serde_json::Value::Null)
-                        } else {
-                            Err(ActionError::retryable(
-                                ActionErrorCode::HardwareUnavailable,
-                                "failed clearing temporary profile on hardware",
-                            ))
+                        M16HardwareDispatchReq::ClearTempProfile => {
+                            if self.set_temp_profile("") {
+                                Ok(serde_json::Value::Null)
+                            } else {
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "failed clearing temporary profile on hardware",
+                                ))
+                            }
                         }
-                    }
-                    M16HardwareDispatchReq::DomainCommand(cmd) => {
-                        self.dispatch_m16_domain_command(&cmd, caller)
+                        M16HardwareDispatchReq::DomainCommand(cmd) => {
+                            self.dispatch_m16_domain_command(&cmd, caller)
+                        }
                     }
                 };
                 let _ = envelope.reply.send(res);
@@ -2274,19 +2318,25 @@ impl UccdBackend for LiveUccdBackend {
         let hw_available = self.platform.is_available()
             && self.platform.kind() != ucc_hardware::PlatformBackendKind::Unsupported;
         let ro_preview = ucc_config::is_read_only_preview();
-        // On Uwcc, if a uwcc_info descriptor is attached, physical EC claim requires a valid
-        // C03 dead-man + EC capability report (agreeing with GetDriverHealthJSON).
-        let uwcc_ec_verified = if self.platform.kind() == ucc_hardware::PlatformBackendKind::Uwcc {
-            match self.uwcc_info {
-                Some(info) => super::system_info::classify_uwcc_deadman_health(Some(info)).0,
-                None => true,
+        // #52: Agree with GetDriverHealthJSON across all backend kinds (fail closed on missing
+        // Uwcc info/deadman and on WindowsWmi preview).
+        // #52: Driver capability alone is not EC ownership — Uwcc also requires an active
+        // claimed dead-man lease, and TuxedoIo requires completed hardware activation.
+        let driver_ec_verified = match self.platform.kind() {
+            ucc_hardware::PlatformBackendKind::Uwcc => {
+                super::system_info::classify_uwcc_deadman_health(self.uwcc_info).0
+                    && self.deadman_lease_active.load(Ordering::Acquire)
             }
-        } else {
-            true
+            ucc_hardware::PlatformBackendKind::WindowsWmi => false,
+            ucc_hardware::PlatformBackendKind::TuxedoIo
+            | ucc_hardware::PlatformBackendKind::Mock => {
+                self.hardware_activated.load(Ordering::Acquire)
+            }
+            ucc_hardware::PlatformBackendKind::Unsupported => false,
         };
-        let ec_live_owned = hw_available && !ro_preview && uwcc_ec_verified;
-        // #52: Keep process lifecycle (`Running`) distinct from physical EC ownership and hardware
-        // domain availability so diagnostics agree with `GetDriverHealthJSON` and capabilities.
+        let ec_live_owned = hw_available && !ro_preview && driver_ec_verified;
+        // #52: Keep process lifecycle (`Running`) distinct from physical EC ownership and EC
+        // domain availability without clobbering unrelated non-EC domains (sysfs/NVML/HID/BLE).
         if !ec_live_owned {
             if matches!(dto.ownership, ucc_contracts::OwnershipState::Claimed(_)) {
                 dto.ownership = ucc_contracts::OwnershipState::Free;
@@ -2297,19 +2347,12 @@ impl UccdBackend for LiveUccdBackend {
             if dto.domain_health.get("ec").map(String::as_str) != Some("poisoned") {
                 dto.domain_health.insert(
                     "ec".to_string(),
-                    if !hw_available || !uwcc_ec_verified {
+                    if !hw_available || !driver_ec_verified {
                         "unavailable".to_string()
                     } else {
                         "degraded".to_string()
                     },
                 );
-            }
-            if !hw_available {
-                for (domain, health) in dto.domain_health.iter_mut() {
-                    if domain != "ec" && health.as_str() != "poisoned" {
-                        *health = "unavailable".to_string();
-                    }
-                }
             }
         }
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())

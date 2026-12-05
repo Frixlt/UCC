@@ -479,6 +479,31 @@ pub trait UccdBackend: Send + Sync + 'static {
         self.execute_action_json(request_json, caller, uid, granted, is_named_pipe)
     }
 
+    /// Variant of [`Self::execute_action_json`] that propagates BOTH the absolute ingress
+    /// monotonic `deadline` (`Instant`) and the remaining budget (`Duration`) so the backend
+    /// enforces the exact single ingress deadline through admission and hardware dispatch without
+    /// re-anchoring to a fresh clock reading (`#56`).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_action_json_with_deadline(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: ucc_contracts::PrivilegeLevel,
+        is_named_pipe: bool,
+        _deadline: Option<std::time::Instant>,
+        remaining_budget: Option<std::time::Duration>,
+    ) -> String {
+        self.execute_action_json_with_remaining_budget(
+            request_json,
+            caller,
+            uid,
+            granted,
+            is_named_pipe,
+            remaining_budget,
+        )
+    }
+
     /// Additive M16 method (`GetActiveLeasesJSON`): active leases DTO redacted for `viewer`.
     fn get_active_leases_json(&self, _viewer: &str, _viewer_uid: Option<u32>) -> String {
         let dto = ucc_contracts::GetActiveLeasesResponseDto {

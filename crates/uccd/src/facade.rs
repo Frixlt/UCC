@@ -639,6 +639,113 @@ impl UccdFacade {
         self.reconcile_effective_temp_profile_locked(now_ns, base_profile_id)
     }
 
+    /// Returns the effective `profile_id` of any currently active (non-expired) `TempProfile`
+    /// lease, or `None` if no temporary-profile lease is active (`#55`).
+    #[must_use]
+    pub fn active_temp_profile_lease_target(&self) -> Option<String> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        self.lease_manager
+            .effective_lease(&LeaseResource::TempProfile, now_ns)
+            .and_then(|h| {
+                h.payload
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+    }
+
+    /// Expires due leases and computes the target profile ID if `StateStore` differs from the
+    /// effective lease/base profile, WITHOUT committing `StateStore` or emitting `ProfileApplied`
+    /// until hardware rollback succeeds (`#55`).
+    #[must_use]
+    pub fn pending_expired_temp_profile_target(&self, base_profile_id: &str) -> Option<String> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let _expired = self.lease_manager.expire_due(now_ns);
+        self.compute_pending_temp_profile_target(now_ns, base_profile_id)
+    }
+
+    /// Revokes power-state-bound leases and computes the target profile ID WITHOUT committing
+    /// `StateStore` or emitting `ProfileApplied` until hardware rollback succeeds (`#55`).
+    #[must_use]
+    pub fn pending_power_change_temp_profile_target(
+        &self,
+        base_profile_id: &str,
+    ) -> Option<String> {
+        let _removed = self.lease_manager.revoke_power_state_bound();
+        let now_ns = self.clock.awake_now().as_nanos();
+        let _expired = self.lease_manager.expire_due(now_ns);
+        self.compute_pending_temp_profile_target(now_ns, base_profile_id)
+    }
+
+    fn compute_pending_temp_profile_target(
+        &self,
+        now_ns: u64,
+        base_profile_id: &str,
+    ) -> Option<String> {
+        let active_lease_target = self
+            .lease_manager
+            .effective_lease(&LeaseResource::TempProfile, now_ns)
+            .and_then(|h| {
+                h.payload
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+        let snap = self.state_store.snapshot();
+        let cur = &snap.desired.active_profile_id;
+        if cur.is_empty() && active_lease_target.is_none() {
+            return None;
+        }
+        let target = active_lease_target.unwrap_or_else(|| base_profile_id.to_string());
+        if *cur == target {
+            return None;
+        }
+        Some(target)
+    }
+
+    /// Commits a previously applied temp-profile rollback to `StateStore` and emits
+    /// `SystemEvent::ProfileApplied` ONLY after hardware application succeeded (`#55`).
+    pub fn commit_reconciled_temp_profile(&self, target_id: &str, base_profile_id: &str) -> bool {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let commit_res = self.state_store.try_commit_transition_result(None, |st| {
+            let active_lease_target = self
+                .lease_manager
+                .effective_lease(&LeaseResource::TempProfile, now_ns)
+                .and_then(|h| {
+                    h.payload
+                        .get("profile_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned)
+                });
+            let expected = active_lease_target.unwrap_or_else(|| base_profile_id.to_string());
+            if expected != target_id {
+                return Err(());
+            }
+            if st.desired.active_profile_id == target_id && !st.applied.mode_reapply_pending {
+                return Err(());
+            }
+            st.desired.active_profile_id = target_id.to_string();
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+            st.applied.mode_reapply_pending = false;
+            if *st.transition_status == TransitionStatus::PartialDegraded {
+                *st.transition_status = TransitionStatus::Converged;
+            }
+            Ok(target_id.to_string())
+        });
+        if let Ok((rev, _, profile_id)) = commit_res {
+            self.event_bus.emit_state(SystemEvent::ProfileApplied {
+                profile_id,
+                keyboard_profile_id: String::new(),
+                fan_profile_id: String::new(),
+                generation: rev,
+            });
+            return true;
+        }
+        false
+    }
+
     /// Revokes `ExplicitOrProfileBound` leases marked `revoke_on_power_state_change` and
     /// recomputes the effective profile (`#55`).
     pub fn revoke_power_state_bound_leases(&self, base_profile_id: &str) -> Option<String> {

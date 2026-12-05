@@ -1421,12 +1421,13 @@ fn dispatch_inner(
             }
             IpcResponse::success(
                 req.id,
-                Value::String(backend.execute_action_json_with_remaining_budget(
+                Value::String(backend.execute_action_json_with_deadline(
                     request_json,
                     &caller.principal,
                     None,
                     granted,
                     true,
+                    deadline,
                     remaining_budget,
                 )),
             )

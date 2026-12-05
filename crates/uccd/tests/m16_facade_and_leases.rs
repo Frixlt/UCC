@@ -707,11 +707,12 @@ fn issue_61_m16_admission_revision_idempotency_before_hardware() {
     let mock = Arc::new(MockPlatformBackend::new(caps));
     mock.set_webcam(true).unwrap();
 
+    let clock = Arc::new(MockClock::new());
     let backend = make_test_backend_with_sysfs(
         tmp.path(),
         Arc::clone(&mock),
         Arc::new(MockSysfs::new()),
-        Arc::new(MockClock::new()),
+        Arc::clone(&clock),
     );
     backend.facade().mark_running(false);
 
@@ -1396,22 +1397,53 @@ fn issue_57_systemd_unit_grants_var_lib_ucc_and_journal_writes() {
     let unit_path = manifest_dir.join("../../uccd/uccd.service");
     let unit = std::fs::read_to_string(&unit_path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", unit_path.display()));
+    let mut in_service = false;
+    let service_lines: Vec<&str> = unit
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(';'))
+        .filter(|l| {
+            if l.starts_with('[') && l.ends_with(']') {
+                in_service = *l == "[Service]";
+                false
+            } else {
+                in_service
+            }
+        })
+        .collect();
     assert!(
-        unit.contains("ProtectSystem=strict"),
-        "uccd.service should keep ProtectSystem=strict hardening"
+        service_lines.contains(&"ProtectSystem=strict"),
+        "uccd.service [Service] should keep ProtectSystem=strict hardening"
     );
     assert!(
-        unit.contains("StateDirectory=ucc"),
-        "uccd.service must declare StateDirectory=ucc for /var/lib/ucc (#57)"
+        service_lines.contains(&"StateDirectory=ucc"),
+        "uccd.service [Service] must declare StateDirectory=ucc for /var/lib/ucc (#57)"
     );
     assert!(
-        unit.contains("StateDirectoryMode=0700"),
-        "uccd.service must protect /var/lib/ucc with mode 0700 (#57)"
+        service_lines.contains(&"StateDirectoryMode=0700"),
+        "uccd.service [Service] must protect /var/lib/ucc with mode 0700 (#57)"
     );
     assert!(
-        unit.lines()
-            .any(|l| l.starts_with("ReadWritePaths=") && l.contains("/var/lib/ucc")),
-        "uccd.service ReadWritePaths must include /var/lib/ucc (#57)"
+        service_lines.iter().any(|l| {
+            l.strip_prefix("ReadWritePaths=")
+                .is_some_and(|rhs| rhs.split_whitespace().any(|tok| tok == "/var/lib/ucc"))
+        }),
+        "uccd.service [Service] ReadWritePaths must include exact token /var/lib/ucc (#57)"
+    );
+    let nix_path = manifest_dir.join("../../nix/nixos-module.nix");
+    let nix = std::fs::read_to_string(&nix_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", nix_path.display()));
+    assert!(
+        nix.contains(r#"StateDirectory = "ucc";"#),
+        "nix/nixos-module.nix must declare StateDirectory = ucc (#57)"
+    );
+    assert!(
+        nix.contains(r#"StateDirectoryMode = "0700";"#),
+        "nix/nixos-module.nix must declare StateDirectoryMode = 0700 (#57)"
+    );
+    assert!(
+        nix.contains(r#""/var/lib/ucc""#),
+        "nix/nixos-module.nix ReadWritePaths must include /var/lib/ucc (#57)"
     );
 
     // 2. Verify live profile apply writes a clean durable record to var/lib/ucc/tx_journal.json.
@@ -1559,6 +1591,38 @@ fn issue_35_m16_set_mux_boot_mode_routes_all_three_modes() {
         deny_resp.outcome,
         ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::AuthDenied
     ));
+    assert!(
+        platform.mux_writes.lock().unwrap().is_empty(),
+        "AuthDenied SetMuxBootMode must perform zero hardware writes"
+    );
+
+    // Out-of-range mode must be rejected with ValidationError and zero hardware writes.
+    let bad_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.display.set_mux_boot_mode"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetMuxBootMode { mode: 3 }),
+        lease: None,
+    })
+    .unwrap();
+    let bad_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &bad_req,
+        ":1.35",
+        Some(1000),
+        PrivilegeLevel::ManageHardware,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(
+        bad_resp.outcome,
+        ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::ValidationError
+    ));
+    assert!(
+        platform.mux_writes.lock().unwrap().is_empty(),
+        "invalid SetMuxBootMode must perform zero hardware writes"
+    );
 
     // All three supported modes (0 -> mshybrid, 1 -> dgpu_only, 2 -> igpu_only) must route to platform.
     for (mode, expected_str, expected_hw) in [
@@ -1615,7 +1679,8 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
         Arc::new(MockSysfs::new()),
         Arc::new(MockClock::new()),
     );
-    unsup_backend.facade().mark_running(true);
+    // Use mark_running(false) to prove get_diagnostics_json itself rewrites converged -> unknown.
+    unsup_backend.facade().mark_running(false);
     let diag_unsup: GetDiagnosticsResponseDto =
         serde_json::from_str(&unsup_backend.get_diagnostics_json()).unwrap();
     assert_eq!(diag_unsup.ownership, OwnershipState::Free);
@@ -1625,13 +1690,31 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
     );
     assert_ne!(diag_unsup.transition_status, "converged");
 
-    // 2. Uwcc with legacy/unverified uwcc_info (no UWCC_FLAG_HAS_DEADMAN_TOKEN): ownership=Free, ec="unavailable".
-    let tmp_leg = tempfile::tempdir().unwrap();
+    // 2a. Uwcc with missing uwcc_info (None) must fail closed (agreeing with GetDriverHealthJSON).
+    let tmp_none = tempfile::tempdir().unwrap();
     let mut uwcc_caps = PlatformCapabilities {
         backend: ucc_hardware::PlatformBackendKind::Uwcc,
         ..Default::default()
     };
     uwcc_caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    let none_backend = make_test_backend_with_sysfs(
+        tmp_none.path(),
+        Arc::new(MockPlatformBackend::new(uwcc_caps.clone())),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    none_backend.facade().mark_running(false);
+    let diag_none: GetDiagnosticsResponseDto =
+        serde_json::from_str(&none_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_none.ownership, OwnershipState::Free);
+    assert_eq!(
+        diag_none.domain_health.get("ec").map(String::as_str),
+        Some("unavailable")
+    );
+    assert_ne!(diag_none.transition_status, "converged");
+
+    // 2b. Uwcc with legacy/unverified uwcc_info (no UWCC_FLAG_HAS_DEADMAN_TOKEN): ownership=Free, ec="unavailable".
+    let tmp_leg = tempfile::tempdir().unwrap();
     let legacy_info = ucc_hardware::uwcc::UwccInfo {
         api_version: ucc_hardware::uwcc::UWCC_API_VERSION,
         flags: ucc_hardware::uwcc::UWCC_FLAG_HAS_EC | ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN,
@@ -1652,8 +1735,35 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
         diag_leg.domain_health.get("ec").map(String::as_str),
         Some("unavailable")
     );
+    assert_ne!(diag_leg.transition_status, "converged");
 
-    // 3. Uwcc with verified C03 EC + dead-man token: ownership=Claimed, ec="healthy".
+    // 2c. WindowsWmi preview must fail closed on EC ownership (agreeing with GetDriverHealthJSON).
+    let tmp_win = tempfile::tempdir().unwrap();
+    let mut win_caps = PlatformCapabilities {
+        backend: ucc_hardware::PlatformBackendKind::WindowsWmi,
+        ..Default::default()
+    };
+    win_caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    let win_backend = make_test_backend_with_sysfs(
+        tmp_win.path(),
+        Arc::new(MockPlatformBackend::new(win_caps)),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    win_backend.facade().mark_running(false);
+    let diag_win: GetDiagnosticsResponseDto =
+        serde_json::from_str(&win_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_win.ownership, OwnershipState::Free);
+    assert_eq!(
+        diag_win.domain_health.get("ec").map(String::as_str),
+        Some("unavailable")
+    );
+    assert_ne!(diag_win.transition_status, "converged");
+
+    // 3. Uwcc with verified C03 EC + dead-man token:
+    //    - BEFORE lease is claimed (no activate_hardware/heartbeat): must report Free + ec="unavailable"!
+    //    - AFTER activate_hardware claims the dead-man lease: reports Claimed + ec="healthy".
+    //    - AFTER on_system_suspend resets the lease: reports Free + ec="unavailable".
     let tmp_ok = tempfile::tempdir().unwrap();
     let verified_info = ucc_hardware::uwcc::UwccInfo {
         api_version: ucc_hardware::uwcc::UWCC_API_VERSION,
@@ -1669,39 +1779,69 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
     )
     .with_uwcc_info(verified_info);
     ok_backend.facade().mark_running(false);
+    let diag_unclaimed: GetDiagnosticsResponseDto =
+        serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(
+        diag_unclaimed.ownership,
+        OwnershipState::Free,
+        "C03 driver without an active claimed daemon lease must report Free, got {:?}",
+        diag_unclaimed.ownership
+    );
+    assert_eq!(
+        diag_unclaimed.domain_health.get("ec").map(String::as_str),
+        Some("unavailable"),
+        "C03 driver without an active claimed daemon lease must not report healthy EC"
+    );
+    assert_ne!(diag_unclaimed.transition_status, "converged");
+
+    ok_backend.activate_hardware();
     let diag_ok: GetDiagnosticsResponseDto =
         serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
     assert!(
         matches!(diag_ok.ownership, OwnershipState::Claimed(_)),
-        "verified live Uwcc EC must report Claimed ownership, got {:?}",
+        "verified live Uwcc EC after lease claim must report Claimed ownership, got {:?}",
         diag_ok.ownership
     );
     assert_eq!(
         diag_ok.domain_health.get("ec").map(String::as_str),
         Some("healthy")
     );
+
+    ok_backend.on_system_suspend();
+    let diag_after_susp: GetDiagnosticsResponseDto =
+        serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
+    assert!(
+        !matches!(diag_after_susp.ownership, OwnershipState::Claimed(_)),
+        "resetting dead-man lease on suspend must drop Claimed ownership, got {:?}",
+        diag_after_susp.ownership
+    );
+    assert_eq!(
+        diag_after_susp.domain_health.get("ec").map(String::as_str),
+        Some("unavailable")
+    );
 }
 
 #[test]
 fn issue_55_temp_profile_rollback_overlap_and_power_change_revocation() {
     use ucc_contracts::{ActionOutcome, LeaseScope, LeaseSpec};
-    use ucc_hardware::{MockPlatformBackend, PlatformCapabilities};
+    use ucc_hardware::MockPlatformBackend;
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut caps = PlatformCapabilities {
-        backend: ucc_hardware::PlatformBackendKind::Uwcc,
-        ..Default::default()
-    };
-    caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
-    let mock = Arc::new(MockPlatformBackend::new(caps));
+    let mock = Arc::new(MockPlatformBackend::uniwill_default());
     let clock = Arc::new(MockClock::new());
+    // Seed MockSysfs power_supply AC=1 so reconcile_power_state tracks a real AC -> Battery switch.
+    let ac_dir = tmp.path().join("sys/class/power_supply/AC0");
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(ac_dir.join("type"), "Mains\n");
+    sysfs.set_file(ac_dir.join("online"), "1\n");
     let backend = make_test_backend_with_sysfs(
         tmp.path(),
         Arc::clone(&mock),
-        Arc::new(MockSysfs::new()),
+        Arc::clone(&sysfs),
         Arc::clone(&clock),
     );
     backend.facade().mark_running(false);
+    backend.reconcile_power_state(true);
     assert!(backend.set_active_profile(ucc_config::PROFILE_ID_OFFICE));
 
     // Acquire Lease 1 (quiet, priority 5, explicit, revoke_on_power_state_change=true).
@@ -1797,8 +1937,99 @@ fn issue_55_temp_profile_rollback_overlap_and_power_change_revocation() {
         "releasing higher-priority lease must restore next eligible overlapping lease (quiet)"
     );
 
-    // Power-state change must revoke Lease 1 (revoke_on_power_state_change=true) and restore base (office).
-    backend.reconcile_temp_profile_leases_on_power_change();
+    // Real power-state change (AC -> Battery via reconcile_power_state) must revoke Lease 1
+    // (revoke_on_power_state_change=true) and restore the battery base profile.
+    sysfs.set_file(ac_dir.join("online"), "0\n");
+    backend.reconcile_power_state(false);
+    let leases_after_power: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.55a", Some(1000))).unwrap();
+    assert!(
+        leases_after_power.leases.is_empty(),
+        "real AC->Battery reconcile_power_state must revoke power-state-bound TempProfile lease"
+    );
+    assert_ne!(
+        backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .desired
+            .active_profile_id,
+        ucc_config::PROFILE_ID_QUIET,
+        "power-state change must roll back expired/revoked quiet temp profile"
+    );
+
+    // Resume-time lease expiry: acquire a short-TTL TempProfile lease (quiet, distinct from base),
+    // suspend, advance clock past TTL, and verify on_system_resume() revokes it and restores base.
+    let short_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: ucc_config::PROFILE_ID_QUIET.to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(1_000),
+        }),
+    })
+    .unwrap();
+    let short_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &short_req,
+        ":1.55c",
+        Some(1002),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(short_resp.outcome, ActionOutcome::Applied { .. }));
+    backend.on_system_suspend();
+    clock.advance(std::time::Duration::from_secs(5));
+    backend.on_system_resume();
+    let leases_after_resume: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.55c", Some(1002))).unwrap();
+    assert!(
+        leases_after_resume.leases.is_empty(),
+        "on_system_resume must expire and revoke due TempProfile leases"
+    );
+    assert_ne!(
+        backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .desired
+            .active_profile_id,
+        ucc_config::PROFILE_ID_QUIET,
+        "on_system_resume must restore base profile after temp-profile lease expiry"
+    );
+
+    // Failed rollback must NOT emit ProfileApplied, must leave temp profile active in StateStore
+    // with mode_reapply_pending=true, and MUST retry and succeed once the hardware fault clears.
+    let retry_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: ucc_config::PROFILE_ID_QUIET.to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(1_000),
+        }),
+    })
+    .unwrap();
+    let retry_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &retry_req,
+        ":1.55d",
+        Some(1003),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(retry_resp.outcome, ActionOutcome::Applied { .. }));
     assert_eq!(
         backend
             .facade()
@@ -1806,8 +2037,58 @@ fn issue_55_temp_profile_rollback_overlap_and_power_change_revocation() {
             .snapshot()
             .desired
             .active_profile_id,
-        ucc_config::PROFILE_ID_OFFICE,
-        "power-state change must revoke power-bound lease and restore base profile (office)"
+        ucc_config::PROFILE_ID_QUIET
+    );
+
+    let mut state_rx = backend.facade().event_bus().subscribe_state();
+    clock.advance(std::time::Duration::from_secs(5));
+    mock.set_fail_writes(true);
+    backend.reconcile_expired_temp_profile_leases();
+
+    // No ProfileApplied event may be emitted when hardware rollback failed.
+    let mut saw_profile_applied = false;
+    while let Ok(ev) = state_rx.try_recv() {
+        if matches!(ev, ucc_contracts::SystemEvent::ProfileApplied { .. }) {
+            saw_profile_applied = true;
+        }
+    }
+    assert!(
+        !saw_profile_applied,
+        "failed rollback must NOT emit SystemEvent::ProfileApplied"
+    );
+    let snap_failed = backend.facade().state_store().snapshot();
+    assert_eq!(
+        snap_failed.desired.active_profile_id,
+        ucc_config::PROFILE_ID_QUIET,
+        "temp profile must remain active in StateStore when hardware rollback fails"
+    );
+    assert!(
+        snap_failed.applied.mode_reapply_pending,
+        "failed rollback must set mode_reapply_pending"
+    );
+
+    // Clear hardware fault and trigger next reconciliation tick -> rollback must retry & succeed!
+    mock.set_fail_writes(false);
+    backend.reconcile_expired_temp_profile_leases();
+    let mut saw_retry_applied = false;
+    while let Ok(ev) = state_rx.try_recv() {
+        if matches!(ev, ucc_contracts::SystemEvent::ProfileApplied { .. }) {
+            saw_retry_applied = true;
+        }
+    }
+    assert!(
+        saw_retry_applied,
+        "successful retry after fault clearance must emit SystemEvent::ProfileApplied"
+    );
+    let snap_recovered = backend.facade().state_store().snapshot();
+    assert_ne!(
+        snap_recovered.desired.active_profile_id,
+        ucc_config::PROFILE_ID_QUIET,
+        "retry after fault clearance must restore base profile"
+    );
+    assert!(
+        !snap_recovered.applied.mode_reapply_pending,
+        "successful rollback retry must clear mode_reapply_pending"
     );
 }
 
@@ -1825,11 +2106,12 @@ fn issue_56_unified_ingress_deadline_propagates_to_execution() {
     caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
     caps.device.webcam_switch = true;
     let mock = Arc::new(MockPlatformBackend::new(caps));
+    let clock = Arc::new(MockClock::new());
     let backend = make_test_backend_with_sysfs(
         tmp.path(),
         Arc::clone(&mock),
         Arc::new(MockSysfs::new()),
-        Arc::new(MockClock::new()),
+        Arc::clone(&clock),
     );
     backend.facade().mark_running(false);
 
@@ -1881,5 +2163,51 @@ fn issue_56_unified_ingress_deadline_propagates_to_execution() {
     assert!(
         matches!(ok_resp.outcome, ActionOutcome::Applied { .. }),
         "non-expired remaining_budget must apply normally, got {ok_resp:?}"
+    );
+
+    // 10 ms ingress deadline anchored at t0; when monotonic clock advances to t0 + 11 ms
+    // before backend execution, the backend must NOT re-anchor remaining_budget to a fresh
+    // window and must NOT mutate webcam hardware.
+    let short_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.display.set_webcam"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: Some(10),
+        payload: ActionPayload::Core(CoreCommand::SetWebcam { enabled: true }),
+        lease: None,
+    })
+    .unwrap();
+    let ingress_t0 = ucc_hardware::Clock::now(clock.as_ref());
+    let abs_deadline = ingress_t0 + Duration::from_millis(10);
+    // Advance clock to 11 ms past ingress (past the 10 ms deadline).
+    clock.advance(Duration::from_millis(11));
+    let writes_before_11ms = mock.journal().len();
+    let late_resp: ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json_with_deadline(
+            &short_req,
+            ":1.56-ipc",
+            Some(1000),
+            PrivilegeLevel::Control,
+            true,
+            Some(abs_deadline),
+            Some(Duration::from_millis(2)),
+        ))
+        .unwrap();
+    assert!(
+        matches!(
+            late_resp.outcome,
+            ActionOutcome::CancelledBeforeExecution
+                | ActionOutcome::Rejected(ucc_contracts::ActionError {
+                    code: ucc_contracts::ActionErrorCode::DeadlineExceeded,
+                    ..
+                })
+        ),
+        "10 ms deadline expired at 11 ms must not execute, got {late_resp:?}"
+    );
+    assert_eq!(
+        mock.journal().len(),
+        writes_before_11ms,
+        "expired 10 ms command at 11 ms must perform zero webcam hardware writes"
     );
 }

@@ -4022,12 +4022,13 @@ macro_rules! impl_uccd_methods {
                             return serde_json::to_string(&dto)
                                 .unwrap_or_else(|_| "{}".to_string());
                         }
-                        b.execute_action_json_with_remaining_budget(
+                        b.execute_action_json_with_deadline(
                             &req_owned,
                             &caller,
                             Some(caller_uid),
                             granted,
                             false,
+                            deadline,
                             remaining_budget,
                         )
                     })

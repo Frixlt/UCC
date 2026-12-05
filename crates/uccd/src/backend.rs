@@ -565,6 +565,7 @@ pub struct LiveUccdBackend {
     pub(super) telemetry_poll_in_flight: AtomicBool,
     pub(super) hardware_activation_pending: AtomicBool,
     pub(super) hardware_activated: AtomicBool,
+    pub(super) deadman_lease_active: AtomicBool,
     pub(super) activation_wait: Arc<(Mutex<bool>, Condvar)>,
     pub(super) activation_waiters: AtomicUsize,
     pub(super) in_flight_ops_wait: Arc<(Mutex<usize>, Condvar)>,
@@ -901,6 +902,7 @@ impl LiveUccdBackend {
             telemetry_poll_in_flight: AtomicBool::new(false),
             hardware_activation_pending: AtomicBool::new(false),
             hardware_activated: AtomicBool::new(false),
+            deadman_lease_active: AtomicBool::new(false),
             activation_wait: Arc::new((Mutex::new(false), Condvar::new())),
             activation_waiters: AtomicUsize::new(0),
             in_flight_ops_wait: Arc::new((Mutex::new(0), Condvar::new())),
@@ -2095,6 +2097,12 @@ impl LiveUccdBackend {
             return;
         };
         self.hardware_activated.store(true, Ordering::SeqCst);
+        if self.platform.kind() == ucc_hardware::PlatformBackendKind::Uwcc
+            && system_info::classify_uwcc_deadman_health(self.uwcc_info).0
+        {
+            let claimed = self.platform.heartbeat_deadman().is_ok();
+            self.deadman_lease_active.store(claimed, Ordering::SeqCst);
+        }
         self.capture_initial_cpu_defaults();
         self.capture_initial_tdp_defaults();
 
@@ -2236,13 +2244,18 @@ impl LiveUccdBackend {
 
     /// Expires due temporary-profile leases and restores the next eligible lease or the base
     /// profile through the shared transaction path (`#55`).
+    ///
+    /// Uses two-phase reconciliation: hardware rollback runs BEFORE committing `StateStore` and
+    /// emitting `SystemEvent::ProfileApplied`. If hardware rollback fails, the temp profile
+    /// stays active, no false `ProfileApplied` is emitted, `mode_reapply_pending` is raised, and
+    /// subsequent ticks retry automatically once the hardware fault clears.
     pub fn reconcile_expired_temp_profile_leases(&self) {
         if self.expire_due_power_requests() && self.facade.allows_mutation() {
             self.reconcile_power_state(false);
         }
         let base_id = self.base_profile_id_for_current_power_state();
-        if let Some(target_id) = self.facade.sync_temp_profile_leases(&base_id) {
-            self.apply_reconciled_lease_profile(&target_id, &base_id);
+        if let Some(target_id) = self.facade.pending_expired_temp_profile_target(&base_id) {
+            let _ = self.apply_reconciled_lease_profile(&target_id, &base_id, false);
         }
     }
 
@@ -2250,14 +2263,33 @@ impl LiveUccdBackend {
     /// next eligible lease or base profile (`#55`).
     pub fn reconcile_temp_profile_leases_on_power_change(&self) {
         let base_id = self.base_profile_id_for_current_power_state();
-        if let Some(target_id) = self.facade.revoke_power_state_bound_leases(&base_id) {
-            self.apply_reconciled_lease_profile(&target_id, &base_id);
+        if let Some(target_id) = self
+            .facade
+            .pending_power_change_temp_profile_target(&base_id)
+        {
+            let _ = self.apply_reconciled_lease_profile(&target_id, &base_id, false);
         }
     }
 
-    pub(super) fn apply_reconciled_lease_profile(&self, target_id: &str, base_id: &str) {
-        if ucc_config::is_read_only_preview() || !self.facade.allows_mutation() {
-            return;
+    pub(super) fn apply_reconciled_lease_profile(
+        &self,
+        target_id: &str,
+        base_id: &str,
+        allow_during_resume: bool,
+    ) -> bool {
+        if ucc_config::is_read_only_preview()
+            || (!allow_during_resume && !self.facade.allows_mutation())
+        {
+            return false;
+        }
+        // Guard against a concurrent M16 SetTempProfile/AcquireLease that already installed a
+        // newer active TempProfile lease with a different target.
+        let active_target_now = self
+            .facade
+            .active_temp_profile_lease_target()
+            .unwrap_or_else(|| base_id.to_string());
+        if active_target_now != target_id {
+            return false;
         }
         let ok = if target_id.is_empty() || target_id == base_id {
             ucc_dbus::UccdBackend::set_temp_profile(self, "")
@@ -2265,12 +2297,24 @@ impl LiveUccdBackend {
             let resolved = self.resolve_temp_profile_alias(target_id);
             ucc_dbus::UccdBackend::set_temp_profile(self, &resolved)
         };
-        if !ok {
-            self.facade.state_store().commit_transition(|st| {
-                st.applied.mode_reapply_pending = true;
-                *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
-            });
+        if ok {
+            let _ = self
+                .facade
+                .commit_reconciled_temp_profile(target_id, base_id);
+        } else {
+            self.set_mode_reapply_pending(true);
+            let _ = self
+                .facade
+                .state_store()
+                .try_commit_transition_result(None, |st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                    Ok::<_, ()>(())
+                });
         }
+        ok
     }
 
     /// Runs one synchronous hardware telemetry poll and stores latest snapshot + history.
@@ -2367,6 +2411,7 @@ impl LiveUccdBackend {
         }
         let base_id = self.base_profile_id_for_current_power_state();
         let _ = self.facade.revoke_power_state_bound_leases(&base_id);
+        self.deadman_lease_active.store(false, Ordering::SeqCst);
         self.cooler_suspending.store(true, Ordering::SeqCst);
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(true);
@@ -2424,6 +2469,7 @@ impl LiveUccdBackend {
         }
         self.facade.mark_resuming();
         self.platform.reset_deadman_lease();
+        self.deadman_lease_active.store(false, Ordering::SeqCst);
         self.invalidate_nvml_power_caches();
         self.lock_mutex(&self.telemetry).reset_energy_baselines();
         self.cooler_suspending.store(false, Ordering::SeqCst);
@@ -2464,6 +2510,18 @@ impl LiveUccdBackend {
         self.restore_usb_sleep_charging_from_settings();
         self.restore_fn_lock_from_settings();
         self.sync_mode_button_ec_enable(false);
+        // #55: Prune expired power requests and TempProfile leases BEFORE power reconciliation
+        // and BEFORE opening external mutations via mark_running().
+        if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+            let _ = self.expire_due_power_requests();
+            let base_id = self.base_profile_id_for_current_power_state();
+            let expired_target = self.facade.pending_expired_temp_profile_target(&base_id);
+            if !reconcile_power {
+                if let Some(target_id) = expired_target {
+                    let _ = self.apply_reconciled_lease_profile(&target_id, &base_id, true);
+                }
+            }
+        }
         let applied_profile = if reconcile_power {
             if self.write_aborted_by_shutdown() || self.sleep_epoch.load(Ordering::SeqCst) != epoch
             {
@@ -2487,8 +2545,15 @@ impl LiveUccdBackend {
             self.apply_charging_settings_for_profile(&active);
         }
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+            if !ucc_config::is_read_only_preview()
+                && !self.is_vendor_unsupported()
+                && self.platform.kind() == ucc_hardware::PlatformBackendKind::Uwcc
+                && system_info::classify_uwcc_deadman_health(self.uwcc_info).0
+            {
+                let claimed = self.platform.heartbeat_deadman().is_ok();
+                self.deadman_lease_active.store(claimed, Ordering::SeqCst);
+            }
             self.facade.mark_running(self.is_vendor_unsupported());
-            self.reconcile_expired_temp_profile_leases();
         }
     }
 
