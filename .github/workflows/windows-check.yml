@@ -78,10 +78,10 @@ jobs:
       - name: Verify native Windows MSVC host target
         shell: bash
         run: |
-          rustc -vV | grep -q 'host: x86_64-pc-windows-msvc'
+          rustc -vV | grep -F 'host: x86_64-pc-windows-msvc'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: win-msvc-native
+          key: win-msvc-native-v2
           workspaces: |
             . -> target
             tools -> tools/target
