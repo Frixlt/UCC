@@ -1075,5 +1075,65 @@ BLOCKED
             design_with_rel_errs,
         )
 
+    def test_release_gate_auto_routing_for_rc_and_ga_versions(self) -> None:
+        # Prerelease tags route to K-1 design so v1.2 RC staging can produce soak evidence.
+        self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("1.2.0-rc.1"),
+            ("design", None, True),
+        )
+        self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("v1.2.0-rc.1"),
+            ("design", None, True),
+        )
+        self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("2.0.0-alpha.1"),
+            ("design", None, True),
+        )
+        # Final GA tags >= 1.2.0 must strictly enforce release-gate.
+        self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("1.2.0"),
+            ("release-gate", "1.2.0", False),
+        )
+        self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("v1.2.0"),
+            ("release-gate", "1.2.0", False),
+        )
+        self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("1.10.0"),
+            ("release-gate", "1.2.0", False),
+        )
+        self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("2.0.0"),
+            ("release-gate", "2.0.0", False),
+        )
+        # Pre-1.2 maintenance versions stay on K-1 design.
+        self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("1.1.3"),
+            ("design", None, False),
+        )
+        # Malformed versions must fail closed.
+        for bad in ("", "v1.2", "1.2.0-", "main", "1.2.0..1"):
+            with self.assertRaises(ValueError):
+                check_arch_docs.resolve_release_gate_routing(bad)
+
+        # End-to-end CLI routing on live repo: v1.2.0-rc.1 passes staging; v1.2.0 is blocked by unmet GA evidence.
+        rc_exit = check_arch_docs.main(
+            ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "v1.2.0-rc.1"]
+        )
+        self.assertEqual(rc_exit, 0, "v1.2.0-rc.1 prerelease staging must pass K-1 design check")
+
+        ga_exit = check_arch_docs.main(
+            ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "v1.2.0"]
+        )
+        self.assertEqual(
+            ga_exit, 1, "final v1.2.0 tag must remain blocked when GA evidence is unmet"
+        )
+
+        bad_exit = check_arch_docs.main(
+            ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "not-a-semver"]
+        )
+        self.assertEqual(bad_exit, 1, "malformed --release-version must fail closed")
+
+
 if __name__ == "__main__":
     unittest.main()

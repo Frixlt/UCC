@@ -1484,6 +1484,36 @@ def check_repo_consistency(
     return errors
 
 
+SEMVER_RELEASE_RE = re.compile(
+    r"\Av?(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)"
+    r"(?:-(?P<prerelease>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
+)
+
+
+def resolve_release_gate_routing(version: str) -> tuple[str, str | None, bool]:
+    """Resolve `(mode, target_release, is_prerelease)` from a release version or tag.
+
+    Prerelease versions (e.g. `1.2.0-rc.1`, `v1.2.0-rc.1`, `2.0.0-alpha.1`) route to
+    `design` so RC staging can run and produce hardware soak evidence without being
+    deadlocked by the GA gate. Final GA versions (`>= 1.2.0`) strictly require
+    `release-gate` for their target release line (`1.2.0` or `2.0.0`).
+    """
+    m = SEMVER_RELEASE_RE.match(version.strip())
+    if not m:
+        raise ValueError(f"invalid semantic release version: {version!r}")
+    major = int(m.group("major"))
+    minor = int(m.group("minor"))
+    is_prerelease = m.group("prerelease") is not None
+    if is_prerelease:
+        return ("design", None, True)
+    if major >= 2:
+        return ("release-gate", "2.0.0", False)
+    if major == 1 and minor >= 2:
+        return ("release-gate", "1.2.0", False)
+    return ("design", None, False)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Verify architecture docs consistency (K-1 design check) or real release evidence gate."
@@ -1491,15 +1521,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", default=".")
     parser.add_argument(
         "--mode",
-        choices=("design", "release-gate"),
+        choices=("design", "release-gate", "auto"),
         default="design",
-        help="Check mode: `design` verifies architectural consistency; `release-gate` enforces signed/SHA release evidence.",
+        help="Check mode: `design` verifies architectural consistency; `release-gate` enforces signed/SHA release evidence; `auto` routes by --release-version.",
     )
     parser.add_argument(
         "--target-release",
         choices=tuple(sorted(RELEASE_ORDER.keys())),
         default=None,
         help="Target release for `--mode release-gate` (e.g. 1.2.0 or 2.0.0).",
+    )
+    parser.add_argument(
+        "--release-version",
+        default=None,
+        help="Semantic release version or tag for `--mode auto` (e.g. 1.2.0-rc.1 or 1.2.0).",
     )
     parser.add_argument(
         "--trust-anchors",
@@ -1512,12 +1547,37 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional expected 40-hex Git commit SHA for `--mode release-gate`.",
     )
     args = parser.parse_args(argv)
-    if args.mode == "design" and args.target_release is not None:
-        parser.error("--target-release is only valid with --mode release-gate")
+    if args.mode == "design":
+        if args.target_release is not None:
+            parser.error("--target-release is only valid with --mode release-gate")
+        if args.release_version is not None:
+            parser.error("--release-version is only valid with --mode auto")
+        effective_mode = "design"
+        effective_target = None
+        is_prerelease = False
+    elif args.mode == "release-gate":
+        if args.release_version is not None:
+            parser.error("--release-version is only valid with --mode auto")
+        effective_mode = "release-gate"
+        effective_target = args.target_release
+        is_prerelease = False
+    else:
+        if args.target_release is not None:
+            parser.error("--target-release cannot be combined with --mode auto")
+        if not args.release_version:
+            parser.error("--release-version is required with --mode auto")
+        try:
+            effective_mode, effective_target, is_prerelease = resolve_release_gate_routing(
+                args.release_version
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
     errors = check_repo_consistency(
         Path(args.repo_root).resolve(),
-        mode=args.mode,
-        target_release=args.target_release,
+        mode=effective_mode,
+        target_release=effective_target,
         trust_anchors_path=Path(args.trust_anchors).resolve() if args.trust_anchors else None,
         expected_revision=args.expected_revision,
     )
@@ -1525,8 +1585,12 @@ def main(argv: list[str] | None = None) -> int:
         for err in errors:
             print(f"error: {err}", file=sys.stderr)
         return 1
-    if args.mode == "release-gate":
-        print(f"Release evidence gate ({args.target_release}): PASS")
+    if effective_mode == "release-gate":
+        print(f"Release evidence gate ({effective_target}): PASS")
+    elif is_prerelease:
+        print(
+            f"Architecture docs consistency check (K-1 design, prerelease staging for {args.release_version}): OK"
+        )
     else:
         print("Architecture docs consistency check (K-1 design): OK")
     return 0

@@ -472,3 +472,73 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         }
     }
 }
+
+/// Issue #53: `release.yml` must route `verify` via `--mode auto --release-version` so v1.2 RC
+/// staging runs K-1 design verification while final GA tags remain gated by release-gate, and
+/// prerelease tags must stay isolated from production Pages and `main` PKGBUILD sync.
+#[test]
+fn issue53_release_workflow_routes_rc_staging_and_protects_ga_and_pages_channels() {
+    let workflow_path = workspace_root().join(".github/workflows/release.yml");
+    let workflow = fs::read_to_string(&workflow_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
+
+    let verify_pos = workflow
+        .find(
+            "
+  verify:
+",
+        )
+        .expect("release.yml must define verify job");
+    let dist_pos = workflow
+        .find(
+            "
+  dist:
+",
+        )
+        .expect("release.yml must define dist job");
+    let publish_pos = workflow
+        .find(
+            "
+  publish:
+",
+        )
+        .expect("release.yml must define publish job");
+    let arch_pos = workflow
+        .find(
+            "
+  arch-packages:
+",
+        )
+        .expect("release.yml must define arch-packages job");
+    let pages_pos = workflow
+        .find(
+            "
+  publish-arch-repo:
+",
+        )
+        .expect("release.yml must define publish-arch-repo job");
+
+    let verify_block = &workflow[verify_pos..dist_pos];
+    let publish_block = &workflow[publish_pos..arch_pos];
+    let pages_block = &workflow[pages_pos..];
+
+    assert!(
+        verify_block.contains(
+            r#"scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION""#,
+        ),
+        "verify job must route release-gate vs prerelease staging via check_arch_docs.py --mode auto --release-version"
+    );
+    assert!(
+        publish_block.contains("extra+=(--prerelease)"),
+        "publish job must mark prerelease tags with --prerelease on GitHub Releases"
+    );
+    assert!(
+        publish_block.contains("Skipping main PKGBUILD sync for prerelease"),
+        "publish job must skip syncing main PKGBUILD on prerelease tags"
+    );
+    assert!(
+        pages_block.contains("Skipping Pages deploy for prerelease")
+            && pages_block.contains("deploy_pages=false"),
+        "publish-arch-repo job must prevent prerelease tags from deploying to production Pages"
+    );
+}

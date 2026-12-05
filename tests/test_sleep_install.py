@@ -141,5 +141,63 @@ ucc_restore_settings "$2"
             self.assertFalse(settings.exists())
 
 
+class PkgbuildParallelismTest(unittest.TestCase):
+    def _resolve_jobs(self, env_overrides: dict[str, str]) -> tuple[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in {
+            'CMAKE_BUILD_PARALLEL_LEVEL', 'MAKEFLAGS', 'CARGO_BUILD_JOBS'
+        }}
+        env.update(env_overrides)
+        script = (
+            'set -e\n'
+            'source "$1"\n'
+            'printf "CARGO=%s\\nCMAKE=%s\\n" "$(_cargo_build_jobs)" "$(_cmake_build_jobs)"\n'
+        )
+        res = subprocess.run(
+            ['bash', '-c', script, 'test', str(SOURCE / 'PKGBUILD')],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        parsed = {}
+        for line in res.stdout.splitlines():
+            k, _, v = line.partition('=')
+            parsed[k] = v.strip()
+        return parsed['CARGO'], parsed['CMAKE']
+
+    def test_makeflags_limits_both_cargo_and_cmake_stages(self):
+        for mf in ('-j2', '-j 2', '--jobs=2', '--jobs 2', '-l4 -j2', '-j4 -j2'):
+            cargo_jobs, cmake_jobs = self._resolve_jobs({'MAKEFLAGS': mf})
+            self.assertEqual((cargo_jobs, cmake_jobs), ('2', '2'), f'failed for MAKEFLAGS={mf!r}')
+
+    def test_cargo_build_jobs_limits_cmake_stage_too(self):
+        self.assertEqual(self._resolve_jobs({'CARGO_BUILD_JOBS': '2'}), ('2', '2'))
+
+    def test_cmake_parallel_level_takes_precedence_for_cmake(self):
+        self.assertEqual(
+            self._resolve_jobs({'CMAKE_BUILD_PARALLEL_LEVEL': '3', 'CARGO_BUILD_JOBS': '2'}),
+            ('2', '3'),
+        )
+        self.assertEqual(
+            self._resolve_jobs({'CMAKE_BUILD_PARALLEL_LEVEL': '2', 'MAKEFLAGS': '-j8'}),
+            ('2', '2'),
+        )
+
+    def test_invalid_or_empty_settings_fall_back_to_nproc(self):
+        expected = str(os.cpu_count() or 1)
+        for overrides in (
+            {},
+            {'MAKEFLAGS': '-j'},
+            {'MAKEFLAGS': '-j0'},
+            {'CMAKE_BUILD_PARALLEL_LEVEL': 'abc'},
+            {'CARGO_BUILD_JOBS': '0'},
+        ):
+            self.assertEqual(
+                self._resolve_jobs(overrides),
+                (expected, expected),
+                f'unexpected fallback for {overrides!r}',
+            )
+
+
 if __name__ == '__main__':
     unittest.main()

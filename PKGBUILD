@@ -25,6 +25,9 @@ install=ucc.install
 # Settings are created/imported locally, never shipped in the public package.
 # Release tarball checksum is populated by `cargo xtask release` (or overridden via UCC_TARBALL_SHA256).
 # Local source-tree builds set UCC_SOURCE_DIR=/path/to/UCC and bypass tarball download.
+# Low-impact local build (limits both Cargo and CMake/Ninja stages):
+#   UCC_SOURCE_DIR=/path/to/UCC MAKEFLAGS=-j2 makepkg -sf
+#   (or set CARGO_BUILD_JOBS=2 / CMAKE_BUILD_PARALLEL_LEVEL=2)
 _release_sha256='0000000000000000000000000000000000000000000000000000000000000000'
 if [[ -n ${UCC_SOURCE_DIR:-} ]]; then
   source=()
@@ -55,23 +58,84 @@ prepare() {
   (cd "$source_root" || exit 1; cargo fetch --locked --target "$(rustc --print host-tuple)")
 }
 
+_extract_makeflags_jobs() {
+  local raw="${1:-}"
+  local token expect_val=0 jobs=""
+  local -a tokens=()
+  read -r -a tokens <<< "$raw"
+  for token in "${tokens[@]}"; do
+    if (( expect_val )); then
+      if [[ "$token" =~ ^[1-9][0-9]*$ ]]; then
+        jobs="$token"
+      fi
+      expect_val=0
+      continue
+    fi
+    case "$token" in
+      -j|--jobs)
+        expect_val=1
+        ;;
+      -j[1-9]*)
+        if [[ "${token#-j}" =~ ^[1-9][0-9]*$ ]]; then
+          jobs="${token#-j}"
+        fi
+        ;;
+      --jobs=*)
+        if [[ "${token#--jobs=}" =~ ^[1-9][0-9]*$ ]]; then
+          jobs="${token#--jobs=}"
+        fi
+        ;;
+    esac
+  done
+  printf '%s' "$jobs"
+}
+
+_cmake_build_jobs() {
+  if [[ "${CMAKE_BUILD_PARALLEL_LEVEL:-}" =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s' "$CMAKE_BUILD_PARALLEL_LEVEL"
+    return 0
+  fi
+  local mf_jobs
+  mf_jobs=$(_extract_makeflags_jobs "${MAKEFLAGS:-}")
+  if [[ -n "$mf_jobs" ]]; then
+    printf '%s' "$mf_jobs"
+    return 0
+  fi
+  if [[ "${CARGO_BUILD_JOBS:-}" =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s' "$CARGO_BUILD_JOBS"
+    return 0
+  fi
+  nproc
+}
+
+_cargo_build_jobs() {
+  if [[ "${CARGO_BUILD_JOBS:-}" =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s' "$CARGO_BUILD_JOBS"
+    return 0
+  fi
+  _cmake_build_jobs
+}
+
 build() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
-  local encoded_rustflags
+  local encoded_rustflags cargo_jobs cmake_jobs
   encoded_rustflags=$(_encoded_rustflags "$source_root")
-  (cd "$source_root" || exit 1; unset RUSTFLAGS; CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" cargo build --workspace --bins --release --locked --offline --target-dir "$srcdir/rust")
+  cargo_jobs=$(_cargo_build_jobs)
+  cmake_jobs=$(_cmake_build_jobs)
+  (cd "$source_root" || exit 1; unset RUSTFLAGS; CARGO_BUILD_JOBS="$cargo_jobs" CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" cargo build --workspace --bins --release --locked --offline --target-dir "$srcdir/rust")
   cmake -S "$source_root" -B "$srcdir/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
     -DBUILD_GUI=ON -DBUILD_CLI=OFF -DBUILD_DESKTOP_TRAY=OFF -DBUILD_SESSION_AGENT=OFF \
     -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_TESTS=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON
-  cmake --build "$srcdir/build" -j"$(nproc)"
+  cmake --build "$srcdir/build" --parallel "$cmake_jobs"
 }
 
 check() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
-  local encoded_rustflags
+  local encoded_rustflags cargo_jobs
   encoded_rustflags=$(_encoded_rustflags "$source_root")
-  (cd "$source_root" || exit 1; unset RUSTFLAGS; CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust")
+  cargo_jobs=$(_cargo_build_jobs)
+  (cd "$source_root" || exit 1; unset RUSTFLAGS; CARGO_BUILD_JOBS="$cargo_jobs" CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust")
   bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"
 }
 

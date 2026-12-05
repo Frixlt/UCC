@@ -136,12 +136,23 @@ ucc_migrate_sleep_hook() {
 }
 
 post_upgrade() {
+  local new_ver="${1:-}"
+  local old_ver="${2:-}"
   ucc_restore_settings
   if [ -d /run/systemd/system ]; then
     # Replace old suspend-target links while preserving disabled or runtime-only hooks.
     ucc_migrate_sleep_hook
     systemctl daemon-reload 2>/dev/null || true
     systemctl reload dbus.service 2>/dev/null || true
+    if systemctl is-active --quiet uccd.service 2>/dev/null; then
+      if [ -n "$old_ver" ] && [ -n "$new_ver" ]; then
+        echo ":: uccd.service is still running from ${old_ver} while ${new_ver} is now installed."
+      else
+        echo ":: uccd.service is still running the previous binary."
+      fi
+      echo ":: Run 'sudo systemctl restart uccd.service' and restart desktop clients when ready."
+      return 0
+    fi
   fi
 
   echo ":: Restart uccd and desktop clients when ready to use the upgraded version."

@@ -570,4 +570,94 @@ mod tests {
         assert!(rendered.contains("[PLAYING]"));
         assert!(rendered.contains("[PAUSED]"));
     }
+
+    #[test]
+    fn interactive_tui_sanitizes_and_truncates_status_message() {
+        let mut session = StandSession::new(2, "tui-sanitize-test");
+        let long_cmd = format!("\x1b[31m\u{202E}{}\x1b[0m\nq\n", "X".repeat(120));
+        let mut out = Vec::new();
+        let summary =
+            run_interactive_tui(&mut session, long_cmd.as_bytes(), &mut out, 60, false).unwrap();
+        assert_eq!(summary.commands_processed, 2);
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(
+            !rendered.contains("\x1b[31m"),
+            "ANSI color escape leaked into rendered TUI frame"
+        );
+        assert!(
+            !rendered.contains('\u{202E}'),
+            "BiDi override character leaked into rendered TUI frame"
+        );
+        let status_lines: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("[PAUSED] Unknown command:"))
+            .collect();
+        assert_eq!(status_lines.len(), 1, "expected 1 truncated status line");
+        assert!(
+            status_lines[0].chars().count() <= 60,
+            "status line exceeded width 60: {}",
+            status_lines[0]
+        );
+    }
+
+    #[test]
+    fn interactive_tui_drains_oversized_line_without_spurious_command() {
+        let mut session = StandSession::new(3, "tui-oversize-test");
+        let mut input = vec![b'a'; 5000];
+        input.extend_from_slice(b"\nn\nq\n");
+        let mut out = Vec::new();
+        let summary = run_interactive_tui(&mut session, &input[..], &mut out, 80, false).unwrap();
+        assert_eq!(summary.commands_processed, 3);
+        assert_eq!(summary.final_step, 1);
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("ERR: command exceeds 4096 bytes"));
+    }
+
+    #[test]
+    fn interactive_tui_play_then_quit_clears_playing_flag() {
+        let mut session = StandSession::new(4, "tui-play-quit-test");
+        let cmds = b"play 2\nq\n";
+        let mut out = Vec::new();
+        let summary = run_interactive_tui(&mut session, &cmds[..], &mut out, 80, false).unwrap();
+        assert_eq!(summary.commands_processed, 2);
+        assert_eq!(summary.final_step, 2);
+        assert!(!summary.playing, "quit must clear playing flag");
+    }
+
+    struct BrokenPipeWriter {
+        fail_after: usize,
+        writes: usize,
+    }
+
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.writes >= self.fail_after {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+            }
+            self.writes += 1;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.writes >= self.fail_after {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn interactive_tui_handles_broken_pipe_and_reports_failed_restore() {
+        let mut session = StandSession::new(5, "tui-broken-pipe-test");
+        let cmds = b"n\nq\n";
+        let mut writer = BrokenPipeWriter {
+            fail_after: 1,
+            writes: 0,
+        };
+        let summary = run_interactive_tui(&mut session, &cmds[..], &mut writer, 80, true).unwrap();
+        assert!(
+            !summary.terminal_restored,
+            "failed restore write must report terminal_restored = false"
+        );
+    }
 }

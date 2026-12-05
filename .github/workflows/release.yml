@@ -79,17 +79,9 @@ jobs:
           cargo run -p xtask --locked -- phase2-check
           cargo run -p xtask --locked -- phase3-check
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
-          case "$VERSION" in
-            1.[2-9].*|1.[1-9][0-9].*)
-              python3 scripts/check_arch_docs.py --repo-root . --mode release-gate --target-release 1.2.0
-              ;;
-            [2-9].*)
-              python3 scripts/check_arch_docs.py --repo-root . --mode release-gate --target-release 2.0.0
-              ;;
-            *)
-              python3 scripts/check_arch_docs.py --repo-root . --mode design
-              ;;
-          esac
+          # Prerelease tags (e.g. 1.2.0-rc.1) run K-1 design verification for RC staging;
+          # final GA tags (>= 1.2.0) enforce the signed release-gate evidence check.
+          python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION"
       - name: Run Phase 2 simulation workspace (sim-mode-a clippy & tests)
         run: |
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
@@ -309,6 +301,10 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "Skipping main PKGBUILD sync for prerelease ${VERSION}"
+            exit 0
+          fi
           SHA256="$(awk '{print $1}' "release-assets/ucc-${VERSION}.tar.gz.sha256")"
           if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
             echo "Invalid SHA-256 digest: $SHA256" >&2
