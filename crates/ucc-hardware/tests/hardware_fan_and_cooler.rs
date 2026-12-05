@@ -150,32 +150,38 @@ fn n14_cpu_worker_ebusy_on_performance_must_not_permanently_disable_epp() {
         panic!("Failed to read {}: {e}", worker_src_path.display());
     });
 
-    if let Some(ebusy_idx) = worker_src.find("libc::EBUSY") {
-        let after_ebusy = &worker_src[ebusy_idx..];
-        if let Some(open_brace) = after_ebusy.find('{') {
-            let mut depth = 0usize;
-            let mut block_end = after_ebusy.len();
-            for (i, ch) in after_ebusy[open_brace..].char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            block_end = open_brace + i + 1;
-                            break;
-                        }
-                    }
-                    _ => {}
+    let ebusy_idx = worker_src
+        .find("libc::EBUSY")
+        .expect("N14: expected libc::EBUSY check in src/cpu/worker.rs");
+    let after_ebusy = &worker_src[ebusy_idx..];
+    let if_ebusy_idx = after_ebusy
+        .find("if is_ebusy")
+        .expect("N14: expected `if is_ebusy` handler after libc::EBUSY check");
+    let after_if_ebusy = &after_ebusy[if_ebusy_idx..];
+    let open_brace = after_if_ebusy
+        .find('{')
+        .expect("N14: expected block body for `if is_ebusy`");
+    let mut depth = 0usize;
+    let mut block_end = after_if_ebusy.len();
+    for (i, ch) in after_if_ebusy[open_brace..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    block_end = open_brace + i + 1;
+                    break;
                 }
             }
-            let ebusy_block = &after_ebusy[open_brace..block_end];
-            assert!(
-                !ebusy_block.contains("no_epp_write_quirk = true"),
-                "N14: transient EBUSY on EPP write (e.g. under `performance` governor) must not \
-                 permanently set `no_epp_write_quirk = true`; found in EBUSY handler:\n{ebusy_block}"
-            );
+            _ => {}
         }
     }
+    let ebusy_block = &after_if_ebusy[open_brace..block_end];
+    assert!(
+        !ebusy_block.contains("no_epp_write_quirk = true"),
+        "N14: transient EBUSY on EPP write (e.g. under `performance` governor) must not \
+         permanently set `no_epp_write_quirk = true`; found in EBUSY handler:\n{ebusy_block}"
+    );
 
     // 2. Verify runtime transition on `CpuWorker`: applying `performance` then `powersave` with
     //    `balance_power` EPP succeeds and writes the requested EPP under `powersave`.

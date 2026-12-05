@@ -183,15 +183,40 @@ fn p0_11_hid_lightbar_addresses_all_zones_and_caps_600b_brightness_to_50() {
 
 #[test]
 fn p0_12_hid_find_device_filters_vendor_usage_page_or_interface() {
-    use std::path::Path;
+    use ucc_lighting::{
+        HidDeviceInfo, MockHidTransport, UniwillHidTransport, ITE_KEYBOARD_PRODUCT_ID_CE00,
+        ITE_VENDOR_ID,
+    };
+    let mock = Arc::new(MockHidTransport::new(vec![
+        HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_ID_CE00,
+            path: "/dev/hidraw-boot".to_string(),
+        },
+        HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_ID_CE00,
+            path: "/dev/hidraw-vendor".to_string(),
+        },
+    ]));
+    mock.set_device_usage_page("/dev/hidraw-boot", 0x0001);
+    mock.set_device_usage_page("/dev/hidraw-vendor", 0xFF03);
 
-    let hid_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hid_transport.rs");
-    let source = fs::read_to_string(&hid_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", hid_path.display()));
-
+    let transport = UniwillHidTransport::new(Arc::clone(&mock) as _);
     assert!(
-        source.contains("usage_page") || source.contains("interface_number"),
-        "P0-12: hid_transport.rs must filter HID interfaces by vendor usage_page or interface_number instead of matching only VID/PID"
+        transport.detect_keyboard().unwrap().is_some(),
+        "P0-12: vendor usage_page 0xFF03 interface must be detected"
+    );
+    transport.write_keyboard_brightness(128).unwrap();
+
+    let reports = mock.recorded_reports();
+    assert!(
+        !reports.is_empty(),
+        "P0-12: expected HID reports written to vendor interface"
+    );
+    assert!(
+        reports.iter().all(|(path, _)| path == "/dev/hidraw-vendor"),
+        "P0-12: HID writes must target only vendor usage_page interface, got: {reports:?}"
     );
 }
 

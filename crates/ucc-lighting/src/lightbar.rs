@@ -722,6 +722,8 @@ impl LightbarController {
     pub fn restore_config_preserving_error(&mut self, prev: LightbarSettings) {
         if prev.lid_logo.is_some() {
             self.pending_lid_logo_off = false;
+        } else if self.config.lid_logo.is_some() && self.lid_logo_last_written_color.is_some() {
+            self.pending_lid_logo_off = true;
         }
         self.animating = false;
         self.anim_started = None;
@@ -810,6 +812,11 @@ impl LightbarController {
                         self.animating = false;
                         self.anim_started = None;
                         self.consecutive_anim_errors = 0;
+                        self.flash_off = self.config.managed
+                            && matches!(
+                                self.current_profile().mode,
+                                LightbarAnimation::Flash | LightbarAnimation::PulseOff
+                            );
                         return Err(err);
                     }
                 }
@@ -1015,6 +1022,7 @@ impl LightbarController {
     /// Triggers a desktop notification animation on the lightbar and/or lid logo, respecting
     /// `silent_mode`, `respect_dnd` + `dnd_active`, and `lid_closed` (issue #32).
     pub fn trigger_notification(&mut self) -> Result<bool, LightingError> {
+        let prev_flash_off = self.flash_off;
         let mut started_any = false;
         if !self.dnd_active && self.trigger_result(false)? {
             started_any = true;
@@ -1035,6 +1043,7 @@ impl LightbarController {
                             self.animating = false;
                             self.anim_started = None;
                             self.consecutive_anim_errors = 0;
+                            self.flash_off = prev_flash_off;
                         }
                         return Err(err);
                     }
@@ -1160,13 +1169,13 @@ impl LightbarController {
         self.write_brightness_result(prof.brightness_val)?;
         self.animating = true;
         self.anim_started = Some(self.clock.now());
-        self.flash_off = false;
         if let Err(err) = self.advance_split_result(Some(0), None) {
             self.animating = false;
             self.anim_started = None;
             self.consecutive_anim_errors = 0;
             return Err(err);
         }
+        self.flash_off = false;
         Ok(true)
     }
 
@@ -1360,6 +1369,10 @@ impl LightbarController {
                             if this.consecutive_anim_errors >= MAX_CONSECUTIVE_ANIM_ERRORS {
                                 this.animating = false;
                                 this.anim_started = None;
+                                this.flash_off = matches!(
+                                    this.active_animation,
+                                    LightbarAnimation::Flash | LightbarAnimation::PulseOff
+                                );
                             }
                             if first_err.is_none() {
                                 *first_err = Some(err);
