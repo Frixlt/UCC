@@ -22,7 +22,7 @@ pub use crate::event_bus::{EdgeEmitError, EventBus, SafetyLatchSnapshot};
 use crate::executor_dispatch::{
     effective_domain_health, effective_ownership, effective_temp_or_base,
     hardware_unavailable_error, is_profile_mutation, is_state_blocked,
-    journal_recovery_blocked_error,
+    journal_recovery_blocked_error, lease_temp_profile_id,
 };
 use crate::idempotency::{canonical_request_bytes, IdempotencyCache, IdempotencyEntry};
 pub use crate::idempotency::{MAX_IDEMPOTENCY_GLOBAL, MAX_IDEMPOTENCY_PER_PRINCIPAL};
@@ -365,14 +365,19 @@ impl ActionExecutor {
         }
 
         if let Some(port) = self.hardware_port.as_ref() {
-            let io_res = if next_lease.is_some() {
-                port.apply_temp_profile(&target_profile)
+            let io_res = if let Some(temp_id) = lease_temp_profile_id(next_lease.as_ref()) {
+                port.apply_temp_profile(temp_id)
             } else {
                 port.clear_temp_profile()
             };
             if let Err(err) = io_res {
                 let (rev, _) = self.state_store.commit_transition(|st| {
-                    *st.transition_status = TransitionStatus::PartialDegraded;
+                    if matches!(
+                        *st.transition_status,
+                        TransitionStatus::Converged | TransitionStatus::InProgress
+                    ) {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    }
                 });
                 self.event_bus.notify_stream(rev);
                 return Err(err);

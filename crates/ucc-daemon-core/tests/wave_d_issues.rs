@@ -946,7 +946,12 @@ fn round3_arbiter_eviction_and_shutdown_drop_outside_lock_survives_panicking_dro
             },
         )
     });
+    let q_deadline = std::time::Instant::now() + Duration::from_secs(2);
     while arbiter.queued_count(HardwareDomain::SysfsDevice) == 0 {
+        assert!(
+            std::time::Instant::now() < q_deadline,
+            "t1 failed to enqueue on SysfsDevice"
+        );
         std::thread::yield_now();
     }
 
@@ -962,11 +967,80 @@ fn round3_arbiter_eviction_and_shutdown_drop_outside_lock_survives_panicking_dro
         )
     });
 
+    // Join t1 BEFORE releasing blocker so we deterministically verify coalescing eviction (not worker execution).
+    let t1_res = t1.join().expect("t1 join");
+    assert!(
+        matches!(
+            t1_res,
+            Err(ucc_daemon_core::ArbiterError::Coalesced {
+                domain: "sysfs_device"
+            })
+        ),
+        "expected Coalesced eviction, got {t1_res:?}"
+    );
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::SysfsDevice),
+        HardwareHealth::Healthy
+    );
+
     release.wait();
-    assert!(t1.join().unwrap().is_err());
     assert_eq!(t2.join().unwrap().unwrap(), 2);
     blocker.join().unwrap();
+
+    // Also verify shutdown_workers drops a queued PanicOnDrop task outside locks without panicking or hanging.
+    let entered2 = Arc::new(Barrier::new(2));
+    let release2 = Arc::new(Barrier::new(2));
+    let e2 = Arc::clone(&entered2);
+    let r2 = Arc::clone(&release2);
+    let arb_b2 = Arc::clone(&arbiter);
+    let blocker2 = std::thread::spawn(move || {
+        let _ = arb_b2.execute_sync(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P1ProfileTx,
+            None,
+            Duration::from_secs(2),
+            move |_| {
+                e2.wait();
+                r2.wait();
+            },
+        );
+    });
+    entered2.wait();
+    let arb_t3 = Arc::clone(&arbiter);
+    let t3 = std::thread::spawn(move || {
+        let guard = PanicOnDrop;
+        arb_t3.execute_sync(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(2),
+            move |_| {
+                let _g = guard;
+                3u32
+            },
+        )
+    });
+    let q_deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+    while arbiter.queued_count(HardwareDomain::SysfsDevice) == 0 {
+        assert!(
+            std::time::Instant::now() < q_deadline2,
+            "t3 failed to enqueue before shutdown"
+        );
+        std::thread::yield_now();
+    }
     arbiter.shutdown_workers();
+    let t3_res = t3.join().expect("t3 join");
+    assert!(
+        matches!(
+            t3_res,
+            Err(ucc_daemon_core::ArbiterError::WorkerStopped {
+                domain: "sysfs_device"
+            })
+        ),
+        "expected WorkerStopped, got {t3_res:?}"
+    );
+    release2.wait();
+    blocker2.join().unwrap();
 }
 
 #[test]

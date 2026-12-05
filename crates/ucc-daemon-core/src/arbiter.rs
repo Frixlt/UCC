@@ -163,6 +163,13 @@ struct DomainExecutor {
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownState {
+    NotStarted,
+    InProgress(thread::ThreadId),
+    Completed,
+}
+
 /// Synchronous Single-Writer `HardwareArbiter` (`M16.ARBITER`).
 pub struct HardwareArbiter {
     fence: Arc<FenceState>,
@@ -170,7 +177,7 @@ pub struct HardwareArbiter {
     limits: ArbiterLimits,
     executors: [DomainExecutor; 6],
     exited_workers: Arc<(Mutex<usize>, Condvar)>,
-    shutdown_completed: Mutex<bool>,
+    shutdown_state: (Mutex<ShutdownState>, Condvar),
 }
 
 impl HardwareArbiter {
@@ -250,7 +257,7 @@ impl HardwareArbiter {
             limits,
             executors,
             exited_workers,
-            shutdown_completed: Mutex::new(false),
+            shutdown_state: (Mutex::new(ShutdownState::NotStarted), Condvar::new()),
         })
     }
 
@@ -684,34 +691,43 @@ impl HardwareArbiter {
     pub fn shutdown_workers(&self) {
         self.fence.shutting_down.store(true, Ordering::Release);
         let current_tid = thread::current().id();
+        let (st_lock, st_cv) = &self.shutdown_state;
         let to_cancel_opt = {
-            let mut started = self
-                .shutdown_completed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if *started {
-                None
-            } else {
-                *started = true;
-                let mut to_cancel = Vec::new();
-                for (idx, exec) in self.executors.iter().enumerate() {
-                    let domain = HardwareDomain::ALL[idx];
-                    let (lock, cvar) = &*exec.queue;
-                    let tasks = {
-                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        q.stopped = true;
-                        let (drained_p0, tasks) = q.take_all();
-                        if drained_p0 > 0 {
-                            self.fence.p0_pending[idx].fetch_sub(drained_p0, Ordering::AcqRel);
+            let mut st = st_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match *st {
+                ShutdownState::NotStarted => {
+                    *st = ShutdownState::InProgress(current_tid);
+                    let mut to_cancel = Vec::new();
+                    for (idx, exec) in self.executors.iter().enumerate() {
+                        let domain = HardwareDomain::ALL[idx];
+                        let (lock, cvar) = &*exec.queue;
+                        let tasks = {
+                            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            q.stopped = true;
+                            let (drained_p0, tasks) = q.take_all();
+                            if drained_p0 > 0 {
+                                self.fence.p0_pending[idx].fetch_sub(drained_p0, Ordering::AcqRel);
+                            }
+                            cvar.notify_all();
+                            tasks
+                        };
+                        if !tasks.is_empty() {
+                            to_cancel.push((domain.as_str(), tasks));
                         }
-                        cvar.notify_all();
-                        tasks
-                    };
-                    if !tasks.is_empty() {
-                        to_cancel.push((domain.as_str(), tasks));
                     }
+                    Some(to_cancel)
                 }
-                Some(to_cancel)
+                ShutdownState::InProgress(owner)
+                    if owner != current_tid && CURRENT_WORKER_DOMAIN.with(Cell::get).is_none() =>
+                {
+                    let _ = st_cv
+                        .wait_timeout_while(st, Duration::from_millis(200), |s| {
+                            !matches!(*s, ShutdownState::Completed)
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                    None
+                }
+                ShutdownState::InProgress(_) | ShutdownState::Completed => None,
             }
         };
         if let Some(to_cancel) = to_cancel_opt {
@@ -728,6 +744,9 @@ impl HardwareArbiter {
             let _ = cnt_cv
                 .wait_timeout_while(guard, Duration::from_millis(200), |cnt| *cnt < total)
                 .unwrap_or_else(|e| e.into_inner());
+            let mut st = st_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = ShutdownState::Completed;
+            st_cv.notify_all();
         }
         for exec in &self.executors {
             if exec.exited.load(Ordering::Acquire) {

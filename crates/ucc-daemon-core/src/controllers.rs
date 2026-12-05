@@ -137,7 +137,7 @@ impl LightingController {
     fn mark_lighting_failed(&self) {
         self.state_store.commit_transition(|st| {
             st.applied.lighting_status = AppliedDomainStatus::Failed;
-            *st.transition_status = TransitionStatus::PartialDegraded;
+            degrade_transition_status(st.transition_status);
         });
     }
 
@@ -147,7 +147,7 @@ impl LightingController {
                 st.applied.lighting_status = AppliedDomainStatus::Failed;
                 st.observed
                     .set_domain_health_preserving_poison(domain.as_str(), health);
-                *st.transition_status = TransitionStatus::PartialDegraded;
+                degrade_transition_status(st.transition_status);
             });
         }
     }
@@ -234,7 +234,7 @@ impl CpuDomainController {
                     st.applied.cpu_status = AppliedDomainStatus::Failed;
                     st.observed
                         .set_domain_health_preserving_poison("sysfs_cpu", HardwareHealth::Degraded);
-                    *st.transition_status = TransitionStatus::PartialDegraded;
+                    degrade_transition_status(st.transition_status);
                 });
                 Err(err)
             }
@@ -368,6 +368,8 @@ impl DisplayDeviceController {
 pub struct CoolingController {
     arbiter: Arc<HardwareArbiter>,
     state_store: Arc<StateStore>,
+    hw_seq: Arc<AtomicU64>,
+    committed_seq: AtomicU64,
 }
 
 impl CoolingController {
@@ -377,6 +379,8 @@ impl CoolingController {
         Self {
             arbiter,
             state_store,
+            hw_seq: Arc::new(AtomicU64::new(0)),
+            committed_seq: AtomicU64::new(0),
         }
     }
 
@@ -403,48 +407,71 @@ impl CoolingController {
             ));
         }
 
+        let pre_seq = self.hw_seq.load(Ordering::Acquire);
+        let seq_counter = Arc::clone(&self.hw_seq);
         let ss = Arc::clone(&self.state_store);
-        self.arbiter
-            .execute_sync(
-                HardwareDomain::BleCooler,
-                ArbiterPriority::P2Interactive,
-                Some("ble_pump_voltage".to_string()),
-                Duration::from_millis(500),
-                move |token| {
-                    if token.is_cancelled() {
-                        return Err("manual pump voltage cancelled by P0 fence".to_string());
-                    }
-                    let live_safety = ss.load().observed.thermal_safety;
-                    if matches!(
-                        live_safety,
-                        ThermalSafetyState::Emergency | ThermalSafetyState::SensorInvalid
-                    ) {
-                        return Err(format!(
+        let res = self.arbiter.execute_sync(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            Some("ble_pump_voltage".to_string()),
+            Duration::from_millis(500),
+            move |token| {
+                if token.is_cancelled() {
+                    return (
+                        0,
+                        Err("manual pump voltage cancelled by P0 fence".to_string()),
+                    );
+                }
+                let live_safety = ss.load().observed.thermal_safety;
+                if matches!(
+                    live_safety,
+                    ThermalSafetyState::Emergency | ThermalSafetyState::SensorInvalid
+                ) {
+                    return (
+                        0,
+                        Err(format!(
                             "manual pump voltage blocked by Safety Plane (thermal_safety={})",
                             live_safety.as_str()
-                        ));
-                    }
-                    hw_write(voltage_code)
+                        )),
+                    );
+                }
+                let out = hw_write(voltage_code);
+                let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                (seq, out)
+            },
+        );
+        match res {
+            Ok((seq, Ok(()))) => Ok(commit_sequenced(
+                &self.state_store,
+                &self.committed_seq,
+                seq,
+                |st| {
+                    st.desired.revisions.cooling_gen =
+                        st.desired.revisions.cooling_gen.saturating_add(1);
+                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
+                    st.observed
+                        .set_domain_health_preserving_poison("ble_cooler", HardwareHealth::Healthy);
+                    st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
                 },
-            )
-            .map_err(|e| {
-                mirror_arbiter_domain_error(
-                    &self.arbiter,
-                    &self.state_store,
-                    HardwareDomain::BleCooler,
-                    &e,
-                );
-                e.to_string()
-            })??;
-        let (rev, _) = self.state_store.commit_transition(|st| {
-            st.desired.revisions.cooling_gen = st.desired.revisions.cooling_gen.saturating_add(1);
-            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
-            st.observed
-                .set_domain_health_preserving_poison("ble_cooler", HardwareHealth::Healthy);
-            st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
-        });
-        Ok(rev)
+            )),
+            Ok((_, Err(err))) => Err(err),
+            Err(arb_err) => {
+                if let Some(health) =
+                    arbiter_error_domain_health(&self.arbiter, HardwareDomain::BleCooler, &arb_err)
+                {
+                    commit_arbiter_error(
+                        &self.state_store,
+                        &self.committed_seq,
+                        pre_seq,
+                        "ble_cooler",
+                        health,
+                        |_| {},
+                    );
+                }
+                Err(arb_err.to_string())
+            }
+        }
     }
 }
 
@@ -564,21 +591,6 @@ fn arbiter_error_domain_health(
     }
 }
 
-fn mirror_arbiter_domain_error(
-    arbiter: &HardwareArbiter,
-    state_store: &StateStore,
-    domain: HardwareDomain,
-    err: &ArbiterError,
-) {
-    if let Some(health) = arbiter_error_domain_health(arbiter, domain, err) {
-        state_store.commit_transition(|st| {
-            st.observed
-                .set_domain_health_preserving_poison(domain.as_str(), health);
-            *st.transition_status = TransitionStatus::PartialDegraded;
-        });
-    }
-}
-
 fn degrade_transition_status(status: &mut TransitionStatus) {
     if matches!(
         *status,
@@ -606,6 +618,7 @@ fn commit_arbiter_error<F>(
         st.observed
             .set_domain_health_preserving_poison(domain, health);
         degrade_transition_status(st.transition_status);
+        committed_seq.fetch_max(pre_seq, Ordering::AcqRel);
         Ok(())
     });
 }

@@ -207,7 +207,13 @@ impl ActionExecutor {
 
                 if profile_changed {
                     if let Some(port) = self.hardware_port.as_ref() {
-                        if let Err(err) = port.apply_temp_profile(&effective_id) {
+                        let io_res =
+                            if let Some(temp_id) = lease_temp_profile_id(effective.as_ref()) {
+                                port.apply_temp_profile(temp_id)
+                            } else {
+                                port.clear_temp_profile()
+                            };
+                        if let Err(err) = io_res {
                             if let Some(prev) = prev_snapshot {
                                 self.lease_manager.restore_snapshot(prev);
                             } else {
@@ -323,7 +329,14 @@ impl ActionExecutor {
                             let profile_changed = effective_id != cur_active_profile;
                             if profile_changed {
                                 if let Some(port) = self.hardware_port.as_ref() {
-                                    if let Err(err) = port.apply_temp_profile(&effective_id) {
+                                    let io_res = if let Some(temp_id) =
+                                        lease_temp_profile_id(effective.as_ref())
+                                    {
+                                        port.apply_temp_profile(temp_id)
+                                    } else {
+                                        port.clear_temp_profile()
+                                    };
+                                    if let Err(err) = io_res {
                                         if let Some(prev) = prev_snapshot {
                                             self.lease_manager.restore_snapshot(prev);
                                         } else {
@@ -471,18 +484,20 @@ impl ActionExecutor {
     }
 }
 
+pub(crate) fn lease_temp_profile_id(lease: Option<&ucc_contracts::LeaseHandle>) -> Option<&str> {
+    lease.and_then(|h| {
+        h.payload
+            .get("profile_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    })
+}
+
 pub(crate) fn effective_temp_or_base(
     lease: Option<&ucc_contracts::LeaseHandle>,
     base_profile_id: &str,
 ) -> String {
-    lease
-        .and_then(|h| {
-            h.payload
-                .get("profile_id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .map_or_else(|| base_profile_id.to_string(), ToString::to_string)
+    lease_temp_profile_id(lease).map_or_else(|| base_profile_id.to_string(), ToString::to_string)
 }
 
 pub(crate) fn effective_domain_health(

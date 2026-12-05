@@ -215,8 +215,13 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let lc3_s = Arc::clone(&lc3);
     let hw3_s = Arc::clone(&hw3);
     let t_shut = std::thread::spawn(move || lc3_s.shutdown(hw3_s));
-    // Wait until shutdown() transitions phase to ShuttingDown, then release suspend's triad.
+    // Wait until shutdown() transitions phase to ShuttingDown (bounded 2s), then release suspend's triad.
+    let shut_deadline = Instant::now() + Duration::from_secs(2);
     while lc3.phase() != LifecycleState::ShuttingDown {
+        assert!(
+            Instant::now() < shut_deadline,
+            "shutdown() failed to enter ShuttingDown within 2s"
+        );
         std::thread::yield_now();
     }
     release.wait();
@@ -269,9 +274,8 @@ fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
 
 #[test]
 fn journal_eof_without_newline_truncated_and_tx_engine_fail_closed() {
-    let dir = std::env::temp_dir().join(format!("ucc_wavec_r1_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let dir = tmp.path();
 
     // 1. EOF valid JSON without trailing \n must be truncated so next append doesn't corrupt line.
     let jpath = dir.join("no_nl.jsonl");
@@ -381,8 +385,6 @@ fn journal_eof_without_newline_truncated_and_tx_engine_fail_closed() {
         },
     );
     assert_eq!(rep_empty.outcome, TxOutcome::RolledBack);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

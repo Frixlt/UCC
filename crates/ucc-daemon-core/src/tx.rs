@@ -181,12 +181,13 @@ impl ProfileTxEngine {
 
         // Reject ReadOnlyPreview BEFORE advancing latest_profile_gen (0 mutations).
         if req.read_only_preview {
+            let snap = self.state_store.load();
             return TxExecutionReport {
                 tx_id,
                 outcome: TxOutcome::RolledBack,
                 superseded: false,
-                durability_unknown: false,
-                mode_reapply_pending: false,
+                durability_unknown: snap.applied.durability_unknown,
+                mode_reapply_pending: snap.applied.mode_reapply_pending,
                 entries: Vec::new(),
                 detail: "rejected in ReadOnlyPreview mode (0 hardware writes)".to_string(),
             };
@@ -207,12 +208,13 @@ impl ProfileTxEngine {
 
         // Check Superseded BEFORE software_only, Phase 1, or fetch_max.
         if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
+            let snap = self.state_store.load();
             return TxExecutionReport {
                 tx_id,
                 outcome: TxOutcome::RolledBack,
                 superseded: true,
-                durability_unknown: false,
-                mode_reapply_pending: false,
+                durability_unknown: snap.applied.durability_unknown,
+                mode_reapply_pending: snap.applied.mode_reapply_pending,
                 entries: Vec::new(),
                 detail: "superseded before execution (0 hardware writes)".to_string(),
             };
@@ -247,12 +249,13 @@ impl ProfileTxEngine {
                     state: WriteState::NotStarted,
                 }),
                 Err(err) => {
+                    let snap = self.state_store.load();
                     return TxExecutionReport {
                         tx_id,
                         outcome: TxOutcome::RolledBack,
                         superseded: false,
-                        durability_unknown: false,
-                        mode_reapply_pending: false,
+                        durability_unknown: snap.applied.durability_unknown,
+                        mode_reapply_pending: snap.applied.mode_reapply_pending,
                         entries: Vec::new(),
                         detail: format!("baseline capture failed: {err}"),
                     };
@@ -262,12 +265,13 @@ impl ProfileTxEngine {
 
         // Phase 2: Durable intent logging (batched single fsync) BEFORE any hardware dispatch (ENOSPC fail-closed).
         if let Err(io_err) = self.journal.append_durable_batch(tx_id, &entries) {
+            let snap = self.state_store.load();
             return TxExecutionReport {
                 tx_id,
                 outcome: TxOutcome::RolledBack,
                 superseded: false,
                 durability_unknown: true,
-                mode_reapply_pending: false,
+                mode_reapply_pending: snap.applied.mode_reapply_pending,
                 entries: Vec::new(),
                 detail: format!("TxJournal intent write failed before dispatch: {io_err}"),
             };
@@ -483,7 +487,13 @@ impl ProfileTxEngine {
                     }
                     pending = st.applied.mode_reapply_pending;
                     dur_unknown = st.applied.durability_unknown;
-                    if !pending {
+                    if !pending
+                        && (any_hw_applied
+                            || matches!(
+                                *st.transition_status,
+                                TransitionStatus::Converged | TransitionStatus::InProgress
+                            ))
+                    {
                         *st.transition_status = TransitionStatus::Converged;
                     }
                 });
@@ -532,7 +542,13 @@ impl ProfileTxEngine {
                     }
                     st.applied.durability_unknown = true;
                     pending = st.applied.mode_reapply_pending;
-                    if !pending {
+                    if !pending
+                        && (any_hw_applied
+                            || matches!(
+                                *st.transition_status,
+                                TransitionStatus::Converged | TransitionStatus::InProgress
+                            ))
+                    {
                         *st.transition_status = TransitionStatus::Converged;
                     }
                 });
@@ -703,7 +719,12 @@ impl ProfileTxEngine {
                     }
                 }
                 TxOutcome::RolledBack | TxOutcome::Committed => {
-                    if st.applied.mode_reapply_pending {
+                    if st.applied.mode_reapply_pending
+                        || !matches!(
+                            *st.transition_status,
+                            TransitionStatus::Converged | TransitionStatus::InProgress
+                        )
+                    {
                         *st.transition_status
                     } else {
                         TransitionStatus::Converged
