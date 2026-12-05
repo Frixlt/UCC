@@ -13,8 +13,8 @@
   },
   "execution": {
     "steps": 5000000,
-    "cycles": 7751561,
-    "boot_ns": 968945125,
+    "cycles": 7754955,
+    "boot_ns": 969369375,
     "irq_count": 1697,
     "illegal_opcodes": 0,
     "visited_banks": [0, 1, 2],
@@ -24,13 +24,13 @@
   },
   "milestones": [
     {"name": "reset_vector_entered", "reached": true, "step": 0, "boot_ns": 0, "detail": "PC=0x0000 reset state"},
-    {"name": "banked_execution_reached", "reached": true, "step": 50000, "boot_ns": 11267000, "detail": "Keil P1[2:0] code banks executed"},
-    {"name": "ec_chip_identity_initialized", "reached": true, "step": 530000, "boot_ns": 101386625, "detail": "0x0450..=0x0452 populated from IT5571 CHIPID"},
-    {"name": "ec_version_initialized", "reached": true, "step": 530000, "boot_ns": 101386625, "detail": "0x0454/0x0455/0x047D firmware revision populated"},
-    {"name": "project_id_initialized", "reached": true, "step": 530000, "boot_ns": 101386625, "detail": "0x0740 == 0x1A (X6AR55xY)"},
-    {"name": "capability_flags_initialized", "reached": true, "step": 530000, "boot_ns": 101386625, "detail": "0x0742/0x078E capability masks populated"},
-    {"name": "ec_power_state_initialized", "reached": true, "step": 550000, "boot_ns": 105247500, "detail": "0x06E6 steady S-state reached (0x05=S5 cold-boot idle or 0x01=S0)"},
-    {"name": "timer_interrupts_serviced", "reached": true, "step": 30000, "boot_ns": 7065000, "detail": "timer IRQ + RETI loop active"}
+    {"name": "banked_execution_reached", "reached": true, "step": 50000, "boot_ns": 11268250, "detail": "Keil P1[2:0] code banks executed"},
+    {"name": "ec_chip_identity_initialized", "reached": true, "step": 530000, "boot_ns": 101428125, "detail": "0x0450..=0x0452 populated from IT5571 CHIPID"},
+    {"name": "ec_version_initialized", "reached": true, "step": 530000, "boot_ns": 101428125, "detail": "0x0454/0x0455/0x047D firmware revision populated"},
+    {"name": "project_id_initialized", "reached": true, "step": 530000, "boot_ns": 101428125, "detail": "0x0740 == 0x1A (X6AR55xY)"},
+    {"name": "capability_flags_initialized", "reached": true, "step": 530000, "boot_ns": 101428125, "detail": "0x0742/0x078E capability masks populated"},
+    {"name": "ec_power_state_initialized", "reached": true, "step": 550000, "boot_ns": 105291000, "detail": "0x06E6 steady S-state reached (0x05=S5 cold-boot idle or 0x01=S0)"},
+    {"name": "timer_interrupts_serviced", "reached": true, "step": 30000, "boot_ns": 7065250, "detail": "timer IRQ + RETI loop active"}
   ],
   "hil_comparison": {
     "compared": true,
