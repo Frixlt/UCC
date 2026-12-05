@@ -44,7 +44,7 @@
 
 class AuditDaemon : public QDBusVirtualObject {
   QJsonArray writes;
-  QJsonObject reads;
+  QJsonObject reads,completedReads;
   QString runtimeProfile,lastAppliedProfile,lastDeviceSettings,lastLightbar,driverHealth;
   bool failReads=false,failControl=false;
   bool visualFixture=false;
@@ -54,7 +54,26 @@ class AuditDaemon : public QDBusVirtualObject {
   bool ctgpTest=false,ctgpSupported=false,ctgpAvailable=false;
   int ctgpDefault=0,ctgpMax=0;
   int chargeStart=40,chargeEnd=80;
-  int applyDelayMs=0;
+  int applyDelayMs=0,readDelayMs=0;
+  int inFlight=0,maxInFlight=0;
+  quint64 resetGen=0;
+  void sendReadReply(const QDBusMessage &msg,const QDBusConnection &bus,const QVariant &replyVal,int delayMs,bool isError=false,bool recordCompleted=false) {
+    const QString method=msg.member();
+    ++inFlight;
+    if(inFlight>maxInFlight) maxInFlight=inFlight;
+    if(delayMs>0) {
+      const quint64 gen=resetGen;
+      QTimer::singleShot(delayMs,this,[this,gen,msg,bus,replyVal,isError,recordCompleted,method] {
+        if(gen==resetGen && inFlight>0) --inFlight;
+        bus.send(isError ? msg.createErrorReply(QDBusError::Failed,"Test read failure") : msg.createReply(replyVal));
+        if(gen==resetGen && recordCompleted) completedReads[method]=completedReads.value(method).toInt()+1;
+      });
+    } else {
+      --inFlight;
+      bus.send(isError ? msg.createErrorReply(QDBusError::Failed,"Test read failure") : msg.createReply(replyVal));
+      if(recordCompleted) completedReads[method]=completedReads.value(method).toInt()+1;
+    }
+  }
   bool deviceSupported=false;
   QString chargeType="Custom";
   QString customProfile,lastSavedProfile,chargingMode="stationary";
@@ -86,7 +105,7 @@ public:
     if(method=="TestLastPowerDevices") {bus.send(msg.createReply(lastDeviceSettings));return true;}
     if(method=="TestLastAppliedProfile") {bus.send(msg.createReply(lastAppliedProfile));return true;}
     if(method=="GetActiveProfileJSON" && !runtimeProfile.isEmpty()) {bus.send(msg.createReply(runtimeProfile));return true;}
-    if(visualFixture) if(auto reply=visualFixtureReply(method)){bus.send(msg.createReply(*reply));return true;}
+    if(visualFixture) if(auto reply=visualFixtureReply(method)){sendReadReply(msg,bus,*reply,readDelayMs);return true;}
     if (method=="TestEmitPowerPolicy") {
       auto signal=QDBusMessage::createSignal("/com/uniwill/uccd","com.uniwill.uccd","PowerPolicyChanged");
       signal.setArguments({msg.arguments().value(0)});bus.send(signal);result=true;
@@ -98,18 +117,19 @@ public:
     else if (method=="TestVisualFixture") {visualFixture=true;result=true;}
     else if (method=="TestChargeWindow") {chargeWindowTest=true;chargeStart=40;chargeEnd=80;chargeType="Custom";result=true;}
     else if (method=="TestCtgp") {ctgpTest=true;ctgpSupported=msg.arguments().value(0).toBool();ctgpAvailable=msg.arguments().value(1).toBool();ctgpDefault=msg.arguments().value(2).toInt();ctgpMax=msg.arguments().value(3).toInt();result=true;}
-    else if (ctgpTest && method=="GetCTGPAdjustmentSupported") {result=ctgpSupported;}
-    else if (ctgpTest && method=="GetNVIDIAPowerCTRLAvailable") {result=ctgpAvailable;}
-    else if (ctgpTest && method=="GetNVIDIAPowerCTRLDefaultPowerLimit") {result=ctgpDefault;}
-    else if (ctgpTest && method=="GetNVIDIAPowerCTRLMaxPowerLimit") {result=ctgpMax;}
+    else if (ctgpTest && method=="GetCTGPAdjustmentSupported") {reads[method]=reads.value(method).toInt()+1;result=ctgpSupported;}
+    else if (ctgpTest && method=="GetNVIDIAPowerCTRLAvailable") {reads[method]=reads.value(method).toInt()+1;result=ctgpAvailable;}
+    else if (ctgpTest && method=="GetNVIDIAPowerCTRLDefaultPowerLimit") {reads[method]=reads.value(method).toInt()+1;result=ctgpDefault;}
+    else if (ctgpTest && method=="GetNVIDIAPowerCTRLMaxPowerLimit") {reads[method]=reads.value(method).toInt()+1;result=ctgpMax;}
     else if (chargeWindowTest && method=="GetChargeStartAvailableThresholds") {result=QString("[40,60]");}
     else if (chargeWindowTest && method=="GetChargeEndAvailableThresholds") {result=QString("[80,90,100]");}
     else if (chargeWindowTest && method=="GetChargeType") {result=chargeType;}
     else if (chargeWindowTest && method=="GetChargeStartThreshold") {result=chargeStart;}
     else if (chargeWindowTest && method=="GetChargeEndThreshold") {result=chargeEnd;}
-    else if (method=="TestStats") result=QString::fromUtf8(QJsonDocument(QJsonObject{{"writes",writes},{"reads",reads}}).toJson());
-    else if (method=="TestReset") { customProfile.clear();customFanProfiles.clear();builtinFanProfiles.clear();lastSavedProfile.clear();chargingMode="stationary";writes={};reads={};runtimeProfile.clear();driverHealth.clear();lastAppliedProfile.clear();lastDeviceSettings.clear();lastLightbar.clear();failReads=false;failControl=false;visualFixture=false;coolerAuto=false;coolerEnabled=false;chargeWindowTest=false;ctgpTest=false;ctgpSupported=false;ctgpAvailable=false;ctgpDefault=0;ctgpMax=0;chargeStart=40;chargeEnd=80;applyDelayMs=0;deviceSupported=false;chargeType="Custom";result=true; }
+    else if (method=="TestStats") result=QString::fromUtf8(QJsonDocument(QJsonObject{{"writes",writes},{"reads",reads},{"completedReads",completedReads},{"inFlight",inFlight},{"maxInFlight",maxInFlight}}).toJson());
+    else if (method=="TestReset") { customProfile.clear();customFanProfiles.clear();builtinFanProfiles.clear();lastSavedProfile.clear();chargingMode="stationary";writes={};reads={};completedReads={};runtimeProfile.clear();driverHealth.clear();lastAppliedProfile.clear();lastDeviceSettings.clear();lastLightbar.clear();failReads=false;failControl=false;visualFixture=false;coolerAuto=false;coolerEnabled=false;chargeWindowTest=false;ctgpTest=false;ctgpSupported=false;ctgpAvailable=false;ctgpDefault=0;ctgpMax=0;chargeStart=40;chargeEnd=80;applyDelayMs=0;readDelayMs=0;inFlight=0;maxInFlight=0;++resetGen;deviceSupported=false;chargeType="Custom";result=true; }
     else if (method=="TestDelayApply") { applyDelayMs=msg.arguments().value(0).toInt();result=true; }
+    else if (method=="TestDelayReads") { readDelayMs=msg.arguments().value(0).toInt();result=true; }
     else if (method=="TestDeviceSupported") { deviceSupported=msg.arguments().value(0).toBool();result=true; }
     else if (method=="TestFailReads") { failReads=msg.arguments().value(0).toBool();result=true; }
     else if ((method=="ApplyProfile" || method=="SetActiveProfile") && applyDelayMs>0) {
@@ -126,7 +146,7 @@ public:
       if(method=="SetChargingProfile") chargingMode=msg.arguments().value(0).toString();
       if(method=="SetLightbarSettingsJSON") lastLightbar=msg.arguments().value(0).toString();
       if(method=="SetPowerDeviceSettingsJSON") lastDeviceSettings=msg.arguments().value(0).toString();
-      writes.append(method);if(method=="ApplyProfile") lastAppliedProfile=msg.arguments().value(0).toString();result=true;
+      writes.append(method);if(method=="ApplyProfile") lastAppliedProfile=msg.arguments().value(0).toString();bus.send(msg.createReply(true));return true;
     } else if (method=="IsDeviceSupported") result=deviceSupported;
     else if (method.endsWith("Supported") || method=="GetWebcamSWStatus" || method=="GetFnLockStatus" || method=="IsWaterCoolerEnabled") result=false;
     else if (method=="GetAvailableGovernors" || method=="GetAvailableEPPs") result=QString("[]");
@@ -137,10 +157,7 @@ public:
       else if (method=="GetWaterCoolerPumpLevel") result=3;
       else if (method=="GetWaterCoolerFanSpeed") result=100;
       else if (method=="GetMonitorDataSince") result=QByteArray();
-      const bool fail=failReads;
-      QTimer::singleShot(300,this,[msg,bus,result,fail] {
-        bus.send(fail ? msg.createErrorReply(QDBusError::Failed,"Test read failure") : msg.createReply(result));
-      });
+      sendReadReply(msg,bus,result,readDelayMs>0 ? readDelayMs : 300,failReads,true);
       return true;
     } else if (method=="GetDisplayModesJSON") {
       result=QString(R"({"activeMode":{"refreshRates":[60,240]},"displayModes":[{"refreshRates":[60,240]}]})");
@@ -148,6 +165,7 @@ public:
       result=QString(method=="GetSettingsJSON" || method=="GetActiveProfileJSON" ? "{}" : "[]");
     } else if (method.startsWith("GetCurrent") || method=="GetPowerState") result=QString();
     else result=0;
+    if(!method.startsWith("Test")) {sendReadReply(msg,bus,result,readDelayMs);return true;}
     bus.send(msg.createReply(result));return true;
   }
 };

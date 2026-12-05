@@ -53,7 +53,18 @@ OFFLINE_FLAG=""
 if [ -d vendor ]; then
   OFFLINE_FLAG="--offline"
 fi
-RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=%{_builddir}=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+SEP="$(printf '\037')"
+ENCODED_RUSTFLAGS=""
+if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+  ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}"
+elif [ -n "${RUSTFLAGS:-}" ]; then
+  for flag in ${RUSTFLAGS}; do
+    ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${flag}"
+  done
+fi
+ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}--remap-path-prefix=%{_builddir}=.${SEP}--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+unset RUSTFLAGS
+CARGO_ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}" \
   cargo build --workspace --release --locked ${OFFLINE_FLAG} %{?_smp_build_ncpus:-j%{_smp_build_ncpus}} --bins --target-dir target/rpm
 %cmake \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -91,7 +102,7 @@ fi
 %systemd_user_post ucc-desktop-tray.service ucc-session-agent.service
 
 %preun
-%systemd_preun uccd.service uccd-sleep.service
+%systemd_preun uccd.service uccd-pre-sleep.service uccd-sleep.service
 %systemd_user_preun ucc-desktop-tray.service ucc-session-agent.service
 
 %postun

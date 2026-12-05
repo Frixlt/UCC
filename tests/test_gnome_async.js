@@ -71,9 +71,18 @@ async function run() {
     check(!fanWrites.includes(50), 'A queued write must not reach hardware after unloading');
     print('PASS: slow reads, slow commands and cancellation leave the event loop responsive');
 }
+let watchdog = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 15, () => {
+    watchdog = 0;
+    printerr('FAIL: test_gnome_async timed out after 15 seconds');
+    failed = true;
+    loop.quit();
+    return GLib.SOURCE_REMOVE;
+});
 const owner = Gio.bus_own_name_on_connection(bus, 'com.uniwill.uccd', Gio.BusNameOwnerFlags.NONE,
-    () => run().catch(error => { printerr(error.message + '\n' + error.stack); failed = true; }).finally(() => loop.quit()), null);
+    () => run().catch(error => { printerr(error.message + '\n' + error.stack); failed = true; }).finally(() => loop.quit()),
+    () => { printerr('FAIL: lost or failed to acquire D-Bus name com.uniwill.uccd'); failed = true; loop.quit(); });
 loop.run();
+if (watchdog) GLib.source_remove(watchdog);
 client?.destroy();
 GLib.source_remove(heartbeat);
 Gio.bus_unown_name(owner);

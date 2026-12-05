@@ -2,15 +2,18 @@
 """Exercise the offline Rust import preflight (ucc-import-check) with valid and corrupted imports."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 
-CHECKER = Path(sys.argv.pop(1))
+_ENV_CHECKER = os.environ.get('UCC_IMPORT_CHECK_BIN')
+CHECKER = Path(_ENV_CHECKER) if _ENV_CHECKER else None
 
 
+@unittest.skipUnless(CHECKER is not None, 'UCC_IMPORT_CHECK_BIN not configured')
 class ImportCheckTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -61,4 +64,8 @@ class ImportCheckTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and not sys.argv[1].startswith('-'):
+        CHECKER = Path(sys.argv.pop(1))
+        ImportCheckTest.__unittest_skip__ = False
+        ImportCheckTest.__unittest_skip_why__ = ''
     unittest.main()

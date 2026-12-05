@@ -34,7 +34,7 @@ function loadExtensionIndicator() {
         GObject: {registerClass: klass => klass},
         PanelMenu: {Button: class {destroy() {}}},
         Extension: class {},
-        logError: error => {throw error;},
+        console: { log() {}, warn() {}, error: (...args) => { throw args.find(a => a instanceof Error) ?? new Error(args.join(' ')); } },
     });
     vm.runInContext(source + '\nglobalThis.Indicator = UccIndicator;', context);
     return context.Indicator;

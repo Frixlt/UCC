@@ -947,30 +947,37 @@ private slots:
       const QString scriptPath = fakeBinDir.path() + QLatin1Char('/') + tool;
       QFile script(scriptPath);
       QVERIFY(script.open(QIODevice::WriteOnly));
-      script.write("#!/bin/sh\nsleep 1\nexit 1\n");
+      script.write("#!/bin/sh\nexec /bin/sleep 1\n");
       script.close();
       QVERIFY(::chmod(scriptPath.toLocal8Bit().constData(), 0755) == 0);
     }
 
-    const QByteArray origPath = qgetenv("PATH");
-    const bool hadDesktop = qEnvironmentVariableIsSet("XDG_CURRENT_DESKTOP");
-    const QByteArray origDesktop = qgetenv("XDG_CURRENT_DESKTOP");
-    const auto restoreEnv = qScopeGuard([&] {
-      qputenv("PATH", origPath);
-      if (hadDesktop)
-        qputenv("XDG_CURRENT_DESKTOP", origDesktop);
-      else
-        qunsetenv("XDG_CURRENT_DESKTOP");
-    });
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("PATH"), fakeBinDir.path() + QStringLiteral(":/usr/bin:/bin"));
+    env.insert(QStringLiteral("XDG_CURRENT_DESKTOP"), QStringLiteral("KDE"));
 
-    qputenv("PATH", (fakeBinDir.path() + QStringLiteral(":/usr/bin:/bin")).toLocal8Bit());
-    qputenv("XDG_CURRENT_DESKTOP", "KDE");
+    QProcess probe;
+    probe.setProcessEnvironment(env);
+    probe.start(QCoreApplication::applicationFilePath(),
+                {QStringLiteral("--probe-n13-keyboard-visualizer")});
+    QVERIFY(probe.waitForStarted());
+    QVERIFY(probe.waitForFinished(5000));
 
-    QElapsedTimer timer;
-    timer.start();
-    ucc::KeyboardVisualizerWidget visualizer(4, 50, nullptr, false);
-    const qint64 elapsedMs = timer.elapsed();
+    QVERIFY2(probe.exitStatus() == QProcess::NormalExit,
+             "N13: KeyboardVisualizerWidget probe terminated abnormally");
+    QCOMPARE(probe.exitCode(), 0);
 
+    const QString out = QString::fromUtf8(probe.readAllStandardOutput());
+    qint64 elapsedMs = -1;
+    bool ok = false;
+    for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+      if (line.startsWith(QStringLiteral("ELAPSED_MS="))) {
+        elapsedMs = line.mid(11).trimmed().toLongLong(&ok);
+        break;
+      }
+    }
+    QVERIFY2(ok,
+             qPrintable(QString("N13: Failed to parse elapsed ms from probe output: %1").arg(out)));
     QVERIFY2(elapsedMs < 400,
              qPrintable(QString("N13: KeyboardVisualizerWidget ctor blocked UI thread for %1 ms "
                                 "in synchronous DetectLayout/waitForFinished")
@@ -1143,6 +1150,15 @@ int main(int argc, char **argv) {
     ucc::SystemMonitor monitor;
     ucc::HardwareTab tab(&monitor, nullptr);
     Q_UNUSED(tab);
+    return 0;
+  }
+  if (app.arguments().contains(QStringLiteral("--probe-n13-keyboard-visualizer"))) {
+    QElapsedTimer timer;
+    timer.start();
+    ucc::KeyboardVisualizerWidget visualizer(4, 50, nullptr, false);
+    const qint64 elapsedMs = timer.elapsed();
+    Q_UNUSED(visualizer);
+    QTextStream(stdout) << "ELAPSED_MS=" << elapsedMs << '\n' << Qt::flush;
     return 0;
   }
   if (app.arguments().contains(QStringLiteral("--serve"))) {

@@ -78,19 +78,152 @@ class Repro1d07126ContribTest(unittest.TestCase):
                 'R19: run_rust_interop_test.sh forced RUSTUP_TOOLCHAIN=stable instead of respecting rust-toolchain.toml',
             )
 
+    @staticmethod
+    def _mask_rust_comments_and_literals(source: str) -> str:
+        out = []
+        n = len(source)
+        i = 0
+        while i < n:
+            ch = source[i]
+            nxt = source[i + 1] if i + 1 < n else ''
+            # Line comment
+            if ch == '/' and nxt == '/':
+                while i < n and source[i] != '\n':
+                    out.append(' ')
+                    i += 1
+                continue
+            # Nested block comment
+            if ch == '/' and nxt == '*':
+                depth = 1
+                out.extend((' ', ' '))
+                i += 2
+                while i < n and depth > 0:
+                    if source[i] == '/' and i + 1 < n and source[i + 1] == '*':
+                        depth += 1
+                        out.extend((' ', ' '))
+                        i += 2
+                    elif source[i] == '*' and i + 1 < n and source[i + 1] == '/':
+                        depth -= 1
+                        out.extend((' ', ' '))
+                        i += 2
+                    else:
+                        out.append('\n' if source[i] == '\n' else ' ')
+                        i += 1
+                continue
+            # Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+            prev = source[i - 1] if i > 0 else ''
+            is_ident_boundary = not (prev.isalnum() or prev == '_')
+            if is_ident_boundary and (
+                ch == 'r' or (ch in ('b', 'c') and nxt == 'r')
+            ):
+                j = i + (2 if ch in ('b', 'c') else 1)
+                hashes = 0
+                while j < n and source[j] == '#':
+                    hashes += 1
+                    j += 1
+                if j < n and source[j] == '"':
+                    j += 1
+                    closing = '"' + ('#' * hashes)
+                    end = source.find(closing, j)
+                    end_idx = n if end == -1 else end + len(closing)
+                    for k in range(i, end_idx):
+                        out.append('\n' if source[k] == '\n' else ' ')
+                    i = end_idx
+                    continue
+            # Regular or byte/c string literal
+            if ch == '"' or (is_ident_boundary and ch in ('b', 'c') and nxt == '"'):
+                start = i
+                if ch != '"':
+                    i += 1
+                i += 1
+                while i < n:
+                    if source[i] == '\\' and i + 1 < n:
+                        i += 2
+                        continue
+                    if source[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                for k in range(start, i):
+                    out.append('\n' if source[k] == '\n' else ' ')
+                continue
+            # Char or byte char literal (avoid confusing lifetimes like 'a or 'static)
+            if ch == "'" or (is_ident_boundary and ch == 'b' and nxt == "'"):
+                q = i + 1 if ch == 'b' else i
+                if q + 1 < n and source[q + 1] == '\\':
+                    j = q + 2
+                    while j < n:
+                        if source[j] == '\\' and j + 1 < n:
+                            j += 2
+                            continue
+                        if source[j] == "'":
+                            j += 1
+                            break
+                        j += 1
+                    for k in range(i, j):
+                        out.append('\n' if source[k] == '\n' else ' ')
+                    i = j
+                    continue
+                if q + 2 < n and source[q + 1] != '\n' and source[q + 2] == "'":
+                    for k in range(i, q + 3):
+                        out.append(' ')
+                    i = q + 3
+                    continue
+            out.append(ch)
+            i += 1
+        return ''.join(out)
+
+    @classmethod
+    def _extract_balanced_rust_block(cls, source: str, header_pattern: str) -> tuple[str, str]:
+        masked = cls._mask_rust_comments_and_literals(source)
+        match = re.search(header_pattern, masked)
+        if match is None:
+            raise AssertionError(f'Pattern not found in Rust source: {header_pattern}')
+        open_brace = match.end() - 1
+        if masked[open_brace] != '{':
+            raise AssertionError(f'Expected opening brace for pattern: {header_pattern}')
+        depth = 0
+        close_brace = None
+        for idx in range(open_brace, len(masked)):
+            if masked[idx] == '{':
+                depth += 1
+            elif masked[idx] == '}':
+                depth -= 1
+                if depth == 0:
+                    close_brace = idx
+                    break
+        if close_brace is None:
+            raise AssertionError(f'Unbalanced braces for pattern: {header_pattern}')
+        return (
+            source[open_brace + 1 : close_brace],
+            masked[open_brace + 1 : close_brace],
+        )
+
     def test_r18_sysfs_path_containment_does_not_silently_skip(self):
         rs_path = SOURCE / 'crates/ucc-hardware/tests/sysfs_path_containment.rs'
         content = rs_path.read_text(encoding='utf-8')
-        # A silent `if !shim_active { ... return; }` makes `cargo test` report `ok`
-        # without ever exercising the symlink-swap race assertion.
-        silent_skip = re.search(
-            r'if\s+!shim_active\s*\{[^}]*\breturn\s*;',
+        raw_block, code_block = self._extract_balanced_rust_block(
             content,
-            flags=re.DOTALL,
+            r'\bif\s+!shim_active\s*\{',
         )
+        ld_preload = re.search(r'"LD_PRELOAD"', raw_block)
+        self.assertIsNotNone(
+            ld_preload,
+            'R18: if !shim_active block must re-exec with LD_PRELOAD instead of silently skipping',
+        )
+        status_assert = re.search(
+            r'\bassert!\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\.status\.success\s*\(\s*\)',
+            code_block[ld_preload.end() :],
+        )
+        self.assertIsNotNone(
+            status_assert,
+            'R18: if !shim_active block must assert re-exec child status.success()',
+        )
+        reexec_assert_end = ld_preload.end() + status_assert.end()
+        early_return = re.search(r'\breturn\b', code_block[:reexec_assert_end])
         self.assertIsNone(
-            silent_skip,
-            'R18: sysfs_path_containment.rs silently returns ok when LD_PRELOAD shim is inactive',
+            early_return,
+            'R18: sysfs_path_containment.rs returns early before completing LD_PRELOAD re-exec and status assertion',
         )
 
 

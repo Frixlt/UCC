@@ -59,8 +59,10 @@ let
             "run-preview.sh"
             "screenshots"
             "scripts"
+            "specs"
             "stand-fixtures"
             "tests"
+            "tools"
             "treefmt.nix"
             "ucc.install"
             "ucc.spec"
@@ -91,6 +93,7 @@ stdenv.mkDerivation {
   buildInputs = [
     kdePackages.qtbase
     kdePackages.qtcharts
+    kdePackages.qtsvg
     kdePackages.qtwayland
     libxcb-cursor
   ]

@@ -78,6 +78,10 @@ ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"
                        '/usr/lib/systemd/system/uccd-pre-sleep.service')
         self.assertTrue(self.enabled())
         self.assertEqual(self.hook_state(), 'enabled')
+        self.migrate_hook()
+        self.assertEqual(self.hook_state(), 'enabled')
+        self.assertTrue((self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
+        self.assertFalse((self.root / 'etc/systemd/system/hibernate.target.wants/uccd-pre-sleep.service').exists())
 
     def test_mask_is_preserved_even_with_legacy_links(self):
         self.unit_link('etc/systemd/system/uccd-sleep.service', '/dev/null')

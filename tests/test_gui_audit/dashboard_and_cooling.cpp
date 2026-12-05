@@ -78,11 +78,23 @@ void GuiAudit::waterPollingIsAsyncAndPreservesValuesOnFailure() {
     heartbeat.stop();
     QVERIFY2(maxGap<100,"Water status polling must not block the GUI event loop");
     QVERIFY(stats().value("writes").toArray().isEmpty());
-    const int readsBefore=stats().value("reads").toObject().value("GetWaterCoolerConnected").toInt();
+    const auto statsBefore=stats();
+    const int readsBefore=statsBefore.value("reads").toObject().value("GetWaterCoolerConnected").toInt();
+    const auto completedBefore=statsBefore.value("completedReads").toObject();
+    const int connDoneBefore=completedBefore.value("GetWaterCoolerConnected").toInt();
+    const int pumpDoneBefore=completedBefore.value("GetWaterCoolerPumpLevel").toInt();
+    const int fanDoneBefore=completedBefore.value("GetWaterCoolerFanSpeed").toInt();
     control("TestFailReads",{true});
     tab.hide();tab.show();
     QTRY_VERIFY_WITH_TIMEOUT(stats().value("reads").toObject().value("GetWaterCoolerConnected").toInt()>readsBefore,1000);
-    QTest::qWait(350);
+    const auto allCompleted=[&]{
+      const auto done=stats().value("completedReads").toObject();
+      return done.value("GetWaterCoolerConnected").toInt()>connDoneBefore
+          && done.value("GetWaterCoolerPumpLevel").toInt()>pumpDoneBefore
+          && done.value("GetWaterCoolerFanSpeed").toInt()>fanDoneBefore;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(allCompleted(),2000);
+    QCoreApplication::processEvents();
     QVERIFY2(combo->isEnabled(),"A timeout must not be treated as a confirmed disconnection");
     QCOMPARE(combo->currentText(),QString("8V"));
     QVERIFY(stats().value("writes").toArray().isEmpty());

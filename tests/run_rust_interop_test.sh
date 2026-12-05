@@ -5,6 +5,7 @@ set -euo pipefail
 TEST_BIN="${1:?usage: run_rust_interop_test.sh <test-binary> <source-dir>}"
 SOURCE_DIR="${2:?usage: run_rust_interop_test.sh <test-binary> <source-dir>}"
 shift 2
+SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd)"
 
 # shellcheck source=tests/lib_test_env.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib_test_env.sh"
@@ -49,8 +50,7 @@ else
       }
       if command -v flock >/dev/null 2>&1; then
         if ! (
-          flock -x 9
-          build_daemon
+          flock -x 9 && build_daemon
         ) 9>"$TARGET_DIR/.ucc-cargo-build.lock"; then
           echo "Offline cargo build of interop_daemon failed (possibly an empty CARGO_HOME cache)." >&2
           echo "Provide a prebuilt binary via UCC_INTEROP_DAEMON_BIN=/path/to/interop_daemon or pre-populate Cargo cache." >&2

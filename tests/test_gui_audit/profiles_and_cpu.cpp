@@ -146,6 +146,7 @@ void GuiAudit::ctgpSliderGuardsUnavailableAndInvertedBounds() {
         {true,true,120,80},
     }}) {
       control("TestCtgp",{sup,avail,defW,maxW});
+      const int before=stats()["reads"].toObject()["GetNVIDIAPowerCTRLMaxPowerLimit"].toInt();
       ucc::MainWindow window;window.resize(1280,900);window.show();
       auto* nav=window.findChild<QListWidget*>("navigation");QVERIFY(nav);
       nav->setCurrentRow(1);
@@ -154,6 +155,8 @@ void GuiAudit::ctgpSliderGuardsUnavailableAndInvertedBounds() {
       auto* widget=window.findChild<QWidget*>("ctgpWidget");
       auto* slider=window.findChild<QSlider*>("ctgpSlider");
       QVERIFY(widget);QVERIFY(slider);
+      QTRY_VERIFY(stats()["reads"].toObject()["GetNVIDIAPowerCTRLMaxPowerLimit"].toInt()>before);
+      QCoreApplication::processEvents();
       QVERIFY(!widget->isVisible());
       QVERIFY(!slider->isEnabled());
     }

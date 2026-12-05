@@ -30,5 +30,5 @@ usr/share/gnome-shell/extensions/ucc@uniwill.com/stylesheet.css
 etc/ucc
 etc/xdg/autostart/ucc-desktop-tray.desktop
 etc/xdg/autostart/ucc-session-agent.desktop
-usr/share/zsh/site-functions/_ucc-cli
+usr/share/zsh/site-functions/_ucc-cli usr/share/zsh/vendor-completions/
 usr/share/fish/vendor_completions.d/ucc-cli.fish

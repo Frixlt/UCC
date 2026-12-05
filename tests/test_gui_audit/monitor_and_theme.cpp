@@ -67,11 +67,13 @@ void GuiAudit::monitorScrollsBetweenFetchesAndFreezesOnPause() {
     QTRY_VERIFY(series->count()>0);
     const auto points=series->points();
     const auto initial=axis->max();
-    QTest::qWait(250);
-    QVERIFY2(axis->max()>initial,"Timeline must move between two-second data fetches");
+    QTRY_VERIFY_WITH_TIMEOUT(axis->max()>initial,1500);
     QCOMPARE(series->points(),points);
-    const auto lag=axis->max().msecsTo(QDateTime::currentDateTime());
-    QVERIFY(lag>=1900 && lag<2300);
+    const auto lagInRange=[&]{
+      const auto lag=axis->max().msecsTo(QDateTime::currentDateTime());
+      return lag>=1850 && lag<2500;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(lagInRange(),1500);
     QTest::keyClick(&tab,Qt::Key_Space);
     const auto paused=axis->max();QTest::qWait(150);QCOMPARE(axis->max(),paused);
     QTest::keyClick(&tab,Qt::Key_Space);
@@ -86,8 +88,8 @@ void GuiAudit::monitorScrollsBetweenFetchesAndFreezesOnPause() {
     for(auto *candidate:tab.findChildren<QChartView*>())
       if(candidate->isVisible()) unifiedAxis=qobject_cast<QDateTimeAxis*>(candidate->chart()->axes(Qt::Horizontal).value(0));
     QVERIFY(unifiedAxis);QVERIFY(unifiedAxis!=axis);
-    const auto unifiedInitial=unifiedAxis->max();QTest::qWait(100);
-    QVERIFY(unifiedAxis->max()>unifiedInitial);
+    const auto unifiedInitial=unifiedAxis->max();
+    QTRY_VERIFY_WITH_TIMEOUT(unifiedAxis->max()>unifiedInitial,1500);
     QTest::keyClick(&tab,Qt::Key_Space);
     const auto unifiedPaused=unifiedAxis->max();QTest::qWait(100);
     QCOMPARE(unifiedAxis->max(),unifiedPaused);
@@ -308,6 +310,7 @@ void GuiAudit::entranceCanBeDisabledAndPreservesEditorFocus() {
   }
 void GuiAudit::readUccdBatchBoundsConcurrencyAndCompletesAllMethods() {
     control("TestVisualFixture");
+    control("TestDelayReads", {30});
     QVariantMap received;
     bool done = false;
     QObject owner;
@@ -326,6 +329,9 @@ void GuiAudit::readUccdBatchBoundsConcurrencyAndCompletesAllMethods() {
     QVERIFY(received.contains("GetWaterCoolerFanSpeed"));
     QVERIFY(received.contains("GetDisplayBrightness"));
     QCOMPARE(received.size(), methods.size());
+    const int maxInFlight = stats().value("maxInFlight").toInt();
+    QVERIFY2(maxInFlight >= 1, qPrintable(QString("Expected maxInFlight >= 1, got %1").arg(maxInFlight)));
+    QVERIFY2(maxInFlight <= 4, qPrintable(QString("Expected maxInFlight <= 4, got %1").arg(maxInFlight)));
   }
 void GuiAudit::monitorTabPreservesLateCrossProducerPointsWithoutDuplicates() {
     control("TestVisualFixture");

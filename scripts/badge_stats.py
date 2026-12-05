@@ -346,7 +346,12 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
     existing_is_descendant = False
     if existing_meta and args.repo_root:
         prev_sha = str(existing_meta.get("commit_sha") or "")
-        if prev_sha and prev_sha != args.commit_sha:
+        if (
+            prev_sha
+            and prev_sha != args.commit_sha
+            and re.fullmatch(r"[0-9a-fA-F]{7,40}", args.commit_sha)
+            and re.fullmatch(r"[0-9a-fA-F]{7,40}", prev_sha)
+        ):
             proc = subprocess.run(
                 [
                     "git",

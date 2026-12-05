@@ -3,12 +3,11 @@
 
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 RUST_TARGET_DIR = $(CURDIR)/target/deb
-CARGO_OFFLINE_FLAGS := $(if $(wildcard $(CURDIR)/vendor),--offline,)
+CARGO_OFFLINE_FLAGS := $(if $(wildcard vendor),--offline,)
 CARGO_JOBS_FLAGS :=
 ifneq (,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
   CARGO_JOBS_FLAGS := -j $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
 endif
-export RUSTFLAGS := $(RUSTFLAGS) --remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$(or $(CARGO_HOME),$(HOME)/.cargo)=/cargo
 
 %:
 	dh $@ -Scmake
@@ -28,10 +27,28 @@ override_dh_auto_configure:
 
 override_dh_auto_build:
 	dh_auto_build
-	cargo build --workspace --release --locked $(CARGO_OFFLINE_FLAGS) $(CARGO_JOBS_FLAGS) --bins --target-dir "$(RUST_TARGET_DIR)"
+	sep=$$(printf '\037'); \
+	encoded_rustflags=""; \
+	if [ -n "$${CARGO_ENCODED_RUSTFLAGS:-}" ]; then \
+		encoded_rustflags="$$CARGO_ENCODED_RUSTFLAGS"; \
+	elif [ -n "$${RUSTFLAGS:-}" ]; then \
+		set -f; set -- $$RUSTFLAGS; set +f; \
+		if [ "$$#" -gt 0 ]; then \
+			old_ifs="$$IFS"; IFS="$$sep"; encoded_rustflags="$$*"; IFS="$$old_ifs"; \
+		fi; \
+	fi; \
+	remap_src="--remap-path-prefix=$(CURDIR)=."; \
+	remap_cargo="--remap-path-prefix=$${CARGO_HOME:-$$HOME/.cargo}=/cargo"; \
+	if [ -n "$$encoded_rustflags" ]; then \
+		encoded_rustflags="$${encoded_rustflags}$${sep}$${remap_src}$${sep}$${remap_cargo}"; \
+	else \
+		encoded_rustflags="$${remap_src}$${sep}$${remap_cargo}"; \
+	fi; \
+	unset RUSTFLAGS; \
+	CARGO_ENCODED_RUSTFLAGS="$$encoded_rustflags" cargo build --workspace --release --locked $(CARGO_OFFLINE_FLAGS) $(CARGO_JOBS_FLAGS) --bins --target-dir "$(RUST_TARGET_DIR)"
 
 override_dh_auto_install:
-	dh_auto_install --destdir=$(CURDIR)/debian/tmp
+	dh_auto_install --destdir=debian/tmp
 	"$(RUST_TARGET_DIR)/release/xtask" install-runtime debian/tmp/usr "$(RUST_TARGET_DIR)/release"
 	# Create configuration directory
 	mkdir -p debian/tmp/etc/ucc
