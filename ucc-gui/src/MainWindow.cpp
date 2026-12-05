@@ -2458,7 +2458,6 @@ void MainWindow::onPrepareForSleep( bool goingToSleep )
   m_resumingFromSleep = true;
   if ( m_resumeGraceTimer )
     m_resumeGraceTimer->start();
-  statusBar()->showMessage( QStringLiteral( "Resuming from sleep…" ), 5000 );
   const bool connected = m_UccdClient && m_UccdClient->isConnected();
   if ( !connected )
   {
@@ -2472,6 +2471,8 @@ void MainWindow::onPrepareForSleep( bool goingToSleep )
   }
   if ( connected && m_profileManager )
     m_profileManager->refresh();
+  // Set status bar message after refresh() so profile-load signals cannot overwrite it (#47).
+  statusBar()->showMessage( QStringLiteral( "Resuming from sleep…" ), 5000 );
 }
 
 void MainWindow::onActiveProfileIndexChanged()

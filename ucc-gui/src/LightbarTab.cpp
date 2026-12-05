@@ -438,3 +438,4 @@ void LogoTab::save() {
     });
   });
 }
+}
