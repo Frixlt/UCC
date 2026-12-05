@@ -2,7 +2,9 @@
 # Out-of-tree and DKMS Makefile for uwcc-rs (Linux 7.3+, CONFIG_RUST=y).
 
 KVER       ?= $(shell uname -r)
+KVER       := $(KVER)
 KDIR       ?= /lib/modules/$(KVER)/build
+KDIR       := $(KDIR)
 SRC_DIR    := $(CURDIR)
 HAS_SPACES := $(if $(word 2,$(SRC_DIR)),y,)
 KCONFIG    := $(shell if [ -n "$(KDIR)" ] && [ -f "$(KDIR)/.config" ]; then printf '%s' "$(KDIR)/.config"; elif [ -n "$(KDIR)" ] && [ -f "$(KDIR)/include/config/auto.conf" ]; then printf '%s' "$(KDIR)/include/config/auto.conf"; fi)
@@ -18,7 +20,10 @@ endif
 
 PACKAGE_NAME    := uwcc-rs
 PACKAGE_VERSION ?= $(shell sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' "$(SRC_DIR)/dkms.conf")
-DKMS_SRC_DIR    := /usr/src/$(PACKAGE_NAME)-$(PACKAGE_VERSION)
+ifneq ($(filter dkms-install dkms-remove,$(MAKECMDGOALS)),)
+  PACKAGE_VERSION := $(PACKAGE_VERSION)
+endif
+DKMS_SRC_DIR    = /usr/src/$(PACKAGE_NAME)-$(PACKAGE_VERSION)
 
 .PHONY: all modules clean install modules_install check-rust dkms-install dkms-remove
 

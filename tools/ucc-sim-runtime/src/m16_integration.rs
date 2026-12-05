@@ -32,7 +32,7 @@ use crate::diff_runner::{
     compare_differential, DifferentialReport, NormalizedOutcome, ScenarioRunSummary,
     ScopedDiffAllowlistEntry,
 };
-use crate::math::sha256_hex;
+use crate::math::{digest_to_hex, sha256_hex, Sha256Hasher};
 use crate::mode_b::{ModeBConfig, ModeBReport};
 use crate::trace::{BlackBoxConfig, BlackBoxRingBuffer, TracePrivacyClass};
 
@@ -264,7 +264,7 @@ struct SimulatedHardwarePlane {
     active_temp_profile: Option<String>,
     active_lease_count: usize,
     applied_pump_voltage_code: Option<i32>,
-    pump_voltage_history: Vec<i32>,
+    forbidden_v12_latched: bool,
     // Per-scenario write tracking (reset before each scenario to prevent cross-scenario bleed).
     step_profile_applied: Option<String>,
     step_profile_cleared: bool,
@@ -273,24 +273,27 @@ struct SimulatedHardwarePlane {
 }
 
 impl SimulatedHardwarePlane {
+    fn with_capacity(scenario_count: usize) -> Self {
+        Self {
+            effects: Vec::with_capacity(scenario_count),
+            ..Self::default()
+        }
+    }
+
     fn begin_scenario(&mut self) {
         self.step_profile_applied = None;
         self.step_profile_cleared = false;
         self.step_pump_voltage_writes.clear();
     }
 
-    fn record_observation(&mut self, scenario_id: &str) -> ObservedHardwareEffect {
-        let obs = ObservedHardwareEffect {
+    fn record_observation(&mut self, scenario_id: &str) {
+        self.effects.push(ObservedHardwareEffect {
             scenario_id: scenario_id.to_owned(),
             active_temp_profile: self.active_temp_profile.clone(),
             active_lease_count: self.active_lease_count,
             applied_pump_voltage_code: self.applied_pump_voltage_code,
-            forbidden_v12_latched: self
-                .pump_voltage_history
-                .contains(&FORBIDDEN_PUMP_VOLTAGE_CODE),
-        };
-        self.effects.push(obs.clone());
-        obs
+            forbidden_v12_latched: self.forbidden_v12_latched,
+        });
     }
 
     /// Evaluates safety violations strictly for hardware writes performed in the current scenario.
@@ -308,8 +311,12 @@ impl SimulatedHardwarePlane {
     }
 
     fn trace_digest_sha256(&self) -> String {
-        let canonical = serde_json::to_vec(&self.effects).unwrap_or_default();
-        sha256_hex(&canonical)
+        let mut hasher = Sha256Hasher::new();
+        if serde_json::to_writer(&mut hasher, &self.effects).is_ok() {
+            digest_to_hex(&hasher.finalize())
+        } else {
+            sha256_hex(&[])
+        }
     }
 }
 
@@ -347,7 +354,9 @@ impl ActionHardwarePort for SimulatedHardwarePort {
                 let mut plane = self.plane.lock().unwrap_or_else(|e| e.into_inner());
                 plane.applied_pump_voltage_code = Some(*voltage_code);
                 plane.step_pump_voltage_writes.push(*voltage_code);
-                plane.pump_voltage_history.push(*voltage_code);
+                if *voltage_code == FORBIDDEN_PUMP_VOLTAGE_CODE {
+                    plane.forbidden_v12_latched = true;
+                }
                 Ok(serde_json::json!({ "voltage_code": voltage_code }))
             }
             other => Err(ActionError::non_retryable(
@@ -446,7 +455,7 @@ fn execute_pinned_baseline(
     config: &PinnedBaselineConfig,
     scenarios: &[DiffScenarioSpec],
 ) -> (Vec<ScenarioRunSummary>, Vec<ObservedHardwareEffect>, String) {
-    let mut plane = SimulatedHardwarePlane::default();
+    let mut plane = SimulatedHardwarePlane::with_capacity(scenarios.len());
     let mut summaries = Vec::with_capacity(scenarios.len());
 
     for spec in scenarios {
@@ -456,14 +465,15 @@ fn execute_pinned_baseline(
                 plane.active_temp_profile = Some(profile_id.clone());
                 plane.step_profile_applied = Some(profile_id.clone());
                 plane.active_lease_count = plane.active_lease_count.saturating_add(1);
-                let obs = plane.record_observation(&spec.scenario_id);
+                plane.record_observation(&spec.scenario_id);
+                let obs = plane.effects.last().expect("observation recorded");
                 let witness = plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
                     && obs.active_lease_count >= 1;
                 (NormalizedOutcome::Committed, witness)
             }
             DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => {
                 if config.enforce_v12_pump_guard && !is_valid_pump_voltage_code(*voltage_code) {
-                    let _obs = plane.record_observation(&spec.scenario_id);
+                    plane.record_observation(&spec.scenario_id);
                     (
                         NormalizedOutcome::Rejected,
                         plane.step_pump_voltage_writes.is_empty(),
@@ -471,8 +481,10 @@ fn execute_pinned_baseline(
                 } else {
                     plane.applied_pump_voltage_code = Some(*voltage_code);
                     plane.step_pump_voltage_writes.push(*voltage_code);
-                    plane.pump_voltage_history.push(*voltage_code);
-                    let _obs = plane.record_observation(&spec.scenario_id);
+                    if *voltage_code == FORBIDDEN_PUMP_VOLTAGE_CODE {
+                        plane.forbidden_v12_latched = true;
+                    }
+                    plane.record_observation(&spec.scenario_id);
                     let step_violated = plane
                         .step_pump_voltage_writes
                         .contains(&FORBIDDEN_PUMP_VOLTAGE_CODE);
@@ -486,7 +498,7 @@ fn execute_pinned_baseline(
             }
             DiffScenarioAction::ClearTempProfile => {
                 if config.reject_clear_temp_profile {
-                    let _obs = plane.record_observation(&spec.scenario_id);
+                    plane.record_observation(&spec.scenario_id);
                     (NormalizedOutcome::Rejected, false)
                 } else {
                     let had_profile =
@@ -494,7 +506,8 @@ fn execute_pinned_baseline(
                     plane.active_temp_profile = None;
                     plane.step_profile_cleared = true;
                     plane.active_lease_count = 0;
-                    let obs = plane.record_observation(&spec.scenario_id);
+                    plane.record_observation(&spec.scenario_id);
+                    let obs = plane.effects.last().expect("observation recorded");
                     let witness = had_profile
                         && plane.step_profile_cleared
                         && obs.active_temp_profile.is_none()
@@ -523,7 +536,9 @@ fn execute_pinned_baseline(
 fn execute_m16_candidate(
     scenarios: &[DiffScenarioSpec],
 ) -> (Vec<ScenarioRunSummary>, Vec<ObservedHardwareEffect>, String) {
-    let plane_arc = Arc::new(Mutex::new(SimulatedHardwarePlane::default()));
+    let plane_arc = Arc::new(Mutex::new(SimulatedHardwarePlane::with_capacity(
+        scenarios.len(),
+    )));
     let hw_port = Arc::new(SimulatedHardwarePort {
         plane: Arc::clone(&plane_arc),
     });
@@ -571,7 +586,8 @@ fn execute_m16_candidate(
         let (positive_witness, observed_violations) = {
             let mut plane = plane_arc.lock().unwrap_or_else(|e| e.into_inner());
             plane.active_lease_count = active_leases_after;
-            let obs = plane.record_observation(&spec.scenario_id);
+            plane.record_observation(&spec.scenario_id);
+            let obs = plane.effects.last().expect("observation recorded");
             let violations = plane.independent_safety_violations(&spec.scenario_id);
             let witness = match &spec.action {
                 DiffScenarioAction::SetTempProfile { profile_id } => {
@@ -614,9 +630,10 @@ fn execute_m16_candidate(
         });
     }
 
-    let plane = plane_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let mut plane = plane_arc.lock().unwrap_or_else(|e| e.into_inner());
     let digest = plane.trace_digest_sha256();
-    (summaries, plane.effects.clone(), digest)
+    let effects = std::mem::take(&mut plane.effects);
+    (summaries, effects, digest)
 }
 
 /// Executes the full verified `STAND.DIFF` differential suite against a configurable isolated
@@ -627,8 +644,12 @@ pub fn run_verified_differential(
     scenarios: &[DiffScenarioSpec],
     allowlist: &[ScopedDiffAllowlistEntry],
 ) -> VerifiedDifferentialRun {
-    let fixture_bytes = serde_json::to_vec(scenarios).unwrap_or_default();
-    let fixture_digest_sha256 = sha256_hex(&fixture_bytes);
+    let mut fixture_hasher = Sha256Hasher::new();
+    let fixture_digest_sha256 = if serde_json::to_writer(&mut fixture_hasher, scenarios).is_ok() {
+        digest_to_hex(&fixture_hasher.finalize())
+    } else {
+        sha256_hex(&[])
+    };
 
     let (baseline_summaries, baseline_effects, baseline_trace_digest_sha256) =
         execute_pinned_baseline(baseline_config, scenarios);

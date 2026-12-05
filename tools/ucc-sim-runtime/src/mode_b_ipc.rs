@@ -39,12 +39,14 @@ use ucc_contracts::{
     SessionIdentity, TrustZone, CONTRACT_VERSION,
 };
 #[cfg(unix)]
+use ucc_core::clock::DeterministicClock;
+#[cfg(unix)]
 use ucc_daemon_core::LeaseQuotas;
 
 #[cfg(unix)]
 use crate::m16_integration::M16StandHarness;
 #[cfg(unix)]
-use crate::math::sha256_hex;
+use crate::math::{digest_to_hex, sha256_hex, Sha256Hasher};
 
 /// Environment variables passed to isolated Mode B child worker processes.
 pub const ENV_MODE_B_SOCKET: &str = "UCC_MODE_B_WORKER_SOCKET";
@@ -214,6 +216,8 @@ impl ChildGuard {
             return Ok(());
         };
         let deadline = Instant::now() + timeout;
+        let mut backoff = Duration::from_micros(100);
+        let max_backoff = Duration::from_millis(2);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -224,7 +228,8 @@ impl ChildGuard {
                     };
                 }
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Err(format!(
@@ -232,7 +237,9 @@ impl ChildGuard {
                             self.pid
                         ));
                     }
-                    thread::sleep(Duration::from_millis(2));
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(backoff.min(remaining));
+                    backoff = (backoff * 2).min(max_backoff);
                 }
                 Err(e) => {
                     let _ = child.kill();
@@ -279,11 +286,16 @@ impl Drop for AcceptThreadGuard {
 }
 
 #[cfg(unix)]
-fn send_json_line<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<(), String> {
-    let mut line = serde_json::to_string(msg).map_err(|e| format!("serialize ipc msg: {e}"))?;
-    line.push('\n');
+fn send_json_line<T: Serialize>(
+    stream: &mut UnixStream,
+    write_buf: &mut Vec<u8>,
+    msg: &T,
+) -> Result<(), String> {
+    write_buf.clear();
+    serde_json::to_writer(&mut *write_buf, msg).map_err(|e| format!("serialize ipc msg: {e}"))?;
+    write_buf.push(b'\n');
     stream
-        .write_all(line.as_bytes())
+        .write_all(write_buf)
         .and_then(|()| stream.flush())
         .map_err(|e| format!("write ipc msg: {e}"))
 }
@@ -299,12 +311,13 @@ enum IpcReadOutcome<T> {
 #[cfg(unix)]
 fn read_json_line_outcome<T: for<'de> Deserialize<'de>>(
     reader: &mut BufReader<UnixStream>,
+    read_buf: &mut String,
 ) -> IpcReadOutcome<T> {
-    let mut buf = String::new();
-    match reader.read_line(&mut buf) {
+    read_buf.clear();
+    match reader.read_line(read_buf) {
         Ok(0) => IpcReadOutcome::Disconnected,
         Ok(_) => {
-            let trimmed = buf.trim();
+            let trimmed = read_buf.trim();
             if trimmed.is_empty() {
                 return IpcReadOutcome::Disconnected;
             }
@@ -338,8 +351,9 @@ fn read_json_line_outcome<T: for<'de> Deserialize<'de>>(
 #[cfg(unix)]
 fn read_json_line<T: for<'de> Deserialize<'de>>(
     reader: &mut BufReader<UnixStream>,
+    read_buf: &mut String,
 ) -> Result<Option<T>, String> {
-    match read_json_line_outcome(reader) {
+    match read_json_line_outcome(reader, read_buf) {
         IpcReadOutcome::Message(m) => Ok(Some(m)),
         IpcReadOutcome::Disconnected => Ok(None),
         IpcReadOutcome::TimedOut => Err("read ipc msg: timed out".to_owned()),
@@ -368,38 +382,39 @@ pub fn run_mode_b_ipc_worker_from_env() -> Result<bool, String> {
         .map_err(|e| format!("missing {ENV_MODE_B_WORKER_MODE}: {e}"))?;
     let mode = WorkerBehaviorMode::parse(&mode_raw)?;
 
-    let mut stream = UnixStream::connect(&socket_path)
+    let stream = UnixStream::connect(&socket_path)
         .map_err(|e| format!("worker {worker_id} connect({socket_path}): {e}"))?;
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let read_clone = stream
-        .try_clone()
-        .map_err(|e| format!("worker {worker_id} try_clone: {e}"))?;
-    let mut reader = BufReader::new(read_clone);
+    let mut reader = BufReader::new(stream);
+    let mut read_buf = String::with_capacity(256);
+    let mut write_buf = Vec::with_capacity(256);
 
     send_json_line(
-        &mut stream,
+        reader.get_mut(),
+        &mut write_buf,
         &IpcWireRequest::Hello {
             worker_id,
             worker_pid: std::process::id(),
             mode,
         },
     )?;
-    let _ack: Option<IpcWireResponse> = read_json_line(&mut reader)?;
+    let _ack: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
 
     match mode {
         WorkerBehaviorMode::Normal => {
             for seq in 0..ops {
                 send_json_line(
-                    &mut stream,
+                    reader.get_mut(),
+                    &mut write_buf,
                     &IpcWireRequest::SetTempProfile {
                         seq,
                         profile_id: format!("Proc-{worker_id}-{seq}"),
                         idem_key: format!("proc-idem-{worker_id}-{seq}"),
                     },
                 )?;
-                let resp: Option<IpcWireResponse> = read_json_line(&mut reader)?;
+                let resp: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
                 if !matches!(
                     resp,
                     Some(IpcWireResponse::ActionResult { committed: true })
@@ -409,20 +424,21 @@ pub fn run_mode_b_ipc_worker_from_env() -> Result<bool, String> {
                     ));
                 }
             }
-            send_json_line(&mut stream, &IpcWireRequest::Goodbye)?;
-            let _ = read_json_line::<IpcWireResponse>(&mut reader);
+            send_json_line(reader.get_mut(), &mut write_buf, &IpcWireRequest::Goodbye)?;
+            let _ = read_json_line::<IpcWireResponse>(&mut reader, &mut read_buf);
             Ok(true)
         }
         WorkerBehaviorMode::AbruptDisconnect => {
             send_json_line(
-                &mut stream,
+                reader.get_mut(),
+                &mut write_buf,
                 &IpcWireRequest::SetTempProfile {
                     seq: 0,
                     profile_id: format!("Disconnect-{worker_id}-0"),
                     idem_key: format!("disc-idem-{worker_id}-0"),
                 },
             )?;
-            let resp: Option<IpcWireResponse> = read_json_line(&mut reader)?;
+            let resp: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
             if !matches!(
                 resp,
                 Some(IpcWireResponse::ActionResult { committed: true })
@@ -433,19 +449,19 @@ pub fn run_mode_b_ipc_worker_from_env() -> Result<bool, String> {
             }
             // Abruptly close socket without Goodbye so server observes real EOF.
             drop(reader);
-            drop(stream);
             Ok(true)
         }
         WorkerBehaviorMode::SigkillTarget => {
             send_json_line(
-                &mut stream,
+                reader.get_mut(),
+                &mut write_buf,
                 &IpcWireRequest::SetTempProfile {
                     seq: 0,
                     profile_id: format!("Sigkill-{worker_id}-0"),
                     idem_key: format!("kill-idem-{worker_id}-0"),
                 },
             )?;
-            let resp: Option<IpcWireResponse> = read_json_line(&mut reader)?;
+            let resp: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
             if !matches!(
                 resp,
                 Some(IpcWireResponse::ActionResult { committed: true })
@@ -454,8 +470,12 @@ pub fn run_mode_b_ipc_worker_from_env() -> Result<bool, String> {
                     "sigkill worker {worker_id} initial lease acquire failed: {resp:?}"
                 ));
             }
-            send_json_line(&mut stream, &IpcWireRequest::HoldForSigkill)?;
-            let _ready: Option<IpcWireResponse> = read_json_line(&mut reader)?;
+            send_json_line(
+                reader.get_mut(),
+                &mut write_buf,
+                &IpcWireRequest::HoldForSigkill,
+            )?;
+            let _ready: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
             // Hold open socket until parent sends real SIGKILL (Child::kill()).
             thread::sleep(Duration::from_secs(30));
             Ok(true)
@@ -485,7 +505,7 @@ fn record_event(
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn handle_ipc_connection(
-    mut stream: UnixStream,
+    stream: UnixStream,
     harness: Arc<M16StandHarness>,
     lease_ttl_ms: u64,
     events: Arc<Mutex<Vec<IpcInterleavingEvent>>>,
@@ -496,16 +516,15 @@ fn handle_ipc_connection(
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let Ok(read_clone) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(read_clone);
+    let mut reader = BufReader::new(stream);
+    let mut read_buf = String::with_capacity(256);
+    let mut write_buf = Vec::with_capacity(256);
 
     let Ok(Some(IpcWireRequest::Hello {
         worker_id,
         worker_pid,
         mode,
-    })) = read_json_line::<IpcWireRequest>(&mut reader)
+    })) = read_json_line::<IpcWireRequest>(&mut reader, &mut read_buf)
     else {
         return;
     };
@@ -524,21 +543,28 @@ fn handle_ipc_connection(
         component: format!("mode-b-ipc-worker-{worker_id}"),
     };
 
+    let active_lease_count = || {
+        harness
+            .lease_manager
+            .active_count(harness.clock.awake_now().as_nanos())
+    };
+
     record_event(
         &events,
         worker_id,
         worker_pid,
         IpcInterleavingEventKind::Connected,
-        harness.active_leases_dto().leases.len(),
+        active_lease_count(),
     );
-    if send_json_line(&mut stream, &IpcWireResponse::Ack).is_err() {
+    if send_json_line(reader.get_mut(), &mut write_buf, &IpcWireResponse::Ack).is_err() {
         return;
     }
 
     let mut clean_goodbye = false;
     let mut real_disconnect = false;
+    let mut local_committed = 0usize;
     loop {
-        match read_json_line_outcome::<IpcWireRequest>(&mut reader) {
+        match read_json_line_outcome::<IpcWireRequest>(&mut reader, &mut read_buf) {
             IpcReadOutcome::Message(IpcWireRequest::SetTempProfile {
                 seq,
                 profile_id,
@@ -568,10 +594,7 @@ fn handle_ipc_connection(
                 let resp = harness.executor.execute(env);
                 let committed = matches!(resp.outcome, ActionOutcome::Applied { .. });
                 if committed {
-                    let mut map = per_worker_committed
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    *map.entry(worker_id).or_insert(0) += 1;
+                    local_committed = local_committed.saturating_add(1);
                 }
                 record_event(
                     &events,
@@ -582,16 +605,26 @@ fn handle_ipc_connection(
                     } else {
                         IpcInterleavingEventKind::ActionRejected
                     },
-                    harness.active_leases_dto().leases.len(),
+                    active_lease_count(),
                 );
-                if send_json_line(&mut stream, &IpcWireResponse::ActionResult { committed })
-                    .is_err()
+                if send_json_line(
+                    reader.get_mut(),
+                    &mut write_buf,
+                    &IpcWireResponse::ActionResult { committed },
+                )
+                .is_err()
                 {
                     break;
                 }
             }
             IpcReadOutcome::Message(IpcWireRequest::HoldForSigkill) => {
-                if send_json_line(&mut stream, &IpcWireResponse::ReadyForSigkill).is_err() {
+                if send_json_line(
+                    reader.get_mut(),
+                    &mut write_buf,
+                    &IpcWireResponse::ReadyForSigkill,
+                )
+                .is_err()
+                {
                     real_disconnect = true;
                     break;
                 }
@@ -599,14 +632,14 @@ fn handle_ipc_connection(
             }
             IpcReadOutcome::Message(IpcWireRequest::Goodbye) => {
                 clean_goodbye = true;
-                let _ = send_json_line(&mut stream, &IpcWireResponse::Ack);
+                let _ = send_json_line(reader.get_mut(), &mut write_buf, &IpcWireResponse::Ack);
                 let _ = harness.lease_manager.revoke_session(&session);
                 record_event(
                     &events,
                     worker_id,
                     worker_pid,
                     IpcInterleavingEventKind::CleanDisconnect,
-                    harness.active_leases_dto().leases.len(),
+                    active_lease_count(),
                 );
                 break;
             }
@@ -617,6 +650,13 @@ fn handle_ipc_connection(
             }
             IpcReadOutcome::TimedOut | IpcReadOutcome::ProtocolError(_) => break,
         }
+    }
+
+    if local_committed > 0 {
+        let mut map = per_worker_committed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *map.entry(worker_id).or_insert(0) += local_committed;
     }
 
     if !clean_goodbye {
@@ -672,13 +712,7 @@ fn handle_ipc_connection(
                 IpcInterleavingEventKind::SessionRevokedOnDisconnect
             }
         };
-        record_event(
-            &events,
-            worker_id,
-            worker_pid,
-            kind,
-            harness.active_leases_dto().leases.len(),
-        );
+        record_event(&events, worker_id, worker_pid, kind, active_lease_count());
     }
 }
 
@@ -721,7 +755,9 @@ pub fn run_mode_b_multiprocess_ipc(
         .saturating_add(15_000)
         .min(ucc_contracts::MAX_LEASE_TTL_MS);
 
-    let events = Arc::new(Mutex::new(Vec::<IpcInterleavingEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<IpcInterleavingEvent>::with_capacity(
+        total_workers.saturating_mul(ops.saturating_add(2)),
+    )));
     let per_worker_committed = Arc::new(Mutex::new(BTreeMap::<usize, usize>::new()));
     let abrupt_disconnect_cleanups = Arc::new(AtomicUsize::new(0));
     let sigkill_cleanups = Arc::new(AtomicUsize::new(0));
@@ -737,14 +773,18 @@ pub fn run_mode_b_multiprocess_ipc(
 
     let accept_deadline = Instant::now() + Duration::from_secs(15);
     let accept_handle = thread::spawn(move || {
-        let mut conn_handles = Vec::new();
+        let mut conn_handles = Vec::with_capacity(total_workers);
         let mut accepted = 0usize;
+        let min_backoff = Duration::from_micros(100);
+        let max_backoff = Duration::from_millis(2);
+        let mut backoff = min_backoff;
         while accepted < total_workers
             && !accept_stop.load(Ordering::Acquire)
             && Instant::now() < accept_deadline
         {
             match listener.accept() {
                 Ok((stream, _addr)) => {
+                    backoff = min_backoff;
                     let _ = stream.set_nonblocking(false);
                     accepted += 1;
                     let h = Arc::clone(&accept_harness);
@@ -758,7 +798,12 @@ pub fn run_mode_b_multiprocess_ipc(
                     }));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(2));
+                    let remaining = accept_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(backoff.min(remaining));
+                    backoff = (backoff * 2).min(max_backoff);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
@@ -840,13 +885,20 @@ pub fn run_mode_b_multiprocess_ipc(
 
     accept_guard.stop_and_join();
 
-    let committed_map = per_worker_committed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let witnessed_interleavings = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let committed_map = std::mem::take(
+        &mut *per_worker_committed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    let witnessed_interleavings =
+        std::mem::take(&mut *events.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut digest_hasher = Sha256Hasher::new();
     let interleaving_digest_sha256 =
-        sha256_hex(&serde_json::to_vec(&witnessed_interleavings).unwrap_or_default());
+        if serde_json::to_writer(&mut digest_hasher, &witnessed_interleavings).is_ok() {
+            digest_to_hex(&digest_hasher.finalize())
+        } else {
+            sha256_hex(&[])
+        };
 
     let total_committed_ops: usize = committed_map.values().copied().sum();
     let disc_cleanups = abrupt_disconnect_cleanups.load(Ordering::Acquire);
@@ -866,7 +918,9 @@ pub fn run_mode_b_multiprocess_ipc(
         total_committed_ops,
         abrupt_disconnect_cleanups: disc_cleanups,
         sigkill_cleanups: kill_cleanups,
-        final_active_leases: harness.active_leases_dto().leases.len(),
+        final_active_leases: harness
+            .lease_manager
+            .active_count(harness.clock.awake_now().as_nanos()),
         positive_witness: total_committed_ops >= normal_workers.saturating_mul(ops),
         liveness_ok,
         witnessed_interleavings,

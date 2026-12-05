@@ -183,10 +183,10 @@ pub struct Tier2It5571Vm {
     timer1_subcycles: u16,
     timer2_subcycles: u16,
     visited_banks: BTreeSet<u8>,
-    xram_write_counts: BTreeMap<u16, u64>,
-    mmio_read_counts: BTreeMap<u16, u64>,
-    mmio_write_counts: BTreeMap<u16, u64>,
-    pc_sample_counts: BTreeMap<(u8, u16), u64>,
+    visited_banks_mask: u8,
+    xram_write_counts: Vec<u64>,
+    mmio_read_counts: Vec<u64>,
+    pc_sample_counts: Vec<u64>,
     smfi_spi_cmd: u8,
     smfi_spi_byte_idx: u8,
     smfi_spi_addr: u32,
@@ -207,6 +207,7 @@ impl Tier2It5571Vm {
             ));
         }
 
+        let rom_len = rom.len();
         let mut vm = Self {
             rom,
             config,
@@ -223,10 +224,10 @@ impl Tier2It5571Vm {
             timer1_subcycles: 0,
             timer2_subcycles: 0,
             visited_banks: BTreeSet::new(),
-            xram_write_counts: BTreeMap::new(),
-            mmio_read_counts: BTreeMap::new(),
-            mmio_write_counts: BTreeMap::new(),
-            pc_sample_counts: BTreeMap::new(),
+            visited_banks_mask: 0,
+            xram_write_counts: vec![0u64; 0x0C00],
+            mmio_read_counts: vec![0u64; 0x1_0000 - usize::from(MMIO_GCTRL_EFLASH_BASE)],
+            pc_sample_counts: vec![0u64; rom_len],
             smfi_spi_cmd: 0,
             smfi_spi_byte_idx: 0,
             smfi_spi_addr: 0,
@@ -268,10 +269,10 @@ impl Tier2It5571Vm {
         self.timer2_subcycles = 0;
         self.visited_banks.clear();
         self.visited_banks.insert(0);
-        self.xram_write_counts.clear();
-        self.mmio_read_counts.clear();
-        self.mmio_write_counts.clear();
-        self.pc_sample_counts.clear();
+        self.visited_banks_mask = 1u8;
+        self.xram_write_counts.fill(0);
+        self.mmio_read_counts.fill(0);
+        self.pc_sample_counts.fill(0);
         self.smfi_spi_cmd = 0;
         self.smfi_spi_byte_idx = 0;
         self.smfi_spi_addr = 0;
@@ -376,8 +377,14 @@ impl Tier2It5571Vm {
 
     /// Counts of writes per EC XRAM address (`0x0400..=0x0FFF`).
     #[must_use]
-    pub fn xram_write_counts(&self) -> &BTreeMap<u16, u64> {
-        &self.xram_write_counts
+    pub fn xram_write_counts(&self) -> BTreeMap<u16, u64> {
+        let mut out = BTreeMap::new();
+        for (idx, &count) in self.xram_write_counts.iter().enumerate() {
+            if count > 0 {
+                out.insert(0x0400u16 + idx as u16, count);
+            }
+        }
+        out
     }
 
     /// Top `limit` most frequently polled MMIO addresses (`>= 0x1000`), `(addr, count)`.
@@ -386,7 +393,8 @@ impl Tier2It5571Vm {
         let mut items: Vec<(u16, u64)> = self
             .mmio_read_counts
             .iter()
-            .map(|(&a, &c)| (a, c))
+            .enumerate()
+            .filter_map(|(idx, &c)| (c > 0).then_some((MMIO_GCTRL_EFLASH_BASE + idx as u16, c)))
             .collect();
         items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         items.truncate(limit);
@@ -399,7 +407,21 @@ impl Tier2It5571Vm {
         let mut items: Vec<((u8, u16), u64)> = self
             .pc_sample_counts
             .iter()
-            .map(|(&k, &v)| (k, v))
+            .enumerate()
+            .filter_map(|(offset, &count)| {
+                if count == 0 {
+                    return None;
+                }
+                let key = if offset < 0x8000 {
+                    (0u8, offset as u16)
+                } else {
+                    let rel = offset - 0x8000;
+                    let bank = (rel / 0x8000) as u8;
+                    let pc = 0x8000u16 + (rel % 0x8000) as u16;
+                    (bank, pc)
+                };
+                Some((key, count))
+            })
             .collect();
         items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         items.truncate(limit);
@@ -419,10 +441,16 @@ impl Tier2It5571Vm {
             } else {
                 self.current_bank()
             };
-            self.visited_banks.insert(bank);
+            let bank_bit = 1u8 << bank;
+            if (self.visited_banks_mask & bank_bit) == 0 {
+                self.visited_banks_mask |= bank_bit;
+                self.visited_banks.insert(bank);
+            }
             if self.total_instructions.trailing_zeros() >= 6 {
-                let entry = self.pc_sample_counts.entry((bank, self.pc)).or_insert(0);
-                *entry = entry.saturating_add(1);
+                let (_, code_offset) = self.resolve_code_offset(self.pc);
+                if let Some(slot) = self.pc_sample_counts.get_mut(code_offset) {
+                    *slot = slot.saturating_add(1);
+                }
             }
 
             let cycles = self.step_one()?;
@@ -467,8 +495,8 @@ impl Tier2It5571Vm {
         if addr == SFR_ACC {
             self.set_acc(val);
         } else if addr == SFR_PSW {
-            let p = self.sfr_raw(SFR_PSW) & PSW_P;
-            self.set_sfr_raw(SFR_PSW, (val & !PSW_P) | p);
+            // `PSW.P` is always derived lazily from `ACC` in `psw()`.
+            self.set_sfr_raw(SFR_PSW, val & !PSW_P);
         } else {
             self.set_sfr_raw(addr, val);
         }
@@ -477,9 +505,6 @@ impl Tier2It5571Vm {
     #[inline]
     fn set_acc(&mut self, val: u8) {
         self.set_sfr_raw(SFR_ACC, val);
-        let p = (val.count_ones() & 1) as u8;
-        let cur = self.sfr_raw(SFR_PSW) & !PSW_P;
-        self.set_sfr_raw(SFR_PSW, cur | p);
     }
 
     #[inline]
@@ -635,8 +660,8 @@ impl Tier2It5571Vm {
 
     fn read_xdata_mmio(&mut self, addr: u16) -> u8 {
         if addr >= MMIO_GCTRL_EFLASH_BASE {
-            let entry = self.mmio_read_counts.entry(addr).or_insert(0);
-            *entry = entry.saturating_add(1);
+            let slot = &mut self.mmio_read_counts[usize::from(addr - MMIO_GCTRL_EFLASH_BASE)];
+            *slot = slot.saturating_add(1);
         }
 
         if addr == MMIO_ECINDDR {
@@ -680,11 +705,8 @@ impl Tier2It5571Vm {
 
     fn write_xdata_mmio(&mut self, addr: u16, val: u8) {
         if (0x0400..=0x0FFF).contains(&addr) {
-            let entry = self.xram_write_counts.entry(addr).or_insert(0);
-            *entry = entry.saturating_add(1);
-        } else if addr >= MMIO_GCTRL_EFLASH_BASE {
-            let entry = self.mmio_write_counts.entry(addr).or_insert(0);
-            *entry = entry.saturating_add(1);
+            let slot = &mut self.xram_write_counts[usize::from(addr - 0x0400)];
+            *slot = slot.saturating_add(1);
         }
 
         // Virtual hardware status semantics for ITE IT5571 SMFI / SPI / PMC / SMBus blocks:
