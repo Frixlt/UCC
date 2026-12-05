@@ -17,13 +17,6 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
-
-const _HAS_BOX_ORIENTATION = 'orientation' in St.BoxLayout.prototype;
-function boxOrientationProps(vertical) {
-    return _HAS_BOX_ORIENTATION
-        ? { orientation: vertical ? Clutter.Orientation.VERTICAL : Clutter.Orientation.HORIZONTAL }
-        : { vertical };
-}
 import Shell from 'gi://Shell';
 
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -35,6 +28,16 @@ import * as Slider from 'resource:///org/gnome/shell/ui/slider.js';
 import { UccdClient } from './uccdClient.js';
 
 // Helpers
+
+let _hasBoxOrientation = null;
+function boxOrientationProps(vertical) {
+    if (_hasBoxOrientation === null) {
+        _hasBoxOrientation = 'orientation' in St.BoxLayout.prototype;
+    }
+    return _hasBoxOrientation
+        ? { orientation: vertical ? Clutter.Orientation.VERTICAL : Clutter.Orientation.HORIZONTAL }
+        : { vertical };
+}
 
 const PUMP_LABELS = ['High', 'Max', 'Low', 'Medium', 'Off'];
 
@@ -505,12 +508,14 @@ class UccIndicator extends PanelMenu.Button {
             } else {
                 const prev = this._state.displayBrightness;
                 this._lastBrightnessSent = prev;
-                this._updatingControls = true;
-                try {
-                    this._brightnessSlider.value = prev / 100;
-                    this._brightnessValueLabel.text = `${prev}%`;
-                } finally {
-                    this._updatingControls = false;
+                if (prev >= 0) {
+                    this._updatingControls = true;
+                    try {
+                        this._brightnessSlider.value = prev / 100;
+                        this._brightnessValueLabel.text = `${prev}%`;
+                    } finally {
+                        this._updatingControls = false;
+                    }
                 }
             }
         });

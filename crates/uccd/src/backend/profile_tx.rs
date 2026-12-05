@@ -563,6 +563,8 @@ impl LiveUccdBackend {
         // Phase 2: ODM + TDP with readback verification.
         let hw_odm_prev_present = undo.hw_odm_prev.is_some();
         let mut post_phase2_odm_seq = self.odm_write_seq.load(Ordering::SeqCst);
+        let mut pre_odm_tdp_seq = self.tdp_write_seq.load(Ordering::SeqCst);
+        let mut own_post_odm_tdp_writes: u64 = 0;
         let odm_write_verified = |code: i32, verify_readback: bool| -> bool {
             self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
             let res = self.platform.set_perf_profile(code);
@@ -629,6 +631,8 @@ impl LiveUccdBackend {
                         self.record_in_flight_tdp_baseline(tx_id, i, w);
                     }
                 }
+                pre_odm_tdp_seq = self.tdp_write_seq.load(Ordering::SeqCst);
+                own_post_odm_tdp_writes = 0;
                 let odm_ok = odm_write_verified(code, hw_odm_prev_present);
                 post_phase2_odm_seq = self.odm_write_seq.load(Ordering::SeqCst);
                 undo.wrote_odm = odm_ok;
@@ -670,10 +674,13 @@ impl LiveUccdBackend {
                     }
                     if let Some(prev_w) = undo.prev_tdps[idx] {
                         self.record_in_flight_tdp_baseline(tx_id, idx, prev_w);
+                        own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
                     }
                     self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
+                    own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
                     let set_ok = self.platform.set_tdp(idx, w).is_ok();
                     self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
+                    own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
                     if self.shutting_down.load(Ordering::SeqCst) {
                         return self.abort_apply_on_shutdown(undo);
                     }
@@ -719,6 +726,8 @@ impl LiveUccdBackend {
                         self.record_in_flight_tdp_baseline(tx_id, i, w);
                     }
                 }
+                pre_odm_tdp_seq = self.tdp_write_seq.load(Ordering::SeqCst);
+                own_post_odm_tdp_writes = 0;
                 let odm_ok = odm_write_verified(code, hw_odm_prev_present);
                 post_phase2_odm_seq = self.odm_write_seq.load(Ordering::SeqCst);
                 undo.wrote_odm = true;
@@ -758,10 +767,13 @@ impl LiveUccdBackend {
                     }
                     if let Some(prev_w) = undo.prev_tdps[idx] {
                         self.record_in_flight_tdp_baseline(tx_id, idx, prev_w);
+                        own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
                     }
                     self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
+                    own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
                     let set_ok = self.platform.set_tdp(idx, w).is_ok();
                     self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
+                    own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
                     if !undo.wrote_odm {
                         undo.tdps_written = idx + 1;
                     }
@@ -1180,8 +1192,10 @@ impl LiveUccdBackend {
             }
             if let Some(code) = target_odm_code {
                 let odm_dirty = self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq;
+                let expected_post_odm_tdp_seq =
+                    pre_odm_tdp_seq.wrapping_add(own_post_odm_tdp_writes);
                 let tdp_dirty_for_odm = managed_tdp_len < self.capabilities.tdp_channels
-                    && self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq;
+                    && self.tdp_write_seq.load(Ordering::SeqCst) != expected_post_odm_tdp_seq;
                 if odm_dirty || tdp_dirty_for_odm {
                     let odm_ok = if !tdp_dirty_for_odm
                         && hw_odm_prev_present

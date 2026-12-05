@@ -48,7 +48,7 @@ where
             let abs_env = |key: &str| {
                 get_env(key)
                     .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
+                    .filter(|v| !v.is_empty() && v.starts_with('/'))
             };
             let system_config_dir = PathBuf::from("/etc/ucc");
             let user_config_dir = abs_env("XDG_CONFIG_HOME")

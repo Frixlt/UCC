@@ -604,6 +604,13 @@ void ProfileManager::updateAllProfiles()
   {
     m_allProfiles = std::move( newAllProfiles );
     m_allProfileIds = std::move( newAllProfileIds );
+    const int newActiveIdx = !m_activeProfileId.isEmpty()
+      ? static_cast< int >( m_allProfileIds.indexOf( m_activeProfileId ) )
+      : -1;
+    if ( newActiveIdx >= 0 )
+      m_activeProfileIndex = newActiveIdx;
+    else if ( m_activeProfileIndex >= m_allProfileIds.size() )
+      m_activeProfileIndex = m_allProfileIds.isEmpty() ? -1 : 0;
     emit allProfilesChanged();
   }
 }

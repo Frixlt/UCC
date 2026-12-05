@@ -2357,7 +2357,9 @@ void MainWindow::onAllProfilesChanged()
 
   int targetIdx = !prevId.isEmpty() ? m_profileCombo->findData( prevId ) : -1;
   if ( targetIdx < 0 )
-    targetIdx = m_profileManager->activeProfileIndex();
+    targetIdx = m_profileCombo->findData( m_profileManager->activeProfileId() );
+  if ( targetIdx < 0 && m_profileCombo->count() > 0 )
+    targetIdx = 0;
   m_profileCombo->setCurrentIndex( targetIdx );
   m_profileCombo->blockSignals( false );
   m_selectedProfileIndex = targetIdx;
@@ -2506,7 +2508,10 @@ void MainWindow::onCpuCoresChanged( int value )
 void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfileId )
 {
   selectComboByData( m_keyboardProfileCombo, keyboardProfileId );
-  selectComboByData( m_profileKeyboardProfileCombo, keyboardProfileId );
+  if ( !m_profileChanged && !m_saveInProgress
+       && m_profileManager
+       && m_currentLoadedProfile == m_profileManager->activeProfileId() )
+    selectComboByData( m_profileKeyboardProfileCombo, keyboardProfileId );
 
   // Update the keyboard visualizer without writing to hardware
   QString json = m_profileManager->getKeyboardProfile( keyboardProfileId );
@@ -2553,7 +2558,10 @@ void MainWindow::updateFanEditorFromProfile( const QString &fanProfileId )
 {
   const bool selectedInTab = m_fanControlTab
       && selectComboByData( m_fanControlTab->fanProfileCombo(), fanProfileId );
-  selectComboByData( m_profileFanProfileCombo, fanProfileId );
+  if ( !m_profileChanged && !m_saveInProgress
+       && m_profileManager
+       && m_currentLoadedProfile == m_profileManager->activeProfileId() )
+    selectComboByData( m_profileFanProfileCombo, fanProfileId );
 
   // Load fan curve data into editors only when the profile is selected in FanControlTab
   if ( selectedInTab )
