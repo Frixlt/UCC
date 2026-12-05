@@ -568,7 +568,7 @@ impl WindowsPowerController {
                     {
                         Ok(v) => Some(v),
                         Err(err) if is_class1_absent_error(&err) => None,
-                        Err(_) => None,
+                        Err(err) => return Err(err),
                     }
                 }
                 None => None,
@@ -744,7 +744,7 @@ impl WindowsPowerController {
             ) {
                 Ok(v) => Some(v),
                 Err(err) if is_class1_absent_error(&err) => None,
-                Err(_) => None,
+                Err(err) => return Err(err),
             };
             let prev_max_c1 = match scheme.read_value_index(
                 source,
@@ -753,7 +753,7 @@ impl WindowsPowerController {
             ) {
                 Ok(v) => Some(v),
                 Err(err) if is_class1_absent_error(&err) => None,
-                Err(_) => None,
+                Err(err) => return Err(err),
             };
             if prev_min == Some(min_percent)
                 && prev_max == Some(max_percent)

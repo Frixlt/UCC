@@ -462,8 +462,9 @@ impl ProfileTxEngine {
         let latest_gen = self.latest_profile_gen.load(Ordering::Acquire);
         match persist {
             PersistOutcome::Durable => {
-                let mut pending = false;
-                let mut dur_unknown = journal_write_degraded;
+                let degraded = journal_write_degraded
+                    || (any_hw_applied && self.journal.compact_skipped(tx_id, &entries).is_err());
+                let (mut pending, mut dur_unknown) = (false, degraded);
                 self.state_store.commit_transition(|st| {
                     let is_newest_desired = req.generation >= st.desired.revisions.profile_gen
                         && req.generation >= latest_gen;
@@ -496,9 +497,9 @@ impl ProfileTxEngine {
                         st.applied.mode_reapply_pending = false;
                     }
                     if any_hw_applied && is_newest_desired && is_newest_committed {
-                        st.applied.durability_unknown = journal_write_degraded;
+                        st.applied.durability_unknown = degraded;
                     } else {
-                        st.applied.durability_unknown |= journal_write_degraded;
+                        st.applied.durability_unknown |= degraded;
                     }
                     pending = st.applied.mode_reapply_pending;
                     dur_unknown = st.applied.durability_unknown;

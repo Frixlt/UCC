@@ -61,8 +61,8 @@ impl BufferInputGuard {
     }
 
     pub fn release(mut self) -> Result<(), LightingError> {
-        self.transport.set_keyboard_buffer_input(false)?;
         self.released = true;
+        self.transport.set_keyboard_buffer_input(false)?;
         Ok(())
     }
 }
@@ -142,6 +142,22 @@ impl KeyboardBacklightController {
         let Some(caps) = self.capabilities.as_ref().filter(|c| c.zones > 0) else {
             return;
         };
+        if caps.max_red == 0 {
+            let Some(raw_br) = self.transport.read_keyboard_brightness().ok().flatten() else {
+                return;
+            };
+            let brightness = raw_br.min(caps.max_brightness).min(u8::MAX as u32) as u8;
+            self.current_states = vec![
+                KeyboardBacklightState {
+                    brightness,
+                    red: 0,
+                    green: 0,
+                    blue: 0,
+                };
+                caps.zones
+            ];
+            return;
+        }
         let colors = self.transport.read_keyboard_colors().unwrap_or_default();
         if colors.len() != caps.zones {
             return;

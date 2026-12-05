@@ -435,7 +435,35 @@ impl TxJournal {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let report = self.replay_and_recover_locked()?;
         let retain: BTreeSet<u64> = retain_tx_ids.iter().copied().collect();
+        self.compact_locked(&report, &retain)
+    }
 
+    /// Atomically removes a single committed transaction `exclude_tx_id` when it contains
+    /// dynamically skipped (`ConfirmedNotApplied`) steps alongside applied steps, retaining
+    /// all other unresolved transactions under one journal lock acquisition.
+    pub fn compact_skipped(&self, exclude_tx_id: u64, entries: &[JournalEntry]) -> io::Result<()> {
+        if !entries
+            .iter()
+            .any(|e| e.state == WriteState::ConfirmedNotApplied)
+        {
+            return Ok(());
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let report = self.replay_and_recover_locked()?;
+        let retain: BTreeSet<u64> = report
+            .unresolved_tx_ids
+            .iter()
+            .copied()
+            .filter(|&id| id != exclude_tx_id)
+            .collect();
+        self.compact_locked(&report, &retain)
+    }
+
+    fn compact_locked(
+        &self,
+        report: &JournalReplayReport,
+        retain: &BTreeSet<u64>,
+    ) -> io::Result<()> {
         if report.valid_entries.is_empty() && !self.path.exists() {
             return Ok(());
         }

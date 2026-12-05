@@ -767,11 +767,27 @@ impl UniwillHidTransport {
         match op(state, &dev) {
             Ok(val) => Ok(val),
             Err(first_err) => {
-                if matches!(
-                    first_err,
-                    LightingError::InvalidConfig(_) | LightingError::Unavailable
-                ) {
+                if matches!(first_err, LightingError::InvalidConfig(_)) {
                     return Err(first_err);
+                }
+                if matches!(first_err, LightingError::Unavailable) {
+                    if !was_cached {
+                        return Err(first_err);
+                    }
+                    let Some(fresh) = self.find_device(S::PRODUCT_IDS)? else {
+                        state.invalidate();
+                        return Err(first_err);
+                    };
+                    if fresh.path == dev.path {
+                        return Err(first_err);
+                    }
+                    state.invalidate();
+                    state.set_cached_dev(Some(fresh.clone()), self);
+                    let retry_res = op(state, &fresh);
+                    if retry_res.is_err() {
+                        state.invalidate();
+                    }
+                    return retry_res;
                 }
                 let transient = is_transient_io_error(&first_err);
                 state.invalidate();
@@ -934,6 +950,9 @@ impl UniwillHidTransport {
         brightness: u8,
     ) -> Result<(), LightingError> {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_z2_powered = state.lightbar_7001_powered;
+        let saved_z2_colors = state.cached_7001_zone2_colors;
+        let saved_brightness = state.cached_brightness;
         self.with_cached_device_retry(&mut *state, |state, dev| {
             if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
                 let mask = self.ite7000_mask_once(state, dev);
@@ -1006,7 +1025,9 @@ impl UniwillHidTransport {
                 }
                 state.lid_logo_active = true;
             } else {
-                let was_z2_powered = state.lightbar_7001_powered;
+                let was_z2_powered = state.lightbar_7001_powered || saved_z2_powered;
+                let z2_colors_opt = state.cached_7001_zone2_colors.or(saved_z2_colors);
+                let eff_brightness = state.cached_brightness.or(saved_brightness);
                 let reset = [0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00];
                 let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                 let clear_z3 = [0x08, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -1021,13 +1042,12 @@ impl UniwillHidTransport {
                     hook(false, RgbColor::BLACK, 0)?;
                 }
                 state.lid_logo_active = false;
-                if state.cached_brightness == Some(0) {
+                if eff_brightness == Some(0) {
                     self.set_lightbar_ec_power_locked(state, false)?;
                 } else if was_z2_powered {
-                    if let Some(z2_colors) = state.cached_7001_zone2_colors {
+                    if let Some(z2_colors) = z2_colors_opt {
                         if z2_colors.iter().any(|&c| c != RgbColor::BLACK) {
-                            let lb_level = state
-                                .cached_brightness
+                            let lb_level = eff_brightness
                                 .map(Self::scale_lightbar_7001_brightness)
                                 .unwrap_or(100);
                             if lb_level > 0 {
@@ -1039,6 +1059,10 @@ impl UniwillHidTransport {
                                 }
                                 let apply = [0x08, 0x22, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
                                 self.hid.send_feature_report(&dev.path, &apply)?;
+                                state.cached_7001_zone2_colors = Some(z2_colors);
+                                if state.cached_brightness.is_none() {
+                                    state.cached_brightness = saved_brightness;
+                                }
                             }
                         }
                     }

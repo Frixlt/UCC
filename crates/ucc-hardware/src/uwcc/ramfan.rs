@@ -261,6 +261,10 @@ impl RamFanState {
             self.fan_boost = false;
         }
     }
+
+    pub(crate) fn set_fan_boost_cached(&mut self, enabled: bool) {
+        self.fan_boost = enabled;
+    }
 }
 
 /// Stateful `RamFan 1.5` controller with drop-safe restoration to firmware auto mode.

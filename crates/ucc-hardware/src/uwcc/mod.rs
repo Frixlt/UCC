@@ -505,6 +505,9 @@ pub struct UwccBackend {
     ec_rmw_lock: Arc<Mutex<()>>,
     /// Leaf lock tracking active kernel dead-man lease (`UWCC_IOC_HEARTBEAT`).
     deadman_lease: Mutex<DeadmanLeaseState>,
+    /// Lock-free mirror of `deadman_lease.claimed` so read-only `is_deadman_lease_claimed()`
+    /// never blocks behind a stalled kernel `ioctl`.
+    deadman_claimed: AtomicBool,
     explicit_fan_boost: AtomicBool,
     dynamic_boost_zero_latched: AtomicBool,
     custom_mode_0706_unsupported: AtomicBool,
@@ -597,6 +600,7 @@ impl UwccBackend {
             manual_fan_targets: Mutex::new([None, None]),
             ec_rmw_lock,
             deadman_lease: Mutex::new(DeadmanLeaseState::default()),
+            deadman_claimed: AtomicBool::new(false),
             explicit_fan_boost: AtomicBool::new(false),
             dynamic_boost_zero_latched: AtomicBool::new(false),
             custom_mode_0706_unsupported: AtomicBool::new(false),
@@ -639,29 +643,48 @@ impl UwccBackend {
         }
     }
 
+    fn current_deadman_gen(&self) -> Option<u64> {
+        let lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+        if lease.claimed {
+            Some(lease.owner_generation)
+        } else {
+            None
+        }
+    }
+
     fn invalidate_deadman_lease(&self) {
         let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
         lease.claimed = false;
+        self.deadman_claimed.store(false, Ordering::Release);
     }
 
-    fn ensure_deadman_claimed(&self) -> Result<(), PlatformError> {
+    fn invalidate_deadman_lease_if_gen(&self, expected_gen: u64) {
+        let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+        if lease.claimed && lease.owner_generation == expected_gen {
+            lease.claimed = false;
+            self.deadman_claimed.store(false, Ordering::Release);
+        }
+    }
+
+    fn ensure_deadman_claimed(&self) -> Result<u64, PlatformError> {
         if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
             if (self.info.flags & UWCC_FLAG_HAS_DEADMAN) != 0 {
                 return Err(PlatformError::Unsupported(
                     "Loaded uwcc_rs kernel module uses legacy dead-man UAPI; upgrade/reload uwcc-rs DKMS for C03 token support (fail-closed)",
                 ));
             }
-            return Ok(());
+            return Ok(0);
         }
         let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
         if lease.claimed {
-            return Ok(());
+            return Ok(lease.owner_generation);
         }
         let issued_gen = self.transport.claim_fan_owner(0)?;
         lease.claimed = true;
         lease.owner_generation = issued_gen;
         lease.next_seq = 1;
-        Ok(())
+        self.deadman_claimed.store(true, Ordering::Release);
+        Ok(issued_gen)
     }
 
     /// Returns parsed `SMRW` factory power limits for this chassis.
@@ -990,9 +1013,11 @@ impl UwccBackend {
         let next_fan_mode = (prev_fan_mode | uwcc_ec_reg::FAN_MODE_USER_BIT)
             & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
 
-        if next_fan_mode != prev_fan_mode {
-            self.ensure_deadman_claimed()?;
-        }
+        let deadman_gen = if next_fan_mode != prev_fan_mode {
+            Some(self.ensure_deadman_claimed()?)
+        } else {
+            None
+        };
 
         let mut mutated = [(0u16, 0u8, 0u8); 5];
         let mut mutated_len = 0usize;
@@ -1053,7 +1078,9 @@ impl UwccBackend {
                     .ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next_fan_mode)
                 {
                     if Self::is_deadman_lease_lost(&err) {
-                        self.invalidate_deadman_lease();
+                        if let Some(gen) = deadman_gen {
+                            self.invalidate_deadman_lease_if_gen(gen);
+                        }
                     }
                     return Err(err);
                 }
@@ -1373,7 +1400,7 @@ impl PlatformBackend for UwccBackend {
             }
         };
 
-        self.ensure_deadman_claimed()?;
+        let deadman_gen = self.ensure_deadman_claimed()?;
 
         // Compute combined CPU/GPU manual targets so shared FAN_MODE_BOOST (0x0751 BIT(6)) and
         // RamFan 1.5 split tables account for BOTH fans instead of letting a cooler GPU overwrite
@@ -1428,7 +1455,8 @@ impl PlatformBackend for UwccBackend {
                             && self
                                 .transport
                                 .ec_read(uwcc_ec_reg::AP_OEM_6)
-                                .is_ok_and(|v| (v & uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT) == 0);
+                                .map(|v| (v & uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT) == 0)
+                                .unwrap_or(true);
                         if mutated_fan_mode || oem6_disarmed {
                             let mode_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
                                 | uwcc_ec_reg::FAN_MODE_TURBO_BIT
@@ -1513,7 +1541,7 @@ impl PlatformBackend for UwccBackend {
 
                     if let Err(err) = mode_res {
                         if Self::is_deadman_lease_lost(&err) {
-                            self.invalidate_deadman_lease();
+                            self.invalidate_deadman_lease_if_gen(deadman_gen);
                         }
                         rollback(
                             mutated_ctrl,
@@ -1530,7 +1558,7 @@ impl PlatformBackend for UwccBackend {
                             .apply_curve_with_ec_lock(ramfan_state, ec_guard, &curve)
                     {
                         if Self::is_deadman_lease_lost(&err) {
-                            self.invalidate_deadman_lease();
+                            self.invalidate_deadman_lease_if_gen(deadman_gen);
                         }
                         let boost_still_enabled = ramfan_state.is_fan_boost_enabled();
                         self.explicit_fan_boost
@@ -1728,7 +1756,7 @@ impl PlatformBackend for UwccBackend {
         }
         if let Err(ref err) = legacy_res {
             if Self::is_deadman_lease_lost(err) {
-                self.invalidate_deadman_lease();
+                self.invalidate_deadman_lease_if_gen(deadman_gen);
             }
         }
         legacy_res?;
@@ -1742,6 +1770,7 @@ impl PlatformBackend for UwccBackend {
             .manual_fan_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let deadman_gen = self.current_deadman_gen();
         let clear_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
             | uwcc_ec_reg::FAN_MODE_HIGH_BIT
             | uwcc_ec_reg::FAN_MODE_TURBO_BIT;
@@ -1750,7 +1779,11 @@ impl PlatformBackend for UwccBackend {
             .store(self.ramfan.is_fan_boost_enabled(), Ordering::Release);
         match &res {
             Ok(()) => *targets_guard = [None, None],
-            Err(err) if Self::is_deadman_lease_lost(err) => self.invalidate_deadman_lease(),
+            Err(err) if Self::is_deadman_lease_lost(err) => {
+                if let Some(gen) = deadman_gen {
+                    self.invalidate_deadman_lease_if_gen(gen);
+                }
+            }
             Err(_) => {}
         }
         res
@@ -1897,12 +1930,13 @@ impl PlatformBackend for UwccBackend {
                                 | uwcc_ec_reg::FAN_MODE_BOOST_BIT;
                             let mut mutated = [(0u16, 0u8, 0u8); 5];
                             let mut mutated_len = 0usize;
+                            let mut deadman_gen = self.current_deadman_gen();
                             let res = (|| -> Result<(), PlatformError> {
                                 let next_oem6 =
                                     prev_oem6 & !uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT;
                                 if next_oem6 != prev_oem6 {
                                     if (next_oem6 & 0x07) != 0 {
-                                        self.ensure_deadman_claimed()?;
+                                        deadman_gen = Some(self.ensure_deadman_claimed()?);
                                     }
                                     self.transport.ec_write(uwcc_ec_reg::AP_OEM_6, next_oem6)?;
                                     mutated[mutated_len] = (
@@ -1941,13 +1975,15 @@ impl PlatformBackend for UwccBackend {
                                         & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT
                                             | uwcc_ec_reg::FAN_MODE_BOOST_BIT);
                                     if next_fan_mode != prev_fan_mode {
-                                        self.ensure_deadman_claimed()?;
+                                        deadman_gen = Some(self.ensure_deadman_claimed()?);
                                         if let Err(err) = self
                                             .transport
                                             .ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next_fan_mode)
                                         {
                                             if Self::is_deadman_lease_lost(&err) {
-                                                self.invalidate_deadman_lease();
+                                                if let Some(gen) = deadman_gen {
+                                                    self.invalidate_deadman_lease_if_gen(gen);
+                                                }
                                             }
                                             return Err(err);
                                         }
@@ -2028,7 +2064,9 @@ impl PlatformBackend for UwccBackend {
 
                             if let Err(err) = res {
                                 if Self::is_deadman_lease_lost(&err) {
-                                    self.invalidate_deadman_lease();
+                                    if let Some(gen) = deadman_gen {
+                                        self.invalidate_deadman_lease_if_gen(gen);
+                                    }
                                 }
                                 if !self.rollback_ec_rmw_entries(ec_guard, &mutated[..mutated_len])
                                 {
@@ -2132,11 +2170,11 @@ impl PlatformBackend for UwccBackend {
         // factory baseline (e.g. 0x07D9 = 25 -> 80 °C on Uniwill 0x1A); 0x00 is reserved strictly
         // for teardown on exit (`UwccBackend::drop`).
         let raw = uwcc_ec_reg::TCC_OFFSET_ENABLE_BIT | offset_c;
-        self.ensure_deadman_claimed()?;
+        let deadman_gen = self.ensure_deadman_claimed()?;
         let res = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw);
         if let Err(ref err) = res {
             if Self::is_deadman_lease_lost(err) {
-                self.invalidate_deadman_lease();
+                self.invalidate_deadman_lease_if_gen(deadman_gen);
             }
         }
         res
@@ -2524,28 +2562,46 @@ impl PlatformBackend for UwccBackend {
 
     fn set_fan_boost(&self, enabled: bool) -> Result<(), PlatformError> {
         self.require_ec()?;
-        if enabled {
-            if !self.capabilities.device.fan_control {
-                return Err(PlatformError::Unsupported(
-                    "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed)",
-                ));
-            }
-            self.ensure_deadman_claimed()?;
-        } else if self.capabilities.device.fan_control {
-            self.ensure_deadman_claimed()?;
+        if enabled && !self.capabilities.device.fan_control {
+            return Err(PlatformError::Unsupported(
+                "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed)",
+            ));
         }
         let _targets_guard = self
             .manual_fan_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = self.ramfan.set_fan_boost(enabled) {
-            if Self::is_deadman_lease_lost(&err) {
-                self.invalidate_deadman_lease();
-            }
-            return Err(err);
-        }
-        self.explicit_fan_boost.store(enabled, Ordering::Release);
-        Ok(())
+        self.ramfan
+            .with_state_and_ec_lock(|ramfan_state, _ec_guard| {
+                let prev = self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
+                let next = if enabled {
+                    prev | uwcc_ec_reg::FAN_MODE_BOOST_BIT
+                } else {
+                    prev & !uwcc_ec_reg::FAN_MODE_BOOST_BIT
+                };
+                if next != prev {
+                    let deadman_gen = if enabled
+                        || (self.capabilities.device.fan_control && (next & 0xF0) != 0)
+                    {
+                        Some(self.ensure_deadman_claimed()?)
+                    } else {
+                        self.current_deadman_gen()
+                    };
+                    if let Err(err) = self.transport.ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next) {
+                        if Self::is_deadman_lease_lost(&err) {
+                            if let Some(gen) = deadman_gen {
+                                self.invalidate_deadman_lease_if_gen(gen);
+                            }
+                        }
+                        return Err(err);
+                    }
+                } else if enabled {
+                    let _ = self.ensure_deadman_claimed()?;
+                }
+                ramfan_state.set_fan_boost_cached(enabled);
+                self.explicit_fan_boost.store(enabled, Ordering::Release);
+                Ok(())
+            })
     }
 
     fn apply_ramfan_curve(&self, curve: &RamFanCurve) -> Result<(), PlatformError> {
@@ -2561,7 +2617,7 @@ impl PlatformBackend for UwccBackend {
             ));
         }
         curve.validate()?;
-        self.ensure_deadman_claimed()?;
+        let deadman_gen = self.ensure_deadman_claimed()?;
         let mut targets_guard = self
             .manual_fan_targets
             .lock()
@@ -2583,7 +2639,7 @@ impl PlatformBackend for UwccBackend {
                         uwcc_ec_reg::FAN_MODE_BOOST_BIT,
                     ) {
                         if Self::is_deadman_lease_lost(&err) {
-                            self.invalidate_deadman_lease();
+                            self.invalidate_deadman_lease_if_gen(deadman_gen);
                         }
                         if let Some((entries, len)) = custom_mode_rb {
                             let _ = self.rollback_ec_rmw_entries(ec_guard, &entries[..len]);
@@ -2596,7 +2652,7 @@ impl PlatformBackend for UwccBackend {
                         .apply_curve_with_ec_lock(ramfan_state, ec_guard, curve)
                 {
                     if Self::is_deadman_lease_lost(&err) {
-                        self.invalidate_deadman_lease();
+                        self.invalidate_deadman_lease_if_gen(deadman_gen);
                     }
                     let mut fan_manual_restored = false;
                     if let Some((entries, len)) = custom_mode_rb {
@@ -2659,13 +2715,8 @@ impl PlatformBackend for UwccBackend {
     }
 
     fn is_deadman_lease_claimed(&self) -> bool {
-        if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
-            return false;
-        }
-        self.deadman_lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .claimed
+        (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0
+            && self.deadman_claimed.load(Ordering::Acquire)
     }
 
     fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
@@ -2678,6 +2729,7 @@ impl PlatformBackend for UwccBackend {
         }
         if lease.next_seq == u64::MAX {
             lease.claimed = false;
+            self.deadman_claimed.store(false, Ordering::Release);
             return Ok(());
         }
         match self
@@ -2689,11 +2741,13 @@ impl PlatformBackend for UwccBackend {
                     lease.next_seq = next;
                 } else {
                     lease.claimed = false;
+                    self.deadman_claimed.store(false, Ordering::Release);
                 }
                 Ok(())
             }
             Err(err) => {
                 lease.claimed = false;
+                self.deadman_claimed.store(false, Ordering::Release);
                 Err(err)
             }
         }

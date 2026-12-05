@@ -466,6 +466,28 @@ fn issue_52_is_deadman_lease_claimed_reflects_true_ownership_and_auto_fan_stays_
         "EC available in auto-fan mode must report deadman lease unclaimed before any manual write"
     );
 
+    // Auto-fan operations and reads must stay unclaimed and emit zero heartbeat ioctls.
+    backend
+        .set_fans_auto()
+        .expect("set_fans_auto succeeds in auto-fan mode");
+    backend
+        .set_fan_boost(false)
+        .expect("set_fan_boost(false) in auto-fan mode must not claim deadman lease");
+    let _ = backend
+        .read_fan_speed_percent(0)
+        .expect("read_fan_speed_percent succeeds in auto-fan mode");
+    assert!(
+        !backend.is_deadman_lease_claimed(),
+        "auto-fan operations must keep deadman lease unclaimed"
+    );
+    assert!(
+        transport
+            .journal()
+            .iter()
+            .all(|w| !matches!(w, UwccTransportWrite::Heartbeat(_))),
+        "auto-fan operations must not emit any heartbeat/claim ioctl"
+    );
+
     // A no-op heartbeat_deadman() returns Ok(()) in auto-fan mode without claiming ownership.
     let journal_before = transport.journal().len();
     backend
@@ -481,7 +503,7 @@ fn issue_52_is_deadman_lease_claimed_reflects_true_ownership_and_auto_fan_stays_
         "successful no-op heartbeat_deadman() must not mark deadman lease as claimed"
     );
 
-    // 2. Manual write claims ownership; subsequent heartbeat keeps lease claimed.
+    // 2. Manual write claims ownership; subsequent heartbeat emits a real Heartbeat ioctl and keeps lease claimed.
     backend
         .set_fan_speed_percent(0, 60)
         .expect("manual fan write claims deadman lease");
@@ -490,16 +512,49 @@ fn issue_52_is_deadman_lease_claimed_reflects_true_ownership_and_auto_fan_stays_
         .heartbeat_deadman()
         .expect("heartbeat succeeds while lease is claimed");
     assert!(backend.is_deadman_lease_claimed());
+    let heartbeats: Vec<(u64, u32)> = transport
+        .journal()
+        .into_iter()
+        .filter_map(|w| match w {
+            UwccTransportWrite::Heartbeat(hb) => Some((hb.seq, hb.flags)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        heartbeats.len() >= 2 && (heartbeats[0].1 & UWCC_HB_CLAIM) != 0 && heartbeats[1] == (1, 0),
+        "expected CLAIM followed by seq=1 heartbeat in transport journal, got {heartbeats:?}"
+    );
 
-    // 3. Resetting lease (e.g. after resume) clears claimed state back to false.
+    // 3. Failing heartbeat clears is_deadman_lease_claimed() back to false.
+    transport.set_fail_heartbeat_enotty(true);
+    let err = backend
+        .heartbeat_deadman()
+        .expect_err("ENOTTY heartbeat must fail");
+    assert!(matches!(err, PlatformError::Unsupported(_)));
+    assert!(
+        !backend.is_deadman_lease_claimed(),
+        "failed heartbeat_deadman() must clear claimed state"
+    );
+    transport.set_fail_heartbeat_enotty(false);
+
+    // 4. Resetting lease (e.g. after resume) clears claimed state back to false.
+    backend
+        .set_fan_speed_percent(0, 60)
+        .expect("re-claim after fault");
+    assert!(backend.is_deadman_lease_claimed());
     backend.reset_deadman_lease();
     assert!(!backend.is_deadman_lease_claimed());
 
-    // 4. MockPlatformBackend defaults to false and supports deterministic toggling.
+    // 5. MockPlatformBackend defaults to false, supports toggling, and clears on heartbeat write fault.
     let mock = ucc_hardware::MockPlatformBackend::uniwill_default();
     assert!(!mock.is_deadman_lease_claimed());
     mock.set_mock_deadman_lease_claimed(true);
     assert!(mock.is_deadman_lease_claimed());
+    mock.set_fail_writes(true);
+    assert!(mock.heartbeat_deadman().is_err());
+    assert!(!mock.is_deadman_lease_claimed());
+    mock.set_fail_writes(false);
+    mock.set_mock_deadman_lease_claimed(true);
     mock.reset_deadman_lease();
     assert!(!mock.is_deadman_lease_claimed());
 }

@@ -352,6 +352,10 @@ impl Sysfs for ScopedSysfs {
             .read_dir(self.normalize(path))
             .map_err(std::io::Error::from)
     }
+
+    fn is_host_sysfs(&self) -> bool {
+        self.root.root_path() == Path::new("/")
+    }
 }
 
 fn production_sysfs_root() -> &'static crate::sysfs::SysfsRoot {

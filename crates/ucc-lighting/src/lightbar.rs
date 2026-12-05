@@ -723,6 +723,12 @@ impl LightbarController {
         if prev.lid_logo.is_some() {
             self.pending_lid_logo_off = false;
         }
+        self.animating = false;
+        self.anim_started = None;
+        self.consecutive_anim_errors = 0;
+        self.lid_logo_animating = false;
+        self.lid_logo_anim_started = None;
+        self.lid_logo_consecutive_anim_errors = 0;
         self.config = prev;
     }
 
@@ -792,7 +798,12 @@ impl LightbarController {
             if let Some(logo) = self.config.lid_logo {
                 self.lid_logo_welcome_done = true;
                 if logo.welcome_anim && self.has_lid_logo && !self.lid_closed {
-                    let _ = self.start_lid_logo_animation(&logo)?;
+                    if let Err(err) = self.start_lid_logo_animation(&logo) {
+                        self.animating = false;
+                        self.anim_started = None;
+                        self.consecutive_anim_errors = 0;
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -1061,6 +1072,9 @@ impl LightbarController {
         self.consecutive_anim_errors = 0;
         self.power_mode = mode;
         self.lid_logo_animating = false;
+        self.lid_logo_anim_started = None;
+        self.lid_logo_last_written_color = None;
+        self.lid_logo_consecutive_anim_errors = 0;
         if self.config.managed {
             self.apply_idle();
         } else if self.config.lid_logo.is_some() {
@@ -1279,19 +1293,38 @@ impl LightbarController {
                 self.resolve_color()
             };
             self.last_written_color = None;
-            if logo_turn_off_handled && !shared_zone_logo && self.config.managed {
-                let prof = *self.current_profile();
-                if prof.brightness_val > 0 {
-                    if let Err(err) = self.write_brightness_result(prof.brightness_val) {
-                        if first_err.is_none() {
-                            first_err = Some(err);
+            let restore_br = logo_turn_off_handled && !shared_zone_logo && self.config.managed;
+            if final_color == RgbColor::BLACK {
+                if let Err(err) = self.write_color_result(final_color) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                if restore_br {
+                    let prof = *self.current_profile();
+                    if prof.brightness_val > 0 {
+                        if let Err(err) = self.write_brightness_result(prof.brightness_val) {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
                         }
                     }
                 }
-            }
-            if let Err(err) = self.write_color_result(final_color) {
-                if first_err.is_none() {
-                    first_err = Some(err);
+            } else {
+                if restore_br {
+                    let prof = *self.current_profile();
+                    if prof.brightness_val > 0 {
+                        if let Err(err) = self.write_brightness_result(prof.brightness_val) {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                if let Err(err) = self.write_color_result(final_color) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         } else if let Some(elapsed_ms) = front_elapsed {

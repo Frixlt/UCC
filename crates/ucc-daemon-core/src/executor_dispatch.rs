@@ -247,7 +247,9 @@ impl ActionExecutor {
 
                 let (rev, _) = self.state_store.commit_transition(|st| {
                     if let Some(base) = base_to_preserve {
-                        st.desired.base_profile_id = base;
+                        if st.desired.base_profile_id.is_empty() {
+                            st.desired.base_profile_id = base;
+                        }
                     }
                     if profile_changed {
                         st.desired.active_profile_id = effective_id.clone();

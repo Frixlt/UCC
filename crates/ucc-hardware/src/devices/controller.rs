@@ -367,7 +367,6 @@ impl PowerDeviceController {
                 .get("keepNvidiaAwake")
                 .and_then(|k| k.as_bool())
                 .unwrap_or(false);
-            let mut want_wake = false;
             let mut nvidia_gpus: HashMap<&str, Option<bool>> = HashMap::new();
             let mut nvidia_pm_targets: Vec<(String, bool, bool)> = Vec::new();
 
@@ -392,7 +391,6 @@ impl PowerDeviceController {
                                     let mode_val =
                                         dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
                                     let should_wake = keep_awake || mode_val == "on";
-                                    want_wake |= should_wake;
                                     let wake_res = if should_wake {
                                         let ok = self.write_file(path, "on");
                                         Some(ok)
@@ -419,17 +417,19 @@ impl PowerDeviceController {
             // Scope every invocation with `-i <bdf>` so sibling suspended GPUs stay in D3cold.
             if !nvidia_pm_targets.is_empty() && self.path_exists("/proc/driver/nvidia/version") {
                 let mut any_invoked = false;
+                let mut any_enabled = false;
                 let mut all_applied = true;
                 for (bdf, should_wake, is_awake) in &nvidia_pm_targets {
                     if *is_awake {
                         any_invoked = true;
+                        any_enabled |= *should_wake;
                         let pm_val = if *should_wake { "1" } else { "0" };
                         let ok = self.run_command("nvidia-smi", &["-i", bdf, "-pm", pm_val]);
                         all_applied &= ok;
                     }
                 }
                 if any_invoked {
-                    result["nvidiaPersistenceEnabled"] = json!(want_wake);
+                    result["nvidiaPersistenceEnabled"] = json!(any_enabled);
                     result["nvidiaPersistenceApplied"] = json!(all_applied);
                 }
             }
@@ -519,10 +519,15 @@ impl PowerDeviceController {
             bat: &str,
         ) {
             if existing.insert(path.to_string()) {
+                let mut end = name.len().min(512);
+                while !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let truncated_name = &name[..end];
                 devices.push(json!({
                     "type": dev_type,
                     "path": path,
-                    "name": name,
+                    "name": truncated_name,
                     "ac_val": ac,
                     "type_c_val": bat,
                     "bat_val": bat

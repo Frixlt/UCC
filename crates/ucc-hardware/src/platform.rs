@@ -1629,6 +1629,17 @@ impl PlatformBackend for MockPlatformBackend {
         self.deadman_lease_claimed.load(Ordering::SeqCst)
     }
 
+    fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
+        if !self.deadman_lease_claimed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Err(err) = self.ensure_write_ready() {
+            self.deadman_lease_claimed.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn reset_deadman_lease(&self) {
         self.deadman_lease_claimed.store(false, Ordering::SeqCst);
     }

@@ -1002,6 +1002,11 @@ impl WindowsWmiEcBackend {
     /// Writes the dGPU cTGP offset in watts (`0x0744`) and latches `0x0743` (`BIT(2)` only),
     /// rolling back `0x0744` on failure.
     pub fn set_ctgp_offset_watts(&self, watts: u8) -> Result<(), PlatformError> {
+        if watts == u8::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "cTGP offset watts must be 0..=254",
+            ));
+        }
         let guard = self.lock_ec();
         let prev_offset = self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS).ok();
         let wrote_offset = if prev_offset != Some(watts) {
