@@ -1255,7 +1255,7 @@ impl LiveUccdBackend {
         // #58 / W-R3 P1-6..P1-8: Hold `lightbar_ctrl` across merge, hardware apply, and
         // `update_settings` so concurrent front-lightbar and lid-logo saves serialize cleanly,
         // never observe an unpersisted failed state, and preserve all omitted fields.
-        let actual_json = {
+        let (actual_json, my_seq) = {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown() {
                 return false;
@@ -1311,9 +1311,11 @@ impl LiveUccdBackend {
                 }
                 return false;
             }
-            lb.settings_json().to_string()
+            (lb.settings_json().to_string(), my_seq)
         };
-        self.emit_signal(DbusSignalEvent::LightbarSettingsChanged { json: actual_json });
+        if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
+            self.emit_signal(DbusSignalEvent::LightbarSettingsChanged { json: actual_json });
+        }
         true
     }
 
@@ -1363,6 +1365,8 @@ impl LiveUccdBackend {
                 }
             }
         }
+        self.lock_mutex(&self.power_request_expiries)
+            .retain(|(req_owner, _), _| req_owner != owner);
         let revoked_leases = self.facade.revoke_session_leases(owner) > 0;
         let mut policy = self.write_rw(&self.power_policy);
         let existed = policy.requests().keys().any(|(o, _)| o == owner);

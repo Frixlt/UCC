@@ -553,6 +553,7 @@ pub struct LiveUccdBackend {
     pub(super) lid_saved_wc_rgb: Mutex<Option<ucc_hardware::RgbTarget>>,
     pub(super) power_devices: PowerDeviceController,
     pub(super) power_policy: RwLock<PowerPolicy>,
+    pub(super) power_request_expiries: Mutex<HashMap<(String, String), u64>>,
     pub(super) lid_controller: Mutex<LidController>,
 
     pub(super) sensor_data_collection: AtomicBool,
@@ -642,12 +643,17 @@ impl LiveUccdBackend {
         let tx_journal = Arc::new(ucc_daemon_core::TxJournal::new(
             self.sys_root.join("var/lib/ucc/tx_journal.json"),
         ));
+        let seed_tx_id = tx_journal
+            .replay_and_recover()
+            .map(|r| r.max_tx_id.saturating_add(1).max(1))
+            .unwrap_or(1);
         self.facade = Arc::new(crate::facade::UccdFacade::from_hardware_clock_with_journal(
             Arc::clone(&clock),
             Arc::clone(&tx_journal),
             crate::facade::capability_snapshot_from_platform(&self.capabilities),
             ucc_config::is_read_only_preview(),
         ));
+        self.next_journal_tx_id.store(seed_tx_id, Ordering::Release);
         self.tx_journal = tx_journal;
         self.clock = clock;
         self
@@ -824,6 +830,10 @@ impl LiveUccdBackend {
             deps.sys_root.join("var/lib/ucc/tx_journal.json"),
         ));
 
+        let seed_tx_id = tx_journal
+            .replay_and_recover()
+            .map(|r| r.max_tx_id.saturating_add(1).max(1))
+            .unwrap_or(1);
         Self {
             device_name: deps.device_name,
             platform: deps.platform,
@@ -836,7 +846,7 @@ impl LiveUccdBackend {
                 ucc_config::is_read_only_preview(),
             )),
             tx_journal,
-            next_journal_tx_id: AtomicU64::new(1),
+            next_journal_tx_id: AtomicU64::new(seed_tx_id),
             p0_shutdown_done: AtomicBool::new(false),
             sysfs: deps.sysfs,
             sys_root: deps.sys_root,
@@ -880,6 +890,7 @@ impl LiveUccdBackend {
             lid_saved_wc_rgb: Mutex::new(None),
             power_devices: deps.power_devices,
             power_policy: RwLock::new(power_policy),
+            power_request_expiries: Mutex::new(HashMap::new()),
             lid_controller: Mutex::new(LidController::new(deps.lid_policy)),
             sensor_data_collection: AtomicBool::new(initial_sensor_collection),
             dgpu_d0_metrics: AtomicBool::new(initial_dgpu_d0_metrics),
@@ -1491,7 +1502,7 @@ impl LiveUccdBackend {
         }
     }
 
-    /// Records the current Unix timestamp (ms) of a daemon-initiated EC `set_win_lock` write
+    /// Records the current monotonic awake timestamp (ms) of a daemon-initiated EC `set_win_lock` write
     /// so `uccd-worker-wmi` can suppress EC echo events for 400ms.
     pub(super) fn record_daemon_win_lock_write(&self) {
         let now_ms = (self.clock.awake_now() / 1_000_000).max(1);
@@ -2206,7 +2217,41 @@ impl LiveUccdBackend {
 
     /// Expires due temporary-profile leases and restores the next eligible lease or the base
     /// profile through the shared transaction path (`#55`).
+    /// Expires any `RegisterPowerRequest` entries whose monotonic awake `ttl_ms` has elapsed (`W2-R2 P2-6`).
+    pub(super) fn expire_due_power_requests(&self) -> bool {
+        let now_ns = self.clock.awake_now();
+        let expired: Vec<(String, String)> = {
+            let mut map = self.lock_mutex(&self.power_request_expiries);
+            let mut due = Vec::new();
+            map.retain(|k, &mut deadline_ns| {
+                if now_ns >= deadline_ns {
+                    due.push(k.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            due
+        };
+        if expired.is_empty() {
+            return false;
+        }
+        let mut removed_any = false;
+        {
+            let mut policy = self.write_rw(&self.power_policy);
+            for (owner, app_id) in expired {
+                if policy.unregister_request(&owner, &app_id) {
+                    removed_any = true;
+                }
+            }
+        }
+        removed_any
+    }
+
     pub fn reconcile_expired_temp_profile_leases(&self) {
+        if self.expire_due_power_requests() && self.facade.allows_mutation() {
+            self.reconcile_power_state(false);
+        }
         let base_id = self.base_profile_id_for_current_power_state();
         if let Some(target_id) = self.facade.sync_temp_profile_leases(&base_id) {
             self.apply_reconciled_lease_profile(&target_id, &base_id);

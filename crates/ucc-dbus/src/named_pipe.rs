@@ -14,7 +14,7 @@
 use crate::backend::UccdBackend;
 use crate::clock::{default_clock, MonotonicClock};
 use crate::ipc::{
-    decode_frame_bounded, dispatch_json_rpc_with_identity, encode_frame, CallerIdentity,
+    decode_frame_bounded, dispatch_json_rpc_with_identity_and_clock, encode_frame, CallerIdentity,
     IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, WINDOWS_NAMED_PIPE_PATH,
 };
 use std::collections::VecDeque;
@@ -607,7 +607,14 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                     ) {
                         Ok(req) => {
                             requests_served += 1;
-                            dispatch_json_rpc_with_identity(self.backend.as_ref(), &req, caller_ref)
+                            let ingress_now = self.clock.now();
+                            dispatch_json_rpc_with_identity_and_clock(
+                                self.backend.as_ref(),
+                                &req,
+                                caller_ref,
+                                self.clock.as_ref(),
+                                ingress_now,
+                            )
                         }
                         Err(err) => {
                             rejected_frames += 1;

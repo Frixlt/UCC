@@ -81,6 +81,16 @@ async fn ucc_cli_run_executes_wrapped_command_and_propagates_exit_code() {
 
         let nonzero_code = run_cli(["ucc-cli", "run", "--", "sh", "-c", "exit 42"]).await;
         assert_eq!(nonzero_code, 42);
+
+        // Missing executable must propagate exit code 127 (spawn failure).
+        let missing_code = run_cli([
+            "ucc-cli",
+            "run",
+            "--",
+            "/nonexistent-ucc-cli-test-binary-127",
+        ])
+        .await;
+        assert_eq!(missing_code, 127);
     }
 }
 
@@ -227,6 +237,32 @@ async fn ucc_cli_v1_2_negative_controls_duration_import_and_reset_safe() {
         1
     );
 
+    // Positive --dry-run must return 0 without creating or modifying the destination config.
+    let valid_bundle = tmp_dir.join("valid_bundle.json");
+    let dry_dst = tmp_dir.join("dry_run_never_written.json");
+    std::fs::write(
+        &valid_bundle,
+        r#"{"format":"ucc-portable-bundle","schemaVersion":"1.2","settings":{"schemaVersion":"1.2","fanControlEnabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            valid_bundle.to_str().unwrap(),
+            "--config",
+            dry_dst.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .await,
+        0
+    );
+    assert!(
+        !dry_dst.exists(),
+        "--dry-run must not create destination config file"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
@@ -300,11 +336,10 @@ async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal(
         1
     );
 
-    // 4. Local torn tx_journal.json in the destination directory must block downgrade (#49).
-    std::fs::write(&floor_file, r#"{"revocationFloor":5}"#).unwrap();
+    // 3b. Dual-key durable floor uses max(revocationFloor, durable_revocation_floor) (#54).
     std::fs::write(
-        tmp_dir.join("tx_journal.json"),
-        "{\"state\":\"in_progress\"}",
+        &floor_file,
+        r#"{"revocationFloor":3,"durable_revocation_floor":7}"#,
     )
     .unwrap();
     assert_eq!(
@@ -319,6 +354,143 @@ async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal(
         ])
         .await,
         1
+    );
+
+    // 3c. Explicit null targetRevocationFloor falls back to revocationFloor / v12MigrationMeta.
+    let meta_bundle = tmp_dir.join("meta_bundle.json");
+    std::fs::write(
+        &meta_bundle,
+        r#"{"format":"ucc-portable-bundle","schemaVersion":"1.2","targetRevocationFloor":null,"revocationFloor":7,"settings":{"schemaVersion":"1.2","fanControlEnabled":true,"v12MigrationMeta":{"revocationFloor":7}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            meta_bundle.to_str().unwrap(),
+            "--config",
+            dst_cfg.to_str().unwrap(),
+            "--downgrade-to-v1-0",
+        ])
+        .await,
+        0
+    );
+
+    // 4. Local torn tx_journal.json (malformed JSONL, bad checksum, incompatible schema_version) must block downgrade (#49).
+    let journal_path = tmp_dir.join("tx_journal.json");
+    std::fs::write(&floor_file, r#"{"revocationFloor":5}"#).unwrap();
+    std::fs::write(&journal_path, "{\"state\":\"in_progress\"}\n").unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bundle_path.to_str().unwrap(),
+            "--config",
+            dst_cfg.to_str().unwrap(),
+            "--downgrade-to-v1-0",
+        ])
+        .await,
+        1
+    );
+
+    // Bad checksum JSONL line must block downgrade.
+    let bad_checksum_line = serde_json::json!({
+        "schema_version": 1,
+        "tx_id": 1,
+        "checksum_fnv64": 0,
+        "entry": {
+            "op_id": 1,
+            "resource": "profile:office",
+            "expected_resource_rev": 0,
+            "baseline_value": {"Text": "office"},
+            "target_value": {"Text": "quiet"},
+            "state": "ConfirmedApplied"
+        }
+    });
+    std::fs::write(&journal_path, format!("{bad_checksum_line}\n")).unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bundle_path.to_str().unwrap(),
+            "--config",
+            dst_cfg.to_str().unwrap(),
+            "--downgrade-to-v1-0",
+        ])
+        .await,
+        1
+    );
+
+    // Incompatible schema_version JSONL line must block downgrade.
+    let bad_ver_line = serde_json::json!({
+        "schema_version": 99,
+        "tx_id": 1,
+        "checksum_fnv64": 123,
+        "entry": {
+            "op_id": 1,
+            "resource": "profile:office",
+            "expected_resource_rev": 0,
+            "baseline_value": {"Text": "office"},
+            "target_value": {"Text": "quiet"},
+            "state": "ConfirmedApplied"
+        }
+    });
+    std::fs::write(&journal_path, format!("{bad_ver_line}\n")).unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bundle_path.to_str().unwrap(),
+            "--config",
+            dst_cfg.to_str().unwrap(),
+            "--downgrade-to-v1-0",
+        ])
+        .await,
+        1
+    );
+
+    // Clean resolved JSONL journal (valid FNV-1a checksum + ConfirmedApplied) must allow downgrade.
+    let entry = ucc_contracts::JournalEntry {
+        op_id: ucc_contracts::OpId(1),
+        resource: ucc_contracts::ResourceKey::new("profile:office"),
+        expected_resource_rev: 0,
+        baseline_value: ucc_contracts::ResourceValue::Text("office".to_string()),
+        target_value: ucc_contracts::ResourceValue::Text("quiet".to_string()),
+        state: ucc_contracts::WriteState::ConfirmedApplied,
+    };
+    let entry_bytes = serde_json::to_vec(&entry).unwrap();
+    let mut payload = Vec::with_capacity(10 + entry_bytes.len());
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.extend_from_slice(&1u64.to_le_bytes());
+    payload.extend_from_slice(&entry_bytes);
+    let mut cksum: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in payload {
+        cksum ^= u64::from(b);
+        cksum = cksum.wrapping_mul(0x0100_0000_01b3);
+    }
+    let clean_line = serde_json::json!({
+        "schema_version": 1,
+        "tx_id": 1,
+        "checksum_fnv64": cksum,
+        "entry": entry,
+    });
+    std::fs::write(&journal_path, format!("{clean_line}\n")).unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bundle_path.to_str().unwrap(),
+            "--config",
+            dst_cfg.to_str().unwrap(),
+            "--downgrade-to-v1-0",
+        ])
+        .await,
+        0
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);

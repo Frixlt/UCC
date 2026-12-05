@@ -2,7 +2,7 @@
 //! Thin M16 daemon facade (`UccdFacade`) delegating to `ucc-daemon-core` (`M16.5`).
 //!
 //! Strictly adheres to `xtask phase3-check` (`UCCD_FACADE_COMPLEXITY`):
-//! - `<= 12` fields (11 fields total)
+//! - `<= 12` fields (12 fields total)
 //! - `0` business `Mutex` / `RwLock` fields (all synchronization lives inside `ucc-daemon-core`)
 
 use std::cell::RefCell;
@@ -429,6 +429,17 @@ impl UccdFacade {
 
     /// Returns `true` when startup journal recovery failed (`durability_unknown`) or left
     /// unresolved transactions requiring recovery (`#57`, `C05`).
+    /// Latches `journal_recovery_blocked` and marks `StateStore` durability unknown when a
+    /// live durable journal commit fails (`W2-R2 P2-4`).
+    pub fn mark_journal_durability_unknown(&self) {
+        self.journal_recovery_blocked.store(true, Ordering::Release);
+        self.state_store.commit_transition(|st| {
+            st.applied.durability_unknown = true;
+            st.applied.mode_reapply_pending = true;
+            *st.transition_status = TransitionStatus::Unknown;
+        });
+    }
+
     #[must_use]
     pub fn is_profile_journal_blocked(&self) -> bool {
         if self.journal_recovery_blocked.load(Ordering::Acquire) {
@@ -491,7 +502,7 @@ impl UccdFacade {
                 )),
             });
         }
-        if ucc_config::is_read_only_preview() {
+        if ucc_config::is_read_only_preview() && !request.payload.is_read_only_preview_exempt() {
             return Err(ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
                 correlation_id,
@@ -585,16 +596,19 @@ impl UccdFacade {
         env: ActionEnvelope,
         deadline_awake_ns: Option<u64>,
     ) -> ExecuteActionResponseDto {
-        if let Some(deadline_ns) = deadline_awake_ns {
-            if self.clock.awake_now().as_nanos() >= deadline_ns {
-                return ExecuteActionResponseDto {
-                    contract_version: CONTRACT_VERSION,
-                    correlation_id: env.correlation_id,
-                    outcome: ActionOutcome::CancelledBeforeExecution,
-                };
+        match deadline_awake_ns {
+            Some(deadline_ns) => {
+                if self.clock.awake_now().as_nanos() >= deadline_ns {
+                    return ExecuteActionResponseDto {
+                        contract_version: CONTRACT_VERSION,
+                        correlation_id: env.correlation_id,
+                        outcome: ActionOutcome::CancelledBeforeExecution,
+                    };
+                }
+                self.executor.execute_before(env, Some(deadline_ns))
             }
+            None => self.executor.execute(env),
         }
-        self.executor.execute_before(env, deadline_awake_ns)
     }
 
     /// Expires due leases, recomputes the effective `TempProfile` target (next eligible lease or

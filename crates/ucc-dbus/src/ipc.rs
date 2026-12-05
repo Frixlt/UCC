@@ -409,6 +409,10 @@ fn fan_profile_value_requires_manage_hardware(val: &Value) -> bool {
             }
             map.values().any(|v| match v {
                 Value::Object(_) => fan_profile_value_requires_manage_hardware(v),
+                Value::Array(arr) => arr.iter().any(|item| {
+                    matches!(item, Value::Object(_) | Value::Array(_))
+                        && fan_profile_value_requires_manage_hardware(item)
+                }),
                 _ => false,
             })
         }
@@ -459,7 +463,7 @@ fn validate_fan_profile_pump_value(val: &Value) -> Result<(), String> {
                 pump_table_value_is_valid(v)?;
             }
             for v in map.values() {
-                if v.is_object() {
+                if v.is_object() || v.is_array() {
                     validate_fan_profile_pump_value(v)?;
                 }
             }

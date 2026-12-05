@@ -188,6 +188,7 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.shutdown_wait_expired.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
+            || !self.facade.allows_mutation()
         {
             return ApplyOutcome::Failed;
         }
@@ -259,7 +260,24 @@ impl LiveUccdBackend {
             temp_profile_op,
         );
         if let Some(ref mut guard) = journal_tx_guard {
-            guard.finish(matches!(outcome, ApplyOutcome::Committed));
+            let final_state = match outcome {
+                ApplyOutcome::Committed => ucc_contracts::WriteState::ConfirmedApplied,
+                ApplyOutcome::StaleRevision | ApplyOutcome::SupersededReconciled => {
+                    ucc_contracts::WriteState::Compensated
+                }
+                ApplyOutcome::Failed => {
+                    if self.write_aborted_by_shutdown() {
+                        ucc_contracts::WriteState::OutcomeUnknown
+                    } else if self.facade.state_store().snapshot().transition_status
+                        == ucc_daemon_core::TransitionStatus::PartialDegraded
+                    {
+                        ucc_contracts::WriteState::CompensationFailed
+                    } else {
+                        ucc_contracts::WriteState::Compensated
+                    }
+                }
+            };
+            guard.finish(final_state);
         }
         outcome
     }
@@ -2541,23 +2559,20 @@ impl LiveUccdBackend {
 
 struct DurableProfileJournalGuard<'a> {
     journal: &'a ucc_daemon_core::TxJournal,
+    facade: &'a crate::facade::UccdFacade,
     tx_id: u64,
     entry: ucc_contracts::JournalEntry,
     finished: bool,
 }
 
 impl DurableProfileJournalGuard<'_> {
-    fn finish(&mut self, committed: bool) {
+    fn finish(&mut self, final_state: ucc_contracts::WriteState) {
         if self.finished {
             return;
         }
         self.finished = true;
         let mut final_entry = self.entry.clone();
-        final_entry.state = if committed {
-            ucc_contracts::WriteState::ConfirmedApplied
-        } else {
-            ucc_contracts::WriteState::Compensated
-        };
+        final_entry.state = final_state;
         if let Err(err) = self
             .journal
             .append_durable_batch(self.tx_id, &[final_entry])
@@ -2565,8 +2580,9 @@ impl DurableProfileJournalGuard<'_> {
             warn!(
                 tx_id = self.tx_id,
                 error = %err,
-                "Failed to persist terminal TxJournal outcome record"
+                "Failed to persist terminal TxJournal outcome record; latching durability_unknown"
             );
+            self.facade.mark_journal_durability_unknown();
         }
     }
 }
@@ -2574,7 +2590,13 @@ impl DurableProfileJournalGuard<'_> {
 impl Drop for DurableProfileJournalGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.finish(false);
+            // W2-R2 P1-2: Do NOT synthesize `Compensated` on panic unwind; leave the `NotStarted`
+            // intent unresolved so startup crash recovery detects the incomplete transaction.
+            warn!(
+                tx_id = self.tx_id,
+                "DurableProfileJournalGuard dropped unfinished (unwind); leaving NotStarted intent unresolved"
+            );
+            self.facade.mark_journal_durability_unknown();
         }
     }
 }
@@ -2617,6 +2639,7 @@ impl LiveUccdBackend {
         }
         Some(DurableProfileJournalGuard {
             journal: self.tx_journal.as_ref(),
+            facade: self.facade.as_ref(),
             tx_id,
             entry,
             finished: false,

@@ -518,7 +518,9 @@ impl LiveUccdBackend {
                         grouped.insert((w, h), rates);
                     }
                     order.sort_unstable_by(|a, b| {
-                        (b.0 * b.1).cmp(&(a.0 * a.1)).then_with(|| b.0.cmp(&a.0))
+                        (i64::from(b.0) * i64::from(b.1))
+                            .cmp(&(i64::from(a.0) * i64::from(a.1)))
+                            .then_with(|| b.0.cmp(&a.0))
                     });
                 }
                 if let Some((cw, ch, chz)) = comp_active {

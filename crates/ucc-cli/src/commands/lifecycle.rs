@@ -146,7 +146,6 @@ pub fn run_export(args: &ExportArgs, json_mode: bool) -> Result<(), i32> {
     }
 }
 
-/// Executes `ucc-cli import` without requiring a live D-Bus connection.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CliJournalRecordLine {
@@ -238,19 +237,41 @@ fn is_live_system_config_target(custom_config: Option<&PathBuf>) -> bool {
     }
     #[cfg(unix)]
     {
-        if norm_cfg.starts_with("/etc/ucc") || norm_cfg.starts_with("/var/lib/ucc") {
+        let etc_ucc = normalize_abs_path(std::path::Path::new("/etc/ucc"));
+        let var_ucc = normalize_abs_path(std::path::Path::new("/var/lib/ucc"));
+        if norm_cfg.starts_with(&etc_ucc) || norm_cfg.starts_with(&var_ucc) {
             return true;
         }
     }
     #[cfg(windows)]
     {
-        let norm_sys = normalize_abs_path(&ucc_config::default_system_settings_path());
-        if norm_cfg == norm_sys
-            || norm_sys
-                .parent()
-                .is_some_and(|dir| norm_cfg.starts_with(dir))
-        {
+        let norm_win = |p: &std::path::Path| -> String {
+            let s = p.to_string_lossy();
+            let stripped = s
+                .strip_prefix(r"\\?\UNC\")
+                .map(|rest| format!(r"\\{rest}"))
+                .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+                .unwrap_or_else(|| s.into_owned());
+            stripped.replace('/', r"\").to_ascii_lowercase()
+        };
+        let cfg_s = norm_win(&norm_cfg);
+        let default_s = norm_win(&norm_default);
+        if cfg_s == default_s {
             return true;
+        }
+        let norm_sys = normalize_abs_path(&ucc_config::default_system_settings_path());
+        let sys_s = norm_win(&norm_sys);
+        if cfg_s == sys_s {
+            return true;
+        }
+        if let Some(dir) = norm_sys.parent() {
+            let mut dir_s = norm_win(dir);
+            if !dir_s.ends_with('\\') {
+                dir_s.push('\\');
+            }
+            if cfg_s.starts_with(&dir_s) || cfg_s == dir_s.trim_end_matches('\\') {
+                return true;
+            }
         }
     }
     false
@@ -448,8 +469,12 @@ fn resolve_downgrade_guard(
 
     let target_floor = parsed_bundle
         .get("targetRevocationFloor")
-        .or_else(|| parsed_bundle.get(ucc_config::REVOCATION_FLOOR_KEY))
         .and_then(Value::as_u64)
+        .or_else(|| {
+            parsed_bundle
+                .get(ucc_config::REVOCATION_FLOOR_KEY)
+                .and_then(Value::as_u64)
+        })
         .or_else(|| ucc_config::extract_settings_revocation_floor(imported_settings))
         .unwrap_or(0);
 
@@ -460,6 +485,7 @@ fn resolve_downgrade_guard(
     })
 }
 
+/// Executes `ucc-cli import` without requiring a live D-Bus connection.
 pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
     let raw = match read_file_bounded(&args.input, ucc_config::MAX_CONFIG_FILE_BYTES) {
         Ok(Some(bytes)) => match String::from_utf8(bytes) {

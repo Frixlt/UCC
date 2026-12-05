@@ -1857,6 +1857,8 @@ void MainWindow::onTabChanged( int index )
     {
       m_experimentalPromptOpen = true;
       QTimer::singleShot( 0, this, [this]() {
+        if ( m_closing )
+          return;
         m_experimentalPromptOpen = false;
         if ( m_tabs && m_tabs->currentWidget() == m_experimentalPage )
           promptExperimentalRisks();
@@ -1940,6 +1942,8 @@ void MainWindow::promptExperimentalRisks()
   connect( cancelBtn, &QPushButton::clicked, dlg, &QDialog::reject );
   connect( acceptBtn, &QPushButton::clicked, dlg, &QDialog::accept );
   connect( dlg, &QDialog::finished, this, [this, dontShowAgain]( int result ) {
+    if ( m_closing )
+      return;
     m_experimentalPromptOpen = false;
     if ( result == QDialog::Accepted )
     {
@@ -2256,9 +2260,9 @@ void MainWindow::refreshKeyboardLightingState()
                && first.contains( "red" ) && first.contains( "green" ) && first.contains( "blue" ) )
           {
             m_singleZoneKeyboardColor = QColor(
-              first["red"].toInt(),
-              first["green"].toInt(),
-              first["blue"].toInt() );
+              qBound( 0, first["red"].toInt(), 255 ),
+              qBound( 0, first["green"].toInt(), 255 ),
+              qBound( 0, first["blue"].toInt(), 255 ) );
             labelsNeedUpdate = true;
           }
           const int hwBrightness = first["brightness"].toInt( -1 );
@@ -3019,6 +3023,8 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         if ( m_closing || !value )
           return;
         const auto pdDoc = QJsonDocument::fromJson( value->toString().toUtf8() );
+        if ( !pdDoc.isObject() )
+          return;
         const auto pdLid = pdDoc.object().value( "lid" ).toObject();
         if ( pdLid.contains( "turnOffKeyboardBacklightOnLidClose" ) )
           m_cachedDefaultLidOffKbd = pdLid.value( "turnOffKeyboardBacklightOnLidClose" ).toBool( true );
@@ -3440,12 +3446,15 @@ void MainWindow::fetchStartupCapabilities()
     {
       const QJsonDocument pdDoc = QJsonDocument::fromJson(
         values.value( QStringLiteral( "GetPowerDeviceSettingsJSON" ) ).toString().toUtf8() );
-      const QJsonObject pdLid = pdDoc.object().value( "lid" ).toObject();
-      if ( pdLid.contains( "turnOffKeyboardBacklightOnLidClose" ) )
-        m_cachedDefaultLidOffKbd = pdLid.value( "turnOffKeyboardBacklightOnLidClose" ).toBool( true );
-      if ( pdLid.contains( "turnOffWaterCoolerLedOnLidClose" ) )
-        m_cachedDefaultLidOffWcLed = pdLid.value( "turnOffWaterCoolerLedOnLidClose" ).toBool( false );
-      m_lidDefaultsLoaded = true;
+      if ( pdDoc.isObject() )
+      {
+        const QJsonObject pdLid = pdDoc.object().value( "lid" ).toObject();
+        if ( pdLid.contains( "turnOffKeyboardBacklightOnLidClose" ) )
+          m_cachedDefaultLidOffKbd = pdLid.value( "turnOffKeyboardBacklightOnLidClose" ).toBool( true );
+        if ( pdLid.contains( "turnOffWaterCoolerLedOnLidClose" ) )
+          m_cachedDefaultLidOffWcLed = pdLid.value( "turnOffWaterCoolerLedOnLidClose" ).toBool( false );
+        m_lidDefaultsLoaded = true;
+      }
       if ( loadedProfileObj )
       {
         const QJsonObject lidObj = loadedProfileObj->value( QStringLiteral( "lid" ) ).toObject();
@@ -3652,6 +3661,8 @@ QString MainWindow::buildProfileJSON() const
   } else {
     sourceFan = m_profileManager->profileObjectById( m_currentLoadedProfile ).value_or( QJsonObject() )["fan"].toObject();
   }
+  if ( sourceFan.isEmpty() && existingObj.value( "fan" ).isObject() )
+    sourceFan = existingObj.value( "fan" ).toObject();
   fanObj["manualFanSpeed"] = sourceFan.value("manualFanSpeed").toInt(-1);
   fanObj["manualPumpVoltage"] = sourceFan.value("manualPumpVoltage").toInt(-1);
   fanObj["fanProfile"]       = fanProfileId;

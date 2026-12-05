@@ -594,6 +594,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_power_policy_json(&self) -> String {
+        if self.expire_due_power_requests() && self.facade.allows_mutation() {
+            self.reconcile_power_state(false);
+        }
         self.current_decision().status.to_string()
     }
 
@@ -698,6 +701,8 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         };
         let owner = if sender.is_empty() { "local" } else { sender };
+        self.lock_mutex(&self.power_request_expiries)
+            .remove(&(owner.to_string(), name.to_string()));
         let ok = self
             .write_rw(&self.power_policy)
             .unregister_request(owner, name);
@@ -1120,9 +1125,35 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        let Ok(map) = serde_json::from_str::<HashMap<String, String>>(state_map_json) else {
+        use serde::Deserializer;
+        struct UniqueStateMapVisitor;
+        impl<'de> serde::de::Visitor<'de> for UniqueStateMapVisitor {
+            type Value = Vec<(String, String)>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with unique string keys and string values")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut seen = std::collections::HashSet::new();
+                let mut out = Vec::new();
+                while let Some((k, v)) = access.next_entry::<String, String>()? {
+                    if !seen.insert(k.clone()) {
+                        return Err(serde::de::Error::custom("duplicate state_map key"));
+                    }
+                    out.push((k, v));
+                }
+                Ok(out)
+            }
+        }
+        let mut deserializer = serde_json::Deserializer::from_str(state_map_json);
+        let Ok(map) = deserializer.deserialize_map(UniqueStateMapVisitor) else {
             return false;
         };
+        if deserializer.end().is_err() {
+            return false;
+        }
         for _ in 0..3 {
             let mut updates: Vec<(String, String)> = Vec::with_capacity(map.len());
             let mut resolved_profiles: Vec<(String, UccProfile)> = Vec::with_capacity(map.len());
@@ -2059,7 +2090,7 @@ impl UccdBackend for LiveUccdBackend {
                         }
                     }
                     M16HardwareDispatchReq::DomainCommand(cmd) => {
-                        self.dispatch_m16_domain_command(&cmd)
+                        self.dispatch_m16_domain_command(&cmd, caller)
                     }
                 };
                 let _ = envelope.reply.send(res);
@@ -2143,6 +2174,7 @@ impl LiveUccdBackend {
     fn dispatch_m16_domain_command(
         &self,
         cmd: &ucc_contracts::CoreCommand,
+        caller: &str,
     ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
         use ucc_contracts::{ActionError, ActionErrorCode, CoreCommand};
 
@@ -2172,6 +2204,35 @@ impl LiveUccdBackend {
                     ))
                 }
             }
+            CoreCommand::SetBatchStateMap { entries } => {
+                let mut map = serde_json::Map::with_capacity(entries.len());
+                let mut seen_norm = std::collections::HashSet::with_capacity(entries.len());
+                for (k, v) in entries {
+                    let norm = k
+                        .parse::<ucc_core::ProfileState>()
+                        .map(|s| s.as_str().to_string())
+                        .unwrap_or_else(|_| k.clone());
+                    if !seen_norm.insert(norm)
+                        || map
+                            .insert(k.clone(), serde_json::Value::String(v.clone()))
+                            .is_some()
+                    {
+                        return Err(ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            "duplicate state_map key in SetBatchStateMap",
+                        ));
+                    }
+                }
+                let json_str = serde_json::Value::Object(map).to_string();
+                if self.set_batch_state_map(&json_str) {
+                    Ok(serde_json::Value::Null)
+                } else {
+                    Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "hardware controller rejected or failed command",
+                    ))
+                }
+            }
             _ => {
                 let ok = match cmd {
                     CoreCommand::SetActiveProfile { profile_id } => {
@@ -2185,11 +2246,35 @@ impl LiveUccdBackend {
                     CoreCommand::UpdateCustomProfile { profile_json } => {
                         self.update_custom_profile(profile_json)
                     }
-                    CoreCommand::RegisterPowerRequest { app_id, mode, .. } => {
-                        self.register_power_request(app_id, "m16_action", mode)
+                    CoreCommand::RegisterPowerRequest {
+                        app_id,
+                        mode,
+                        ttl_ms,
+                    } => {
+                        let ok = self.register_power_request_with_sender(
+                            caller,
+                            app_id,
+                            "m16_action",
+                            mode,
+                        );
+                        if ok {
+                            let owner = if caller.is_empty() { "local" } else { caller };
+                            let key = (owner.to_string(), app_id.clone());
+                            let mut expiries = self.lock_mutex(&self.power_request_expiries);
+                            if let Some(ms) = ttl_ms {
+                                let deadline_ns = self
+                                    .clock
+                                    .awake_now()
+                                    .saturating_add(ms.saturating_mul(1_000_000));
+                                expiries.insert(key, deadline_ns);
+                            } else {
+                                expiries.remove(&key);
+                            }
+                        }
+                        ok
                     }
                     CoreCommand::UnregisterPowerRequest { app_id } => {
-                        self.unregister_power_request(app_id)
+                        self.unregister_power_request_with_sender(caller, app_id)
                     }
                     CoreCommand::DeleteCustomProfile { profile_id } => {
                         self.delete_custom_profile(profile_id)
@@ -2199,25 +2284,7 @@ impl LiveUccdBackend {
                         state_key,
                         profile_id,
                     } => self.set_state_map(state_key, profile_id),
-                    CoreCommand::SetBatchStateMap { entries } => {
-                        let mut map = serde_json::Map::with_capacity(entries.len());
-                        let mut dup = false;
-                        for (k, v) in entries {
-                            if map
-                                .insert(k.clone(), serde_json::Value::String(v.clone()))
-                                .is_some()
-                            {
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if dup {
-                            false
-                        } else {
-                            let json_str = serde_json::Value::Object(map).to_string();
-                            self.set_batch_state_map(&json_str)
-                        }
-                    }
+
                     CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
                         self.apply_fan_profiles(fan_profiles_json)
                     }

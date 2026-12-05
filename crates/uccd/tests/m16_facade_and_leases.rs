@@ -1151,7 +1151,41 @@ fn issue_65_same_edid_different_live_gpu_modes_and_issue_58_reverse_merge() {
     let mock = Arc::new(MockPlatformBackend::new(caps));
     let sysfs = Arc::new(MockSysfs::new());
 
+    // Build a real 256-byte binary EDID (128-byte base + 128-byte DisplayID 1.3 extension)
+    // encoding 2560x1600 at 300 Hz, 240 Hz, and 60 Hz.
+    let mut edid = vec![0u8; 256];
+    edid[126] = 1; // 1 extension block
+    let blk = &mut edid[128..256];
+    blk[0] = 0x70; // DisplayID extension tag
+    blk[1] = 0x12; // version 1.2/1.3
+    blk[2] = 63; // payload length: 3-byte header + 3 * 20-byte Type I DTDs
+    blk[5] = 0x03; // Type I Detailed Timing (10 kHz units)
+    blk[7] = 60; // 3 * 20 bytes
+    let encode_dtd = |dst: &mut [u8], hz: u32| {
+        // h_total = 2560 + 80 = 2640, v_total = 1600 + 50 = 1650 -> total = 4_356_000 px
+        let pclk_10khz = (4_356_000u64 * u64::from(hz) / 10_000) as u32;
+        let pclk_raw = pclk_10khz - 1;
+        dst[0] = (pclk_raw & 0xff) as u8;
+        dst[1] = ((pclk_raw >> 8) & 0xff) as u8;
+        dst[2] = ((pclk_raw >> 16) & 0xff) as u8;
+        dst[4..6].copy_from_slice(&(2560u16 - 1).to_le_bytes());
+        dst[6..8].copy_from_slice(&(80u16 - 1).to_le_bytes());
+        dst[12..14].copy_from_slice(&(1600u16 - 1).to_le_bytes());
+        dst[14..16].copy_from_slice(&(50u16 - 1).to_le_bytes());
+    };
+    encode_dtd(&mut blk[8..28], 300);
+    encode_dtd(&mut blk[28..48], 240);
+    encode_dtd(&mut blk[48..68], 60);
+
+    // Competing disabled connector `card0-eDP-1` must NOT shadow enabled `card1-eDP-2`.
+    let drm_disabled = tmp.path().join("sys/class/drm/card0-eDP-1");
+    sysfs.set_file(drm_disabled.join("status"), "connected\n");
+    sysfs.set_file(drm_disabled.join("enabled"), "disabled\n");
+    sysfs.set_file(drm_disabled.join("modes"), "1920x1080\n");
+
     let drm_edp = tmp.path().join("sys/class/drm/card1-eDP-2");
+    std::fs::create_dir_all(&drm_edp).unwrap();
+    std::fs::write(drm_edp.join("edid"), &edid).unwrap();
     sysfs.set_file(drm_edp.join("status"), "connected\n");
     sysfs.set_file(drm_edp.join("enabled"), "enabled\n");
     sysfs.set_file(drm_edp.join("modes"), "2560x1600\n");
@@ -1164,14 +1198,16 @@ fn issue_65_same_edid_different_live_gpu_modes_and_issue_58_reverse_merge() {
     );
     backend.facade().mark_running(false);
 
-    // MSHybrid live compositor exposes 240/60 (filtering out 300 Hz).
+    // 1. MSHybrid: same EDID (with 300/240/60) on disk, live compositor exposes 240/60 (filtering out 300 Hz).
+    let comp_path = tmp.path().join("run/ucc/compositor_modes.json");
     sysfs.set_file(
-        tmp.path().join("run/ucc/compositor_modes.json"),
+        &comp_path,
         r#"[{"name":"eDP-2","width":2560,"height":1600,"refreshRate":240.00,"availableModes":["2560x1600@240.00Hz","2560x1600@60.00Hz"]}]"#,
     );
     let mshybrid: serde_json::Value =
         serde_json::from_str(&backend.get_display_modes_json()).unwrap();
     assert_eq!(mshybrid["modeSource"], "compositor");
+    assert_eq!(mshybrid["displayModes"][0]["xResolution"], 2560);
     assert_eq!(
         mshybrid["displayModes"][0]["refreshRates"],
         serde_json::json!([240, 60])
@@ -1181,9 +1217,9 @@ fn issue_65_same_edid_different_live_gpu_modes_and_issue_58_reverse_merge() {
         serde_json::json!([240])
     );
 
-    // After switching to dGPU-only mode, live compositor exposes 300/240/60 with 300 Hz active.
+    // 2. dGPU-only: same EDID on disk, live compositor exposes 300/240/60 with 300 Hz active.
     sysfs.set_file(
-        tmp.path().join("run/ucc/compositor_modes.json"),
+        &comp_path,
         r#"[{"name":"eDP-2","width":2560,"height":1600,"refreshRate":300.00,"availableModes":["2560x1600@300.00Hz","2560x1600@240.00Hz","2560x1600@60.00Hz"]}]"#,
     );
     let dgpu: serde_json::Value = serde_json::from_str(&backend.get_display_modes_json()).unwrap();
@@ -1194,15 +1230,68 @@ fn issue_65_same_edid_different_live_gpu_modes_and_issue_58_reverse_merge() {
     );
     assert_eq!(dgpu["activeMode"]["refreshRates"], serde_json::json!([300]));
 
-    // #58 reverse direction: logo-only save followed by front-only save preserves lid_logo.
+    // 3. EDID fallback: when compositor_modes.json is absent/empty, real binary EDID supplies 300/240/60.
+    sysfs.set_file(&comp_path, "[]");
+    let edid_fb: serde_json::Value =
+        serde_json::from_str(&backend.get_display_modes_json()).unwrap();
+    assert_eq!(edid_fb["modeSource"], "edid_fallback");
+    assert_eq!(
+        edid_fb["displayModes"][0]["refreshRates"],
+        serde_json::json!([300, 240, 60])
+    );
+
+    // #58 reverse direction: logo-only save followed by front-only save preserves lid_logo + color + settings.json,
+    // and invalid payloads are rejected without clobbering saved state.
     assert!(backend.set_lightbar_settings_json(
         r#"{"lid_logo":{"enabled":true,"brightness":75,"color":[1,2,3]}}"#
     ));
     assert!(backend.set_lightbar_settings_json(r#"{"managed":true,"silent_mode":true}"#));
+    assert!(!backend.set_lightbar_settings_json("not-valid-json"));
+    assert!(!backend.set_lightbar_settings_json("[]"));
     let lb: serde_json::Value =
         serde_json::from_str(&backend.get_lightbar_settings_json()).unwrap();
     assert_eq!(lb["managed"], true);
     assert_eq!(lb["silent_mode"], true);
     assert_eq!(lb["lid_logo"]["enabled"], true);
     assert_eq!(lb["lid_logo"]["brightness"], 75);
+    assert_eq!(lb["lid_logo"]["color"], serde_json::json!([1, 2, 3]));
+    let persisted = std::fs::read_to_string(tmp.path().join("settings.json")).unwrap();
+    assert!(persisted.contains("lid_logo"));
+    assert!(persisted.contains("silent_mode"));
+}
+
+#[test]
+fn issue_64_p0_triad_running_dedup_and_handoff_idempotency() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut caps = PlatformCapabilities {
+        backend: ucc_hardware::PlatformBackendKind::Uwcc,
+        ..Default::default()
+    };
+    caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    let mock = Arc::new(MockPlatformBackend::new(caps));
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+
+    // Running deduplication: repeated mark_running(false) is safe and keeps lifecycle Running.
+    backend.facade().mark_running(false);
+    backend.facade().mark_running(false);
+    assert!(backend.facade().allows_mutation());
+
+    // P0-1: PrepareForSleep + Resume round-trip.
+    backend.on_system_suspend();
+    assert!(!backend.facade().allows_mutation());
+    backend.on_system_resume();
+    assert!(backend.facade().allows_mutation());
+
+    // P0-2: emergency_ec_handoff is idempotent (second call is a clean no-op).
+    backend.emergency_ec_handoff();
+    backend.emergency_ec_handoff();
+
+    // P0-3: on_shutdown transitions lifecycle cleanly and fences mutations.
+    backend.shutdown();
+    assert!(!backend.facade().allows_mutation());
 }

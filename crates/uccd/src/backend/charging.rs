@@ -1751,14 +1751,14 @@ impl LiveUccdBackend {
         // cannot interleave or overwrite the committed pair.
         let start_seq_ctl = self.charging_u8_seq(true);
         let end_seq_ctl = self.charging_u8_seq(false);
-        let _start_in_flight = ChargingFieldInFlightGuard::enter(start_seq_ctl);
-        let _end_in_flight = ChargingFieldInFlightGuard::enter(end_seq_ctl);
         let my_start_seq = start_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let my_end_seq = end_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
 
         let mut degraded_rollback: Option<&'static str> = None;
         let mut clean_rollback: Option<&'static str> = None;
         let result = {
+            let _start_in_flight = ChargingFieldInFlightGuard::enter(start_seq_ctl);
+            let _end_in_flight = ChargingFieldInFlightGuard::enter(end_seq_ctl);
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown() {
                 Err(ActionError::retryable(
@@ -1766,18 +1766,26 @@ impl LiveUccdBackend {
                     "charge threshold update aborted by shutdown",
                 ))
             } else {
-                let prev_start = self
-                    .sysfs
-                    .read(&start_path)
-                    .ok()
+                let (inflight_start, live_start) =
+                    self.snapshot_charging_u8_baseline(&start_path, true, Some(my_start_seq));
+                let (inflight_end, live_end) =
+                    self.snapshot_charging_u8_baseline(&end_path, false, Some(my_end_seq));
+                let prev_start = inflight_start
+                    .or(live_start)
                     .and_then(|s| s.trim().parse::<u8>().ok());
-                let prev_end = self
-                    .sysfs
-                    .read(&end_path)
-                    .ok()
+                let prev_end = inflight_end
+                    .or(live_end)
                     .and_then(|s| s.trim().parse::<u8>().ok());
                 match (prev_start, prev_end) {
                     (Some(prev_start), Some(prev_end)) => {
+                        let (_start_baseline_guard, prev_start) = self
+                            .register_in_flight_charging_u8_baseline(
+                                true,
+                                my_start_seq,
+                                prev_start,
+                            );
+                        let (_end_baseline_guard, prev_end) = self
+                            .register_in_flight_charging_u8_baseline(false, my_end_seq, prev_end);
                         let raise_end_first = end > prev_end;
                         let first_ok = if raise_end_first {
                             self.write_charging_u8_checked(&end_path, end, false)
@@ -1892,14 +1900,22 @@ impl LiveUccdBackend {
             }
         }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
 
+        let is_latest_pair = start_seq_ctl.seq.load(Ordering::SeqCst) == my_start_seq
+            && end_seq_ctl.seq.load(Ordering::SeqCst) == my_end_seq;
         if let Some(reason) = degraded_rollback {
-            return Err(self.paired_charge_rollback_error(reason, false));
+            if is_latest_pair {
+                return Err(self.paired_charge_rollback_error(reason, false));
+            }
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                format!("{reason} (superseded by newer charge threshold update)"),
+            ));
         }
         if let Some(reason) = clean_rollback {
             return Err(self.paired_charge_rollback_error(reason, true));
         }
-        if result.is_ok() {
-            // W-R3 P2-3: Clear PartialDegraded back to Converged on a subsequent confirmed pair commit.
+        if result.is_ok() && is_latest_pair {
+            // W-R3 P2-3 / W2-R3 P2-7: Clear PartialDegraded back to Converged only if no newer pair superseded us.
             self.facade.state_store().commit_transition(|st| {
                 if *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded {
                     *st.transition_status = ucc_daemon_core::TransitionStatus::Converged;

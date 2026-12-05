@@ -467,6 +467,8 @@ impl SessionReader {
                         }
                         processes.push(after);
                     }
+                } else {
+                    processes_sampled = false;
                 }
             }
         }

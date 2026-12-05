@@ -216,7 +216,7 @@ class UccIndicator extends PanelMenu.Button {
         });
 
         // Watch ~/.config/uccrc for changes (so we pick up edits from the GUI)
-        this._uccrcPath = GLib.build_filenamev([GLib.get_home_dir(), '.config', 'uccrc']);
+        this._uccrcPath = GLib.build_filenamev([GLib.get_user_config_dir(), 'uccrc']);
         this._uccrcMonitor = null;
         this._startUccrcMonitor();
     }
@@ -985,7 +985,7 @@ class UccIndicator extends PanelMenu.Button {
             // GLib cannot interpret the @ByteArray encoding.
             let uccrcKf = null;
             try {
-                const uccrc = this._uccrcPath ?? GLib.build_filenamev([GLib.get_home_dir(), '.config', 'uccrc']);
+                const uccrc = this._uccrcPath ?? GLib.build_filenamev([GLib.get_user_config_dir(), 'uccrc']);
                 uccrcKf = new GLib.KeyFile();
                 uccrcKf.load_from_file(uccrc, GLib.KeyFileFlags.NONE);
             } catch { /* file may not exist */ }

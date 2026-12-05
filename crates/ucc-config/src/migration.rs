@@ -159,19 +159,21 @@ pub enum ConfigMigrationError {
 /// Extracts an optional `revocationFloor` from `settings.extra` or `v12MigrationMeta`.
 #[must_use]
 pub fn extract_settings_revocation_floor(settings: &UccSettings) -> Option<u64> {
-    if let Some(v) = settings
+    let top = settings
         .extra
         .get(REVOCATION_FLOOR_KEY)
-        .and_then(Value::as_u64)
-    {
-        return Some(v);
-    }
-    settings
+        .and_then(Value::as_u64);
+    let meta = settings
         .extra
         .get(CONFIG_V1_2_META_KEY)
         .and_then(Value::as_object)
         .and_then(|m| m.get(REVOCATION_FLOOR_KEY))
-        .and_then(Value::as_u64)
+        .and_then(Value::as_u64);
+    match (top, meta) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
 }
 
 /// Reads a durable revocation floor from a JSON sidecar file (`#54`, `C05`).
@@ -212,8 +214,20 @@ pub fn read_durable_revocation_floor(
             path.display()
         ))
     })?;
-    let f1 = val.get(REVOCATION_FLOOR_KEY).and_then(Value::as_u64);
-    let f2 = val.get("durable_revocation_floor").and_then(Value::as_u64);
+    let parse_opt_floor = |key: &str| -> Result<Option<u64>, ConfigMigrationError> {
+        match val.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+                ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(format!(
+                    "'{}' has non-integer '{}' field",
+                    path.display(),
+                    key
+                ))
+            }),
+        }
+    };
+    let f1 = parse_opt_floor(REVOCATION_FLOOR_KEY)?;
+    let f2 = parse_opt_floor("durable_revocation_floor")?;
     let floor = match (f1, f2) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (Some(a), None) | (None, Some(a)) => Some(a),
