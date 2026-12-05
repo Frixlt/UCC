@@ -297,6 +297,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_mux_boot_mode(&self, mode: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.set_mux_boot_mode_impl(mode)
     }
 
@@ -622,10 +625,16 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_power_device_settings_json(&self, json_str: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.set_power_device_settings_json_impl(json_str)
     }
 
     fn scan_power_devices(&self) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.scan_power_devices_impl()
     }
 
@@ -642,6 +651,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_lightbar_settings_json(&self, json_str: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.set_lightbar_settings_json_impl(json_str)
     }
 
@@ -895,18 +907,30 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_fan_profile_cpu(&self, points_json: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.set_fan_profile_cpu_impl(points_json)
     }
 
     fn set_fan_profile_dgpu(&self, points_json: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.set_fan_profile_dgpu_impl(points_json)
     }
 
     fn apply_fan_profiles(&self, fan_profiles_json: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.apply_fan_profiles_impl(fan_profiles_json)
     }
 
     fn revert_fan_profiles(&self) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.revert_fan_profiles_impl()
     }
 
@@ -1009,6 +1033,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_fan_profile(&self, name: &str, json_str: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.save_custom_fan_profile_impl(name, name, json_str)
     }
 
@@ -1296,6 +1323,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_keyboard_backlight_states_json(&self, keyboard_backlight_states_json: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.set_keyboard_backlight_states_json_impl(keyboard_backlight_states_json)
     }
 
@@ -1310,10 +1340,16 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn save_custom_keyboard_profile(&self, id: &str, name: &str, json_str: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.save_custom_keyboard_profile_impl(id, name, json_str)
     }
 
     fn delete_custom_keyboard_profile(&self, id: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1340,10 +1376,16 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn save_custom_fan_profile(&self, id: &str, name: &str, json_str: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.save_custom_fan_profile_impl(id, name, json_str)
     }
 
     fn delete_custom_fan_profile(&self, id: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.delete_custom_fan_profile_impl(id)
     }
 
@@ -1683,6 +1725,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_sensor_data_collection_status(&self, status: bool) {
+        if !self.facade.allows_mutation() {
+            return;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return;
         };
@@ -1707,6 +1752,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_dgpu_d0_metrics(&self, status: bool) {
+        if !self.facade.allows_mutation() {
+            return;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return;
         };
@@ -1784,6 +1832,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_nvidia_power_offset(&self, offset: i32) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         if !self.get_nvidia_power_ctrl_available() {
             return false;
         }
@@ -1882,26 +1933,44 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_water_cooler_fan_speed(&self, duty_cycle_percent: i32) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.set_water_cooler_fan_speed_impl(duty_cycle_percent)
     }
 
     fn set_water_cooler_pump_voltage(&self, voltage: i32) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.set_water_cooler_pump_voltage_impl(voltage)
     }
 
     fn set_water_cooler_led_color(&self, red: i32, green: i32, blue: i32, mode_val: i32) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.set_water_cooler_led_color_impl(red, green, blue, mode_val)
     }
 
     fn turn_off_water_cooler_led(&self) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.turn_off_water_cooler_led_impl()
     }
 
     fn turn_off_water_cooler_fan(&self) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.turn_off_water_cooler_fan_impl()
     }
 
     fn turn_off_water_cooler_pump(&self) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.turn_off_water_cooler_pump_impl()
     }
 
@@ -1910,6 +1979,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_water_cooler_auto_control(&self, enabled: bool) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         self.set_water_cooler_auto_control_impl(enabled)
     }
 
@@ -1930,6 +2002,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_monitor_history_horizon(&self, seconds: i32) {
+        if !self.facade.allows_mutation() {
+            return;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return;
         };

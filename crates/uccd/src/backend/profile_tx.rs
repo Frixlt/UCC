@@ -173,6 +173,27 @@ impl LiveUccdBackend {
         )
     }
 
+    fn reconcile_latest_recording(&self, undo: TxUndo, rollback_failed: &mut bool) -> ApplyOutcome {
+        let outcome = self.reconcile_to_latest_committed(undo);
+        if matches!(outcome, ApplyOutcome::Failed) && !self.write_aborted_by_shutdown() {
+            *rollback_failed = true;
+        }
+        outcome
+    }
+
+    fn reconcile_latest_locked_recording(
+        &self,
+        undo: &mut TxUndo,
+        guard: &std::sync::MutexGuard<'_, ()>,
+        rollback_failed: &mut bool,
+    ) -> ApplyOutcome {
+        let outcome = self.reconcile_to_latest_committed_locked(undo, guard);
+        if matches!(outcome, ApplyOutcome::Failed) && !self.write_aborted_by_shutdown() {
+            *rollback_failed = true;
+        }
+        outcome
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_profile_txn(
         &self,
@@ -647,7 +668,7 @@ impl LiveUccdBackend {
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if matches!(
-                        self.reconcile_to_latest_committed(undo),
+                        self.reconcile_latest_recording(undo, rollback_failed),
                         ApplyOutcome::Failed
                     ) {
                         warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after CPU error");
@@ -669,7 +690,7 @@ impl LiveUccdBackend {
             return self.abort_apply_on_shutdown(undo);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-            return self.reconcile_to_latest_committed(undo);
+            return self.reconcile_latest_recording(undo, rollback_failed);
         }
 
         // Phase 2: ODM + TDP with readback verification.
@@ -707,10 +728,10 @@ impl LiveUccdBackend {
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if set_ok {
-                        return self.reconcile_to_latest_committed(undo);
+                        return self.reconcile_latest_recording(undo, rollback_failed);
                     }
                     if matches!(
-                        self.reconcile_to_latest_committed(undo),
+                        self.reconcile_latest_recording(undo, rollback_failed),
                         ApplyOutcome::Failed
                     ) {
                         warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after superseded TDP error");
@@ -758,10 +779,10 @@ impl LiveUccdBackend {
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if odm_ok {
-                        return self.reconcile_to_latest_committed(undo);
+                        return self.reconcile_latest_recording(undo, rollback_failed);
                     }
                     if matches!(
-                        self.reconcile_to_latest_committed(undo),
+                        self.reconcile_latest_recording(undo, rollback_failed),
                         ApplyOutcome::Failed
                     ) {
                         warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after superseded ODM error");
@@ -800,10 +821,10 @@ impl LiveUccdBackend {
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if set_ok {
-                            return self.reconcile_to_latest_committed(undo);
+                            return self.reconcile_latest_recording(undo, rollback_failed);
                         }
                         if matches!(
-                            self.reconcile_to_latest_committed(undo),
+                            self.reconcile_latest_recording(undo, rollback_failed),
                             ApplyOutcome::Failed
                         ) {
                             warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after superseded post-ODM TDP error");
@@ -852,10 +873,10 @@ impl LiveUccdBackend {
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if odm_ok {
-                        return self.reconcile_to_latest_committed(undo);
+                        return self.reconcile_latest_recording(undo, rollback_failed);
                     }
                     if matches!(
-                        self.reconcile_to_latest_committed(undo),
+                        self.reconcile_latest_recording(undo, rollback_failed),
                         ApplyOutcome::Failed
                     ) {
                         warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after superseded ODM error");
@@ -898,10 +919,10 @@ impl LiveUccdBackend {
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if set_ok {
-                            return self.reconcile_to_latest_committed(undo);
+                            return self.reconcile_latest_recording(undo, rollback_failed);
                         }
                         if matches!(
-                            self.reconcile_to_latest_committed(undo),
+                            self.reconcile_latest_recording(undo, rollback_failed),
                             ApplyOutcome::Failed
                         ) {
                             warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after superseded TDP error");
@@ -941,7 +962,7 @@ impl LiveUccdBackend {
             return self.abort_apply_on_shutdown(undo);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-            return self.reconcile_to_latest_committed(undo);
+            return self.reconcile_latest_recording(undo, rollback_failed);
         }
 
         // Phase 2b: CPU TCC offset (`profile.cpu.max_temp_c`, 80..=105 C -> offset 25..=0)
@@ -975,7 +996,7 @@ impl LiveUccdBackend {
                         }
                         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                             if matches!(
-                                self.reconcile_to_latest_committed(undo),
+                                self.reconcile_latest_recording(undo, rollback_failed),
                                 ApplyOutcome::Failed
                             ) {
                                 warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after TCC error");
@@ -1005,7 +1026,7 @@ impl LiveUccdBackend {
             return self.abort_apply_on_shutdown(undo);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-            return self.reconcile_to_latest_committed(undo);
+            return self.reconcile_latest_recording(undo, rollback_failed);
         }
 
         // Phase 2c: Display brightness & Webcam
@@ -1077,7 +1098,7 @@ impl LiveUccdBackend {
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if matches!(
-                        self.reconcile_to_latest_committed(undo),
+                        self.reconcile_latest_recording(undo, rollback_failed),
                         ApplyOutcome::Failed
                     ) {
                         warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after charging error");
@@ -1113,7 +1134,7 @@ impl LiveUccdBackend {
             return self.abort_apply_on_shutdown(undo);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-            return self.reconcile_to_latest_committed(undo);
+            return self.reconcile_latest_recording(undo, rollback_failed);
         }
 
         // Phase 2e: NVIDIA cTGP (also reset to 0 when transitioning Some(X) -> None)
@@ -1142,7 +1163,7 @@ impl LiveUccdBackend {
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if matches!(
-                            self.reconcile_to_latest_committed(undo),
+                            self.reconcile_latest_recording(undo, rollback_failed),
                             ApplyOutcome::Failed
                         ) {
                             warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after cTGP baseline error");
@@ -1169,7 +1190,7 @@ impl LiveUccdBackend {
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if matches!(
-                            self.reconcile_to_latest_committed(undo),
+                            self.reconcile_latest_recording(undo, rollback_failed),
                             ApplyOutcome::Failed
                         ) {
                             warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after cTGP error");
@@ -1195,7 +1216,7 @@ impl LiveUccdBackend {
             return self.abort_apply_on_shutdown(undo);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-            return self.reconcile_to_latest_committed(undo);
+            return self.reconcile_latest_recording(undo, rollback_failed);
         }
 
         // Phase 2f: NVIDIA Dynamic Boost (0..=25 W, graceful skip on Unsupported)
@@ -1227,7 +1248,7 @@ impl LiveUccdBackend {
                         }
                         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                             if matches!(
-                                self.reconcile_to_latest_committed(undo),
+                                self.reconcile_latest_recording(undo, rollback_failed),
                                 ApplyOutcome::Failed
                             ) {
                                 warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after Dynamic Boost error");
@@ -1256,7 +1277,7 @@ impl LiveUccdBackend {
             return self.abort_apply_on_shutdown(undo);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-            return self.reconcile_to_latest_committed(undo);
+            return self.reconcile_latest_recording(undo, rollback_failed);
         }
 
         // Phase 2g: Keyboard backlight
@@ -1295,7 +1316,7 @@ impl LiveUccdBackend {
             return self.abort_apply_on_shutdown(undo);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-            return self.reconcile_to_latest_committed(undo);
+            return self.reconcile_latest_recording(undo, rollback_failed);
         }
 
         // Phase 3: Atomic commit under `hw_reconcile_lock`.
@@ -1306,7 +1327,7 @@ impl LiveUccdBackend {
                 return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
             }
             if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-                return self.reconcile_to_latest_committed_locked(&mut undo, &guard);
+                return self.reconcile_latest_locked_recording(&mut undo, &guard, rollback_failed);
             }
 
             let has_other_in_flight_tx = self.in_flight_profile_txs.load(Ordering::SeqCst) > 1;

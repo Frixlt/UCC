@@ -1940,7 +1940,13 @@ impl LiveUccdBackend {
         prev_end: u8,
         restore_end_first: bool,
     ) -> bool {
-        let (a_ok, b_ok) = if restore_end_first {
+        let cur_end = self
+            .sysfs
+            .read(end_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok());
+        let effective_end_first = cur_end.map_or(restore_end_first, |ce| prev_start >= ce);
+        let (a_ok, b_ok) = if effective_end_first {
             (
                 self.write_charging_u8_checked(end_path, prev_end, true),
                 self.write_charging_u8_checked(start_path, prev_start, true),
