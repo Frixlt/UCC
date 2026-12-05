@@ -328,10 +328,13 @@ fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
     let publish_pos = workflow
         .find("\n  publish:\n")
         .expect("release.yml must define publish job");
+    let arch_pos = workflow
+        .find("\n  arch-packages:\n")
+        .expect("release.yml must define arch-packages job");
 
     let verify_block = &workflow[verify_pos..dist_pos];
     let dist_block = &workflow[dist_pos..publish_pos];
-    let publish_block = &workflow[publish_pos..];
+    let publish_block = &workflow[publish_pos..arch_pos];
 
     assert!(
         verify_block.contains("cargo test --workspace --release --locked"),
@@ -460,19 +463,6 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
     for (idx, line) in workflow.lines().enumerate() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
-        let without_dash = trimmed
-            .strip_prefix('-')
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
-        if without_dash.starts_with("run:") {
-            run_indent = Some(indent);
-            assert!(
-                !line.contains("${{ secrets."),
-                "release.yml:{} must pass secrets via env:, not run:",
-                idx + 1
-            );
-            continue;
-        }
         if let Some(ri) = run_indent {
             if !trimmed.is_empty() && indent <= ri {
                 run_indent = None;
@@ -482,7 +472,21 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
                     "release.yml:{} must pass secrets via env:, not inside run: script",
                     idx + 1
                 );
+                continue;
             }
+        }
+        let without_dash = trimmed
+            .strip_prefix('-')
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if without_dash.starts_with("run:") {
+            let run_col = line.len() - without_dash.len();
+            run_indent = Some(run_col);
+            assert!(
+                !line.contains("${{ secrets."),
+                "release.yml:{} must pass secrets via env:, not run:",
+                idx + 1
+            );
         }
     }
 }

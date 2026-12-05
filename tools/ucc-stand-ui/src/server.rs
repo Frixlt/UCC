@@ -322,22 +322,83 @@ impl InteractiveGuiServer {
     }
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+fn read_bounded_line_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    deadline: Instant,
+) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
-    let mut limited = reader.take((max_bytes + 1) as u64);
-    let n = limited.read_until(b'\n', &mut buf)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "HTTP header line exceeds limit",
-        ));
+    loop {
+        if !update_read_deadline(reader.get_ref(), deadline) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP request deadline exceeded",
+            ));
+        }
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "HTTP header line exceeds limit",
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = available.len();
+        if buf.len().saturating_add(take) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HTTP header line exceeds limit",
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(take);
     }
     String::from_utf8(buf)
         .map(Some)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP header"))
+}
+
+fn read_exact_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        if !update_read_deadline(reader.get_ref(), deadline) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP body deadline exceeded",
+            ));
+        }
+        match reader.read(&mut buf[read_total..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete request body",
+                ));
+            }
+            Ok(n) => read_total += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
@@ -390,52 +451,62 @@ fn update_read_deadline(stream: &TcpStream, deadline: Instant) -> bool {
 }
 
 fn handle_http_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     bound_addr: SocketAddr,
     controller: &mut InteractiveGuiController,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + SOCKET_IO_TIMEOUT;
-    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+    handle_http_connection_with_timeout(stream, bound_addr, controller, SOCKET_IO_TIMEOUT)
+}
+
+fn handle_http_connection_with_timeout(
+    mut stream: TcpStream,
+    bound_addr: SocketAddr,
+    controller: &mut InteractiveGuiController,
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut total_head_bytes = 0usize;
-    let request_line = match read_bounded_line(&mut reader, MAX_HTTP_HEAD_BYTES) {
-        Ok(Some(line)) => {
-            total_head_bytes += line.len();
-            line
-        }
-        Ok(None) => return Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
-            return write_http_response(
-                &mut stream,
-                "431 Request Header Fields Too Large",
-                "application/json",
-                br#"{"error":"request line too large"}"#,
-            );
-        }
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            return write_http_response(
-                &mut stream,
-                "408 Request Timeout",
-                "application/json",
-                br#"{"error":"request timeout"}"#,
-            );
-        }
-        Err(_) => {
-            return write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                "application/json",
-                br#"{"error":"malformed request line"}"#,
-            );
-        }
-    };
+    let request_line =
+        match read_bounded_line_with_deadline(&mut reader, MAX_HTTP_HEAD_BYTES, deadline) {
+            Ok(Some(line)) => {
+                total_head_bytes += line.len();
+                line
+            }
+            Ok(None) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                return write_http_response(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    "application/json",
+                    br#"{"error":"request line too large"}"#,
+                );
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return write_http_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "application/json",
+                    br#"{"error":"request timeout"}"#,
+                );
+            }
+            Err(_) => {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"malformed request line"}"#,
+                );
+            }
+        };
     if !request_line.ends_with('\n') {
         return write_http_response(
             &mut stream,
@@ -493,7 +564,7 @@ fn handle_http_connection(
                 br#"{"error":"request headers exceed limit"}"#,
             );
         }
-        let header = match read_bounded_line(&mut reader, remaining) {
+        let header = match read_bounded_line_with_deadline(&mut reader, remaining, deadline) {
             Ok(Some(h)) => {
                 total_head_bytes += h.len();
                 h
@@ -721,7 +792,18 @@ fn handle_http_connection(
                 );
             }
             let mut body = vec![0u8; len];
-            if reader.read_exact(&mut body).is_err() {
+            if let Err(err) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) {
+                    return write_http_response(
+                        &mut stream,
+                        "408 Request Timeout",
+                        "application/json",
+                        br#"{"error":"request body timeout"}"#,
+                    );
+                }
                 return write_http_response(
                     &mut stream,
                     "400 Bad Request",
@@ -921,5 +1003,53 @@ mod tests {
         let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
         let res = InteractiveGuiServer::bind("0.0.0.0:0".parse().unwrap(), ctrl);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn gui_server_returns_408_on_slow_drip_head_and_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = thread::spawn(move || {
+            let mut ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = handle_http_connection_with_timeout(
+                    stream,
+                    addr,
+                    &mut ctrl,
+                    Duration::from_millis(120),
+                );
+            }
+        });
+
+        // 1. Slow-drip request-line triggers 408 Request Timeout under overall deadline.
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        s1.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
+        s1.write_all(b"GET /api/state").unwrap();
+        s1.flush().unwrap();
+        let mut r1 = String::new();
+        let _ = s1.read_to_string(&mut r1);
+        assert!(
+            r1.starts_with("HTTP/1.1 408 Request Timeout"),
+            "expected 408 for slow-drip head, got: {r1:?}"
+        );
+
+        // 2. Slow-drip POST body triggers 408 Request Timeout (not 400 Bad Request).
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
+        let head = format!(
+            "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 32\r\n\r\n{{\"action\":",
+            addr.port()
+        );
+        s2.write_all(head.as_bytes()).unwrap();
+        s2.flush().unwrap();
+        let mut r2 = String::new();
+        let _ = s2.read_to_string(&mut r2);
+        assert!(
+            r2.starts_with("HTTP/1.1 408 Request Timeout"),
+            "expected 408 for slow-drip body, got: {r2:?}"
+        );
+
+        srv_handle.join().unwrap();
     }
 }

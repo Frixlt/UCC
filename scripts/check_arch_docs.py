@@ -204,10 +204,6 @@ FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS = (
 )
 
 DOC_PATH_SUFFIX_RE = re.compile(r"\.md\b", flags=re.IGNORECASE)
-HEX_SHA_RE = re.compile(
-    r"\bsha256:[0-9a-f]{64}\b|(?:^|\b(?:commit|sha)[:=@/]\s*)[0-9a-f]{40}\b|^[0-9a-f]{40}$",
-    flags=re.IGNORECASE,
-)
 
 # Firmware/AML Leak-Guard (B5 / C07) policy constants
 LEAK_GUARD_FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
@@ -934,7 +930,7 @@ def check_release_evidence_gate(
     expected_revision: str | None = None,
     pqc_verifier_bin: Path | None = None,
 ) -> list[str]:
-    """Real release promotion gate: enforces machine-verifiable Ed25519-signed evidence & artifact provenance."""
+    """Real release promotion gate: enforces machine-verifiable hybrid ML-DSA-87 + Ed25519 (schema_version=3) signed evidence & artifact provenance."""
     if not isinstance(target_release, str) or target_release not in RELEASE_ORDER:
         return [f"Unsupported target release `{target_release}` (expected one of {sorted(RELEASE_ORDER)})."]
 

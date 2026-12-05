@@ -320,7 +320,13 @@ BLOCKED
         for cand in (
             os.environ.get("UCC_E6_VERIFY_BIN", "").strip(),
             str(REPO_ROOT / "tools/target/release/ucc-e6-verify"),
+            str(REPO_ROOT / "tools/target/release/ucc-e6-verify.exe"),
             str(REPO_ROOT / "tools/target/debug/ucc-e6-verify"),
+            str(REPO_ROOT / "tools/target/debug/ucc-e6-verify.exe"),
+            str(REPO_ROOT / "target/release/ucc-e6-verify"),
+            str(REPO_ROOT / "target/release/ucc-e6-verify.exe"),
+            str(REPO_ROOT / "target/debug/ucc-e6-verify"),
+            str(REPO_ROOT / "target/debug/ucc-e6-verify.exe"),
         ):
             if cand and Path(cand).is_file():
                 return Path(cand)

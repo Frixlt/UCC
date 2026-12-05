@@ -66,19 +66,20 @@ fn read_seed_secret(
     file_flag: &str,
     env_var: &str,
 ) -> Result<Zeroizing<[u8; 32]>, String> {
-    let hex = if let Some(path) = flags.get(file_flag) {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?;
-        Zeroizing::new(raw.trim().to_string())
+    let raw = if let Some(path) = flags.get(file_flag) {
+        Zeroizing::new(
+            fs::read_to_string(path)
+                .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?,
+        )
     } else if let Ok(val) = env::var(env_var) {
-        Zeroizing::new(val.trim().to_string())
+        Zeroizing::new(val)
     } else {
         return Err(format!(
             "missing seed: provide {file_flag} <path> or env {env_var}"
         ));
     };
-    let bytes =
-        decode_hex_fixed::<ED25519_PUBLIC_KEY_LEN>(&hex, env_var).map_err(|e| e.to_string())?;
+    let bytes = decode_hex_fixed::<ED25519_PUBLIC_KEY_LEN>(raw.trim(), env_var)
+        .map_err(|e| e.to_string())?;
     Ok(Zeroizing::new(bytes))
 }
 

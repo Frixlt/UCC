@@ -346,7 +346,7 @@ impl MaintainerSigner {
         let key_id = key_id.into();
         validate_identifier_field("key_id", &key_id)?;
         let ed25519_signing_key = Ed25519SigningKey::from_bytes(&ed25519_seed);
-        let ml_seed = MlDsaSeed::from(*ml_dsa_87_seed);
+        let ml_seed = Zeroizing::new(MlDsaSeed::from(*ml_dsa_87_seed));
         let ml_dsa_87_signing_key = Box::new(MlDsaSigningKey::<MlDsa87>::from_seed(&ml_seed));
         Ok(Self {
             key_id,
@@ -717,14 +717,14 @@ impl DurableTrustFloor {
             .unwrap_or("e6_trust_floor.json");
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| RegistryError::IoError {
+                reason: e.to_string(),
+            })?;
         let write_res: Result<(), RegistryError> = (|| {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| RegistryError::IoError {
-                    reason: e.to_string(),
-                })?;
             f.write_all(json.as_bytes())
                 .map_err(|e| RegistryError::IoError {
                     reason: e.to_string(),
@@ -734,6 +734,7 @@ impl DurableTrustFloor {
             })?;
             Ok(())
         })();
+        drop(f);
         if let Err(err) = write_res {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
@@ -911,7 +912,12 @@ impl UpgradeBundleV2ToV3 {
                         "ed25519_public_key_hex",
                     )?;
                     let _ = parse_canonical_ed25519_vk(&v2_rec_pk, &v2.key_id)?;
-                    if v2.created_at_epoch == 0 || v2.created_at_epoch > self.registry_epoch {
+                    if !seen_ed_pks.insert(v2.ed25519_public_key_hex.as_str()) {
+                        return Err(RegistryError::DuplicatePublicKey {
+                            public_key_hex: v2.ed25519_public_key_hex.clone(),
+                        });
+                    }
+                    if v2.created_at_epoch == 0 || v2.created_at_epoch > current_v2_epoch {
                         return Err(RegistryError::IllegalKeyTransition {
                             key_id: v2.key_id.clone(),
                             reason: format!(
@@ -977,6 +983,25 @@ impl UpgradeBundleV2ToV3 {
                                 reason: "v2 anchor public key does not match trusted v2 root"
                                     .to_string(),
                             });
+                        }
+                        match v2.status {
+                            KeyStatus::Revoked { revoked_at_epoch } => {
+                                return Err(RegistryError::KeyRevoked {
+                                    key_id: v2.key_id.clone(),
+                                    revoked_at_epoch,
+                                });
+                            }
+                            KeyStatus::RotatedOut { rotated_at_epoch }
+                                if rotated_at_epoch >= current_v2_epoch => {}
+                            KeyStatus::RotatedOut { rotated_at_epoch } => {
+                                return Err(RegistryError::IllegalKeyTransition {
+                                    key_id: v2.key_id.clone(),
+                                    reason: format!(
+                                        "v2 continuity anchor rotated_at_epoch {rotated_at_epoch} precedes current_v2_epoch {current_v2_epoch}"
+                                    ),
+                                });
+                            }
+                            KeyStatus::Active => unreachable!("Active v2 rejected above"),
                         }
                         saw_v2_anchor = true;
                     }
@@ -2495,7 +2520,7 @@ mod tests {
         assert!(upgraded.keys().contains_key("v3-root"));
 
         // Tampered v3 ML-DSA-87 self-attestation in upgrade envelope MUST fail.
-        let mut bad_upgrade = upgrade;
+        let mut bad_upgrade = upgrade.clone();
         bad_upgrade
             .v3_self_attestation_signature
             .ml_dsa_87_signature_hex = flip_first_hex_char(
@@ -2506,6 +2531,70 @@ mod tests {
         assert!(matches!(
             bad_upgrade.verify_and_upgrade("v2-root", &legacy_v2_pk_hex, 2),
             Err(RegistryError::InvalidSignature { .. })
+        ));
+
+        // Revoked v2 continuity anchor MUST be rejected even with valid signatures.
+        let mut revoked_v2_upgrade = upgrade.clone();
+        if let Some(VersionedKeyRecord::V2(rec)) = revoked_v2_upgrade.keys.get_mut("v2-root") {
+            rec.status = KeyStatus::Revoked {
+                revoked_at_epoch: 2,
+            };
+            rec.revocation_reason = Some("compromised-v2".to_string());
+        }
+        let rev_payload = revoked_v2_upgrade.canonical_signing_payload();
+        revoked_v2_upgrade.v2_continuity_ed25519_signature_hex =
+            encode_hex(&legacy_v2_sk.sign(&rev_payload).to_bytes());
+        revoked_v2_upgrade.v3_self_attestation_signature =
+            new_v3.sign_payload_hybrid(&rev_payload).unwrap();
+        assert!(matches!(
+            revoked_v2_upgrade.verify_and_upgrade("v2-root", &legacy_v2_pk_hex, 2),
+            Err(RegistryError::KeyRevoked { .. })
+        ));
+
+        // Pre-rotated v2 continuity anchor (rotated_at_epoch < current_v2_epoch) MUST be rejected.
+        let mut early_rot_upgrade = upgrade.clone();
+        if let Some(VersionedKeyRecord::V2(rec)) = early_rot_upgrade.keys.get_mut("v2-root") {
+            rec.status = KeyStatus::RotatedOut {
+                rotated_at_epoch: 1,
+            };
+        }
+        let early_payload = early_rot_upgrade.canonical_signing_payload();
+        early_rot_upgrade.v2_continuity_ed25519_signature_hex =
+            encode_hex(&legacy_v2_sk.sign(&early_payload).to_bytes());
+        early_rot_upgrade.v3_self_attestation_signature =
+            new_v3.sign_payload_hybrid(&early_payload).unwrap();
+        assert!(matches!(
+            early_rot_upgrade.verify_and_upgrade("v2-root", &legacy_v2_pk_hex, 2),
+            Err(RegistryError::IllegalKeyTransition { .. })
+        ));
+
+        // Reusing a v2 Ed25519 key in a new v3 key record MUST be rejected.
+        let reused_v3 =
+            MaintainerSigner::from_seed_bytes("v3-reused", [0x77; 32], [0xC9; 32]).unwrap();
+        let mut reused_upgrade = upgrade;
+        reused_upgrade.keys.insert(
+            "v3-root".to_string(),
+            VersionedKeyRecord::V3(SigningKeyRecord {
+                key_id: "v3-root".to_string(),
+                ed25519_public_key_hex: reused_v3.ed25519_public_key_hex(),
+                ml_dsa_87_public_key_hex: reused_v3.ml_dsa_87_public_key_hex(),
+                key_fingerprint_sha256: reused_v3.key_fingerprint_sha256(),
+                owner_role: "root-maintainer".to_string(),
+                status: KeyStatus::Active,
+                created_at_epoch: 3,
+                expires_at_epoch: None,
+                allowed_capability_prefixes: vec![],
+                revocation_reason: None,
+            }),
+        );
+        let reused_payload = reused_upgrade.canonical_signing_payload();
+        reused_upgrade.v2_continuity_ed25519_signature_hex =
+            encode_hex(&legacy_v2_sk.sign(&reused_payload).to_bytes());
+        reused_upgrade.v3_self_attestation_signature =
+            reused_v3.sign_payload_hybrid(&reused_payload).unwrap();
+        assert!(matches!(
+            reused_upgrade.verify_and_upgrade("v2-root", &legacy_v2_pk_hex, 2),
+            Err(RegistryError::DuplicatePublicKey { .. })
         ));
     }
 
