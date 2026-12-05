@@ -12,9 +12,10 @@ use serde_json::json;
 #[cfg(unix)]
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
+use ucc_contracts::{ActionId, ActionPayload, ActionRequest, CoreCommand, CONTRACT_VERSION};
+#[cfg(unix)]
 use ucc_contracts::{
-    ActionId, ActionPayload, ActionRequest, CoreCommand, GetActiveLeasesResponseDto,
-    GetCapabilitiesResponseDto, GetDiagnosticsResponseDto, CONTRACT_VERSION,
+    GetActiveLeasesResponseDto, GetCapabilitiesResponseDto, GetDiagnosticsResponseDto,
 };
 use ucc_dbus::{
     dispatch_json_rpc_authorized, required_access_level, DefaultUccdBackend, IpcAccessLevel,

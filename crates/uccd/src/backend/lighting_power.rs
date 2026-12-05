@@ -1239,20 +1239,51 @@ impl LiveUccdBackend {
         let Ok(val) = serde_json::from_str::<Value>(json_str) else {
             return false;
         };
-        let Ok(normalized_cfg) = ucc_lighting::LightbarSettings::normalize_json(&val) else {
+        let Some(incoming_obj) = val.as_object() else {
             return false;
         };
+        let has_lid_logo = incoming_obj.contains_key("lid_logo");
+        let has_front_fields =
+            incoming_obj.contains_key("power_settings") || incoming_obj.contains_key("managed");
+        let is_logo_only = has_lid_logo && !has_front_fields;
+        let is_front_only = has_front_fields && !has_lid_logo;
         if self.write_aborted_by_shutdown() {
             return false;
         }
-        let normalized_json = normalized_cfg.to_json();
-        let (cfg_res, actual_json, prev_cfg, my_seq) = {
+        let (cfg_res, actual_json, normalized_json, prev_cfg, my_seq) = {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown() {
                 return false;
             }
             let prev_cfg = lb.settings().clone();
-            let res = lb.configure(&val);
+            // #58: Merge field-scoped updates atomically under `lightbar_ctrl` lock so concurrent
+            // front-lightbar and lid-logo saves never overwrite each other's newer fields.
+            let merged_val = if is_logo_only {
+                let mut base = prev_cfg.to_json();
+                if let Some(base_obj) = base.as_object_mut() {
+                    if let Some(logo_v) = incoming_obj.get("lid_logo") {
+                        base_obj.insert("lid_logo".to_string(), logo_v.clone());
+                    }
+                }
+                base
+            } else if is_front_only {
+                let mut base = val.clone();
+                let current_json = prev_cfg.to_json();
+                if let (Some(base_obj), Some(cur_logo)) =
+                    (base.as_object_mut(), current_json.get("lid_logo").cloned())
+                {
+                    base_obj.insert("lid_logo".to_string(), cur_logo);
+                }
+                base
+            } else {
+                val.clone()
+            };
+            let Ok(normalized_cfg) = ucc_lighting::LightbarSettings::normalize_json(&merged_val)
+            else {
+                return false;
+            };
+            let normalized_json = normalized_cfg.to_json();
+            let res = lb.configure(&merged_val);
             if let Err(ref err) = res {
                 if !matches!(err, ucc_lighting::LightingError::Unavailable) {
                     lb.restore_config_preserving_error(prev_cfg.clone());
@@ -1266,7 +1297,7 @@ impl LiveUccdBackend {
                 }
                 Err(_) => None,
             };
-            (res, json, prev_cfg, seq)
+            (res, json, normalized_json, prev_cfg, seq)
         };
         if let Err(err) = cfg_res {
             if !matches!(err, ucc_lighting::LightingError::Unavailable) {

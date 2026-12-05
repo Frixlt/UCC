@@ -23,6 +23,15 @@ pub const CONFIG_SCHEMA_VERSION_KEY: &str = "schemaVersion";
 /// JSON key used in `v1.2` settings to preserve optional v1.2 migration metadata.
 pub const CONFIG_V1_2_META_KEY: &str = "v12MigrationMeta";
 
+/// JSON key used to record a revocation floor in settings/bundle metadata (`C05`, `#54`).
+pub const REVOCATION_FLOOR_KEY: &str = "revocationFloor";
+
+/// Persisted trust-floor sidecar file checked before live in-place downgrades (`C05`, `#54`).
+pub const REVOCATION_FLOOR_FILENAME: &str = "revocation_floor.json";
+
+/// Maximum size in bytes for a persisted `revocation_floor.json` file.
+const MAX_REVOCATION_FLOOR_BYTES: usize = 64 * 1024;
+
 /// Supported configuration schema versions for reversible `v1.0 ↔ v1.2` migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ConfigSchemaVersion {
@@ -139,6 +148,82 @@ pub enum ConfigMigrationError {
         durable_floor: u64,
         target_floor: u64,
     },
+
+    #[error("downgrade v1.2 -> v1.0 blocked: transaction journal state cannot be verified ({0})")]
+    DowngradeBlockedUnreadableJournal(String),
+
+    #[error("downgrade v1.2 -> v1.0 blocked: durable revocation floor cannot be verified ({0})")]
+    DowngradeBlockedUnavailableTrustFloor(String),
+}
+
+/// Extracts an optional `revocationFloor` from `settings.extra` or `v12MigrationMeta`.
+#[must_use]
+pub fn extract_settings_revocation_floor(settings: &UccSettings) -> Option<u64> {
+    if let Some(v) = settings
+        .extra
+        .get(REVOCATION_FLOOR_KEY)
+        .and_then(Value::as_u64)
+    {
+        return Some(v);
+    }
+    settings
+        .extra
+        .get(CONFIG_V1_2_META_KEY)
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(REVOCATION_FLOOR_KEY))
+        .and_then(Value::as_u64)
+}
+
+/// Reads a durable revocation floor from a JSON sidecar file (`#54`, `C05`).
+///
+/// Returns `Ok(None)` only when the file does not exist (`NotFound`).
+/// Returns `Err(DowngradeBlockedUnavailableTrustFloor)` on permission errors, oversized files,
+/// malformed JSON, or missing/non-integer floor fields so callers fail closed.
+pub fn read_durable_revocation_floor(
+    path: &std::path::Path,
+) -> Result<Option<u64>, ConfigMigrationError> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(
+                format!("cannot open '{}': {err}", path.display()),
+            ));
+        }
+    };
+    let mut buf = Vec::new();
+    file.take((MAX_REVOCATION_FLOOR_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(format!(
+                "cannot read '{}': {err}",
+                path.display()
+            ))
+        })?;
+    if buf.len() > MAX_REVOCATION_FLOOR_BYTES {
+        return Err(ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(
+            format!("'{}' exceeds maximum trust-floor file size", path.display()),
+        ));
+    }
+    let val: Value = serde_json::from_slice(&buf).map_err(|err| {
+        ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(format!(
+            "invalid JSON in '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let floor = val
+        .get(REVOCATION_FLOOR_KEY)
+        .or_else(|| val.get("durable_revocation_floor"))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(format!(
+                "'{}' missing integer '{}' field",
+                path.display(),
+                REVOCATION_FLOOR_KEY
+            ))
+        })?;
+    Ok(Some(floor))
 }
 
 /// Detects the schema version of a raw JSON settings object (`V1_0` when omitted).

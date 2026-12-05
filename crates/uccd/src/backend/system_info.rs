@@ -654,6 +654,67 @@ impl LiveUccdBackend {
             );
             kernel_owned.as_deref().unwrap_or_default()
         };
+        // #50: Detect stale running `uccd` userspace or `uwcc_rs` kernel module after package upgrade.
+        let running_uccd_version = env!("CARGO_PKG_VERSION").to_string();
+        let installed_uccd_version = self
+            .sysfs
+            .read(&self.sys_root.join("usr/share/ucc/installed_version"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let exe_deleted = is_host_root
+            && std::fs::read_link("/proc/self/exe")
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.ends_with(" (deleted)")))
+                .unwrap_or(false);
+        let pending_restart = exe_deleted
+            || installed_uccd_version
+                .as_deref()
+                .is_some_and(|inst| inst != running_uccd_version);
+        if pending_restart {
+            let inst_label = installed_uccd_version.as_deref().unwrap_or("newer");
+            issues.push(format!(
+                "Запущена устаревшая версия uccd ({running_uccd_version}, установлена {inst_label}). Перезапустите uccd.service."
+            ));
+        }
+
+        let loaded_driver_srcversion = self
+            .sysfs
+            .read(&self.sys_root.join("sys/module/uwcc_rs/srcversion"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let installed_driver_srcversion = self
+            .sysfs
+            .read(&self.sys_root.join("run/ucc/installed_uwcc_srcversion"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if is_host_root && uwcc_module_exists && !kernel.is_empty() {
+                    std::process::Command::new("modinfo")
+                        .args(["-k", kernel, "-F", "srcversion", "uwcc_rs"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .and_then(|o| String::from_utf8(o.stdout).ok())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            });
+        let pending_reboot = matches!(
+            (&loaded_driver_srcversion, &installed_driver_srcversion),
+            (Some(loaded), Some(installed)) if loaded != installed
+        );
+        if pending_reboot {
+            issues.push(
+                "Загруженный модуль ядра uwcc_rs отличается от установленной версии пакета. Перезагрузите систему или перезагрузите модуль."
+                    .to_string(),
+            );
+        }
+
         let healthy = issues.is_empty();
         let message = if healthy {
             String::new()
@@ -688,6 +749,12 @@ impl LiveUccdBackend {
             "deadman_supported": deadman_supported,
             "deadman_status": deadman_status,
             "deadman_warning": deadman_warning,
+            "runningUccdVersion": running_uccd_version,
+            "installedUccdVersion": installed_uccd_version.as_deref().unwrap_or("unknown"),
+            "loadedDriverSrcversion": loaded_driver_srcversion.as_deref().unwrap_or("unknown"),
+            "installedDriverSrcversion": installed_driver_srcversion.as_deref().unwrap_or("unknown"),
+            "pendingRestart": pending_restart,
+            "pendingReboot": pending_reboot,
         })
         .to_string()
     }

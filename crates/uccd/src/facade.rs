@@ -5,26 +5,170 @@
 //! - `<= 12` fields (11 fields total)
 //! - `0` business `Mutex` / `RwLock` fields (all synchronization lives inside `ucc-daemon-core`)
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::UNIX_EPOCH;
 
 use ucc_contracts::{
-    ActionEnvelope, ActionOrigin, ActionOutcome, ActionRequest, AuthContext, CallerPrincipal,
-    CapabilityAvailability, CapabilityConstraints, CapabilityDescriptor, CapabilityDomain,
-    CapabilityId, CapabilitySnapshot, ExecuteActionResponseDto, LeaseResource, PrivilegeLevel,
+    ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionRequest,
+    AuthContext, CallerPrincipal, CapabilityAvailability, CapabilityConstraints,
+    CapabilityDescriptor, CapabilityDomain, CapabilityId, CapabilitySnapshot, CoreCommand,
+    ExecuteActionResponseDto, GetDiagnosticsResponseDto, LeaseResource, LeaseSpec, PrivilegeLevel,
     SessionIdentity, SystemEvent, TrustZone, CONTRACT_VERSION,
 };
 use ucc_core::clock::{AwakeInstant, BootTimestamp, CalendarTimestamp, DeterministicClock};
 use ucc_daemon_core::{
-    ActionExecutor, ArbiterLimits, CapabilityRegistry, EventBus, HardwareArbiter, LeaseManager,
-    LeaseQuotas, LifecycleCoordinator, P0SafetyHardwarePort, ProfileTxEngine, StateSnapshot,
-    StateStore, TxJournal,
+    ActionExecutor, ActionHardwarePort, ArbiterLimits, CapabilityRegistry, EventBus,
+    HardwareArbiter, LeaseManager, LeaseQuotas, LifecycleCoordinator, P0SafetyHardwarePort,
+    ProfileTxEngine, StateSnapshot, StateStore, TransitionStatus, TxJournal,
 };
 use ucc_hardware::traits::Clock as HardwareClock;
 use ucc_hardware::{PlatformBackend, PlatformCapabilities, PlatformError};
+
+/// Synchronous hardware command dispatched from `ActionExecutor` (after admission, idempotency,
+/// revision, and lifecycle/ownership checks) back to `LiveUccdBackend` (`#61`).
+pub enum M16HardwareDispatchReq {
+    SetDisplayBrightness(u8),
+    SetWebcam(bool),
+    SetFnLockStatus(bool),
+    ApplyTempProfile(String),
+    ClearTempProfile,
+    DomainCommand(Box<CoreCommand>),
+}
+
+/// Envelope passed over the scoped per-call channel from `ScopedLiveHardwarePort` to
+/// `LiveUccdBackend`.
+pub struct M16HardwareEnvelope {
+    pub req: M16HardwareDispatchReq,
+    pub reply: mpsc::SyncSender<Result<serde_json::Value, ActionError>>,
+}
+
+thread_local! {
+    static SCOPED_M16_DISPATCH_TX: RefCell<Option<mpsc::SyncSender<M16HardwareEnvelope>>> =
+        const { RefCell::new(None) };
+    static IN_M16_STATE_STORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns `true` while executing a hardware callback invoked from inside an active
+/// `StateStore::try_commit_transition_result` critical section.
+#[must_use]
+pub fn is_in_m16_state_store_commit() -> bool {
+    IN_M16_STATE_STORE_COMMIT.with(std::cell::Cell::get)
+}
+
+/// RAII guard marking that the current thread is serving an M16 callback invoked while
+/// `ActionExecutor` holds `StateStore`'s commit lock.
+pub struct M16StateStoreCommitGuard(bool);
+
+impl M16StateStoreCommitGuard {
+    #[must_use]
+    pub fn enter() -> Self {
+        let prev = IN_M16_STATE_STORE_COMMIT.with(|c| c.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for M16StateStoreCommitGuard {
+    fn drop(&mut self) {
+        IN_M16_STATE_STORE_COMMIT.with(|c| c.set(self.0));
+    }
+}
+
+/// RAII guard installing a scoped hardware dispatch channel on the current worker thread (`#61`).
+pub struct ScopedM16DispatchGuard;
+
+impl ScopedM16DispatchGuard {
+    pub fn enter(tx: mpsc::SyncSender<M16HardwareEnvelope>) -> Self {
+        SCOPED_M16_DISPATCH_TX.with(|cell| {
+            *cell.borrow_mut() = Some(tx);
+        });
+        Self
+    }
+}
+
+impl Drop for ScopedM16DispatchGuard {
+    fn drop(&mut self) {
+        SCOPED_M16_DISPATCH_TX.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+/// 100%-safe `ActionHardwarePort` that routes hardware commands invoked inside
+/// `ucc_daemon_core::ActionExecutor` to the active `LiveUccdBackend` scoped dispatcher (`#61`).
+struct ScopedLiveHardwarePort;
+
+impl ScopedLiveHardwarePort {
+    fn send_req(&self, req: M16HardwareDispatchReq) -> Result<serde_json::Value, ActionError> {
+        let tx_opt = SCOPED_M16_DISPATCH_TX.with(|cell| cell.borrow().clone());
+        let Some(tx) = tx_opt else {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::CapabilityUnavailable,
+                "action requires live hardware controller binding",
+            ));
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(M16HardwareEnvelope {
+            req,
+            reply: reply_tx,
+        })
+        .map_err(|_| {
+            ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "hardware dispatch channel closed before execution",
+            )
+        })?;
+        reply_rx.recv().map_err(|_| {
+            ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "hardware dispatch worker dropped before replying",
+            )
+        })?
+    }
+}
+
+impl ActionHardwarePort for ScopedLiveHardwarePort {
+    fn set_display_brightness(&self, percent: u8) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::SetDisplayBrightness(percent))
+            .map(|_| ())
+    }
+
+    fn set_webcam(&self, enabled: bool) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::SetWebcam(enabled))
+            .map(|_| ())
+    }
+
+    fn set_fn_lock_status(&self, enabled: bool) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::SetFnLockStatus(enabled))
+            .map(|_| ())
+    }
+
+    fn apply_temp_profile(&self, profile_id: &str) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::ApplyTempProfile(
+            profile_id.to_string(),
+        ))
+        .map(|_| ())
+    }
+
+    fn clear_temp_profile(&self) -> Result<(), ActionError> {
+        self.send_req(M16HardwareDispatchReq::ClearTempProfile)
+            .map(|_| ())
+    }
+
+    fn execute_domain_command(
+        &self,
+        cmd: &CoreCommand,
+        _auth: &AuthContext,
+        _session: Option<&SessionIdentity>,
+        _lease: Option<&LeaseSpec>,
+        _now_awake_ns: u64,
+    ) -> Result<serde_json::Value, ActionError> {
+        self.send_req(M16HardwareDispatchReq::DomainCommand(Box::new(cmd.clone())))
+    }
+}
 
 /// Adapts `ucc_hardware::Clock` (including `MockClock`) to `ucc_core::clock::DeterministicClock`
 /// without introducing any wall-clock `Instant::now()` calls (`CLOCK_HYGIENE`).
@@ -213,7 +357,7 @@ impl UccdFacade {
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
         let capabilities = Arc::new(CapabilityRegistry::new(initial_capabilities));
         let event_bus = Arc::new(EventBus::new());
-        let executor = Arc::new(ActionExecutor::new(
+        let executor = Arc::new(ActionExecutor::with_hardware_port(
             Arc::clone(&state_store),
             Arc::clone(&lease_manager),
             Arc::clone(&arbiter),
@@ -221,6 +365,7 @@ impl UccdFacade {
             Arc::clone(&event_bus),
             Arc::clone(&clock),
             read_only_preview,
+            Arc::new(ScopedLiveHardwarePort),
         ));
         let lifecycle = Arc::new(LifecycleCoordinator::new(
             Arc::clone(&arbiter),
@@ -266,11 +411,27 @@ impl UccdFacade {
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
+    /// Lock-free builder for `GetDiagnosticsResponseDto` (`#52`).
+    #[must_use]
+    pub fn get_diagnostics_dto(&self) -> GetDiagnosticsResponseDto {
+        self.executor.get_diagnostics_dto()
+    }
+
     /// Lock-free `GetDiagnosticsJSON() -> s` (0 EC/dGPU I/O, 0 D3cold wakeups).
     #[must_use]
     pub fn get_diagnostics_json(&self) -> String {
-        let dto = self.executor.get_diagnostics_dto();
+        let dto = self.get_diagnostics_dto();
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Returns `true` when startup journal recovery failed (`durability_unknown`) or left
+    /// unresolved transactions requiring recovery (`#57`, `C05`).
+    #[must_use]
+    pub fn is_profile_journal_blocked(&self) -> bool {
+        let snap = self.state_store.snapshot();
+        snap.applied.durability_unknown
+            || (snap.applied.mode_reapply_pending
+                && snap.transition_status == TransitionStatus::Unknown)
     }
 
     /// Returns `true` when the M16 lifecycle state permits hardware/state mutations (`#36`).
@@ -405,7 +566,99 @@ impl UccdFacade {
     /// Executes a validated `ActionEnvelope` against `ucc_daemon_core::ActionExecutor`.
     #[must_use]
     pub fn execute_envelope(&self, env: ActionEnvelope) -> ExecuteActionResponseDto {
+        self.execute_envelope_with_deadline(env, None)
+    }
+
+    /// Executes a validated `ActionEnvelope` while enforcing an optional monotonic server-side
+    /// deadline (awake nanoseconds) BEFORE start (`#56`, `C06`).
+    #[must_use]
+    pub fn execute_envelope_with_deadline(
+        &self,
+        env: ActionEnvelope,
+        deadline_awake_ns: Option<u64>,
+    ) -> ExecuteActionResponseDto {
+        if let Some(deadline_ns) = deadline_awake_ns {
+            if self.clock.awake_now().as_nanos() >= deadline_ns {
+                return ExecuteActionResponseDto {
+                    contract_version: CONTRACT_VERSION,
+                    correlation_id: env.correlation_id,
+                    outcome: ActionOutcome::CancelledBeforeExecution,
+                };
+            }
+        }
         self.executor.execute(env)
+    }
+
+    /// Expires due leases, recomputes the effective `TempProfile` target (next eligible lease or
+    /// `base_profile_id`), updates `StateStore.desired.active_profile_id`, and emits
+    /// `SystemEvent::ProfileApplied` when the effective profile changed (`#55`).
+    ///
+    /// Returns `Some(target_profile_id)` when the effective profile changed and hardware should
+    /// reconcile to it.
+    pub fn sync_temp_profile_leases(&self, base_profile_id: &str) -> Option<String> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let _expired = self.lease_manager.expire_due(now_ns);
+        self.reconcile_effective_temp_profile_locked(now_ns, base_profile_id)
+    }
+
+    /// Revokes `ExplicitOrProfileBound` leases marked `revoke_on_power_state_change` and
+    /// recomputes the effective profile (`#55`).
+    pub fn revoke_power_state_bound_leases(&self, base_profile_id: &str) -> Option<String> {
+        let removed = self.lease_manager.revoke_power_state_bound();
+        let now_ns = self.clock.awake_now().as_nanos();
+        let _expired = self.lease_manager.expire_due(now_ns);
+        if removed.is_empty() {
+            return self.reconcile_effective_temp_profile_locked(now_ns, base_profile_id);
+        }
+        self.reconcile_effective_temp_profile_locked(now_ns, base_profile_id)
+    }
+
+    fn reconcile_effective_temp_profile_locked(
+        &self,
+        now_ns: u64,
+        base_profile_id: &str,
+    ) -> Option<String> {
+        let active_lease_target = self
+            .lease_manager
+            .effective_lease(&LeaseResource::TempProfile, now_ns)
+            .and_then(|h| {
+                h.payload
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+        let cur = self
+            .state_store
+            .snapshot()
+            .desired
+            .active_profile_id
+            .clone();
+        // Do not trigger a synthetic profile reapply on cold startup before any lease/profile
+        // was recorded in StateStore (`TA-22`).
+        if cur.is_empty() && active_lease_target.is_none() {
+            return None;
+        }
+        let target = active_lease_target.unwrap_or_else(|| base_profile_id.to_string());
+        if cur == target {
+            return None;
+        }
+        let commit_res = self.state_store.try_commit_transition_result(None, |st| {
+            st.desired.active_profile_id = target.clone();
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+            Ok::<_, ()>(target.clone())
+        });
+        if let Ok((rev, _, profile_id)) = commit_res {
+            self.event_bus.emit_state(SystemEvent::ProfileApplied {
+                profile_id: profile_id.clone(),
+                keyboard_profile_id: String::new(),
+                fan_profile_id: String::new(),
+                generation: rev,
+            });
+            return Some(profile_id);
+        }
+        None
     }
 
     /// Commits a state revision bump after a production hardware controller confirms execution.
@@ -500,15 +753,24 @@ impl UccdFacade {
         }
     }
 
-    /// Transitions the core lifecycle to `Suspended` via the real `PlatformP0SafetyPort` (`#37`).
+    /// Transitions the core lifecycle to `Suspended` via the real `PlatformP0SafetyPort` (`#37`, `#64`).
+    ///
+    /// Returns `(lifecycle_result, ran_p0_triad)` so callers can execute a single safe fallback
+    /// handoff when suspend arrives before `LifecycleCoordinator` has reached `Running`.
     pub fn suspend_with_platform(
         &self,
         platform: Arc<dyn PlatformBackend>,
         skip_hardware: bool,
-    ) -> Result<ucc_daemon_core::lifecycle::P0TriadReport, ucc_daemon_core::lifecycle::LifecycleError>
-    {
+    ) -> (
+        Result<
+            ucc_daemon_core::lifecycle::P0TriadReport,
+            ucc_daemon_core::lifecycle::LifecycleError,
+        >,
+        bool,
+    ) {
         let port = Arc::new(PlatformP0SafetyPort::new(platform, skip_hardware));
-        let res = self.lifecycle.suspend(port);
+        let res = self.lifecycle.suspend(Arc::clone(&port));
+        let ran_p0_triad = port.ran_fans_auto();
         match &res {
             Ok(report) if !(report.pwup_ok && report.mode_enable_ok && report.fans_auto_ok) => {
                 tracing::warn!(
@@ -520,11 +782,14 @@ impl UccdFacade {
                 );
             }
             Err(err) => {
-                tracing::debug!("UccdFacade::suspend_with_platform transition skipped: {err}");
+                tracing::warn!(
+                    ran_p0_triad,
+                    "UccdFacade::suspend_with_platform rejected by lifecycle coordinator: {err}"
+                );
             }
             Ok(_) => {}
         }
-        res
+        (res, ran_p0_triad)
     }
 
     /// Transitions the core lifecycle to `Resuming` on wake (`PrepareForSleep(false)`).

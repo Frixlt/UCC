@@ -638,7 +638,7 @@ impl LiveUccdBackend {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.facade = Arc::new(crate::facade::UccdFacade::from_hardware_clock(
             Arc::clone(&clock),
-            self.sys_root.join("run/ucc/tx_journal.json"),
+            self.sys_root.join("var/lib/ucc/tx_journal.json"),
             crate::facade::capability_snapshot_from_platform(&self.capabilities),
             ucc_config::is_read_only_preview(),
         ));
@@ -821,7 +821,7 @@ impl LiveUccdBackend {
             clock: Arc::new(RealClock),
             facade: Arc::new(crate::facade::UccdFacade::from_hardware_clock(
                 Arc::new(RealClock),
-                deps.sys_root.join("run/ucc/tx_journal.json"),
+                deps.sys_root.join("var/lib/ucc/tx_journal.json"),
                 crate::facade::capability_snapshot_from_platform(&capabilities),
                 ucc_config::is_read_only_preview(),
             )),
@@ -1439,7 +1439,7 @@ impl LiveUccdBackend {
                 }
                 let prev_id = self.lock_mutex(&self.mode_button_custom_max_prev).take();
                 if let Some(prev) = prev_id {
-                    let _ = self.set_temp_profile("");
+                    let _ = ucc_dbus::UccdBackend::set_temp_profile(self, "");
                     if !prev.is_empty()
                         && self.read_rw(&self.active_profile).id != prev
                         && !self.set_active_profile(&prev)
@@ -2177,7 +2177,51 @@ impl LiveUccdBackend {
     }
 
     /// Runs one synchronous hardware telemetry poll and stores latest snapshot + history.
+    fn base_profile_id_for_current_power_state(&self) -> String {
+        let state_key = ucc_dbus::UccdBackend::get_power_state(self);
+        let settings = self.read_rw(&self.settings);
+        if let Some(mapped_id) = settings.state_map.get(&state_key) {
+            if settings.get_profile(mapped_id).is_some() {
+                return mapped_id.clone();
+            }
+        }
+        if self.read_rw(&self.temp_profile_name).is_none() {
+            return self.read_rw(&self.active_profile).id.clone();
+        }
+        ucc_config::PROFILE_ID_OFFICE.to_string()
+    }
+
+    /// Expires due temporary-profile leases and restores the next eligible lease or the base
+    /// profile through the shared transaction path (`#55`).
+    pub fn reconcile_expired_temp_profile_leases(&self) {
+        let base_id = self.base_profile_id_for_current_power_state();
+        if let Some(target_id) = self.facade.sync_temp_profile_leases(&base_id) {
+            self.apply_reconciled_lease_profile(&target_id, &base_id);
+        }
+    }
+
+    /// Revokes power-state-bound leases (`revoke_on_power_state_change == true`) and restores the
+    /// next eligible lease or base profile (`#55`).
+    pub fn reconcile_temp_profile_leases_on_power_change(&self) {
+        let base_id = self.base_profile_id_for_current_power_state();
+        if let Some(target_id) = self.facade.revoke_power_state_bound_leases(&base_id) {
+            self.apply_reconciled_lease_profile(&target_id, &base_id);
+        }
+    }
+
+    fn apply_reconciled_lease_profile(&self, target_id: &str, base_id: &str) {
+        if ucc_config::is_read_only_preview() || !self.facade.allows_mutation() {
+            return;
+        }
+        if target_id.is_empty() || target_id == base_id {
+            let _ = ucc_dbus::UccdBackend::set_temp_profile(self, "");
+        } else {
+            let _ = ucc_dbus::UccdBackend::set_temp_profile(self, target_id);
+        }
+    }
+
     pub fn poll_telemetry_once(&self) -> TelemetrySnapshot {
+        self.reconcile_expired_temp_profile_leases();
         let fallback_snap = || {
             if let Some(prev) = self.read_rw(&self.latest_telemetry).clone() {
                 return prev;
@@ -2267,6 +2311,8 @@ impl LiveUccdBackend {
         if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
             return;
         }
+        let base_id = self.base_profile_id_for_current_power_state();
+        let _ = self.facade.revoke_power_state_bound_leases(&base_id);
         self.cooler_suspending.store(true, Ordering::SeqCst);
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(true);
@@ -2284,9 +2330,28 @@ impl LiveUccdBackend {
             self.lock_mutex(&self.fan_controller)
                 .clear_temporary_curves();
         }
-        let _ = self
+        let (suspend_res, ran_p0_triad) = self
             .facade
             .suspend_with_platform(Arc::clone(&self.platform), skip_hw);
+        // #64: If suspend arrives during startup before `LifecycleCoordinator` reaches `Running`,
+        // `suspend_with_platform` declines the transition without running the P0 triad. Execute a
+        // single direct P0 handoff (PWUP off -> mode_enable off -> fans auto) so cooler PWUP is
+        // never left enabled across suspend.
+        if !skip_hw && !ran_p0_triad {
+            let pwup_res = self.platform.set_pwup(false, 0);
+            let mode_res = self.platform.set_mode_enable(false);
+            let fans_res = self.platform.set_fans_auto();
+            let degraded = matches!(pwup_res, Err(ref e) if !matches!(e, ucc_hardware::PlatformError::Unsupported(_)))
+                || matches!(mode_res, Err(ref e) if !matches!(e, ucc_hardware::PlatformError::Unsupported(_)))
+                || matches!(fans_res, Err(ref e) if !matches!(e, ucc_hardware::PlatformError::Unsupported(_)));
+            if degraded || suspend_res.is_err() {
+                tracing::warn!(
+                    degraded,
+                    lifecycle_rejected = suspend_res.is_err(),
+                    "Executed startup-phase fallback P0 suspend handoff"
+                );
+            }
+        }
     }
 
     /// Restores lightbar idle state and experimental mode-button intercept on resume from sleep

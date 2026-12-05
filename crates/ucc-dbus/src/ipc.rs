@@ -1331,6 +1331,8 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "requestJson", request_json) {
                 return resp;
             }
+            let ingress_clock = crate::clock::default_clock();
+            let ingress_now = ingress_clock.now();
             let parsed = match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
                 Ok(parsed) => parsed,
                 Err(err) => {
@@ -1372,6 +1374,20 @@ fn dispatch_inner(
                     _ => ucc_contracts::PrivilegeLevel::Control,
                 }
             };
+            let deadline = parsed
+                .deadline_ms
+                .map(|ms| ingress_now + std::time::Duration::from_millis(ms));
+            if deadline.is_some_and(|dl| ingress_clock.now() >= dl) {
+                let dto = ucc_contracts::ExecuteActionResponseDto {
+                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                    correlation_id: 0,
+                    outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                };
+                return IpcResponse::success(
+                    req.id,
+                    Value::String(serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())),
+                );
+            }
             IpcResponse::success(
                 req.id,
                 Value::String(backend.execute_action_json(

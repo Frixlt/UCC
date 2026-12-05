@@ -191,23 +191,58 @@ fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Resul
     Ok(Some(buf))
 }
 
-fn detect_torn_journal(custom_config: Option<&PathBuf>) -> bool {
-    let mut candidates = Vec::new();
-    if let Some(cfg) = custom_config {
-        if let Some(parent) = cfg.parent() {
-            candidates.push(parent.join("tx_journal.json"));
+#[derive(Debug, PartialEq, Eq)]
+enum JournalCheckOutcome {
+    Clean,
+    Torn(String),
+    Unreadable(String),
+}
+
+fn is_live_system_config_target(custom_config: Option<&PathBuf>) -> bool {
+    let Some(cfg) = custom_config else {
+        return true;
+    };
+    let default_path = ConfigManager::new().resolve_write_path();
+    if cfg == &default_path {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(cfg),
+        std::fs::canonicalize(&default_path),
+    ) {
+        if a == b {
+            return true;
         }
     }
-    candidates.push(PathBuf::from("/run/ucc/tx_journal.json"));
+    #[cfg(unix)]
+    {
+        if cfg.starts_with("/etc/ucc") || cfg.starts_with("/var/lib/ucc") {
+            return true;
+        }
+    }
+    false
+}
+
+fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
     for path in candidates {
-        let bytes = match read_file_bounded(&path, MAX_JOURNAL_SCAN_BYTES) {
+        let bytes = match read_file_bounded(path, MAX_JOURNAL_SCAN_BYTES) {
             Ok(Some(b)) => b,
-            Ok(None) => return true, // oversized journal: fail closed
+            Ok(None) => {
+                return JournalCheckOutcome::Torn(format!(
+                    "'{}' exceeds maximum journal size",
+                    path.display()
+                ));
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return true, // unreadable (e.g. EACCES): fail closed
+            Err(err) => {
+                return JournalCheckOutcome::Unreadable(format!(
+                    "cannot inspect '{}': {err}",
+                    path.display()
+                ));
+            }
         };
         let Ok(raw) = String::from_utf8(bytes) else {
-            return true;
+            return JournalCheckOutcome::Torn(format!("'{}' is not valid UTF-8", path.display()));
         };
         if raw.trim().is_empty() {
             continue;
@@ -217,7 +252,10 @@ fn detect_torn_journal(custom_config: Option<&PathBuf>) -> bool {
                 let committed =
                     st.eq_ignore_ascii_case("committed") || st.eq_ignore_ascii_case("rolled_back");
                 if !committed {
-                    return true;
+                    return JournalCheckOutcome::Torn(format!(
+                        "'{}' has unresolved state '{st}'",
+                        path.display()
+                    ));
                 }
                 continue;
             }
@@ -225,7 +263,10 @@ fn detect_torn_journal(custom_config: Option<&PathBuf>) -> bool {
         // Append-only TxJournal JSONL records must terminate with '\n'; an unterminated
         // final line indicates a torn tail.
         if !raw.ends_with('\n') {
-            return true;
+            return JournalCheckOutcome::Torn(format!(
+                "'{}' has an unterminated trailing record",
+                path.display()
+            ));
         }
         let mut by_tx: std::collections::BTreeMap<
             u64,
@@ -237,12 +278,18 @@ fn detect_torn_journal(custom_config: Option<&PathBuf>) -> bool {
                 continue;
             }
             let Ok(rec) = serde_json::from_str::<CliJournalRecordLine>(trimmed) else {
-                return true;
+                return JournalCheckOutcome::Torn(format!(
+                    "'{}' contains a malformed JSONL record",
+                    path.display()
+                ));
             };
             if rec.schema_version != EXPECTED_TX_JOURNAL_SCHEMA_VERSION
                 || !verify_journal_checksum(&rec)
             {
-                return true;
+                return JournalCheckOutcome::Torn(format!(
+                    "'{}' has unsupported schema_version or checksum mismatch",
+                    path.display()
+                ));
             }
             by_tx
                 .entry(rec.tx_id)
@@ -257,11 +304,105 @@ fn detect_torn_journal(custom_config: Option<&PathBuf>) -> bool {
                 outcome,
                 ucc_contracts::TxOutcome::Committed | ucc_contracts::TxOutcome::RolledBack
             ) {
-                return true;
+                return JournalCheckOutcome::Torn(format!(
+                    "'{}' contains an unresolved transaction",
+                    path.display()
+                ));
             }
         }
     }
-    false
+    JournalCheckOutcome::Clean
+}
+
+fn check_scoped_journal(custom_config: Option<&PathBuf>, live_target: bool) -> JournalCheckOutcome {
+    let mut candidates = Vec::new();
+    let cfg_path = custom_config
+        .cloned()
+        .unwrap_or_else(|| ConfigManager::new().resolve_write_path());
+    if let Some(parent) = cfg_path.parent() {
+        candidates.push(parent.join("tx_journal.json"));
+    }
+    // #49: Only inspect system-wide daemon journals when downgrading the live system config;
+    // offline portable imports to an independent `--config` path must not fail on root-only `/run/ucc`.
+    if live_target {
+        for sys_path in [
+            PathBuf::from("/var/lib/ucc/tx_journal.json"),
+            PathBuf::from("/run/ucc/tx_journal.json"),
+        ] {
+            if !candidates.contains(&sys_path) {
+                candidates.push(sys_path);
+            }
+        }
+    }
+    inspect_journal_paths(&candidates)
+}
+
+fn resolve_downgrade_guard(
+    custom_config: Option<&PathBuf>,
+    parsed_bundle: &Value,
+    imported_settings: &UccSettings,
+) -> Result<MigrationGuardState, ucc_config::ConfigMigrationError> {
+    let live_target = is_live_system_config_target(custom_config);
+    match check_scoped_journal(custom_config, live_target) {
+        JournalCheckOutcome::Clean => {}
+        JournalCheckOutcome::Torn(_) => {
+            return Err(ucc_config::ConfigMigrationError::DowngradeBlockedTornJournal);
+        }
+        JournalCheckOutcome::Unreadable(reason) => {
+            return Err(
+                ucc_config::ConfigMigrationError::DowngradeBlockedUnreadableJournal(reason),
+            );
+        }
+    }
+
+    let cfg_path = custom_config
+        .cloned()
+        .unwrap_or_else(|| ConfigManager::new().resolve_write_path());
+    let mut floor_candidates = Vec::new();
+    if let Some(parent) = cfg_path.parent() {
+        floor_candidates.push(parent.join(ucc_config::REVOCATION_FLOOR_FILENAME));
+    }
+    if live_target {
+        let sys_floor = PathBuf::from("/var/lib/ucc").join(ucc_config::REVOCATION_FLOOR_FILENAME);
+        if !floor_candidates.contains(&sys_floor) {
+            floor_candidates.push(sys_floor);
+        }
+    }
+
+    let mut durable_floor: Option<u64> = None;
+    for candidate in &floor_candidates {
+        if let Some(floor) = ucc_config::read_durable_revocation_floor(candidate)? {
+            durable_floor = Some(durable_floor.map_or(floor, |cur| cur.max(floor)));
+        }
+    }
+
+    // #54: Live in-place downgrade MUST establish the authoritative durable revocation floor;
+    // fail closed if no persisted trust-floor evidence is available for a live target.
+    let effective_durable_floor = match durable_floor {
+        Some(floor) => floor,
+        None if live_target => {
+            return Err(
+                ucc_config::ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(
+                    "no durable revocation_floor.json found for live system configuration"
+                        .to_string(),
+                ),
+            );
+        }
+        None => 0,
+    };
+
+    let target_floor = parsed_bundle
+        .get("targetRevocationFloor")
+        .or_else(|| parsed_bundle.get(ucc_config::REVOCATION_FLOOR_KEY))
+        .and_then(Value::as_u64)
+        .or_else(|| ucc_config::extract_settings_revocation_floor(imported_settings))
+        .unwrap_or(0);
+
+    Ok(MigrationGuardState {
+        has_torn_journal: false,
+        durable_revocation_floor: effective_durable_floor,
+        target_revocation_floor: target_floor,
+    })
 }
 
 pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
@@ -362,7 +503,7 @@ pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
             ));
         }
         None => {
-            let settings: UccSettings = match serde_json::from_value(parsed_val) {
+            let settings: UccSettings = match serde_json::from_value(parsed_val.clone()) {
                 Ok(s) => s,
                 Err(err) => {
                     return Err(err_json(
@@ -377,8 +518,11 @@ pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
     };
 
     let final_settings = if args.downgrade_to_v1_0 {
-        let mut guard = MigrationGuardState::clean(0);
-        guard.has_torn_journal = detect_torn_journal(args.config.as_ref());
+        let guard =
+            match resolve_downgrade_guard(args.config.as_ref(), &parsed_val, &imported_settings) {
+                Ok(g) => g,
+                Err(err) => return Err(err_json(&err.to_string(), json_mode, 1)),
+            };
         match downgrade_settings_v1_2_to_v1_0(&imported_settings, &guard) {
             Ok((s, _)) => s,
             Err(err) => return Err(err_json(&err.to_string(), json_mode, 1)),
@@ -632,21 +776,7 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     }
 
     let child_code = match status {
-        Ok(exit) => {
-            if let Some(code) = exit.code() {
-                code
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::ExitStatusExt;
-                    exit.signal().map_or(1, |sig| 128 + sig)
-                }
-                #[cfg(not(unix))]
-                {
-                    1
-                }
-            }
-        }
+        Ok(exit) => exit_status_code(exit),
         Err(err) => err_json(
             &format!("Failed waiting on '{}': {err}", args.command[0]),
             json_mode,
@@ -699,4 +829,16 @@ pub async fn run_reset(client: &CliClient, args: &ResetArgs, json_mode: bool) ->
             PROFILE_ID_OFFICE
         )
     }
+}
+
+#[cfg(unix)]
+fn exit_status_code(exit: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    exit.code()
+        .unwrap_or_else(|| exit.signal().map_or(1, |sig| 128 + sig))
+}
+
+#[cfg(not(unix))]
+fn exit_status_code(exit: std::process::ExitStatus) -> i32 {
+    exit.code().unwrap_or(1)
 }

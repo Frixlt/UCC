@@ -229,3 +229,97 @@ async fn ucc_cli_v1_2_negative_controls_duration_import_and_reset_safe() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn issue_54_and_49_downgrade_verifies_revocation_floor_and_scoped_journal() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ucc-cli-floor-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let bundle_path = tmp_dir.join("bundle.json");
+    std::fs::write(
+        &bundle_path,
+        r#"{"format":"ucc-portable-bundle","schemaVersion":"1.2","revocationFloor":5,"settings":{"schemaVersion":"1.2","fanControlEnabled":true}}"#,
+    )
+    .unwrap();
+
+    let dst_cfg = tmp_dir.join("settings.json");
+    let floor_file = tmp_dir.join("revocation_floor.json");
+
+    // 1. Preserved floor (durable 5 <= target 5) succeeds.
+    std::fs::write(&floor_file, r#"{"revocationFloor":5}"#).unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bundle_path.to_str().unwrap(),
+            "--config",
+            dst_cfg.to_str().unwrap(),
+            "--downgrade-to-v1-0",
+        ])
+        .await,
+        0
+    );
+
+    // 2. Higher durable floor (durable 10 > target 5) must be rejected (#54).
+    std::fs::write(&floor_file, r#"{"revocationFloor":10}"#).unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bundle_path.to_str().unwrap(),
+            "--config",
+            dst_cfg.to_str().unwrap(),
+            "--downgrade-to-v1-0",
+        ])
+        .await,
+        1
+    );
+
+    // 3. Corrupted trust-floor file must fail closed (#54).
+    std::fs::write(&floor_file, r#"{not-json"#).unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bundle_path.to_str().unwrap(),
+            "--config",
+            dst_cfg.to_str().unwrap(),
+            "--downgrade-to-v1-0",
+        ])
+        .await,
+        1
+    );
+
+    // 4. Local torn tx_journal.json in the destination directory must block downgrade (#49).
+    std::fs::write(&floor_file, r#"{"revocationFloor":5}"#).unwrap();
+    std::fs::write(
+        tmp_dir.join("tx_journal.json"),
+        "{\"state\":\"in_progress\"}",
+    )
+    .unwrap();
+    assert_eq!(
+        run_cli([
+            "ucc-cli",
+            "--json",
+            "import",
+            bundle_path.to_str().unwrap(),
+            "--config",
+            dst_cfg.to_str().unwrap(),
+            "--downgrade-to-v1-0",
+        ])
+        .await,
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

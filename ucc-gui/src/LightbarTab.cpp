@@ -223,52 +223,39 @@ QJsonObject LightbarTab::collect() const {
 }
 void LightbarTab::save() {
   if(readOnlyPreview || m_saving || !m_client || !m_client->isConnected()) return;
-  const auto localSettings=collect();
+  auto frontOnly=collect();
+  frontOnly.remove(QStringLiteral("lid_logo"));
   m_saving=true;
   const auto gen=++m_generation;
   setControlsEnabled(false);
   setStatusText(QStringLiteral("Saving lightbar settings..."));
-  readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this,gen,localSettings](std::optional<QVariant> latestVal) {
+  const auto payload=QJsonDocument(frontOnly).toJson(QJsonDocument::Compact).toStdString();
+  m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen,frontOnly](bool ok,const QString &errMsg) {
     if(gen!=m_generation) return;
-    const auto latestDoc=latestVal
-      ? QJsonDocument::fromJson(latestVal->toString().toUtf8())
-      : QJsonDocument();
-    if(!latestVal || !latestDoc.isObject()) {
-      m_saving=false;
-      setControlsEnabled(m_available);
-      const QString text=QStringLiteral("Could not read current lightbar settings before saving");
-      setStatusText(text);
-      emit message(text);
-      return;
+    if(ok) {
+      for(auto it=frontOnly.constBegin(); it!=frontOnly.constEnd(); ++it)
+        m_settings[it.key()]=it.value();
     }
-    auto merged=localSettings;
-    if(latestDoc.object().contains(QStringLiteral("lid_logo")))
-      merged[QStringLiteral("lid_logo")]=latestDoc.object().value(QStringLiteral("lid_logo"));
-    const auto payload=QJsonDocument(merged).toJson(QJsonDocument::Compact).toStdString();
-    m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen,merged](bool ok,const QString &errMsg) {
+    readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg](std::optional<QVariant> val) {
       if(gen!=m_generation) return;
-      if(ok) m_settings=merged;
-      readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg](std::optional<QVariant> val) {
-        if(gen!=m_generation) return;
-        m_saving=false;
-        const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
-        if(ok) {
-          applyStatusObject(status);
-          if(!status.isEmpty() && !status[QStringLiteral("ok")].toBool(true) && status[QStringLiteral("available")].toBool(true)) {
-            const QString err=status[QStringLiteral("error")].toString();
-            emit message(err.isEmpty() ? QStringLiteral("Lightbar settings could not be applied") : QStringLiteral("Lightbar error: %1").arg(err));
-          } else {
-            emit message(QStringLiteral("Lightbar settings saved and applied"));
-          }
+      m_saving=false;
+      const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
+      if(ok) {
+        applyStatusObject(status);
+        if(!status.isEmpty() && !status[QStringLiteral("ok")].toBool(true) && status[QStringLiteral("available")].toBool(true)) {
+          const QString err=status[QStringLiteral("error")].toString();
+          emit message(err.isEmpty() ? QStringLiteral("Lightbar settings could not be applied") : QStringLiteral("Lightbar error: %1").arg(err));
         } else {
-          setControlsEnabled(m_available);
-          const QString statusErr=status[QStringLiteral("error")].toString();
-          const QString err=errMsg.isEmpty() ? statusErr : errMsg;
-          const QString text=err.isEmpty() ? QStringLiteral("Lightbar settings could not be saved") : QStringLiteral("Lightbar settings could not be applied: %1").arg(err);
-          setStatusText(text);
-          emit message(text);
+          emit message(QStringLiteral("Lightbar settings saved and applied"));
         }
-      });
+      } else {
+        setControlsEnabled(m_available);
+        const QString statusErr=status[QStringLiteral("error")].toString();
+        const QString err=errMsg.isEmpty() ? statusErr : errMsg;
+        const QString text=err.isEmpty() ? QStringLiteral("Lightbar settings could not be saved") : QStringLiteral("Lightbar settings could not be applied: %1").arg(err);
+        setStatusText(text);
+        emit message(text);
+      }
     });
   });
 }
@@ -419,50 +406,35 @@ void LogoTab::save() {
   logo[QStringLiteral("enabled")]=m_enabled->isChecked();
   logo[QStringLiteral("brightness")]=m_brightness->value();
   logo[QStringLiteral("color")]=QJsonArray{m_rgb.red(),m_rgb.green(),m_rgb.blue()};
+  QJsonObject logoOnly;
+  logoOnly[QStringLiteral("lid_logo")]=logo;
   m_saving=true;
   const auto gen=++m_generation;
   setControlsEnabled(false);
   setStatusText(QStringLiteral("Saving lid logo settings..."));
-  readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this,gen,logo](std::optional<QVariant> latestVal) {
+  const auto payload=QJsonDocument(logoOnly).toJson(QJsonDocument::Compact).toStdString();
+  m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen](bool ok,const QString &errMsg) {
     if(gen!=m_generation) return;
-    const auto latestDoc=latestVal
-      ? QJsonDocument::fromJson(latestVal->toString().toUtf8())
-      : QJsonDocument();
-    if(!latestVal || !latestDoc.isObject() || !latestDoc.object()[QStringLiteral("power_settings")].isObject()) {
-      m_saving=false;
-      setControlsEnabled(true);
-      const QString text=QStringLiteral("Could not read current lightbar settings before saving");
-      setStatusText(text);
-      emit message(text);
-      return;
-    }
-    auto merged=latestDoc.object();
-    merged[QStringLiteral("lid_logo")]=logo;
-    const auto payload=QJsonDocument(merged).toJson(QJsonDocument::Compact).toStdString();
-    m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen](bool ok,const QString &errMsg) {
+    readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg](std::optional<QVariant> val) {
       if(gen!=m_generation) return;
-      readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg](std::optional<QVariant> val) {
-        if(gen!=m_generation) return;
-        m_saving=false;
-        const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
-        if(ok) {
-          applyStatusObject(status);
-          if(!status.isEmpty() && !status[QStringLiteral("ok")].toBool(true) && status[QStringLiteral("hasLidLogo")].toBool(true)) {
-            const QString err=status[QStringLiteral("error")].toString();
-            emit message(err.isEmpty() ? QStringLiteral("Lid logo settings could not be applied") : QStringLiteral("Lid logo error: %1").arg(err));
-          } else {
-            emit message(QStringLiteral("Lid logo settings saved and applied"));
-          }
+      m_saving=false;
+      const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
+      if(ok) {
+        applyStatusObject(status);
+        if(!status.isEmpty() && !status[QStringLiteral("ok")].toBool(true) && status[QStringLiteral("hasLidLogo")].toBool(true)) {
+          const QString err=status[QStringLiteral("error")].toString();
+          emit message(err.isEmpty() ? QStringLiteral("Lid logo settings could not be applied") : QStringLiteral("Lid logo error: %1").arg(err));
         } else {
-          setControlsEnabled(true);
-          const QString statusErr=status[QStringLiteral("error")].toString();
-          const QString err=errMsg.isEmpty() ? statusErr : errMsg;
-          const QString text=err.isEmpty() ? QStringLiteral("Lid logo settings could not be applied") : QStringLiteral("Lid logo error: %1").arg(err);
-          setStatusText(text);
-          emit message(text);
+          emit message(QStringLiteral("Lid logo settings saved and applied"));
         }
-      });
+      } else {
+        setControlsEnabled(true);
+        const QString statusErr=status[QStringLiteral("error")].toString();
+        const QString err=errMsg.isEmpty() ? statusErr : errMsg;
+        const QString text=err.isEmpty() ? QStringLiteral("Lid logo settings could not be applied") : QStringLiteral("Lid logo error: %1").arg(err);
+        setStatusText(text);
+        emit message(text);
+      }
     });
   });
-}
 }

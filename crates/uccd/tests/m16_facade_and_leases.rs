@@ -650,3 +650,426 @@ fn issue_34_35_36_37_27_production_m16_hardware_binding_and_lifecycle() {
     backend.shutdown();
     assert!(!backend.facade().allows_mutation());
 }
+
+fn make_test_backend_with_sysfs(
+    dir: &std::path::Path,
+    mock: Arc<ucc_hardware::MockPlatformBackend>,
+    sysfs: Arc<MockSysfs>,
+    clock: Arc<MockClock>,
+) -> LiveUccdBackend {
+    LiveUccdBackend::new(UccdDependencies {
+        device_name: "m16-regression-test".into(),
+        platform: mock,
+        sysfs,
+        lighting_transport: Arc::new(MockLightingTransport::new()),
+        config_manager: ConfigManager::with_custom_path(dir.join("settings.json")),
+        sys_root: dir.to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: dir.to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            dir.join("sys"),
+            dir.join("proc"),
+            default_process_runner(),
+            dir.join("bin"),
+        ),
+        lid_policy: Default::default(),
+    })
+    .with_clock(clock)
+}
+
+#[test]
+fn issue_61_m16_admission_revision_idempotency_before_hardware() {
+    use ucc_contracts::{ActionErrorCode, ActionOutcome};
+    use ucc_hardware::{MockPlatformBackend, PlatformBackend as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut caps = PlatformCapabilities::default();
+    caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    caps.device.webcam_switch = true;
+    let mock = Arc::new(MockPlatformBackend::new(caps));
+    mock.set_webcam(true).unwrap();
+
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    backend.facade().mark_running(false);
+
+    // 1. Stale expected_revision must reject with StaleRevision AND perform 0 hardware writes.
+    let stale_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.display.set_webcam"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: Some(999_999),
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetWebcam { enabled: false }),
+        lease: None,
+    })
+    .unwrap();
+    let stale_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &stale_req,
+        ":1.61",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(
+            stale_resp.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::StaleRevision
+        ),
+        "stale revision must reject with StaleRevision: {stale_resp:?}"
+    );
+    assert!(
+        mock.read_webcam().unwrap(),
+        "stale expected_revision must NOT mutate webcam hardware"
+    );
+
+    // 2. Idempotency replay performs hardware effect once; conflicting payload rejects with 0 writes.
+    let idem_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.display.set_webcam"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("k-webcam-1".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetWebcam { enabled: false }),
+        lease: None,
+    })
+    .unwrap();
+    let first: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &idem_req,
+        ":1.61",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(first.outcome, ActionOutcome::Applied { .. }));
+    assert!(!mock.read_webcam().unwrap());
+
+    mock.set_webcam(true).unwrap();
+    let replay: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &idem_req,
+        ":1.61",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert_eq!(replay.outcome, first.outcome);
+    assert!(
+        mock.read_webcam().unwrap(),
+        "idempotency replay must not re-mutate hardware"
+    );
+
+    let conflict_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.display.set_webcam"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("k-webcam-1".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetWebcam { enabled: true }),
+        lease: None,
+    })
+    .unwrap();
+    let conflict: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &conflict_req,
+        ":1.61",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(
+        conflict.outcome,
+        ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::IdempotencyConflict
+    ));
+}
+
+#[test]
+fn issue_63_paired_charge_thresholds_rollback_on_second_write_failure() {
+    use ucc_contracts::ActionOutcome;
+    use ucc_hardware::{MockPlatformBackend, Sysfs as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    let sysfs = Arc::new(MockSysfs::new());
+    let bat_dir = tmp.path().join("sys/class/power_supply/BAT0");
+    let start_path = bat_dir.join("charge_control_start_threshold");
+    let end_path = bat_dir.join("charge_control_end_threshold");
+    sysfs.set_file(bat_dir.join("type"), "Battery\n");
+    sysfs.set_file(&start_path, "40\n");
+    sysfs.set_file(&end_path, "80\n");
+
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::clone(&sysfs),
+        Arc::new(MockClock::new()),
+    );
+    backend.facade().mark_running(false);
+
+    // Inject failure on the second write (end_threshold) when moving 40/80 -> 50/75.
+    sysfs.set_write_error(&end_path);
+    let req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.power.set_charge_thresholds"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetChargeThresholds {
+            start_percent: 50,
+            end_percent: 75,
+        }),
+        lease: None,
+    })
+    .unwrap();
+    let resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &req,
+        ":1.63",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(resp.outcome, ActionOutcome::Rejected(_)),
+        "failed end write must reject paired SetChargeThresholds: {resp:?}"
+    );
+    assert_eq!(
+        sysfs.read(&start_path).unwrap().trim(),
+        "40",
+        "start threshold must be rolled back to 40 on second write failure"
+    );
+    assert_eq!(
+        sysfs.read(&end_path).unwrap().trim(),
+        "80",
+        "end threshold must remain 80 on second write failure"
+    );
+}
+
+#[test]
+fn issue_57_live_profile_blocked_on_torn_journal() {
+    use ucc_hardware::MockPlatformBackend;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let journal_dir = tmp.path().join("var/lib/ucc");
+    std::fs::create_dir_all(&journal_dir).unwrap();
+    std::fs::write(
+        journal_dir.join("tx_journal.json"),
+        "{\"schema_version\":999,\"corrupt\":true}\n",
+    )
+    .unwrap();
+
+    let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    backend.facade().mark_running(false);
+
+    assert!(
+        backend.facade().is_profile_journal_blocked(),
+        "corrupted persistent journal must set durability_unknown and block live profile writes"
+    );
+    let active_json = backend.get_active_profile_json();
+    assert!(
+        !backend.apply_profile(&active_json),
+        "legacy ApplyProfile must fail closed when journal replay failed"
+    );
+    assert!(
+        !backend.set_active_profile(ucc_config::PROFILE_ID_HIGH_PERFORMANCE),
+        "SetActiveProfile must fail closed when journal replay failed"
+    );
+}
+
+#[test]
+fn issue_56_55_52_58_65_50_production_regressions() {
+    use ucc_contracts::{ActionOutcome, GetDiagnosticsResponseDto, OwnershipState};
+    use ucc_hardware::{MockPlatformBackend, PlatformBackendKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    let sysfs = Arc::new(MockSysfs::new());
+    let clock = Arc::new(MockClock::new());
+    clock.set_awake_now(10_000_000_000);
+
+    // #65: DRM eDP-2 has 2560x1600 without rate; compositor exposes 240/60 + active 240 (filtering out 300 Hz).
+    let drm_edp = tmp.path().join("sys/class/drm/card1-eDP-2");
+    sysfs.set_file(drm_edp.join("status"), "connected\n");
+    sysfs.set_file(drm_edp.join("modes"), "2560x1600\n");
+    sysfs.set_file(
+        tmp.path().join("run/ucc/compositor_modes.json"),
+        r#"[{"name":"eDP-2","width":2560,"height":1600,"refreshRate":240.00,"availableModes":["2560x1600@240.00Hz","2560x1600@60.00Hz"]}]"#,
+    );
+
+    // #50: Stale uccd version + stale uwcc_rs srcversion fixtures.
+    sysfs.set_file(
+        tmp.path().join("usr/share/ucc/installed_version"),
+        "9.9.9\n",
+    );
+    sysfs.set_file(
+        tmp.path().join("sys/module/uwcc_rs/srcversion"),
+        "OLD_SRC_HASH\n",
+    );
+    sysfs.set_file(
+        tmp.path().join("run/ucc/installed_uwcc_srcversion"),
+        "NEW_SRC_HASH\n",
+    );
+
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::clone(&sysfs),
+        Arc::clone(&clock),
+    );
+    backend.facade().mark_running(false);
+
+    // #65 assertion:
+    let modes: serde_json::Value = serde_json::from_str(&backend.get_display_modes_json()).unwrap();
+    assert_eq!(modes["displayName"], "eDP-2");
+    assert_eq!(modes["modeSource"], "compositor");
+    assert_eq!(modes["activeMode"]["xResolution"], 2560);
+    assert_eq!(modes["activeMode"]["yResolution"], 1600);
+    assert_eq!(
+        modes["activeMode"]["refreshRates"],
+        serde_json::json!([240])
+    );
+    assert_eq!(
+        modes["displayModes"][0]["refreshRates"],
+        serde_json::json!([240, 60])
+    );
+
+    // #50 assertion:
+    let health: serde_json::Value =
+        serde_json::from_str(&backend.get_driver_health_json()).unwrap();
+    assert_eq!(health["pendingRestart"], true);
+    assert_eq!(health["pendingReboot"], true);
+    assert_eq!(health["healthy"], false);
+    assert_eq!(health["installedUccdVersion"], "9.9.9");
+    assert_eq!(health["loadedDriverSrcversion"], "OLD_SRC_HASH");
+    assert_eq!(health["installedDriverSrcversion"], "NEW_SRC_HASH");
+
+    // #56 assertion: already-expired server-side deadline returns CancelledBeforeExecution with 0 effects.
+    let env = backend
+        .facade()
+        .prepare_action_envelope(
+            &serde_json::to_string(&ActionRequest {
+                id: ActionId::new("core.display.set_webcam"),
+                schema_version: CONTRACT_VERSION,
+                idempotency_key: None,
+                expected_revision: None,
+                deadline_ms: Some(10),
+                payload: ActionPayload::Core(CoreCommand::SetWebcam { enabled: false }),
+                lease: None,
+            })
+            .unwrap(),
+            ":1.56",
+            Some(1000),
+            PrivilegeLevel::Control,
+            false,
+        )
+        .unwrap();
+    let expired_dto = backend
+        .facade()
+        .execute_envelope_with_deadline(env, Some(10_000_000_000));
+    assert!(matches!(
+        expired_dto.outcome,
+        ActionOutcome::CancelledBeforeExecution
+    ));
+
+    // #55 assertion: temporary profile TTL expiry restores base profile in StateStore.
+    let temp_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: ucc_config::PROFILE_ID_QUIET.to_string(),
+        }),
+        lease: Some(ucc_contracts::LeaseSpec {
+            scope: ucc_contracts::LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(500),
+        }),
+    })
+    .unwrap();
+    let temp_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &temp_req,
+        ":1.55",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(temp_resp.outcome, ActionOutcome::Applied { .. }),
+        "temp_resp={temp_resp:?}"
+    );
+    assert_eq!(
+        backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .desired
+            .active_profile_id,
+        ucc_config::PROFILE_ID_QUIET
+    );
+    clock.set_awake_now(11_000_000_000);
+    let leases_after: GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.55", Some(1000))).unwrap();
+    assert!(leases_after.leases.is_empty());
+    assert_ne!(
+        backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .desired
+            .active_profile_id,
+        ucc_config::PROFILE_ID_QUIET,
+        "expired temp profile lease must not leave temp profile selected"
+    );
+
+    // #58 assertion: field-scoped front-lightbar and lid-logo saves preserve each other's changes.
+    assert!(backend.set_lightbar_settings_json(r#"{"managed":true}"#));
+    assert!(backend.set_lightbar_settings_json(
+        r#"{"lid_logo":{"enabled":true,"brightness":80,"color":[10,20,30]}}"#
+    ));
+    let lb_after: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_settings_json()).unwrap();
+    assert_eq!(
+        lb_after["managed"], true,
+        "logo-only save must preserve managed=true"
+    );
+    assert_eq!(lb_after["lid_logo"]["enabled"], true);
+    assert_eq!(lb_after["lid_logo"]["brightness"], 80);
+
+    // #52 assertion: Unsupported/unavailable platform must NOT report Claimed or healthy EC.
+    let unavail_caps = PlatformCapabilities {
+        backend: PlatformBackendKind::Unsupported,
+        ..Default::default()
+    };
+    let mock_unavail = Arc::new(MockPlatformBackend::new(unavail_caps));
+    let unavail_backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock_unavail),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    unavail_backend.facade().mark_running(false);
+    let diag: GetDiagnosticsResponseDto =
+        serde_json::from_str(&unavail_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag.ownership, OwnershipState::Free);
+    assert_eq!(
+        diag.domain_health.get("ec").map(String::as_str),
+        Some("unavailable")
+    );
+    assert_ne!(diag.transition_status, "converged");
+}

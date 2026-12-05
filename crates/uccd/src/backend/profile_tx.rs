@@ -191,6 +191,15 @@ impl LiveUccdBackend {
         {
             return ApplyOutcome::Failed;
         }
+        // #57 (C05 / M16.TRANS): Fail closed on all live profile mutations when startup journal
+        // replay detected corruption, incompatible schema, or unresolved transactions.
+        if self.facade.is_profile_journal_blocked() {
+            warn!(
+                profile_id = %profile.id,
+                "Profile apply blocked: durable TxJournal recovery required or durability_unknown"
+            );
+            return ApplyOutcome::Failed;
+        }
         if let Err(err) = profile.validate() {
             warn!(
                 profile_id = %profile.id,
@@ -220,6 +229,20 @@ impl LiveUccdBackend {
             }
         }
         let committed_profile = self.resolve_profile_with_fan_preset(profile);
+
+        // #57: Verify durable journal writability by recording a bounded intent/outcome boundary
+        // through `ProfileTxEngine` before hardware dispatch when hardware writes will occur
+        // (skipping reentrant StateStore commit when already inside an M16 ActionExecutor commit).
+        if !self.is_vendor_unsupported()
+            && !crate::facade::is_in_m16_state_store_commit()
+            && !self.verify_profile_tx_journal_durable(&committed_profile.id)
+        {
+            warn!(
+                profile_id = %committed_profile.id,
+                "Profile apply blocked: durable TxJournal intent write failed before hardware dispatch"
+            );
+            return ApplyOutcome::Failed;
+        }
 
         if self.is_vendor_unsupported() {
             {
@@ -2479,5 +2502,95 @@ impl LiveUccdBackend {
             return deleted;
         }
         false
+    }
+}
+
+struct ProfileIntentJournalStep {
+    profile_id: String,
+    prev_profile_id: String,
+}
+
+impl ucc_daemon_core::TxStep for ProfileIntentJournalStep {
+    fn resource_key(&self) -> ucc_contracts::ResourceKey {
+        ucc_contracts::ResourceKey::new(format!("profile:{}", self.profile_id))
+    }
+
+    fn domain(&self) -> ucc_daemon_core::HardwareDomain {
+        ucc_daemon_core::HardwareDomain::Ec
+    }
+
+    fn planned_target(&self) -> ucc_contracts::ResourceValue {
+        ucc_contracts::ResourceValue::Text(self.profile_id.clone())
+    }
+
+    fn capture_baseline(&self) -> Result<ucc_contracts::ResourceValue, ucc_daemon_core::StepError> {
+        Ok(ucc_contracts::ResourceValue::Text(
+            self.prev_profile_id.clone(),
+        ))
+    }
+
+    fn apply(&self) -> Result<ucc_daemon_core::StepApplyOutcome, ucc_daemon_core::StepError> {
+        Ok(ucc_daemon_core::StepApplyOutcome::Applied {
+            target_value: ucc_contracts::ResourceValue::Text(self.profile_id.clone()),
+        })
+    }
+
+    fn verify_readback(
+        &self,
+        _expected: &ucc_contracts::ResourceValue,
+    ) -> Result<(), ucc_daemon_core::StepError> {
+        Ok(())
+    }
+
+    fn compensate(
+        &self,
+        _baseline: &ucc_contracts::ResourceValue,
+        _target: &ucc_contracts::ResourceValue,
+        _expected_resource_rev: u64,
+    ) -> ucc_contracts::CasOutcome {
+        ucc_contracts::CasOutcome::Swapped
+    }
+
+    fn reconcile_with_winner(
+        &self,
+        _winner_gen: u64,
+        _baseline: &ucc_contracts::ResourceValue,
+    ) -> Result<(), ucc_daemon_core::StepError> {
+        Ok(())
+    }
+}
+
+impl LiveUccdBackend {
+    fn verify_profile_tx_journal_durable(&self, target_profile_id: &str) -> bool {
+        let journal_dir = self.sys_root.join("var/lib/ucc");
+        if !journal_dir.exists() {
+            let _ = std::fs::create_dir_all(&journal_dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&journal_dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let prev_profile_id = self.read_rw(&self.active_profile).id.clone();
+        let snap = self.facade.state_store().snapshot();
+        let next_gen = snap.desired.revisions.profile_gen.saturating_add(1);
+        let req = ucc_daemon_core::TxRequest {
+            target_profile_id: target_profile_id.to_string(),
+            generation: next_gen,
+            expected_resource_rev: snap.published_revision,
+            now_awake_ns: self.facade.clock().awake_now().as_nanos(),
+            read_only_preview: ucc_config::is_read_only_preview(),
+            software_only: false,
+            steps: vec![Box::new(ProfileIntentJournalStep {
+                profile_id: target_profile_id.to_string(),
+                prev_profile_id,
+            })],
+        };
+        let report = self
+            .facade
+            .tx_engine()
+            .execute(req, || ucc_daemon_core::PersistOutcome::Durable);
+        report.outcome == ucc_contracts::TxOutcome::Committed && !report.durability_unknown
     }
 }

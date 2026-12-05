@@ -1974,82 +1974,234 @@ impl UccdBackend for LiveUccdBackend {
             }
         };
 
-        let correlation_id = env.correlation_id;
-        let hw_rejected = |msg: &str| {
-            let dto = ExecuteActionResponseDto {
-                contract_version: CONTRACT_VERSION,
-                correlation_id,
-                outcome: ActionOutcome::Rejected(ActionError::non_retryable(
-                    ActionErrorCode::HardwareUnavailable,
-                    msg,
-                )),
-            };
-            serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
-        };
+        use crate::facade::{M16HardwareDispatchReq, M16HardwareEnvelope, ScopedM16DispatchGuard};
+        use std::sync::mpsc;
 
-        match &env.request.payload {
-            // #34: Execute real hardware I/O BEFORE committing observed state in UccdFacade.
-            ActionPayload::Core(CoreCommand::SetWebcam { enabled }) => {
-                if !self.set_webcam(*enabled) {
-                    return hw_rejected("webcam hardware switch unavailable or write failed");
-                }
-                let dto = self.facade.execute_envelope(env);
-                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
-            }
-            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent }) => {
-                if !self.set_display_brightness(i32::from(*percent)) {
-                    return hw_rejected("display brightness hardware unavailable or write failed");
-                }
-                let dto = self.facade.execute_envelope(env);
-                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
-            }
-            ActionPayload::Core(CoreCommand::SetFnLockStatus { enabled }) => {
-                if let Err(err) = self.set_fn_lock_status(*enabled) {
-                    return hw_rejected(&format!("fn_lock hardware write failed: {err}"));
-                }
-                let dto = self.facade.execute_envelope(env);
-                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
-            }
-            ActionPayload::Core(CoreCommand::SetTempProfile { profile_id }) => {
-                let resolved = {
-                    let s = self.read_rw(&self.settings);
-                    if s.get_profile(profile_id).is_some()
-                        || s.profiles
-                            .values()
-                            .any(|p| p.name.eq_ignore_ascii_case(profile_id))
-                    {
-                        profile_id.clone()
-                    } else {
-                        match profile_id.to_ascii_lowercase().as_str() {
-                            "performance" | "high_performance" => {
-                                "__high_performance__".to_string()
-                            }
-                            "quiet" | "powersave" => "__powersave__".to_string(),
-                            "balanced" => "__balanced__".to_string(),
-                            _ => profile_id.clone(),
+        let is_clear_or_release = matches!(
+            &env.request.payload,
+            ActionPayload::Core(CoreCommand::ClearTempProfile | CoreCommand::ReleaseLease { .. })
+        );
+        let is_set_temp = matches!(
+            &env.request.payload,
+            ActionPayload::Core(CoreCommand::SetTempProfile { .. })
+        );
+        let deadline_awake_ns = env.request.deadline_ms.map(|ms| {
+            self.facade
+                .clock()
+                .awake_now()
+                .as_nanos()
+                .saturating_add(ms.saturating_mul(1_000_000))
+        });
+
+        // #61: Route ALL M16 commands through the single `ActionExecutor` pipeline so pre-auth,
+        // ReadOnlyPreview, idempotency reservation/replay/conflict, lifecycle/ownership fencing,
+        // and `expected_revision` CAS checks execute BEFORE any hardware mutation starts.
+        let mut applied_temp_hw = false;
+        let dto = std::thread::scope(|scope| {
+            let (req_tx, req_rx) = mpsc::sync_channel::<M16HardwareEnvelope>(1);
+            let facade = &self.facade;
+            let handle = scope.spawn(move || {
+                let _guard = ScopedM16DispatchGuard::enter(req_tx);
+                facade.execute_envelope_with_deadline(env, deadline_awake_ns)
+            });
+
+            while let Ok(envelope) = req_rx.recv() {
+                let res = match envelope.req {
+                    M16HardwareDispatchReq::SetDisplayBrightness(percent) => {
+                        if self.set_display_brightness(i32::from(percent)) {
+                            Ok(serde_json::json!({ "percent": percent }))
+                        } else {
+                            Err(ActionError::retryable(
+                                ActionErrorCode::HardwareUnavailable,
+                                "display brightness hardware unavailable or write failed",
+                            ))
                         }
                     }
+                    M16HardwareDispatchReq::SetWebcam(enabled) => {
+                        if self.set_webcam(enabled) {
+                            Ok(serde_json::json!({ "webcam_enabled": enabled }))
+                        } else {
+                            Err(ActionError::retryable(
+                                ActionErrorCode::HardwareUnavailable,
+                                "webcam hardware switch unavailable or write failed",
+                            ))
+                        }
+                    }
+                    M16HardwareDispatchReq::SetFnLockStatus(enabled) => {
+                        match self.set_fn_lock_status(enabled) {
+                            Ok(()) => Ok(serde_json::json!({ "fn_lock_enabled": enabled })),
+                            Err(err) => Err(ActionError::retryable(
+                                ActionErrorCode::HardwareUnavailable,
+                                format!("fn_lock hardware write failed: {err}"),
+                            )),
+                        }
+                    }
+                    M16HardwareDispatchReq::ApplyTempProfile(profile_id) => {
+                        let _commit_guard = crate::facade::M16StateStoreCommitGuard::enter();
+                        let resolved = self.resolve_temp_profile_alias(&profile_id);
+                        if self.set_temp_profile(&resolved) {
+                            applied_temp_hw = true;
+                            Ok(serde_json::json!({ "profile_id": resolved }))
+                        } else {
+                            Err(ActionError::retryable(
+                                ActionErrorCode::HardwareUnavailable,
+                                "temporary profile hardware transaction failed",
+                            ))
+                        }
+                    }
+                    M16HardwareDispatchReq::ClearTempProfile => {
+                        let _commit_guard = crate::facade::M16StateStoreCommitGuard::enter();
+                        if self.set_temp_profile("") {
+                            Ok(serde_json::Value::Null)
+                        } else {
+                            Err(ActionError::retryable(
+                                ActionErrorCode::HardwareUnavailable,
+                                "failed clearing temporary profile on hardware",
+                            ))
+                        }
+                    }
+                    M16HardwareDispatchReq::DomainCommand(cmd) => {
+                        self.dispatch_m16_domain_command(&cmd)
+                    }
                 };
-                if !self.set_temp_profile(&resolved) {
-                    return hw_rejected("temporary profile hardware transaction failed");
-                }
-                let dto = self.facade.execute_envelope(env);
-                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+                let _ = envelope.reply.send(res);
             }
-            ActionPayload::Core(CoreCommand::ClearTempProfile) => {
-                if !self.set_temp_profile("") {
-                    return hw_rejected("failed clearing temporary profile on hardware");
-                }
-                let dto = self.facade.execute_envelope(env);
-                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+
+            handle.join().unwrap_or_else(|_| ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: 0,
+                outcome: ActionOutcome::Rejected(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "action executor worker panicked",
+                )),
+            })
+        });
+
+        // #61: If SetTempProfile applied hardware but lease acquisition was subsequently rejected,
+        // immediately restore the base profile so rejected leases leave no stale hardware effect.
+        if is_set_temp && applied_temp_hw && !matches!(dto.outcome, ActionOutcome::Applied { .. }) {
+            let _ = self.set_temp_profile("");
+        }
+
+        // #55: After ClearTempProfile or ReleaseLease, recompute the effective temporary-profile
+        // lease and restore the next eligible lease or base profile into StateStore + hardware.
+        if is_clear_or_release && matches!(dto.outcome, ActionOutcome::Applied { .. }) {
+            self.reconcile_expired_temp_profile_leases();
+        }
+
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    fn get_active_leases_json(&self, viewer: &str, viewer_uid: Option<u32>) -> String {
+        self.reconcile_expired_temp_profile_leases();
+        self.facade.get_active_leases_json(viewer, viewer_uid)
+    }
+
+    fn get_diagnostics_json(&self) -> String {
+        let mut dto = self.facade.get_diagnostics_dto();
+        let hw_available = self.platform.is_available()
+            && self.platform.kind() != ucc_hardware::PlatformBackendKind::Unsupported;
+        let ro_preview = ucc_config::is_read_only_preview();
+        // #52: Keep process lifecycle (`Running`) distinct from physical EC ownership and hardware
+        // domain availability so diagnostics agree with `GetDriverHealthJSON` and capabilities.
+        if !hw_available || ro_preview {
+            dto.ownership = ucc_contracts::OwnershipState::Free;
+            if dto.transition_status == "converged" {
+                dto.transition_status = "unknown".to_string();
             }
-            // #35: Bind the 24 production CoreCommand variants to LiveUccdBackend controllers.
-            ActionPayload::Core(cmd)
-                if !matches!(
-                    cmd,
-                    CoreCommand::AcquireLease { .. } | CoreCommand::ReleaseLease { .. }
-                ) =>
-            {
+        }
+        if !hw_available {
+            dto.domain_health
+                .insert("ec".to_string(), "unavailable".to_string());
+            dto.domain_health.insert(
+                "cooling".to_string(),
+                if self.capabilities.device.fan_control {
+                    "degraded"
+                } else {
+                    "unavailable"
+                }
+                .to_string(),
+            );
+            dto.domain_health.insert(
+                "power".to_string(),
+                if self.capabilities.device.tdp_control
+                    || self.capabilities.device.charging_thresholds
+                {
+                    "degraded"
+                } else {
+                    "unavailable"
+                }
+                .to_string(),
+            );
+            dto.domain_health.insert(
+                "gpu".to_string(),
+                if self.capabilities.device.ctgp_supported {
+                    "degraded"
+                } else {
+                    "unavailable"
+                }
+                .to_string(),
+            );
+        }
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+impl LiveUccdBackend {
+    fn resolve_temp_profile_alias(&self, profile_id: &str) -> String {
+        let s = self.read_rw(&self.settings);
+        if s.get_profile(profile_id).is_some()
+            || s.profiles
+                .values()
+                .any(|p| p.name.eq_ignore_ascii_case(profile_id))
+        {
+            profile_id.to_string()
+        } else {
+            match profile_id.to_ascii_lowercase().as_str() {
+                "performance" | "high_performance" => {
+                    ucc_config::PROFILE_ID_HIGH_PERFORMANCE.to_string()
+                }
+                "quiet" => ucc_config::PROFILE_ID_QUIET.to_string(),
+                "powersave" => ucc_config::PROFILE_ID_MAX_ENERGY_SAVE.to_string(),
+                "balanced" | "office" => ucc_config::PROFILE_ID_OFFICE.to_string(),
+                _ => profile_id.to_string(),
+            }
+        }
+    }
+
+    fn dispatch_m16_domain_command(
+        &self,
+        cmd: &ucc_contracts::CoreCommand,
+    ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
+        use ucc_contracts::{ActionError, ActionErrorCode, CoreCommand};
+
+        let result = match cmd {
+            CoreCommand::SetChargeThresholds {
+                start_percent,
+                end_percent,
+            } => self.set_charge_thresholds_pair(*start_percent, *end_percent),
+            CoreCommand::SetMuxBootMode { mode } => {
+                let mode_str = match mode {
+                    0 => "hybrid",
+                    1 => "dgpu",
+                    2 => "igpu",
+                    _ => {
+                        return Err(ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            "invalid mux boot mode",
+                        ));
+                    }
+                };
+                if self.set_mux_boot_mode(mode_str) {
+                    Ok(serde_json::json!({ "mode": mode_str }))
+                } else {
+                    Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "mux boot mode write failed",
+                    ))
+                }
+            }
+            _ => {
                 let ok = match cmd {
                     CoreCommand::SetActiveProfile { profile_id } => {
                         self.set_active_profile(profile_id)
@@ -2076,39 +2228,12 @@ impl UccdBackend for LiveUccdBackend {
                         let json_str = serde_json::Value::Object(map).to_string();
                         self.set_batch_state_map(&json_str)
                     }
-                    CoreCommand::SetModeButtonAction { action } => {
-                        self.set_mode_button_action(action.clone())
-                    }
                     CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
                         self.apply_fan_profiles(fan_profiles_json)
                     }
                     CoreCommand::RevertFanProfiles => self.revert_fan_profiles(),
                     CoreCommand::SetNvidiaPowerOffset { offset_watts } => {
                         self.set_nvidia_power_offset(*offset_watts)
-                    }
-                    CoreCommand::SetMuxBootMode { mode } => {
-                        let mode_str = match mode {
-                            0 => "hybrid",
-                            1 => "dgpu",
-                            2 => "igpu",
-                            _ => return hw_rejected("invalid mux boot mode"),
-                        };
-                        self.set_mux_boot_mode(mode_str)
-                    }
-                    CoreCommand::SetChargeThresholds {
-                        start_percent,
-                        end_percent,
-                    } => {
-                        let start = i32::from(*start_percent);
-                        let end = i32::from(*end_percent);
-                        let cur_end = self.get_charge_end_threshold();
-                        if cur_end >= 0 && end > cur_end {
-                            let end_ok = self.set_charge_end_threshold(end);
-                            end_ok && self.set_charge_start_threshold(start)
-                        } else {
-                            let start_ok = self.set_charge_start_threshold(start);
-                            start_ok && self.set_charge_end_threshold(end)
-                        }
                     }
                     CoreCommand::SetChargeProfile { profile } => self.set_charging_profile(profile),
                     CoreCommand::SetPowerDeviceSettings { settings_json } => {
@@ -2132,30 +2257,21 @@ impl UccdBackend for LiveUccdBackend {
                     CoreCommand::EnableWaterCooler { enabled } => {
                         self.enable_water_cooler(*enabled)
                     }
-                    CoreCommand::SetSensorDataCollectionStatus { enabled } => {
-                        self.set_sensor_data_collection_status(*enabled);
-                        true
-                    }
                     _ => false,
                 };
-                if !ok {
-                    return hw_rejected("hardware controller rejected or failed command");
+                if ok {
+                    Ok(serde_json::Value::Null)
+                } else {
+                    Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "hardware controller rejected or failed command",
+                    ))
                 }
-                let dto = self.facade.record_hardware_applied(correlation_id);
-                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
             }
-            _ => {
-                let dto = self.facade.execute_envelope(env);
-                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
-            }
-        }
-    }
+        }?;
 
-    fn get_active_leases_json(&self, viewer: &str, viewer_uid: Option<u32>) -> String {
-        self.facade.get_active_leases_json(viewer, viewer_uid)
-    }
-
-    fn get_diagnostics_json(&self) -> String {
-        self.facade.get_diagnostics_json()
+        // Advance published revision in StateStore on confirmed domain command execution.
+        let _ = self.facade.record_hardware_applied(0);
+        Ok(result)
     }
 }

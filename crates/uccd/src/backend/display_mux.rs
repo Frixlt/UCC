@@ -484,11 +484,49 @@ impl LiveUccdBackend {
             if order.is_empty() {
                 continue;
             }
-            if let Some(edid_bytes) = Self::read_connector_edid_bytes(&entry.join("edid")) {
-                for (ew, eh, ehz) in Self::parse_edid_refresh_rates(&edid_bytes) {
-                    if let Some(rates) = grouped.get_mut(&(ew, eh)) {
-                        if !rates.contains(&ehz) {
-                            rates.push(ehz);
+            // #65: Prefer authoritative compositor-enumerated modes (e.g., Hyprland) over raw
+            // EDID timings so rates unavailable to the active GPU/compositor (such as 300 Hz)
+            // are never offered when live compositor modes are available.
+            let compositor_info = self.query_compositor_modes(&display_name);
+            let mut mode_source = "drm";
+            let mut active = self
+                .sysfs
+                .read(&entry.join("mode"))
+                .ok()
+                .and_then(|m| Self::parse_drm_mode_line(&m));
+
+            if let Some((comp_active, comp_modes)) = compositor_info {
+                if !comp_modes.is_empty() {
+                    mode_source = "compositor";
+                    order.clear();
+                    grouped.clear();
+                    for ((w, h), mut rates) in comp_modes {
+                        rates.sort_unstable_by(|a, b| b.cmp(a));
+                        rates.dedup();
+                        order.push((w, h));
+                        grouped.insert((w, h), rates);
+                    }
+                }
+                if let Some((cw, ch, chz)) = comp_active {
+                    active = Some((cw, ch, Some(chz)));
+                }
+            } else {
+                // Only use EDID timings as fallback for DRM resolutions that have NO explicit
+                // DRM-enumerated refresh rates, and tag provenance as `edid_fallback`.
+                let any_missing_rates = grouped.values().any(Vec::is_empty);
+                if any_missing_rates {
+                    if let Some(edid_bytes) = Self::read_connector_edid_bytes(&entry.join("edid")) {
+                        let mut used_edid = false;
+                        for (ew, eh, ehz) in Self::parse_edid_refresh_rates(&edid_bytes) {
+                            if let Some(rates) = grouped.get_mut(&(ew, eh)) {
+                                if !rates.contains(&ehz) {
+                                    rates.push(ehz);
+                                    used_edid = true;
+                                }
+                            }
+                        }
+                        if used_edid {
+                            mode_source = "edid_fallback";
                         }
                     }
                 }
@@ -496,11 +534,6 @@ impl LiveUccdBackend {
                     rates.sort_unstable_by(|a, b| b.cmp(a));
                 }
             }
-            let active = self
-                .sysfs
-                .read(&entry.join("mode"))
-                .ok()
-                .and_then(|m| Self::parse_drm_mode_line(&m));
             let active_json = match active {
                 Some((aw, ah, Some(ahz))) => json!({
                     "xResolution": aw,
@@ -533,10 +566,81 @@ impl LiveUccdBackend {
                 "displayName": display_name,
                 "activeMode": active_json,
                 "displayModes": display_modes,
+                "modeSource": mode_source,
             })
             .to_string();
         }
         EMPTY_DISPLAY_MODES_JSON.to_string()
+    }
+
+    /// Parses compositor monitor JSON (e.g., `hyprctl monitors -j` or fixture file
+    /// `/run/ucc/compositor_modes.json`) for `connector_name`, returning
+    /// `(active_mode, grouped_modes)` (`#65`).
+    #[allow(clippy::type_complexity)]
+    fn parse_compositor_modes_json(
+        raw: &str,
+        connector_name: &str,
+    ) -> Option<(Option<(i32, i32, i32)>, BTreeMap<(i32, i32), Vec<i32>>)> {
+        let val: Value = serde_json::from_str(raw).ok()?;
+        let monitors = val.as_array()?;
+        for mon in monitors {
+            let name = mon.get("name").and_then(Value::as_str)?;
+            if !name.eq_ignore_ascii_case(connector_name) {
+                continue;
+            }
+            let active = match (
+                mon.get("width").and_then(Value::as_i64),
+                mon.get("height").and_then(Value::as_i64),
+                mon.get("refreshRate").and_then(Value::as_f64),
+            ) {
+                (Some(w), Some(h), Some(hz)) if w > 0 && h > 0 && hz > 0.5 => {
+                    Some((w as i32, h as i32, hz.round() as i32))
+                }
+                _ => None,
+            };
+            let mut grouped: BTreeMap<(i32, i32), Vec<i32>> = BTreeMap::new();
+            if let Some(avail) = mon.get("availableModes").and_then(Value::as_array) {
+                for item in avail {
+                    if let Some(s) = item.as_str() {
+                        // Format: "2560x1600@240.00Hz" or "2560x1600@60Hz"
+                        let cleaned = s.trim().trim_end_matches("Hz").trim_end_matches("hz");
+                        if let Some((res, hz_part)) = cleaned.split_once('@') {
+                            if let Some((w_s, h_s)) = res.split_once('x') {
+                                if let (Ok(w), Ok(h), Ok(hz_f)) = (
+                                    w_s.parse::<i32>(),
+                                    h_s.parse::<i32>(),
+                                    hz_part.parse::<f64>(),
+                                ) {
+                                    let hz = hz_f.round() as i32;
+                                    if w > 0 && h > 0 && hz > 0 {
+                                        let rates = grouped.entry((w, h)).or_default();
+                                        if !rates.contains(&hz) {
+                                            rates.push(hz);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Some((active, grouped));
+        }
+        None
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn query_compositor_modes(
+        &self,
+        connector_name: &str,
+    ) -> Option<(Option<(i32, i32, i32)>, BTreeMap<(i32, i32), Vec<i32>>)> {
+        let fixture_path = self.sys_root.join("run/ucc/compositor_modes.json");
+        if let Ok(raw) = self.sysfs.read(&fixture_path) {
+            if let Some(parsed) = Self::parse_compositor_modes_json(&raw, connector_name) {
+                return Some(parsed);
+            }
+        }
+        None
     }
 
     pub(super) fn get_is_x11_impl(&self) -> bool {
