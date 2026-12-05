@@ -54,10 +54,10 @@ impl FanController {
         let mut probed_valid = [false; 2];
         if fan_count == 0 && backend.is_available() {
             if let Ok(temp) = backend.read_fan_temp(0) {
-                if (0..=150).contains(&temp) {
+                if (1..=150).contains(&temp) {
                     probed_valid[0] = true;
                     fan_count = match backend.read_fan_temp(1) {
-                        Ok(t1) if (0..=150).contains(&t1) => {
+                        Ok(t1) if (1..=150).contains(&t1) => {
                             probed_valid[1] = true;
                             2
                         }
@@ -241,7 +241,7 @@ impl FanController {
                 };
             }
             match backend.read_fan_temp(i) {
-                Ok(temp) if (0..=150).contains(&temp) => {
+                Ok(temp) if (1..=150).contains(&temp) => {
                     temps_c.push(Some(temp));
                     self.seen_valid_sensor[i] = true;
                     *slot = self.fan_logics[i].report_temperature_checked(temp);

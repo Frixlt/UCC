@@ -84,6 +84,19 @@ impl ProfileDisplay {
                 self.x_resolution, self.y_resolution
             )));
         }
+        if let Some(ref action) = self.lid_close_action {
+            let trimmed = action.trim();
+            if !trimmed.is_empty()
+                && !matches!(
+                    trimmed,
+                    "screen_off" | "ignore" | "suspend" | "hibernate" | "poweroff" | "lock"
+                )
+            {
+                return Err(ValidationError::Custom(format!(
+                    "invalid display lidCloseAction '{action}'"
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -432,7 +445,10 @@ where
 {
     let opt = Option::<OdmProfileSerde>::deserialize(deserializer)?;
     match opt {
-        Some(OdmProfileSerde::Object { name }) => Ok(name),
+        Some(OdmProfileSerde::Object { name }) => Ok(name.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })),
         Some(OdmProfileSerde::String(s)) => {
             let trimmed = s.trim();
             Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))

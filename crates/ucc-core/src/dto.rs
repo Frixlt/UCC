@@ -245,6 +245,55 @@ pub struct LegacyKeyboardDto {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+impl<'de> Deserialize<'de> for LegacyProfileDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut wire = LegacyProfileDtoWire::deserialize(deserializer)?;
+        if let Some(ref mut ch) = wire.charging {
+            if matches!(wire.charging_profile, Some(None)) {
+                ch.charging_profile = None;
+            }
+            if matches!(wire.charging_priority, Some(None)) {
+                ch.charging_priority = None;
+            }
+            if matches!(wire.charge_type, Some(None)) {
+                ch.charge_type = None;
+            }
+            if matches!(wire.charge_start_threshold, Some(None)) {
+                ch.start_threshold = None;
+            }
+            if matches!(wire.charge_end_threshold, Some(None)) {
+                ch.end_threshold = None;
+            }
+        }
+        Ok(Self {
+            id: wire.id,
+            name: wire.name,
+            description: wire.description,
+            display: wire.display,
+            cpu: wire.cpu,
+            webcam: wire.webcam,
+            fan: wire.fan,
+            odm_profile: wire.odm_profile,
+            odm_power_limits: wire.odm_power_limits,
+            keyboard: wire.keyboard,
+            lid: wire.lid,
+            selected_keyboard_profile: wire.selected_keyboard_profile,
+            nvidia_ctgp_offset: wire.nvidia_ctgp_offset,
+            nvidia_dynamic_boost_w: wire.nvidia_dynamic_boost_w,
+            charging_profile: wire.charging_profile.flatten(),
+            charging_priority: wire.charging_priority.flatten(),
+            charge_type: wire.charge_type.flatten(),
+            charge_start_threshold: wire.charge_start_threshold.flatten(),
+            charge_end_threshold: wire.charge_end_threshold.flatten(),
+            charging: wire.charging,
+            extra: wire.extra,
+        })
+    }
+}
+
 /// Legacy wire DTO for ODM profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct LegacyOdmProfileDto {
@@ -275,7 +324,13 @@ where
 {
     let opt = Option::<LegacyOdmProfileInput>::deserialize(deserializer)?;
     Ok(opt.map(|v| match v {
-        LegacyOdmProfileInput::Object(dto) => dto,
+        LegacyOdmProfileInput::Object(mut dto) => {
+            dto.name = dto.name.and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            });
+            dto
+        }
         LegacyOdmProfileInput::String(s) => {
             let trimmed = s.trim();
             LegacyOdmProfileDto {
@@ -309,8 +364,69 @@ where
     }))
 }
 
+fn deserialize_present_opt<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyProfileDtoWire {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    display: Option<LegacyDisplayDto>,
+    #[serde(default)]
+    cpu: Option<LegacyCpuDto>,
+    #[serde(default)]
+    webcam: Option<LegacyWebcamDto>,
+    #[serde(default)]
+    fan: Option<LegacyFanDto>,
+    #[serde(
+        default,
+        rename = "odmProfile",
+        deserialize_with = "deserialize_legacy_odm_profile"
+    )]
+    odm_profile: Option<LegacyOdmProfileDto>,
+    #[serde(
+        default,
+        rename = "odmPowerLimits",
+        deserialize_with = "deserialize_legacy_odm_power_limits"
+    )]
+    odm_power_limits: Option<LegacyOdmPowerLimitsDto>,
+    #[serde(default)]
+    keyboard: Option<LegacyKeyboardDto>,
+    #[serde(default)]
+    lid: Option<ProfileLidLighting>,
+    #[serde(default, rename = "selectedKeyboardProfile")]
+    selected_keyboard_profile: Option<String>,
+    #[serde(default, rename = "nvidiaCTGPOffset")]
+    nvidia_ctgp_offset: Option<i32>,
+    #[serde(default, rename = "nvidiaDynamicBoostW")]
+    nvidia_dynamic_boost_w: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_present_opt")]
+    charging_profile: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt")]
+    charging_priority: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt")]
+    charge_type: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt")]
+    charge_start_threshold: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt")]
+    charge_end_threshold: Option<Option<i32>>,
+    #[serde(default)]
+    charging: Option<ChargingPolicy>,
+    #[serde(flatten, default)]
+    extra: BTreeMap<String, serde_json::Value>,
+}
+
 /// Legacy wire DTO for complete profile representation across D-Bus and JSON files.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyProfileDto {
     pub id: String,
@@ -1266,5 +1382,43 @@ mod tests {
         let parsed = LegacyProfileDto::parse_json(&via_to_json).expect("parse_json");
         assert_eq!(parsed.display.lid_close_action.as_deref(), Some("suspend"));
         assert_eq!(parsed.lid, profile.lid);
+    }
+
+    #[test]
+    fn step7_odm_object_trim_lid_close_validation_and_null_charging_parity() {
+        let raw = r#"{
+            "id": "p1",
+            "name": "P1",
+            "odmProfile": { "name": "  " },
+            "charging": { "chargeType": "Custom", "startThreshold": 90 },
+            "chargeType": null,
+            "chargeStartThreshold": null,
+            "chargeEndThreshold": 80
+        }"#;
+        let p_direct: UccProfile = serde_json::from_str(raw).expect("UccProfile");
+        let p_dto = LegacyProfileDto::parse_json(raw).expect("LegacyProfileDto");
+        assert_eq!(p_direct.odm_profile_name, None);
+        assert_eq!(p_dto.odm_profile_name, None);
+        assert_eq!(p_direct.charging, p_dto.charging);
+        assert_eq!(p_dto.charging.charge_type, None);
+        assert_eq!(p_dto.charging.start_threshold, None);
+        assert_eq!(p_dto.charging.end_threshold, Some(80));
+
+        let padded = r#"{"id":"p2","name":"P2","odmProfile":{"name":" balanced "}}"#;
+        assert_eq!(
+            LegacyProfileDto::parse_json(padded)
+                .unwrap()
+                .odm_profile_name
+                .as_deref(),
+            Some("balanced")
+        );
+
+        let bad_lid = r#"{"id":"p3","name":"P3","display":{"lidCloseAction":"sleep"}}"#;
+        assert!(LegacyProfileDto::parse_json(bad_lid).is_err());
+
+        assert!(crate::fan::PumpVoltage::Off < crate::fan::PumpVoltage::V7);
+        assert!(crate::fan::PumpVoltage::V7 < crate::fan::PumpVoltage::V8);
+        assert!(crate::fan::PumpVoltage::V8 < crate::fan::PumpVoltage::V11);
+        assert!(crate::fan::PumpVoltage::V11 < crate::fan::PumpVoltage::V12);
     }
 }

@@ -806,26 +806,46 @@ impl WindowsWmiEcBackend {
 
     /// Reads battery charge `(start_percent, end_percent)` thresholds (`0x07D0`/`0x07B9`).
     pub fn read_charge_thresholds(&self) -> Result<(u8, u8), PlatformError> {
-        let start = self
+        let _ec_guard = self.lock_ec();
+        let raw_end = self.transport.read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)?;
+        let end = Self::decode_charge_end(raw_end);
+        if !(MIN_CHARGE_THRESHOLD_PERCENT..=MAX_CHARGE_THRESHOLD_PERCENT).contains(&end) {
+            return Err(PlatformError::InvalidArgument(
+                "EC reported invalid charge end threshold",
+            ));
+        }
+        let raw_start = self
             .transport
             .read_ec_byte(ec_reg::CHARGE_START_THRESHOLD)?;
-        let raw_end = self.transport.read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)?;
-        Ok((start, Self::decode_charge_end(raw_end)))
+        let start = if (MIN_CHARGE_THRESHOLD_PERCENT..end).contains(&raw_start) {
+            raw_start
+        } else {
+            let fallback = end.saturating_sub(5).max(MIN_CHARGE_THRESHOLD_PERCENT);
+            if fallback >= end {
+                end.saturating_sub(1)
+            } else {
+                fallback
+            }
+        };
+        Ok((start, end))
     }
 
     /// Writes battery charge `(start_percent, end_percent)` thresholds (`0x07D0`/`0x07B9`).
     ///
-    /// Enforces `20..=100` bounds for both values and `start_percent < end_percent`, ordering
-    /// writes so `start < end` holds transiently, masking `BIT(7)` on `0x07B9`, and rolling back
-    /// the first write on failure.
+    /// Enforces `20..=95` for start, `20..=100` for end, and `start_percent < end_percent`,
+    /// ordering writes so `start < end` holds transiently, masking `BIT(7)` on `0x07B9`, and
+    /// rolling back the first write on failure.
     pub fn set_charge_thresholds(
         &self,
         start_percent: u8,
         end_percent: u8,
     ) -> Result<(), PlatformError> {
-        if !(MIN_CHARGE_THRESHOLD_PERCENT..=MAX_CHARGE_THRESHOLD_PERCENT).contains(&start_percent) {
+        const MAX_CHARGE_START_THRESHOLD_PERCENT: u8 = 95;
+        if !(MIN_CHARGE_THRESHOLD_PERCENT..=MAX_CHARGE_START_THRESHOLD_PERCENT)
+            .contains(&start_percent)
+        {
             return Err(PlatformError::InvalidArgument(
-                "Charge start threshold must be 20..=100",
+                "Charge start threshold must be 20..=95",
             ));
         }
         if !(MIN_CHARGE_THRESHOLD_PERCENT..=MAX_CHARGE_THRESHOLD_PERCENT).contains(&end_percent) {

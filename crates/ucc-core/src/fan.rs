@@ -137,7 +137,7 @@ impl FanCurve {
 }
 
 /// Discrete pump voltage levels for external liquid coolers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum PumpVoltage {
     V11 = 0x00,
@@ -145,6 +145,18 @@ pub enum PumpVoltage {
     V7 = 0x02,
     V8 = 0x03,
     Off = 0x04,
+}
+
+impl Ord for PumpVoltage {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        voltage_to_pump_speed(*self).cmp(&voltage_to_pump_speed(*other))
+    }
+}
+
+impl PartialOrd for PumpVoltage {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl PumpVoltage {

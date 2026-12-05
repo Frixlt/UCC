@@ -648,19 +648,24 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 "Invalid HID feature report length: 0".to_string(),
             ));
         }
-        // Linux `usbhid_get_raw_report()` does not skip `buf[0]` or decrement `count` for
-        // unnumbered reports (Report ID `0x00`): it transfers `len` bytes directly into `buf[0..]`.
-        let req = hidiocgfeature_request(len).ok_or_else(|| {
+        // Linux `usbhid_get_raw_report()` expects `buf[0]` to hold the Report ID (`0x00` for
+        // unnumbered reports), increments `buf++` / decrements `count--`, transfers `len` payload
+        // bytes into `buf[1..]`, and returns `payload_len + 1`.
+        let total_len = len.checked_add(1).ok_or_else(|| {
+            LightingError::InvalidConfig(format!("Invalid HID feature report length: {len}"))
+        })?;
+        let req = hidiocgfeature_request(total_len).ok_or_else(|| {
             LightingError::InvalidConfig(format!("Invalid HID feature report length: {len}"))
         })?;
         self.with_hidraw_file(path, |file| {
-            let mut buf = vec![0u8; len];
+            let mut buf = vec![0u8; total_len];
             let mut attempt = 0usize;
             let ret = loop {
                 buf.fill(0);
                 buf[0] = 0x00;
                 // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor,
-                // `req` is `HIDIOCGFEATURE(len)`, and `buf` is a valid mutable byte buffer of `len` bytes.
+                // `req` is `HIDIOCGFEATURE(total_len)`, and `buf` is a valid mutable byte buffer
+                // of `total_len` bytes.
                 let ret =
                     unsafe { libc::ioctl(file.as_raw_fd(), req as libc::Ioctl, buf.as_mut_ptr()) };
                 if ret >= 0 {
@@ -676,15 +681,14 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 }
                 return Err(LightingError::Io(err));
             };
-            if ret == 0 {
+            let received = (ret as usize).min(total_len);
+            if received <= 1 {
                 return Err(LightingError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "empty HID feature report",
                 )));
             }
-            let received = (ret as usize).min(len);
-            buf.truncate(received);
-            Ok(buf)
+            Ok(buf[1..received].to_vec())
         })
     }
 

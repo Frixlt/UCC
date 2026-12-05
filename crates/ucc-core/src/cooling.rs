@@ -246,7 +246,10 @@ impl FanControlLogic {
                     .last_effective_temp
                     .unwrap_or_else(|| self.temp_filter.filtered_value());
                 let base = self.apply_hw_fan_limitations(0);
-                let speed = Self::manage_critical_temperature(effective_temp, base);
+                let speed = self.apply_hw_fan_limitations(Self::manage_critical_temperature(
+                    effective_temp,
+                    base,
+                ));
                 let speed = speed.clamp(0, 100) as u8;
                 self.smoothed_speed = Some(f64::from(speed));
                 self.latest_speed_percent = speed;
@@ -341,7 +344,8 @@ impl FanControlLogic {
         let curve_speed = self.apply_hw_fan_limitations(raw_curve_speed.clamp(0, 100));
         let mut speed = self.smooth_speed(curve_speed);
         speed = self.apply_hw_fan_limitations(speed.clamp(0, 100));
-        let critical_speed = Self::manage_critical_temperature(effective_temp, speed);
+        let critical_speed =
+            self.apply_hw_fan_limitations(Self::manage_critical_temperature(effective_temp, speed));
         if critical_speed > speed {
             // Keep EWMA state aligned with thermal override so exiting the hysteresis band
             // ramps down smoothly instead of whipsawing back to the un-overridden curve speed.
@@ -439,5 +443,23 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err2.contains("[1e-4..=1.0]"), "unexpected error: {err2}");
+    }
+
+    #[test]
+    fn critical_override_respects_hw_min_speed_above_80() {
+        let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), FanLogicType::Cpu);
+        logic.set_fans_min_speed_hw_limit(85);
+        logic.set_fans_off_available(true);
+        assert_eq!(logic.report_temperature(85), 85);
+
+        let mut profile = FanProfile::new("zero", "Zero");
+        profile.table_cpu = vec![
+            crate::fan::FanPoint::new(0, 0),
+            crate::fan::FanPoint::new(100, 0),
+        ];
+        let mut logic2 = FanControlLogic::new(profile, FanLogicType::Cpu);
+        logic2.set_fans_min_speed_hw_limit(85);
+        logic2.set_fans_off_available(true);
+        assert_eq!(logic2.report_temperature_checked(85), Some(85));
     }
 }

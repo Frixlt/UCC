@@ -403,7 +403,7 @@ impl CpuTelemetryReader {
         if let Some(ref path) = cached_path {
             if let Ok(milli_c) = sysfs.read(path) {
                 if let Ok(val) = milli_c.trim().parse::<i64>() {
-                    if val >= 0 {
+                    if (1..=150_000).contains(&val) {
                         return Some(val as f64 / 1000.0);
                     }
                 }
@@ -435,7 +435,7 @@ impl CpuTelemetryReader {
             let temp_path = entry.join("temp1_input");
             if let Ok(milli_c) = sysfs.read(&temp_path) {
                 if let Ok(val) = milli_c.trim().parse::<i64>() {
-                    if val >= 0 {
+                    if (1..=150_000).contains(&val) {
                         *self
                             .temp_input_path
                             .lock()

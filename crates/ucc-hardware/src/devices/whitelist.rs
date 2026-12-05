@@ -101,7 +101,8 @@ pub fn is_valid_path(device_type: &str, path: &str) -> bool {
 
     match device_type {
         "pci" => {
-            // Must match /sys/bus/pci/devices/[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]/power/control
+            // Must match /sys/bus/pci/devices/[0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]/power/control
+            // (4 hex digits for standard PCI domains, 5..=8 hex digits for Intel VMD domains like 10000:e0:06.0)
             let prefix = "/sys/bus/pci/devices/";
             let suffix = "/power/control";
             let Some(rest) = path.strip_prefix(prefix) else {
@@ -110,17 +111,19 @@ pub fn is_valid_path(device_type: &str, path: &str) -> bool {
             let Some(bdf) = rest.strip_suffix(suffix) else {
                 return false;
             };
-            if bdf.len() != 12 {
+            let Some((domain, bus_dev_fn)) = bdf.split_once(':') else {
+                return false;
+            };
+            if !(4..=8).contains(&domain.len()) || !domain.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return false;
             }
-            let bytes = bdf.as_bytes();
-            bytes[0..4].iter().all(|b| b.is_ascii_hexdigit())
-                && bytes[4] == b':'
-                && bytes[5..7].iter().all(|b| b.is_ascii_hexdigit())
-                && bytes[7] == b':'
-                && bytes[8..10].iter().all(|b| b.is_ascii_hexdigit())
-                && bytes[10] == b'.'
-                && (b'0'..=b'7').contains(&bytes[11])
+            let bytes = bus_dev_fn.as_bytes();
+            bytes.len() == 7
+                && bytes[0..2].iter().all(|b| b.is_ascii_hexdigit())
+                && bytes[2] == b':'
+                && bytes[3..5].iter().all(|b| b.is_ascii_hexdigit())
+                && bytes[5] == b'.'
+                && (b'0'..=b'7').contains(&bytes[6])
         }
         "usb" => {
             // Must match /sys/bus/usb/devices/[A-Za-z0-9_.:-]+/power/control

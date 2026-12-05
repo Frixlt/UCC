@@ -965,7 +965,6 @@ impl UniwillHidTransport {
                     self.hid.send_feature_report(&dev.path, &apply)?;
                     state.lid_logo_active = true;
                 } else {
-                    let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                     let off_logo = [
                         0x08,
                         0x01,
@@ -976,7 +975,10 @@ impl UniwillHidTransport {
                         0x00,
                         0x00,
                     ];
-                    self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                    if state.cached_brightness == Some(0) {
+                        let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                        self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                    }
                     self.hid.send_feature_report(&dev.path, &off_logo)?;
                     state.lid_logo_active = false;
                     if state.cached_brightness == Some(0) {
@@ -1036,10 +1038,11 @@ impl UniwillHidTransport {
                         zone_colors.len()
                     )));
                 }
-                if zone_colors.iter().any(|&c| c != RgbColor::BLACK) {
+                let any_non_black = zone_colors.iter().any(|&c| c != RgbColor::BLACK);
+                if any_non_black {
                     self.ensure_lightbar_ec_power_on(state)?;
+                    self.ensure_7001_zone2_power_on(state, dev)?;
                 }
-                self.ensure_7001_zone2_power_on(state, dev)?;
                 for (idx, rgb) in zone_colors.iter().enumerate() {
                     let slot = (idx + 1) as u8;
                     let packet = [0x14, 0x02, slot, rgb.r, rgb.g, rgb.b, 0x00, 0x00];
@@ -1049,7 +1052,7 @@ impl UniwillHidTransport {
                     .cached_brightness
                     .map(Self::scale_lightbar_7001_brightness)
                     .unwrap_or(100);
-                if lb_level > 0 {
+                if lb_level > 0 && (any_non_black || state.lightbar_7001_powered) {
                     let apply = [0x08, 0x22, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
                     self.hid.send_feature_report(&dev.path, &apply)?;
                 }
@@ -1278,13 +1281,17 @@ impl LightingTransport for UniwillHidTransport {
                     let apply = [0x08, 0x22, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
                     self.hid.send_feature_report(&dev.path, &apply)?;
                 } else {
-                    // Full 4-packet power-off sequence for 048D:7001 Zone 2.
-                    let reset = [0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00];
-                    let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                    // Full 4-packet power-off sequence for 048D:7001 Zone 2 when Zone 3 (lid logo)
+                    // is inactive. When Zone 3 is active, skip global `0x12 0x00 0x03` / `0x08 0x05`
+                    // so Zone 3 is not extinguished as a side effect.
                     let clear_z2 = [0x08, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
                     let pwr_off = [0x1A, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
-                    self.hid.send_feature_report(&dev.path, &reset)?;
-                    self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                    if !state.lid_logo_active {
+                        let reset = [0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00];
+                        let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                        self.hid.send_feature_report(&dev.path, &reset)?;
+                        self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                    }
                     self.hid.send_feature_report(&dev.path, &clear_z2)?;
                     self.hid.send_feature_report(&dev.path, &pwr_off)?;
                     state.lightbar_7001_powered = false;

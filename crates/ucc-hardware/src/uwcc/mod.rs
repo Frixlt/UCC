@@ -1107,15 +1107,6 @@ impl UwccBackend {
             .map(|_| ())
     }
 
-    /// Activates real Uniwill `0x1A` Custom mode (white LED on mode button) so the EC applies
-    /// `0x0783..=0x0785` TDP limits and custom fan control instead of throttling to Office 45 W.
-    ///
-    /// Strictly uses RMW on every register and NEVER modifies `0x0727 BIT(7)` (`PL4D`).
-    fn enable_custom_mode_0x1a(&self) -> Result<(), PlatformError> {
-        let ec_guard = self.lock_ec_rmw();
-        self.enable_custom_mode_0x1a_locked(&ec_guard)
-    }
-
     fn disable_custom_mode_0x1a_locked(
         &self,
         ec_guard: &MutexGuard<'_, ()>,
@@ -1801,18 +1792,38 @@ impl PlatformBackend for UwccBackend {
         };
         let raw = u8::try_from(encoded)
             .map_err(|_| PlatformError::InvalidArgument("Power limit out of byte range"))?;
+        let ec_guard = self.lock_ec_rmw();
         if self.is_chassis_0x1a() {
             // On Uniwill 0x1A, custom PL1/PL2/PL4 only take effect in Custom mode (CUME + 0x0726
             // BIT(7) + AP_OEM BIT(0) + UFME); otherwise EC caps CPU at 45 W or zeroes 0x0783..=0x0785.
-            self.enable_custom_mode_0x1a()?;
+            let (entries, len) = self.enable_custom_mode_0x1a_locked_with_rollback(&ec_guard)?;
+            if let Err(err) = self.transport.ec_write(reg, raw) {
+                let _ = self.rollback_ec_rmw_entries(&ec_guard, &entries[..len]);
+                return Err(err);
+            }
+            Ok(())
         } else {
-            self.rmw_ec_bits(
-                uwcc_ec_reg::AP_OEM,
-                uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
-                0,
-            )?;
+            let prev = self.transport.ec_read(uwcc_ec_reg::AP_OEM)?;
+            let next = prev | uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
+            let mutated = next != prev;
+            if mutated {
+                self.transport.ec_write(uwcc_ec_reg::AP_OEM, next)?;
+            }
+            if let Err(err) = self.transport.ec_write(reg, raw) {
+                if mutated {
+                    let _ = self.rollback_ec_rmw_entries(
+                        &ec_guard,
+                        &[(
+                            uwcc_ec_reg::AP_OEM,
+                            uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+                            0,
+                        )],
+                    );
+                }
+                return Err(err);
+            }
+            Ok(())
         }
-        self.transport.ec_write(reg, raw)
     }
 
     fn read_perf_profile(&self) -> Result<i32, PlatformError> {
@@ -1990,16 +2001,26 @@ impl PlatformBackend for UwccBackend {
                                     let next_shadow =
                                         prev_shadow & !uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
                                     if next_shadow != prev_shadow {
-                                        self.transport.ec_write(
+                                        match self.transport.ec_write(
                                             uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
                                             next_shadow,
-                                        )?;
-                                        mutated[mutated_len] = (
-                                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
-                                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
-                                            prev_shadow & uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
-                                        );
-                                        mutated_len += 1;
+                                        ) {
+                                            Ok(()) => {
+                                                mutated[mutated_len] = (
+                                                    uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                                                    uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                                                    prev_shadow
+                                                        & uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                                                );
+                                                mutated_len += 1;
+                                            }
+                                            Err(err) => {
+                                                tracing::debug!(
+                                                    %err,
+                                                    "uwcc: optional EC 0x07E8 shadow clear skipped"
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                                 Ok(())
@@ -2554,21 +2575,6 @@ impl PlatformBackend for UwccBackend {
                 } else {
                     None
                 };
-                if let Err(err) =
-                    self.ramfan
-                        .apply_curve_with_ec_lock(ramfan_state, ec_guard, curve)
-                {
-                    if Self::is_deadman_lease_lost(&err) {
-                        self.invalidate_deadman_lease();
-                    }
-                    if let Some((entries, len)) = custom_mode_rb {
-                        let _ = self.rollback_ec_rmw_entries(ec_guard, &entries[..len]);
-                    }
-                    *targets_guard = [None, None];
-                    self.explicit_fan_boost
-                        .store(ramfan_state.is_fan_boost_enabled(), Ordering::Release);
-                    return Err(err);
-                }
                 if had_manual_targets && !explicit_boost {
                     if let Err(err) = self.rmw_ec_bits_locked(
                         ec_guard,
@@ -2579,8 +2585,45 @@ impl PlatformBackend for UwccBackend {
                         if Self::is_deadman_lease_lost(&err) {
                             self.invalidate_deadman_lease();
                         }
+                        if let Some((entries, len)) = custom_mode_rb {
+                            let _ = self.rollback_ec_rmw_entries(ec_guard, &entries[..len]);
+                        }
                         return Err(err);
                     }
+                }
+                if let Err(err) =
+                    self.ramfan
+                        .apply_curve_with_ec_lock(ramfan_state, ec_guard, curve)
+                {
+                    if Self::is_deadman_lease_lost(&err) {
+                        self.invalidate_deadman_lease();
+                    }
+                    let mut fan_manual_restored = false;
+                    if let Some((entries, len)) = custom_mode_rb {
+                        fan_manual_restored = entries[..len]
+                            .iter()
+                            .any(|(r, _, _)| *r == uwcc_ec_reg::FAN_MANUAL_MODE);
+                        let _ = self.rollback_ec_rmw_entries(ec_guard, &entries[..len]);
+                    }
+                    if self.is_chassis_0x1a() && !fan_manual_restored {
+                        let oem6_disarmed = self
+                            .transport
+                            .ec_read(uwcc_ec_reg::AP_OEM_6)
+                            .map(|v| (v & uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT) == 0)
+                            .unwrap_or(true);
+                        if oem6_disarmed {
+                            let _ = self.rmw_ec_bits_locked(
+                                ec_guard,
+                                uwcc_ec_reg::FAN_MANUAL_MODE,
+                                0,
+                                uwcc_ec_reg::FAN_MODE_USER_BIT,
+                            );
+                        }
+                    }
+                    *targets_guard = [None, None];
+                    self.explicit_fan_boost
+                        .store(ramfan_state.is_fan_boost_enabled(), Ordering::Release);
+                    return Err(err);
                 }
                 *targets_guard = [None, None];
                 Ok(())

@@ -418,16 +418,27 @@ impl LightbarSettings {
                     LightingError::InvalidConfig("Invalid lid_logo notify_enabled flag".into())
                 })?;
             }
-            if let Some(ps) = logo_obj.get("power_settings").and_then(Value::as_object) {
+            if let Some(ps_val) = logo_obj.get("power_settings").filter(|v| !v.is_null()) {
+                let ps = ps_val.as_object().ok_or_else(|| {
+                    LightingError::InvalidConfig(
+                        "lid_logo power_settings must be a JSON object".into(),
+                    )
+                })?;
                 for (key, prof_val) in ps {
-                    let Some(prof_obj) = prof_val.as_object() else {
-                        continue;
-                    };
-                    let slot = match key.as_str() {
-                        "ac" => &mut logo.ac,
-                        "type_c" => &mut logo.type_c,
-                        "bat" => &mut logo.bat,
-                        _ => continue,
+                    let prof_obj = prof_val.as_object().ok_or_else(|| {
+                        LightingError::InvalidConfig(format!(
+                            "lid_logo power_settings.{key} must be a JSON object"
+                        ))
+                    })?;
+                    let mode = LightbarPowerMode::parse(key).ok_or_else(|| {
+                        LightingError::InvalidConfig(format!(
+                            "Unknown lid_logo power_settings mode: {key}"
+                        ))
+                    })?;
+                    let slot = match mode {
+                        LightbarPowerMode::Ac => &mut logo.ac,
+                        LightbarPowerMode::TypeC => &mut logo.type_c,
+                        LightbarPowerMode::Bat => &mut logo.bat,
                     };
                     let mut target = slot.unwrap_or(LightbarPowerProfile {
                         enabled: logo.enabled,
@@ -530,10 +541,44 @@ impl LightbarSettings {
         out
     }
 
-    /// Applies a front-lightbar-scoped JSON update while preserving any concurrent `lid_logo`
-    /// changes on `self` (issue #58).
+    fn deep_merge_objects(
+        base: &mut serde_json::Map<String, Value>,
+        patch: &serde_json::Map<String, Value>,
+    ) {
+        for (k, v) in patch {
+            if let Some(patch_obj) = v.as_object() {
+                if let Some(Value::Object(base_obj)) = base.get_mut(k) {
+                    Self::deep_merge_objects(base_obj, patch_obj);
+                    continue;
+                }
+            }
+            base.insert(k.clone(), v.clone());
+        }
+    }
+
+    /// Applies a front-lightbar-scoped JSON update while preserving any omitted front fields and
+    /// concurrent `lid_logo` changes on `self` (issue #58).
     pub fn merge_front_from_json(&mut self, val: &Value) -> Result<(), LightingError> {
-        let parsed = Self::normalize_json(val)?;
+        let patch = val.as_object().ok_or_else(|| {
+            LightingError::InvalidConfig("Lightbar config must be a JSON object".into())
+        })?;
+        let mut base = self.to_json();
+        if let Some(base_obj) = base.as_object_mut() {
+            base_obj.remove("lid_logo");
+            for (k, v) in patch {
+                if k == "lid_logo" {
+                    continue;
+                }
+                if let (Some(patch_obj), Some(Value::Object(existing_obj))) =
+                    (v.as_object(), base_obj.get_mut(k))
+                {
+                    Self::deep_merge_objects(existing_obj, patch_obj);
+                } else {
+                    base_obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let parsed = Self::normalize_json(&base)?;
         self.managed = parsed.managed;
         self.silent_mode = parsed.silent_mode;
         self.welcome_anim = parsed.welcome_anim;
@@ -544,22 +589,35 @@ impl LightbarSettings {
     }
 
     /// Applies a lid-logo-scoped JSON update (accepting either `{ "lid_logo": ... }` or a bare
-    /// lid-logo object) while preserving all front-lightbar fields on `self` (issue #58).
+    /// lid-logo object) while preserving all front-lightbar fields and omitted `lid_logo` fields
+    /// on `self` (issue #58).
     pub fn merge_lid_logo_from_json(&mut self, val: &Value) -> Result<(), LightingError> {
         let obj = val.as_object().ok_or_else(|| {
             LightingError::InvalidConfig("lid_logo scoped update must be a JSON object".into())
         })?;
-        if let Some(logo_val) = obj.get("lid_logo") {
+        let patch_val = if let Some(logo_val) = obj.get("lid_logo") {
             if logo_val.is_null() {
                 self.lid_logo = None;
                 return Ok(());
             }
-            let wrapper = serde_json::json!({ "lid_logo": logo_val });
-            let parsed = Self::normalize_json(&wrapper)?;
-            self.lid_logo = parsed.lid_logo;
+            logo_val
+        } else if obj.contains_key("managed") {
+            // Full LightbarSettings snapshot without a `lid_logo` key: leave `self.lid_logo` unchanged.
             return Ok(());
-        }
-        let wrapper = serde_json::json!({ "lid_logo": val });
+        } else {
+            val
+        };
+        let patch_obj = patch_val.as_object().ok_or_else(|| {
+            LightingError::InvalidConfig("lid_logo config must be a JSON object".into())
+        })?;
+        let mut logo_base = self
+            .to_json()
+            .get("lid_logo")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        Self::deep_merge_objects(&mut logo_base, patch_obj);
+        let wrapper = serde_json::json!({ "lid_logo": Value::Object(logo_base) });
         let parsed = Self::normalize_json(&wrapper)?;
         self.lid_logo = parsed.lid_logo;
         Ok(())
@@ -578,9 +636,13 @@ pub struct LightbarController {
     lid_closed: bool,
     dnd_active: bool,
     lid_logo_animating: bool,
+    lid_logo_anim_started: Option<Instant>,
     lid_logo_base_color: RgbColor,
     lid_logo_anim_brightness: u8,
     lid_logo_active_anim: LightbarAnimation,
+    lid_logo_welcome_done: bool,
+    lid_logo_last_written_color: Option<RgbColor>,
+    lid_logo_consecutive_anim_errors: u8,
     power_mode: LightbarPowerMode,
     active_animation: LightbarAnimation,
     base_color: RgbColor,
@@ -613,9 +675,13 @@ impl LightbarController {
             lid_closed: false,
             dnd_active: false,
             lid_logo_animating: false,
+            lid_logo_anim_started: None,
             lid_logo_base_color: RgbColor::WHITE,
             lid_logo_anim_brightness: 255,
             lid_logo_active_anim: LightbarAnimation::Pulse,
+            lid_logo_welcome_done: false,
+            lid_logo_last_written_color: None,
+            lid_logo_consecutive_anim_errors: 0,
             power_mode: LightbarPowerMode::Ac,
             active_animation: LightbarAnimation::Pulse,
             base_color: RgbColor::WHITE,
@@ -688,6 +754,10 @@ impl LightbarController {
         let had_lid_logo = self.config.lid_logo.is_some();
         self.animating = false;
         self.anim_started = None;
+        self.lid_logo_animating = false;
+        self.lid_logo_anim_started = None;
+        self.lid_logo_last_written_color = None;
+        self.lid_logo_consecutive_anim_errors = 0;
         self.flash_off = false;
         self.last_written_color = None;
         self.last_written_brightness = None;
@@ -718,6 +788,14 @@ impl LightbarController {
             }
             self.apply_unmanaged_lid_logo_result()?;
         }
+        if !self.lid_logo_welcome_done {
+            if let Some(logo) = self.config.lid_logo {
+                self.lid_logo_welcome_done = true;
+                if logo.welcome_anim && self.has_lid_logo && !self.lid_closed {
+                    let _ = self.start_lid_logo_animation(&logo)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -734,6 +812,7 @@ impl LightbarController {
             self.last_error = e.to_string();
             return Err(e);
         }
+        self.lid_logo_last_written_color = if on { Some(rgb) } else { None };
         self.pending_lid_logo_off = false;
         self.last_ok = true;
         self.last_error.clear();
@@ -761,6 +840,10 @@ impl LightbarController {
     pub fn on_resume(&mut self) -> Result<(), LightingError> {
         self.animating = false;
         self.anim_started = None;
+        self.lid_logo_animating = false;
+        self.lid_logo_anim_started = None;
+        self.lid_logo_last_written_color = None;
+        self.lid_logo_consecutive_anim_errors = 0;
         self.last_written_color = None;
         self.last_written_brightness = None;
         self.consecutive_anim_errors = 0;
@@ -776,6 +859,10 @@ impl LightbarController {
     pub fn shutdown(&mut self) -> Result<(), LightingError> {
         self.animating = false;
         self.anim_started = None;
+        self.lid_logo_animating = false;
+        self.lid_logo_anim_started = None;
+        self.lid_logo_last_written_color = None;
+        self.lid_logo_consecutive_anim_errors = 0;
         self.last_written_color = None;
         self.last_written_brightness = None;
         self.consecutive_anim_errors = 0;
@@ -804,6 +891,7 @@ impl LightbarController {
 
     pub fn skip_welcome(&mut self) {
         self.welcome_done = true;
+        self.lid_logo_welcome_done = true;
     }
 
     /// Updates laptop lid state: blanks the lid logo immediately when closed and restores when opened (issue #32).
@@ -811,19 +899,43 @@ impl LightbarController {
         if self.lid_closed == closed {
             return Ok(());
         }
-        self.lid_closed = closed;
         if closed {
-            self.lid_logo_animating = false;
             if self.has_lid_logo && self.config.lid_logo.is_some() {
-                self.transport.write_lid_logo(false, RgbColor::BLACK, 0)?;
+                if let Err(err) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                    self.last_ok = false;
+                    self.last_error = err.to_string();
+                    return Err(err);
+                }
+                let shared_zone_logo = self
+                    .caps
+                    .as_ref()
+                    .is_some_and(|c| c.zones > LIGHTBAR_FRONT_ZONES);
+                if !shared_zone_logo {
+                    // 048D:7001 `write_lid_logo(false)` issues `0x08 0x05` which extinguishes
+                    // the front bar; invalidate dedup cache so lid-open restores it cleanly.
+                    self.last_written_brightness = None;
+                    self.last_written_color = None;
+                }
             }
+            self.lid_closed = true;
+            self.lid_logo_animating = false;
+            self.lid_logo_anim_started = None;
+            self.lid_logo_last_written_color = None;
+            self.lid_logo_consecutive_anim_errors = 0;
+            self.last_ok = true;
+            self.last_error.clear();
             return Ok(());
         }
-        if self.config.managed {
+        self.lid_closed = false;
+        let res = if self.config.managed {
             self.apply_idle_result()
         } else {
             self.apply_unmanaged_lid_logo_result()
+        };
+        if res.is_err() {
+            self.lid_closed = true;
         }
+        res
     }
 
     /// Updates desktop Do Not Disturb state used to suppress notification flashes when `respect_dnd` is set.
@@ -851,6 +963,36 @@ impl LightbarController {
         (true, rgb, prof.brightness_val)
     }
 
+    fn start_lid_logo_animation(&mut self, logo: &LidLogoSettings) -> Result<bool, LightingError> {
+        let prof = logo.effective_profile(self.power_mode);
+        if !prof.enabled || prof.brightness_val == 0 || self.lid_logo_animating {
+            return Ok(false);
+        }
+        let base = match prof.color_mode {
+            LightbarColorMode::Fixed(c) => c,
+            LightbarColorMode::Auto => self.resolve_keyboard_majority_color(),
+        };
+        let frame0 = prof.mode.frame(0, base);
+        if let Err(err) = self
+            .transport
+            .write_lid_logo(true, frame0, prof.brightness_val)
+        {
+            self.last_ok = false;
+            self.last_error = err.to_string();
+            return Err(err);
+        }
+        self.lid_logo_active_anim = prof.mode;
+        self.lid_logo_base_color = base;
+        self.lid_logo_anim_brightness = prof.brightness_val;
+        self.lid_logo_animating = true;
+        self.lid_logo_anim_started = Some(self.clock.now());
+        self.lid_logo_last_written_color = Some(frame0);
+        self.lid_logo_consecutive_anim_errors = 0;
+        self.last_ok = true;
+        self.last_error.clear();
+        Ok(true)
+    }
+
     /// Triggers a desktop notification animation on the lightbar and/or lid logo, respecting
     /// `silent_mode`, `respect_dnd` + `dnd_active`, and `lid_closed` (issue #32).
     pub fn trigger_notification(&mut self) -> Result<bool, LightingError> {
@@ -865,34 +1007,16 @@ impl LightbarController {
                 && logo.notify_enabled
                 && !logo.silent_mode
                 && !dnd_blocked
+                && self.start_lid_logo_animation(&logo)?
             {
-                let prof = logo.effective_profile(self.power_mode);
-                if prof.enabled && prof.brightness_val > 0 {
-                    let base = match prof.color_mode {
-                        LightbarColorMode::Fixed(c) => c,
-                        LightbarColorMode::Auto => self.resolve_keyboard_majority_color(),
-                    };
-                    self.lid_logo_active_anim = prof.mode;
-                    self.lid_logo_base_color = base;
-                    self.lid_logo_anim_brightness = prof.brightness_val;
-                    self.lid_logo_animating = true;
-                    let frame0 = prof.mode.frame(0, base);
-                    self.transport
-                        .write_lid_logo(true, frame0, prof.brightness_val)?;
-                    if !self.animating {
-                        self.animating = true;
-                        self.anim_started = Some(self.clock.now());
-                        self.active_animation = prof.mode;
-                    }
-                    started_any = true;
-                }
+                started_any = true;
             }
         }
         Ok(started_any)
     }
 
     pub fn is_animating(&self) -> bool {
-        self.animating
+        self.animating || self.lid_logo_animating
     }
 
     pub fn is_flash_off(&self) -> bool {
@@ -945,6 +1069,7 @@ impl LightbarController {
     }
 
     pub fn keyboard_changed(&mut self) {
+        let mut front_applied = false;
         if self.config.managed
             && !self.animating
             && self.current_profile().enabled
@@ -952,10 +1077,23 @@ impl LightbarController {
             && !self.flash_off
         {
             let resolved = self.resolve_color();
-            if self.last_written_color == Some(resolved) {
-                return;
+            if self.last_written_color != Some(resolved) {
+                let _ = self.apply_idle_result_with_color(Some(resolved));
+                front_applied = true;
             }
-            let _ = self.apply_idle_result_with_color(Some(resolved));
+        }
+        if !front_applied && !self.lid_logo_animating && !self.lid_closed && self.has_lid_logo {
+            if let Some(logo) = self.config.lid_logo {
+                if logo.effective_profile(self.power_mode).color_mode == LightbarColorMode::Auto {
+                    let (on, rgb, br) = self.resolve_lid_logo_idle(&logo);
+                    if on
+                        && self.lid_logo_last_written_color != Some(rgb)
+                        && self.transport.write_lid_logo(true, rgb, br).is_ok()
+                    {
+                        self.lid_logo_last_written_color = Some(rgb);
+                    }
+                }
+            }
         }
     }
 
@@ -992,7 +1130,7 @@ impl LightbarController {
         self.animating = true;
         self.anim_started = Some(self.clock.now());
         self.flash_off = false;
-        if let Err(err) = self.advance_result(0) {
+        if let Err(err) = self.advance_split_result(Some(0), None) {
             self.animating = false;
             self.anim_started = None;
             self.consecutive_anim_errors = 0;
@@ -1001,22 +1139,42 @@ impl LightbarController {
         Ok(true)
     }
 
-    /// Advances an active animation using the internal start timestamp.
+    /// Advances any active front lightbar and/or lid-logo animation using independent start timestamps.
     pub fn tick_now(&mut self) {
         if !self.animating {
             self.anim_started = None;
+        }
+        if !self.lid_logo_animating {
+            self.lid_logo_anim_started = None;
+        }
+        if !self.animating && !self.lid_logo_animating {
             return;
         }
         let clock = &self.clock;
-        let origin = *self.anim_started.get_or_insert_with(|| clock.now());
-        let elapsed_ms = clock.elapsed_since(origin).as_millis() as u64;
-        self.advance(elapsed_ms);
+        let front_elapsed = if self.animating {
+            let origin = *self.anim_started.get_or_insert_with(|| clock.now());
+            Some(clock.elapsed_since(origin).as_millis() as u64)
+        } else {
+            None
+        };
+        let logo_elapsed = if self.lid_logo_animating {
+            let origin = *self
+                .lid_logo_anim_started
+                .get_or_insert_with(|| clock.now());
+            Some(clock.elapsed_since(origin).as_millis() as u64)
+        } else {
+            None
+        };
+        let _ = self.advance_split_result(front_elapsed, logo_elapsed);
         if !self.animating {
             self.anim_started = None;
         }
+        if !self.lid_logo_animating {
+            self.lid_logo_anim_started = None;
+        }
     }
 
-    /// Steps the active animation deterministically by `elapsed_ms`.
+    /// Steps active animation(s) deterministically by `elapsed_ms`.
     ///
     /// Records any hardware write failure into `status_json()["ok"]` / `status_json()["error"]`
     /// without silently swallowing errors.
@@ -1024,13 +1182,91 @@ impl LightbarController {
         let _ = self.advance_result(elapsed_ms);
     }
 
-    /// Steps the active animation deterministically by `elapsed_ms`, returning any hardware write error.
+    /// Steps active animation(s) deterministically by `elapsed_ms`, returning any hardware write error.
     pub fn advance_result(&mut self, elapsed_ms: u64) -> Result<(), LightingError> {
-        if !self.animating {
-            self.anim_started = None;
+        let front_elapsed = self.animating.then_some(elapsed_ms);
+        let logo_elapsed = self.lid_logo_animating.then_some(elapsed_ms);
+        self.advance_split_result(front_elapsed, logo_elapsed)
+    }
+
+    fn advance_split_result(
+        &mut self,
+        front_elapsed: Option<u64>,
+        logo_elapsed: Option<u64>,
+    ) -> Result<(), LightingError> {
+        if front_elapsed.is_none() && logo_elapsed.is_none() {
+            if !self.animating {
+                self.anim_started = None;
+            }
+            if !self.lid_logo_animating {
+                self.lid_logo_anim_started = None;
+            }
             return Ok(());
         }
-        if elapsed_ms >= self.active_animation.duration_ms() {
+
+        let shared_zone_logo = self
+            .caps
+            .as_ref()
+            .is_some_and(|c| c.zones > LIGHTBAR_FRONT_ZONES);
+
+        let front_completing =
+            front_elapsed.is_some_and(|e| e >= self.active_animation.duration_ms());
+        let logo_completing =
+            logo_elapsed.is_some_and(|e| e >= self.lid_logo_active_anim.duration_ms());
+
+        let mut first_err: Option<LightingError> = None;
+
+        // 1. If a non-shared (048D:7001) lid-logo animation is finishing into an OFF idle state,
+        // turn off the lid logo BEFORE restoring/updating the front lightbar so `0x08 0x05`
+        // (`stop_fx`) never extinguishes the front bar.
+        let mut logo_turn_off_handled = false;
+        let mut logo_idle_target: Option<(bool, RgbColor, u8)> = None;
+        if logo_completing {
+            self.lid_logo_animating = false;
+            self.lid_logo_anim_started = None;
+            self.lid_logo_consecutive_anim_errors = 0;
+            if let Some(logo) = self.config.lid_logo {
+                if self.has_lid_logo {
+                    let target = self.resolve_lid_logo_idle(&logo);
+                    logo_idle_target = Some(target);
+                    if !target.0 && !shared_zone_logo {
+                        logo_turn_off_handled = true;
+                        match self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                            Ok(()) => {
+                                self.lid_logo_last_written_color = None;
+                                self.last_written_brightness = None;
+                                self.last_written_color = None;
+                            }
+                            Err(err) => {
+                                self.last_ok = false;
+                                self.last_error = err.to_string();
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            } else if self.has_lid_logo {
+                // Config removed lid_logo while animating: turn it off cleanly.
+                logo_turn_off_handled = true;
+                match self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                    Ok(()) => {
+                        self.lid_logo_last_written_color = None;
+                        if !shared_zone_logo {
+                            self.last_written_brightness = None;
+                            self.last_written_color = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.last_ok = false;
+                        self.last_error = err.to_string();
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        // 2. Step or complete front lightbar animation independently.
+        if front_completing {
             self.animating = false;
             self.anim_started = None;
             self.consecutive_anim_errors = 0;
@@ -1044,62 +1280,162 @@ impl LightbarController {
                 self.resolve_color()
             };
             self.last_written_color = None;
-            self.write_color_result(final_color)?;
-            let was_logo_anim = self.lid_logo_animating;
-            self.lid_logo_animating = false;
-            if let Some(logo) = self.config.lid_logo {
-                if self.has_lid_logo {
-                    let shared_zone_logo = self
-                        .caps
-                        .as_ref()
-                        .is_some_and(|c| c.zones > LIGHTBAR_FRONT_ZONES);
-                    let (logo_on, logo_rgb, logo_br) = self.resolve_lid_logo_idle(&logo);
+            if logo_turn_off_handled && !shared_zone_logo && self.config.managed {
+                let prof = *self.current_profile();
+                if prof.brightness_val > 0 {
+                    if let Err(err) = self.write_brightness_result(prof.brightness_val) {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Err(err) = self.write_color_result(final_color) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        } else if let Some(elapsed_ms) = front_elapsed {
+            if logo_turn_off_handled && !shared_zone_logo && self.config.managed {
+                let prof = *self.current_profile();
+                if prof.brightness_val > 0 {
+                    let _ = self.write_brightness_result(prof.brightness_val);
+                }
+            }
+            let frame_rgb = self.active_animation.frame(elapsed_ms, self.base_color);
+            if self.last_written_color != Some(frame_rgb) {
+                match self.write_color_result(frame_rgb) {
+                    Ok(()) => {
+                        self.consecutive_anim_errors = 0;
+                    }
+                    Err(err) => {
+                        self.consecutive_anim_errors =
+                            self.consecutive_anim_errors.saturating_add(1);
+                        if self.consecutive_anim_errors >= MAX_CONSECUTIVE_ANIM_ERRORS {
+                            self.animating = false;
+                            self.anim_started = None;
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+        } else if logo_turn_off_handled && !shared_zone_logo && self.config.managed {
+            // Front lightbar was idle (not animating) when 048D:7001 lid_logo turned off via stop_fx:
+            // restore front idle state so it isn't left dark.
+            let prof = *self.current_profile();
+            let idle_color = if prof.enabled && !self.flash_off {
+                self.resolve_color()
+            } else {
+                RgbColor::BLACK
+            };
+            if prof.brightness_val > 0 && idle_color != RgbColor::BLACK {
+                if let Err(err) = self.write_brightness_result(prof.brightness_val) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                } else if let Err(err) = self.write_color_result(idle_color) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        // 3. Complete lid-logo ON/shared-zone restore or step in-progress lid-logo frame.
+        if logo_completing {
+            if !logo_turn_off_handled {
+                if let Some((logo_on, logo_rgb, logo_br)) = logo_idle_target {
                     let logo_res = if logo_on {
                         self.transport.write_lid_logo(true, logo_rgb, logo_br)
-                    } else if shared_zone_logo || was_logo_anim {
+                    } else if shared_zone_logo {
                         self.transport.write_lid_logo(false, RgbColor::BLACK, 0)
                     } else {
                         Ok(())
                     };
-                    if let Err(err) = logo_res {
-                        self.last_ok = false;
-                        self.last_error = err.to_string();
-                        return Err(err);
+                    match logo_res {
+                        Ok(()) => {
+                            self.lid_logo_last_written_color =
+                                if logo_on { Some(logo_rgb) } else { None };
+                        }
+                        Err(err) => {
+                            self.last_ok = false;
+                            self.last_error = err.to_string();
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
                     }
                 }
             }
-            self.last_ok = true;
-            self.last_error.clear();
-            return Ok(());
+        } else if let Some(elapsed_ms) = logo_elapsed {
+            if self.lid_logo_animating
+                && self.has_lid_logo
+                && !self.lid_closed
+                && self.config.lid_logo.is_some()
+            {
+                let logo_rgb = self
+                    .lid_logo_active_anim
+                    .frame(elapsed_ms, self.lid_logo_base_color);
+                match self
+                    .transport
+                    .write_lid_logo(true, logo_rgb, self.lid_logo_anim_brightness)
+                {
+                    Ok(()) => {
+                        self.lid_logo_consecutive_anim_errors = 0;
+                        self.lid_logo_last_written_color = Some(logo_rgb);
+                    }
+                    Err(err) => {
+                        self.last_ok = false;
+                        self.last_error = err.to_string();
+                        self.lid_logo_consecutive_anim_errors =
+                            self.lid_logo_consecutive_anim_errors.saturating_add(1);
+                        if self.lid_logo_consecutive_anim_errors >= MAX_CONSECUTIVE_ANIM_ERRORS {
+                            self.lid_logo_animating = false;
+                            self.lid_logo_anim_started = None;
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            } else if self.config.lid_logo.is_none() || self.lid_closed || !self.has_lid_logo {
+                self.lid_logo_animating = false;
+                self.lid_logo_anim_started = None;
+                self.lid_logo_consecutive_anim_errors = 0;
+            }
+        } else if front_completing && shared_zone_logo && self.has_lid_logo {
+            // On shared-zone 048D:7000, front write_color_result may touch shared state; re-assert idle lid logo.
+            if let Some(logo) = self.config.lid_logo {
+                let (logo_on, logo_rgb, logo_br) = self.resolve_lid_logo_idle(&logo);
+                let logo_res = if logo_on {
+                    self.transport.write_lid_logo(true, logo_rgb, logo_br)
+                } else {
+                    self.transport.write_lid_logo(false, RgbColor::BLACK, 0)
+                };
+                match logo_res {
+                    Ok(()) => {
+                        self.lid_logo_last_written_color =
+                            if logo_on { Some(logo_rgb) } else { None };
+                    }
+                    Err(err) => {
+                        self.last_ok = false;
+                        self.last_error = err.to_string();
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
         }
 
-        if self.lid_logo_animating && self.has_lid_logo && !self.lid_closed {
-            let logo_rgb = self
-                .lid_logo_active_anim
-                .frame(elapsed_ms, self.lid_logo_base_color);
-            self.transport
-                .write_lid_logo(true, logo_rgb, self.lid_logo_anim_brightness)?;
+        if let Some(err) = first_err {
+            return Err(err);
         }
-        let frame_rgb = self.active_animation.frame(elapsed_ms, self.base_color);
-        if self.last_written_color == Some(frame_rgb) {
-            return Ok(());
-        }
-        match self.write_color_result(frame_rgb) {
-            Ok(()) => {
-                self.consecutive_anim_errors = 0;
-                self.last_ok = true;
-                self.last_error.clear();
-                Ok(())
-            }
-            Err(err) => {
-                self.consecutive_anim_errors = self.consecutive_anim_errors.saturating_add(1);
-                if self.consecutive_anim_errors >= MAX_CONSECUTIVE_ANIM_ERRORS {
-                    self.animating = false;
-                    self.anim_started = None;
-                }
-                Err(err)
-            }
-        }
+        self.last_ok = true;
+        self.last_error.clear();
+        Ok(())
     }
 
     /// Resolves either the configured fixed RGB or the majority non-black keyboard LED color.
@@ -1221,12 +1557,16 @@ impl LightbarController {
                         self.last_error = e.to_string();
                         return Err(e);
                     }
+                    self.lid_logo_last_written_color = Some(logo_rgb);
                 } else if shared_zone_logo {
                     if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
                         self.last_ok = false;
                         self.last_error = e.to_string();
                         return Err(e);
                     }
+                    self.lid_logo_last_written_color = None;
+                } else {
+                    self.lid_logo_last_written_color = None;
                 }
                 self.pending_lid_logo_off = false;
             }
@@ -1698,5 +2038,48 @@ mod tests {
 
         let roundtrip = LightbarSettings::normalize_json(&ctrl.settings_json()).unwrap();
         assert_eq!(roundtrip.lid_logo, ctrl.settings().lid_logo);
+    }
+
+    #[test]
+    fn step7_independent_lid_logo_animation_scoped_merge_and_power_settings_validation() {
+        // 1. Invalid lid_logo.power_settings rejected.
+        assert!(LightbarSettings::normalize_json(&serde_json::json!({
+            "lid_logo": { "power_settings": "bad" }
+        }))
+        .is_err());
+        assert!(LightbarSettings::normalize_json(&serde_json::json!({
+            "lid_logo": { "power_settings": { "battery": { "enabled": true } } }
+        }))
+        .is_err());
+
+        // 2. Partial scoped merges preserve omitted fields and full snapshots without lid_logo do not clobber.
+        let mut settings = LightbarSettings::normalize_json(&serde_json::json!({
+            "managed": true,
+            "silent_mode": true,
+            "power_settings": { "ac": { "brightness_val": 180 } },
+            "lid_logo": { "enabled": true, "brightness": 200, "notify_enabled": true }
+        }))
+        .unwrap();
+        settings
+            .merge_front_from_json(&serde_json::json!({ "welcome_anim": true }))
+            .unwrap();
+        assert!(settings.managed);
+        assert!(settings.silent_mode);
+        assert!(settings.welcome_anim);
+        assert_eq!(settings.ac.brightness_val, 180);
+
+        settings
+            .merge_lid_logo_from_json(&serde_json::json!({ "brightness": 120 }))
+            .unwrap();
+        let logo = settings.lid_logo.expect("lid_logo preserved");
+        assert!(logo.enabled);
+        assert!(logo.notify_enabled);
+        assert_eq!(logo.brightness, 120);
+
+        let front_only_snapshot = LightbarSettings::default().to_json();
+        settings
+            .merge_lid_logo_from_json(&front_only_snapshot)
+            .unwrap();
+        assert_eq!(settings.lid_logo.unwrap().brightness, 120);
     }
 }

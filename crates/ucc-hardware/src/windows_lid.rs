@@ -7,6 +7,7 @@
 //! `RegisterPowerSettingNotification` / `UnregisterPowerSettingNotification` handles
 //! with automatic RAII unregistration on drop.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
@@ -260,10 +261,12 @@ impl WindowsLidTransport for MockWindowsLidTransport {
 
 type LidStateCallback = Arc<dyn Fn(LidSwitchState) + Send + Sync>;
 
+const MAX_LID_TRANSITIONS: usize = 1024;
+
 #[derive(Default)]
 struct LidMonitorState {
     current_state: Option<LidSwitchState>,
-    transitions: Vec<LidSwitchState>,
+    transitions: VecDeque<LidSwitchState>,
 }
 
 /// Monitors Windows lid switch power broadcasts with deduplicated state tracking and RAII cleanup.
@@ -366,7 +369,10 @@ impl WindowsLidMonitor {
                 return None;
             }
             st.current_state = Some(next_state);
-            st.transitions.push(next_state);
+            if st.transitions.len() >= MAX_LID_TRANSITIONS {
+                st.transitions.pop_front();
+            }
+            st.transitions.push_back(next_state);
         }
 
         let callbacks: Vec<LidStateCallback> = self
@@ -408,7 +414,9 @@ impl WindowsLidMonitor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .transitions
-            .clone()
+            .iter()
+            .copied()
+            .collect()
     }
 }
 

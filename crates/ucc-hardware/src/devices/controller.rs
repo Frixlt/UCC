@@ -368,10 +368,8 @@ impl PowerDeviceController {
                 .and_then(|k| k.as_bool())
                 .unwrap_or(false);
             let mut want_wake = false;
-            let mut wake_nvidia = false;
-            let mut manage_nvidia = false;
-            let mut any_nvidia_active = false;
             let mut nvidia_gpus: HashMap<&str, Option<bool>> = HashMap::new();
+            let mut nvidia_pm_targets: Vec<(String, bool, bool)> = Vec::new();
 
             if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
                 for dev in devices {
@@ -386,24 +384,29 @@ impl PowerDeviceController {
                                         .read_file(&parent.join("class").to_string_lossy())
                                         .starts_with("0x03")
                                 {
-                                    manage_nvidia = true;
                                     let rt_status = self.read_file(
                                         &parent.join("power/runtime_status").to_string_lossy(),
                                     );
-                                    if matches!(rt_status.as_str(), "active" | "unsupported") {
-                                        any_nvidia_active = true;
-                                    }
+                                    let is_active =
+                                        matches!(rt_status.as_str(), "active" | "unsupported");
                                     let mode_val =
                                         dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
                                     let should_wake = keep_awake || mode_val == "on";
                                     want_wake |= should_wake;
                                     let wake_res = if should_wake {
                                         let ok = self.write_file(path, "on");
-                                        wake_nvidia |= ok;
                                         Some(ok)
                                     } else {
                                         None
                                     };
+                                    let is_awake = is_active || wake_res == Some(true);
+                                    if let Some(bdf) = parent.file_name().and_then(|n| n.to_str()) {
+                                        nvidia_pm_targets.push((
+                                            bdf.to_string(),
+                                            should_wake,
+                                            is_awake,
+                                        ));
+                                    }
                                     nvidia_gpus.insert(path, wake_res);
                                 }
                             }
@@ -412,15 +415,23 @@ impl PowerDeviceController {
                 }
             }
 
-            // Never invoke nvidia-smi -pm 0 while NVIDIA dGPU is already suspended in D3cold (`ISSUE-21`).
-            if manage_nvidia
-                && (wake_nvidia || any_nvidia_active)
-                && self.path_exists("/proc/driver/nvidia/version")
-            {
-                result["nvidiaPersistenceEnabled"] = json!(want_wake);
-                let pm_val = if want_wake { "1" } else { "0" };
-                let applied = self.run_command("nvidia-smi", &["-pm", pm_val]);
-                result["nvidiaPersistenceApplied"] = json!(applied);
+            // Never invoke nvidia-smi -pm on an NVIDIA dGPU already suspended in D3cold (`ISSUE-21`).
+            // Scope every invocation with `-i <bdf>` so sibling suspended GPUs stay in D3cold.
+            if !nvidia_pm_targets.is_empty() && self.path_exists("/proc/driver/nvidia/version") {
+                let mut any_invoked = false;
+                let mut all_applied = true;
+                for (bdf, should_wake, is_awake) in &nvidia_pm_targets {
+                    if *should_wake || *is_awake {
+                        any_invoked = true;
+                        let pm_val = if *should_wake { "1" } else { "0" };
+                        let ok = self.run_command("nvidia-smi", &["-i", bdf, "-pm", pm_val]);
+                        all_applied &= ok;
+                    }
+                }
+                if any_invoked {
+                    result["nvidiaPersistenceEnabled"] = json!(want_wake);
+                    result["nvidiaPersistenceApplied"] = json!(all_applied);
+                }
             }
 
             // 3. Apply individual device policies
@@ -763,7 +774,12 @@ mod tests {
             recorded.as_slice(),
             &[(
                 "nvidia-smi".to_string(),
-                vec!["-pm".to_string(), "0".to_string()]
+                vec![
+                    "-i".to_string(),
+                    "0000:01:00.0".to_string(),
+                    "-pm".to_string(),
+                    "0".to_string()
+                ]
             )]
         );
         assert_eq!(controller.status()["nvidiaPersistenceApplied"], json!(true));

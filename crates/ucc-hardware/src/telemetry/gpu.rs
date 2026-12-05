@@ -280,14 +280,19 @@ pub fn read_intel_igpu_sysfs(sysfs: &dyn Sysfs, card_dir: &Path, now: Instant) -
         hwmons.sort();
         for h in hwmons {
             if temp_c.is_none() {
-                if let Some(t) = read_i64(sysfs, &h.join("temp1_input")).filter(|&v| v >= 0) {
+                if let Some(t) =
+                    read_i64(sysfs, &h.join("temp1_input")).filter(|&v| (0..=150_000).contains(&v))
+                {
                     temp_c = Some(t as f64 / 1000.0);
                 }
             }
             if power_w.is_none() {
                 let raw_uw = read_i64(sysfs, &h.join("power1_average"))
-                    .filter(|&v| v >= 0)
-                    .or_else(|| read_i64(sysfs, &h.join("power1_input")).filter(|&v| v >= 0));
+                    .filter(|&v| (0..=1_000_000_000).contains(&v))
+                    .or_else(|| {
+                        read_i64(sysfs, &h.join("power1_input"))
+                            .filter(|&v| (0..=1_000_000_000).contains(&v))
+                    });
                 if let Some(uw) = raw_uw {
                     power_w = Some(uw as f64 / 1_000_000.0);
                 }
@@ -476,19 +481,23 @@ pub(crate) fn resolve_and_read_intel_igpu(
         for h in hwmons {
             if temp_c.is_none() {
                 let t_path = h.join("temp1_input");
-                if let Some(t) = read_i64(sysfs, &t_path).filter(|&v| v >= 0) {
+                if let Some(t) = read_i64(sysfs, &t_path).filter(|&v| (0..=150_000).contains(&v)) {
                     temp_c = Some(t as f64 / 1000.0);
                     hwmon_temp_path = Some(t_path);
                 }
             }
             if power_w.is_none() {
                 let avg_path = h.join("power1_average");
-                if let Some(uw) = read_i64(sysfs, &avg_path).filter(|&v| v >= 0) {
+                if let Some(uw) =
+                    read_i64(sysfs, &avg_path).filter(|&v| (0..=1_000_000_000).contains(&v))
+                {
                     power_w = Some(uw as f64 / 1_000_000.0);
                     hwmon_power_path = Some(avg_path);
                 } else {
                     let inp_path = h.join("power1_input");
-                    if let Some(uw) = read_i64(sysfs, &inp_path).filter(|&v| v >= 0) {
+                    if let Some(uw) =
+                        read_i64(sysfs, &inp_path).filter(|&v| (0..=1_000_000_000).contains(&v))
+                    {
                         power_w = Some(uw as f64 / 1_000_000.0);
                         hwmon_power_path = Some(inp_path);
                     }
@@ -566,7 +575,7 @@ pub(crate) fn read_intel_igpu_cached(
 
     let temp_c = if let Some(ref t_path) = cached.hwmon_temp_path {
         let val = read_i64(sysfs, t_path)
-            .filter(|&v| v >= 0)
+            .filter(|&v| (0..=150_000).contains(&v))
             .map(|t| t as f64 / 1000.0);
         if val.is_none() {
             had_error = true;
@@ -578,7 +587,7 @@ pub(crate) fn read_intel_igpu_cached(
 
     let power_w = if let Some(ref p_path) = cached.hwmon_power_path {
         let val = read_i64(sysfs, p_path)
-            .filter(|&v| v >= 0)
+            .filter(|&v| (0..=1_000_000_000).contains(&v))
             .map(|uw| uw as f64 / 1_000_000.0);
         if val.is_none() {
             had_error = true;
@@ -657,12 +666,15 @@ impl AmdHwmonPaths {
 
     pub(crate) fn read(&self, sysfs: &dyn Sysfs) -> (Option<f64>, Option<f64>, Option<f64>) {
         let temp_c = read_i64(sysfs, &self.temp_path)
-            .filter(|&v| v >= 0)
+            .filter(|&v| (0..=150_000).contains(&v))
             .map(|v| v as f64 / 1000.0);
 
         let power_w = read_i64(sysfs, &self.power_avg_path)
-            .filter(|&v| v >= 0)
-            .or_else(|| read_i64(sysfs, &self.power_input_path).filter(|&v| v >= 0))
+            .filter(|&v| (0..=1_000_000_000).contains(&v))
+            .or_else(|| {
+                read_i64(sysfs, &self.power_input_path)
+                    .filter(|&v| (0..=1_000_000_000).contains(&v))
+            })
             .map(|v| v as f64 / 1_000_000.0);
 
         let freq_mhz = read_i64(sysfs, &self.freq_path)
@@ -886,12 +898,15 @@ pub fn read_amd_gpu_hwmon(
     hwmon_dir: &Path,
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     let temp_c = read_i64(sysfs, &hwmon_dir.join("temp1_input"))
-        .filter(|&v| v >= 0)
+        .filter(|&v| (0..=150_000).contains(&v))
         .map(|v| v as f64 / 1000.0);
 
     let power_w = read_i64(sysfs, &hwmon_dir.join("power1_average"))
-        .filter(|&v| v >= 0)
-        .or_else(|| read_i64(sysfs, &hwmon_dir.join("power1_input")).filter(|&v| v >= 0))
+        .filter(|&v| (0..=1_000_000_000).contains(&v))
+        .or_else(|| {
+            read_i64(sysfs, &hwmon_dir.join("power1_input"))
+                .filter(|&v| (0..=1_000_000_000).contains(&v))
+        })
         .map(|v| v as f64 / 1_000_000.0);
 
     let freq_mhz = read_i64(sysfs, &hwmon_dir.join("freq1_input"))

@@ -895,7 +895,8 @@ pub(crate) fn detect_device_capabilities_with_tdp(
             let device_id = identify_device(dmi.unwrap_or(&empty_dmi), Some(hardware));
             let min_speed = hardware
                 .read_i32(requests::R_UW_FANS_MIN_SPEED)
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .clamp(0, 100);
             let off_available = hardware
                 .read_i32(requests::R_UW_FANS_OFF_AVAILABLE)
                 .map(|v| v == 1)
