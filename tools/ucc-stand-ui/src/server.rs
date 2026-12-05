@@ -1007,6 +1007,11 @@ mod tests {
 
     #[test]
     fn gui_server_returns_408_on_slow_drip_head_and_body() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let srv_handle = thread::spawn(move || {
@@ -1017,37 +1022,85 @@ mod tests {
                     stream,
                     addr,
                     &mut ctrl,
-                    Duration::from_millis(120),
+                    Duration::from_millis(160),
                 );
             }
         });
 
-        // 1. Slow-drip request-line triggers 408 Request Timeout under overall deadline.
+        // 1. Real slow-drip request-line (1 byte every 30ms < 160ms timeout) MUST still hit
+        // the overall 160ms deadline well before the 900ms drip stream finishes.
         let mut s1 = TcpStream::connect(addr).unwrap();
+        s1.set_nodelay(true).unwrap();
         s1.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
-        s1.write_all(b"GET /api/state").unwrap();
+        s1.write_all(b"GET /api/state?p=").unwrap();
         s1.flush().unwrap();
+        let mut w1 = s1.try_clone().unwrap();
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let stop1_w = Arc::clone(&stop1);
+        let t1 = Instant::now();
+        let writer1 = thread::spawn(move || {
+            for _ in 0..30 {
+                if stop1_w.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+                if w1.write_all(b"a").is_err() || w1.flush().is_err() {
+                    break;
+                }
+            }
+        });
         let mut r1 = String::new();
         let _ = s1.read_to_string(&mut r1);
+        let elapsed1 = t1.elapsed();
+        stop1.store(true, Ordering::Relaxed);
+        writer1.join().unwrap();
         assert!(
             r1.starts_with("HTTP/1.1 408 Request Timeout"),
             "expected 408 for slow-drip head, got: {r1:?}"
         );
+        assert!(
+            elapsed1 < Duration::from_millis(700),
+            "slow-drip head bypassed overall deadline: elapsed={elapsed1:?}"
+        );
 
-        // 2. Slow-drip POST body triggers 408 Request Timeout (not 400 Bad Request).
+        // 2. Real slow-drip POST body (1 byte every 30ms < 160ms timeout) MUST hit 408
+        // Request Timeout (not 400 Bad Request) under the overall 160ms deadline.
         let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.set_nodelay(true).unwrap();
         s2.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
         let head = format!(
-            "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 32\r\n\r\n{{\"action\":",
+            "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{{\"action\":",
             addr.port()
         );
         s2.write_all(head.as_bytes()).unwrap();
         s2.flush().unwrap();
+        let mut w2 = s2.try_clone().unwrap();
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let stop2_w = Arc::clone(&stop2);
+        let t2 = Instant::now();
+        let writer2 = thread::spawn(move || {
+            for _ in 0..28 {
+                if stop2_w.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+                if w2.write_all(b" ").is_err() || w2.flush().is_err() {
+                    break;
+                }
+            }
+        });
         let mut r2 = String::new();
         let _ = s2.read_to_string(&mut r2);
+        let elapsed2 = t2.elapsed();
+        stop2.store(true, Ordering::Relaxed);
+        writer2.join().unwrap();
         assert!(
             r2.starts_with("HTTP/1.1 408 Request Timeout"),
             "expected 408 for slow-drip body, got: {r2:?}"
+        );
+        assert!(
+            elapsed2 < Duration::from_millis(700),
+            "slow-drip body bypassed overall deadline: elapsed={elapsed2:?}"
         );
 
         srv_handle.join().unwrap();
