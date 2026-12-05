@@ -3,189 +3,41 @@
 //! the 7-step ingress pipeline, bounded per-principal FIFO idempotency cache, atomic CAS, and the
 //! 4 additive M16 D-Bus DTO builders (`M16.CORE`, `M16 §2.1`, `§2.2`, `§4.3`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use serde_json::json;
 use ucc_contracts::{
-    ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload,
-    CallerPrincipal, CoreCommand, ExecuteActionResponseDto, GetActiveLeasesResponseDto,
-    GetCapabilitiesResponseDto, GetDiagnosticsResponseDto, LeaseRequest, LeaseResource, LeaseScope,
-    LifecycleState, OwnershipState, SystemEvent, TrustZone, CONTRACT_VERSION,
+    ActionEnvelope, ActionError, ActionErrorCode, ActionOutcome, CallerPrincipal,
+    ExecuteActionResponseDto, GetActiveLeasesResponseDto, GetCapabilitiesResponseDto,
+    GetDiagnosticsResponseDto, LeaseResource, LifecycleState, OwnershipState, SessionIdentity,
+    SystemEvent, TrustZone, CONTRACT_VERSION,
 };
 use ucc_core::clock::DeterministicClock;
 
 use crate::arbiter::{HardwareArbiter, HardwareDomain};
 use crate::controllers::CapabilityRegistry;
-use crate::lease::{LeaseError, LeaseManager};
-pub use crate::ports::{ActionHardwarePort, UnboundHardwarePort};
-use crate::state::{HardwareHealth, Observation, StateStore, TransitionStatus};
-
-/// Bounded per-principal idempotency cache limit (`M16 §4.3`).
-pub const MAX_IDEMPOTENCY_PER_PRINCIPAL: usize = 64;
-/// Bounded global idempotency cache limit (`M16 §4.3`).
-pub const MAX_IDEMPOTENCY_GLOBAL: usize = 512;
-
 pub use crate::event_bus::{EdgeEmitError, EventBus, SafetyLatchSnapshot};
-
-#[derive(Clone)]
-enum IdempotencyEntry {
-    InFlight {
-        canonical_request: Vec<u8>,
-    },
-    Completed {
-        canonical_request: Vec<u8>,
-        outcome: ActionOutcome,
-    },
-}
-
-#[derive(Default)]
-struct IdempotencyCache {
-    next_seq: u64,
-    entries: HashMap<Arc<str>, HashMap<Arc<str>, IdempotencyEntry>>,
-    global_order: BTreeMap<u64, (Arc<str>, Arc<str>)>,
-    per_principal_order: HashMap<Arc<str>, BTreeMap<u64, Arc<str>>>,
-}
-
-impl IdempotencyCache {
-    fn get(&self, principal: &str, key: &str) -> Option<&IdempotencyEntry> {
-        self.entries.get(principal)?.get(key)
-    }
-
-    fn reserve_in_flight(
-        &mut self,
-        principal: Arc<str>,
-        key: Arc<str>,
-        canonical_request: Vec<u8>,
-    ) {
-        self.entries
-            .entry(principal)
-            .or_default()
-            .insert(key, IdempotencyEntry::InFlight { canonical_request });
-    }
-
-    fn abort_in_flight(&mut self, principal: &str, key: &str) {
-        let should_prune = if let Some(map) = self.entries.get_mut(principal) {
-            if matches!(map.get(key), Some(IdempotencyEntry::InFlight { .. })) {
-                map.remove(key);
-            }
-            map.is_empty()
-        } else {
-            false
-        };
-        if should_prune {
-            self.entries.remove(principal);
-        }
-    }
-
-    /// Commits a completed outcome with strict O(log N) per-principal & global FIFO eviction.
-    fn commit_completed(&mut self, principal: Arc<str>, key: Arc<str>, outcome: ActionOutcome) {
-        let canonical_request = {
-            let Some(map) = self.entries.get_mut(principal.as_ref()) else {
-                return;
-            };
-            match map.get(key.as_ref()) {
-                Some(IdempotencyEntry::Completed { .. }) | None => return,
-                Some(IdempotencyEntry::InFlight { .. }) => {}
-            }
-            match map.remove(key.as_ref()) {
-                Some(IdempotencyEntry::InFlight { canonical_request }) => canonical_request,
-                _ => return,
-            }
-        };
-
-        if let Some(p_order) = self.per_principal_order.get_mut(principal.as_ref()) {
-            while p_order.len() >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
-                if let Some((old_seq, old_key)) = p_order.pop_first() {
-                    self.global_order.remove(&old_seq);
-                    if let Some(map) = self.entries.get_mut(principal.as_ref()) {
-                        map.remove(old_key.as_ref());
-                    }
-                }
-            }
-        }
-
-        while self.global_order.len() >= MAX_IDEMPOTENCY_GLOBAL {
-            let Some((old_seq, (old_principal, old_key))) = self.global_order.pop_first() else {
-                break;
-            };
-            let prune_entries = if let Some(map) = self.entries.get_mut(old_principal.as_ref()) {
-                map.remove(old_key.as_ref());
-                map.is_empty()
-            } else {
-                false
-            };
-            if prune_entries {
-                self.entries.remove(old_principal.as_ref());
-            }
-            let prune_order =
-                if let Some(p_order) = self.per_principal_order.get_mut(old_principal.as_ref()) {
-                    p_order.remove(&old_seq);
-                    p_order.is_empty()
-                } else {
-                    false
-                };
-            if prune_order {
-                self.per_principal_order.remove(old_principal.as_ref());
-            }
-        }
-
-        let seq = self.next_seq;
-        self.next_seq = self
-            .next_seq
-            .checked_add(1)
-            .expect("IdempotencyCache seq overflow");
-
-        self.entries
-            .entry(Arc::clone(&principal))
-            .or_default()
-            .insert(
-                Arc::clone(&key),
-                IdempotencyEntry::Completed {
-                    canonical_request,
-                    outcome,
-                },
-            );
-        self.global_order
-            .insert(seq, (Arc::clone(&principal), Arc::clone(&key)));
-        self.per_principal_order
-            .entry(principal)
-            .or_default()
-            .insert(seq, key);
-    }
-}
-
-fn canonical_request_bytes(
-    payload: &ActionPayload,
-    lease: &Option<ucc_contracts::LeaseSpec>,
-) -> Result<Vec<u8>, ActionError> {
-    let mut bytes = serde_json::to_vec(payload).map_err(|e| {
-        ActionError::non_retryable(
-            ActionErrorCode::ValidationError,
-            format!("failed to serialize action payload: {e}"),
-        )
-    })?;
-    bytes.push(0x1f);
-    serde_json::to_writer(&mut bytes, lease).map_err(|e| {
-        ActionError::non_retryable(
-            ActionErrorCode::ValidationError,
-            format!("failed to serialize lease spec: {e}"),
-        )
-    })?;
-    Ok(bytes)
-}
+use crate::executor_dispatch::{
+    effective_domain_health, effective_ownership, effective_temp_or_base, is_profile_mutation,
+    journal_recovery_blocked_error,
+};
+use crate::idempotency::{canonical_request_bytes, IdempotencyCache, IdempotencyEntry};
+pub use crate::idempotency::{MAX_IDEMPOTENCY_GLOBAL, MAX_IDEMPOTENCY_PER_PRINCIPAL};
+use crate::lease::LeaseManager;
+pub use crate::ports::{ActionHardwarePort, UnboundHardwarePort};
+use crate::state::{HardwareHealth, StateStore, StateTransition, TransitionStatus};
 
 /// Typed `ActionExecutor` implementing the 7-step ingress pipeline (`M16 §2.1`).
 pub struct ActionExecutor {
-    state_store: Arc<StateStore>,
-    lease_manager: Arc<LeaseManager>,
+    pub(crate) state_store: Arc<StateStore>,
+    pub(crate) lease_manager: Arc<LeaseManager>,
     arbiter: Arc<HardwareArbiter>,
     capabilities: Arc<CapabilityRegistry>,
-    event_bus: Arc<EventBus>,
+    pub(crate) event_bus: Arc<EventBus>,
     clock: Arc<dyn DeterministicClock>,
     read_only_preview: AtomicBool,
-    hardware_port: Option<Arc<dyn ActionHardwarePort>>,
+    pub(crate) hardware_port: Option<Arc<dyn ActionHardwarePort>>,
     idempotency: Mutex<IdempotencyCache>,
     idempotency_cv: Condvar,
 }
@@ -244,9 +96,55 @@ impl ActionExecutor {
         }
     }
 
+    /// Computes an absolute monotonic awake-clock deadline (`ns`) from an ingress timestamp and
+    /// optional `deadline_ms` budget (`C06`, issue #56).
+    #[must_use]
+    pub const fn compute_deadline_ns(admitted_at_ns: u64, deadline_ms: Option<u64>) -> Option<u64> {
+        match deadline_ms {
+            Some(ms) => Some(admitted_at_ns.saturating_add(ms.saturating_mul(1_000_000))),
+            None => None,
+        }
+    }
+
     /// Toggles `ReadOnlyPreview` mode at runtime (used in tests and safe preview mode).
     pub fn set_read_only_preview(&self, enabled: bool) {
         self.read_only_preview.store(enabled, Ordering::Release);
+    }
+
+    /// Updates the persisted base profile identifier used when temporary profile leases end
+    /// (`M16.LEASES`, issue #55).
+    pub fn set_base_profile_id(&self, profile_id: impl Into<String>) {
+        let base_id = profile_id.into();
+        let now_ns = self.clock.awake_now().as_nanos();
+        let has_temp_lease = self
+            .lease_manager
+            .effective_lease(&LeaseResource::TempProfile, now_ns)
+            .is_some();
+        self.state_store.commit_transition(|st| {
+            st.desired.base_profile_id = base_id.clone();
+            if !has_temp_lease {
+                st.desired.active_profile_id = base_id;
+            }
+        });
+    }
+
+    /// Publishes verified physical hardware ownership and per-domain availability into
+    /// `StateStore.observed` so `GetDiagnosticsJSON` reflects real hardware state separately from
+    /// arbiter worker readiness (issue #52).
+    pub fn set_hardware_diagnostics(
+        &self,
+        ownership: OwnershipState,
+        domain_health: impl IntoIterator<Item = (HardwareDomain, HardwareHealth)>,
+    ) {
+        let updates: Vec<(HardwareDomain, HardwareHealth)> = domain_health.into_iter().collect();
+        self.state_store.commit_transition(|st| {
+            st.observed.ownership = ownership;
+            for (domain, health) in updates {
+                st.observed
+                    .domain_health
+                    .insert(domain.as_str().to_string(), health);
+            }
+        });
     }
 
     /// Lock-free builder for `GetCapabilitiesJSON() -> s`.
@@ -258,6 +156,9 @@ impl ActionExecutor {
     /// Builder for `GetActiveLeasesJSON() -> s` (unredacted internal/admin view).
     #[must_use]
     pub fn get_active_leases_dto(&self) -> GetActiveLeasesResponseDto {
+        if !self.read_only_preview.load(Ordering::Acquire) {
+            let _ = self.reconcile_expired_leases();
+        }
         let now_ns = self.clock.awake_now().as_nanos();
         let (generation, leases) = self.lease_manager.active_leases(now_ns);
         GetActiveLeasesResponseDto {
@@ -275,6 +176,9 @@ impl ActionExecutor {
         viewer: &CallerPrincipal,
         trust_zone: TrustZone,
     ) -> GetActiveLeasesResponseDto {
+        if !self.read_only_preview.load(Ordering::Acquire) {
+            let _ = self.reconcile_expired_leases();
+        }
         let is_admin = trust_zone == TrustZone::Zone1Core || viewer.uid == Some(0);
         let now_ns = self.clock.awake_now().as_nanos();
         let (generation, mut leases) = self.lease_manager.active_leases(now_ns);
@@ -294,20 +198,32 @@ impl ActionExecutor {
         }
     }
 
-    /// Builder for `GetDiagnosticsJSON() -> s` (0 dGPU D3cold wakeups, consistent active lease count).
+    /// Builder for `GetDiagnosticsJSON() -> s` (0 dGPU D3cold wakeups, consistent active lease
+    /// count, and strict separation between worker readiness and physical hardware availability /
+    /// ownership; issue #52).
     #[must_use]
     pub fn get_diagnostics_dto(&self) -> GetDiagnosticsResponseDto {
         let snap = self.state_store.load();
         let now_ns = self.clock.awake_now().as_nanos();
         let mut domain_health = BTreeMap::new();
         for domain in HardwareDomain::ALL {
+            let observed = snap
+                .observed
+                .domain_health
+                .get(domain.as_str())
+                .copied()
+                .unwrap_or(HardwareHealth::Unknown);
+            let worker = self.arbiter.domain_health(domain);
             domain_health.insert(
                 domain.as_str().to_string(),
-                self.arbiter.domain_health(domain).as_str().to_string(),
+                effective_domain_health(observed, worker)
+                    .as_str()
+                    .to_string(),
             );
         }
         let active_lease_count = self.lease_manager.active_count(now_ns);
-        let (ownership, arbiter_epoch) = self.arbiter.ownership_and_epoch();
+        let (arbiter_ownership, arbiter_epoch) = self.arbiter.ownership_and_epoch();
+        let ownership = effective_ownership(snap.observed.ownership, arbiter_ownership);
         GetDiagnosticsResponseDto {
             contract_version: CONTRACT_VERSION,
             lifecycle: snap.observed.lifecycle,
@@ -324,10 +240,149 @@ impl ActionExecutor {
         }
     }
 
-    /// Executes an authenticated `ActionEnvelope` through the 7-step ingress pipeline (`M16 §2.1`).
+    /// Expires due leases at the current deterministic clock timestamp and reconciles the
+    /// effective profile back to the next eligible `TempProfile` lease or `base_profile_id`
+    /// (issue #55).
+    pub fn reconcile_expired_leases(&self) -> Result<Option<String>, ActionError> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let expired = self.lease_manager.expire_due(now_ns);
+        let temp_expired = expired
+            .iter()
+            .any(|h| h.resource == LeaseResource::TempProfile);
+        if !temp_expired {
+            let snap = self.state_store.load();
+            let active_temp = self
+                .lease_manager
+                .effective_lease(&LeaseResource::TempProfile, now_ns);
+            let expected =
+                effective_temp_or_base(active_temp.as_ref(), &snap.desired.base_profile_id);
+            let drift = active_temp.is_some() && snap.desired.active_profile_id != expected;
+            if !drift {
+                return Ok(None);
+            }
+        }
+        self.reconcile_temp_profile_commit(now_ns)
+    }
+
+    /// Revokes all `SessionBound` leases owned by `session` and reconciles `TempProfile` state
+    /// back to the next eligible lease or `base_profile_id` (issue #55).
+    pub fn on_session_disconnected(&self, session: &SessionIdentity) -> Result<usize, ActionError> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let revoked = self.lease_manager.revoke_session(session);
+        let revoked_count = revoked.len();
+        if revoked
+            .iter()
+            .any(|h| h.resource == LeaseResource::TempProfile)
+        {
+            let _ = self.reconcile_temp_profile_commit(now_ns)?;
+        }
+        Ok(revoked_count)
+    }
+
+    /// Revokes `ExplicitOrProfileBound` leases marked `revoke_on_power_state_change` (e.g., on
+    /// AC/battery switch or suspend/resume) and reconciles `TempProfile` state (issue #55).
+    pub fn on_power_state_changed(&self) -> Result<usize, ActionError> {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let revoked = self.lease_manager.revoke_power_state_bound();
+        let revoked_count = revoked.len();
+        if revoked
+            .iter()
+            .any(|h| h.resource == LeaseResource::TempProfile)
+        {
+            let _ = self.reconcile_temp_profile_commit(now_ns)?;
+        }
+        Ok(revoked_count)
+    }
+
+    pub(crate) fn reconcile_temp_profile_commit(
+        &self,
+        now_ns: u64,
+    ) -> Result<Option<String>, ActionError> {
+        let mut applied_profile: Option<String> = None;
+        let mut rollback_err: Option<ActionError> = None;
+        let (rev, _) = self.state_store.commit_transition(|st| {
+            match self.reconcile_temp_profile_in_tx(st, now_ns) {
+                Ok(changed) => applied_profile = changed,
+                Err(err) => {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                    rollback_err = Some(err);
+                }
+            }
+        });
+        if let Some(err) = rollback_err {
+            return Err(err);
+        }
+        if let Some(ref profile_id) = applied_profile {
+            self.publish_profile_applied(profile_id.clone(), rev);
+        }
+        Ok(applied_profile)
+    }
+
+    pub(crate) fn reconcile_temp_profile_in_tx(
+        &self,
+        st: &mut StateTransition<'_>,
+        now_ns: u64,
+    ) -> Result<Option<String>, ActionError> {
+        let next_lease = self
+            .lease_manager
+            .effective_lease(&LeaseResource::TempProfile, now_ns);
+        let target_profile =
+            effective_temp_or_base(next_lease.as_ref(), &st.desired.base_profile_id);
+        if st.desired.active_profile_id == target_profile {
+            return Ok(None);
+        }
+        if let Some(port) = self.hardware_port.as_ref() {
+            if next_lease.is_some() {
+                port.apply_temp_profile(&target_profile)?;
+            } else {
+                port.clear_temp_profile()?;
+            }
+        }
+        st.desired.active_profile_id = target_profile.clone();
+        st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+        *st.transition_status = TransitionStatus::Converged;
+        Ok(Some(target_profile))
+    }
+
+    fn publish_profile_applied(&self, profile_id: String, generation: u64) {
+        self.event_bus.emit_state(SystemEvent::ProfileApplied {
+            profile_id,
+            keyboard_profile_id: String::new(),
+            fan_profile_id: String::new(),
+            generation,
+        });
+        self.event_bus.notify_stream(generation);
+    }
+
+    /// Executes an authenticated `ActionEnvelope` through the 7-step ingress pipeline (`M16 §2.1`),
+    /// deriving the monotonic server-side deadline from the current clock and `request.deadline_ms`.
     pub fn execute(&self, env: ActionEnvelope) -> ExecuteActionResponseDto {
+        let admitted_at_ns = self.clock.awake_now().as_nanos();
+        self.execute_with_deadline(env, admitted_at_ns)
+    }
+
+    /// Executes an authenticated `ActionEnvelope` using an ingress admission timestamp
+    /// (`admitted_at_ns`) to enforce `request.deadline_ms` at admission and pre-start (`C06`, #56).
+    pub fn execute_with_deadline(
+        &self,
+        env: ActionEnvelope,
+        admitted_at_ns: u64,
+    ) -> ExecuteActionResponseDto {
+        let deadline_ns = Self::compute_deadline_ns(admitted_at_ns, env.request.deadline_ms);
+        self.execute_before(env, deadline_ns)
+    }
+
+    /// Executes an authenticated `ActionEnvelope` with an explicit monotonic server-side deadline
+    /// (`deadline_awake_ns`) propagated from the transport layer (`C06`, issue #56).
+    pub fn execute_before(
+        &self,
+        env: ActionEnvelope,
+        deadline_awake_ns: Option<u64>,
+    ) -> ExecuteActionResponseDto {
         let correlation_id = env.correlation_id;
-        let outcome = self.execute_inner(env);
+        let outcome = self.execute_inner(env, deadline_awake_ns);
         ExecuteActionResponseDto {
             contract_version: CONTRACT_VERSION,
             correlation_id,
@@ -335,7 +390,28 @@ impl ActionExecutor {
         }
     }
 
-    fn execute_inner(&self, mut env: ActionEnvelope) -> ActionOutcome {
+    fn check_deadline(
+        &self,
+        deadline_awake_ns: Option<u64>,
+        stage: &str,
+    ) -> Result<(), ActionError> {
+        if let Some(deadline_ns) = deadline_awake_ns {
+            let now_ns = self.clock.awake_now().as_nanos();
+            if now_ns >= deadline_ns {
+                return Err(ActionError::retryable(
+                    ActionErrorCode::DeadlineExceeded,
+                    format!("action deadline expired before {stage}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_inner(
+        &self,
+        mut env: ActionEnvelope,
+        deadline_awake_ns: Option<u64>,
+    ) -> ActionOutcome {
         // Step 1–3: Single-pass pre-auth structural/safety validation + privilege resolution.
         let required = match env.request.validate_pre_auth_and_privilege() {
             Ok(p) => p,
@@ -351,6 +427,11 @@ impl ActionExecutor {
                     env.auth.granted
                 ),
             ));
+        }
+
+        // Step 3a: Admission deadline gate (C06, issue #56) — zero side effects if already expired.
+        if let Err(err) = self.check_deadline(deadline_awake_ns, "admission") {
+            return ActionOutcome::Rejected(err);
         }
 
         // Step 4: ReadOnlyPreview check BEFORE idempotency replay so cached keys cannot bypass preview.
@@ -443,7 +524,12 @@ impl ActionExecutor {
             None
         };
 
-        // Step 5: Hardware/lifecycle/ownership gate (reject mutations when fenced, suspending, or EC poisoned).
+        // Step 4b: Pre-start deadline re-check (C06, issue #56) before any state/hardware effects.
+        if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
+            return ActionOutcome::Rejected(err);
+        }
+
+        // Step 5: Hardware/lifecycle/ownership/journal gate.
         let cur_snap = self.state_store.load();
         let ownership = self.arbiter.ownership();
         if matches!(
@@ -463,331 +549,14 @@ impl ActionExecutor {
                 "daemon is fenced, suspending/stopping, or EC domain is poisoned",
             ));
         }
+        if cur_snap.applied.durability_unknown && is_profile_mutation(&env.request.payload) {
+            return ActionOutcome::Rejected(journal_recovery_blocked_error());
+        }
         drop(cur_snap);
 
         // Step 6 & 7: Explicit dispatch for all 34 CoreCommand variants (zero wildcard no-ops!).
         let now_ns = self.clock.awake_now().as_nanos();
-        let expected_rev = env.request.expected_revision;
-        let outcome = match env.request.payload {
-            ActionPayload::Core(CoreCommand::SetSensorDataCollectionStatus { enabled }) => {
-                match self
-                    .state_store
-                    .try_commit_transition_result(expected_rev, |st| {
-                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
-                            return Err(hardware_unavailable_error());
-                        }
-                        st.desired.sensor_data_collection = enabled;
-                        Ok(())
-                    }) {
-                    Ok((rev, _, ())) => ActionOutcome::Applied {
-                        generation: rev,
-                        data: json!({ "sensor_data_collection": enabled }),
-                    },
-                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
-                    Err(Err(err)) => ActionOutcome::Rejected(err),
-                }
-            }
-            ActionPayload::Core(CoreCommand::SetModeButtonAction { action }) => {
-                match self
-                    .state_store
-                    .try_commit_transition_result(expected_rev, |st| {
-                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
-                            return Err(hardware_unavailable_error());
-                        }
-                        st.desired.mode_button_action = action.clone();
-                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                        Ok(())
-                    }) {
-                    Ok((rev, _, ())) => ActionOutcome::Applied {
-                        generation: rev,
-                        data: json!({ "mode_button_action": action }),
-                    },
-                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
-                    Err(Err(err)) => ActionOutcome::Rejected(err),
-                }
-            }
-            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent }) => {
-                let Some(port) = self.hardware_port.as_ref() else {
-                    return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
-                };
-                match self
-                    .state_store
-                    .try_commit_transition_result(expected_rev, |st| {
-                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
-                            return Err(hardware_unavailable_error());
-                        }
-                        port.set_display_brightness(percent)?;
-                        st.desired.display_brightness_overlay = Some(percent);
-                        st.desired.revisions.display_gen =
-                            st.desired.revisions.display_gen.saturating_add(1);
-                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                        st.observed.ec_live.display_brightness = Observation::write_through(
-                            percent,
-                            now_ns,
-                            "write_through",
-                            st.desired.revisions.display_gen,
-                        );
-                        Ok(())
-                    }) {
-                    Ok((rev, _, ())) => ActionOutcome::Applied {
-                        generation: rev,
-                        data: json!({ "percent": percent }),
-                    },
-                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
-                    Err(Err(err)) => ActionOutcome::Rejected(err),
-                }
-            }
-            ActionPayload::Core(CoreCommand::SetWebcam { enabled }) => {
-                let Some(port) = self.hardware_port.as_ref() else {
-                    return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
-                };
-                match self
-                    .state_store
-                    .try_commit_transition_result(expected_rev, |st| {
-                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
-                            return Err(hardware_unavailable_error());
-                        }
-                        port.set_webcam(enabled)?;
-                        st.desired.webcam_overlay = Some(enabled);
-                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                        st.observed.ec_live.webcam_enabled =
-                            Observation::write_through(enabled, now_ns, "write_through", 0);
-                        Ok(())
-                    }) {
-                    Ok((rev, _, ())) => ActionOutcome::Applied {
-                        generation: rev,
-                        data: json!({ "webcam_enabled": enabled }),
-                    },
-                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
-                    Err(Err(err)) => ActionOutcome::Rejected(err),
-                }
-            }
-            ActionPayload::Core(CoreCommand::SetFnLockStatus { enabled }) => {
-                let Some(port) = self.hardware_port.as_ref() else {
-                    return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
-                };
-                match self
-                    .state_store
-                    .try_commit_transition_result(expected_rev, |st| {
-                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
-                            return Err(hardware_unavailable_error());
-                        }
-                        port.set_fn_lock_status(enabled)?;
-                        st.desired.fn_lock_overlay = Some(enabled);
-                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                        st.observed.ec_live.fn_lock_enabled =
-                            Observation::write_through(enabled, now_ns, "write_through", 0);
-                        Ok(())
-                    }) {
-                    Ok((rev, _, ())) => ActionOutcome::Applied {
-                        generation: rev,
-                        data: json!({ "fn_lock_enabled": enabled }),
-                    },
-                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
-                    Err(Err(err)) => ActionOutcome::Rejected(err),
-                }
-            }
-            ActionPayload::Core(CoreCommand::SetTempProfile { profile_id }) => {
-                let scope = env
-                    .request
-                    .lease
-                    .as_ref()
-                    .map_or(LeaseScope::ExplicitOrProfileBound, |l| l.scope);
-                let ttl_ms = env.request.lease.as_ref().and_then(|l| l.ttl_ms);
-                let is_hw_key = matches!(env.origin, ActionOrigin::HardwareKey { .. });
-                let priority =
-                    LeaseManager::resolve_server_priority(env.auth.trust_zone, is_hw_key);
-                let lease_req = LeaseRequest {
-                    resource: LeaseResource::TempProfile,
-                    scope,
-                    priority,
-                    principal: env.auth.principal,
-                    session: env.session,
-                    ttl_ms,
-                    revoke_on_power_state_change: true,
-                    is_active_console: false,
-                    payload: json!({ "profile_id": profile_id }),
-                };
-                match self
-                    .state_store
-                    .try_commit_transition_result(expected_rev, |st| {
-                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
-                            return Err(hardware_unavailable_error());
-                        }
-                        if let Some(port) = self.hardware_port.as_ref() {
-                            port.apply_temp_profile(&profile_id)?;
-                        }
-                        let handle = self
-                            .lease_manager
-                            .acquire(lease_req, now_ns)
-                            .map_err(map_lease_error)?;
-                        st.desired.active_profile_id = profile_id.clone();
-                        st.desired.revisions.profile_gen =
-                            st.desired.revisions.profile_gen.saturating_add(1);
-                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                        *st.transition_status = TransitionStatus::Converged;
-                        Ok(handle.lease_id)
-                    }) {
-                    Ok((rev, _, lease_id)) => {
-                        self.event_bus.emit_state(SystemEvent::ProfileApplied {
-                            profile_id,
-                            keyboard_profile_id: String::new(),
-                            fan_profile_id: String::new(),
-                            generation: rev,
-                        });
-                        ActionOutcome::Applied {
-                            generation: rev,
-                            data: json!({ "lease_id": lease_id }),
-                        }
-                    }
-                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
-                    Err(Err(err)) => ActionOutcome::Rejected(err),
-                }
-            }
-            ActionPayload::Core(CoreCommand::ClearTempProfile) => {
-                match self
-                    .state_store
-                    .try_commit_transition_result(expected_rev, |st| {
-                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
-                            return Err(hardware_unavailable_error());
-                        }
-                        if let Some(port) = self.hardware_port.as_ref() {
-                            port.clear_temp_profile()?;
-                        }
-                        let revoked = self
-                            .lease_manager
-                            .revoke_profile_bound(&LeaseResource::TempProfile);
-                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                        Ok(revoked.len())
-                    }) {
-                    Ok((rev, _, revoked_count)) => ActionOutcome::Applied {
-                        generation: rev,
-                        data: json!({ "revoked_count": revoked_count }),
-                    },
-                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
-                    Err(Err(err)) => ActionOutcome::Rejected(err),
-                }
-            }
-            ActionPayload::Core(CoreCommand::AcquireLease {
-                resource,
-                scope,
-                ttl_ms,
-                payload,
-            }) => {
-                let pub_rev = self.state_store.load().published_revision;
-                if let Some(exp) = expected_rev {
-                    if pub_rev != exp {
-                        return stale_rev_outcome(exp, pub_rev);
-                    }
-                }
-                let is_hw_key = matches!(env.origin, ActionOrigin::HardwareKey { .. });
-                let priority =
-                    LeaseManager::resolve_server_priority(env.auth.trust_zone, is_hw_key);
-                let lease_req = LeaseRequest {
-                    resource,
-                    scope,
-                    priority,
-                    principal: env.auth.principal,
-                    session: env.session,
-                    ttl_ms,
-                    revoke_on_power_state_change: false,
-                    is_active_console: false,
-                    payload,
-                };
-                match self.lease_manager.acquire(lease_req, now_ns) {
-                    Ok(handle) => ActionOutcome::Applied {
-                        generation: pub_rev,
-                        data: json!({ "lease_id": handle.lease_id }),
-                    },
-                    Err(e) => ActionOutcome::Rejected(map_lease_error(e)),
-                }
-            }
-            ActionPayload::Core(CoreCommand::ReleaseLease { lease_id }) => {
-                let pub_rev = self.state_store.load().published_revision;
-                if let Some(exp) = expected_rev {
-                    if pub_rev != exp {
-                        return stale_rev_outcome(exp, pub_rev);
-                    }
-                }
-                match self
-                    .lease_manager
-                    .release_authorized(lease_id, &env.auth, now_ns)
-                {
-                    Ok(handle) => ActionOutcome::Applied {
-                        generation: pub_rev,
-                        data: json!({ "released_lease_id": handle.lease_id }),
-                    },
-                    Err(e) => ActionOutcome::Rejected(map_lease_error(e)),
-                }
-            }
-            ActionPayload::Core(CoreCommand::ManagePluginReserved { .. }) => {
-                ActionOutcome::Rejected(ActionError::non_retryable(
-                    ActionErrorCode::UnsupportedInVersion,
-                    "ManagePlugins is reserved in v1.1/v1.2",
-                ))
-            }
-            // Hardware/HAL/config domain commands route through ActionHardwarePort (issues #34/#35).
-            ActionPayload::Core(
-                cmd @ (CoreCommand::SetActiveProfile { .. }
-                | CoreCommand::ApplyProfile { .. }
-                | CoreCommand::AddCustomProfile { .. }
-                | CoreCommand::SaveCustomProfile { .. }
-                | CoreCommand::UpdateCustomProfile { .. }
-                | CoreCommand::DeleteCustomProfile { .. }
-                | CoreCommand::SetManualPowerMode { .. }
-                | CoreCommand::SetStateMap { .. }
-                | CoreCommand::SetBatchStateMap { .. }
-                | CoreCommand::ApplyFanProfiles { .. }
-                | CoreCommand::RevertFanProfiles
-                | CoreCommand::SetNvidiaPowerOffset { .. }
-                | CoreCommand::SetMuxBootMode { .. }
-                | CoreCommand::SetChargeThresholds { .. }
-                | CoreCommand::SetChargeProfile { .. }
-                | CoreCommand::SetPowerDeviceSettings { .. }
-                | CoreCommand::SetKeyboardBacklightStates { .. }
-                | CoreCommand::SetLightbarSettings { .. }
-                | CoreCommand::SetWaterCoolerFanSpeed { .. }
-                | CoreCommand::SetWaterCoolerPumpVoltage { .. }
-                | CoreCommand::SetWaterCoolerAutoControl { .. }
-                | CoreCommand::EnableWaterCooler { .. }
-                | CoreCommand::RegisterPowerRequest { .. }
-                | CoreCommand::UnregisterPowerRequest { .. }),
-            ) => {
-                let Some(port) = self.hardware_port.as_ref() else {
-                    return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
-                };
-                let snap = self.state_store.load();
-                let pub_rev = snap.published_revision;
-                if let Some(exp) = expected_rev {
-                    if pub_rev != exp {
-                        return stale_rev_outcome(exp, pub_rev);
-                    }
-                }
-                if is_state_blocked(snap.observed.lifecycle, snap.observed.ownership) {
-                    return ActionOutcome::Rejected(hardware_unavailable_error());
-                }
-                drop(snap);
-                match port.execute_domain_command(
-                    &cmd,
-                    &env.auth,
-                    env.session.as_ref(),
-                    env.request.lease.as_ref(),
-                    now_ns,
-                ) {
-                    Ok(data) => ActionOutcome::Applied {
-                        generation: self.state_store.load().published_revision,
-                        data,
-                    },
-                    Err(err) => ActionOutcome::Rejected(err),
-                }
-            }
-        };
+        let outcome = self.dispatch_command(env, now_ns);
 
         // Commit terminal Applied outcomes (otherwise IdemGuard aborts InFlight on drop).
         if let Some(mut guard) = idem_guard {
@@ -808,52 +577,5 @@ impl ActionExecutor {
         }
 
         outcome
-    }
-}
-
-fn is_state_blocked(lifecycle: LifecycleState, ownership: OwnershipState) -> bool {
-    matches!(
-        lifecycle,
-        LifecycleState::Suspending
-            | LifecycleState::Suspended
-            | LifecycleState::Resuming
-            | LifecycleState::ShuttingDown
-            | LifecycleState::Stopped
-    ) || matches!(
-        ownership,
-        OwnershipState::Fenced(_) | OwnershipState::Revoking(_)
-    )
-}
-
-fn unbound_hw_error(action_id: &str) -> ActionError {
-    ActionError::non_retryable(
-        ActionErrorCode::CapabilityUnavailable,
-        format!("action '{action_id}' requires hardware controller binding in facade"),
-    )
-}
-
-fn hardware_unavailable_error() -> ActionError {
-    ActionError::retryable(
-        ActionErrorCode::HardwareUnavailable,
-        "daemon is fenced, suspending/stopping, or EC domain is poisoned",
-    )
-}
-
-fn stale_rev_outcome(expected: u64, actual: u64) -> ActionOutcome {
-    ActionOutcome::Rejected(ActionError::retryable(
-        ActionErrorCode::StaleRevision,
-        format!("stale revision: expected {expected}, actual {actual}"),
-    ))
-}
-
-fn map_lease_error(err: LeaseError) -> ActionError {
-    match err {
-        LeaseError::GlobalQuotaExceeded { .. } | LeaseError::PrincipalQuotaExceeded { .. } => {
-            ActionError::retryable(ActionErrorCode::LeaseLimitExceeded, err.to_string())
-        }
-        LeaseError::NotOwner { .. } | LeaseError::SessionPrincipalMismatch { .. } => {
-            ActionError::non_retryable(ActionErrorCode::AuthDenied, err.to_string())
-        }
-        other => ActionError::non_retryable(ActionErrorCode::ValidationError, other.to_string()),
     }
 }

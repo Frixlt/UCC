@@ -529,6 +529,41 @@ impl LightbarSettings {
         }
         out
     }
+
+    /// Applies a front-lightbar-scoped JSON update while preserving any concurrent `lid_logo`
+    /// changes on `self` (issue #58).
+    pub fn merge_front_from_json(&mut self, val: &Value) -> Result<(), LightingError> {
+        let parsed = Self::normalize_json(val)?;
+        self.managed = parsed.managed;
+        self.silent_mode = parsed.silent_mode;
+        self.welcome_anim = parsed.welcome_anim;
+        self.ac = parsed.ac;
+        self.type_c = parsed.type_c;
+        self.bat = parsed.bat;
+        Ok(())
+    }
+
+    /// Applies a lid-logo-scoped JSON update (accepting either `{ "lid_logo": ... }` or a bare
+    /// lid-logo object) while preserving all front-lightbar fields on `self` (issue #58).
+    pub fn merge_lid_logo_from_json(&mut self, val: &Value) -> Result<(), LightingError> {
+        let obj = val.as_object().ok_or_else(|| {
+            LightingError::InvalidConfig("lid_logo scoped update must be a JSON object".into())
+        })?;
+        if let Some(logo_val) = obj.get("lid_logo") {
+            if logo_val.is_null() {
+                self.lid_logo = None;
+                return Ok(());
+            }
+            let wrapper = serde_json::json!({ "lid_logo": logo_val });
+            let parsed = Self::normalize_json(&wrapper)?;
+            self.lid_logo = parsed.lid_logo;
+            return Ok(());
+        }
+        let wrapper = serde_json::json!({ "lid_logo": val });
+        let parsed = Self::normalize_json(&wrapper)?;
+        self.lid_logo = parsed.lid_logo;
+        Ok(())
+    }
 }
 
 /// Front lightbar controller supporting animations, `Flash (stays off)`, `Auto` majority color,
@@ -1542,6 +1577,54 @@ mod tests {
             *transport.lid_logo_writes.lock().unwrap(),
             vec![(false, RgbColor::BLACK, 0)]
         );
+    }
+
+    #[test]
+    fn issue_58_scoped_merge_preserves_concurrent_front_and_lid_logo_edits() {
+        let mut store = LightbarSettings::default();
+        let initial_snapshot = store.to_json();
+
+        // Client A edits only the front lightbar from the initial snapshot.
+        let mut client_a = initial_snapshot.clone();
+        client_a["managed"] = serde_json::json!(true);
+        client_a["silent_mode"] = serde_json::json!(true);
+        client_a["power_settings"]["ac"]["brightness_val"] = serde_json::json!(180);
+
+        // Client B concurrently edits only lid_logo from the SAME initial snapshot.
+        let mut client_b = initial_snapshot;
+        client_b["lid_logo"] = serde_json::json!({
+            "enabled": true,
+            "brightness": 210,
+            "color": [0, 128, 255],
+            "notify_enabled": true
+        });
+
+        store
+            .merge_front_from_json(&client_a)
+            .expect("front merge succeeds");
+        store
+            .merge_lid_logo_from_json(&client_b)
+            .expect("lid_logo merge succeeds");
+
+        // Both concurrent edits must survive without overwriting each other.
+        assert!(store.managed);
+        assert!(store.silent_mode);
+        assert_eq!(store.ac.brightness_val, 180);
+        let logo = store.lid_logo.expect("lid_logo must survive front save");
+        assert!(logo.enabled);
+        assert_eq!(logo.brightness, 210);
+        assert_eq!(logo.color, RgbColor::new(0, 128, 255));
+        assert!(logo.notify_enabled);
+
+        // Reverse order (lid_logo saved first, then front saved from stale snapshot) also preserves both.
+        let mut store2 = LightbarSettings::default();
+        store2
+            .merge_lid_logo_from_json(&client_b)
+            .expect("lid_logo merge first");
+        store2
+            .merge_front_from_json(&client_a)
+            .expect("front merge second");
+        assert_eq!(store2, store);
     }
 
     #[test]

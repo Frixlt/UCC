@@ -1070,6 +1070,7 @@ pub enum ActionErrorCode {
     CapabilityUnavailable,
     SafetyRejected,
     HardwareUnavailable,
+    DeadlineExceeded,
 }
 
 /// Structured action error payload.

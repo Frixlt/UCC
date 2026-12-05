@@ -267,6 +267,7 @@ pub struct DomainRevisions {
 #[serde(default)]
 pub struct DesiredState {
     pub active_profile_id: String,
+    pub base_profile_id: String,
     pub active_keyboard_profile_id: String,
     pub active_fan_profile_id: String,
     pub manual_power_mode: Option<String>,
