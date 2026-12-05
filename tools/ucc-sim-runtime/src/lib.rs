@@ -22,6 +22,7 @@ pub mod fault;
 pub mod m16_integration;
 pub mod math;
 pub mod mode_b;
+pub mod mode_b_ipc;
 pub mod plant;
 pub mod ports;
 pub mod runtime;
@@ -42,14 +43,22 @@ pub use diff_runner::{
 };
 pub use fault::{FaultEngine, FaultKind, FaultPoint, FaultRule, FaultState, FiredFault};
 pub use m16_integration::{
-    normalize_m16_outcome, run_baseline_vs_m16_differential, run_mode_b_m16_concurrent,
-    M16StandHarness,
+    default_differential_allowlist, default_differential_scenarios, normalize_m16_outcome,
+    run_baseline_vs_m16_differential, run_mode_b_m16_concurrent,
+    run_pinned_baseline_vs_m16_differential, run_verified_differential, DiffScenarioAction,
+    DiffScenarioSpec, DifferentialProvenance, M16StandHarness, ObservedHardwareEffect,
+    PinnedBaselineConfig, VerifiedDifferentialRun,
 };
 pub use math::{
     canonicalize_f64, det_exp, det_ln, det_pow, digest_to_hex, sha256, sha256_hex, DetRng,
     Sha256Hasher,
 };
 pub use mode_b::{run_mode_b_concurrent, ModeBConfig, ModeBReport};
+#[cfg(unix)]
+pub use mode_b_ipc::{
+    run_mode_b_ipc_worker_from_env, run_mode_b_multiprocess_ipc, IpcInterleavingEvent,
+    IpcInterleavingEventKind, ModeBProcessConfig, ModeBProcessReport, WorkerBehaviorMode,
+};
 pub use plant::{
     ActuatorChange, AdversarialPlantEnvelope, AdversarialProfile, PlantStepOutput,
     ThermalMarginReport, ThermalNode, ThermalPlantParams, TimestampedActuatorEvent,

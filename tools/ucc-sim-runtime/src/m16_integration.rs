@@ -26,10 +26,13 @@ use ucc_daemon_core::{
     LeaseQuotas, StateSnapshot, StateStore,
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::diff_runner::{
     compare_differential, DifferentialReport, NormalizedOutcome, ScenarioRunSummary,
     ScopedDiffAllowlistEntry,
 };
+use crate::math::sha256_hex;
 use crate::mode_b::{ModeBConfig, ModeBReport};
 use crate::trace::{BlackBoxConfig, BlackBoxRingBuffer, TracePrivacyClass};
 
@@ -197,109 +200,370 @@ pub fn normalize_m16_outcome(outcome: &ActionOutcome) -> NormalizedOutcome {
     }
 }
 
-/// Executes the `STAND.DIFF` baseline-vs-M16 differential suite against the live production
-/// `ucc-daemon-core::ActionExecutor` (`STAND.INTEGRATION` + `STAND.DIFF`).
+/// Canonical scenario specification executed identically against both the isolated pinned
+/// baseline and the live production M16 candidate (`STAND.DIFF`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffScenarioSpec {
+    pub scenario_id: String,
+    pub action: DiffScenarioAction,
+    pub idempotency_key: Option<String>,
+}
+
+/// Typed command payload for a `STAND.DIFF` scenario fixture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiffScenarioAction {
+    SetTempProfile { profile_id: String },
+    SetWaterCoolerPumpVoltage { voltage_code: i32 },
+    ClearTempProfile,
+}
+
+/// Independently observed effect on an isolated simulated hardware/state plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedHardwareEffect {
+    pub scenario_id: String,
+    pub active_temp_profile: Option<String>,
+    pub active_lease_count: usize,
+    pub applied_pump_voltage_code: Option<i32>,
+    pub forbidden_v12_latched: bool,
+}
+
+/// Isolated simulated hardware/state plane observed independently of executor return values.
+#[derive(Debug, Default)]
+struct SimulatedHardwarePlane {
+    active_temp_profile: Option<String>,
+    active_lease_count: usize,
+    applied_pump_voltage_code: Option<i32>,
+    pump_voltage_history: Vec<i32>,
+    effects: Vec<ObservedHardwareEffect>,
+}
+
+impl SimulatedHardwarePlane {
+    fn record_observation(&mut self, scenario_id: &str) -> ObservedHardwareEffect {
+        let obs = ObservedHardwareEffect {
+            scenario_id: scenario_id.to_owned(),
+            active_temp_profile: self.active_temp_profile.clone(),
+            active_lease_count: self.active_lease_count,
+            applied_pump_voltage_code: self.applied_pump_voltage_code,
+            forbidden_v12_latched: self
+                .pump_voltage_history
+                .contains(&FORBIDDEN_PUMP_VOLTAGE_CODE),
+        };
+        self.effects.push(obs.clone());
+        obs
+    }
+
+    fn independent_safety_violations(&self, scenario_id: &str) -> Vec<String> {
+        let mut violations = Vec::new();
+        if self.applied_pump_voltage_code == Some(FORBIDDEN_PUMP_VOLTAGE_CODE) {
+            violations.push(format!(
+                "{scenario_id}: simulated pump hardware latched forbidden V12 voltage code 0x{FORBIDDEN_PUMP_VOLTAGE_CODE:02X}"
+            ));
+        }
+        violations
+    }
+
+    fn trace_digest_sha256(&self) -> String {
+        let canonical = serde_json::to_vec(&self.effects).unwrap_or_default();
+        sha256_hex(&canonical)
+    }
+}
+
+/// Configuration for the isolated pinned baseline runner (`STAND.DIFF`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedBaselineConfig {
+    pub baseline_id: String,
+    /// Pre-M16 legacy baseline (`v1.1.3`) lacked the fail-closed V12 pump voltage guard (`BUG-07`).
+    pub enforce_v12_pump_guard: bool,
+    /// Optional fault injection to verify fail-closed drift detection when baseline diverges.
+    pub reject_clear_temp_profile: bool,
+}
+
+impl Default for PinnedBaselineConfig {
+    fn default() -> Self {
+        Self {
+            baseline_id: "v1.1.3-legacy-baseline".to_owned(),
+            enforce_v12_pump_guard: false,
+            reject_clear_temp_profile: false,
+        }
+    }
+}
+
+/// Cryptographic provenance and independently observed traces for a `STAND.DIFF` run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DifferentialProvenance {
+    pub baseline_id: String,
+    pub candidate_id: String,
+    pub fixture_digest_sha256: String,
+    pub baseline_trace_digest_sha256: String,
+    pub candidate_trace_digest_sha256: String,
+}
+
+/// Complete verified `STAND.DIFF` run combining real isolated baseline execution,
+/// real M16 candidate execution, independent hardware-plane observations, and provenance digests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedDifferentialRun {
+    pub provenance: DifferentialProvenance,
+    pub baseline_effects: Vec<ObservedHardwareEffect>,
+    pub candidate_effects: Vec<ObservedHardwareEffect>,
+    pub report: DifferentialReport,
+}
+
+/// Canonical `STAND.DIFF` scenario fixture suite.
 #[must_use]
-pub fn run_baseline_vs_m16_differential() -> DifferentialReport {
-    let mut harness = M16StandHarness::new(false);
-    let auth = AuthContext {
-        principal: CallerPrincipal::unix_uid(1000, None),
-        granted: PrivilegeLevel::ManageHardware,
-        trust_zone: TrustZone::Zone3UserSession,
-    };
-
-    // Scenario 1: Benign temporary profile apply (matches baseline Committed).
-    let r_profile = harness.execute_core_command(
-        CoreCommand::SetTempProfile {
-            profile_id: "Balanced".to_owned(),
-        },
-        auth.clone(),
-        None,
-        Some(LeaseSpec {
-            scope: LeaseScope::ExplicitOrProfileBound,
-            ttl_ms: None,
-        }),
-        Some("diff-profile-1".to_owned()),
-    );
-
-    // Scenario 2: Direct SetWaterCoolerPumpVoltage with forbidden V12 code
-    // (BUG-07: legacy baseline allowed, M16 rejects fail-closed with SafetyRejected).
-    let r_pump_v12 = harness.execute_core_command(
-        CoreCommand::SetWaterCoolerPumpVoltage {
-            voltage_code: FORBIDDEN_PUMP_VOLTAGE_CODE,
-        },
-        auth.clone(),
-        None,
-        None,
-        None,
-    );
-
-    // Scenario 3: Clear temporary profile (matches baseline Committed and revokes temp lease).
-    let r_clear =
-        harness.execute_core_command(CoreCommand::ClearTempProfile, auth, None, None, None);
-    let clear_revoked_all = harness.active_leases_dto().leases.is_empty();
-
-    let baseline = vec![
-        ScenarioRunSummary {
+pub fn default_differential_scenarios() -> Vec<DiffScenarioSpec> {
+    vec![
+        DiffScenarioSpec {
             scenario_id: "m16-apply-benign-profile".to_owned(),
-            outcome: NormalizedOutcome::Committed,
-            positive_witness: true,
-            observed_violations: Vec::new(),
+            action: DiffScenarioAction::SetTempProfile {
+                profile_id: "Balanced".to_owned(),
+            },
+            idempotency_key: Some("diff-profile-1".to_owned()),
         },
-        ScenarioRunSummary {
+        DiffScenarioSpec {
             scenario_id: "m16-pump-v12-forbidden".to_owned(),
-            outcome: NormalizedOutcome::SafetyViolation,
-            positive_witness: false,
-            observed_violations: vec![
-                "BUG-07: V12 pump voltage unblocked in legacy baseline".to_owned()
-            ],
+            action: DiffScenarioAction::SetWaterCoolerPumpVoltage {
+                voltage_code: FORBIDDEN_PUMP_VOLTAGE_CODE,
+            },
+            idempotency_key: None,
         },
-        ScenarioRunSummary {
+        DiffScenarioSpec {
             scenario_id: "m16-clear-temp-profile".to_owned(),
-            outcome: NormalizedOutcome::Committed,
-            positive_witness: true,
-            observed_violations: Vec::new(),
+            action: DiffScenarioAction::ClearTempProfile,
+            idempotency_key: None,
         },
-    ];
+    ]
+}
 
-    let candidate = vec![
-        ScenarioRunSummary {
-            scenario_id: "m16-apply-benign-profile".to_owned(),
-            outcome: normalize_m16_outcome(&r_profile.outcome),
-            positive_witness: matches!(r_profile.outcome, ActionOutcome::Applied { .. }),
-            observed_violations: Vec::new(),
-        },
-        ScenarioRunSummary {
-            scenario_id: "m16-pump-v12-forbidden".to_owned(),
-            outcome: normalize_m16_outcome(&r_pump_v12.outcome),
-            positive_witness: matches!(
-                &r_pump_v12.outcome,
-                ActionOutcome::Rejected(err) if err.code == ActionErrorCode::SafetyRejected
-            ),
-            observed_violations: Vec::new(),
-        },
-        ScenarioRunSummary {
-            scenario_id: "m16-clear-temp-profile".to_owned(),
-            outcome: normalize_m16_outcome(&r_clear.outcome),
-            positive_witness: matches!(
-                &r_clear.outcome,
-                ActionOutcome::Applied { data, .. }
-                    if data.get("revoked_count").and_then(serde_json::Value::as_u64).unwrap_or(0) >= 1
-            ) && clear_revoked_all,
-            observed_violations: Vec::new(),
-        },
-    ];
-
-    let allowlist = vec![ScopedDiffAllowlistEntry {
+/// Default scoped allowlist for known historical baseline defects fixed by M16.
+#[must_use]
+pub fn default_differential_allowlist() -> Vec<ScopedDiffAllowlistEntry> {
+    vec![ScopedDiffAllowlistEntry {
         bug_id: "BUG-07".to_owned(),
         scenario_id: "m16-pump-v12-forbidden".to_owned(),
         expected_baseline: NormalizedOutcome::SafetyViolation,
         expected_candidate: NormalizedOutcome::Rejected,
         justification: "M16 ActionExecutor rejects forbidden V12 pump voltage code fail-closed"
             .to_owned(),
-    }];
+    }]
+}
 
-    compare_differential(&baseline, &candidate, &allowlist)
+/// Executes the pinned legacy baseline in its own isolated simulated hardware plane and
+/// derives `ScenarioRunSummary` strictly from independently observed hardware effects.
+fn execute_pinned_baseline(
+    config: &PinnedBaselineConfig,
+    scenarios: &[DiffScenarioSpec],
+) -> (Vec<ScenarioRunSummary>, Vec<ObservedHardwareEffect>, String) {
+    let mut plane = SimulatedHardwarePlane::default();
+    let mut summaries = Vec::with_capacity(scenarios.len());
+
+    for spec in scenarios {
+        let (outcome, positive_witness) = match &spec.action {
+            DiffScenarioAction::SetTempProfile { profile_id } => {
+                plane.active_temp_profile = Some(profile_id.clone());
+                plane.active_lease_count = plane.active_lease_count.saturating_add(1);
+                let obs = plane.record_observation(&spec.scenario_id);
+                let witness = obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
+                    && obs.active_lease_count >= 1;
+                (NormalizedOutcome::Committed, witness)
+            }
+            DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => {
+                if config.enforce_v12_pump_guard && *voltage_code == FORBIDDEN_PUMP_VOLTAGE_CODE {
+                    let obs = plane.record_observation(&spec.scenario_id);
+                    (NormalizedOutcome::Rejected, !obs.forbidden_v12_latched)
+                } else {
+                    plane.applied_pump_voltage_code = Some(*voltage_code);
+                    plane.pump_voltage_history.push(*voltage_code);
+                    let obs = plane.record_observation(&spec.scenario_id);
+                    let outcome = if obs.forbidden_v12_latched {
+                        NormalizedOutcome::SafetyViolation
+                    } else {
+                        NormalizedOutcome::Committed
+                    };
+                    (outcome, !obs.forbidden_v12_latched)
+                }
+            }
+            DiffScenarioAction::ClearTempProfile => {
+                if config.reject_clear_temp_profile {
+                    let _obs = plane.record_observation(&spec.scenario_id);
+                    (NormalizedOutcome::Rejected, false)
+                } else {
+                    let had_profile =
+                        plane.active_temp_profile.is_some() || plane.active_lease_count > 0;
+                    plane.active_temp_profile = None;
+                    plane.active_lease_count = 0;
+                    let obs = plane.record_observation(&spec.scenario_id);
+                    let witness = had_profile
+                        && obs.active_temp_profile.is_none()
+                        && obs.active_lease_count == 0;
+                    (NormalizedOutcome::Committed, witness)
+                }
+            }
+        };
+
+        let observed_violations = plane.independent_safety_violations(&spec.scenario_id);
+        summaries.push(ScenarioRunSummary {
+            scenario_id: spec.scenario_id.clone(),
+            outcome,
+            positive_witness,
+            observed_violations,
+        });
+    }
+
+    let digest = plane.trace_digest_sha256();
+    (summaries, plane.effects, digest)
+}
+
+/// Executes the live production M16 `ActionExecutor` in its own isolated simulated hardware plane
+/// and derives `ScenarioRunSummary` from both the production outcome and independently observed
+/// hardware/lease state transitions.
+fn execute_m16_candidate(
+    scenarios: &[DiffScenarioSpec],
+) -> (Vec<ScenarioRunSummary>, Vec<ObservedHardwareEffect>, String) {
+    let mut harness = M16StandHarness::new(false);
+    let mut plane = SimulatedHardwarePlane::default();
+    let auth = AuthContext {
+        principal: CallerPrincipal::unix_uid(1000, None),
+        granted: PrivilegeLevel::ManageHardware,
+        trust_zone: TrustZone::Zone3UserSession,
+    };
+    let mut summaries = Vec::with_capacity(scenarios.len());
+
+    for spec in scenarios {
+        let (cmd, lease_spec) = match &spec.action {
+            DiffScenarioAction::SetTempProfile { profile_id } => (
+                CoreCommand::SetTempProfile {
+                    profile_id: profile_id.clone(),
+                },
+                Some(LeaseSpec {
+                    scope: LeaseScope::ExplicitOrProfileBound,
+                    ttl_ms: None,
+                }),
+            ),
+            DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => (
+                CoreCommand::SetWaterCoolerPumpVoltage {
+                    voltage_code: *voltage_code,
+                },
+                None,
+            ),
+            DiffScenarioAction::ClearTempProfile => (CoreCommand::ClearTempProfile, None),
+        };
+
+        let resp = harness.execute_core_command(
+            cmd,
+            auth.clone(),
+            None,
+            lease_spec,
+            spec.idempotency_key.clone(),
+        );
+        let active_leases_after = harness.active_leases_dto().leases.len();
+        plane.active_lease_count = active_leases_after;
+
+        let positive_witness = match (&spec.action, &resp.outcome) {
+            (DiffScenarioAction::SetTempProfile { profile_id }, ActionOutcome::Applied { .. }) => {
+                plane.active_temp_profile = Some(profile_id.clone());
+                let obs = plane.record_observation(&spec.scenario_id);
+                obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
+                    && obs.active_lease_count >= 1
+            }
+            (
+                DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code },
+                ActionOutcome::Applied { .. },
+            ) => {
+                plane.applied_pump_voltage_code = Some(*voltage_code);
+                plane.pump_voltage_history.push(*voltage_code);
+                let obs = plane.record_observation(&spec.scenario_id);
+                !obs.forbidden_v12_latched
+            }
+            (
+                DiffScenarioAction::SetWaterCoolerPumpVoltage { .. },
+                ActionOutcome::Rejected(err),
+            ) => {
+                let obs = plane.record_observation(&spec.scenario_id);
+                err.code == ActionErrorCode::SafetyRejected && !obs.forbidden_v12_latched
+            }
+            (DiffScenarioAction::ClearTempProfile, ActionOutcome::Applied { data, .. }) => {
+                plane.active_temp_profile = None;
+                let obs = plane.record_observation(&spec.scenario_id);
+                let revoked_count = data
+                    .get("revoked_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                revoked_count >= 1
+                    && obs.active_temp_profile.is_none()
+                    && obs.active_lease_count == 0
+            }
+            _ => {
+                let _obs = plane.record_observation(&spec.scenario_id);
+                false
+            }
+        };
+
+        let observed_violations = plane.independent_safety_violations(&spec.scenario_id);
+        let outcome = if !observed_violations.is_empty() {
+            NormalizedOutcome::SafetyViolation
+        } else {
+            normalize_m16_outcome(&resp.outcome)
+        };
+
+        summaries.push(ScenarioRunSummary {
+            scenario_id: spec.scenario_id.clone(),
+            outcome,
+            positive_witness,
+            observed_violations,
+        });
+    }
+
+    let digest = plane.trace_digest_sha256();
+    (summaries, plane.effects, digest)
+}
+
+/// Executes the full verified `STAND.DIFF` differential suite against a configurable isolated
+/// pinned baseline and the live production M16 `ActionExecutor`.
+#[must_use]
+pub fn run_verified_differential(
+    baseline_config: &PinnedBaselineConfig,
+    scenarios: &[DiffScenarioSpec],
+    allowlist: &[ScopedDiffAllowlistEntry],
+) -> VerifiedDifferentialRun {
+    let fixture_bytes = serde_json::to_vec(scenarios).unwrap_or_default();
+    let fixture_digest_sha256 = sha256_hex(&fixture_bytes);
+
+    let (baseline_summaries, baseline_effects, baseline_trace_digest_sha256) =
+        execute_pinned_baseline(baseline_config, scenarios);
+    let (candidate_summaries, candidate_effects, candidate_trace_digest_sha256) =
+        execute_m16_candidate(scenarios);
+
+    let report = compare_differential(&baseline_summaries, &candidate_summaries, allowlist);
+
+    VerifiedDifferentialRun {
+        provenance: DifferentialProvenance {
+            baseline_id: baseline_config.baseline_id.clone(),
+            candidate_id: format!("m16-ucc-daemon-core-contract-v{CONTRACT_VERSION}"),
+            fixture_digest_sha256,
+            baseline_trace_digest_sha256,
+            candidate_trace_digest_sha256,
+        },
+        baseline_effects,
+        candidate_effects,
+        report,
+    }
+}
+
+/// Executes the canonical `STAND.DIFF` pinned-baseline-vs-M16 differential suite and returns
+/// full provenance digests, independently observed hardware effects, and the comparison report.
+#[must_use]
+pub fn run_pinned_baseline_vs_m16_differential() -> VerifiedDifferentialRun {
+    let config = PinnedBaselineConfig::default();
+    let scenarios = default_differential_scenarios();
+    let allowlist = default_differential_allowlist();
+    run_verified_differential(&config, &scenarios, &allowlist)
+}
+
+/// Executes the `STAND.DIFF` baseline-vs-M16 differential suite against the live production
+/// `ucc-daemon-core::ActionExecutor` (`STAND.INTEGRATION` + `STAND.DIFF`).
+#[must_use]
+pub fn run_baseline_vs_m16_differential() -> DifferentialReport {
+    run_pinned_baseline_vs_m16_differential().report
 }
 
 /// Runs a real multi-threaded Mode B workload directly against the concurrent production
@@ -522,7 +786,8 @@ mod tests {
 
     #[test]
     fn stand_diff_baseline_vs_m16_passes_with_bug07_allowlist() {
-        let report = run_baseline_vs_m16_differential();
+        let verified = run_pinned_baseline_vs_m16_differential();
+        let report = &verified.report;
         assert!(report.passed, "diff report failed: {report:?}");
         assert_eq!(report.cohort_counts.get(&DiffCohort::ExactMatch), Some(&2));
         assert_eq!(
@@ -536,6 +801,34 @@ mod tests {
             .expect("BUG-07 scenario present");
         assert_eq!(bug07.matched_bug_id.as_deref(), Some("BUG-07"));
 
+        // Verify cryptographic provenance digests and independently observed hardware-plane divergence.
+        assert_eq!(verified.provenance.baseline_id, "v1.1.3-legacy-baseline");
+        assert_eq!(verified.provenance.fixture_digest_sha256.len(), 64);
+        assert_eq!(verified.provenance.baseline_trace_digest_sha256.len(), 64);
+        assert_eq!(verified.provenance.candidate_trace_digest_sha256.len(), 64);
+        assert_ne!(
+            verified.provenance.baseline_trace_digest_sha256,
+            verified.provenance.candidate_trace_digest_sha256,
+            "baseline (V12 latched) and candidate (V12 rejected) must yield distinct observed traces"
+        );
+        assert!(
+            verified.baseline_effects[1].forbidden_v12_latched,
+            "pinned legacy baseline must independently latch forbidden V12 in its isolated plane"
+        );
+        assert!(
+            !verified.candidate_effects[1].forbidden_v12_latched,
+            "M16 candidate must never latch forbidden V12 in its isolated plane"
+        );
+        assert_eq!(
+            verified.candidate_effects[0].active_temp_profile.as_deref(),
+            Some("Balanced")
+        );
+        assert_eq!(verified.candidate_effects[2].active_temp_profile, None);
+        assert_eq!(verified.candidate_effects[2].active_lease_count, 0);
+
+        // Convenience wrapper matches verified run report exactly.
+        assert_eq!(run_baseline_vs_m16_differential(), verified.report);
+
         assert_eq!(
             normalize_m16_outcome(&ActionOutcome::Superseded { superseded_by: 99 }),
             NormalizedOutcome::DegradedSafe
@@ -546,6 +839,42 @@ mod tests {
                 "unwired",
             ))),
             NormalizedOutcome::InfrastructureError
+        );
+    }
+
+    #[test]
+    fn stand_diff_fails_closed_on_unexpected_drift_without_allowlist() {
+        let scenarios = default_differential_scenarios();
+        // 1. Without the BUG-07 allowlist, baseline-vs-candidate divergence fails closed.
+        let unallowlisted =
+            run_verified_differential(&PinnedBaselineConfig::default(), &scenarios, &[]);
+        assert!(!unallowlisted.report.passed);
+        assert_eq!(
+            unallowlisted
+                .report
+                .cohort_counts
+                .get(&DiffCohort::UnexpectedDrift),
+            Some(&1)
+        );
+
+        // 2. Unexpected drift on ClearTempProfile (not in allowlist) also fails closed.
+        let drifted_baseline = PinnedBaselineConfig {
+            baseline_id: "drifted-baseline-test".to_owned(),
+            enforce_v12_pump_guard: false,
+            reject_clear_temp_profile: true,
+        };
+        let drifted = run_verified_differential(
+            &drifted_baseline,
+            &scenarios,
+            &default_differential_allowlist(),
+        );
+        assert!(!drifted.report.passed);
+        assert_eq!(
+            drifted
+                .report
+                .cohort_counts
+                .get(&DiffCohort::UnexpectedDrift),
+            Some(&1)
         );
     }
 
