@@ -8,6 +8,9 @@
 //! and writes a sanitized JSON report (containing zero proprietary ROM bytes or
 //! host-specific filesystem paths).
 
+#![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types)]
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;

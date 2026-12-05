@@ -732,7 +732,7 @@ static DECLARE_WORK(uwcc_bounded_restore_work, uwcc_bounded_restore_work_fn);
 /*
  * Bounded-wait restore helper for PM suspend/hibernation and reboot notifiers:
  * offloads the synchronous ACPI EC restore onto `system_wq` and waits at most
- * `max_retries * 10 ms` via `wait_for_completion_timeout()`, ensuring that a
+ * `max_retries * 10 ms` via `wait_event_timeout()`, ensuring that a
  * wedged ACPICA evaluator can never hang a reboot or suspend notifier.
  */
 static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
@@ -970,8 +970,8 @@ static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_g
 	ktime_t now;
 	int ret = 0;
 
-	now = ktime_get_boottime();
 	spin_lock(&uwcc_deadman_lock);
+	now = ktime_get_boottime();
 	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
@@ -1004,8 +1004,8 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 	if (out_owner_gen)
 		*out_owner_gen = 0ULL;
 
-	now = ktime_get_boottime();
 	spin_lock(&uwcc_deadman_lock);
+	now = ktime_get_boottime();
 	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
