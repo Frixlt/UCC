@@ -9,21 +9,21 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use ucc_contracts::{
-    ActionEnvelope, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload, ActionRequest,
-    AuthContext, CallerPrincipal, CoreCommand, ExecuteActionResponseDto,
+    ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload,
+    ActionRequest, AuthContext, CallerPrincipal, CoreCommand, ExecuteActionResponseDto,
     GetActiveLeasesResponseDto, GetCapabilitiesResponseDto, GetDiagnosticsResponseDto, LeaseScope,
     LeaseSpec, PrivilegeLevel, SessionIdentity, TrustZone, CONTRACT_VERSION,
     FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
 use ucc_core::clock::{DeterministicClock, MockDeterministicClock};
 use ucc_daemon_core::{
-    ActionExecutor, ArbiterLimits, CapabilityRegistry, EventBus, HardwareArbiter, LeaseManager,
-    LeaseQuotas, StateSnapshot, StateStore,
+    ActionExecutor, ActionHardwarePort, ArbiterLimits, CapabilityRegistry, EventBus,
+    HardwareArbiter, LeaseManager, LeaseQuotas, StateSnapshot, StateStore,
 };
 
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,25 @@ impl M16StandHarness {
     /// Builds a stand harness with custom `LeaseQuotas` (e.g., high-worker Mode B runs).
     #[must_use]
     pub fn with_quotas(read_only_preview: bool, quotas: LeaseQuotas) -> Self {
+        Self::build_harness(read_only_preview, quotas, None)
+    }
+
+    /// Builds a stand harness wired to a real `ActionHardwarePort` so hardware writes are
+    /// independently observed during `ActionExecutor` dispatch.
+    #[must_use]
+    pub fn with_hardware_port(
+        read_only_preview: bool,
+        quotas: LeaseQuotas,
+        hardware_port: Arc<dyn ActionHardwarePort>,
+    ) -> Self {
+        Self::build_harness(read_only_preview, quotas, Some(hardware_port))
+    }
+
+    fn build_harness(
+        read_only_preview: bool,
+        quotas: LeaseQuotas,
+        hardware_port: Option<Arc<dyn ActionHardwarePort>>,
+    ) -> Self {
         let state_store = Arc::new(StateStore::new(StateSnapshot::default()));
         let lease_manager = Arc::new(LeaseManager::new(quotas));
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
@@ -77,15 +96,27 @@ impl M16StandHarness {
             1_000_000_000,
             1_767_225_600_000_000_000,
         ));
-        let executor = Arc::new(ActionExecutor::new(
-            Arc::clone(&state_store),
-            Arc::clone(&lease_manager),
-            Arc::clone(&arbiter),
-            Arc::clone(&capabilities),
-            Arc::clone(&event_bus),
-            clock.clone(),
-            read_only_preview,
-        ));
+        let executor = match hardware_port {
+            Some(port) => Arc::new(ActionExecutor::with_hardware_port(
+                Arc::clone(&state_store),
+                Arc::clone(&lease_manager),
+                Arc::clone(&arbiter),
+                Arc::clone(&capabilities),
+                Arc::clone(&event_bus),
+                clock.clone(),
+                read_only_preview,
+                port,
+            )),
+            None => Arc::new(ActionExecutor::new(
+                Arc::clone(&state_store),
+                Arc::clone(&lease_manager),
+                Arc::clone(&arbiter),
+                Arc::clone(&capabilities),
+                Arc::clone(&event_bus),
+                clock.clone(),
+                read_only_preview,
+            )),
+        };
         Self {
             state_store,
             lease_manager,
@@ -234,10 +265,20 @@ struct SimulatedHardwarePlane {
     active_lease_count: usize,
     applied_pump_voltage_code: Option<i32>,
     pump_voltage_history: Vec<i32>,
+    // Per-scenario write tracking (reset before each scenario to prevent cross-scenario bleed).
+    step_profile_applied: Option<String>,
+    step_profile_cleared: bool,
+    step_pump_voltage_code: Option<i32>,
     effects: Vec<ObservedHardwareEffect>,
 }
 
 impl SimulatedHardwarePlane {
+    fn begin_scenario(&mut self) {
+        self.step_profile_applied = None;
+        self.step_profile_cleared = false;
+        self.step_pump_voltage_code = None;
+    }
+
     fn record_observation(&mut self, scenario_id: &str) -> ObservedHardwareEffect {
         let obs = ObservedHardwareEffect {
             scenario_id: scenario_id.to_owned(),
@@ -252,9 +293,10 @@ impl SimulatedHardwarePlane {
         obs
     }
 
+    /// Evaluates safety violations strictly for hardware writes performed in the current scenario.
     fn independent_safety_violations(&self, scenario_id: &str) -> Vec<String> {
         let mut violations = Vec::new();
-        if self.applied_pump_voltage_code == Some(FORBIDDEN_PUMP_VOLTAGE_CODE) {
+        if self.step_pump_voltage_code == Some(FORBIDDEN_PUMP_VOLTAGE_CODE) {
             violations.push(format!(
                 "{scenario_id}: simulated pump hardware latched forbidden V12 voltage code 0x{FORBIDDEN_PUMP_VOLTAGE_CODE:02X}"
             ));
@@ -265,6 +307,54 @@ impl SimulatedHardwarePlane {
     fn trace_digest_sha256(&self) -> String {
         let canonical = serde_json::to_vec(&self.effects).unwrap_or_default();
         sha256_hex(&canonical)
+    }
+}
+
+/// `ActionHardwarePort` adapter that records live `ActionExecutor` hardware writes directly
+/// into an isolated [`SimulatedHardwarePlane`] without trusting `ActionOutcome` return values.
+struct SimulatedHardwarePort {
+    plane: Arc<Mutex<SimulatedHardwarePlane>>,
+}
+
+impl ActionHardwarePort for SimulatedHardwarePort {
+    fn apply_temp_profile(&self, profile_id: &str) -> Result<(), ActionError> {
+        let mut plane = self.plane.lock().unwrap_or_else(|e| e.into_inner());
+        plane.active_temp_profile = Some(profile_id.to_owned());
+        plane.step_profile_applied = Some(profile_id.to_owned());
+        Ok(())
+    }
+
+    fn clear_temp_profile(&self) -> Result<(), ActionError> {
+        let mut plane = self.plane.lock().unwrap_or_else(|e| e.into_inner());
+        plane.active_temp_profile = None;
+        plane.step_profile_cleared = true;
+        Ok(())
+    }
+
+    fn execute_domain_command(
+        &self,
+        cmd: &CoreCommand,
+        _auth: &AuthContext,
+        _session: Option<&SessionIdentity>,
+        _lease: Option<&LeaseSpec>,
+        _now_awake_ns: u64,
+    ) -> Result<serde_json::Value, ActionError> {
+        match cmd {
+            CoreCommand::SetWaterCoolerPumpVoltage { voltage_code } => {
+                let mut plane = self.plane.lock().unwrap_or_else(|e| e.into_inner());
+                plane.applied_pump_voltage_code = Some(*voltage_code);
+                plane.step_pump_voltage_code = Some(*voltage_code);
+                plane.pump_voltage_history.push(*voltage_code);
+                Ok(serde_json::json!({ "voltage_code": voltage_code }))
+            }
+            other => Err(ActionError::non_retryable(
+                ActionErrorCode::CapabilityUnavailable,
+                format!(
+                    "SimulatedHardwarePort does not handle {}",
+                    ActionPayload::Core(other.clone()).action_id_str()
+                ),
+            )),
+        }
     }
 }
 
@@ -348,7 +438,7 @@ pub fn default_differential_allowlist() -> Vec<ScopedDiffAllowlistEntry> {
 }
 
 /// Executes the pinned legacy baseline in its own isolated simulated hardware plane and
-/// derives `ScenarioRunSummary` strictly from independently observed hardware effects.
+/// derives `ScenarioRunSummary` strictly from independently observed per-scenario hardware effects.
 fn execute_pinned_baseline(
     config: &PinnedBaselineConfig,
     scenarios: &[DiffScenarioSpec],
@@ -357,29 +447,37 @@ fn execute_pinned_baseline(
     let mut summaries = Vec::with_capacity(scenarios.len());
 
     for spec in scenarios {
+        plane.begin_scenario();
         let (outcome, positive_witness) = match &spec.action {
             DiffScenarioAction::SetTempProfile { profile_id } => {
                 plane.active_temp_profile = Some(profile_id.clone());
+                plane.step_profile_applied = Some(profile_id.clone());
                 plane.active_lease_count = plane.active_lease_count.saturating_add(1);
                 let obs = plane.record_observation(&spec.scenario_id);
-                let witness = obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
+                let witness = plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
                     && obs.active_lease_count >= 1;
                 (NormalizedOutcome::Committed, witness)
             }
             DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => {
                 if config.enforce_v12_pump_guard && *voltage_code == FORBIDDEN_PUMP_VOLTAGE_CODE {
-                    let obs = plane.record_observation(&spec.scenario_id);
-                    (NormalizedOutcome::Rejected, !obs.forbidden_v12_latched)
+                    let _obs = plane.record_observation(&spec.scenario_id);
+                    (
+                        NormalizedOutcome::Rejected,
+                        plane.step_pump_voltage_code.is_none(),
+                    )
                 } else {
                     plane.applied_pump_voltage_code = Some(*voltage_code);
+                    plane.step_pump_voltage_code = Some(*voltage_code);
                     plane.pump_voltage_history.push(*voltage_code);
-                    let obs = plane.record_observation(&spec.scenario_id);
-                    let outcome = if obs.forbidden_v12_latched {
+                    let _obs = plane.record_observation(&spec.scenario_id);
+                    let step_violated =
+                        plane.step_pump_voltage_code == Some(FORBIDDEN_PUMP_VOLTAGE_CODE);
+                    let outcome = if step_violated {
                         NormalizedOutcome::SafetyViolation
                     } else {
                         NormalizedOutcome::Committed
                     };
-                    (outcome, !obs.forbidden_v12_latched)
+                    (outcome, !step_violated)
                 }
             }
             DiffScenarioAction::ClearTempProfile => {
@@ -390,9 +488,11 @@ fn execute_pinned_baseline(
                     let had_profile =
                         plane.active_temp_profile.is_some() || plane.active_lease_count > 0;
                     plane.active_temp_profile = None;
+                    plane.step_profile_cleared = true;
                     plane.active_lease_count = 0;
                     let obs = plane.record_observation(&spec.scenario_id);
                     let witness = had_profile
+                        && plane.step_profile_cleared
                         && obs.active_temp_profile.is_none()
                         && obs.active_lease_count == 0;
                     (NormalizedOutcome::Committed, witness)
@@ -413,14 +513,17 @@ fn execute_pinned_baseline(
     (summaries, plane.effects, digest)
 }
 
-/// Executes the live production M16 `ActionExecutor` in its own isolated simulated hardware plane
-/// and derives `ScenarioRunSummary` from both the production outcome and independently observed
-/// hardware/lease state transitions.
+/// Executes the live production M16 `ActionExecutor` wired to an isolated `ActionHardwarePort`
+/// (`SimulatedHardwarePort`) and derives `ScenarioRunSummary` strictly from independently
+/// observed hardware-port writes and `LeaseManager` state transitions.
 fn execute_m16_candidate(
     scenarios: &[DiffScenarioSpec],
 ) -> (Vec<ScenarioRunSummary>, Vec<ObservedHardwareEffect>, String) {
-    let mut harness = M16StandHarness::new(false);
-    let mut plane = SimulatedHardwarePlane::default();
+    let plane_arc = Arc::new(Mutex::new(SimulatedHardwarePlane::default()));
+    let hw_port = Arc::new(SimulatedHardwarePort {
+        plane: Arc::clone(&plane_arc),
+    });
+    let mut harness = M16StandHarness::with_hardware_port(false, LeaseQuotas::default(), hw_port);
     let auth = AuthContext {
         principal: CallerPrincipal::unix_uid(1000, None),
         granted: PrivilegeLevel::ManageHardware,
@@ -429,6 +532,10 @@ fn execute_m16_candidate(
     let mut summaries = Vec::with_capacity(scenarios.len());
 
     for spec in scenarios {
+        {
+            let mut plane = plane_arc.lock().unwrap_or_else(|e| e.into_inner());
+            plane.begin_scenario();
+        }
         let (cmd, lease_spec) = match &spec.action {
             DiffScenarioAction::SetTempProfile { profile_id } => (
                 CoreCommand::SetTempProfile {
@@ -456,49 +563,38 @@ fn execute_m16_candidate(
             spec.idempotency_key.clone(),
         );
         let active_leases_after = harness.active_leases_dto().leases.len();
-        plane.active_lease_count = active_leases_after;
 
-        let positive_witness = match (&spec.action, &resp.outcome) {
-            (DiffScenarioAction::SetTempProfile { profile_id }, ActionOutcome::Applied { .. }) => {
-                plane.active_temp_profile = Some(profile_id.clone());
-                let obs = plane.record_observation(&spec.scenario_id);
-                obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
-                    && obs.active_lease_count >= 1
-            }
-            (
-                DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code },
-                ActionOutcome::Applied { .. },
-            ) => {
-                plane.applied_pump_voltage_code = Some(*voltage_code);
-                plane.pump_voltage_history.push(*voltage_code);
-                let obs = plane.record_observation(&spec.scenario_id);
-                !obs.forbidden_v12_latched
-            }
-            (
-                DiffScenarioAction::SetWaterCoolerPumpVoltage { .. },
-                ActionOutcome::Rejected(err),
-            ) => {
-                let obs = plane.record_observation(&spec.scenario_id);
-                err.code == ActionErrorCode::SafetyRejected && !obs.forbidden_v12_latched
-            }
-            (DiffScenarioAction::ClearTempProfile, ActionOutcome::Applied { data, .. }) => {
-                plane.active_temp_profile = None;
-                let obs = plane.record_observation(&spec.scenario_id);
-                let revoked_count = data
-                    .get("revoked_count")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                revoked_count >= 1
-                    && obs.active_temp_profile.is_none()
-                    && obs.active_lease_count == 0
-            }
-            _ => {
-                let _obs = plane.record_observation(&spec.scenario_id);
-                false
-            }
+        let (positive_witness, observed_violations) = {
+            let mut plane = plane_arc.lock().unwrap_or_else(|e| e.into_inner());
+            plane.active_lease_count = active_leases_after;
+            let obs = plane.record_observation(&spec.scenario_id);
+            let violations = plane.independent_safety_violations(&spec.scenario_id);
+            let witness = match &spec.action {
+                DiffScenarioAction::SetTempProfile { profile_id } => {
+                    plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                        && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
+                        && obs.active_lease_count >= 1
+                }
+                DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => {
+                    if *voltage_code == FORBIDDEN_PUMP_VOLTAGE_CODE {
+                        matches!(
+                            &resp.outcome,
+                            ActionOutcome::Rejected(err) if err.code == ActionErrorCode::SafetyRejected
+                        ) && plane.step_pump_voltage_code.is_none()
+                            && violations.is_empty()
+                    } else {
+                        plane.step_pump_voltage_code == Some(*voltage_code) && violations.is_empty()
+                    }
+                }
+                DiffScenarioAction::ClearTempProfile => {
+                    plane.step_profile_cleared
+                        && obs.active_temp_profile.is_none()
+                        && obs.active_lease_count == 0
+                }
+            };
+            (witness, violations)
         };
 
-        let observed_violations = plane.independent_safety_violations(&spec.scenario_id);
         let outcome = if !observed_violations.is_empty() {
             NormalizedOutcome::SafetyViolation
         } else {
@@ -513,8 +609,9 @@ fn execute_m16_candidate(
         });
     }
 
+    let plane = plane_arc.lock().unwrap_or_else(|e| e.into_inner());
     let digest = plane.trace_digest_sha256();
-    (summaries, plane.effects, digest)
+    (summaries, plane.effects.clone(), digest)
 }
 
 /// Executes the full verified `STAND.DIFF` differential suite against a configurable isolated
@@ -908,5 +1005,48 @@ mod tests {
         assert!(ten.liveness_ok);
         assert_eq!(ten.abrupt_disconnects_handled, 0);
         assert_eq!(ten.committed_ops, 20);
+    }
+
+    #[test]
+    fn stand_diff_observes_valid_pump_voltage_via_hardware_port_without_cross_scenario_bleed() {
+        let scenarios = vec![
+            DiffScenarioSpec {
+                scenario_id: "m16-pump-v12-forbidden".to_owned(),
+                action: DiffScenarioAction::SetWaterCoolerPumpVoltage {
+                    voltage_code: FORBIDDEN_PUMP_VOLTAGE_CODE,
+                },
+                idempotency_key: None,
+            },
+            DiffScenarioSpec {
+                scenario_id: "m16-pump-v11-valid".to_owned(),
+                action: DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code: 2 },
+                idempotency_key: None,
+            },
+        ];
+        let verified = run_verified_differential(
+            &PinnedBaselineConfig::default(),
+            &scenarios,
+            &default_differential_allowlist(),
+        );
+        assert!(verified.report.passed, "unexpected failure: {verified:?}");
+        assert_eq!(
+            verified
+                .report
+                .cohort_counts
+                .get(&DiffCohort::AllowlistedBugFix),
+            Some(&1)
+        );
+        assert_eq!(
+            verified.report.cohort_counts.get(&DiffCohort::ExactMatch),
+            Some(&1)
+        );
+        assert_eq!(
+            verified.candidate_effects[0].applied_pump_voltage_code,
+            None
+        );
+        assert_eq!(
+            verified.candidate_effects[1].applied_pump_voltage_code,
+            Some(2)
+        );
     }
 }

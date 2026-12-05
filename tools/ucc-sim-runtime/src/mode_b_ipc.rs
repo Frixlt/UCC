@@ -28,7 +28,7 @@ use std::sync::{mpsc, Arc, Mutex};
 #[cfg(unix)]
 use std::thread;
 #[cfg(unix)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
@@ -178,6 +178,106 @@ impl Drop for SocketPathGuard {
     }
 }
 
+/// RAII child-process guard ensuring no orphan/zombie worker leaks on early error or timeout.
+#[cfg(unix)]
+struct ChildGuard {
+    child: Option<Child>,
+    pid: u32,
+}
+
+#[cfg(unix)]
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        let pid = child.id();
+        Self {
+            child: Some(child),
+            pid,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn kill_and_wait(&mut self) -> Result<(), String> {
+        if let Some(mut child) = self.child.take() {
+            child
+                .kill()
+                .map_err(|e| format!("SIGKILL worker child pid {}: {e}", self.pid))?;
+            let _ = child.wait();
+        }
+        Ok(())
+    }
+
+    fn wait_bounded(&mut self, timeout: Duration, label: &str) -> Result<(), String> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err(format!("{label} (pid {}) exited with {status}", self.pid))
+                    };
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!(
+                            "{label} (pid {}) timed out after {timeout:?}",
+                            self.pid
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("wait {label} (pid {}): {e}", self.pid));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// RAII guard for the accept thread so early returns never leak a detached spinning loop.
+#[cfg(unix)]
+struct AcceptThreadGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl AcceptThreadGuard {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AcceptThreadGuard {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
 #[cfg(unix)]
 fn send_json_line<T: Serialize>(stream: &mut UnixStream, msg: &T) -> Result<(), String> {
     let mut line = serde_json::to_string(msg).map_err(|e| format!("serialize ipc msg: {e}"))?;
@@ -231,6 +331,7 @@ pub fn run_mode_b_ipc_worker_from_env() -> Result<bool, String> {
 
     let mut stream = UnixStream::connect(&socket_path)
         .map_err(|e| format!("worker {worker_id} connect({socket_path}): {e}"))?;
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let read_clone = stream
@@ -589,12 +690,17 @@ pub fn run_mode_b_multiprocess_ipc(
     let accept_kill = Arc::clone(&sigkill_cleanups);
     let accept_stop = Arc::clone(&stop_accept);
 
-    let accept_thread = thread::spawn(move || {
+    let accept_deadline = Instant::now() + Duration::from_secs(15);
+    let accept_handle = thread::spawn(move || {
         let mut conn_handles = Vec::new();
         let mut accepted = 0usize;
-        while accepted < total_workers && !accept_stop.load(Ordering::Acquire) {
+        while accepted < total_workers
+            && !accept_stop.load(Ordering::Acquire)
+            && Instant::now() < accept_deadline
+        {
             match listener.accept() {
                 Ok((stream, _addr)) => {
+                    let _ = stream.set_nonblocking(false);
                     accepted += 1;
                     let h = Arc::clone(&accept_harness);
                     let ev = Arc::clone(&accept_events);
@@ -616,13 +722,17 @@ pub fn run_mode_b_multiprocess_ipc(
             let _ = h.join();
         }
     });
+    let mut accept_guard = AcceptThreadGuard {
+        stop: Arc::clone(&stop_accept),
+        handle: Some(accept_handle),
+    };
 
-    let mut normal_children: Vec<(usize, Child)> = Vec::new();
-    let mut disconnect_child: Option<Child> = None;
-    let mut sigkill_child: Option<Child> = None;
+    let mut normal_children: Vec<(usize, ChildGuard)> = Vec::new();
+    let mut disconnect_child: Option<ChildGuard> = None;
+    let mut sigkill_child: Option<ChildGuard> = None;
     let mut spawned_pids: Vec<u32> = Vec::with_capacity(total_workers);
 
-    let spawn_worker = |worker_id: usize, mode: WorkerBehaviorMode| -> Result<Child, String> {
+    let spawn_worker = |worker_id: usize, mode: WorkerBehaviorMode| -> Result<ChildGuard, String> {
         let mut cmd = Command::new(worker_exe);
         cmd.args(worker_args)
             .env(ENV_MODE_B_SOCKET, &socket_path)
@@ -633,60 +743,56 @@ pub fn run_mode_b_multiprocess_ipc(
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         cmd.spawn()
+            .map(ChildGuard::new)
             .map_err(|e| format!("spawn worker {worker_id} ({}): {e}", mode.as_str()))
     };
 
     for worker_id in 0..normal_workers {
         let child = spawn_worker(worker_id, WorkerBehaviorMode::Normal)?;
-        spawned_pids.push(child.id());
+        spawned_pids.push(child.pid());
         normal_children.push((worker_id, child));
     }
 
     let mut next_id = normal_workers;
     if config.inject_abrupt_disconnect {
         let child = spawn_worker(next_id, WorkerBehaviorMode::AbruptDisconnect)?;
-        spawned_pids.push(child.id());
+        spawned_pids.push(child.pid());
         disconnect_child = Some(child);
         next_id += 1;
     }
 
     if config.inject_sigkill {
         let child = spawn_worker(next_id, WorkerBehaviorMode::SigkillTarget)?;
-        spawned_pids.push(child.id());
+        spawned_pids.push(child.pid());
         sigkill_child = Some(child);
     }
 
     if let Some(mut kill_child) = sigkill_child {
-        let _ready_pid = sigkill_ready_rx
+        let ready_pid = sigkill_ready_rx
             .recv_timeout(Duration::from_secs(10))
             .map_err(|e| format!("timed out waiting for sigkill worker readiness: {e}"))?;
+        if ready_pid != kill_child.pid() {
+            return Err(format!(
+                "sigkill readiness pid mismatch: expected {}, got {ready_pid}",
+                kill_child.pid()
+            ));
+        }
         // Real OS SIGKILL (Child::kill()) -> kernel tears down child's socket fd.
-        kill_child
-            .kill()
-            .map_err(|e| format!("SIGKILL worker child: {e}"))?;
-        let _ = kill_child.wait();
+        kill_child.kill_and_wait()?;
     }
 
     if let Some(mut disc_child) = disconnect_child {
-        let status = disc_child
-            .wait()
-            .map_err(|e| format!("wait disconnect worker: {e}"))?;
-        if !status.success() {
-            return Err(format!("disconnect worker exited with {status}"));
-        }
+        disc_child.wait_bounded(Duration::from_secs(10), "disconnect worker")?;
     }
 
     for (worker_id, mut child) in normal_children {
-        let status = child
-            .wait()
-            .map_err(|e| format!("wait normal worker {worker_id}: {e}"))?;
-        if !status.success() {
-            return Err(format!("normal worker {worker_id} exited with {status}"));
-        }
+        child.wait_bounded(
+            Duration::from_secs(10),
+            &format!("normal worker {worker_id}"),
+        )?;
     }
 
-    stop_accept.store(true, Ordering::Release);
-    let _ = accept_thread.join();
+    accept_guard.stop_and_join();
 
     let committed_map = per_worker_committed
         .lock()
