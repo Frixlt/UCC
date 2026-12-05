@@ -848,6 +848,7 @@ impl DaemonRuntime {
                         run_detached_blocking("uccd-disc-rec", move || {
                             if let Some(_g) = b_run.enter_worker_hw_op() {
                                 b_run.reconcile_power_state(false);
+                                b_run.reconcile_expired_temp_profile_leases();
                             }
                         }),
                     );
@@ -1021,6 +1022,7 @@ impl DaemonRuntime {
                                         pow_backend.invalidate_power_supply_cache();
                                     }
                                     pow_backend.reconcile_power_state(false);
+                                    pow_backend.reconcile_expired_temp_profile_leases();
                                 }))
                             {
                                 error!(

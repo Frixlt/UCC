@@ -2163,7 +2163,12 @@ impl UccdBackend for LiveUccdBackend {
                         }
                         M16HardwareDispatchReq::ApplyTempProfile(profile_id) => {
                             let resolved = self.resolve_temp_profile_alias(&profile_id);
-                            if self.set_temp_profile(&resolved) {
+                            if resolved.trim().is_empty() {
+                                Err(ActionError::non_retryable(
+                                    ActionErrorCode::ValidationError,
+                                    "profile_id must not be blank",
+                                ))
+                            } else if self.set_temp_profile(&resolved) {
                                 applied_temp_hw = true;
                                 Ok(serde_json::json!({ "profile_id": resolved }))
                             } else {

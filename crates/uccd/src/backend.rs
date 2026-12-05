@@ -505,6 +505,9 @@ pub struct LiveUccdBackend {
     pub(super) facade: Arc<crate::facade::UccdFacade>,
     pub(super) tx_journal: Arc<ucc_daemon_core::TxJournal>,
     pub(super) next_journal_tx_id: AtomicU64,
+    /// Leaf lock serializing `TxJournal` intent/outcome writes and clean runtime compaction so
+    /// compaction can never race with a concurrent `NotStarted` intent write (`#57`).
+    pub(super) tx_journal_io_lock: Mutex<()>,
     pub(super) p0_shutdown_done: AtomicBool,
     pub(super) sysfs: Arc<dyn Sysfs>,
     pub(super) sys_root: PathBuf,
@@ -868,6 +871,7 @@ impl LiveUccdBackend {
             )),
             tx_journal,
             next_journal_tx_id: AtomicU64::new(seed_tx_id),
+            tx_journal_io_lock: Mutex::new(()),
             p0_shutdown_done: AtomicBool::new(false),
             sysfs: deps.sysfs,
             sys_root: deps.sys_root,

@@ -2722,6 +2722,7 @@ impl LiveUccdBackend {
 
 struct DurableProfileJournalGuard<'a> {
     journal: &'a ucc_daemon_core::TxJournal,
+    io_lock: &'a std::sync::Mutex<()>,
     facade: &'a crate::facade::UccdFacade,
     tx_id: u64,
     entry: ucc_contracts::JournalEntry,
@@ -2736,6 +2737,7 @@ impl DurableProfileJournalGuard<'_> {
         self.finished = true;
         let mut final_entry = self.entry.clone();
         final_entry.state = final_state;
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = self
             .journal
             .append_durable_batch(self.tx_id, &[final_entry])
@@ -2803,15 +2805,19 @@ impl LiveUccdBackend {
             target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
             state: ucc_contracts::WriteState::NotStarted,
         };
-        if let Err(err) = self
-            .tx_journal
-            .append_durable_batch(tx_id, std::slice::from_ref(&entry))
         {
-            warn!(tx_id, error = %err, "Durable TxJournal intent write failed");
-            return None;
+            let _io_guard = self.lock_mutex(&self.tx_journal_io_lock);
+            if let Err(err) = self
+                .tx_journal
+                .append_durable_batch(tx_id, std::slice::from_ref(&entry))
+            {
+                warn!(tx_id, error = %err, "Durable TxJournal intent write failed");
+                return None;
+            }
         }
         Some(DurableProfileJournalGuard {
             journal: self.tx_journal.as_ref(),
+            io_lock: &self.tx_journal_io_lock,
             facade: self.facade.as_ref(),
             tx_id,
             entry,

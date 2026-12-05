@@ -1528,6 +1528,45 @@ fn issue_57_systemd_unit_grants_var_lib_ucc_and_journal_writes() {
         0,
         "clean startup must compact >= MAX_JOURNAL_BYTES/2 journal with zero unresolved tx_ids"
     );
+
+    // 4. Unresolved >= MAX_JOURNAL_BYTES/2 journal must NOT be compacted on startup and must block mutations.
+    let torn_tmp = tempfile::tempdir().unwrap();
+    let torn_journal_path = torn_tmp.path().join("var/lib/ucc/tx_journal.json");
+    std::fs::create_dir_all(torn_journal_path.parent().unwrap()).unwrap();
+    let first_line_only = valid_pair.lines().next().expect("NotStarted line");
+    let mut torn_buf = big_buf.clone();
+    // Append an unmatched NotStarted record with a fresh tx_id (999999) so replay sees an unresolved tx.
+    let unmatched = first_line_only.replace(r#""tx_id":1"#, r#""tx_id":999999"#);
+    torn_buf.push_str(&unmatched);
+    torn_buf.push('\n');
+    std::fs::write(&torn_journal_path, &torn_buf).unwrap();
+    let torn_len_before = std::fs::metadata(&torn_journal_path).unwrap().len();
+    let torn_backend = make_test_backend_with_sysfs(
+        torn_tmp.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    assert_eq!(
+        std::fs::metadata(&torn_journal_path).unwrap().len(),
+        torn_len_before,
+        "startup must NOT compact a journal containing unresolved transactions"
+    );
+    assert!(
+        torn_backend.facade().is_profile_journal_blocked(),
+        "unresolved >= MAX_JOURNAL_BYTES/2 journal must keep profile mutations blocked"
+    );
+
+    // 5. Runtime compaction in DurableProfileJournalGuard::finish compacts a >= MAX_JOURNAL_BYTES/2
+    //    clean journal after a live set_active_profile commit.
+    std::fs::write(&big_journal_path, &big_buf).unwrap();
+    _compacted_backend.facade().mark_running(false);
+    assert!(_compacted_backend.set_active_profile(ucc_config::PROFILE_ID_OFFICE));
+    assert_eq!(
+        std::fs::metadata(&big_journal_path).unwrap().len(),
+        0,
+        "runtime DurableProfileJournalGuard::finish must compact clean journal >= MAX_JOURNAL_BYTES/2"
+    );
 }
 
 #[test]
@@ -2173,7 +2212,13 @@ fn issue_55_temp_profile_rollback_overlap_and_power_change_revocation() {
         "on_system_suspend must not emit premature SystemEvent::ProfileApplied"
     );
     clock.advance(std::time::Duration::from_secs(5));
-    backend.on_system_resume();
+    let hw_writes_before_resume = mock.journal().len();
+    let resume_epoch = backend.begin_sleep_epoch();
+    backend.on_system_resume_epoch(resume_epoch);
+    assert!(
+        mock.journal().len() > hw_writes_before_resume,
+        "on_system_resume_epoch must actually dispatch hardware profile restoration writes"
+    );
     // Assert StateStore and active_temp_profile_lease_target BEFORE calling get_active_leases_json
     // (which itself triggers reconcile_expired_temp_profile_leases).
     assert!(
