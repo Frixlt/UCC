@@ -2746,6 +2746,16 @@ impl DurableProfileJournalGuard<'_> {
                 "Failed to persist terminal TxJournal outcome record; latching durability_unknown"
             );
             self.facade.mark_journal_durability_unknown();
+        } else if !ucc_config::is_read_only_preview()
+            && std::fs::metadata(self.journal.path())
+                .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
+                .unwrap_or(false)
+        {
+            if let Ok(r) = self.journal.replay_and_recover() {
+                if r.unresolved_tx_ids.is_empty() {
+                    let _ = self.journal.compact(&[]);
+                }
+            }
         }
     }
 }

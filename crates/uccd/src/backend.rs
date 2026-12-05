@@ -645,7 +645,8 @@ impl LiveUccdBackend {
         ));
         let seed_tx_id = match tx_journal.replay_and_recover() {
             Ok(r) => {
-                if r.unresolved_tx_ids.is_empty()
+                if !ucc_config::is_read_only_preview()
+                    && r.unresolved_tx_ids.is_empty()
                     && std::fs::metadata(tx_journal.path())
                         .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
                         .unwrap_or(false)
@@ -662,7 +663,8 @@ impl LiveUccdBackend {
             crate::facade::capability_snapshot_from_platform(&self.capabilities),
             ucc_config::is_read_only_preview(),
         ));
-        self.next_journal_tx_id.store(seed_tx_id, Ordering::Release);
+        self.next_journal_tx_id
+            .fetch_max(seed_tx_id, Ordering::AcqRel);
         self.tx_journal = tx_journal;
         self.clock = clock;
         self
@@ -841,7 +843,8 @@ impl LiveUccdBackend {
 
         let seed_tx_id = match tx_journal.replay_and_recover() {
             Ok(r) => {
-                if r.unresolved_tx_ids.is_empty()
+                if !ucc_config::is_read_only_preview()
+                    && r.unresolved_tx_ids.is_empty()
                     && std::fs::metadata(tx_journal.path())
                         .map(|m| m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2)
                         .unwrap_or(false)
@@ -2314,6 +2317,9 @@ impl LiveUccdBackend {
                 self.set_temp_profile_with_resume("", allow_during_resume)
             } else {
                 let resolved = self.resolve_temp_profile_alias(&cur_target);
+                if resolved.trim().is_empty() {
+                    return false;
+                }
                 self.set_temp_profile_with_resume(&resolved, allow_during_resume)
             };
             if ok {
@@ -2487,6 +2493,7 @@ impl LiveUccdBackend {
                 );
             }
         }
+        self.platform.reset_deadman_lease();
     }
 
     /// Restores lightbar idle state and experimental mode-button intercept on resume from sleep
@@ -2560,7 +2567,7 @@ impl LiveUccdBackend {
                 }
             }
         }
-        let applied_profile = if reconcile_power {
+        let mut applied_profile = if reconcile_power {
             if self.write_aborted_by_shutdown() || self.sleep_epoch.load(Ordering::SeqCst) != epoch
             {
                 return;
@@ -2575,19 +2582,16 @@ impl LiveUccdBackend {
         } else {
             false
         };
-        if !applied_profile
-            && !self.write_aborted_by_shutdown()
-            && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-        {
-            let active = self.read_rw(&self.active_profile).clone();
-            self.apply_charging_settings_for_profile(&active);
-        }
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
             self.facade.mark_running(self.is_vendor_unsupported());
-            // If ownership was Fenced during Resuming (so pre-mark_running hardware apply was
-            // skipped or !reconcile_power), complete expired/revoked temp-profile rollback now
-            // that ownership is re-claimed under sleep_op_lock (#55).
+            // After mark_running() re-claims Fenced ownership under sleep_op_lock, complete
+            // full power-state hardware reconciliation (or expired temp-profile rollback).
+            if reconcile_power && !applied_profile {
+                applied_profile = self.reconcile_power_state_checked(true);
+            }
             if !applied_profile {
+                let active = self.read_rw(&self.active_profile).clone();
+                self.apply_charging_settings_for_profile(&active);
                 self.reconcile_expired_temp_profile_leases();
             }
         }
@@ -2684,6 +2688,7 @@ impl LiveUccdBackend {
             if !self.p0_shutdown_done.swap(true, Ordering::SeqCst) {
                 let _ = self.run_direct_p0_triad_guarded(false);
             }
+            self.platform.reset_deadman_lease();
             return;
         }
         let (_report, ran_fans_auto, _port_panicked) = self
@@ -2694,6 +2699,7 @@ impl LiveUccdBackend {
         } else if !self.p0_shutdown_done.swap(true, Ordering::SeqCst) {
             let _ = self.run_direct_p0_triad_guarded(false);
         }
+        self.platform.reset_deadman_lease();
     }
 
     /// Bounded hardware cleanup on shutdown (`M8.3`, `#37`).
@@ -2722,6 +2728,7 @@ impl LiveUccdBackend {
             } else if !self.p0_shutdown_done.swap(true, Ordering::SeqCst) {
                 let _ = self.run_direct_p0_triad_guarded(true);
             }
+            self.platform.reset_deadman_lease();
         }
         if !skip_hw && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
             let _ = self.restore_cpu_defaults();

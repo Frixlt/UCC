@@ -403,7 +403,8 @@ fn m16_facade_suspend_resume_shutdown_and_peer_temp_profile_restore() {
         serde_json::from_str(&backend.get_diagnostics_json()).unwrap();
     assert_eq!(diag_susp.lifecycle, LifecycleState::Suspended);
 
-    backend.on_system_resume();
+    let resume_epoch = backend.begin_sleep_epoch();
+    backend.on_system_resume_epoch(resume_epoch);
     let diag_res: GetDiagnosticsResponseDto =
         serde_json::from_str(&backend.get_diagnostics_json()).unwrap();
     assert_eq!(diag_res.lifecycle, LifecycleState::Running);
@@ -1433,9 +1434,12 @@ fn issue_57_systemd_unit_grants_var_lib_ucc_and_journal_writes() {
     let nix = std::fs::read_to_string(&nix_path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", nix_path.display()));
     let uccd_nix_block = nix
-        .split("systemd.services.uccd-sleep")
-        .next()
-        .expect("nix/nixos-module.nix must define systemd.services.uccd before uccd-sleep");
+        .split_once("systemd.services.uccd =")
+        .expect("nix/nixos-module.nix must define systemd.services.uccd =")
+        .1
+        .split_once("systemd.services.uccd-sleep")
+        .expect("nix/nixos-module.nix must define systemd.services.uccd-sleep after uccd")
+        .0;
     let nix_lines: Vec<&str> = uccd_nix_block
         .lines()
         .map(|l| l.split('#').next().unwrap_or("").trim())
@@ -1488,7 +1492,7 @@ fn issue_57_systemd_unit_grants_var_lib_ucc_and_journal_writes() {
         journal_path.exists(),
         "live profile apply must create persistent var/lib/ucc/tx_journal.json"
     );
-    let replay = ucc_daemon_core::TxJournal::new(journal_path)
+    let replay = ucc_daemon_core::TxJournal::new(journal_path.clone())
         .replay_and_recover()
         .expect("durable journal must replay cleanly");
     assert!(
@@ -1496,6 +1500,34 @@ fn issue_57_systemd_unit_grants_var_lib_ucc_and_journal_writes() {
         "committed profile transaction must leave zero unresolved journal tx_ids"
     );
     assert!(replay.max_tx_id >= 1);
+
+    // 3. Verify clean-startup compaction truncates a >= MAX_JOURNAL_BYTES/2 clean journal to 0 bytes
+    //    while preserving unresolved journals untouched.
+    let compact_tmp = tempfile::tempdir().unwrap();
+    let big_journal_path = compact_tmp.path().join("var/lib/ucc/tx_journal.json");
+    std::fs::create_dir_all(big_journal_path.parent().unwrap()).unwrap();
+    let valid_pair = std::fs::read_to_string(&journal_path).unwrap();
+    assert!(!valid_pair.is_empty());
+    let mut big_buf = String::with_capacity(ucc_daemon_core::MAX_JOURNAL_BYTES / 2 + 4096);
+    while big_buf.len() < ucc_daemon_core::MAX_JOURNAL_BYTES / 2 + 1024 {
+        big_buf.push_str(&valid_pair);
+    }
+    std::fs::write(&big_journal_path, &big_buf).unwrap();
+    assert!(
+        std::fs::metadata(&big_journal_path).unwrap().len() as usize
+            >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2
+    );
+    let _compacted_backend = make_test_backend_with_sysfs(
+        compact_tmp.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    assert_eq!(
+        std::fs::metadata(&big_journal_path).unwrap().len(),
+        0,
+        "clean startup must compact >= MAX_JOURNAL_BYTES/2 journal with zero unresolved tx_ids"
+    );
 }
 
 #[test]
@@ -1728,7 +1760,7 @@ fn issue_35_m16_set_mux_boot_mode_routes_all_three_modes() {
 #[test]
 fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
     use ucc_contracts::OwnershipState;
-    use ucc_hardware::{MockPlatformBackend, PlatformCapabilities};
+    use ucc_hardware::{MockPlatformBackend, PlatformBackend, PlatformCapabilities};
 
     // 1. Unsupported platform: ownership=Free, domain_health.ec="unavailable", transition_status!="converged".
     let tmp_unsup = tempfile::tempdir().unwrap();
@@ -1876,6 +1908,10 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
 
     // Suspend resets the dead-man lease and drops Claimed / healthy.
     ok_backend.on_system_suspend();
+    assert!(
+        !ok_mock.is_deadman_lease_claimed(),
+        "on_system_suspend must call reset_deadman_lease()"
+    );
     let diag_after_susp: GetDiagnosticsResponseDto =
         serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
     assert!(
@@ -1888,8 +1924,18 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
         Some("unavailable")
     );
 
-    // Resume + re-claim restores Claimed + healthy; shutdown drops it back to Free + unavailable.
+    // Resume before re-claim must stay Free/unavailable until lease is actually re-claimed.
     ok_backend.on_system_resume();
+    let diag_resumed_unclaimed: GetDiagnosticsResponseDto =
+        serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_resumed_unclaimed.ownership, OwnershipState::Free);
+    assert_eq!(
+        diag_resumed_unclaimed
+            .domain_health
+            .get("ec")
+            .map(String::as_str),
+        Some("unavailable")
+    );
     ok_mock.set_mock_deadman_lease_claimed(true);
     let diag_resumed: GetDiagnosticsResponseDto =
         serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
@@ -1899,6 +1945,10 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
         Some("healthy")
     );
     ok_backend.shutdown();
+    assert!(
+        !ok_mock.is_deadman_lease_claimed(),
+        "shutdown() must call reset_deadman_lease()"
+    );
     let diag_stopped: GetDiagnosticsResponseDto =
         serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
     assert_eq!(diag_stopped.ownership, OwnershipState::Free);
@@ -2058,13 +2108,15 @@ fn issue_55_temp_profile_rollback_overlap_and_power_change_revocation() {
     );
 
     // Real power-state change (AC -> Battery via reconcile_power_state) must revoke Lease 1
-    // (revoke_on_power_state_change=true) and restore the battery base profile.
+    // (revoke_on_power_state_change=true) and restore the battery base profile BEFORE any
+    // get_active_leases_json() call.
     sysfs.set_file(ac_dir.join("online"), "0\n");
     backend.reconcile_power_state(false);
-    let leases_after_power: ucc_contracts::GetActiveLeasesResponseDto =
-        serde_json::from_str(&backend.get_active_leases_json(":1.55a", Some(1000))).unwrap();
     assert!(
-        leases_after_power.leases.is_empty(),
+        backend
+            .facade()
+            .active_temp_profile_lease_target()
+            .is_none(),
         "real AC->Battery reconcile_power_state must revoke power-state-bound TempProfile lease"
     );
     assert_ne!(
@@ -2077,6 +2129,9 @@ fn issue_55_temp_profile_rollback_overlap_and_power_change_revocation() {
         ucc_config::PROFILE_ID_QUIET,
         "power-state change must roll back expired/revoked quiet temp profile"
     );
+    let leases_after_power: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.55a", Some(1000))).unwrap();
+    assert!(leases_after_power.leases.is_empty());
 
     // Resume-time lease expiry: acquire a short-TTL TempProfile lease (quiet, distinct from base),
     // suspend, advance clock past TTL, and verify on_system_resume() revokes it and restores base.
@@ -2352,20 +2407,28 @@ fn issue_56_unified_ingress_deadline_propagates_to_execution() {
     // End-to-end IPC dispatch path: anchor 10 ms deadline via ucc_dbus::ipc::dispatch_json_rpc_with_identity_and_clock
     // with a shared MonotonicClock that advances to 11 ms between ingress and backend execution,
     // verifying neither transport nor backend re-anchors the window and webcam stays untouched.
-    struct SharedMockDbusClock {
+    // Advance 5 ms at ipc.rs remaining_budget check (so ipc.rs DOES forward deadline + 5 ms to
+    // backend.execute_action_json_with_deadline), then advance another 6 ms (11 ms total) so
+    // backend rejects at its entry/pre-hardware gate without re-anchoring and with 0 webcam writes.
+    struct TwoStepIpcClock {
         inner: Arc<MockClock>,
         calls: std::sync::atomic::AtomicUsize,
     }
-    impl ucc_dbus::MonotonicClock for SharedMockDbusClock {
+    impl ucc_dbus::MonotonicClock for TwoStepIpcClock {
         fn now(&self) -> std::time::Instant {
             let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 1 {
-                self.inner.advance(Duration::from_millis(11));
+                // First call was ingress_now (t0); second call in ipc.rs leaves 5 ms remaining,
+                // then immediately advance +6 ms (to t0 + 11 ms) before backend reads self.clock.now().
+                self.inner.advance(Duration::from_millis(5));
+                let t5 = ucc_hardware::Clock::now(self.inner.as_ref());
+                self.inner.advance(Duration::from_millis(6));
+                return t5;
             }
             ucc_hardware::Clock::now(self.inner.as_ref())
         }
     }
-    let ipc_clock = SharedMockDbusClock {
+    let ipc_clock = TwoStepIpcClock {
         inner: Arc::clone(&clock),
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
@@ -2398,11 +2461,39 @@ fn issue_56_unified_ingress_deadline_propagates_to_execution() {
                     ..
                 })
         ),
-        "IPC 10 ms deadline expired at 11 ms must cancel before hardware, got {ipc_dto:?}"
+        "IPC->backend 10 ms deadline expired at 11 ms must cancel before hardware, got {ipc_dto:?}"
     );
     assert_eq!(
         mock.journal().len(),
         writes_before_ipc,
         "IPC-expired 10 ms command must perform zero webcam hardware writes"
+    );
+
+    // Positive IPC dispatch with non-expired 10 ms budget applies cleanly.
+    struct StaticIpcClock(Arc<MockClock>);
+    impl ucc_dbus::MonotonicClock for StaticIpcClock {
+        fn now(&self) -> std::time::Instant {
+            ucc_hardware::Clock::now(self.0.as_ref())
+        }
+    }
+    let ok_ipc_clock = StaticIpcClock(Arc::clone(&clock));
+    let ok_ipc_resp = ucc_dbus::ipc::dispatch_json_rpc_with_identity_and_clock(
+        &backend,
+        &ipc_req,
+        &caller,
+        &ok_ipc_clock,
+        ucc_dbus::MonotonicClock::now(&ok_ipc_clock),
+    );
+    let ok_ipc_dto: ExecuteActionResponseDto = serde_json::from_str(
+        ok_ipc_resp
+            .result
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        matches!(ok_ipc_dto.outcome, ActionOutcome::Applied { .. }),
+        "non-expired IPC ExecuteActionJSON must apply cleanly, got {ok_ipc_dto:?}"
     );
 }

@@ -1383,6 +1383,7 @@ impl LiveUccdBackend {
         if self.record_dbus_client_disconnected(owner) {
             if let Some(_op_guard) = self.enter_worker_hw_op() {
                 self.reconcile_power_state(false);
+                self.reconcile_expired_temp_profile_leases();
             }
         }
     }
