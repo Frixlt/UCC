@@ -457,6 +457,28 @@ pub trait UccdBackend: Send + Sync + 'static {
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
+    /// Additive M16 method (`ExecuteActionJSON`) with remaining monotonic server-side budget
+    /// propagated from transport ingress (`#56`, `C06`).
+    fn execute_action_json_with_remaining_budget(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: ucc_contracts::PrivilegeLevel,
+        is_named_pipe: bool,
+        remaining_budget: Option<std::time::Duration>,
+    ) -> String {
+        if remaining_budget.is_some_and(|rem| rem.is_zero()) {
+            let dto = ucc_contracts::ExecuteActionResponseDto {
+                contract_version: ucc_contracts::CONTRACT_VERSION,
+                correlation_id: 0,
+                outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
+        self.execute_action_json(request_json, caller, uid, granted, is_named_pipe)
+    }
+
     /// Additive M16 method (`GetActiveLeasesJSON`): active leases DTO redacted for `viewer`.
     fn get_active_leases_json(&self, _viewer: &str, _viewer_uid: Option<u32>) -> String {
         let dto = ucc_contracts::GetActiveLeasesResponseDto {

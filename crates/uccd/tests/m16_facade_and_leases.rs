@@ -1386,3 +1386,500 @@ fn issue_64_p0_triad_running_dedup_and_handoff_idempotency() {
         .iter()
         .any(|w| matches!(w, PlatformWrite::SetPwup { enable: false, .. })));
 }
+
+#[test]
+fn issue_57_systemd_unit_grants_var_lib_ucc_and_journal_writes() {
+    use ucc_hardware::{MockPlatformBackend, PlatformCapabilities};
+
+    // 1. Verify uccd/uccd.service allows persistent /var/lib/ucc writes under ProtectSystem=strict.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let unit_path = manifest_dir.join("../../uccd/uccd.service");
+    let unit = std::fs::read_to_string(&unit_path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", unit_path.display()));
+    assert!(
+        unit.contains("ProtectSystem=strict"),
+        "uccd.service should keep ProtectSystem=strict hardening"
+    );
+    assert!(
+        unit.contains("StateDirectory=ucc"),
+        "uccd.service must declare StateDirectory=ucc for /var/lib/ucc (#57)"
+    );
+    assert!(
+        unit.contains("StateDirectoryMode=0700"),
+        "uccd.service must protect /var/lib/ucc with mode 0700 (#57)"
+    );
+    assert!(
+        unit.lines()
+            .any(|l| l.starts_with("ReadWritePaths=") && l.contains("/var/lib/ucc")),
+        "uccd.service ReadWritePaths must include /var/lib/ucc (#57)"
+    );
+
+    // 2. Verify live profile apply writes a clean durable record to var/lib/ucc/tx_journal.json.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut caps = PlatformCapabilities {
+        backend: ucc_hardware::PlatformBackendKind::Uwcc,
+        ..Default::default()
+    };
+    caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    let mock = Arc::new(MockPlatformBackend::new(caps));
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    backend.facade().mark_running(false);
+    assert!(backend.set_active_profile(ucc_config::PROFILE_ID_QUIET));
+
+    let journal_path = tmp.path().join("var/lib/ucc/tx_journal.json");
+    assert!(
+        journal_path.exists(),
+        "live profile apply must create persistent var/lib/ucc/tx_journal.json"
+    );
+    let replay = ucc_daemon_core::TxJournal::new(journal_path)
+        .replay_and_recover()
+        .expect("durable journal must replay cleanly");
+    assert!(
+        replay.unresolved_tx_ids.is_empty(),
+        "committed profile transaction must leave zero unresolved journal tx_ids"
+    );
+    assert!(replay.max_tx_id >= 1);
+}
+
+#[test]
+fn issue_35_m16_set_mux_boot_mode_routes_all_three_modes() {
+    use std::sync::Mutex;
+    use ucc_contracts::{ActionErrorCode, ActionOutcome};
+    use ucc_hardware::{
+        MockPlatformBackend, MuxBootMode, PlatformBackend, PlatformCapabilities, PlatformError,
+    };
+
+    struct MuxRecordingPlatform {
+        inner: MockPlatformBackend,
+        mux_writes: Mutex<Vec<MuxBootMode>>,
+    }
+    impl PlatformBackend for MuxRecordingPlatform {
+        fn kind(&self) -> ucc_hardware::PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(idx)
+        }
+        fn read_tdp_limits(&self, idx: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(idx)
+        }
+        fn set_tdp(&self, idx: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(idx, watts)
+        }
+        fn set_perf_profile(&self, profile: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn set_mux_boot_mode(&self, mode: MuxBootMode) -> Result<(), PlatformError> {
+            self.mux_writes.lock().unwrap().push(mode);
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut caps = PlatformCapabilities {
+        backend: ucc_hardware::PlatformBackendKind::Uwcc,
+        ..Default::default()
+    };
+    caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    let platform = Arc::new(MuxRecordingPlatform {
+        inner: MockPlatformBackend::new(caps),
+        mux_writes: Mutex::new(Vec::new()),
+    });
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestMuxDevice".to_string(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::new(MockSysfs::new()),
+        lighting_transport: Arc::new(MockLightingTransport::new()),
+        config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            tmp.path().join("sys"),
+            tmp.path().join("proc"),
+            default_process_runner(),
+            tmp.path().join("bin"),
+        ),
+        lid_policy: Default::default(),
+    })
+    .with_clock(Arc::new(MockClock::new()));
+    backend.facade().mark_running(false);
+
+    // Control privilege must be denied with AuthDenied.
+    let deny_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.display.set_mux_boot_mode"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetMuxBootMode { mode: 0 }),
+        lease: None,
+    })
+    .unwrap();
+    let deny_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &deny_req,
+        ":1.35",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(
+        deny_resp.outcome,
+        ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::AuthDenied
+    ));
+
+    // All three supported modes (0 -> mshybrid, 1 -> dgpu_only, 2 -> igpu_only) must route to platform.
+    for (mode, expected_str, expected_hw) in [
+        (0u8, "mshybrid", MuxBootMode::MsHybrid),
+        (1u8, "dgpu_only", MuxBootMode::DgpuOnly),
+        (2u8, "igpu_only", MuxBootMode::IgpuOnly),
+    ] {
+        let req = serde_json::to_string(&ActionRequest {
+            id: ActionId::new("core.display.set_mux_boot_mode"),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::SetMuxBootMode { mode }),
+            lease: None,
+        })
+        .unwrap();
+        let resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+            &req,
+            ":1.35",
+            Some(1000),
+            PrivilegeLevel::ManageHardware,
+            false,
+        ))
+        .unwrap();
+        match resp.outcome {
+            ActionOutcome::Applied { data, .. } => {
+                assert_eq!(data["mode"], expected_str);
+            }
+            other => panic!("SetMuxBootMode({mode}) must apply cleanly, got {other:?}"),
+        }
+        assert_eq!(
+            platform.mux_writes.lock().unwrap().last().copied(),
+            Some(expected_hw),
+            "SetMuxBootMode({mode}) must dispatch {expected_hw:?} to PlatformBackend"
+        );
+    }
+}
+
+#[test]
+fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
+    use ucc_contracts::OwnershipState;
+    use ucc_hardware::{MockPlatformBackend, PlatformCapabilities};
+
+    // 1. Unsupported platform: ownership=Free, domain_health.ec="unavailable", transition_status!="converged".
+    let tmp_unsup = tempfile::tempdir().unwrap();
+    let unsup_caps = PlatformCapabilities {
+        backend: ucc_hardware::PlatformBackendKind::Unsupported,
+        ..Default::default()
+    };
+    let unsup_backend = make_test_backend_with_sysfs(
+        tmp_unsup.path(),
+        Arc::new(MockPlatformBackend::new(unsup_caps)),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    unsup_backend.facade().mark_running(true);
+    let diag_unsup: GetDiagnosticsResponseDto =
+        serde_json::from_str(&unsup_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_unsup.ownership, OwnershipState::Free);
+    assert_eq!(
+        diag_unsup.domain_health.get("ec").map(String::as_str),
+        Some("unavailable")
+    );
+    assert_ne!(diag_unsup.transition_status, "converged");
+
+    // 2. Uwcc with legacy/unverified uwcc_info (no UWCC_FLAG_HAS_DEADMAN_TOKEN): ownership=Free, ec="unavailable".
+    let tmp_leg = tempfile::tempdir().unwrap();
+    let mut uwcc_caps = PlatformCapabilities {
+        backend: ucc_hardware::PlatformBackendKind::Uwcc,
+        ..Default::default()
+    };
+    uwcc_caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    let legacy_info = ucc_hardware::uwcc::UwccInfo {
+        api_version: ucc_hardware::uwcc::UWCC_API_VERSION,
+        flags: ucc_hardware::uwcc::UWCC_FLAG_HAS_EC | ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN,
+        ..Default::default()
+    };
+    let legacy_backend = make_test_backend_with_sysfs(
+        tmp_leg.path(),
+        Arc::new(MockPlatformBackend::new(uwcc_caps.clone())),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    )
+    .with_uwcc_info(legacy_info);
+    legacy_backend.facade().mark_running(false);
+    let diag_leg: GetDiagnosticsResponseDto =
+        serde_json::from_str(&legacy_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_leg.ownership, OwnershipState::Free);
+    assert_eq!(
+        diag_leg.domain_health.get("ec").map(String::as_str),
+        Some("unavailable")
+    );
+
+    // 3. Uwcc with verified C03 EC + dead-man token: ownership=Claimed, ec="healthy".
+    let tmp_ok = tempfile::tempdir().unwrap();
+    let verified_info = ucc_hardware::uwcc::UwccInfo {
+        api_version: ucc_hardware::uwcc::UWCC_API_VERSION,
+        flags: ucc_hardware::uwcc::UWCC_FLAG_HAS_EC
+            | ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN_TOKEN,
+        ..Default::default()
+    };
+    let ok_backend = make_test_backend_with_sysfs(
+        tmp_ok.path(),
+        Arc::new(MockPlatformBackend::new(uwcc_caps)),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    )
+    .with_uwcc_info(verified_info);
+    ok_backend.facade().mark_running(false);
+    let diag_ok: GetDiagnosticsResponseDto =
+        serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
+    assert!(
+        matches!(diag_ok.ownership, OwnershipState::Claimed(_)),
+        "verified live Uwcc EC must report Claimed ownership, got {:?}",
+        diag_ok.ownership
+    );
+    assert_eq!(
+        diag_ok.domain_health.get("ec").map(String::as_str),
+        Some("healthy")
+    );
+}
+
+#[test]
+fn issue_55_temp_profile_rollback_overlap_and_power_change_revocation() {
+    use ucc_contracts::{ActionOutcome, LeaseScope, LeaseSpec};
+    use ucc_hardware::{MockPlatformBackend, PlatformCapabilities};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut caps = PlatformCapabilities {
+        backend: ucc_hardware::PlatformBackendKind::Uwcc,
+        ..Default::default()
+    };
+    caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    let mock = Arc::new(MockPlatformBackend::new(caps));
+    let clock = Arc::new(MockClock::new());
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::clone(&clock),
+    );
+    backend.facade().mark_running(false);
+    assert!(backend.set_active_profile(ucc_config::PROFILE_ID_OFFICE));
+
+    // Acquire Lease 1 (quiet, priority 5, explicit, revoke_on_power_state_change=true).
+    let req1 = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: ucc_config::PROFILE_ID_QUIET.to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+        }),
+    })
+    .unwrap();
+    let resp1: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &req1,
+        ":1.55a",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(resp1.outcome, ActionOutcome::Applied { .. }));
+
+    // Acquire overlapping Lease 2 (high_performance, higher priority 10, session-bound).
+    let req2 = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: ucc_config::PROFILE_ID_HIGH_PERFORMANCE.to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(60_000),
+        }),
+    })
+    .unwrap();
+    let resp2: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &req2,
+        ":1.55b",
+        Some(1001),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(resp2.outcome, ActionOutcome::Applied { .. }));
+
+    // Find Lease 2's ID and release it; overlapping Lease 1 (quiet) must become effective!
+    let leases_dto: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.55b", Some(1001))).unwrap();
+    let lease2_id = leases_dto
+        .leases
+        .iter()
+        .find(|l| l.scope == LeaseScope::SessionBound)
+        .expect("session-bound lease 2 must exist")
+        .lease_id;
+    let rel_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.lease.release"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::ReleaseLease {
+            lease_id: lease2_id,
+        }),
+        lease: None,
+    })
+    .unwrap();
+    let rel_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &rel_req,
+        ":1.55b",
+        Some(1001),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(rel_resp.outcome, ActionOutcome::Applied { .. }));
+    assert_eq!(
+        backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .desired
+            .active_profile_id,
+        ucc_config::PROFILE_ID_QUIET,
+        "releasing higher-priority lease must restore next eligible overlapping lease (quiet)"
+    );
+
+    // Power-state change must revoke Lease 1 (revoke_on_power_state_change=true) and restore base (office).
+    backend.reconcile_temp_profile_leases_on_power_change();
+    assert_eq!(
+        backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .desired
+            .active_profile_id,
+        ucc_config::PROFILE_ID_OFFICE,
+        "power-state change must revoke power-bound lease and restore base profile (office)"
+    );
+}
+
+#[test]
+fn issue_56_unified_ingress_deadline_propagates_to_execution() {
+    use std::time::Duration;
+    use ucc_contracts::ActionOutcome;
+    use ucc_hardware::{MockPlatformBackend, PlatformCapabilities};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut caps = PlatformCapabilities {
+        backend: ucc_hardware::PlatformBackendKind::Uwcc,
+        ..Default::default()
+    };
+    caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    caps.device.webcam_switch = true;
+    let mock = Arc::new(MockPlatformBackend::new(caps));
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    backend.facade().mark_running(false);
+
+    // Request carries a generous 5000 ms deadline_ms in JSON, but ingress remaining_budget is 0ms
+    // (simulating full budget exhaustion during auth/offload queueing). Backend must cancel before
+    // execution with 0 hardware writes instead of re-anchoring a fresh 5000 ms window.
+    let req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.display.set_webcam"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: Some(5_000),
+        payload: ActionPayload::Core(CoreCommand::SetWebcam { enabled: false }),
+        lease: None,
+    })
+    .unwrap();
+    let before = mock.journal().len();
+    let resp: ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json_with_remaining_budget(
+            &req,
+            ":1.56",
+            Some(1000),
+            PrivilegeLevel::Control,
+            false,
+            Some(Duration::ZERO),
+        ))
+        .unwrap();
+    assert!(
+        matches!(resp.outcome, ActionOutcome::CancelledBeforeExecution),
+        "exhausted ingress remaining_budget must cancel before execution, got {resp:?}"
+    );
+    assert_eq!(
+        mock.journal().len(),
+        before,
+        "cancelled action must perform zero hardware writes"
+    );
+
+    // Non-zero remaining_budget allows execution normally.
+    let ok_resp: ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json_with_remaining_budget(
+            &req,
+            ":1.56",
+            Some(1000),
+            PrivilegeLevel::Control,
+            false,
+            Some(Duration::from_millis(250)),
+        ))
+        .unwrap();
+    assert!(
+        matches!(ok_resp.outcome, ActionOutcome::Applied { .. }),
+        "non-expired remaining_budget must apply normally, got {ok_resp:?}"
+    );
+}

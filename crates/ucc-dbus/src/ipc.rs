@@ -1407,7 +1407,8 @@ fn dispatch_inner(
             let deadline = parsed
                 .deadline_ms
                 .map(|ms| ingress_now + std::time::Duration::from_millis(ms));
-            if deadline.is_some_and(|dl| clock.now() >= dl) {
+            let remaining_budget = deadline.map(|dl| dl.saturating_duration_since(clock.now()));
+            if remaining_budget.is_some_and(|rem| rem.is_zero()) {
                 let dto = ucc_contracts::ExecuteActionResponseDto {
                     contract_version: ucc_contracts::CONTRACT_VERSION,
                     correlation_id: 0,
@@ -1420,12 +1421,13 @@ fn dispatch_inner(
             }
             IpcResponse::success(
                 req.id,
-                Value::String(backend.execute_action_json(
+                Value::String(backend.execute_action_json_with_remaining_budget(
                     request_json,
                     &caller.principal,
                     None,
                     granted,
                     true,
+                    remaining_budget,
                 )),
             )
         }

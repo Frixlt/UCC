@@ -2052,6 +2052,13 @@ impl LiveUccdBackend {
             let guard = self.lock_mutex(&self.last_power_state);
             (guard.is_some(), guard.as_deref() != Some(state_str))
         };
+        if prev_state_was_some && state_changed {
+            // #55: Revoke power-state-bound TempProfile leases when the physical/effective power state changes.
+            let base_id = self.base_profile_id_for_current_power_state();
+            if let Some(target_id) = self.facade.revoke_power_state_bound_leases(&base_id) {
+                self.apply_reconciled_lease_profile(&target_id, &base_id);
+            }
+        }
         let prev_effective = *self.lock_mutex(&self.last_effective_mode);
         let effective_changed = prev_effective != Some(effective_mode);
         let wc_uses_effective_fallback = policy_state_dec.profile_state == ProfileState::Wc

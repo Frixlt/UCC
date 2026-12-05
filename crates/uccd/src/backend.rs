@@ -2200,7 +2200,7 @@ impl LiveUccdBackend {
         self.activate_hardware();
     }
 
-    fn base_profile_id_for_current_power_state(&self) -> String {
+    pub(super) fn base_profile_id_for_current_power_state(&self) -> String {
         let state_key = ucc_dbus::UccdBackend::get_power_state(self);
         let settings = self.read_rw(&self.settings);
         if let Some(mapped_id) = settings.state_map.get(&state_key) {
@@ -2255,15 +2255,21 @@ impl LiveUccdBackend {
         }
     }
 
-    fn apply_reconciled_lease_profile(&self, target_id: &str, base_id: &str) {
+    pub(super) fn apply_reconciled_lease_profile(&self, target_id: &str, base_id: &str) {
         if ucc_config::is_read_only_preview() || !self.facade.allows_mutation() {
             return;
         }
-        if target_id.is_empty() || target_id == base_id {
-            let _ = ucc_dbus::UccdBackend::set_temp_profile(self, "");
+        let ok = if target_id.is_empty() || target_id == base_id {
+            ucc_dbus::UccdBackend::set_temp_profile(self, "")
         } else {
             let resolved = self.resolve_temp_profile_alias(target_id);
-            let _ = ucc_dbus::UccdBackend::set_temp_profile(self, &resolved);
+            ucc_dbus::UccdBackend::set_temp_profile(self, &resolved)
+        };
+        if !ok {
+            self.facade.state_store().commit_transition(|st| {
+                st.applied.mode_reapply_pending = true;
+                *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+            });
         }
     }
 
@@ -2482,6 +2488,7 @@ impl LiveUccdBackend {
         }
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
             self.facade.mark_running(self.is_vendor_unsupported());
+            self.reconcile_expired_temp_profile_leases();
         }
     }
 

@@ -4010,7 +4010,10 @@ macro_rules! impl_uccd_methods {
                 let worker_clock = std::sync::Arc::clone(&ingress_clock);
                 let out = match self
                     .offload_try(lane, Some((conn, Some(sender_str))), move |b| {
-                        if deadline.is_some_and(|dl| worker_clock.now() >= dl) {
+                        let remaining_budget = deadline.map(|dl| {
+                            dl.saturating_duration_since(worker_clock.now())
+                        });
+                        if remaining_budget.is_some_and(|rem| rem.is_zero()) {
                             let dto = ucc_contracts::ExecuteActionResponseDto {
                                 contract_version: ucc_contracts::CONTRACT_VERSION,
                                 correlation_id: 0,
@@ -4019,7 +4022,14 @@ macro_rules! impl_uccd_methods {
                             return serde_json::to_string(&dto)
                                 .unwrap_or_else(|_| "{}".to_string());
                         }
-                        b.execute_action_json(&req_owned, &caller, Some(caller_uid), granted, false)
+                        b.execute_action_json_with_remaining_budget(
+                            &req_owned,
+                            &caller,
+                            Some(caller_uid),
+                            granted,
+                            false,
+                            remaining_budget,
+                        )
                     })
                     .await
                 {

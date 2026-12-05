@@ -2079,10 +2079,38 @@ impl UccdBackend for LiveUccdBackend {
         granted: ucc_contracts::PrivilegeLevel,
         is_named_pipe: bool,
     ) -> String {
+        self.execute_action_json_with_remaining_budget(
+            request_json,
+            caller,
+            uid,
+            granted,
+            is_named_pipe,
+            None,
+        )
+    }
+
+    fn execute_action_json_with_remaining_budget(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: ucc_contracts::PrivilegeLevel,
+        is_named_pipe: bool,
+        remaining_budget: Option<std::time::Duration>,
+    ) -> String {
         use ucc_contracts::{
             ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand,
             ExecuteActionResponseDto, CONTRACT_VERSION,
         };
+
+        if remaining_budget.is_some_and(|rem| rem.is_zero()) {
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id: 0,
+                outcome: ActionOutcome::CancelledBeforeExecution,
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
 
         if self.is_shutting_down() {
             let dto = ExecuteActionResponseDto {
@@ -2120,13 +2148,24 @@ impl UccdBackend for LiveUccdBackend {
             &env.request.payload,
             ActionPayload::Core(CoreCommand::SetTempProfile { .. })
         );
-        let deadline_awake_ns = env.request.deadline_ms.map(|ms| {
-            self.facade
-                .clock()
-                .awake_now()
-                .as_nanos()
-                .saturating_add(ms.saturating_mul(1_000_000))
-        });
+        let deadline_awake_ns = if let Some(rem) = remaining_budget {
+            let rem_ns = rem.as_nanos().min(u64::MAX as u128) as u64;
+            Some(
+                self.facade
+                    .clock()
+                    .awake_now()
+                    .as_nanos()
+                    .saturating_add(rem_ns),
+            )
+        } else {
+            env.request.deadline_ms.map(|ms| {
+                self.facade
+                    .clock()
+                    .awake_now()
+                    .as_nanos()
+                    .saturating_add(ms.saturating_mul(1_000_000))
+            })
+        };
 
         // #61: Route ALL M16 commands through the single `ActionExecutor` pipeline so pre-auth,
         // ReadOnlyPreview, idempotency reservation/replay/conflict, lifecycle/ownership fencing,
@@ -2235,19 +2274,43 @@ impl UccdBackend for LiveUccdBackend {
         let hw_available = self.platform.is_available()
             && self.platform.kind() != ucc_hardware::PlatformBackendKind::Unsupported;
         let ro_preview = ucc_config::is_read_only_preview();
+        // On Uwcc, if a uwcc_info descriptor is attached, physical EC claim requires a valid
+        // C03 dead-man + EC capability report (agreeing with GetDriverHealthJSON).
+        let uwcc_ec_verified = if self.platform.kind() == ucc_hardware::PlatformBackendKind::Uwcc {
+            match self.uwcc_info {
+                Some(info) => super::system_info::classify_uwcc_deadman_health(Some(info)).0,
+                None => true,
+            }
+        } else {
+            true
+        };
+        let ec_live_owned = hw_available && !ro_preview && uwcc_ec_verified;
         // #52: Keep process lifecycle (`Running`) distinct from physical EC ownership and hardware
         // domain availability so diagnostics agree with `GetDriverHealthJSON` and capabilities.
-        if !hw_available || ro_preview {
+        if !ec_live_owned {
             if matches!(dto.ownership, ucc_contracts::OwnershipState::Claimed(_)) {
                 dto.ownership = ucc_contracts::OwnershipState::Free;
             }
             if dto.transition_status == "converged" {
                 dto.transition_status = "unknown".to_string();
             }
-        }
-        if !hw_available && dto.domain_health.get("ec").map(String::as_str) != Some("poisoned") {
-            dto.domain_health
-                .insert("ec".to_string(), "unavailable".to_string());
+            if dto.domain_health.get("ec").map(String::as_str) != Some("poisoned") {
+                dto.domain_health.insert(
+                    "ec".to_string(),
+                    if !hw_available || !uwcc_ec_verified {
+                        "unavailable".to_string()
+                    } else {
+                        "degraded".to_string()
+                    },
+                );
+            }
+            if !hw_available {
+                for (domain, health) in dto.domain_health.iter_mut() {
+                    if domain != "ec" && health.as_str() != "poisoned" {
+                        *health = "unavailable".to_string();
+                    }
+                }
+            }
         }
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
@@ -2339,9 +2402,9 @@ impl LiveUccdBackend {
             } => self.set_charge_thresholds_pair(*start_percent, *end_percent),
             CoreCommand::SetMuxBootMode { mode } => {
                 let mode_str = match mode {
-                    0 => "hybrid",
-                    1 => "dgpu",
-                    2 => "igpu",
+                    0 => "mshybrid",
+                    1 => "dgpu_only",
+                    2 => "igpu_only",
                     _ => {
                         return Err(ActionError::non_retryable(
                             ActionErrorCode::ValidationError,
