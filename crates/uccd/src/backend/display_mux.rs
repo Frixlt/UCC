@@ -288,6 +288,149 @@ impl LiveUccdBackend {
         Some((w, h, hz))
     }
 
+    fn parse_edid_dtd(dtd: &[u8]) -> Option<(i32, i32, i32)> {
+        if dtd.len() < 18 {
+            return None;
+        }
+        let pclk_10khz = u32::from(u16::from_le_bytes([dtd[0], dtd[1]]));
+        if pclk_10khz == 0 {
+            return None;
+        }
+        let h_active = u32::from(dtd[2]) | (u32::from(dtd[4] >> 4) << 8);
+        let h_blank = u32::from(dtd[3]) | (u32::from(dtd[4] & 0x0f) << 8);
+        let v_active = u32::from(dtd[5]) | (u32::from(dtd[7] >> 4) << 8);
+        let v_blank = u32::from(dtd[6]) | (u32::from(dtd[7] & 0x0f) << 8);
+        let total = u64::from(h_active.checked_add(h_blank)?)
+            .checked_mul(u64::from(v_active.checked_add(v_blank)?))?;
+        if h_active == 0 || v_active == 0 || total == 0 {
+            return None;
+        }
+        let hz = ((f64::from(pclk_10khz) * 10_000.0) / total as f64).round() as i32;
+        if (20..=1000).contains(&hz) {
+            Some((h_active as i32, v_active as i32, hz))
+        } else {
+            None
+        }
+    }
+
+    fn parse_displayid_detailed_timing(d: &[u8], pclk_unit_hz: f64) -> Option<(i32, i32, i32)> {
+        if d.len() < 20 {
+            return None;
+        }
+        let pclk_raw = u32::from(d[0]) | (u32::from(d[1]) << 8) | (u32::from(d[2]) << 16);
+        let pclk = u64::from(pclk_raw) + 1;
+        let h_active = u32::from(u16::from_le_bytes([d[4], d[5]])) + 1;
+        let h_blank = u32::from(u16::from_le_bytes([d[6], d[7]])) + 1;
+        let v_active = u32::from(u16::from_le_bytes([d[12], d[13]])) + 1;
+        let v_blank = u32::from(u16::from_le_bytes([d[14], d[15]])) + 1;
+        let total = u64::from(h_active + h_blank).checked_mul(u64::from(v_active + v_blank))?;
+        if total == 0 {
+            return None;
+        }
+        let hz = ((pclk as f64 * pclk_unit_hz) / total as f64).round() as i32;
+        if (20..=1000).contains(&hz) {
+            Some((h_active as i32, v_active as i32, hz))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn parse_edid_refresh_rates(edid: &[u8]) -> Vec<(i32, i32, i32)> {
+        let mut out = Vec::new();
+        if edid.len() < 128 {
+            return out;
+        }
+        // Base EDID 1.3/1.4: 4 Detailed Timing Descriptors at offsets 54, 72, 90, 108.
+        for off in [54usize, 72, 90, 108] {
+            if let Some(m) = Self::parse_edid_dtd(&edid[off..off + 18]) {
+                out.push(m);
+            }
+        }
+        // Extension blocks (128 bytes each).
+        let mut blk_start = 128usize;
+        while blk_start + 128 <= edid.len() {
+            let blk = &edid[blk_start..blk_start + 128];
+            match blk[0] {
+                // CEA-861 extension block
+                0x02 => {
+                    let dtd_start = usize::from(blk[2]);
+                    if (4..=127).contains(&dtd_start) {
+                        let mut off = dtd_start;
+                        while off + 18 <= 127 {
+                            if blk[off] == 0 && blk[off + 1] == 0 {
+                                break;
+                            }
+                            if let Some(m) = Self::parse_edid_dtd(&blk[off..off + 18]) {
+                                out.push(m);
+                            }
+                            off += 18;
+                        }
+                    }
+                }
+                // DisplayID 1.3 / 2.0 extension block
+                0x70 => {
+                    let payload_len = usize::from(blk[2]).min(121);
+                    let payload_end = (5 + payload_len).min(127);
+                    let mut off = 5usize;
+                    while off + 3 <= payload_end {
+                        let tag = blk[off];
+                        let len = usize::from(blk[off + 2]);
+                        let data_start = off + 3;
+                        let data_end = data_start.saturating_add(len).min(payload_end);
+                        match tag {
+                            // Type I Detailed Timing (DisplayID 1.3: 10 kHz units, 20 bytes/entry)
+                            0x03 => {
+                                let mut p = data_start;
+                                while p + 20 <= data_end {
+                                    if let Some(m) = Self::parse_displayid_detailed_timing(
+                                        &blk[p..p + 20],
+                                        10_000.0,
+                                    ) {
+                                        out.push(m);
+                                    }
+                                    p += 20;
+                                }
+                            }
+                            // Type VII Detailed Timing (DisplayID 2.0: 1 kHz units, 20 bytes/entry)
+                            0x22 => {
+                                let mut p = data_start;
+                                while p + 20 <= data_end {
+                                    if let Some(m) = Self::parse_displayid_detailed_timing(
+                                        &blk[p..p + 20],
+                                        1_000.0,
+                                    ) {
+                                        out.push(m);
+                                    }
+                                    p += 20;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if data_end <= off {
+                            break;
+                        }
+                        off = data_end;
+                    }
+                }
+                _ => {}
+            }
+            blk_start += 128;
+        }
+        out
+    }
+
+    fn read_connector_edid_bytes(path: &Path) -> Option<Vec<u8>> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(4096).read_to_end(&mut buf).ok()?;
+        if buf.len() >= 128 {
+            Some(buf)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn get_display_modes_json_impl(&self) -> String {
         let drm_dir = self.sys_root.join("sys/class/drm");
         let Ok(mut entries) = self.sysfs.read_dir(&drm_dir) else {
@@ -340,6 +483,18 @@ impl LiveUccdBackend {
             }
             if order.is_empty() {
                 continue;
+            }
+            if let Some(edid_bytes) = Self::read_connector_edid_bytes(&entry.join("edid")) {
+                for (ew, eh, ehz) in Self::parse_edid_refresh_rates(&edid_bytes) {
+                    if let Some(rates) = grouped.get_mut(&(ew, eh)) {
+                        if !rates.contains(&ehz) {
+                            rates.push(ehz);
+                        }
+                    }
+                }
+                for rates in grouped.values_mut() {
+                    rates.sort_unstable_by(|a, b| b.cmp(a));
+                }
             }
             let active = self
                 .sysfs
@@ -674,5 +829,47 @@ impl LiveUccdBackend {
             *self.lock_mutex(&self.prime_state_cache) = Some((self.clock.now(), result.clone()));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod edid_tests {
+    use super::*;
+
+    #[test]
+    fn parses_base_edid_60hz_and_displayid_240hz_for_2560x1600() {
+        let mut edid = vec![0u8; 256];
+        // Base EDID DTD at offset 54: 2560x1600 @ 60 Hz (hblank=160 -> 2720, vblank=52 -> 1652, pclk=269.61 MHz -> 26961)
+        let dtd = &mut edid[54..72];
+        dtd[0..2].copy_from_slice(&26961u16.to_le_bytes());
+        dtd[2] = (2560 & 0xff) as u8;
+        dtd[3] = (160 & 0xff) as u8;
+        dtd[4] = (((2560 >> 8) as u8) << 4) | ((160 >> 8) as u8);
+        dtd[5] = (1600 & 0xff) as u8;
+        dtd[6] = (52 & 0xff) as u8;
+        dtd[7] = (((1600 >> 8) as u8) << 4) | ((52 >> 8) as u8);
+
+        // Extension block 1: DisplayID 2.0 (tag 0x70) with Type VII Detailed Timing (tag 0x22) for 2560x1600 @ 240 Hz
+        // total = 2720 * 1652 = 4_493_440; 240 Hz => pclk = 1_078_426 kHz (stored as pclk - 1)
+        let ext = &mut edid[128..256];
+        ext[0] = 0x70;
+        ext[1] = 0x20;
+        ext[2] = 23; // payload len (3-byte block header + 20-byte descriptor)
+        ext[5] = 0x22; // Type VII Detailed Timing (1 kHz units)
+        ext[6] = 0x00;
+        ext[7] = 20;
+        let desc = &mut ext[8..28];
+        let pclk_val: u32 = 1_078_426 - 1;
+        desc[0] = (pclk_val & 0xff) as u8;
+        desc[1] = ((pclk_val >> 8) & 0xff) as u8;
+        desc[2] = ((pclk_val >> 16) & 0xff) as u8;
+        desc[4..6].copy_from_slice(&(2560u16 - 1).to_le_bytes());
+        desc[6..8].copy_from_slice(&(160u16 - 1).to_le_bytes());
+        desc[12..14].copy_from_slice(&(1600u16 - 1).to_le_bytes());
+        desc[14..16].copy_from_slice(&(52u16 - 1).to_le_bytes());
+
+        let parsed = LiveUccdBackend::parse_edid_refresh_rates(&edid);
+        assert!(parsed.contains(&(2560, 1600, 60)), "got {parsed:?}");
+        assert!(parsed.contains(&(2560, 1600, 240)), "got {parsed:?}");
     }
 }

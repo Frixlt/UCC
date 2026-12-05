@@ -9,6 +9,7 @@
 //!   (`Read`/`Control`/`ManageHardware` fail-closed) and EOF disconnect propagation.
 
 use serde_json::json;
+#[cfg(unix)]
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use ucc_contracts::{
@@ -20,6 +21,7 @@ use ucc_dbus::{
     IpcRequest, MockNamedPipeTransport, NamedPipeServer, UccdBackend,
 };
 
+#[cfg(unix)]
 const GOLDEN_ADDITIVE_M16_METHODS: &[&str] = &[
     "GetCapabilitiesJSON",
     "ExecuteActionJSON",
@@ -27,6 +29,7 @@ const GOLDEN_ADDITIVE_M16_METHODS: &[&str] = &[
     "GetDiagnosticsJSON",
 ];
 
+#[cfg(unix)]
 const GOLDEN_SIGNALS: &[&str] = &[
     "ProfileChanged",
     "ModeReapplyPendingChanged",

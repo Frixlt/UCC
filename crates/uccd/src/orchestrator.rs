@@ -1509,7 +1509,9 @@ impl DaemonRuntime {
                                                     | wmi_code::WIN_LOCK_ENABLE
                                                     | wmi_code::WIN_LOCK_TOGGLE
                                             ) {
-                                                if wmi_backend.is_recent_daemon_win_lock(400) {
+                                                const DAEMON_WIN_LOCK_SUPPRESS_MS: u64 = 1200;
+                                                if wmi_backend.is_recent_daemon_win_lock(DAEMON_WIN_LOCK_SUPPRESS_MS) {
+                                                    last_win_lock_trigger = Some(ucc_hardware::traits::RealClock.now());
                                                     continue;
                                                 }
                                                 if last_win_lock_trigger.is_some_and(|t| {

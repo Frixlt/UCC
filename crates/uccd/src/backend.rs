@@ -570,6 +570,8 @@ pub struct LiveUccdBackend {
     pub(super) nvml_ctgp_reapply_failures: AtomicU8,
     pub(super) last_daemon_win_lock_ms: AtomicU64,
     pub(super) mode_button_custom_max_prev: Mutex<Option<String>>,
+    /// Tracks hardware Fan Boost state toggled via `toggle_custom_max` hotkey (`#27`).
+    pub(super) fan_boost_hotkey_active: AtomicBool,
     pub(super) primed_read_only: AtomicBool,
     nvml_power_cache: Mutex<nvml_cache::NvmlPowerCache>,
     pub(super) mode_reapply_pending: AtomicBool,
@@ -884,6 +886,7 @@ impl LiveUccdBackend {
             nvml_ctgp_reapply_failures: AtomicU8::new(0),
             last_daemon_win_lock_ms: AtomicU64::new(0),
             mode_button_custom_max_prev: Mutex::new(None),
+            fan_boost_hotkey_active: AtomicBool::new(false),
             primed_read_only: AtomicBool::new(false),
             nvml_power_cache: Mutex::new(nvml_cache::NvmlPowerCache::default()),
             mode_reapply_pending: AtomicBool::new(false),
@@ -1261,6 +1264,7 @@ impl LiveUccdBackend {
                     code = format_args!("0x{:04x}", raw_evt.code),
                     "EC Fan Boost auto-off/state event received; syncing FanController"
                 );
+                self.fan_boost_hotkey_active.store(false, Ordering::SeqCst);
                 self.sync_fan_state_from_ec();
             }
             "sync_ec_safety" => {
@@ -1402,6 +1406,37 @@ impl LiveUccdBackend {
                 }
             }
             "toggle_custom_max" => {
+                if !ucc_config::is_read_only_preview()
+                    && !self.write_aborted_by_shutdown()
+                    && !self.is_vendor_unsupported()
+                    && self.platform.is_available()
+                {
+                    let next = !self.fan_boost_hotkey_active.load(Ordering::SeqCst);
+                    match self.platform.set_fan_boost(next) {
+                        Ok(()) => {
+                            self.fan_boost_hotkey_active.store(next, Ordering::SeqCst);
+                            tracing::info!(
+                                enabled = next,
+                                "WMI hotkey toggle_custom_max toggled hardware Fan Boost"
+                            );
+                            if !next {
+                                self.sync_fan_state_from_ec();
+                            }
+                            return;
+                        }
+                        Err(ucc_hardware::PlatformError::Unsupported(_)) => {
+                            // Fall through to legacy High Performance profile toggle on chassis
+                            // without hardware Fan Boost support.
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                enabled = next,
+                                "WMI hotkey toggle_custom_max: set_fan_boost failed: {err}"
+                            );
+                            return;
+                        }
+                    }
+                }
                 let prev_id = self.lock_mutex(&self.mode_button_custom_max_prev).take();
                 if let Some(prev) = prev_id {
                     let _ = self.set_temp_profile("");
@@ -2232,7 +2267,6 @@ impl LiveUccdBackend {
         if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
             return;
         }
-        self.facade.mark_suspended();
         self.cooler_suspending.store(true, Ordering::SeqCst);
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(true);
@@ -2241,26 +2275,18 @@ impl LiveUccdBackend {
                 status: "disconnected".to_string(),
             });
         }
-        self.sync_water_cooler_pwup(false);
-        if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
-            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
-                return;
-            }
-            if let Err(err) = self.platform.set_mode_enable(false) {
-                tracing::warn!(
-                    "Failed to disable EC mode-enable (0x0741 BIT(0)) before suspend: {err}"
-                );
-            }
-            if let Err(err) = self
-                .lock_mutex(&self.fan_controller)
-                .restore_auto(self.platform.as_ref())
-            {
-                tracing::warn!(
-                    "Failed to restore fans to firmware auto control before suspend: {err}"
-                );
-            }
+        let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
+            return;
         }
+        if !skip_hw {
+            self.lock_mutex(&self.fan_controller)
+                .clear_temporary_curves();
+        }
+        let _ = self
+            .facade
+            .suspend_with_platform(Arc::clone(&self.platform), skip_hw);
     }
 
     /// Restores lightbar idle state and experimental mode-button intercept on resume from sleep
@@ -2393,51 +2419,44 @@ impl LiveUccdBackend {
     pub fn emergency_ec_handoff(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.fan_control_enabled.store(false, Ordering::SeqCst);
-        if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
-            if let Err(err) = self.platform.set_mode_enable(false) {
-                tracing::warn!("Fallback EC set_mode_enable(false) failed: {err}");
-            }
-            if let Err(err) = self.platform.set_fans_auto() {
-                tracing::warn!("Fallback EC set_fans_auto() failed: {err}");
-            }
-        }
-        self.facade.mark_shutdown();
+        let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
+        let _ = self
+            .facade
+            .shutdown_with_platform(Arc::clone(&self.platform), skip_hw);
     }
 
-    /// Bounded hardware cleanup on shutdown (`M8.3`).
+    /// Bounded hardware cleanup on shutdown (`M8.3`, `#37`).
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.fan_control_enabled.store(false, Ordering::SeqCst);
-        if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
+        let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
+        if !skip_hw {
             *self.lock_mutex(&self.temporary_fan_curves) = None;
-            if let Err(err) = self.platform.set_mode_enable(false) {
-                if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
-                    tracing::warn!(
-                        "Failed to disable EC mode-enable (0x0741 BIT(0)) during shutdown: {err}"
-                    );
-                }
-            }
-            let auto_res = {
-                let mut ctrl = self.lock_mutex(&self.fan_controller);
-                ctrl.clear_temporary_curves();
-                ctrl.restore_auto(self.platform.as_ref())
-                    .map_err(|e| e.to_string())
-            };
-            if let Err(err) = auto_res {
-                tracing::warn!(
-                    "Failed to restore fans to firmware auto control during shutdown: {err}"
-                );
-            }
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
-                let _ = self.restore_cpu_defaults();
-            }
+            self.lock_mutex(&self.fan_controller)
+                .clear_temporary_curves();
             self.lock_mutex(&self.cooler_controller).on_disconnected();
             self.water_cooler_connected.store(false, Ordering::SeqCst);
-            self.sync_water_cooler_pwup(false);
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
-                let _ = self.lock_mutex(&self.lightbar_ctrl).shutdown();
-                self.lightbar_animating.store(false, Ordering::SeqCst);
-            }
+        }
+        let (_report, ran_fans_auto, port_panicked) = self
+            .facade
+            .shutdown_with_platform(Arc::clone(&self.platform), skip_hw);
+        if !skip_hw && port_panicked {
+            panic!("P0 shutdown hardware handoff callback panicked");
+        }
+        if !skip_hw && !ran_fans_auto {
+            // LifecycleCoordinator skips the P0 triad when shutdown arrives during `Starting`
+            // before ownership is marked active; ensure EC mode-enable and firmware auto fans are
+            // still restored if startup activation had already touched hardware (`ta_03`).
+            let _ = self.platform.set_pwup(false, 0);
+            let _ = self.platform.set_mode_enable(false);
+            let _ = self
+                .lock_mutex(&self.fan_controller)
+                .restore_auto(self.platform.as_ref());
+        }
+        if !skip_hw && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            let _ = self.restore_cpu_defaults();
+            let _ = self.lock_mutex(&self.lightbar_ctrl).shutdown();
+            self.lightbar_animating.store(false, Ordering::SeqCst);
         }
         if let Some(handle) = self.take_nvml_init_handle() {
             join_thread_with_deadline(
@@ -2447,6 +2466,5 @@ impl LiveUccdBackend {
                 self.clock.as_ref(),
             );
         }
-        self.facade.mark_shutdown();
     }
 }

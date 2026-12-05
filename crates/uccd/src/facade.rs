@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -24,7 +24,7 @@ use ucc_daemon_core::{
     StateStore, TxJournal,
 };
 use ucc_hardware::traits::Clock as HardwareClock;
-use ucc_hardware::PlatformCapabilities;
+use ucc_hardware::{PlatformBackend, PlatformCapabilities, PlatformError};
 
 /// Adapts `ucc_hardware::Clock` (including `MockClock`) to `ucc_core::clock::DeterministicClock`
 /// without introducing any wall-clock `Instant::now()` calls (`CLOCK_HYGIENE`).
@@ -54,21 +54,72 @@ impl DeterministicClock for HardwareClockBridge {
     }
 }
 
-/// No-op P0 safety port used when `LiveUccdBackend::shutdown()` already executes the live EC
-/// handoff and notifies `LifecycleCoordinator` to transition `StateStore` to `Stopped`.
-struct NoopP0SafetyPort;
+/// Real P0 safety hardware port bridging `LifecycleCoordinator` suspend/shutdown transitions to
+/// `PlatformBackend` (`#37`: PWUP -> mode-enable -> fans-auto).
+pub struct PlatformP0SafetyPort {
+    platform: Arc<dyn PlatformBackend>,
+    skip_hardware: bool,
+    ran_fans_auto: AtomicBool,
+    panicked: AtomicBool,
+}
 
-impl P0SafetyHardwarePort for NoopP0SafetyPort {
-    fn set_pwup(&self, _enable: bool, _level: u8) -> Result<(), String> {
-        Ok(())
+impl PlatformP0SafetyPort {
+    #[must_use]
+    pub fn new(platform: Arc<dyn PlatformBackend>, skip_hardware: bool) -> Self {
+        Self {
+            platform,
+            skip_hardware,
+            ran_fans_auto: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
+        }
     }
 
-    fn set_mode_enable(&self, _enable: bool) -> Result<(), String> {
-        Ok(())
+    #[must_use]
+    pub fn ran_fans_auto(&self) -> bool {
+        self.ran_fans_auto.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn panicked(&self) -> bool {
+        self.panicked.load(Ordering::Acquire)
+    }
+
+    fn run_guarded<F>(&self, f: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<(), PlatformError>,
+    {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(Ok(())) | Ok(Err(PlatformError::Unsupported(_))) => Ok(()),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => {
+                self.panicked.store(true, Ordering::Release);
+                Err("platform P0 callback panicked".to_string())
+            }
+        }
+    }
+}
+
+impl P0SafetyHardwarePort for PlatformP0SafetyPort {
+    fn set_pwup(&self, enable: bool, level: u8) -> Result<(), String> {
+        if self.skip_hardware {
+            return Ok(());
+        }
+        self.run_guarded(|| self.platform.set_pwup(enable, u32::from(level)))
+    }
+
+    fn set_mode_enable(&self, enable: bool) -> Result<(), String> {
+        if self.skip_hardware {
+            return Ok(());
+        }
+        self.run_guarded(|| self.platform.set_mode_enable(enable))
     }
 
     fn set_fans_auto(&self) -> Result<(), String> {
-        Ok(())
+        self.ran_fans_auto.store(true, Ordering::Release);
+        if self.skip_hardware {
+            return Ok(());
+        }
+        self.run_guarded(|| self.platform.set_fans_auto())
     }
 }
 
@@ -222,30 +273,37 @@ impl UccdFacade {
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Unified `ExecuteActionJSON(s) -> s` delegating to `ucc_daemon_core::ActionExecutor`.
+    /// Returns `true` when the M16 lifecycle state permits hardware/state mutations (`#36`).
     #[must_use]
-    pub fn execute_action_json(
+    pub fn allows_mutation(&self) -> bool {
+        !matches!(
+            self.state_store.snapshot().observed.lifecycle,
+            ucc_contracts::LifecycleState::Suspending
+                | ucc_contracts::LifecycleState::Suspended
+                | ucc_contracts::LifecycleState::ShuttingDown
+                | ucc_contracts::LifecycleState::Stopped
+        )
+    }
+
+    /// Parses, authorizes, and wraps an `ExecuteActionJSON` request into an `ActionEnvelope`.
+    pub fn prepare_action_envelope(
         &self,
         request_json: &str,
         caller: &str,
         uid: Option<u32>,
         granted: PrivilegeLevel,
         is_named_pipe: bool,
-    ) -> String {
+    ) -> Result<ActionEnvelope, ExecuteActionResponseDto> {
         let correlation_id = self.next_correlation_id.fetch_add(1, Ordering::Relaxed);
         self.executor
             .set_read_only_preview(ucc_config::is_read_only_preview());
-        let request = match ActionRequest::parse_pre_auth(request_json) {
-            Ok(req) => req,
-            Err(err) => {
-                let dto = ExecuteActionResponseDto {
-                    contract_version: CONTRACT_VERSION,
-                    correlation_id,
-                    outcome: ActionOutcome::Rejected(err),
-                };
-                return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        let request = ActionRequest::parse_pre_auth(request_json).map_err(|err| {
+            ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(err),
             }
-        };
+        })?;
 
         let required = match &request.payload {
             ucc_contracts::ActionPayload::Core(
@@ -255,15 +313,34 @@ impl UccdFacade {
             other => other.required_privilege(),
         };
         if granted < required {
-            let dto = ExecuteActionResponseDto {
+            return Err(ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
                 correlation_id,
                 outcome: ActionOutcome::Rejected(ucc_contracts::ActionError::non_retryable(
                     ucc_contracts::ActionErrorCode::AuthDenied,
                     format!("action requires {required:?} privilege (granted {granted:?})"),
                 )),
-            };
-            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+            });
+        }
+        if ucc_config::is_read_only_preview() {
+            return Err(ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(ucc_contracts::ActionError::non_retryable(
+                    ucc_contracts::ActionErrorCode::ReadOnlyPreview,
+                    "daemon is running in read-only preview mode",
+                )),
+            });
+        }
+        if !self.allows_mutation() {
+            return Err(ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(ucc_contracts::ActionError::non_retryable(
+                    ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                    "daemon lifecycle does not permit mutations (suspended or stopping)",
+                )),
+            });
         }
 
         let principal = build_caller_principal(caller, uid);
@@ -312,7 +389,7 @@ impl UccdFacade {
         } else {
             self.session_epoch.load(Ordering::Acquire)
         };
-        let env = ActionEnvelope {
+        Ok(ActionEnvelope {
             correlation_id,
             origin,
             auth: AuthContext {
@@ -322,8 +399,52 @@ impl UccdFacade {
             },
             session: Some(SessionIdentity::new(caller, gen, principal.quota_key)),
             request,
-        };
-        let dto = self.executor.execute(env);
+        })
+    }
+
+    /// Executes a validated `ActionEnvelope` against `ucc_daemon_core::ActionExecutor`.
+    #[must_use]
+    pub fn execute_envelope(&self, env: ActionEnvelope) -> ExecuteActionResponseDto {
+        self.executor.execute(env)
+    }
+
+    /// Commits a state revision bump after a production hardware controller confirms execution.
+    #[must_use]
+    pub fn record_hardware_applied(&self, correlation_id: u64) -> ExecuteActionResponseDto {
+        let rev = self
+            .state_store
+            .try_commit_transition_result(None, |st| {
+                st.desired.revisions.profile_gen =
+                    st.desired.revisions.profile_gen.saturating_add(1);
+                Ok::<_, ()>(())
+            })
+            .map(|(rev, _, _)| rev)
+            .unwrap_or_else(|_| self.state_store.snapshot().published_revision);
+        ExecuteActionResponseDto {
+            contract_version: CONTRACT_VERSION,
+            correlation_id,
+            outcome: ActionOutcome::Applied {
+                generation: rev,
+                data: serde_json::Value::Null,
+            },
+        }
+    }
+
+    /// Unified `ExecuteActionJSON(s) -> s` delegating to `ucc_daemon_core::ActionExecutor`.
+    #[must_use]
+    pub fn execute_action_json(
+        &self,
+        request_json: &str,
+        caller: &str,
+        uid: Option<u32>,
+        granted: PrivilegeLevel,
+        is_named_pipe: bool,
+    ) -> String {
+        let dto =
+            match self.prepare_action_envelope(request_json, caller, uid, granted, is_named_pipe) {
+                Ok(env) => self.execute_envelope(env),
+                Err(err_dto) => err_dto,
+            };
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
@@ -379,11 +500,31 @@ impl UccdFacade {
         }
     }
 
-    /// Transitions the core lifecycle to `Suspended` during system sleep (`PrepareForSleep(true)`).
-    pub fn mark_suspended(&self) {
-        if let Err(err) = self.lifecycle.suspend(Arc::new(NoopP0SafetyPort)) {
-            tracing::debug!("UccdFacade::mark_suspended transition skipped: {err}");
+    /// Transitions the core lifecycle to `Suspended` via the real `PlatformP0SafetyPort` (`#37`).
+    pub fn suspend_with_platform(
+        &self,
+        platform: Arc<dyn PlatformBackend>,
+        skip_hardware: bool,
+    ) -> Result<ucc_daemon_core::lifecycle::P0TriadReport, ucc_daemon_core::lifecycle::LifecycleError>
+    {
+        let port = Arc::new(PlatformP0SafetyPort::new(platform, skip_hardware));
+        let res = self.lifecycle.suspend(port);
+        match &res {
+            Ok(report) if !(report.pwup_ok && report.mode_enable_ok && report.fans_auto_ok) => {
+                tracing::warn!(
+                    pwup_ok = report.pwup_ok,
+                    mode_enable_ok = report.mode_enable_ok,
+                    fans_auto_ok = report.fans_auto_ok,
+                    ec_poisoned = report.ec_poisoned,
+                    "P0 suspend handoff completed in degraded state"
+                );
+            }
+            Err(err) => {
+                tracing::debug!("UccdFacade::suspend_with_platform transition skipped: {err}");
+            }
+            Ok(_) => {}
         }
+        res
     }
 
     /// Transitions the core lifecycle to `Resuming` on wake (`PrepareForSleep(false)`).
@@ -393,9 +534,28 @@ impl UccdFacade {
         }
     }
 
-    /// Transitions the core lifecycle to `ShuttingDown` / `Stopped` so late M16 mutations reject.
-    pub fn mark_shutdown(&self) {
-        let _ = self.lifecycle.shutdown(Arc::new(NoopP0SafetyPort));
+    /// Transitions the core lifecycle to `ShuttingDown` / `Stopped` via the real
+    /// `PlatformP0SafetyPort` (`#37`) so late M16 mutations reject and real EC handoff status is
+    /// propagated into `StateStore`.
+    pub fn shutdown_with_platform(
+        &self,
+        platform: Arc<dyn PlatformBackend>,
+        skip_hardware: bool,
+    ) -> (ucc_daemon_core::lifecycle::P0TriadReport, bool, bool) {
+        let port = Arc::new(PlatformP0SafetyPort::new(platform, skip_hardware));
+        let report = self.lifecycle.shutdown(Arc::clone(&port));
+        let ran_fans_auto = port.ran_fans_auto();
+        let panicked = port.panicked();
+        if !(report.pwup_ok && report.mode_enable_ok && report.fans_auto_ok) {
+            tracing::warn!(
+                pwup_ok = report.pwup_ok,
+                mode_enable_ok = report.mode_enable_ok,
+                fans_auto_ok = report.fans_auto_ok,
+                ec_poisoned = report.ec_poisoned,
+                "P0 shutdown handoff completed in degraded state"
+            );
+        }
+        (report, ran_fans_auto, panicked)
     }
 
     /// Returns a reference to the underlying `StateStore`.

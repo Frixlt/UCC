@@ -2451,22 +2451,19 @@ void MainWindow::onPrepareForSleep( bool goingToSleep )
 {
   if ( goingToSleep )
     return;
+  m_resumingFromSleep = true;
+  if ( m_resumeGraceTimer )
+    m_resumeGraceTimer->start();
+  statusBar()->showMessage( QStringLiteral( "Resuming from sleep…" ), 5000 );
   const bool connected = m_UccdClient && m_UccdClient->isConnected();
   if ( !connected )
   {
-    m_resumingFromSleep = true;
-    if ( m_resumeGraceTimer )
-      m_resumeGraceTimer->start();
     updateSidebarConnectionStatus( false );
     if ( m_connectionLabel )
       m_connectionLabel->setText( QStringLiteral( "Resuming from sleep…" ) );
-    statusBar()->showMessage( QStringLiteral( "Resuming from sleep…" ), 5000 );
   }
   else
   {
-    m_resumingFromSleep = false;
-    if ( m_resumeGraceTimer )
-      m_resumeGraceTimer->stop();
     updateConnectionStatusLabel();
   }
   if ( m_profileManager )

@@ -413,6 +413,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_webcam(&self, enabled: bool) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -492,6 +495,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_display_brightness(&self, brightness: i32) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -702,6 +708,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_temp_profile(&self, profile_name: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -795,6 +804,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_active_profile(&self, id: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -826,6 +838,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn apply_profile(&self, profile_json: &str) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1561,6 +1576,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_fn_lock_status(&self, status: bool) -> Result<(), String> {
+        if !self.facade.allows_mutation() {
+            return Err("daemon lifecycle does not permit mutations".to_string());
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Err("Hardware control is unavailable".to_string());
         };
@@ -1926,21 +1944,211 @@ impl UccdBackend for LiveUccdBackend {
         granted: ucc_contracts::PrivilegeLevel,
         is_named_pipe: bool,
     ) -> String {
+        use ucc_contracts::{
+            ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand,
+            ExecuteActionResponseDto, CONTRACT_VERSION,
+        };
+
         if self.is_shutting_down() {
-            let dto = ucc_contracts::ExecuteActionResponseDto {
-                contract_version: ucc_contracts::CONTRACT_VERSION,
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
                 correlation_id: 0,
-                outcome: ucc_contracts::ActionOutcome::Rejected(
-                    ucc_contracts::ActionError::non_retryable(
-                        ucc_contracts::ActionErrorCode::HardwareUnavailable,
-                        "daemon is shutting down",
-                    ),
-                ),
+                outcome: ActionOutcome::Rejected(ActionError::non_retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "daemon is shutting down",
+                )),
             };
             return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
         }
-        self.facade
-            .execute_action_json(request_json, caller, uid, granted, is_named_pipe)
+
+        let env = match self.facade.prepare_action_envelope(
+            request_json,
+            caller,
+            uid,
+            granted,
+            is_named_pipe,
+        ) {
+            Ok(env) => env,
+            Err(err_dto) => {
+                return serde_json::to_string(&err_dto).unwrap_or_else(|_| "{}".to_string());
+            }
+        };
+
+        let correlation_id = env.correlation_id;
+        let hw_rejected = |msg: &str| {
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(ActionError::non_retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    msg,
+                )),
+            };
+            serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+        };
+
+        match &env.request.payload {
+            // #34: Execute real hardware I/O BEFORE committing observed state in UccdFacade.
+            ActionPayload::Core(CoreCommand::SetWebcam { enabled }) => {
+                if !self.set_webcam(*enabled) {
+                    return hw_rejected("webcam hardware switch unavailable or write failed");
+                }
+                let dto = self.facade.execute_envelope(env);
+                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+            }
+            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent }) => {
+                if !self.set_display_brightness(i32::from(*percent)) {
+                    return hw_rejected("display brightness hardware unavailable or write failed");
+                }
+                let dto = self.facade.execute_envelope(env);
+                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+            }
+            ActionPayload::Core(CoreCommand::SetFnLockStatus { enabled }) => {
+                if let Err(err) = self.set_fn_lock_status(*enabled) {
+                    return hw_rejected(&format!("fn_lock hardware write failed: {err}"));
+                }
+                let dto = self.facade.execute_envelope(env);
+                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+            }
+            ActionPayload::Core(CoreCommand::SetTempProfile { profile_id }) => {
+                let resolved = {
+                    let s = self.read_rw(&self.settings);
+                    if s.get_profile(profile_id).is_some()
+                        || s.profiles
+                            .values()
+                            .any(|p| p.name.eq_ignore_ascii_case(profile_id))
+                    {
+                        profile_id.clone()
+                    } else {
+                        match profile_id.to_ascii_lowercase().as_str() {
+                            "performance" | "high_performance" => {
+                                "__high_performance__".to_string()
+                            }
+                            "quiet" | "powersave" => "__powersave__".to_string(),
+                            "balanced" => "__balanced__".to_string(),
+                            _ => profile_id.clone(),
+                        }
+                    }
+                };
+                if !self.set_temp_profile(&resolved) {
+                    return hw_rejected("temporary profile hardware transaction failed");
+                }
+                let dto = self.facade.execute_envelope(env);
+                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+            }
+            ActionPayload::Core(CoreCommand::ClearTempProfile) => {
+                if !self.set_temp_profile("") {
+                    return hw_rejected("failed clearing temporary profile on hardware");
+                }
+                let dto = self.facade.execute_envelope(env);
+                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+            }
+            // #35: Bind the 24 production CoreCommand variants to LiveUccdBackend controllers.
+            ActionPayload::Core(cmd)
+                if !matches!(
+                    cmd,
+                    CoreCommand::AcquireLease { .. } | CoreCommand::ReleaseLease { .. }
+                ) =>
+            {
+                let ok = match cmd {
+                    CoreCommand::SetActiveProfile { profile_id } => {
+                        self.set_active_profile(profile_id)
+                    }
+                    CoreCommand::ApplyProfile { profile_json } => self.apply_profile(profile_json),
+                    CoreCommand::AddCustomProfile { profile_json }
+                    | CoreCommand::SaveCustomProfile { profile_json }
+                    | CoreCommand::UpdateCustomProfile { profile_json } => {
+                        self.save_custom_profile(profile_json)
+                    }
+                    CoreCommand::DeleteCustomProfile { profile_id } => {
+                        self.delete_custom_profile(profile_id)
+                    }
+                    CoreCommand::SetManualPowerMode { mode } => self.set_manual_power_mode(mode),
+                    CoreCommand::SetStateMap {
+                        state_key,
+                        profile_id,
+                    } => self.set_state_map(state_key, profile_id),
+                    CoreCommand::SetBatchStateMap { entries } => {
+                        let map: serde_json::Map<String, serde_json::Value> = entries
+                            .iter()
+                            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                            .collect();
+                        let json_str = serde_json::Value::Object(map).to_string();
+                        self.set_batch_state_map(&json_str)
+                    }
+                    CoreCommand::SetModeButtonAction { action } => {
+                        self.set_mode_button_action(action.clone())
+                    }
+                    CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
+                        self.apply_fan_profiles(fan_profiles_json)
+                    }
+                    CoreCommand::RevertFanProfiles => self.revert_fan_profiles(),
+                    CoreCommand::SetNvidiaPowerOffset { offset_watts } => {
+                        self.set_nvidia_power_offset(*offset_watts)
+                    }
+                    CoreCommand::SetMuxBootMode { mode } => {
+                        let mode_str = match mode {
+                            0 => "hybrid",
+                            1 => "dgpu",
+                            2 => "igpu",
+                            _ => return hw_rejected("invalid mux boot mode"),
+                        };
+                        self.set_mux_boot_mode(mode_str)
+                    }
+                    CoreCommand::SetChargeThresholds {
+                        start_percent,
+                        end_percent,
+                    } => {
+                        let start = i32::from(*start_percent);
+                        let end = i32::from(*end_percent);
+                        let cur_end = self.get_charge_end_threshold();
+                        if cur_end >= 0 && end > cur_end {
+                            let end_ok = self.set_charge_end_threshold(end);
+                            end_ok && self.set_charge_start_threshold(start)
+                        } else {
+                            let start_ok = self.set_charge_start_threshold(start);
+                            start_ok && self.set_charge_end_threshold(end)
+                        }
+                    }
+                    CoreCommand::SetChargeProfile { profile } => self.set_charging_profile(profile),
+                    CoreCommand::SetPowerDeviceSettings { settings_json } => {
+                        self.set_power_device_settings_json(settings_json)
+                    }
+                    CoreCommand::SetKeyboardBacklightStates { states_json } => {
+                        self.set_keyboard_backlight_states_json(states_json)
+                    }
+                    CoreCommand::SetLightbarSettings { settings_json } => {
+                        self.set_lightbar_settings_json(settings_json)
+                    }
+                    CoreCommand::SetWaterCoolerFanSpeed { percent } => {
+                        self.set_water_cooler_fan_speed(i32::from(*percent))
+                    }
+                    CoreCommand::SetWaterCoolerPumpVoltage { voltage_code } => {
+                        self.set_water_cooler_pump_voltage(*voltage_code)
+                    }
+                    CoreCommand::SetWaterCoolerAutoControl { enabled } => {
+                        self.set_water_cooler_auto_control(*enabled)
+                    }
+                    CoreCommand::EnableWaterCooler { enabled } => {
+                        self.enable_water_cooler(*enabled)
+                    }
+                    CoreCommand::SetSensorDataCollectionStatus { enabled } => {
+                        self.set_sensor_data_collection_status(*enabled);
+                        true
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return hw_rejected("hardware controller rejected or failed command");
+                }
+                let dto = self.facade.record_hardware_applied(correlation_id);
+                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+            }
+            _ => {
+                let dto = self.facade.execute_envelope(env);
+                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+            }
+        }
     }
 
     fn get_active_leases_json(&self, viewer: &str, viewer_uid: Option<u32>) -> String {

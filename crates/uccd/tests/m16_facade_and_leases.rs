@@ -519,3 +519,134 @@ fn windows_named_pipe_quota_and_explicit_lease_ownership_survive_reconnect() {
         "reconnected Windows SID must own and release its ExplicitOrProfileBound lease: {rel_dto:?}"
     );
 }
+
+#[test]
+fn issue_34_35_36_37_27_production_m16_hardware_binding_and_lifecycle() {
+    use ucc_hardware::PlatformBackend as _;
+    let dir = tempfile::tempdir().unwrap();
+    let mut caps = PlatformCapabilities::default();
+    caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    caps.device.webcam_switch = true;
+    let mock = Arc::new(MockPlatformBackend::new(caps));
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "m16-hw-binding-test".into(),
+            platform: mock.clone(),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: ConfigManager::with_custom_path(dir.path().join("settings.json")),
+            sys_root: dir.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                dir.path().join("sys"),
+                dir.path().join("proc"),
+                default_process_runner(),
+                dir.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new())),
+    );
+    backend.activate_hardware();
+
+    // #34: SetWebcam via ExecuteActionJSON must actually invoke platform.set_webcam().
+    assert!(mock.read_webcam().unwrap());
+    let webcam_off = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.display.set_webcam"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetWebcam { enabled: false }),
+        lease: None,
+    })
+    .unwrap();
+    let resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &webcam_off,
+        ":1.50",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(resp.outcome, ActionOutcome::Applied { .. }),
+        "SetWebcam on webcam-capable platform must apply: {resp:?}"
+    );
+    assert!(
+        !mock.read_webcam().unwrap(),
+        "SetWebcam via ExecuteActionJSON must mutate real platform hardware"
+    );
+
+    // #35: Previously CapabilityUnavailable CoreCommand variants must execute on production backend.
+    let power_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.power.set_manual_mode"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetManualPowerMode {
+            mode: "ac".to_string(),
+        }),
+        lease: None,
+    })
+    .unwrap();
+    let power_resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &power_req,
+        ":1.50",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(
+        matches!(power_resp.outcome, ActionOutcome::Applied { .. }),
+        "SetManualPowerMode must succeed via bound production controller: {power_resp:?}"
+    );
+
+    // #27: toggle_custom_max hotkey toggles hardware Fan Boost ON then OFF without switching profile.
+    let active_before = backend.get_active_profile_json();
+    assert!(!mock.mock_fan_boost());
+    backend.handle_mode_button_action("toggle_custom_max", None);
+    assert!(
+        mock.mock_fan_boost(),
+        "toggle_custom_max must enable hardware Fan Boost"
+    );
+    assert_eq!(
+        backend.get_active_profile_json(),
+        active_before,
+        "toggle_custom_max must not clobber active profile when Fan Boost is supported"
+    );
+    backend.handle_mode_button_action("toggle_custom_max", None);
+    assert!(
+        !mock.mock_fan_boost(),
+        "second toggle_custom_max must disable Fan Boost"
+    );
+
+    // #37 + #36: Suspend executes real P0 handoff and blocks legacy mutators while suspended.
+    backend.on_system_suspend();
+    assert!(
+        !backend.set_webcam(true),
+        "legacy set_webcam must be rejected while M16 lifecycle is Suspended"
+    );
+    let suspended_resp: ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json(
+            &webcam_off,
+            ":1.50",
+            Some(1000),
+            PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+    assert!(
+        matches!(suspended_resp.outcome, ActionOutcome::Rejected(_)),
+        "ExecuteActionJSON must reject while Suspended: {suspended_resp:?}"
+    );
+
+    // #37: Shutdown runs real P0 handoff through LifecycleCoordinator.
+    backend.shutdown();
+    assert!(!backend.facade().allows_mutation());
+}

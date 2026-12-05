@@ -1550,6 +1550,15 @@ mod win32 {
         io_timeout_ms: u32,
     }
 
+    impl std::fmt::Debug for Win32NamedPipeConnection {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Win32NamedPipeConnection")
+                .field("pending_len", &self.pending.len())
+                .field("io_timeout_ms", &self.io_timeout_ms)
+                .finish()
+        }
+    }
+
     impl Drop for Win32NamedPipeConnection {
         fn drop(&mut self) {
             unsafe {
