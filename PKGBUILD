@@ -28,7 +28,7 @@ install=ucc.install
 # Low-impact local build (limits both Cargo and CMake/Ninja stages):
 #   UCC_SOURCE_DIR=/path/to/UCC MAKEFLAGS=-j2 makepkg -sf
 #   (or set CARGO_BUILD_JOBS=2 / CMAKE_BUILD_PARALLEL_LEVEL=2)
-_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'
+_release_sha256='99c96d98ea1ecd3c3f864145612ec965a20b8e648767506425975f21cf7268a6'
 if [[ -n ${UCC_SOURCE_DIR:-} ]]; then
   source=()
   sha256sums=()

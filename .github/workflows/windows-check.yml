@@ -14,6 +14,29 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      pkgbuild_sha_only: ${{ steps.detect.outputs.pkgbuild_sha_only }}
+    steps:
+      - name: Checkout PR merge commit for diff inspection
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+      - name: Detect PKGBUILD _release_sha256-only PR
+        id: detect
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "pkgbuild_sha_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 scripts/check_pkgbuild_sha_only.py \
+            --event-name "${{ github.event_name }}" \
+            --github-output "$GITHUB_OUTPUT"
+
   linux-contract-tests:
     name: Linux Windows-seam contract tests
     if: github.event_name == 'workflow_dispatch'
@@ -43,18 +66,25 @@ jobs:
 
   windows-gnu-cross-check:
     name: Cross-check (x86_64-pc-windows-gnu)
+    needs: [changes]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
+        if: needs.changes.outputs.pkgbuild_sha_only == 'true'
+        run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
+      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Install Rust toolchain
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           targets: x86_64-pc-windows-gnu
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: win-gnu-cross-v2
       # Intentional Linux-only exclusions (tracked in #46):
@@ -63,26 +93,36 @@ jobs:
       #   linux-contract-tests until those modules are #[cfg(target_os = "linux")]-gated.
       # - ucc-desktop, ucc-session-agent: Linux XDG/SNI/systemd user session daemons.
       - name: Cross-check Windows-supported crates (including CLI) for Windows GNU
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cargo check -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --target x86_64-pc-windows-gnu --locked
 
   windows-msvc-check:
     name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)
+    needs: [changes]
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
+        if: needs.changes.outputs.pkgbuild_sha_only == 'true'
+        shell: bash
+        run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
+      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Install Rust toolchain
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           components: clippy
       - name: Verify native Windows MSVC host target
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
         run: |
           rustc -vV | grep -F 'host: x86_64-pc-windows-msvc'
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: win-msvc-native-v3
           workspaces: |
@@ -93,23 +133,28 @@ jobs:
       #   Linux sysfs/ioctl modules in crates/ucc-hardware/src/lib.rs.
       # - ucc-desktop / ucc-session-agent: Linux-only XDG/SNI/systemd user session binaries.
       - name: Clippy on Windows MSVC (portable core, IPC, contracts, daemon-core, CLI)
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
         run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --all-targets --locked -- -D warnings
       - name: Test portable crates & Windows-supported CLI tests on Windows MSVC
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
         run: |
           cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --locked --no-fail-fast
           cargo test -p ucc-cli --lib --bins --test cli_tests --test cli_fan_payload_validation --test cli_v1_2_commands --locked --no-fail-fast
       - name: Smoke-test Windows ucc-cli binary
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
         run: |
           cargo run -p ucc-cli --locked -- --help | grep -qi 'usage'
       - name: Clippy & test stand UI and E6 registry on Windows MSVC
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
         run: |
           cargo clippy --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --locked --no-fail-fast
       - name: Smoke-test Windows ucc-stand-ui deliverables (TUI & GUI export)
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
         run: |
           cargo run --manifest-path tools/Cargo.toml -p ucc-stand-ui --locked -- --mode tui --steps 3 | grep -q 'UCC'
