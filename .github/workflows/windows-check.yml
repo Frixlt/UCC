@@ -60,6 +60,9 @@ jobs:
         with:
           shared-key: rust-primary-1.99.1
           save-if: "false"
+          workspaces: |
+            . -> target
+            tools -> tools/target
       - name: IPC & Named Pipe framing contract tests
         run: cargo test -p ucc-dbus --locked --test named_pipe_ipc --test ipc_framing
       - name: Windows WMI, power/display/lid, and WinRT BLE contract tests
