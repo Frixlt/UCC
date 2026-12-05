@@ -386,11 +386,12 @@ impl RamFanController {
         self.restore_firmware_auto_with_ec_lock(state, &ec_guard, extra_fan_mode_clear)
     }
 
-    /// Invalidates the cached EC curve state (e.g. after suspend/resume or EC reset).
+    /// Invalidates the cached EC curve tables (e.g. after suspend/resume or EC reset)
+    /// so the next `apply_curve` performs a full 94-byte upload while preserving
+    /// `custom_active` for drop-safe `0x07C6 BIT(2)` disarming if the EC retained it.
     pub fn invalidate_cache(&self) {
         let mut state = self.lock_state();
         state.applied_tables = None;
-        state.custom_active = false;
     }
 
     /// Clears cached custom-curve and/or fan-boost flags after an external restore-to-auto

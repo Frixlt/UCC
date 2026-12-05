@@ -254,6 +254,9 @@ impl<'a> StrictJsonParser<'a> {
                         }
                         let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                             .map_err(|_| "invalid UTF-8 in \\uXXXX escape".to_string())?;
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err("invalid hex in \\uXXXX escape".into());
+                        }
                         let code = u32::from_str_radix(hex, 16)
                             .map_err(|_| "invalid hex in \\uXXXX escape".to_string())?;
                         let ch = char::from_u32(code).ok_or_else(|| {
@@ -455,6 +458,9 @@ fn parse_hil_snapshot(path: &Path, repo_root: &Path) -> Result<HilSnapshot, Stri
             .strip_prefix("0x")
             .or_else(|| k.strip_prefix("0X"))
             .ok_or_else(|| format!("invalid ec_registers key '{k}': expected 0xXXXX"))?;
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex address '{k}' in ec_registers"));
+        }
         let addr = u16::from_str_radix(hex, 16)
             .map_err(|_| format!("invalid hex address '{k}' in ec_registers"))?;
         let JsonVal::Num(n) = v else {
@@ -771,11 +777,11 @@ fn run() -> Result<bool, String> {
     ));
     json.push_str(&format!(
         "    \"dsdt_aml_sha256\": {},\n",
-        json_escape(&manifest.dsdt_aml.sha256)
+        json_escape(&manifest.dsdt_aml.sha256.to_ascii_lowercase())
     ));
     json.push_str(&format!(
         "    \"dsdt_dsl_sha256\": {},\n",
-        json_escape(&manifest.dsdt_dsl.sha256)
+        json_escape(&manifest.dsdt_dsl.sha256.to_ascii_lowercase())
     ));
     json.push_str(&format!("    \"ssdt_count\": {}\n", manifest.ssdts.len()));
     json.push_str("  },\n");

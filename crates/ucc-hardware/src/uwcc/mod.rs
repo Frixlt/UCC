@@ -2569,7 +2569,6 @@ impl PlatformBackend for UwccBackend {
                         .store(ramfan_state.is_fan_boost_enabled(), Ordering::Release);
                     return Err(err);
                 }
-                *targets_guard = [None, None];
                 if had_manual_targets && !explicit_boost {
                     if let Err(err) = self.rmw_ec_bits_locked(
                         ec_guard,
@@ -2583,6 +2582,7 @@ impl PlatformBackend for UwccBackend {
                         return Err(err);
                     }
                 }
+                *targets_guard = [None, None];
                 Ok(())
             })
     }
