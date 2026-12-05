@@ -2,6 +2,7 @@
 //! Interactive Terminal UI (TUI) renderer and command dispatcher (`STAND.TUI`).
 
 use std::fmt::Write as _;
+use std::io::{self, BufRead, Write};
 
 use crate::session::{StandSession, StandUiError};
 
@@ -10,6 +11,9 @@ use crate::session::{StandSession, StandUiError};
 pub enum TuiAction {
     StepForward,
     StepBack,
+    Play(usize),
+    Pause,
+    Replay,
     Seek(usize),
     CreateBranch(String),
     SwitchBranch(String),
@@ -27,6 +31,20 @@ pub fn parse_tui_command(line: &str) -> Option<TuiAction> {
     };
     match cmd {
         "n" | "step" if parts.next().is_none() => Some(TuiAction::StepForward),
+        "pause" if parts.next().is_none() => Some(TuiAction::Pause),
+        "replay" if parts.next().is_none() => Some(TuiAction::Replay),
+        "play" | "start" => match parts.next() {
+            None => Some(TuiAction::Play(5)),
+            Some(arg) => {
+                if parts.next().is_some() {
+                    return None;
+                }
+                arg.parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0 && n <= 64)
+                    .map(TuiAction::Play)
+            }
+        },
         "p" | "back" if parts.next().is_none() => Some(TuiAction::StepBack),
         "q" | "quit" if parts.next().is_none() => Some(TuiAction::Quit),
         "fault-clear" if parts.next().is_none() => Some(TuiAction::ClearFaults),
@@ -68,6 +86,15 @@ pub fn apply_tui_action(
         }
         TuiAction::StepBack => {
             session.step_back()?;
+            Ok(true)
+        }
+        TuiAction::Play(steps) => {
+            session.run_steps(steps)?;
+            Ok(true)
+        }
+        TuiAction::Pause => Ok(true),
+        TuiAction::Replay => {
+            session.seek_to_step(0)?;
             Ok(true)
         }
         TuiAction::Seek(idx) => {
@@ -302,6 +329,116 @@ pub fn render_tui_frame(session: &StandSession, width: usize) -> String {
     out
 }
 
+/// Summary returned when [`run_interactive_tui`] terminates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiRunSummary {
+    pub commands_processed: usize,
+    pub playing: bool,
+    pub final_step: usize,
+    pub terminal_restored: bool,
+}
+
+const ANSI_ENTER_ALT_SCREEN: &str = "\x1b[?1049h\x1b[?25l";
+const ANSI_CLEAR_HOME: &str = "\x1b[2J\x1b[H";
+const ANSI_RESTORE_TERMINAL: &str = "\x1b[?25h\x1b[?1049l";
+
+struct TerminalGuard<'a, W: Write> {
+    writer: &'a mut W,
+    use_ansi: bool,
+    entered: bool,
+}
+
+impl<'a, W: Write> TerminalGuard<'a, W> {
+    fn enter(writer: &'a mut W, use_ansi: bool) -> io::Result<Self> {
+        if use_ansi {
+            writer.write_all(ANSI_ENTER_ALT_SCREEN.as_bytes())?;
+            writer.flush()?;
+        }
+        Ok(Self {
+            writer,
+            use_ansi,
+            entered: use_ansi,
+        })
+    }
+}
+
+impl<W: Write> Drop for TerminalGuard<'_, W> {
+    fn drop(&mut self) {
+        if self.use_ansi && self.entered {
+            let _ = self.writer.write_all(ANSI_RESTORE_TERMINAL.as_bytes());
+            let _ = self.writer.flush();
+        }
+    }
+}
+
+/// Runs an interactive TUI command/render loop over `input` and `output`,
+/// guaranteeing terminal restoration on normal exit, I/O error, or panic.
+pub fn run_interactive_tui<R: BufRead, W: Write>(
+    session: &mut StandSession,
+    mut input: R,
+    mut output: W,
+    width: usize,
+    use_ansi: bool,
+) -> io::Result<TuiRunSummary> {
+    let mut commands_processed = 0usize;
+    let mut playing = false;
+    {
+        let guard = TerminalGuard::enter(&mut output, use_ansi)?;
+        let mut status_msg = String::from("READY (play/pause/replay/n/p/seek/branch/switch/q)");
+        loop {
+            if guard.use_ansi {
+                guard.writer.write_all(ANSI_CLEAR_HOME.as_bytes())?;
+            }
+            let frame = render_tui_frame(session, width);
+            guard.writer.write_all(frame.as_bytes())?;
+            let state_tag = if playing { "PLAYING" } else { "PAUSED" };
+            writeln!(guard.writer, "[{state_tag}] {status_msg}\ncmd> ")?;
+            guard.writer.flush()?;
+
+            let mut line = String::new();
+            let read_bytes = input.read_line(&mut line)?;
+            if read_bytes == 0 {
+                break;
+            }
+            commands_processed += 1;
+            let trimmed = line.trim();
+            match parse_tui_command(trimmed) {
+                Some(action) => {
+                    match &action {
+                        TuiAction::Play(_) => playing = true,
+                        TuiAction::Pause
+                        | TuiAction::Replay
+                        | TuiAction::Seek(_)
+                        | TuiAction::StepBack => {
+                            playing = false;
+                        }
+                        _ => {}
+                    }
+                    match apply_tui_action(session, action) {
+                        Ok(true) => {
+                            status_msg = format!("OK (step={})", session.current_step());
+                        }
+                        Ok(false) => break,
+                        Err(err) => {
+                            playing = false;
+                            status_msg = format!("ERR: {err}");
+                        }
+                    }
+                }
+                None => {
+                    status_msg = format!("Unknown command: `{trimmed}`");
+                }
+            }
+        }
+    }
+    Ok(TuiRunSummary {
+        commands_processed,
+        playing,
+        final_step: session.current_step(),
+        terminal_restored: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +478,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn interactive_tui_loop_supports_play_pause_replay_and_restores_terminal() {
+        let mut session = StandSession::new(7, "tui-interactive-test");
+        let cmds = b"play 3\npause\nreplay\nn\nq\n";
+        let mut out = Vec::new();
+        let summary = run_interactive_tui(&mut session, &cmds[..], &mut out, 80, true).unwrap();
+        assert_eq!(summary.commands_processed, 5);
+        assert_eq!(summary.final_step, 1);
+        assert!(!summary.playing);
+        assert!(summary.terminal_restored);
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.starts_with(ANSI_ENTER_ALT_SCREEN));
+        assert!(rendered.ends_with(ANSI_RESTORE_TERMINAL));
+        assert!(rendered.contains("[PLAYING]"));
+        assert!(rendered.contains("[PAUSED]"));
     }
 }

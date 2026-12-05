@@ -1,27 +1,55 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `ucc-e6-registry`: Signed E0–E6 Evidence & Provenance Registry (`STAND.TRUSTED-E6`, `STAND.EVIDENCE`).
 //!
-//! Provides deterministic, pure-Rust, offline-first verification of hardware and simulation
-//! evidence records with:
+//! Provides deterministic, pure-Rust, offline-first public-key verification of hardware and
+//! simulation evidence records with:
 //! - E0–E6 provenance levels (`EvidenceLevel`)
 //! - Explicit hardware applicability tuples per capability (`HardwareApplicability`)
-//! - RFC 2104 HMAC-SHA256 keyed signature verification over length-prefixed canonical byte payloads
-//! - Key lifecycle management: registration, rotation (`RotatedOut`), and immediate `Revoked` invalidation
-//! - Monotonic `registry_epoch` anti-rollback protection across authenticated bundle updates
+//! - Strictly separated offline maintainer Ed25519 signing (`MaintainerSigner`) and runtime
+//!   public-key verification (`TrustedE6Registry` holding only public trust anchors, zero secrets)
+//! - RFC 8032 Ed25519 strict verification (`VerifyingKey::verify_strict`) over length-prefixed
+//!   domain-separated canonical byte payloads
+//! - Key lifecycle management: registration, expiry (`expires_at_epoch`), capability scope
+//!   (`allowed_capability_prefixes`), rotation (`RotatedOut`), and immediate `Revoked` invalidation
+//! - Monotonic `registry_epoch` anti-rollback protection and fail-closed rejection of legacy
+//!   v1/HMAC development-format bundles
 
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types)]
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::hint::black_box;
 
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use ucc_sim_runtime::{digest_to_hex, sha256, sha256_hex, Sha256Hasher};
+use ucc_sim_runtime::{digest_to_hex, sha256};
 
 /// Schema version for serialized [`RegistryBundle`] payloads.
-pub const E6_REGISTRY_SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 mandates Ed25519 public-key verification; legacy version 1 (HMAC-SHA256)
+/// development-format bundles are rejected fail-closed.
+pub const E6_REGISTRY_SCHEMA_VERSION: u32 = 2;
+
+const RECORD_SIGNING_DOMAIN: &str = "UCC-E6-RECORD-V2";
+const BUNDLE_SIGNING_DOMAIN: &str = "UCC-E6-BUNDLE-V2";
+
+/// Supported cryptographic signature algorithms for E6 records and bundles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignatureAlgorithm {
+    /// RFC 8032 Ed25519 asymmetric public-key signature (64-byte / 128-hex signature).
+    Ed25519,
+}
+
+impl SignatureAlgorithm {
+    /// Canonical lowercase algorithm identifier bound into signing payloads.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+        }
+    }
+}
 
 /// Provenance evidence tier (`E0` lowest .. `E6` highest hardware-signed proof).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -64,26 +92,16 @@ impl HardwareApplicability {
             ("firmware_revision", &self.firmware_revision),
             ("os_platform", &self.os_platform),
         ] {
-            if val.trim().is_empty()
-                || val != val.trim()
-                || val.chars().any(|c| c.is_control())
-                || val.contains('|')
-            {
-                return Err(RegistryError::InvalidField {
-                    field: field.to_string(),
-                    reason: "must be non-empty, trimmed, and free of control characters or `|`"
-                        .to_string(),
-                });
-            }
+            validate_identifier_field(field, val)?;
         }
         Ok(())
     }
 }
 
-/// Lifecycle state of a signing key in the trusted registry.
+/// Lifecycle state of a public signing key in the trusted registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyStatus {
-    /// Key is currently active and accepted for signing new records.
+    /// Key is currently active and accepted for signing new records and bundles.
     Active,
     /// Key was rotated out at `rotated_at_epoch`; valid only for historical records `<= rotated_at_epoch`.
     RotatedOut { rotated_at_epoch: u64 },
@@ -91,16 +109,160 @@ pub enum KeyStatus {
     Revoked { revoked_at_epoch: u64 },
 }
 
-/// Metadata for a registered signing key.
+/// Public trust-anchor metadata for a registered Ed25519 signing key.
+///
+/// Contains **only public material** — never private seeds or shared secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigningKeyRecord {
     pub key_id: String,
-    /// SHA-256 fingerprint of the key material (64 lowercase hex chars).
+    /// Lowercase 64-hex (32-byte) Ed25519 public verifying key.
+    pub public_key_hex: String,
+    /// SHA-256 fingerprint of the 32-byte Ed25519 public key (64 lowercase hex chars).
     pub key_fingerprint_sha256: String,
     pub owner_role: String,
     pub status: KeyStatus,
     pub created_at_epoch: u64,
+    /// Optional inclusive expiry epoch. Records/bundles with `registry_epoch > expires_at_epoch` are rejected.
+    pub expires_at_epoch: Option<u64>,
+    /// Optional capability ID prefix allowlist. Empty means unrestricted; non-empty restricts the key
+    /// to capabilities matching at least one prefix (exact match or `<prefix>.<rest>`).
+    pub allowed_capability_prefixes: Vec<String>,
     pub revocation_reason: Option<String>,
+}
+
+impl SigningKeyRecord {
+    /// Parses and validates the Ed25519 public key and verifies its SHA-256 fingerprint.
+    pub fn verifying_key(&self) -> Result<VerifyingKey, RegistryError> {
+        let bytes = decode_hex_fixed::<32>(&self.public_key_hex, "public_key_hex")?;
+        let computed_fp = digest_to_hex(&sha256(&bytes));
+        if computed_fp != self.key_fingerprint_sha256 {
+            return Err(RegistryError::FingerprintMismatch {
+                key_id: self.key_id.clone(),
+            });
+        }
+        VerifyingKey::from_bytes(&bytes).map_err(|_| RegistryError::InvalidPublicKey {
+            key_id: self.key_id.clone(),
+        })
+    }
+
+    /// Checks whether `capability_id` is authorized by this key's `allowed_capability_prefixes`.
+    pub fn allows_capability(&self, capability_id: &str) -> bool {
+        if self.allowed_capability_prefixes.is_empty() {
+            return true;
+        }
+        self.allowed_capability_prefixes.iter().any(|prefix| {
+            capability_id == prefix
+                || capability_id
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+    }
+}
+
+/// Offline maintainer Ed25519 signing handle.
+///
+/// Kept strictly separate from [`TrustedE6Registry`] so runtime verifiers never possess
+/// signing material. `Debug` output redacts private seed bytes.
+#[derive(Clone)]
+pub struct MaintainerSigner {
+    key_id: String,
+    signing_key: SigningKey,
+}
+
+impl fmt::Debug for MaintainerSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MaintainerSigner")
+            .field("key_id", &self.key_id)
+            .field("public_key_hex", &self.public_key_hex())
+            .field("signing_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl MaintainerSigner {
+    /// Constructs an offline maintainer signer from a 32-byte Ed25519 private seed.
+    pub fn from_seed_bytes(
+        key_id: impl Into<String>,
+        seed: [u8; 32],
+    ) -> Result<Self, RegistryError> {
+        let key_id = key_id.into();
+        validate_identifier_field("key_id", &key_id)?;
+        let signing_key = SigningKey::from_bytes(&seed);
+        Ok(Self {
+            key_id,
+            signing_key,
+        })
+    }
+
+    /// Key identifier associated with this maintainer signer.
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Lowercase 64-hex (32-byte) Ed25519 public verifying key.
+    pub fn public_key_hex(&self) -> String {
+        encode_hex(&self.signing_key.verifying_key().to_bytes())
+    }
+
+    /// Lowercase 64-hex SHA-256 fingerprint of the 32-byte Ed25519 public key.
+    pub fn key_fingerprint_sha256(&self) -> String {
+        digest_to_hex(&sha256(&self.signing_key.verifying_key().to_bytes()))
+    }
+
+    /// Signs an evidence record offline using Ed25519 over its canonical payload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_record(
+        &self,
+        record_id: impl Into<String>,
+        capability_id: impl Into<String>,
+        evidence_level: EvidenceLevel,
+        applicability: HardwareApplicability,
+        artifact_sha256: impl Into<String>,
+        git_commit_sha: impl Into<String>,
+        registry_epoch: u64,
+        summary: impl Into<String>,
+    ) -> Result<SignedEvidenceRecord, RegistryError> {
+        let mut record = SignedEvidenceRecord {
+            record_id: record_id.into(),
+            capability_id: capability_id.into(),
+            evidence_level,
+            applicability,
+            artifact_sha256: artifact_sha256.into(),
+            git_commit_sha: git_commit_sha.into(),
+            signer_key_id: self.key_id.clone(),
+            registry_epoch,
+            signature_algorithm: SignatureAlgorithm::Ed25519,
+            signature_hex: String::new(),
+            summary: summary.into(),
+        };
+        validate_record_fields(&record)?;
+        let payload = record.canonical_signing_payload();
+        let sig = self.signing_key.sign(&payload);
+        record.signature_hex = encode_hex(&sig.to_bytes());
+        Ok(record)
+    }
+
+    /// Signs a [`RegistryBundle`] snapshot offline using Ed25519 over its canonical payload.
+    pub fn sign_bundle(
+        &self,
+        registry_epoch: u64,
+        keys: BTreeMap<String, SigningKeyRecord>,
+        records: BTreeMap<String, SignedEvidenceRecord>,
+    ) -> Result<RegistryBundle, RegistryError> {
+        let mut bundle = RegistryBundle {
+            schema_version: E6_REGISTRY_SCHEMA_VERSION,
+            registry_epoch,
+            keys,
+            records,
+            bundle_signer_key_id: self.key_id.clone(),
+            signature_algorithm: SignatureAlgorithm::Ed25519,
+            bundle_signature_hex: String::new(),
+        };
+        let payload = bundle.canonical_signing_payload();
+        let sig = self.signing_key.sign(&payload);
+        bundle.bundle_signature_hex = encode_hex(&sig.to_bytes());
+        Ok(bundle)
+    }
 }
 
 /// Signed provenance evidence record for a single capability.
@@ -116,13 +278,11 @@ pub struct SignedEvidenceRecord {
     pub git_commit_sha: String,
     pub signer_key_id: String,
     pub registry_epoch: u64,
-    /// Lowercase 64-hex HMAC-SHA256 signature over canonical length-prefixed byte payload.
+    pub signature_algorithm: SignatureAlgorithm,
+    /// Lowercase 128-hex (64-byte) Ed25519 signature over canonical length-prefixed byte payload.
     pub signature_hex: String,
     pub summary: String,
 }
-
-const RECORD_SIGNING_DOMAIN: &str = "UCC-E6-RECORD-V1";
-const BUNDLE_SIGNING_DOMAIN: &str = "UCC-E6-BUNDLE-V1";
 
 #[inline]
 fn lp_len(len: usize) -> usize {
@@ -138,18 +298,10 @@ fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
     push_lp_bytes(buf, s.as_bytes());
 }
 
-fn hash_lp_bytes(hasher: &mut Sha256Hasher, bytes: &[u8]) {
-    hasher.update(&(bytes.len() as u64).to_be_bytes());
-    hasher.update(bytes);
-}
-
-fn hash_lp_str(hasher: &mut Sha256Hasher, s: &str) {
-    hash_lp_bytes(hasher, s.as_bytes());
-}
-
 impl SignedEvidenceRecord {
     fn canonical_signing_payload_len(&self) -> usize {
         lp_len(RECORD_SIGNING_DOMAIN.len())
+            + lp_len(self.signature_algorithm.as_str().len())
             + lp_len(self.record_id.len())
             + lp_len(self.capability_id.len())
             + 1
@@ -166,6 +318,7 @@ impl SignedEvidenceRecord {
 
     fn write_canonical_signing_payload(&self, out: &mut Vec<u8>) {
         push_lp_str(out, RECORD_SIGNING_DOMAIN);
+        push_lp_str(out, self.signature_algorithm.as_str());
         push_lp_str(out, &self.record_id);
         push_lp_str(out, &self.capability_id);
         out.push(self.evidence_level as u8);
@@ -180,22 +333,6 @@ impl SignedEvidenceRecord {
         push_lp_str(out, &self.summary);
     }
 
-    fn feed_canonical_signing_payload(&self, hasher: &mut Sha256Hasher) {
-        hash_lp_str(hasher, RECORD_SIGNING_DOMAIN);
-        hash_lp_str(hasher, &self.record_id);
-        hash_lp_str(hasher, &self.capability_id);
-        hasher.update(&[self.evidence_level as u8]);
-        hash_lp_str(hasher, &self.applicability.board_id);
-        hash_lp_str(hasher, &self.applicability.ec_model);
-        hash_lp_str(hasher, &self.applicability.firmware_revision);
-        hash_lp_str(hasher, &self.applicability.os_platform);
-        hash_lp_str(hasher, &self.artifact_sha256);
-        hash_lp_str(hasher, &self.git_commit_sha);
-        hash_lp_str(hasher, &self.signer_key_id);
-        hasher.update(&self.registry_epoch.to_be_bytes());
-        hash_lp_str(hasher, &self.summary);
-    }
-
     /// Produces the deterministic, length-prefixed canonical byte payload covered by `signature_hex`.
     pub fn canonical_signing_payload(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.canonical_signing_payload_len());
@@ -204,7 +341,7 @@ impl SignedEvidenceRecord {
     }
 }
 
-/// Serializable, HMAC-authenticated registry bundle for offline transport and anti-rollback verification.
+/// Serializable, Ed25519-signed registry bundle for offline transport and anti-rollback verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryBundle {
     pub schema_version: u32,
@@ -212,86 +349,39 @@ pub struct RegistryBundle {
     pub keys: BTreeMap<String, SigningKeyRecord>,
     pub records: BTreeMap<String, SignedEvidenceRecord>,
     pub bundle_signer_key_id: String,
+    pub signature_algorithm: SignatureAlgorithm,
     pub bundle_signature_hex: String,
 }
 
 impl RegistryBundle {
-    fn canonical_signing_payload_len(&self) -> usize {
-        let mut len = lp_len(BUNDLE_SIGNING_DOMAIN.len())
-            + 4
-            + 8
-            + lp_len(self.bundle_signer_key_id.len())
-            + 8;
-        for (map_key, key_rec) in &self.keys {
-            len += lp_len(map_key.len())
-                + lp_len(key_rec.key_id.len())
-                + lp_len(key_rec.key_fingerprint_sha256.len())
-                + lp_len(key_rec.owner_role.len())
-                + match key_rec.status {
-                    KeyStatus::Active => 1,
-                    KeyStatus::RotatedOut { .. } | KeyStatus::Revoked { .. } => 9,
-                }
-                + 8
-                + match &key_rec.revocation_reason {
-                    None => 1,
-                    Some(reason) => 1 + lp_len(reason.len()),
-                };
+    /// Deserializes a JSON registry bundle while failing closed on legacy v1/HMAC formats.
+    pub fn from_json_str(json: &str) -> Result<Self, RegistryError> {
+        let raw: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| RegistryError::MalformedBundleJson {
+                reason: e.to_string(),
+            })?;
+        let schema_version = raw.get("schema_version").and_then(|v| v.as_u64()).ok_or(
+            RegistryError::UnsupportedSchemaVersion {
+                found: 0,
+                expected: E6_REGISTRY_SCHEMA_VERSION,
+            },
+        )?;
+        if schema_version != u64::from(E6_REGISTRY_SCHEMA_VERSION) {
+            return Err(RegistryError::UnsupportedSchemaVersion {
+                found: u32::try_from(schema_version).unwrap_or(u32::MAX),
+                expected: E6_REGISTRY_SCHEMA_VERSION,
+            });
         }
-        len += 8;
-        for (map_key, rec) in &self.records {
-            len += lp_len(map_key.len())
-                + lp_len(rec.canonical_signing_payload_len())
-                + lp_len(rec.signature_hex.len());
-        }
-        len
-    }
-
-    fn feed_canonical_signing_payload(&self, hasher: &mut Sha256Hasher) {
-        hash_lp_str(hasher, BUNDLE_SIGNING_DOMAIN);
-        hasher.update(&self.schema_version.to_be_bytes());
-        hasher.update(&self.registry_epoch.to_be_bytes());
-        hash_lp_str(hasher, &self.bundle_signer_key_id);
-
-        hasher.update(&(self.keys.len() as u64).to_be_bytes());
-        for (map_key, key_rec) in &self.keys {
-            hash_lp_str(hasher, map_key);
-            hash_lp_str(hasher, &key_rec.key_id);
-            hash_lp_str(hasher, &key_rec.key_fingerprint_sha256);
-            hash_lp_str(hasher, &key_rec.owner_role);
-            match key_rec.status {
-                KeyStatus::Active => hasher.update(&[0u8]),
-                KeyStatus::RotatedOut { rotated_at_epoch } => {
-                    hasher.update(&[1u8]);
-                    hasher.update(&rotated_at_epoch.to_be_bytes());
-                }
-                KeyStatus::Revoked { revoked_at_epoch } => {
-                    hasher.update(&[2u8]);
-                    hasher.update(&revoked_at_epoch.to_be_bytes());
-                }
-            }
-            hasher.update(&key_rec.created_at_epoch.to_be_bytes());
-            match &key_rec.revocation_reason {
-                None => hasher.update(&[0u8]),
-                Some(reason) => {
-                    hasher.update(&[1u8]);
-                    hash_lp_str(hasher, reason);
-                }
-            }
-        }
-
-        hasher.update(&(self.records.len() as u64).to_be_bytes());
-        for (map_key, rec) in &self.records {
-            hash_lp_str(hasher, map_key);
-            hasher.update(&(rec.canonical_signing_payload_len() as u64).to_be_bytes());
-            rec.feed_canonical_signing_payload(hasher);
-            hash_lp_str(hasher, &rec.signature_hex);
-        }
+        serde_json::from_value(raw).map_err(|e| RegistryError::MalformedBundleJson {
+            reason: e.to_string(),
+        })
     }
 
     /// Produces the deterministic, length-prefixed canonical byte payload covered by `bundle_signature_hex`.
     pub fn canonical_signing_payload(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.canonical_signing_payload_len());
+        let mut out = Vec::new();
         push_lp_str(&mut out, BUNDLE_SIGNING_DOMAIN);
+        push_lp_str(&mut out, self.signature_algorithm.as_str());
         out.extend_from_slice(&self.schema_version.to_be_bytes());
         out.extend_from_slice(&self.registry_epoch.to_be_bytes());
         push_lp_str(&mut out, &self.bundle_signer_key_id);
@@ -300,1327 +390,825 @@ impl RegistryBundle {
         for (map_key, key_rec) in &self.keys {
             push_lp_str(&mut out, map_key);
             push_lp_str(&mut out, &key_rec.key_id);
+            push_lp_str(&mut out, &key_rec.public_key_hex);
             push_lp_str(&mut out, &key_rec.key_fingerprint_sha256);
             push_lp_str(&mut out, &key_rec.owner_role);
             match key_rec.status {
-                KeyStatus::Active => out.push(0u8),
+                KeyStatus::Active => out.push(0),
                 KeyStatus::RotatedOut { rotated_at_epoch } => {
-                    out.push(1u8);
+                    out.push(1);
                     out.extend_from_slice(&rotated_at_epoch.to_be_bytes());
                 }
                 KeyStatus::Revoked { revoked_at_epoch } => {
-                    out.push(2u8);
+                    out.push(2);
                     out.extend_from_slice(&revoked_at_epoch.to_be_bytes());
                 }
             }
             out.extend_from_slice(&key_rec.created_at_epoch.to_be_bytes());
+            match key_rec.expires_at_epoch {
+                None => out.push(0),
+                Some(exp) => {
+                    out.push(1);
+                    out.extend_from_slice(&exp.to_be_bytes());
+                }
+            }
+            out.extend_from_slice(
+                &(key_rec.allowed_capability_prefixes.len() as u64).to_be_bytes(),
+            );
+            for prefix in &key_rec.allowed_capability_prefixes {
+                push_lp_str(&mut out, prefix);
+            }
             match &key_rec.revocation_reason {
-                None => out.push(0u8),
+                None => out.push(0),
                 Some(reason) => {
-                    out.push(1u8);
+                    out.push(1);
                     push_lp_str(&mut out, reason);
                 }
             }
         }
 
         out.extend_from_slice(&(self.records.len() as u64).to_be_bytes());
+        let mut rec_buf = Vec::new();
         for (map_key, rec) in &self.records {
             push_lp_str(&mut out, map_key);
-            out.extend_from_slice(&(rec.canonical_signing_payload_len() as u64).to_be_bytes());
-            rec.write_canonical_signing_payload(&mut out);
+            rec_buf.clear();
+            rec.write_canonical_signing_payload(&mut rec_buf);
+            push_lp_bytes(&mut out, &rec_buf);
             push_lp_str(&mut out, &rec.signature_hex);
         }
-
         out
     }
 }
 
-/// Per-capability evaluation verdict against a required minimum [`EvidenceLevel`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CapabilityEvidenceVerdict {
-    Verified {
-        record_id: String,
-        level: EvidenceLevel,
-        registry_epoch: u64,
-    },
-    Missing,
-    InsufficientLevel {
-        found: EvidenceLevel,
-        required: EvidenceLevel,
-    },
-    Rejected {
-        reason: String,
-    },
-}
-
-/// Fail-closed errors returned by [`TrustedE6Registry`].
+/// Errors produced by [`TrustedE6Registry`] and [`MaintainerSigner`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RegistryError {
     #[error("invalid field `{field}`: {reason}")]
     InvalidField { field: String, reason: String },
-    #[error("unsupported registry schema version {found} (expected {expected})")]
-    UnsupportedSchema { found: u32, expected: u32 },
-    #[error("rollback detected: incoming epoch {incoming} <= committed epoch {committed}")]
-    RollbackDetected { incoming: u64, committed: u64 },
-    #[error("registry epoch overflow at u64::MAX")]
-    EpochOverflow,
-    #[error("duplicate key id `{0}`")]
-    DuplicateKey(String),
-    #[error("unknown signing key `{0}`")]
-    UnknownKey(String),
+
+    #[error("signing key `{key_id}` already exists")]
+    DuplicateKeyId { key_id: String },
+
+    #[error("signing key `{key_id}` not found in trust store")]
+    UnknownKeyId { key_id: String },
+
+    #[error("signing key `{key_id}` has an invalid Ed25519 public key")]
+    InvalidPublicKey { key_id: String },
+
+    #[error("signing key `{key_id}` public key does not match its SHA-256 fingerprint")]
+    FingerprintMismatch { key_id: String },
+
     #[error("signing key `{key_id}` is revoked (epoch {revoked_at_epoch})")]
     KeyRevoked {
         key_id: String,
         revoked_at_epoch: u64,
     },
-    #[error("signing key `{key_id}` was rotated out at epoch {rotated_at_epoch} (record epoch {record_epoch})")]
-    KeyRotatedOut {
+
+    #[error("signing key `{key_id}` is not active (required for this operation)")]
+    KeyNotActive { key_id: String },
+
+    #[error(
+        "signing key `{key_id}` expired at epoch {expires_at_epoch} (target epoch {target_epoch})"
+    )]
+    KeyExpired {
         key_id: String,
-        rotated_at_epoch: u64,
+        expires_at_epoch: u64,
+        target_epoch: u64,
+    },
+
+    #[error("signing key `{key_id}` is not authorized for capability `{capability_id}`")]
+    KeyScopeViolation {
+        key_id: String,
+        capability_id: String,
+    },
+
+    #[error(
+        "record `{record_id}` epoch {record_epoch} is outside valid window for key `{key_id}`"
+    )]
+    RecordEpochOutOfBounds {
+        record_id: String,
+        key_id: String,
         record_epoch: u64,
     },
-    #[error("missing secret verifier material for key `{0}`")]
-    MissingKeySecret(String),
-    #[error("invalid signature for record `{0}`")]
-    InvalidSignature(String),
-    #[error("duplicate record id `{0}`")]
-    DuplicateRecord(String),
-    #[error("serialization error: {0}")]
-    Serialization(String),
+
+    #[error("signature verification failed for `{target}`")]
+    InvalidSignature { target: String },
+
+    #[error(
+        "anti-rollback violation: bundle epoch {bundle_epoch} < current registry epoch {current_epoch}"
+    )]
+    RollbackDetected {
+        bundle_epoch: u64,
+        current_epoch: u64,
+    },
+
+    #[error("unsupported bundle schema_version {found} (expected {expected}; legacy v1/HMAC bundles are rejected fail-closed)")]
+    UnsupportedSchemaVersion { found: u32, expected: u32 },
+
+    #[error("malformed bundle JSON: {reason}")]
+    MalformedBundleJson { reason: String },
+
+    #[error("registry epoch overflow at u64::MAX")]
+    EpochOverflow,
+
+    #[error("illegal key lifecycle transition for `{key_id}`: {reason}")]
+    IllegalKeyTransition { key_id: String, reason: String },
+
+    #[error("bundle map key `{map_key}` does not match inner identifier `{inner_id}`")]
+    MapKeyMismatch { map_key: String, inner_id: String },
+
+    #[error("evidence record `{record_id}` already exists")]
+    DuplicateRecordId { record_id: String },
 }
 
-fn hmac_sha256_stream(key: &[u8], feed: impl FnOnce(&mut Sha256Hasher)) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut k_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let mut hashed = sha256(key);
-        k_block[..32].copy_from_slice(&hashed);
-        zeroize_bytes(&mut hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut i_pad = [0u8; BLOCK_SIZE];
-    let mut o_pad = [0u8; BLOCK_SIZE];
-    for ((ip, op), &b) in i_pad.iter_mut().zip(o_pad.iter_mut()).zip(k_block.iter()) {
-        *ip = b ^ 0x36;
-        *op = b ^ 0x5c;
-    }
-
-    let mut inner_hasher = Sha256Hasher::new();
-    inner_hasher.update(&i_pad);
-    feed(&mut inner_hasher);
-    let mut inner = inner_hasher.finalize();
-
-    let mut outer_hasher = Sha256Hasher::new();
-    outer_hasher.update(&o_pad);
-    outer_hasher.update(&inner);
-    let mac = outer_hasher.finalize();
-
-    zeroize_bytes(&mut k_block);
-    zeroize_bytes(&mut i_pad);
-    zeroize_bytes(&mut o_pad);
-    zeroize_bytes(&mut inner);
-
-    mac
-}
-
-/// Pure-Rust RFC 2104 HMAC-SHA256 using `ucc_sim_runtime::Sha256Hasher`.
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    hmac_sha256_stream(key, |h| h.update(message))
-}
-
-/// Constant-time byte slice equality to prevent timing leaks on MAC verification.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= black_box(x ^ y);
-    }
-    black_box(diff) == 0
-}
-
-fn zeroize_bytes(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        *b = black_box(0u8);
-    }
-    black_box(bytes);
-}
-
-fn is_lower_hex_len(s: &str, expected_len: usize) -> bool {
-    s.len() == expected_len
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn decode_lower_hex_32(s: &str) -> Option<[u8; 32]> {
-    let bytes = s.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let (chunks, remainder) = bytes.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (slot, &[hi_b, lo_b]) in out.iter_mut().zip(chunks) {
-        let hi = decode_lower_hex_nibble(hi_b)?;
-        let lo = decode_lower_hex_nibble(lo_b)?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-#[derive(Clone)]
-struct SecretBytes(Vec<u8>);
-
-impl SecretBytes {
-    fn from_slice(bytes: &[u8]) -> Self {
-        Self(bytes.to_vec())
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for SecretBytes {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("<REDACTED>")
-    }
-}
-
-impl Drop for SecretBytes {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.0);
-    }
-}
-
-/// Stateful, anti-rollback trusted E0–E6 evidence registry.
-#[derive(Clone)]
+/// Runtime public-key verifier and monotonic state store for E0–E6 provenance records.
+///
+/// Holds **only public trust anchors** (`SigningKeyRecord` with Ed25519 public keys).
+/// Private signing keys never enter this struct.
+#[derive(Debug, Clone, Default)]
 pub struct TrustedE6Registry {
     registry_epoch: u64,
     keys: BTreeMap<String, SigningKeyRecord>,
-    key_secrets: BTreeMap<String, SecretBytes>,
     records: BTreeMap<String, SignedEvidenceRecord>,
 }
 
-impl fmt::Debug for TrustedE6Registry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TrustedE6Registry")
-            .field("registry_epoch", &self.registry_epoch)
-            .field("keys", &self.keys)
-            .field(
-                "key_secrets",
-                &format_args!("<REDACTED ({} keys)>", self.key_secrets.len()),
-            )
-            .field("records", &self.records)
-            .finish()
-    }
-}
-
-impl Default for TrustedE6Registry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl TrustedE6Registry {
-    /// Creates an empty registry initialized at epoch `0`.
+    /// Creates an empty registry at `registry_epoch = 0`.
     pub fn new() -> Self {
-        Self {
-            registry_epoch: 0,
-            keys: BTreeMap::new(),
-            key_secrets: BTreeMap::new(),
-            records: BTreeMap::new(),
-        }
+        Self::default()
     }
 
-    /// Current committed monotonic registry epoch.
+    /// Current monotonic registry epoch.
     pub fn registry_epoch(&self) -> u64 {
         self.registry_epoch
     }
 
-    /// Returns all registered key metadata records.
+    /// Registered public trust anchors.
     pub fn keys(&self) -> &BTreeMap<String, SigningKeyRecord> {
         &self.keys
     }
 
-    /// Returns all stored evidence records.
+    /// Verified evidence records currently held in the registry.
     pub fn records(&self) -> &BTreeMap<String, SignedEvidenceRecord> {
         &self.records
     }
 
-    fn validate_key_id(key_id: &str) -> Result<(), RegistryError> {
-        if key_id.trim().is_empty()
-            || key_id != key_id.trim()
-            || key_id.chars().any(|c| c.is_control())
-        {
-            return Err(RegistryError::InvalidField {
-                field: "key_id".to_string(),
-                reason: "must be non-empty, trimmed, and free of control characters".to_string(),
-            });
-        }
-        Ok(())
+    fn next_epoch(&self) -> Result<u64, RegistryError> {
+        self.registry_epoch
+            .checked_add(1)
+            .ok_or(RegistryError::EpochOverflow)
     }
 
-    fn validate_owner_role(owner_role: &str) -> Result<(), RegistryError> {
-        if owner_role.trim().is_empty()
-            || owner_role != owner_role.trim()
-            || owner_role.chars().any(|c| c.is_control())
-        {
-            return Err(RegistryError::InvalidField {
-                field: "owner_role".to_string(),
-                reason: "must be non-empty, trimmed, and free of control characters".to_string(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Registers a new active signing key and advances `registry_epoch` by 1.
-    pub fn register_key(
+    /// Registers a new active Ed25519 public trust anchor, incrementing `registry_epoch`.
+    pub fn register_public_key(
         &mut self,
         key_id: impl Into<String>,
         owner_role: impl Into<String>,
-        secret: &[u8],
+        public_key_hex: impl Into<String>,
+        expires_at_epoch: Option<u64>,
+        allowed_capability_prefixes: Vec<String>,
     ) -> Result<&SigningKeyRecord, RegistryError> {
         let key_id = key_id.into();
         let owner_role = owner_role.into();
-        Self::validate_key_id(&key_id)?;
-        Self::validate_owner_role(&owner_role)?;
-        if secret.len() < 16 {
-            return Err(RegistryError::InvalidField {
-                field: "secret".to_string(),
-                reason: "key material must be at least 16 bytes".to_string(),
-            });
+        let public_key_hex = public_key_hex.into();
+
+        validate_identifier_field("key_id", &key_id)?;
+        validate_identifier_field("owner_role", &owner_role)?;
+        for prefix in &allowed_capability_prefixes {
+            validate_identifier_field("allowed_capability_prefixes", prefix)?;
         }
         if self.keys.contains_key(&key_id) {
-            return Err(RegistryError::DuplicateKey(key_id));
+            return Err(RegistryError::DuplicateKeyId { key_id });
         }
 
-        let next_epoch = self
-            .registry_epoch
-            .checked_add(1)
-            .ok_or(RegistryError::EpochOverflow)?;
+        let next_epoch = self.next_epoch()?;
+        if let Some(exp) = expires_at_epoch {
+            if exp < next_epoch {
+                return Err(RegistryError::InvalidField {
+                    field: "expires_at_epoch".to_string(),
+                    reason: format!("expiry epoch {exp} < created_at_epoch {next_epoch}"),
+                });
+            }
+        }
+
+        let pk_bytes = decode_hex_fixed::<32>(&public_key_hex, "public_key_hex")?;
+        VerifyingKey::from_bytes(&pk_bytes).map_err(|_| RegistryError::InvalidPublicKey {
+            key_id: key_id.clone(),
+        })?;
+        let key_fingerprint_sha256 = digest_to_hex(&sha256(&pk_bytes));
+
         self.registry_epoch = next_epoch;
         let rec = SigningKeyRecord {
             key_id: key_id.clone(),
-            key_fingerprint_sha256: sha256_hex(secret),
+            public_key_hex,
+            key_fingerprint_sha256,
             owner_role,
             status: KeyStatus::Active,
             created_at_epoch: next_epoch,
+            expires_at_epoch,
+            allowed_capability_prefixes,
             revocation_reason: None,
         };
-        self.key_secrets
-            .insert(key_id.clone(), SecretBytes::from_slice(secret));
         self.keys.insert(key_id.clone(), rec);
-        Ok(self.keys.get(&key_id).expect("inserted key must exist"))
+        Ok(&self.keys[&key_id])
     }
 
-    /// Rotates `old_key_id` out and registers `new_key_id` as `Active`.
-    /// Historical records signed by `old_key_id` at `<= old_epoch` remain verifiable;
-    /// any new record signed by `old_key_id` after rotation is rejected.
+    /// Atomically rotates an active key to `RotatedOut` and activates a replacement public key.
     pub fn rotate_key(
         &mut self,
         old_key_id: &str,
         new_key_id: impl Into<String>,
-        owner_role: impl Into<String>,
-        new_secret: &[u8],
+        new_owner_role: impl Into<String>,
+        new_public_key_hex: impl Into<String>,
+        new_expires_at_epoch: Option<u64>,
+        new_allowed_capability_prefixes: Vec<String>,
     ) -> Result<&SigningKeyRecord, RegistryError> {
+        let new_key_id = new_key_id.into();
+        let new_owner_role = new_owner_role.into();
+        let new_public_key_hex = new_public_key_hex.into();
+
+        validate_identifier_field("new_key_id", &new_key_id)?;
+        validate_identifier_field("new_owner_role", &new_owner_role)?;
+        for prefix in &new_allowed_capability_prefixes {
+            validate_identifier_field("new_allowed_capability_prefixes", prefix)?;
+        }
+        if self.keys.contains_key(&new_key_id) {
+            return Err(RegistryError::DuplicateKeyId { key_id: new_key_id });
+        }
+
         let old_key = self
             .keys
             .get(old_key_id)
-            .ok_or_else(|| RegistryError::UnknownKey(old_key_id.to_string()))?;
-        match old_key.status {
-            KeyStatus::Active => {}
-            KeyStatus::RotatedOut { rotated_at_epoch } => {
-                return Err(RegistryError::KeyRotatedOut {
-                    key_id: old_key_id.to_string(),
-                    rotated_at_epoch,
-                    record_epoch: self.registry_epoch,
-                });
-            }
-            KeyStatus::Revoked { revoked_at_epoch } => {
-                return Err(RegistryError::KeyRevoked {
-                    key_id: old_key_id.to_string(),
-                    revoked_at_epoch,
-                });
-            }
-        }
-
-        let new_id = new_key_id.into();
-        let owner_role = owner_role.into();
-        Self::validate_key_id(&new_id)?;
-        Self::validate_owner_role(&owner_role)?;
-        if new_secret.len() < 16 {
-            return Err(RegistryError::InvalidField {
-                field: "new_secret".to_string(),
-                reason: "key material must be at least 16 bytes".to_string(),
+            .ok_or_else(|| RegistryError::UnknownKeyId {
+                key_id: old_key_id.to_string(),
+            })?;
+        if old_key.status != KeyStatus::Active {
+            return Err(RegistryError::KeyNotActive {
+                key_id: old_key_id.to_string(),
             });
         }
-        if self.keys.contains_key(&new_id) {
-            return Err(RegistryError::DuplicateKey(new_id));
+
+        let next_epoch = self.next_epoch()?;
+        if let Some(exp) = new_expires_at_epoch {
+            if exp < next_epoch {
+                return Err(RegistryError::InvalidField {
+                    field: "new_expires_at_epoch".to_string(),
+                    reason: format!("expiry epoch {exp} < created_at_epoch {next_epoch}"),
+                });
+            }
         }
 
-        let rotated_at = self.registry_epoch;
-        let next_epoch = self
-            .registry_epoch
-            .checked_add(1)
-            .ok_or(RegistryError::EpochOverflow)?;
+        let pk_bytes = decode_hex_fixed::<32>(&new_public_key_hex, "new_public_key_hex")?;
+        VerifyingKey::from_bytes(&pk_bytes).map_err(|_| RegistryError::InvalidPublicKey {
+            key_id: new_key_id.clone(),
+        })?;
+        let key_fingerprint_sha256 = digest_to_hex(&sha256(&pk_bytes));
 
+        let rotated_at = self.registry_epoch;
+        self.registry_epoch = next_epoch;
         if let Some(old_mut) = self.keys.get_mut(old_key_id) {
             old_mut.status = KeyStatus::RotatedOut {
                 rotated_at_epoch: rotated_at,
             };
         }
-        self.registry_epoch = next_epoch;
         let rec = SigningKeyRecord {
-            key_id: new_id.clone(),
-            key_fingerprint_sha256: sha256_hex(new_secret),
-            owner_role,
+            key_id: new_key_id.clone(),
+            public_key_hex: new_public_key_hex,
+            key_fingerprint_sha256,
+            owner_role: new_owner_role,
             status: KeyStatus::Active,
             created_at_epoch: next_epoch,
+            expires_at_epoch: new_expires_at_epoch,
+            allowed_capability_prefixes: new_allowed_capability_prefixes,
             revocation_reason: None,
         };
-        self.key_secrets
-            .insert(new_id.clone(), SecretBytes::from_slice(new_secret));
-        self.keys.insert(new_id.clone(), rec);
-        Ok(self.keys.get(&new_id).expect("inserted key must exist"))
+        self.keys.insert(new_key_id.clone(), rec);
+        Ok(&self.keys[&new_key_id])
     }
 
-    /// Permanently revokes `key_id`, zeroizes and removes its secret material, and advances `registry_epoch`.
-    /// All records signed by `key_id` immediately fail verification.
+    /// Permanently revokes a key; all records signed by it immediately fail verification.
     pub fn revoke_key(
         &mut self,
         key_id: &str,
         reason: impl Into<String>,
     ) -> Result<(), RegistryError> {
         let reason = reason.into();
-        if reason.trim().is_empty() {
-            return Err(RegistryError::InvalidField {
-                field: "reason".to_string(),
-                reason: "revocation reason must be non-empty".to_string(),
-            });
-        }
-        let Some(rec) = self.keys.get(key_id) else {
-            return Err(RegistryError::UnknownKey(key_id.to_string()));
-        };
-        if let KeyStatus::Revoked { revoked_at_epoch } = rec.status {
-            return Err(RegistryError::KeyRevoked {
-                key_id: key_id.to_string(),
-                revoked_at_epoch,
-            });
-        }
-
-        let next_epoch = self
-            .registry_epoch
-            .checked_add(1)
-            .ok_or(RegistryError::EpochOverflow)?;
-        if let Some(rec) = self.keys.get_mut(key_id) {
-            rec.status = KeyStatus::Revoked {
-                revoked_at_epoch: next_epoch,
-            };
-            rec.revocation_reason = Some(reason);
-        }
-        self.key_secrets.remove(key_id);
-        self.registry_epoch = next_epoch;
-        Ok(())
-    }
-
-    /// Provisions secret verifier material for an already-registered non-revoked key.
-    pub fn provision_key_secret(
-        &mut self,
-        key_id: &str,
-        secret: &[u8],
-    ) -> Result<(), RegistryError> {
-        let key_rec = self
+        validate_text_field("reason", &reason)?;
+        let key = self
             .keys
             .get(key_id)
-            .ok_or_else(|| RegistryError::UnknownKey(key_id.to_string()))?;
-        if let KeyStatus::Revoked { revoked_at_epoch } = key_rec.status {
-            return Err(RegistryError::KeyRevoked {
+            .ok_or_else(|| RegistryError::UnknownKeyId {
                 key_id: key_id.to_string(),
-                revoked_at_epoch,
+            })?;
+        if matches!(key.status, KeyStatus::Revoked { .. }) {
+            return Err(RegistryError::IllegalKeyTransition {
+                key_id: key_id.to_string(),
+                reason: "key is already revoked".to_string(),
             });
         }
-        if secret.len() < 16 {
-            return Err(RegistryError::InvalidField {
-                field: "secret".to_string(),
-                reason: "key material must be at least 16 bytes".to_string(),
-            });
-        }
-        let secret_fingerprint = sha256_hex(secret);
-        if !ct_eq(
-            secret_fingerprint.as_bytes(),
-            key_rec.key_fingerprint_sha256.as_bytes(),
-        ) {
-            return Err(RegistryError::InvalidField {
-                field: "key_fingerprint_sha256".to_string(),
-                reason: format!(
-                    "secret material fingerprint mismatch for key `{}`",
-                    key_rec.key_id
-                ),
-            });
-        }
-        self.key_secrets
-            .insert(key_id.to_string(), SecretBytes::from_slice(secret));
-        Ok(())
-    }
-
-    /// Signs and inserts an evidence record using an `Active` key.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sign_and_insert(
-        &mut self,
-        record_id: impl Into<String>,
-        capability_id: impl Into<String>,
-        evidence_level: EvidenceLevel,
-        applicability: HardwareApplicability,
-        artifact_sha256: impl Into<String>,
-        git_commit_sha: impl Into<String>,
-        signer_key_id: impl Into<String>,
-        summary: impl Into<String>,
-    ) -> Result<SignedEvidenceRecord, RegistryError> {
-        let record_id = record_id.into();
-        let capability_id = capability_id.into();
-        let artifact_sha256 = artifact_sha256.into();
-        let git_commit_sha = git_commit_sha.into();
-        let signer_key_id = signer_key_id.into();
-        let summary = summary.into();
-
-        if self.records.contains_key(&record_id) {
-            return Err(RegistryError::DuplicateRecord(record_id));
-        }
-
-        let key_rec = self
-            .keys
-            .get(&signer_key_id)
-            .ok_or_else(|| RegistryError::UnknownKey(signer_key_id.clone()))?;
-        let next_epoch = self
-            .registry_epoch
-            .checked_add(1)
-            .ok_or(RegistryError::EpochOverflow)?;
-        match key_rec.status {
-            KeyStatus::Active => {}
-            KeyStatus::RotatedOut { rotated_at_epoch } => {
-                return Err(RegistryError::KeyRotatedOut {
-                    key_id: signer_key_id,
-                    rotated_at_epoch,
-                    record_epoch: next_epoch,
-                });
-            }
-            KeyStatus::Revoked { revoked_at_epoch } => {
-                return Err(RegistryError::KeyRevoked {
-                    key_id: signer_key_id,
-                    revoked_at_epoch,
-                });
-            }
-        }
-
-        let secret = self
-            .key_secrets
-            .get(&signer_key_id)
-            .ok_or_else(|| RegistryError::MissingKeySecret(signer_key_id.clone()))?;
-
-        let mut record = SignedEvidenceRecord {
-            record_id: record_id.clone(),
-            capability_id,
-            evidence_level,
-            applicability,
-            artifact_sha256,
-            git_commit_sha,
-            signer_key_id,
-            registry_epoch: next_epoch,
-            signature_hex: String::new(),
-            summary,
-        };
-        Self::validate_record_fields(&record)?;
-        if next_epoch < key_rec.created_at_epoch {
-            return Err(RegistryError::InvalidField {
-                field: "registry_epoch".to_string(),
-                reason: format!(
-                    "record `{}` epoch {} precedes signer key `{}` creation epoch {}",
-                    record.record_id, next_epoch, key_rec.key_id, key_rec.created_at_epoch
-                ),
-            });
-        }
-        Self::verify_secret_fingerprint(key_rec, secret)?;
-        let mac = hmac_sha256_stream(secret.as_slice(), |h| {
-            record.feed_canonical_signing_payload(h);
-        });
-        record.signature_hex = digest_to_hex(&mac);
-
+        let next_epoch = self.next_epoch()?;
         self.registry_epoch = next_epoch;
-        self.records.insert(record_id, record.clone());
-        Ok(record)
-    }
-
-    fn validate_record_fields(record: &SignedEvidenceRecord) -> Result<(), RegistryError> {
-        if record.record_id.trim().is_empty()
-            || record.record_id != record.record_id.trim()
-            || record.record_id.chars().any(|c| c.is_control())
-        {
-            return Err(RegistryError::InvalidField {
-                field: "record_id".to_string(),
-                reason: "must be non-empty, trimmed, and free of control characters".to_string(),
-            });
-        }
-        if record.capability_id.trim().is_empty()
-            || record.capability_id != record.capability_id.trim()
-            || record.capability_id.chars().any(|c| c.is_control())
-        {
-            return Err(RegistryError::InvalidField {
-                field: "capability_id".to_string(),
-                reason: "must be non-empty, trimmed, and free of control characters".to_string(),
-            });
-        }
-        record.applicability.validate()?;
-        if !is_lower_hex_len(&record.artifact_sha256, 64) {
-            return Err(RegistryError::InvalidField {
-                field: "artifact_sha256".to_string(),
-                reason: "must be 64 lowercase hex characters".to_string(),
-            });
-        }
-        if !is_lower_hex_len(&record.git_commit_sha, 40) {
-            return Err(RegistryError::InvalidField {
-                field: "git_commit_sha".to_string(),
-                reason: "must be 40 lowercase hex characters".to_string(),
-            });
-        }
-        if record.summary.trim().is_empty() {
-            return Err(RegistryError::InvalidField {
-                field: "summary".to_string(),
-                reason: "must be non-empty".to_string(),
-            });
+        if let Some(key_mut) = self.keys.get_mut(key_id) {
+            key_mut.status = KeyStatus::Revoked {
+                revoked_at_epoch: next_epoch,
+            };
+            key_mut.revocation_reason = Some(reason);
         }
         Ok(())
     }
 
-    fn verify_secret_fingerprint(
-        key_rec: &SigningKeyRecord,
-        secret: &SecretBytes,
-    ) -> Result<(), RegistryError> {
-        let secret_fingerprint = sha256_hex(secret.as_slice());
-        if !ct_eq(
-            secret_fingerprint.as_bytes(),
-            key_rec.key_fingerprint_sha256.as_bytes(),
-        ) {
-            return Err(RegistryError::InvalidField {
-                field: "key_fingerprint_sha256".to_string(),
-                reason: format!(
-                    "secret material fingerprint mismatch for key `{}`",
-                    key_rec.key_id
-                ),
-            });
-        }
-        Ok(())
-    }
-
-    fn verify_record_core(
-        keys: &BTreeMap<String, SigningKeyRecord>,
-        key_secrets: &BTreeMap<String, SecretBytes>,
-        record: &SignedEvidenceRecord,
-        max_epoch: u64,
-        check_fingerprint: impl FnOnce(&SigningKeyRecord, &SecretBytes) -> Result<(), RegistryError>,
-    ) -> Result<(), RegistryError> {
-        Self::validate_record_fields(record)?;
-        let provided_mac = decode_lower_hex_32(&record.signature_hex)
-            .ok_or_else(|| RegistryError::InvalidSignature(record.record_id.clone()))?;
-        let key_rec = keys
-            .get(&record.signer_key_id)
-            .ok_or_else(|| RegistryError::UnknownKey(record.signer_key_id.clone()))?;
-        if record.registry_epoch < key_rec.created_at_epoch {
-            return Err(RegistryError::InvalidField {
-                field: "registry_epoch".to_string(),
-                reason: format!(
-                    "record `{}` epoch {} precedes signer key `{}` creation epoch {}",
-                    record.record_id,
-                    record.registry_epoch,
-                    key_rec.key_id,
-                    key_rec.created_at_epoch
-                ),
-            });
-        }
-        if record.registry_epoch > max_epoch {
-            return Err(RegistryError::InvalidField {
-                field: "registry_epoch".to_string(),
-                reason: format!(
-                    "record `{}` epoch {} exceeds registry epoch {}",
-                    record.record_id, record.registry_epoch, max_epoch
-                ),
-            });
-        }
-        match key_rec.status {
-            KeyStatus::Active => {}
-            KeyStatus::RotatedOut { rotated_at_epoch } => {
-                if record.registry_epoch > rotated_at_epoch {
-                    return Err(RegistryError::KeyRotatedOut {
-                        key_id: record.signer_key_id.clone(),
-                        rotated_at_epoch,
-                        record_epoch: record.registry_epoch,
-                    });
-                }
-            }
-            KeyStatus::Revoked { revoked_at_epoch } => {
-                return Err(RegistryError::KeyRevoked {
-                    key_id: record.signer_key_id.clone(),
-                    revoked_at_epoch,
-                });
-            }
-        }
-        let secret = key_secrets
-            .get(&record.signer_key_id)
-            .ok_or_else(|| RegistryError::MissingKeySecret(record.signer_key_id.clone()))?;
-        check_fingerprint(key_rec, secret)?;
-        let expected_mac = hmac_sha256_stream(secret.as_slice(), |h| {
-            record.feed_canonical_signing_payload(h);
-        });
-        if !ct_eq(&provided_mac, &expected_mac) {
-            return Err(RegistryError::InvalidSignature(record.record_id.clone()));
-        }
-        Ok(())
-    }
-
-    fn verify_record_with_state(
-        keys: &BTreeMap<String, SigningKeyRecord>,
-        key_secrets: &BTreeMap<String, SecretBytes>,
-        record: &SignedEvidenceRecord,
-        max_epoch: u64,
-        verify_fingerprint: bool,
-    ) -> Result<(), RegistryError> {
-        Self::verify_record_core(keys, key_secrets, record, max_epoch, |key_rec, secret| {
-            if verify_fingerprint {
-                Self::verify_secret_fingerprint(key_rec, secret)
-            } else {
-                Ok(())
-            }
-        })
-    }
-
-    /// Cryptographically and structurally verifies a single [`SignedEvidenceRecord`].
+    /// Verifies a [`SignedEvidenceRecord`] using only public trust anchors in `self`.
     pub fn verify_record(&self, record: &SignedEvidenceRecord) -> Result<(), RegistryError> {
-        Self::verify_record_with_state(
-            &self.keys,
-            &self.key_secrets,
-            record,
-            self.registry_epoch,
-            true,
-        )
+        verify_record_against_keys(record, &self.keys, self.registry_epoch)
     }
 
-    /// Exports the registry as an HMAC-authenticated canonical [`RegistryBundle`] signed by an `Active` key.
-    pub fn export_bundle(&self, signer_key_id: &str) -> Result<RegistryBundle, RegistryError> {
-        let key_rec = self
-            .keys
-            .get(signer_key_id)
-            .ok_or_else(|| RegistryError::UnknownKey(signer_key_id.to_string()))?;
-        match key_rec.status {
-            KeyStatus::Active => {}
-            KeyStatus::RotatedOut { rotated_at_epoch } => {
-                return Err(RegistryError::KeyRotatedOut {
-                    key_id: signer_key_id.to_string(),
-                    rotated_at_epoch,
-                    record_epoch: self.registry_epoch,
-                });
-            }
-            KeyStatus::Revoked { revoked_at_epoch } => {
-                return Err(RegistryError::KeyRevoked {
-                    key_id: signer_key_id.to_string(),
-                    revoked_at_epoch,
-                });
-            }
-        }
-        let secret = self
-            .key_secrets
-            .get(signer_key_id)
-            .ok_or_else(|| RegistryError::MissingKeySecret(signer_key_id.to_string()))?;
-        let secret_fingerprint = sha256_hex(secret.as_slice());
-        if !ct_eq(
-            secret_fingerprint.as_bytes(),
-            key_rec.key_fingerprint_sha256.as_bytes(),
-        ) {
-            return Err(RegistryError::InvalidField {
-                field: "key_fingerprint_sha256".to_string(),
-                reason: format!(
-                    "secret material fingerprint mismatch for key `{}`",
-                    key_rec.key_id
-                ),
-            });
-        }
-
-        let records = self
-            .records
-            .iter()
-            .filter(|(_, rec)| {
-                !matches!(
-                    self.keys.get(&rec.signer_key_id).map(|k| k.status),
-                    Some(KeyStatus::Revoked { .. })
-                )
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        let mut bundle = RegistryBundle {
-            schema_version: E6_REGISTRY_SCHEMA_VERSION,
-            registry_epoch: self.registry_epoch,
-            keys: self.keys.clone(),
-            records,
-            bundle_signer_key_id: signer_key_id.to_string(),
-            bundle_signature_hex: String::new(),
-        };
-        let mac = hmac_sha256_stream(secret.as_slice(), |h| {
-            bundle.feed_canonical_signing_payload(h);
-        });
-        bundle.bundle_signature_hex = digest_to_hex(&mac);
-        Ok(bundle)
-    }
-
-    /// Exports the authenticated registry bundle as canonical JSON.
-    pub fn export_bundle_json(&self, signer_key_id: &str) -> Result<String, RegistryError> {
-        let bundle = self.export_bundle(signer_key_id)?;
-        serde_json::to_string_pretty(&bundle)
-            .map_err(|e| RegistryError::Serialization(e.to_string()))
-    }
-
-    fn validate_bundle_key_record(
-        map_key: &str,
-        key_rec: &SigningKeyRecord,
-        bundle_epoch: u64,
-    ) -> Result<(), RegistryError> {
-        if map_key != key_rec.key_id {
-            return Err(RegistryError::InvalidField {
-                field: "keys".to_string(),
-                reason: format!(
-                    "map key `{map_key}` does not match key_id `{}`",
-                    key_rec.key_id
-                ),
-            });
-        }
-        Self::validate_key_id(&key_rec.key_id)?;
-        Self::validate_owner_role(&key_rec.owner_role)?;
-        if !is_lower_hex_len(&key_rec.key_fingerprint_sha256, 64) {
-            return Err(RegistryError::InvalidField {
-                field: "key_fingerprint_sha256".to_string(),
-                reason: format!(
-                    "key `{}` fingerprint must be 64 lowercase hex characters",
-                    key_rec.key_id
-                ),
-            });
-        }
-        if key_rec.created_at_epoch > bundle_epoch {
-            return Err(RegistryError::InvalidField {
-                field: "created_at_epoch".to_string(),
-                reason: format!(
-                    "key `{}` creation epoch {} exceeds bundle epoch {}",
-                    key_rec.key_id, key_rec.created_at_epoch, bundle_epoch
-                ),
-            });
-        }
-        match key_rec.status {
-            KeyStatus::Active => {
-                if key_rec.revocation_reason.is_some() {
-                    return Err(RegistryError::InvalidField {
-                        field: "revocation_reason".to_string(),
-                        reason: format!(
-                            "active key `{}` must not carry revocation_reason",
-                            key_rec.key_id
-                        ),
-                    });
-                }
-            }
-            KeyStatus::RotatedOut { rotated_at_epoch } => {
-                if rotated_at_epoch < key_rec.created_at_epoch || rotated_at_epoch > bundle_epoch {
-                    return Err(RegistryError::InvalidField {
-                        field: "rotated_at_epoch".to_string(),
-                        reason: format!(
-                            "key `{}` rotated_at_epoch {} outside [{}, {}]",
-                            key_rec.key_id,
-                            rotated_at_epoch,
-                            key_rec.created_at_epoch,
-                            bundle_epoch
-                        ),
-                    });
-                }
-                if key_rec.revocation_reason.is_some() {
-                    return Err(RegistryError::InvalidField {
-                        field: "revocation_reason".to_string(),
-                        reason: format!(
-                            "rotated-out key `{}` must not carry revocation_reason",
-                            key_rec.key_id
-                        ),
-                    });
-                }
-            }
-            KeyStatus::Revoked { revoked_at_epoch } => {
-                if revoked_at_epoch < key_rec.created_at_epoch || revoked_at_epoch > bundle_epoch {
-                    return Err(RegistryError::InvalidField {
-                        field: "revoked_at_epoch".to_string(),
-                        reason: format!(
-                            "key `{}` revoked_at_epoch {} outside [{}, {}]",
-                            key_rec.key_id,
-                            revoked_at_epoch,
-                            key_rec.created_at_epoch,
-                            bundle_epoch
-                        ),
-                    });
-                }
-                if key_rec
-                    .revocation_reason
-                    .as_deref()
-                    .is_none_or(|r| r.trim().is_empty())
-                {
-                    return Err(RegistryError::InvalidField {
-                        field: "revocation_reason".to_string(),
-                        reason: format!(
-                            "revoked key `{}` must have non-empty revocation_reason",
-                            key_rec.key_id
-                        ),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn verify_bundle_signature(&self, bundle: &RegistryBundle) -> Result<(), RegistryError> {
-        let provided_mac = decode_lower_hex_32(&bundle.bundle_signature_hex).ok_or_else(|| {
-            RegistryError::InvalidSignature(format!("bundle:{}", bundle.bundle_signer_key_id))
-        })?;
-        let signer_key = self
-            .keys
-            .get(&bundle.bundle_signer_key_id)
-            .ok_or_else(|| RegistryError::UnknownKey(bundle.bundle_signer_key_id.clone()))?;
-        match signer_key.status {
-            KeyStatus::Active => {}
-            KeyStatus::RotatedOut { rotated_at_epoch } => {
-                return Err(RegistryError::KeyRotatedOut {
-                    key_id: bundle.bundle_signer_key_id.clone(),
-                    rotated_at_epoch,
-                    record_epoch: bundle.registry_epoch,
-                });
-            }
-            KeyStatus::Revoked { revoked_at_epoch } => {
-                return Err(RegistryError::KeyRevoked {
-                    key_id: bundle.bundle_signer_key_id.clone(),
-                    revoked_at_epoch,
-                });
-            }
-        }
-        let secret = self
-            .key_secrets
-            .get(&bundle.bundle_signer_key_id)
-            .ok_or_else(|| RegistryError::MissingKeySecret(bundle.bundle_signer_key_id.clone()))?;
-        let secret_fingerprint = sha256_hex(secret.as_slice());
-        if !ct_eq(
-            secret_fingerprint.as_bytes(),
-            signer_key.key_fingerprint_sha256.as_bytes(),
-        ) {
-            return Err(RegistryError::InvalidField {
-                field: "key_fingerprint_sha256".to_string(),
-                reason: format!(
-                    "secret material fingerprint mismatch for key `{}`",
-                    signer_key.key_id
-                ),
-            });
-        }
-        let expected_mac = hmac_sha256_stream(secret.as_slice(), |h| {
-            bundle.feed_canonical_signing_payload(h);
-        });
-        if !ct_eq(&provided_mac, &expected_mac) {
-            return Err(RegistryError::InvalidSignature(format!(
-                "bundle:{}",
-                bundle.bundle_signer_key_id
-            )));
-        }
-        Ok(())
-    }
-
-    /// Verifies and applies an incoming [`RegistryBundle`] with strict authentication,
-    /// anti-rollback protection, and monotonic key-lifecycle enforcement.
-    /// Rejects any bundle whose `registry_epoch <= self.registry_epoch`, fails bundle-level
-    /// HMAC authentication against an active trusted key in `self`, violates monotonic key
-    /// transitions, or contains any invalid or revoked-key record.
-    pub fn apply_verified_bundle(&mut self, bundle: &RegistryBundle) -> Result<(), RegistryError> {
-        self.apply_verified_bundle_with_secrets(bundle, &[])
-    }
-
-    /// Verifies and applies an incoming [`RegistryBundle`] while atomically provisioning
-    /// verifier secret material for non-revoked keys present in `bundle.keys`.
-    ///
-    /// This enables offline bundles that introduce a new key and records signed by that key
-    /// in a single atomic transition without exposing unverified partial state.
-    pub fn apply_verified_bundle_with_secrets(
+    /// Verifies and inserts a [`SignedEvidenceRecord`] into the registry.
+    pub fn insert_verified_record(
         &mut self,
-        bundle: &RegistryBundle,
-        new_secrets: &[(&str, &[u8])],
+        record: SignedEvidenceRecord,
     ) -> Result<(), RegistryError> {
+        if self.records.contains_key(&record.record_id) {
+            return Err(RegistryError::DuplicateRecordId {
+                record_id: record.record_id,
+            });
+        }
+        self.verify_record(&record)?;
+        self.records.insert(record.record_id.clone(), record);
+        Ok(())
+    }
+
+    /// Exports an Ed25519-signed [`RegistryBundle`] using an externally supplied offline [`MaintainerSigner`].
+    pub fn export_signed_bundle(
+        &self,
+        signer: &MaintainerSigner,
+    ) -> Result<RegistryBundle, RegistryError> {
+        let key = self
+            .keys
+            .get(signer.key_id())
+            .ok_or_else(|| RegistryError::UnknownKeyId {
+                key_id: signer.key_id().to_string(),
+            })?;
+        if key.status != KeyStatus::Active {
+            return Err(RegistryError::KeyNotActive {
+                key_id: signer.key_id().to_string(),
+            });
+        }
+        if let Some(exp) = key.expires_at_epoch {
+            if self.registry_epoch > exp {
+                return Err(RegistryError::KeyExpired {
+                    key_id: key.key_id.clone(),
+                    expires_at_epoch: exp,
+                    target_epoch: self.registry_epoch,
+                });
+            }
+        }
+        if key.public_key_hex != signer.public_key_hex() {
+            return Err(RegistryError::FingerprintMismatch {
+                key_id: key.key_id.clone(),
+            });
+        }
+        signer.sign_bundle(self.registry_epoch, self.keys.clone(), self.records.clone())
+    }
+
+    /// Verifies an incoming [`RegistryBundle`] against `self`'s existing public trust anchors
+    /// without mutating `self`.
+    pub fn verify_bundle(&self, bundle: &RegistryBundle) -> Result<(), RegistryError> {
         if bundle.schema_version != E6_REGISTRY_SCHEMA_VERSION {
-            return Err(RegistryError::UnsupportedSchema {
+            return Err(RegistryError::UnsupportedSchemaVersion {
                 found: bundle.schema_version,
                 expected: E6_REGISTRY_SCHEMA_VERSION,
             });
         }
-        if bundle.registry_epoch <= self.registry_epoch {
+        if bundle.registry_epoch < self.registry_epoch {
             return Err(RegistryError::RollbackDetected {
-                incoming: bundle.registry_epoch,
-                committed: self.registry_epoch,
+                bundle_epoch: bundle.registry_epoch,
+                current_epoch: self.registry_epoch,
             });
         }
 
-        // Authenticate bundle against an active trusted key in `self` before trusting any contents.
-        self.verify_bundle_signature(bundle)?;
+        // The bundle signer MUST already be a trusted, active, non-expired public anchor in `self`.
+        let trusted_signer = self.keys.get(&bundle.bundle_signer_key_id).ok_or_else(|| {
+            RegistryError::UnknownKeyId {
+                key_id: bundle.bundle_signer_key_id.clone(),
+            }
+        })?;
+        if trusted_signer.status != KeyStatus::Active {
+            return Err(RegistryError::KeyNotActive {
+                key_id: bundle.bundle_signer_key_id.clone(),
+            });
+        }
+        if let Some(exp) = trusted_signer.expires_at_epoch {
+            if bundle.registry_epoch > exp {
+                return Err(RegistryError::KeyExpired {
+                    key_id: trusted_signer.key_id.clone(),
+                    expires_at_epoch: exp,
+                    target_epoch: bundle.registry_epoch,
+                });
+            }
+        }
 
-        // Validate every key entry in the incoming bundle.
+        let verifying_key = trusted_signer.verifying_key()?;
+        let sig = decode_ed25519_signature(
+            &bundle.bundle_signature_hex,
+            &format!("bundle@{}", bundle.registry_epoch),
+        )?;
+        let payload = bundle.canonical_signing_payload();
+        verifying_key.verify_strict(&payload, &sig).map_err(|_| {
+            RegistryError::InvalidSignature {
+                target: format!("bundle@{}", bundle.registry_epoch),
+            }
+        })?;
+
+        // Validate all key records in the bundle and check monotonic lifecycle transitions.
         for (map_key, key_rec) in &bundle.keys {
-            Self::validate_bundle_key_record(map_key, key_rec, bundle.registry_epoch)?;
+            if map_key != &key_rec.key_id {
+                return Err(RegistryError::MapKeyMismatch {
+                    map_key: map_key.clone(),
+                    inner_id: key_rec.key_id.clone(),
+                });
+            }
+            validate_key_record(key_rec, bundle.registry_epoch)?;
+            if let Some(existing) = self.keys.get(map_key) {
+                validate_key_transition(existing, key_rec, self.registry_epoch)?;
+            }
         }
-
-        // Enforce monotonic key-lifecycle transitions for all existing trusted keys.
-        for (existing_id, existing_key) in &self.keys {
-            let Some(incoming_key) = bundle.keys.get(existing_id) else {
-                return Err(RegistryError::InvalidField {
-                    field: "keys".to_string(),
-                    reason: format!("bundle deletes existing key `{existing_id}`"),
+        // Existing trust anchors cannot disappear from a valid bundle (prevents silent revocation stripping).
+        for existing_key_id in self.keys.keys() {
+            if !bundle.keys.contains_key(existing_key_id) {
+                return Err(RegistryError::IllegalKeyTransition {
+                    key_id: existing_key_id.clone(),
+                    reason: "existing trust anchor removed from bundle".to_string(),
                 });
-            };
-            if !ct_eq(
-                existing_key.key_fingerprint_sha256.as_bytes(),
-                incoming_key.key_fingerprint_sha256.as_bytes(),
-            ) {
-                return Err(RegistryError::InvalidField {
-                    field: "key_fingerprint_sha256".to_string(),
-                    reason: format!("bundle alters fingerprint of existing key `{existing_id}`"),
-                });
-            }
-            if incoming_key.owner_role != existing_key.owner_role {
-                return Err(RegistryError::InvalidField {
-                    field: "owner_role".to_string(),
-                    reason: format!("bundle alters owner_role of existing key `{existing_id}`"),
-                });
-            }
-            if incoming_key.created_at_epoch != existing_key.created_at_epoch {
-                return Err(RegistryError::InvalidField {
-                    field: "created_at_epoch".to_string(),
-                    reason: format!("bundle alters creation epoch of existing key `{existing_id}`"),
-                });
-            }
-            match (existing_key.status, incoming_key.status) {
-                (KeyStatus::Active, KeyStatus::Active) => {}
-                (KeyStatus::Active, KeyStatus::RotatedOut { rotated_at_epoch }) => {
-                    if rotated_at_epoch < self.registry_epoch {
-                        return Err(RegistryError::InvalidField {
-                            field: "rotated_at_epoch".to_string(),
-                            reason: format!(
-                                "bundle backdates rotated_at_epoch for key `{existing_id}` to {rotated_at_epoch} (< committed epoch {})",
-                                self.registry_epoch
-                            ),
-                        });
-                    }
-                }
-                (KeyStatus::Active, KeyStatus::Revoked { revoked_at_epoch }) => {
-                    if revoked_at_epoch <= self.registry_epoch {
-                        return Err(RegistryError::InvalidField {
-                            field: "revoked_at_epoch".to_string(),
-                            reason: format!(
-                                "bundle backdates revoked_at_epoch for key `{existing_id}` to {revoked_at_epoch} (<= committed epoch {})",
-                                self.registry_epoch
-                            ),
-                        });
-                    }
-                }
-                (
-                    KeyStatus::RotatedOut { rotated_at_epoch },
-                    KeyStatus::Revoked { revoked_at_epoch },
-                ) => {
-                    if revoked_at_epoch <= rotated_at_epoch
-                        || revoked_at_epoch <= self.registry_epoch
-                    {
-                        return Err(RegistryError::InvalidField {
-                            field: "revoked_at_epoch".to_string(),
-                            reason: format!(
-                                "bundle backdates revoked_at_epoch for rotated-out key `{existing_id}` to {revoked_at_epoch} (must exceed rotated_at_epoch {rotated_at_epoch} and committed epoch {})",
-                                self.registry_epoch
-                            ),
-                        });
-                    }
-                }
-                (
-                    KeyStatus::RotatedOut {
-                        rotated_at_epoch: old_rot,
-                    },
-                    KeyStatus::RotatedOut {
-                        rotated_at_epoch: new_rot,
-                    },
-                ) => {
-                    if new_rot != old_rot {
-                        return Err(RegistryError::InvalidField {
-                            field: "rotated_at_epoch".to_string(),
-                            reason: format!(
-                                "bundle alters rotated_at_epoch for key `{existing_id}` from {old_rot} to {new_rot}"
-                            ),
-                        });
-                    }
-                }
-                (KeyStatus::RotatedOut { .. }, KeyStatus::Active) => {
-                    return Err(RegistryError::InvalidField {
-                        field: "status".to_string(),
-                        reason: format!(
-                            "bundle illegally transitions rotated-out key `{existing_id}` back to Active"
-                        ),
-                    });
-                }
-                (KeyStatus::Revoked { .. }, KeyStatus::Active | KeyStatus::RotatedOut { .. }) => {
-                    return Err(RegistryError::InvalidField {
-                        field: "status".to_string(),
-                        reason: format!("bundle illegally un-revokes key `{existing_id}`"),
-                    });
-                }
-                (
-                    KeyStatus::Revoked {
-                        revoked_at_epoch: old_rev,
-                    },
-                    KeyStatus::Revoked {
-                        revoked_at_epoch: new_rev,
-                    },
-                ) => {
-                    if new_rev != old_rev {
-                        return Err(RegistryError::InvalidField {
-                            field: "revoked_at_epoch".to_string(),
-                            reason: format!(
-                                "bundle alters revoked_at_epoch for key `{existing_id}` from {old_rev} to {new_rev}"
-                            ),
-                        });
-                    }
-                    if incoming_key.revocation_reason != existing_key.revocation_reason {
-                        return Err(RegistryError::InvalidField {
-                            field: "revocation_reason".to_string(),
-                            reason: format!(
-                                "bundle alters revocation_reason for key `{existing_id}`"
-                            ),
-                        });
-                    }
-                }
             }
         }
 
-        if !matches!(
-            bundle
-                .keys
-                .get(&bundle.bundle_signer_key_id)
-                .map(|k| k.status),
-            Some(KeyStatus::Active)
-        ) {
-            return Err(RegistryError::InvalidField {
-                field: "bundle_signer_key_id".to_string(),
-                reason: format!(
-                    "bundle signer key `{}` must remain Active in incoming bundle",
-                    bundle.bundle_signer_key_id
-                ),
-            });
-        }
-
-        // Build candidate state so validation is atomic (fail-closed on any invalid record).
-        let mut candidate_secrets = self.key_secrets.clone();
-        for (key_id, key_rec) in &bundle.keys {
-            if matches!(key_rec.status, KeyStatus::Revoked { .. }) {
-                candidate_secrets.remove(key_id);
-            } else if let Some(secret) = candidate_secrets.get(key_id) {
-                let secret_fingerprint = sha256_hex(secret.as_slice());
-                if !ct_eq(
-                    secret_fingerprint.as_bytes(),
-                    key_rec.key_fingerprint_sha256.as_bytes(),
-                ) {
-                    return Err(RegistryError::InvalidField {
-                        field: "key_fingerprint_sha256".to_string(),
-                        reason: format!(
-                            "secret material fingerprint mismatch for key `{}`",
-                            key_rec.key_id
-                        ),
-                    });
-                }
-            }
-        }
-
-        for &(key_id, secret) in new_secrets {
-            let key_rec = bundle
-                .keys
-                .get(key_id)
-                .ok_or_else(|| RegistryError::UnknownKey(key_id.to_string()))?;
-            if let KeyStatus::Revoked { revoked_at_epoch } = key_rec.status {
-                return Err(RegistryError::KeyRevoked {
-                    key_id: key_id.to_string(),
-                    revoked_at_epoch,
+        // Verify every evidence record against the candidate public-key set.
+        for (map_key, rec) in &bundle.records {
+            if map_key != &rec.record_id {
+                return Err(RegistryError::MapKeyMismatch {
+                    map_key: map_key.clone(),
+                    inner_id: rec.record_id.clone(),
                 });
             }
-            if secret.len() < 16 {
-                return Err(RegistryError::InvalidField {
-                    field: "secret".to_string(),
-                    reason: "key material must be at least 16 bytes".to_string(),
-                });
-            }
-            let secret_fingerprint = sha256_hex(secret);
-            if !ct_eq(
-                secret_fingerprint.as_bytes(),
-                key_rec.key_fingerprint_sha256.as_bytes(),
-            ) {
-                return Err(RegistryError::InvalidField {
-                    field: "key_fingerprint_sha256".to_string(),
-                    reason: format!(
-                        "secret material fingerprint mismatch for key `{}`",
-                        key_rec.key_id
-                    ),
-                });
-            }
-            candidate_secrets.insert(key_id.to_string(), SecretBytes(secret.to_vec()));
+            verify_record_against_keys(rec, &bundle.keys, bundle.registry_epoch)?;
         }
 
-        for (map_key, record) in &bundle.records {
-            if map_key != &record.record_id {
-                return Err(RegistryError::InvalidField {
-                    field: "records".to_string(),
-                    reason: format!(
-                        "map key `{map_key}` does not match record_id `{}`",
-                        record.record_id
-                    ),
-                });
-            }
-            Self::verify_record_with_state(
-                &bundle.keys,
-                &candidate_secrets,
-                record,
-                bundle.registry_epoch,
-                false,
-            )?;
-        }
-
-        self.registry_epoch = bundle.registry_epoch;
-        self.keys = bundle.keys.clone();
-        self.key_secrets = candidate_secrets;
-        self.records = bundle.records.clone();
         Ok(())
     }
 
-    /// Evaluates capability coverage for an exact [`HardwareApplicability`] tuple and minimum [`EvidenceLevel`].
-    pub fn capability_coverage_report(
-        &self,
-        target: &HardwareApplicability,
-        required_capabilities: &[&str],
-        min_level: EvidenceLevel,
-    ) -> BTreeMap<String, CapabilityEvidenceVerdict> {
-        #[derive(Default)]
-        struct CapAcc<'a> {
-            best_verified: Option<(&'a SignedEvidenceRecord, EvidenceLevel)>,
-            best_insufficient: Option<EvidenceLevel>,
-            last_rejection: Option<String>,
-        }
-
-        let mut accs: BTreeMap<&str, CapAcc<'_>> = BTreeMap::new();
-        for &cap in required_capabilities {
-            accs.entry(cap).or_default();
-        }
-
-        let mut report = BTreeMap::new();
-        if accs.is_empty() {
-            return report;
-        }
-
-        let mut fingerprint_cache: BTreeMap<&str, bool> = BTreeMap::new();
-
-        for rec in self.records.values() {
-            if &rec.applicability != target {
-                continue;
-            }
-            let Some(acc) = accs.get_mut(rec.capability_id.as_str()) else {
-                continue;
-            };
-            let verify_res = Self::verify_record_core(
-                &self.keys,
-                &self.key_secrets,
-                rec,
-                self.registry_epoch,
-                |key_rec, secret| {
-                    let ok = *fingerprint_cache
-                        .entry(rec.signer_key_id.as_str())
-                        .or_insert_with(|| {
-                            let secret_fingerprint = sha256_hex(secret.as_slice());
-                            ct_eq(
-                                secret_fingerprint.as_bytes(),
-                                key_rec.key_fingerprint_sha256.as_bytes(),
-                            )
-                        });
-                    if !ok {
-                        return Err(RegistryError::InvalidField {
-                            field: "key_fingerprint_sha256".to_string(),
-                            reason: format!(
-                                "secret material fingerprint mismatch for key `{}`",
-                                key_rec.key_id
-                            ),
-                        });
-                    }
-                    Ok(())
-                },
-            );
-            match verify_res {
-                Ok(()) => {
-                    if rec.evidence_level >= min_level {
-                        let replace = acc.best_verified.is_none_or(|(prev, lvl)| {
-                            rec.evidence_level > lvl
-                                || (rec.evidence_level == lvl
-                                    && rec.registry_epoch > prev.registry_epoch)
-                        });
-                        if replace {
-                            acc.best_verified = Some((rec, rec.evidence_level));
-                        }
-                    } else {
-                        acc.best_insufficient = Some(
-                            acc.best_insufficient
-                                .map_or(rec.evidence_level, |p| p.max(rec.evidence_level)),
-                        );
-                    }
-                }
-                Err(err) => {
-                    acc.last_rejection = Some(err.to_string());
-                }
-            }
-        }
-
-        for (cap, acc) in accs {
-            let verdict = if let Some((rec, level)) = acc.best_verified {
-                CapabilityEvidenceVerdict::Verified {
-                    record_id: rec.record_id.clone(),
-                    level,
-                    registry_epoch: rec.registry_epoch,
-                }
-            } else if let Some(found) = acc.best_insufficient {
-                CapabilityEvidenceVerdict::InsufficientLevel {
-                    found,
-                    required: min_level,
-                }
-            } else if let Some(reason) = acc.last_rejection {
-                CapabilityEvidenceVerdict::Rejected { reason }
-            } else {
-                CapabilityEvidenceVerdict::Missing
-            };
-            report.insert(cap.to_string(), verdict);
-        }
-        report
+    /// Atomically verifies and applies a [`RegistryBundle`] update.
+    pub fn apply_verified_bundle(&mut self, bundle: RegistryBundle) -> Result<(), RegistryError> {
+        self.verify_bundle(&bundle)?;
+        self.registry_epoch = bundle.registry_epoch;
+        self.keys = bundle.keys;
+        self.records = bundle.records;
+        Ok(())
     }
+
+    /// Finds the highest-level currently valid verified evidence record matching
+    /// `(capability_id, applicability)` at or above `min_level`.
+    ///
+    /// Records whose signing keys have been revoked or expired are skipped.
+    pub fn capability_coverage(
+        &self,
+        capability_id: &str,
+        applicability: &HardwareApplicability,
+        min_level: EvidenceLevel,
+    ) -> Result<Option<&SignedEvidenceRecord>, RegistryError> {
+        validate_identifier_field("capability_id", capability_id)?;
+        applicability.validate()?;
+
+        let mut best: Option<&SignedEvidenceRecord> = None;
+        for rec in self.records.values() {
+            if rec.capability_id != capability_id
+                || &rec.applicability != applicability
+                || rec.evidence_level < min_level
+            {
+                continue;
+            }
+            if self.verify_record(rec).is_err() {
+                continue;
+            }
+            if best.is_none_or(|cur| rec.evidence_level > cur.evidence_level) {
+                best = Some(rec);
+            }
+        }
+        Ok(best)
+    }
+}
+
+fn verify_record_against_keys(
+    record: &SignedEvidenceRecord,
+    keys: &BTreeMap<String, SigningKeyRecord>,
+    current_registry_epoch: u64,
+) -> Result<(), RegistryError> {
+    validate_record_fields(record)?;
+    if record.registry_epoch > current_registry_epoch {
+        return Err(RegistryError::RecordEpochOutOfBounds {
+            record_id: record.record_id.clone(),
+            key_id: record.signer_key_id.clone(),
+            record_epoch: record.registry_epoch,
+        });
+    }
+
+    let key = keys
+        .get(&record.signer_key_id)
+        .ok_or_else(|| RegistryError::UnknownKeyId {
+            key_id: record.signer_key_id.clone(),
+        })?;
+
+    match key.status {
+        KeyStatus::Revoked { revoked_at_epoch } => {
+            return Err(RegistryError::KeyRevoked {
+                key_id: key.key_id.clone(),
+                revoked_at_epoch,
+            });
+        }
+        KeyStatus::RotatedOut { rotated_at_epoch } => {
+            if record.registry_epoch > rotated_at_epoch {
+                return Err(RegistryError::RecordEpochOutOfBounds {
+                    record_id: record.record_id.clone(),
+                    key_id: key.key_id.clone(),
+                    record_epoch: record.registry_epoch,
+                });
+            }
+        }
+        KeyStatus::Active => {}
+    }
+
+    if record.registry_epoch < key.created_at_epoch {
+        return Err(RegistryError::RecordEpochOutOfBounds {
+            record_id: record.record_id.clone(),
+            key_id: key.key_id.clone(),
+            record_epoch: record.registry_epoch,
+        });
+    }
+
+    if let Some(exp) = key.expires_at_epoch {
+        if record.registry_epoch > exp {
+            return Err(RegistryError::KeyExpired {
+                key_id: key.key_id.clone(),
+                expires_at_epoch: exp,
+                target_epoch: record.registry_epoch,
+            });
+        }
+    }
+
+    if !key.allows_capability(&record.capability_id) {
+        return Err(RegistryError::KeyScopeViolation {
+            key_id: key.key_id.clone(),
+            capability_id: record.capability_id.clone(),
+        });
+    }
+
+    let verifying_key = key.verifying_key()?;
+    let sig = decode_ed25519_signature(&record.signature_hex, &record.record_id)?;
+    let payload = record.canonical_signing_payload();
+    verifying_key
+        .verify_strict(&payload, &sig)
+        .map_err(|_| RegistryError::InvalidSignature {
+            target: record.record_id.clone(),
+        })
+}
+
+fn validate_key_record(key: &SigningKeyRecord, bundle_epoch: u64) -> Result<(), RegistryError> {
+    validate_identifier_field("key_id", &key.key_id)?;
+    validate_identifier_field("owner_role", &key.owner_role)?;
+    for prefix in &key.allowed_capability_prefixes {
+        validate_identifier_field("allowed_capability_prefixes", prefix)?;
+    }
+    if key.created_at_epoch > bundle_epoch {
+        return Err(RegistryError::IllegalKeyTransition {
+            key_id: key.key_id.clone(),
+            reason: format!(
+                "created_at_epoch {} exceeds bundle epoch {bundle_epoch}",
+                key.created_at_epoch
+            ),
+        });
+    }
+    if let Some(exp) = key.expires_at_epoch {
+        if exp < key.created_at_epoch {
+            return Err(RegistryError::IllegalKeyTransition {
+                key_id: key.key_id.clone(),
+                reason: format!(
+                    "expires_at_epoch {exp} < created_at_epoch {}",
+                    key.created_at_epoch
+                ),
+            });
+        }
+    }
+    match key.status {
+        KeyStatus::Active => {
+            if key.revocation_reason.is_some() {
+                return Err(RegistryError::IllegalKeyTransition {
+                    key_id: key.key_id.clone(),
+                    reason: "active key cannot carry revocation_reason".to_string(),
+                });
+            }
+        }
+        KeyStatus::RotatedOut { rotated_at_epoch } => {
+            if rotated_at_epoch < key.created_at_epoch || rotated_at_epoch > bundle_epoch {
+                return Err(RegistryError::IllegalKeyTransition {
+                    key_id: key.key_id.clone(),
+                    reason: format!("invalid rotated_at_epoch {rotated_at_epoch}"),
+                });
+            }
+            if key.revocation_reason.is_some() {
+                return Err(RegistryError::IllegalKeyTransition {
+                    key_id: key.key_id.clone(),
+                    reason: "rotated key cannot carry revocation_reason".to_string(),
+                });
+            }
+        }
+        KeyStatus::Revoked { revoked_at_epoch } => {
+            if revoked_at_epoch < key.created_at_epoch || revoked_at_epoch > bundle_epoch {
+                return Err(RegistryError::IllegalKeyTransition {
+                    key_id: key.key_id.clone(),
+                    reason: format!("invalid revoked_at_epoch {revoked_at_epoch}"),
+                });
+            }
+            match &key.revocation_reason {
+                Some(reason) => validate_text_field("revocation_reason", reason)?,
+                None => {
+                    return Err(RegistryError::IllegalKeyTransition {
+                        key_id: key.key_id.clone(),
+                        reason: "revoked key must include revocation_reason".to_string(),
+                    });
+                }
+            }
+        }
+    }
+    let _ = key.verifying_key()?;
+    Ok(())
+}
+
+fn validate_key_transition(
+    existing: &SigningKeyRecord,
+    incoming: &SigningKeyRecord,
+    current_epoch: u64,
+) -> Result<(), RegistryError> {
+    if existing.public_key_hex != incoming.public_key_hex
+        || existing.key_fingerprint_sha256 != incoming.key_fingerprint_sha256
+        || existing.owner_role != incoming.owner_role
+        || existing.created_at_epoch != incoming.created_at_epoch
+        || existing.expires_at_epoch != incoming.expires_at_epoch
+        || existing.allowed_capability_prefixes != incoming.allowed_capability_prefixes
+    {
+        return Err(RegistryError::IllegalKeyTransition {
+            key_id: existing.key_id.clone(),
+            reason: "immutable public key metadata cannot be mutated".to_string(),
+        });
+    }
+    match (existing.status, incoming.status) {
+        (KeyStatus::Active, KeyStatus::Active) => Ok(()),
+        (KeyStatus::Active, KeyStatus::RotatedOut { rotated_at_epoch })
+            if rotated_at_epoch >= current_epoch =>
+        {
+            Ok(())
+        }
+        (KeyStatus::Active, KeyStatus::Revoked { revoked_at_epoch })
+            if revoked_at_epoch >= current_epoch =>
+        {
+            Ok(())
+        }
+        (
+            KeyStatus::RotatedOut {
+                rotated_at_epoch: old_r,
+            },
+            KeyStatus::RotatedOut {
+                rotated_at_epoch: new_r,
+            },
+        ) if old_r == new_r => Ok(()),
+        (KeyStatus::RotatedOut { .. }, KeyStatus::Revoked { revoked_at_epoch })
+            if revoked_at_epoch >= current_epoch =>
+        {
+            Ok(())
+        }
+        (
+            KeyStatus::Revoked {
+                revoked_at_epoch: old_r,
+            },
+            KeyStatus::Revoked {
+                revoked_at_epoch: new_r,
+            },
+        ) if old_r == new_r && existing.revocation_reason == incoming.revocation_reason => Ok(()),
+        _ => Err(RegistryError::IllegalKeyTransition {
+            key_id: existing.key_id.clone(),
+            reason: format!(
+                "forbidden status transition {:?} -> {:?}",
+                existing.status, incoming.status
+            ),
+        }),
+    }
+}
+
+fn validate_record_fields(record: &SignedEvidenceRecord) -> Result<(), RegistryError> {
+    validate_identifier_field("record_id", &record.record_id)?;
+    validate_identifier_field("capability_id", &record.capability_id)?;
+    validate_identifier_field("signer_key_id", &record.signer_key_id)?;
+    validate_text_field("summary", &record.summary)?;
+    record.applicability.validate()?;
+    validate_lowercase_hex(&record.artifact_sha256, 64, "artifact_sha256")?;
+    validate_lowercase_hex(&record.git_commit_sha, 40, "git_commit_sha")?;
+    Ok(())
+}
+
+fn validate_identifier_field(field: &str, val: &str) -> Result<(), RegistryError> {
+    if val.trim().is_empty()
+        || val != val.trim()
+        || val.chars().any(|c| c.is_control())
+        || val.contains('|')
+    {
+        return Err(RegistryError::InvalidField {
+            field: field.to_string(),
+            reason: "must be non-empty, trimmed, and free of control characters or `|`".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_text_field(field: &str, val: &str) -> Result<(), RegistryError> {
+    if val.trim().is_empty() || val.chars().any(|c| c.is_control()) {
+        return Err(RegistryError::InvalidField {
+            field: field.to_string(),
+            reason: "must be non-empty and free of control characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_lowercase_hex(
+    val: &str,
+    expected_len: usize,
+    field: &str,
+) -> Result<(), RegistryError> {
+    if val.len() != expected_len
+        || !val
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(RegistryError::InvalidField {
+            field: field.to_string(),
+            reason: format!("expected {expected_len} lowercase hex characters"),
+        });
+    }
+    Ok(())
+}
+
+fn decode_hex_fixed<const N: usize>(hex: &str, field: &str) -> Result<[u8; N], RegistryError> {
+    validate_lowercase_hex(hex, N * 2, field)?;
+    let mut out = [0u8; N];
+    let bytes = hex.as_bytes();
+    for i in 0..N {
+        let hi = hex_nibble(bytes[i * 2]);
+        let lo = hex_nibble(bytes[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn decode_ed25519_signature(hex: &str, target: &str) -> Result<Signature, RegistryError> {
+    if hex.len() != 128
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(RegistryError::InvalidSignature {
+            target: target.to_string(),
+        });
+    }
+    let mut out = [0u8; 64];
+    let bytes = hex.as_bytes();
+    for i in 0..64 {
+        out[i] = (hex_nibble(bytes[i * 2]) << 4) | hex_nibble(bytes[i * 2 + 1]);
+    }
+    Ok(Signature::from_bytes(&out))
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        _ => 0,
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_app() -> HardwareApplicability {
+    fn sample_applicability() -> HardwareApplicability {
         HardwareApplicability {
             board_id: "uniwill-n133mro62".to_string(),
             ec_model: "IT5571".to_string(),
@@ -1629,1088 +1217,372 @@ mod tests {
         }
     }
 
-    fn sha_hex(ch: char, len: usize) -> String {
-        std::iter::repeat_n(ch, len).collect()
+    fn sample_artifact_sha() -> String {
+        "a".repeat(64)
+    }
+
+    fn sample_commit_sha() -> String {
+        "b".repeat(40)
     }
 
     #[test]
-    fn rfc4231_hmac_sha256_test_cases_1_through_7() {
-        // Test Case 1
-        let k1 = [0x0bu8; 20];
-        let d1 = b"Hi There";
-        assert_eq!(
-            digest_to_hex(&hmac_sha256(&k1, d1)),
-            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-        );
+    fn ed25519_sign_verify_and_strict_verifier_separation() {
+        let maintainer = MaintainerSigner::from_seed_bytes("maint-2026-q4", [0x11; 32]).unwrap();
+        let dbg = format!("{maintainer:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("11111111"));
 
-        // Test Case 2
-        let k2 = b"Jefe";
-        let d2 = b"what do ya want for nothing?";
-        assert_eq!(
-            digest_to_hex(&hmac_sha256(k2, d2)),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-        );
-
-        // Test Case 3
-        let k3 = [0xaau8; 20];
-        let d3 = [0xddu8; 50];
-        assert_eq!(
-            digest_to_hex(&hmac_sha256(&k3, &d3)),
-            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
-        );
-
-        // Test Case 4
-        let k4: Vec<u8> = (0x01u8..=0x19u8).collect();
-        let d4 = [0xcdu8; 50];
-        assert_eq!(
-            digest_to_hex(&hmac_sha256(&k4, &d4)),
-            "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
-        );
-
-        // Test Case 5 (RFC 4231 specifies 128-bit truncation prefix)
-        let k5 = [0x0cu8; 20];
-        let d5 = b"Test With Truncation";
-        assert!(
-            digest_to_hex(&hmac_sha256(&k5, d5)).starts_with("a3b6167473100ee06e0c796c2955552b")
-        );
-
-        // Test Case 6 (key length 131 > 64-byte SHA-256 block size)
-        let k6 = [0xaau8; 131];
-        let d6 = b"Test Using Larger Than Block-Size Key - Hash Key First";
-        assert_eq!(
-            digest_to_hex(&hmac_sha256(&k6, d6)),
-            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-        );
-
-        // Test Case 7 (key length 131 > 64 bytes and data length 152 > 64 bytes)
-        let k7 = [0xaau8; 131];
-        let d7 = b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.";
-        assert_eq!(
-            digest_to_hex(&hmac_sha256(&k7, d7)),
-            "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
-        );
-    }
-
-    #[test]
-    fn sign_verify_rotate_revoke_and_anti_rollback() {
-        let mut reg = TrustedE6Registry::new();
-        reg.register_key("hil-key-1", "hil-owner", b"super-secret-hil-key-0001")
-            .unwrap();
-        let rec1 = reg
-            .sign_and_insert(
-                "ev-fan-001",
-                "fan.manual.deadman",
-                EvidenceLevel::E6,
-                sample_app(),
-                sha_hex('a', 64),
-                sha_hex('1', 40),
-                "hil-key-1",
-                "72h HIL deadman auto-restore verified",
+        // Runtime verifier receives ONLY the public key hex — zero private material.
+        let mut verifier = TrustedE6Registry::new();
+        verifier
+            .register_public_key(
+                maintainer.key_id(),
+                "release-maintainer",
+                maintainer.public_key_hex(),
+                Some(100),
+                vec!["fan".to_string(), "thermal".to_string()],
             )
             .unwrap();
-        assert!(reg.verify_record(&rec1).is_ok());
+        assert_eq!(verifier.registry_epoch(), 1);
 
-        // Tampered payload must fail signature verification.
-        let mut tampered = rec1.clone();
-        tampered.summary = "tampered summary".to_string();
-        assert_eq!(
-            reg.verify_record(&tampered),
-            Err(RegistryError::InvalidSignature("ev-fan-001".to_string()))
-        );
-
-        // Key rotation preserves historical record validity but blocks future signing with old key.
-        reg.rotate_key(
-            "hil-key-1",
-            "hil-key-2",
-            "hil-owner",
-            b"super-secret-hil-key-0002",
-        )
-        .unwrap();
-        assert!(reg.verify_record(&rec1).is_ok());
-        assert!(matches!(
-            reg.sign_and_insert(
-                "ev-fan-002",
-                "fan.manual.deadman",
+        let rec = maintainer
+            .sign_record(
+                "rec-fan-e6-001",
+                "fan.duty_curve",
                 EvidenceLevel::E6,
-                sample_app(),
-                sha_hex('b', 64),
-                sha_hex('2', 40),
-                "hil-key-1",
-                "must be rejected after rotation",
-            ),
-            Err(RegistryError::KeyRotatedOut { .. })
-        ));
-
-        // Capture authenticated bundle before revocation, then revoke hil-key-1.
-        let older_bundle = reg.export_bundle("hil-key-2").unwrap();
-        reg.revoke_key("hil-key-1", "compromised lab key").unwrap();
-        assert!(!reg.key_secrets.contains_key("hil-key-1"));
-        assert!(matches!(
-            reg.verify_record(&rec1),
-            Err(RegistryError::KeyRevoked { .. })
-        ));
-
-        // Re-revoking an already-revoked key must fail with KeyRevoked without advancing epoch.
-        let epoch_after_revoke = reg.registry_epoch();
-        assert!(matches!(
-            reg.revoke_key("hil-key-1", "duplicate revocation"),
-            Err(RegistryError::KeyRevoked { .. })
-        ));
-        assert_eq!(reg.registry_epoch(), epoch_after_revoke);
-
-        // Anti-rollback must reject replaying the pre-revocation bundle.
-        assert!(matches!(
-            reg.apply_verified_bundle(&older_bundle),
-            Err(RegistryError::RollbackDetected { .. })
-        ));
-    }
-
-    #[test]
-    fn delimiter_and_control_char_injection_rejected() {
-        let mut pipe_app = sample_app();
-        pipe_app.board_id = "board|injected".to_string();
-        assert!(matches!(
-            pipe_app.validate(),
-            Err(RegistryError::InvalidField { field, .. }) if field == "board_id"
-        ));
-
-        let mut newline_app = sample_app();
-        newline_app.ec_model = "IT5571\nFAKE".to_string();
-        assert!(matches!(
-            newline_app.validate(),
-            Err(RegistryError::InvalidField { field, .. }) if field == "ec_model"
-        ));
-
-        let mut untrimmed_app = sample_app();
-        untrimmed_app.os_platform = " linux-x86_64".to_string();
-        assert!(matches!(
-            untrimmed_app.validate(),
-            Err(RegistryError::InvalidField { field, .. }) if field == "os_platform"
-        ));
-
-        let mut reg = TrustedE6Registry::new();
-        reg.register_key("k1", "qa", b"0123456789abcdef0123456789abcdef")
-            .unwrap();
-        assert!(matches!(
-            reg.sign_and_insert(
-                "ev-1\ninjected",
-                "fan.deadman",
-                EvidenceLevel::E5,
-                sample_app(),
-                sha_hex('a', 64),
-                sha_hex('1', 40),
-                "k1",
-                "summary",
-            ),
-            Err(RegistryError::InvalidField { field, .. }) if field == "record_id"
-        ));
-        assert!(matches!(
-            reg.sign_and_insert(
-                "ev-1",
-                "fan.deadman",
-                EvidenceLevel::E5,
-                pipe_app,
-                sha_hex('a', 64),
-                sha_hex('1', 40),
-                "k1",
-                "summary",
-            ),
-            Err(RegistryError::InvalidField { field, .. }) if field == "board_id"
-        ));
-
-        // Length-prefixing prevents boundary-shift ambiguity in canonical_signing_payload.
-        let r_a = SignedEvidenceRecord {
-            record_id: "ab".to_string(),
-            capability_id: "c".to_string(),
-            evidence_level: EvidenceLevel::E5,
-            applicability: HardwareApplicability {
-                board_id: "x".to_string(),
-                ec_model: "yz".to_string(),
-                firmware_revision: "1.0".to_string(),
-                os_platform: "linux".to_string(),
-            },
-            artifact_sha256: sha_hex('a', 64),
-            git_commit_sha: sha_hex('1', 40),
-            signer_key_id: "k1".to_string(),
-            registry_epoch: 2,
-            signature_hex: sha_hex('0', 64),
-            summary: "ok".to_string(),
-        };
-        let mut r_b = r_a.clone();
-        r_b.record_id = "a".to_string();
-        r_b.capability_id = "bc".to_string();
-        assert_ne!(
-            r_a.canonical_signing_payload(),
-            r_b.canonical_signing_payload()
-        );
-    }
-
-    #[test]
-    fn rotate_key_atomicity_and_rerotation_rejection() {
-        let mut reg = TrustedE6Registry::new();
-        reg.register_key("k1", "qa", b"secret-key-material-0001")
-            .unwrap();
-        let epoch_before = reg.registry_epoch();
-
-        // Failing rotate_key (bad new_id) must leave k1 Active and epoch unchanged.
-        assert!(matches!(
-            reg.rotate_key("k1", "bad\nid", "qa", b"secret-key-material-0002"),
-            Err(RegistryError::InvalidField { field, .. }) if field == "key_id"
-        ));
-        assert_eq!(reg.keys().get("k1").unwrap().status, KeyStatus::Active);
-        assert_eq!(reg.registry_epoch(), epoch_before);
-
-        // Failing rotate_key (empty owner_role) must leave k1 Active.
-        assert!(matches!(
-            reg.rotate_key("k1", "k2", "   ", b"secret-key-material-0002"),
-            Err(RegistryError::InvalidField { field, .. }) if field == "owner_role"
-        ));
-        assert_eq!(reg.keys().get("k1").unwrap().status, KeyStatus::Active);
-        assert_eq!(reg.registry_epoch(), epoch_before);
-
-        // Failing rotate_key (short secret) must leave k1 Active.
-        assert!(matches!(
-            reg.rotate_key("k1", "k2", "qa", b"short"),
-            Err(RegistryError::InvalidField { field, .. }) if field == "new_secret"
-        ));
-        assert_eq!(reg.keys().get("k1").unwrap().status, KeyStatus::Active);
-        assert_eq!(reg.registry_epoch(), epoch_before);
-
-        // Valid rotation succeeds.
-        reg.rotate_key("k1", "k2", "qa", b"secret-key-material-0002")
-            .unwrap();
-        assert!(matches!(
-            reg.keys().get("k1").unwrap().status,
-            KeyStatus::RotatedOut { .. }
-        ));
-
-        // Re-rotating an already RotatedOut key must fail with KeyRotatedOut.
-        let epoch_after = reg.registry_epoch();
-        assert!(matches!(
-            reg.rotate_key("k1", "k3", "qa", b"secret-key-material-0003"),
-            Err(RegistryError::KeyRotatedOut { .. })
-        ));
-        assert_eq!(reg.registry_epoch(), epoch_after);
-        assert!(!reg.keys().contains_key("k3"));
-    }
-
-    #[test]
-    fn apply_verified_bundle_valid_round_trip_and_revocation_propagation() {
-        let mut sender = TrustedE6Registry::new();
-        sender
-            .register_key("k1", "hil", b"shared-secret-key-0001")
-            .unwrap();
-        sender
-            .register_key("k2", "hil", b"shared-secret-key-0002")
-            .unwrap();
-
-        let mut receiver = sender.clone();
-
-        // Sender adds a signed record and exports an authenticated JSON bundle.
-        sender
-            .sign_and_insert(
-                "ev-001",
-                "power.tdp",
-                EvidenceLevel::E6,
-                sample_app(),
-                sha_hex('a', 64),
-                sha_hex('1', 40),
-                "k1",
-                "Verified TDP envelope",
+                sample_applicability(),
+                sample_artifact_sha(),
+                sample_commit_sha(),
+                1,
+                "HIL verified fan curve on IT5571",
             )
             .unwrap();
-        let json = sender.export_bundle_json("k2").unwrap();
-        let parsed: RegistryBundle = serde_json::from_str(&json).unwrap();
+        assert_eq!(rec.signature_hex.len(), 128);
+        assert_eq!(rec.signature_algorithm, SignatureAlgorithm::Ed25519);
 
-        receiver.apply_verified_bundle(&parsed).unwrap();
-        assert_eq!(receiver.registry_epoch(), sender.registry_epoch());
-        assert!(receiver.records().contains_key("ev-001"));
-
-        // Propagate key rotation + revocation of a separate key (k3) with no active records.
-        let mut sender2 = TrustedE6Registry::new();
-        sender2
-            .register_key("k-admin", "admin", b"admin-secret-key-material-0001")
-            .unwrap();
-        sender2
-            .register_key("k-lab", "lab", b"lab-secret-key-material-0002")
-            .unwrap();
-        let mut receiver2 = sender2.clone();
-
-        sender2.revoke_key("k-lab", "decommissioned").unwrap();
-        let revoke_bundle = sender2.export_bundle("k-admin").unwrap();
-        receiver2.apply_verified_bundle(&revoke_bundle).unwrap();
-        assert!(matches!(
-            receiver2.keys().get("k-lab").unwrap().status,
-            KeyStatus::Revoked { .. }
-        ));
-        assert!(!receiver2.key_secrets.contains_key("k-lab"));
+        verifier.insert_verified_record(rec.clone()).unwrap();
+        let found = verifier
+            .capability_coverage("fan.duty_curve", &sample_applicability(), EvidenceLevel::E5)
+            .unwrap()
+            .expect("must find verified E6 record");
+        assert_eq!(found.record_id, "rec-fan-e6-001");
     }
 
     #[test]
-    fn apply_verified_bundle_rejects_unsigned_tampered_same_epoch_and_unrevocation() {
-        let mut base = TrustedE6Registry::new();
-        base.register_key("k1", "hil", b"shared-secret-key-0001")
-            .unwrap();
-        base.register_key("k2", "hil", b"shared-secret-key-0002")
-            .unwrap();
+    fn rejects_altered_record_and_wrong_signer_and_hmac_sized_signature() {
+        let maintainer = MaintainerSigner::from_seed_bytes("maint-1", [0x22; 32]).unwrap();
+        let attacker = MaintainerSigner::from_seed_bytes("maint-1", [0x99; 32]).unwrap();
 
-        // Same-epoch bundle must be rejected as RollbackDetected.
-        let same_epoch = base.export_bundle("k1").unwrap();
-        assert!(matches!(
-            base.apply_verified_bundle(&same_epoch),
-            Err(RegistryError::RollbackDetected { .. })
-        ));
-
-        // Build a valid higher-epoch bundle from a clone.
-        let mut next = base.clone();
-        next.sign_and_insert(
-            "ev-001",
-            "power.tdp",
-            EvidenceLevel::E5,
-            sample_app(),
-            sha_hex('a', 64),
-            sha_hex('1', 40),
-            "k1",
-            "HIL run",
-        )
-        .unwrap();
-        let valid_bundle = next.export_bundle("k2").unwrap();
-
-        // Unsigned bundle rejected.
-        let mut unsigned = valid_bundle.clone();
-        unsigned.bundle_signature_hex.clear();
-        assert!(matches!(
-            base.apply_verified_bundle(&unsigned),
-            Err(RegistryError::InvalidSignature(_))
-        ));
-
-        // Tampered bundle rejected.
-        let mut tampered = valid_bundle.clone();
-        tampered.registry_epoch += 1;
-        assert!(matches!(
-            base.apply_verified_bundle(&tampered),
-            Err(RegistryError::InvalidSignature(_))
-        ));
-
-        // Un-revocation attack: revoke k1 in receiver, then craft a bundle signed by active k2
-        // that attempts to set k1 back to Active or RotatedOut.
-        let mut revoked_receiver = base.clone();
-        revoked_receiver.revoke_key("k1", "compromised").unwrap();
-
-        let mut unrevoke_active = valid_bundle.clone();
-        unrevoke_active.registry_epoch = revoked_receiver.registry_epoch() + 1;
-        unrevoke_active.bundle_signer_key_id = "k2".to_string();
-        let mac = hmac_sha256(
-            b"shared-secret-key-0002",
-            &unrevoke_active.canonical_signing_payload(),
-        );
-        unrevoke_active.bundle_signature_hex = digest_to_hex(&mac);
-        assert!(matches!(
-            revoked_receiver.apply_verified_bundle(&unrevoke_active),
-            Err(RegistryError::InvalidField { field, .. }) if field == "status"
-        ));
-
-        // Key deletion attack signed by active k2 must be rejected.
-        let mut delete_key_bundle = revoked_receiver.export_bundle("k2").unwrap();
-        delete_key_bundle.registry_epoch += 1;
-        delete_key_bundle.keys.remove("k1");
-        let mac_del = hmac_sha256(
-            b"shared-secret-key-0002",
-            &delete_key_bundle.canonical_signing_payload(),
-        );
-        delete_key_bundle.bundle_signature_hex = digest_to_hex(&mac_del);
-        assert!(matches!(
-            revoked_receiver.apply_verified_bundle(&delete_key_bundle),
-            Err(RegistryError::InvalidField { field, .. }) if field == "keys"
-        ));
-
-        // Un-rotation & increasing rotated_at_epoch attacks must be rejected.
-        let mut rotated_receiver = base.clone();
-        rotated_receiver
-            .rotate_key("k1", "k3", "hil", b"shared-secret-key-0003")
-            .unwrap();
-        let mut unrotate_bundle = rotated_receiver.export_bundle("k2").unwrap();
-        unrotate_bundle.registry_epoch += 1;
-        unrotate_bundle.keys.get_mut("k1").unwrap().status = KeyStatus::Active;
-        let mac_unrot = hmac_sha256(
-            b"shared-secret-key-0002",
-            &unrotate_bundle.canonical_signing_payload(),
-        );
-        unrotate_bundle.bundle_signature_hex = digest_to_hex(&mac_unrot);
-        assert!(matches!(
-            rotated_receiver.apply_verified_bundle(&unrotate_bundle),
-            Err(RegistryError::InvalidField { field, .. }) if field == "status"
-        ));
-
-        let mut bump_rot_bundle = rotated_receiver.export_bundle("k2").unwrap();
-        bump_rot_bundle.registry_epoch += 1;
-        if let KeyStatus::RotatedOut { rotated_at_epoch } =
-            &mut bump_rot_bundle.keys.get_mut("k1").unwrap().status
-        {
-            *rotated_at_epoch += 1;
-        }
-        let mac_bump = hmac_sha256(
-            b"shared-secret-key-0002",
-            &bump_rot_bundle.canonical_signing_payload(),
-        );
-        bump_rot_bundle.bundle_signature_hex = digest_to_hex(&mac_bump);
-        assert!(matches!(
-            rotated_receiver.apply_verified_bundle(&bump_rot_bundle),
-            Err(RegistryError::InvalidField { field, .. }) if field == "rotated_at_epoch"
-        ));
-
-        // Map-key mismatch in bundle.records must be rejected.
-        let mut mismatched_rec_bundle = next.export_bundle("k2").unwrap();
-        let rec = mismatched_rec_bundle.records.remove("ev-001").unwrap();
-        mismatched_rec_bundle
-            .records
-            .insert("wrong-key".to_string(), rec);
-        let mac_mm = hmac_sha256(
-            b"shared-secret-key-0002",
-            &mismatched_rec_bundle.canonical_signing_payload(),
-        );
-        mismatched_rec_bundle.bundle_signature_hex = digest_to_hex(&mac_mm);
-        assert!(matches!(
-            base.apply_verified_bundle(&mismatched_rec_bundle),
-            Err(RegistryError::InvalidField { field, .. }) if field == "records"
-        ));
-    }
-
-    #[test]
-    fn verify_record_enforces_epoch_bounds_and_fingerprint() {
-        let mut reg = TrustedE6Registry::new();
-        reg.register_key("k1", "qa", b"0123456789abcdef0123456789abcdef")
-            .unwrap();
-        reg.register_key("k2", "qa", b"fedcba9876543210fedcba9876543210")
+        let mut verifier = TrustedE6Registry::new();
+        verifier
+            .register_public_key(
+                "maint-1",
+                "release-maintainer",
+                maintainer.public_key_hex(),
+                None,
+                vec![],
+            )
             .unwrap();
 
-        // Record epoch preceding key creation epoch must fail.
-        let mut early = SignedEvidenceRecord {
-            record_id: "ev-early".to_string(),
-            capability_id: "power.tdp".to_string(),
-            evidence_level: EvidenceLevel::E5,
-            applicability: sample_app(),
-            artifact_sha256: sha_hex('a', 64),
-            git_commit_sha: sha_hex('1', 40),
-            signer_key_id: "k2".to_string(),
-            registry_epoch: 1, // k2 was created at epoch 2
-            signature_hex: String::new(),
-            summary: "too early".to_string(),
-        };
-        early.signature_hex = digest_to_hex(&hmac_sha256(
-            b"fedcba9876543210fedcba9876543210",
-            &early.canonical_signing_payload(),
-        ));
-        assert!(matches!(
-            reg.verify_record(&early),
-            Err(RegistryError::InvalidField { field, .. }) if field == "registry_epoch"
-        ));
-
-        // Record epoch exceeding current registry_epoch must fail.
-        let mut future = early.clone();
-        future.record_id = "ev-future".to_string();
-        future.registry_epoch = reg.registry_epoch() + 5;
-        future.signature_hex = digest_to_hex(&hmac_sha256(
-            b"fedcba9876543210fedcba9876543210",
-            &future.canonical_signing_payload(),
-        ));
-        assert!(matches!(
-            reg.verify_record(&future),
-            Err(RegistryError::InvalidField { field, .. }) if field == "registry_epoch"
-        ));
-
-        // Fingerprint mismatch between secret and key metadata must fail.
-        let valid = reg
-            .sign_and_insert(
-                "ev-ok",
-                "power.tdp",
-                EvidenceLevel::E5,
-                sample_app(),
-                sha_hex('c', 64),
-                sha_hex('3', 40),
-                "k2",
+        let rec = maintainer
+            .sign_record(
+                "rec-1",
+                "fan.boost",
+                EvidenceLevel::E6,
+                sample_applicability(),
+                sample_artifact_sha(),
+                sample_commit_sha(),
+                1,
                 "valid",
             )
             .unwrap();
-        reg.keys.get_mut("k2").unwrap().key_fingerprint_sha256 = sha_hex('0', 64);
+
+        // Altered payload
+        let mut tampered = rec.clone();
+        tampered.summary = "tampered summary".to_string();
         assert!(matches!(
-            reg.verify_record(&valid),
-            Err(RegistryError::InvalidField { field, .. }) if field == "key_fingerprint_sha256"
+            verifier.verify_record(&tampered),
+            Err(RegistryError::InvalidSignature { .. })
+        ));
+
+        // Legacy 64-hex HMAC-sized signature fails closed
+        let mut hmac_sized = rec.clone();
+        hmac_sized.signature_hex = "c".repeat(64);
+        assert!(matches!(
+            verifier.verify_record(&hmac_sized),
+            Err(RegistryError::InvalidSignature { .. })
+        ));
+
+        // Signed by untrusted keypair claiming trusted key_id
+        let forged = attacker
+            .sign_record(
+                "rec-forged",
+                "fan.boost",
+                EvidenceLevel::E6,
+                sample_applicability(),
+                sample_artifact_sha(),
+                sample_commit_sha(),
+                1,
+                "forged",
+            )
+            .unwrap();
+        assert!(matches!(
+            verifier.verify_record(&forged),
+            Err(RegistryError::InvalidSignature { .. })
+        ));
+
+        // Unknown key_id
+        let unknown_signer = MaintainerSigner::from_seed_bytes("unknown-key", [0x33; 32]).unwrap();
+        let unknown_rec = unknown_signer
+            .sign_record(
+                "rec-unknown",
+                "fan.boost",
+                EvidenceLevel::E6,
+                sample_applicability(),
+                sample_artifact_sha(),
+                sample_commit_sha(),
+                1,
+                "unknown",
+            )
+            .unwrap();
+        assert!(matches!(
+            verifier.verify_record(&unknown_rec),
+            Err(RegistryError::UnknownKeyId { .. })
         ));
     }
 
     #[test]
-    fn epoch_overflow_at_u64_max_is_rejected_atomically() {
-        let mut reg = TrustedE6Registry::new();
-        reg.register_key("k1", "qa", b"0123456789abcdef0123456789abcdef")
+    fn rejects_expired_key_and_wrong_scope_key() {
+        let scoped = MaintainerSigner::from_seed_bytes("thermal-ci", [0x44; 32]).unwrap();
+        let mut verifier = TrustedE6Registry::new();
+        verifier
+            .register_public_key(
+                "thermal-ci",
+                "ci-signer",
+                scoped.public_key_hex(),
+                Some(2),
+                vec!["thermal".to_string()],
+            )
             .unwrap();
-        reg.registry_epoch = u64::MAX;
 
-        assert_eq!(
-            reg.register_key("k2", "qa", b"fedcba9876543210fedcba9876543210"),
-            Err(RegistryError::EpochOverflow)
-        );
-        assert!(!reg.keys().contains_key("k2"));
-
-        assert_eq!(
-            reg.rotate_key("k1", "k2", "qa", b"fedcba9876543210fedcba9876543210"),
-            Err(RegistryError::EpochOverflow)
-        );
-        assert_eq!(reg.keys().get("k1").unwrap().status, KeyStatus::Active);
-
-        assert_eq!(
-            reg.sign_and_insert(
-                "ev-overflow",
-                "power.tdp",
+        // Wrong scope: `lighting.rgb` does not match `thermal`
+        let wrong_scope = scoped
+            .sign_record(
+                "rec-wrong-scope",
+                "lighting.rgb",
                 EvidenceLevel::E5,
-                sample_app(),
-                sha_hex('a', 64),
-                sha_hex('1', 40),
-                "k1",
-                "overflow test",
-            ),
-            Err(RegistryError::EpochOverflow)
-        );
-        assert!(!reg.records().contains_key("ev-overflow"));
-
-        assert_eq!(
-            reg.revoke_key("k1", "overflow test"),
-            Err(RegistryError::EpochOverflow)
-        );
-        assert_eq!(reg.keys().get("k1").unwrap().status, KeyStatus::Active);
-        assert!(reg.key_secrets.contains_key("k1"));
-    }
-
-    #[test]
-    fn debug_impl_redacts_key_secrets() {
-        let mut reg = TrustedE6Registry::new();
-        let secret = b"ULTRA-SECRET-KEY-9876543210";
-        reg.register_key("k1", "qa", secret).unwrap();
-
-        let debug_out = format!("{reg:?}");
-        assert!(debug_out.contains("<REDACTED (1 keys)>"));
-        assert!(!debug_out.contains("ULTRA-SECRET"));
-        assert!(!debug_out.contains("85, 76, 84, 82, 65"));
-    }
-
-    #[test]
-    fn capability_coverage_enforces_applicability_and_min_level() {
-        let mut reg = TrustedE6Registry::new();
-        reg.register_key("k1", "qa", b"0123456789abcdef0123456789abcdef")
+                sample_applicability(),
+                sample_artifact_sha(),
+                sample_commit_sha(),
+                1,
+                "wrong scope",
+            )
             .unwrap();
-        reg.sign_and_insert(
-            "ev-tdp",
-            "power.tdp",
-            EvidenceLevel::E5,
-            sample_app(),
-            sha_hex('c', 64),
-            sha_hex('3', 40),
-            "k1",
-            "HIL TDP bounds",
-        )
-        .unwrap();
-        reg.sign_and_insert(
-            "ev-mux",
-            "display.mux",
-            EvidenceLevel::E3,
-            sample_app(),
-            sha_hex('d', 64),
-            sha_hex('4', 40),
-            "k1",
-            "Mode A MUX check",
-        )
-        .unwrap();
-
-        let report = reg.capability_coverage_report(
-            &sample_app(),
-            &["power.tdp", "display.mux", "cooler.ble"],
-            EvidenceLevel::E5,
-        );
         assert!(matches!(
-            report.get("power.tdp"),
-            Some(CapabilityEvidenceVerdict::Verified {
-                level: EvidenceLevel::E5,
+            verifier.verify_record(&wrong_scope),
+            Err(RegistryError::KeyScopeViolation { .. })
+        ));
+
+        // Prefix boundary: `thermal_extra` must NOT match prefix `thermal` (requires exact or `.`)
+        let boundary_scope = scoped
+            .sign_record(
+                "rec-boundary",
+                "thermal_extra",
+                EvidenceLevel::E5,
+                sample_applicability(),
+                sample_artifact_sha(),
+                sample_commit_sha(),
+                1,
+                "prefix boundary bypass attempt",
+            )
+            .unwrap();
+        assert!(matches!(
+            verifier.verify_record(&boundary_scope),
+            Err(RegistryError::KeyScopeViolation { .. })
+        ));
+
+        // Advance epoch to 3 (past expires_at_epoch = 2)
+        let other = MaintainerSigner::from_seed_bytes("aux-1", [0x45; 32]).unwrap();
+        verifier
+            .register_public_key("aux-1", "aux", other.public_key_hex(), None, vec![])
+            .unwrap();
+        let other2 = MaintainerSigner::from_seed_bytes("aux-2", [0x46; 32]).unwrap();
+        verifier
+            .register_public_key("aux-2", "aux", other2.public_key_hex(), None, vec![])
+            .unwrap();
+        assert_eq!(verifier.registry_epoch(), 3);
+
+        // Expired at epoch 3
+        let expired = scoped
+            .sign_record(
+                "rec-expired",
+                "thermal.tcc",
+                EvidenceLevel::E5,
+                sample_applicability(),
+                sample_artifact_sha(),
+                sample_commit_sha(),
+                3,
+                "signed after expiry",
+            )
+            .unwrap();
+        assert!(matches!(
+            verifier.verify_record(&expired),
+            Err(RegistryError::KeyExpired {
+                expires_at_epoch: 2,
+                target_epoch: 3,
                 ..
             })
         ));
-        assert_eq!(
-            report.get("display.mux"),
-            Some(&CapabilityEvidenceVerdict::InsufficientLevel {
-                found: EvidenceLevel::E3,
-                required: EvidenceLevel::E5,
+    }
+
+    #[test]
+    fn key_rotation_revocation_and_anti_rollback_bundles() {
+        let k1 = MaintainerSigner::from_seed_bytes("k1", [0x51; 32]).unwrap();
+        let k2 = MaintainerSigner::from_seed_bytes("k2", [0x52; 32]).unwrap();
+
+        let mut producer = TrustedE6Registry::new();
+        producer
+            .register_public_key("k1", "root", k1.public_key_hex(), None, vec![])
+            .unwrap();
+        let mut client = TrustedE6Registry::new();
+        client
+            .register_public_key("k1", "root", k1.public_key_hex(), None, vec![])
+            .unwrap();
+
+        let r1 = k1
+            .sign_record(
+                "r1",
+                "fan.control",
+                EvidenceLevel::E6,
+                sample_applicability(),
+                sample_artifact_sha(),
+                sample_commit_sha(),
+                1,
+                "epoch 1 record",
+            )
+            .unwrap();
+        producer.insert_verified_record(r1).unwrap();
+        let b1 = producer.export_signed_bundle(&k1).unwrap();
+        client.apply_verified_bundle(b1.clone()).unwrap();
+        assert_eq!(client.registry_epoch(), 1);
+
+        // Rotate k1 -> k2 at epoch 2
+        producer
+            .rotate_key("k1", "k2", "root", k2.public_key_hex(), None, vec![])
+            .unwrap();
+        // Historical record r1 (epoch 1) remains valid under RotatedOut(rotated_at_epoch=1)
+        assert!(producer.verify_record(&producer.records()["r1"]).is_ok());
+
+        // New record signed by rotated-out k1 at epoch 2 must fail
+        let post_rot = k1
+            .sign_record(
+                "r-post-rot",
+                "fan.control",
+                EvidenceLevel::E6,
+                sample_applicability(),
+                sample_artifact_sha(),
+                sample_commit_sha(),
+                2,
+                "post rotation",
+            )
+            .unwrap();
+        assert!(matches!(
+            producer.verify_record(&post_rot),
+            Err(RegistryError::RecordEpochOutOfBounds { .. })
+        ));
+
+        // Client trusts k1 (still Active on client at epoch 1), so k1 signs the rotation handoff bundle.
+        let handoff_bundle = k1
+            .sign_bundle(
+                producer.registry_epoch(),
+                producer.keys().clone(),
+                producer.records().clone(),
+            )
+            .unwrap();
+        client.apply_verified_bundle(handoff_bundle).unwrap();
+        assert_eq!(client.registry_epoch(), 2);
+
+        // Old-epoch rollback bundle b1 (epoch 1 < 2) must be rejected
+        assert!(matches!(
+            client.apply_verified_bundle(b1),
+            Err(RegistryError::RollbackDetected {
+                bundle_epoch: 1,
+                current_epoch: 2,
             })
-        );
-        assert_eq!(
-            report.get("cooler.ble"),
-            Some(&CapabilityEvidenceVerdict::Missing)
-        );
-
-        // Different board must report Missing (strict applicability binding).
-        let mut other_board = sample_app();
-        other_board.board_id = "other-chassis".to_string();
-        let other_report =
-            reg.capability_coverage_report(&other_board, &["power.tdp"], EvidenceLevel::E5);
-        assert_eq!(
-            other_report.get("power.tdp"),
-            Some(&CapabilityEvidenceVerdict::Missing)
-        );
-    }
-
-    #[test]
-    fn revocation_propagation_filters_revoked_key_records() {
-        let mut sender = TrustedE6Registry::new();
-        sender
-            .register_key("k-admin", "admin", b"admin-secret-key-material-0001")
-            .unwrap();
-        sender
-            .register_key("k-lab", "lab", b"lab-secret-key-material-0002")
-            .unwrap();
-        let mut receiver = sender.clone();
-
-        let lab_rec = sender
-            .sign_and_insert(
-                "ev-lab-001",
-                "fan.manual.deadman",
-                EvidenceLevel::E6,
-                sample_app(),
-                sha_hex('a', 64),
-                sha_hex('1', 40),
-                "k-lab",
-                "Signed by lab key before compromise",
-            )
-            .unwrap();
-        let initial_bundle = sender.export_bundle("k-admin").unwrap();
-        receiver.apply_verified_bundle(&initial_bundle).unwrap();
-        assert!(receiver.records().contains_key("ev-lab-001"));
-        assert!(receiver.verify_record(&lab_rec).is_ok());
-
-        sender
-            .sign_and_insert(
-                "ev-admin-001",
-                "power.tdp",
-                EvidenceLevel::E5,
-                sample_app(),
-                sha_hex('b', 64),
-                sha_hex('2', 40),
-                "k-admin",
-                "Signed by admin key",
-            )
-            .unwrap();
-        sender
-            .revoke_key("k-lab", "compromised hardware token")
-            .unwrap();
-
-        let revoke_bundle = sender.export_bundle("k-admin").unwrap();
-        assert!(!revoke_bundle.records.contains_key("ev-lab-001"));
-        assert!(revoke_bundle.records.contains_key("ev-admin-001"));
-
-        receiver.apply_verified_bundle(&revoke_bundle).unwrap();
-        assert!(matches!(
-            receiver.keys().get("k-lab").unwrap().status,
-            KeyStatus::Revoked { .. }
         ));
-        assert!(!receiver.key_secrets.contains_key("k-lab"));
-        assert!(!receiver.records().contains_key("ev-lab-001"));
-        assert!(receiver.records().contains_key("ev-admin-001"));
+
+        // Revoke k1 on producer; r1 must immediately fail verification & disappear from coverage
+        producer.revoke_key("k1", "key compromised").unwrap();
         assert!(matches!(
-            receiver.verify_record(&lab_rec),
+            producer.verify_record(&producer.records()["r1"]),
             Err(RegistryError::KeyRevoked { .. })
         ));
+        assert!(producer
+            .capability_coverage("fan.control", &sample_applicability(), EvidenceLevel::E0)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
-    fn provision_key_secret_validates_and_enables_bundle_verification() {
-        let mut sender = TrustedE6Registry::new();
-        sender
-            .register_key("k1", "admin", b"admin-secret-key-material-0001")
-            .unwrap();
-        let mut receiver = sender.clone();
-
-        let k2_secret = b"newly-provisioned-key-secret-0002";
-        sender.register_key("k2", "hil", k2_secret).unwrap();
-        let key_sync_bundle = sender.export_bundle("k1").unwrap();
-        receiver.apply_verified_bundle(&key_sync_bundle).unwrap();
-
-        sender
-            .sign_and_insert(
-                "ev-k2-001",
-                "power.tdp",
-                EvidenceLevel::E6,
-                sample_app(),
-                sha_hex('e', 64),
-                sha_hex('5', 40),
-                "k2",
-                "Signed by newly synced key",
-            )
-            .unwrap();
-        let rec_bundle = sender.export_bundle("k1").unwrap();
-
-        // Missing secret for k2 rejects bundle until provisioned.
-        assert_eq!(
-            receiver.apply_verified_bundle(&rec_bundle),
-            Err(RegistryError::MissingKeySecret("k2".to_string()))
-        );
-
-        // Unknown key, short secret, and mismatched fingerprint are rejected.
-        assert_eq!(
-            receiver.provision_key_secret("missing-key", k2_secret),
-            Err(RegistryError::UnknownKey("missing-key".to_string()))
-        );
+    fn legacy_v1_hmac_bundle_rejected_fail_closed() {
+        let legacy_v1_json = r#"{
+            "schema_version": 1,
+            "registry_epoch": 1,
+            "keys": {},
+            "records": {},
+            "bundle_signer_key_id": "legacy-hmac-key",
+            "bundle_signature_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        }"#;
         assert!(matches!(
-            receiver.provision_key_secret("k2", b"too-short"),
-            Err(RegistryError::InvalidField { field, .. }) if field == "secret"
-        ));
-        assert!(matches!(
-            receiver.provision_key_secret("k2", b"wrong-secret-material-0000000000"),
-            Err(RegistryError::InvalidField { field, .. }) if field == "key_fingerprint_sha256"
+            RegistryBundle::from_json_str(legacy_v1_json),
+            Err(RegistryError::UnsupportedSchemaVersion {
+                found: 1,
+                expected: 2,
+            })
         ));
 
-        // Valid provisioning enables bundle application and verification.
-        receiver.provision_key_secret("k2", k2_secret).unwrap();
-        receiver.apply_verified_bundle(&rec_bundle).unwrap();
-        assert!(receiver.records().contains_key("ev-k2-001"));
-
-        // Provisioning a revoked key is rejected.
-        receiver.revoke_key("k2", "retired").unwrap();
+        // Even if constructed in Rust with schema_version = 1, verify_bundle rejects it fail-closed.
+        let k1 = MaintainerSigner::from_seed_bytes("k1", [0x61; 32]).unwrap();
+        let mut verifier = TrustedE6Registry::new();
+        verifier
+            .register_public_key("k1", "root", k1.public_key_hex(), None, vec![])
+            .unwrap();
+        let mut b = verifier.export_signed_bundle(&k1).unwrap();
+        b.schema_version = 1;
         assert!(matches!(
-            receiver.provision_key_secret("k2", k2_secret),
-            Err(RegistryError::KeyRevoked { .. })
+            verifier.verify_bundle(&b),
+            Err(RegistryError::UnsupportedSchemaVersion {
+                found: 1,
+                expected: 2,
+            })
         ));
     }
 
     #[test]
-    fn apply_verified_bundle_rejects_backdated_epochs_and_metadata_mutation() {
-        let mut reg = TrustedE6Registry::new();
-        reg.register_key("k1", "hil", b"shared-secret-key-0001")
-            .unwrap();
-        reg.register_key("k2", "admin", b"shared-secret-key-0002")
-            .unwrap();
-        // Rotate k1 at epoch 2 (> created_at_epoch 1) so backdating is in-bounds of [1, bundle_epoch].
-        reg.rotate_key("k1", "k3", "hil", b"shared-secret-key-0003")
-            .unwrap();
+    fn rejects_public_key_swap_and_unrevocation_and_epoch_overflow() {
+        let k1 = MaintainerSigner::from_seed_bytes("k1", [0x71; 32]).unwrap();
+        let k2 = MaintainerSigner::from_seed_bytes("k2", [0x72; 32]).unwrap();
 
-        // Backdated rotated_at_epoch (2 -> 1) rejected.
-        let mut backdate_rot = reg.export_bundle("k2").unwrap();
-        backdate_rot.registry_epoch += 1;
-        backdate_rot.keys.get_mut("k1").unwrap().status = KeyStatus::RotatedOut {
-            rotated_at_epoch: 1,
-        };
-        let mac_rot = hmac_sha256(
-            b"shared-secret-key-0002",
-            &backdate_rot.canonical_signing_payload(),
-        );
-        backdate_rot.bundle_signature_hex = digest_to_hex(&mac_rot);
-        assert!(matches!(
-            reg.apply_verified_bundle(&backdate_rot),
-            Err(RegistryError::InvalidField { field, .. }) if field == "rotated_at_epoch"
-        ));
-
-        // Mutated owner_role rejected.
-        let mut bad_role = reg.export_bundle("k2").unwrap();
-        bad_role.registry_epoch += 1;
-        bad_role.keys.get_mut("k1").unwrap().owner_role = "tampered-role".to_string();
-        let mac_role = hmac_sha256(
-            b"shared-secret-key-0002",
-            &bad_role.canonical_signing_payload(),
-        );
-        bad_role.bundle_signature_hex = digest_to_hex(&mac_role);
-        assert!(matches!(
-            reg.apply_verified_bundle(&bad_role),
-            Err(RegistryError::InvalidField { field, .. }) if field == "owner_role"
-        ));
-
-        // Revoke k1 at epoch 4 (> created_at_epoch 1) and test backdated revoked_at_epoch & reason mutation.
-        reg.revoke_key("k1", "original reason").unwrap();
-
-        let mut backdate_rev = reg.export_bundle("k2").unwrap();
-        backdate_rev.registry_epoch += 1;
-        backdate_rev.keys.get_mut("k1").unwrap().status = KeyStatus::Revoked {
-            revoked_at_epoch: 2,
-        };
-        let mac_rev = hmac_sha256(
-            b"shared-secret-key-0002",
-            &backdate_rev.canonical_signing_payload(),
-        );
-        backdate_rev.bundle_signature_hex = digest_to_hex(&mac_rev);
-        assert!(matches!(
-            reg.apply_verified_bundle(&backdate_rev),
-            Err(RegistryError::InvalidField { field, .. }) if field == "revoked_at_epoch"
-        ));
-
-        let mut bad_reason = reg.export_bundle("k2").unwrap();
-        bad_reason.registry_epoch += 1;
-        bad_reason.keys.get_mut("k1").unwrap().revocation_reason =
-            Some("rewritten reason".to_string());
-        let mac_reason = hmac_sha256(
-            b"shared-secret-key-0002",
-            &bad_reason.canonical_signing_payload(),
-        );
-        bad_reason.bundle_signature_hex = digest_to_hex(&mac_reason);
-        assert!(matches!(
-            reg.apply_verified_bundle(&bad_reason),
-            Err(RegistryError::InvalidField { field, .. }) if field == "revocation_reason"
-        ));
-    }
-
-    #[test]
-    fn apply_verified_bundle_rejects_non_active_bundle_signer() {
-        let mut reg = TrustedE6Registry::new();
-        reg.register_key("k1", "hil", b"shared-secret-key-0001")
-            .unwrap();
-        reg.register_key("k2", "admin", b"shared-secret-key-0002")
+        let mut verifier = TrustedE6Registry::new();
+        verifier
+            .register_public_key("k1", "root", k1.public_key_hex(), None, vec![])
             .unwrap();
 
-        // Bundle signed by k2 that marks k2 as RotatedOut in bundle.keys must be rejected.
-        let mut rotated_signer = reg.export_bundle("k2").unwrap();
-        rotated_signer.registry_epoch += 1;
-        rotated_signer.keys.get_mut("k2").unwrap().status = KeyStatus::RotatedOut {
-            rotated_at_epoch: reg.registry_epoch(),
-        };
-        let mac_rot = hmac_sha256(
-            b"shared-secret-key-0002",
-            &rotated_signer.canonical_signing_payload(),
-        );
-        rotated_signer.bundle_signature_hex = digest_to_hex(&mac_rot);
+        // Attempt to swap k1's public key in a bundle
+        let mut swapped_keys = verifier.keys().clone();
+        swapped_keys.get_mut("k1").unwrap().public_key_hex = k2.public_key_hex();
+        swapped_keys.get_mut("k1").unwrap().key_fingerprint_sha256 = k2.key_fingerprint_sha256();
+        let bad_bundle = k1.sign_bundle(2, swapped_keys, BTreeMap::new()).unwrap();
         assert!(matches!(
-            reg.apply_verified_bundle(&rotated_signer),
-            Err(RegistryError::InvalidField { field, .. }) if field == "bundle_signer_key_id"
+            verifier.verify_bundle(&bad_bundle),
+            Err(RegistryError::IllegalKeyTransition { .. })
         ));
 
-        // Bundle signed by k2 that marks k2 as Revoked in bundle.keys must be rejected.
-        let mut revoked_signer = reg.export_bundle("k2").unwrap();
-        revoked_signer.registry_epoch += 1;
-        let rev_epoch = revoked_signer.registry_epoch;
-        let k2_meta = revoked_signer.keys.get_mut("k2").unwrap();
-        k2_meta.status = KeyStatus::Revoked {
-            revoked_at_epoch: rev_epoch,
-        };
-        k2_meta.revocation_reason = Some("self-revoked".to_string());
-        let mac_rev = hmac_sha256(
-            b"shared-secret-key-0002",
-            &revoked_signer.canonical_signing_payload(),
-        );
-        revoked_signer.bundle_signature_hex = digest_to_hex(&mac_rev);
+        // Epoch overflow
+        verifier.registry_epoch = u64::MAX;
         assert!(matches!(
-            reg.apply_verified_bundle(&revoked_signer),
-            Err(RegistryError::InvalidField { field, .. }) if field == "bundle_signer_key_id"
+            verifier.register_public_key("k3", "root", k2.public_key_hex(), None, vec![]),
+            Err(RegistryError::EpochOverflow)
         ));
-    }
-
-    #[test]
-    fn apply_verified_bundle_with_secrets_atomic_new_key_and_records() {
-        let mut sender = TrustedE6Registry::new();
-        sender
-            .register_key("k1", "admin", b"admin-secret-key-material-0001")
-            .unwrap();
-        let mut receiver = sender.clone();
-        let receiver_epoch_before = receiver.registry_epoch();
-
-        // Single offline bundle introduces k2 AND a record signed by k2.
-        let k2_secret = b"offline-introduced-key-secret-0002";
-        sender.register_key("k2", "hil", k2_secret).unwrap();
-        sender
-            .sign_and_insert(
-                "ev-k2-atomic",
-                "power.tdp",
-                EvidenceLevel::E6,
-                sample_app(),
-                sha_hex('f', 64),
-                sha_hex('6', 40),
-                "k2",
-                "Signed by k2 in the same bundle that introduces k2",
-            )
-            .unwrap();
-        let bundle = sender.export_bundle("k1").unwrap();
-
-        // Without new_secrets, apply_verified_bundle fails with MissingKeySecret and leaves receiver unchanged.
-        assert_eq!(
-            receiver.apply_verified_bundle(&bundle),
-            Err(RegistryError::MissingKeySecret("k2".to_string()))
-        );
-        assert_eq!(receiver.registry_epoch(), receiver_epoch_before);
-        assert!(!receiver.keys().contains_key("k2"));
-        assert!(!receiver.records().contains_key("ev-k2-atomic"));
-
-        // Unknown key in new_secrets fails atomically.
-        assert_eq!(
-            receiver.apply_verified_bundle_with_secrets(&bundle, &[("unknown-k", k2_secret)]),
-            Err(RegistryError::UnknownKey("unknown-k".to_string()))
-        );
-        assert_eq!(receiver.registry_epoch(), receiver_epoch_before);
-        assert!(!receiver.keys().contains_key("k2"));
-
-        // Short secret (< 16 bytes) fails atomically.
-        assert!(matches!(
-            receiver.apply_verified_bundle_with_secrets(&bundle, &[("k2", b"short-secret")]),
-            Err(RegistryError::InvalidField { field, .. }) if field == "secret"
-        ));
-        assert_eq!(receiver.registry_epoch(), receiver_epoch_before);
-        assert!(!receiver.keys().contains_key("k2"));
-
-        // Fingerprint-mismatched secret fails atomically.
-        assert!(matches!(
-            receiver.apply_verified_bundle_with_secrets(
-                &bundle,
-                &[("k2", b"wrong-secret-material-000000000000")],
-            ),
-            Err(RegistryError::InvalidField { field, .. }) if field == "key_fingerprint_sha256"
-        ));
-        assert_eq!(receiver.registry_epoch(), receiver_epoch_before);
-        assert!(!receiver.keys().contains_key("k2"));
-
-        // Revoked key in new_secrets fails atomically with KeyRevoked.
-        let mut sender_rev = sender.clone();
-        let k3_secret = b"revoked-key-secret-material-0003";
-        sender_rev.register_key("k3", "lab", k3_secret).unwrap();
-        sender_rev
-            .revoke_key("k3", "compromised before sync")
-            .unwrap();
-        let rev_bundle = sender_rev.export_bundle("k1").unwrap();
-        assert!(matches!(
-            receiver.apply_verified_bundle_with_secrets(
-                &rev_bundle,
-                &[("k2", k2_secret), ("k3", k3_secret)],
-            ),
-            Err(RegistryError::KeyRevoked { key_id, .. }) if key_id == "k3"
-        ));
-        assert_eq!(receiver.registry_epoch(), receiver_epoch_before);
-        assert!(!receiver.keys().contains_key("k2"));
-        assert!(!receiver.key_secrets.contains_key("k2"));
-
-        // Valid secret applies the bundle atomically, inserting k2, its secret, and its record.
-        receiver
-            .apply_verified_bundle_with_secrets(&bundle, &[("k2", k2_secret)])
-            .unwrap();
-        assert_eq!(receiver.registry_epoch(), sender.registry_epoch());
-        assert!(receiver.keys().contains_key("k2"));
-        assert!(receiver.key_secrets.contains_key("k2"));
-        assert!(receiver.records().contains_key("ev-k2-atomic"));
-        assert!(receiver
-            .verify_record(receiver.records().get("ev-k2-atomic").unwrap())
-            .is_ok());
-    }
-
-    #[test]
-    fn apply_verified_bundle_rejects_backdated_status_transitions() {
-        let mut reg = TrustedE6Registry::new();
-        reg.register_key("k1", "hil", b"shared-secret-key-0001")
-            .unwrap();
-        reg.register_key("k2", "admin", b"shared-secret-key-0002")
-            .unwrap();
-        // Advance committed epoch to 3 so k1 (created at epoch 1) has room for backdating.
-        reg.sign_and_insert(
-            "ev-base",
-            "power.tdp",
-            EvidenceLevel::E5,
-            sample_app(),
-            sha_hex('a', 64),
-            sha_hex('1', 40),
-            "k2",
-            "baseline record",
-        )
-        .unwrap();
-        assert_eq!(reg.registry_epoch(), 3);
-
-        // Active -> RotatedOut with rotated_at_epoch < self.registry_epoch (2 < 3) rejected.
-        let mut backdate_active_rot = reg.export_bundle("k2").unwrap();
-        backdate_active_rot.registry_epoch = 4;
-        backdate_active_rot.keys.get_mut("k1").unwrap().status = KeyStatus::RotatedOut {
-            rotated_at_epoch: 2,
-        };
-        let mac = hmac_sha256(
-            b"shared-secret-key-0002",
-            &backdate_active_rot.canonical_signing_payload(),
-        );
-        backdate_active_rot.bundle_signature_hex = digest_to_hex(&mac);
-        assert!(matches!(
-            reg.apply_verified_bundle(&backdate_active_rot),
-            Err(RegistryError::InvalidField { field, .. }) if field == "rotated_at_epoch"
-        ));
-
-        // Active -> Revoked with revoked_at_epoch <= self.registry_epoch (3 <= 3) rejected.
-        let mut backdate_active_rev = reg.export_bundle("k2").unwrap();
-        backdate_active_rev.registry_epoch = 4;
-        let k1_meta = backdate_active_rev.keys.get_mut("k1").unwrap();
-        k1_meta.status = KeyStatus::Revoked {
-            revoked_at_epoch: 3,
-        };
-        k1_meta.revocation_reason = Some("backdated active revocation".to_string());
-        let mac = hmac_sha256(
-            b"shared-secret-key-0002",
-            &backdate_active_rev.canonical_signing_payload(),
-        );
-        backdate_active_rev.bundle_signature_hex = digest_to_hex(&mac);
-        assert!(matches!(
-            reg.apply_verified_bundle(&backdate_active_rev),
-            Err(RegistryError::InvalidField { field, .. }) if field == "revoked_at_epoch"
-        ));
-
-        // Rotate k1 at epoch 3 (registry_epoch becomes 4), then test RotatedOut -> Revoked backdating.
-        reg.rotate_key("k1", "k3", "hil", b"shared-secret-key-0003")
-            .unwrap();
-        assert_eq!(
-            reg.keys().get("k1").unwrap().status,
-            KeyStatus::RotatedOut {
-                rotated_at_epoch: 3
-            }
-        );
-        assert_eq!(reg.registry_epoch(), 4);
-
-        // RotatedOut -> Revoked with revoked_at_epoch <= rotated_at_epoch (3 <= 3) rejected.
-        let mut backdate_rot_rev_eq = reg.export_bundle("k2").unwrap();
-        backdate_rot_rev_eq.registry_epoch = 5;
-        let k1_meta = backdate_rot_rev_eq.keys.get_mut("k1").unwrap();
-        k1_meta.status = KeyStatus::Revoked {
-            revoked_at_epoch: 3,
-        };
-        k1_meta.revocation_reason = Some("backdated to rotated_at_epoch".to_string());
-        let mac = hmac_sha256(
-            b"shared-secret-key-0002",
-            &backdate_rot_rev_eq.canonical_signing_payload(),
-        );
-        backdate_rot_rev_eq.bundle_signature_hex = digest_to_hex(&mac);
-        assert!(matches!(
-            reg.apply_verified_bundle(&backdate_rot_rev_eq),
-            Err(RegistryError::InvalidField { field, .. }) if field == "revoked_at_epoch"
-        ));
-
-        // RotatedOut -> Revoked with revoked_at_epoch > rotated_at_epoch but <= self.registry_epoch (4 <= 4) rejected.
-        let mut backdate_rot_rev_committed = reg.export_bundle("k2").unwrap();
-        backdate_rot_rev_committed.registry_epoch = 5;
-        let k1_meta = backdate_rot_rev_committed.keys.get_mut("k1").unwrap();
-        k1_meta.status = KeyStatus::Revoked {
-            revoked_at_epoch: 4,
-        };
-        k1_meta.revocation_reason = Some("backdated to committed epoch".to_string());
-        let mac = hmac_sha256(
-            b"shared-secret-key-0002",
-            &backdate_rot_rev_committed.canonical_signing_payload(),
-        );
-        backdate_rot_rev_committed.bundle_signature_hex = digest_to_hex(&mac);
-        assert!(matches!(
-            reg.apply_verified_bundle(&backdate_rot_rev_committed),
-            Err(RegistryError::InvalidField { field, .. }) if field == "revoked_at_epoch"
-        ));
-
-        // RotatedOut -> Revoked with revoked_at_epoch == 5 (> 3 and > 4) succeeds.
-        let mut valid_rot_rev = reg.export_bundle("k2").unwrap();
-        valid_rot_rev.registry_epoch = 5;
-        let k1_meta = valid_rot_rev.keys.get_mut("k1").unwrap();
-        k1_meta.status = KeyStatus::Revoked {
-            revoked_at_epoch: 5,
-        };
-        k1_meta.revocation_reason = Some("valid monotonic revocation".to_string());
-        let mac = hmac_sha256(
-            b"shared-secret-key-0002",
-            &valid_rot_rev.canonical_signing_payload(),
-        );
-        valid_rot_rev.bundle_signature_hex = digest_to_hex(&mac);
-        reg.apply_verified_bundle(&valid_rot_rev).unwrap();
-        assert_eq!(
-            reg.keys().get("k1").unwrap().status,
-            KeyStatus::Revoked {
-                revoked_at_epoch: 5
-            }
-        );
     }
 }

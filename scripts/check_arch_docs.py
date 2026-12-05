@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 from pathlib import Path
 import re
 import struct
@@ -571,8 +573,222 @@ def check_doc_gate_references(doc_path: Path, valid_gates: set[str], label: str)
     return _check_gate_references_text(doc_path.read_text(encoding="utf-8"), valid_gates, label)
 
 
-def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[str]:
-    """Real release promotion gate: blocks open/required/missing/fake/doc-only evidence."""
+EVIDENCE_SCHEMA_VERSION = 1
+EVIDENCE_SIGNING_DOMAIN = "UCC-RELEASE-EVIDENCE-V1"
+TRUST_ANCHORS_REL = "evidence/trust_anchors.json"
+HEX_40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX_128_RE = re.compile(r"^[0-9a-f]{128}$")
+
+
+def _lp_bytes(data: bytes) -> bytes:
+    return len(data).to_bytes(8, "big") + data
+
+
+def canonical_evidence_payload(record: dict) -> bytes:
+    """Build deterministic length-prefixed canonical payload covered by an evidence Ed25519 signature."""
+    parts = [
+        _lp_bytes(EVIDENCE_SIGNING_DOMAIN.encode("utf-8")),
+        int(record["schema_version"]).to_bytes(4, "big"),
+        _lp_bytes(str(record["signature_algorithm"]).encode("utf-8")),
+        _lp_bytes(str(record["requirement_id"]).encode("utf-8")),
+        _lp_bytes(str(record["target_release"]).encode("utf-8")),
+        _lp_bytes(str(record["workflow"]).encode("utf-8")),
+        _lp_bytes(str(record["status"]).encode("utf-8")),
+        _lp_bytes(str(record["release_revision"]).encode("utf-8")),
+        _lp_bytes(str(record["artifact_path"]).encode("utf-8")),
+        _lp_bytes(str(record["artifact_sha256"]).encode("utf-8")),
+        _lp_bytes(str(record["signer_key_id"]).encode("utf-8")),
+    ]
+    return b"".join(parts)
+
+
+def verify_ed25519_signature(public_key_hex: str, payload: bytes, signature_hex: str) -> bool:
+    """Verify an Ed25519 signature over `payload` using a 32-byte public key (fail-closed)."""
+    if not HEX_64_RE.match(public_key_hex) or not HEX_128_RE.match(signature_hex):
+        return False
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except Exception:
+        return False
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
+        pub.verify(bytes.fromhex(signature_hex), payload)
+        return True
+    except Exception:
+        return False
+
+
+def _load_trust_anchors(path: Path) -> tuple[dict[str, dict], list[str]]:
+    """Load public Ed25519 trust anchors for release evidence verification."""
+    if not path.is_file():
+        return {}, [f"trust anchors file not found: `{path}`."]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {}, [f"invalid trust anchors JSON `{path}`: {exc}."]
+    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+        return {}, [f"unsupported trust anchors schema_version in `{path}` (expected 1)."]
+    signers_list = raw.get("signers")
+    if not isinstance(signers_list, list) or not signers_list:
+        return {}, [f"trust anchors `{path}` must contain a non-empty `signers` list."]
+    anchors: dict[str, dict] = {}
+    errors: list[str] = []
+    for idx, entry in enumerate(signers_list):
+        if not isinstance(entry, dict):
+            errors.append(f"trust anchors `{path}` entry #{idx} must be an object.")
+            continue
+        key_id = entry.get("key_id")
+        pub_hex = entry.get("public_key_hex")
+        alg = entry.get("algorithm")
+        status = entry.get("status")
+        if not isinstance(key_id, str) or not key_id.strip():
+            errors.append(f"trust anchors `{path}` entry #{idx} missing valid `key_id`.")
+            continue
+        if key_id in anchors:
+            errors.append(f"trust anchors `{path}` duplicate `key_id`: `{key_id}`.")
+            continue
+        if alg != "ed25519" or not isinstance(pub_hex, str) or not HEX_64_RE.match(pub_hex):
+            errors.append(f"trust anchors `{path}` signer `{key_id}` has invalid Ed25519 public key.")
+            continue
+        if status not in ("active", "revoked"):
+            errors.append(f"trust anchors `{path}` signer `{key_id}` has invalid status `{status}`.")
+            continue
+        anchors[key_id] = entry
+    return anchors, errors
+
+
+def _resolve_repo_relative_file(repo_root: Path, rel_path: str) -> Path | None:
+    if not rel_path or rel_path.startswith("/") or ".." in Path(rel_path).parts:
+        return None
+    root_resolved = repo_root.resolve()
+    candidate = (root_resolved / rel_path).resolve()
+    try:
+        candidate.relative_to(root_resolved)
+    except ValueError:
+        return None
+    if not candidate.is_file():
+        return None
+    return candidate
+
+
+def _verify_git_commit_ancestor(repo_root: Path, revision: str, cache: dict[str, bool]) -> bool:
+    if revision in cache:
+        return cache[revision]
+    try:
+        cat = subprocess.run(
+            ["git", "-C", str(repo_root), "cat-file", "-t", revision],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cat.returncode != 0 or cat.stdout.strip() != "commit":
+            cache[revision] = False
+            return False
+        anc = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", revision, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        ok = anc.returncode == 0
+    except OSError:
+        ok = False
+    cache[revision] = ok
+    return ok
+
+
+def _verify_signed_evidence_record(
+    *,
+    req_id: str,
+    target_release: str,
+    target_rank: int,
+    evidence_rel: str,
+    repo_root: Path,
+    anchors: dict[str, dict],
+    expected_revision: str | None,
+    has_git: bool,
+    git_cache: dict[str, bool],
+) -> list[str]:
+    prefix = f"BLOCKED [{target_release}] `{req_id}` (`{evidence_rel}`)"
+    ev_path = _resolve_repo_relative_file(repo_root, evidence_rel)
+    if ev_path is None:
+        return [f"{prefix}: evidence file does not resolve inside repo root."]
+    try:
+        rec = json.loads(ev_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"{prefix}: invalid evidence JSON ({exc})."]
+    if not isinstance(rec, dict):
+        return [f"{prefix}: evidence record must be a JSON object."]
+
+    errs: list[str] = []
+    if rec.get("schema_version") != EVIDENCE_SCHEMA_VERSION:
+        errs.append(f"{prefix}: unsupported schema_version `{rec.get('schema_version')}` (expected {EVIDENCE_SCHEMA_VERSION}).")
+    if rec.get("requirement_id") != req_id:
+        errs.append(f"{prefix}: requirement_id mismatch (`{rec.get('requirement_id')}` != `{req_id}`).")
+    rec_rel = rec.get("target_release")
+    if rec_rel not in RELEASE_ORDER or RELEASE_ORDER[rec_rel] > target_rank:
+        errs.append(f"{prefix}: target_release `{rec_rel}` does not satisfy `{target_release}`.")
+    workflow = rec.get("workflow")
+    if not isinstance(workflow, str) or not workflow.strip():
+        errs.append(f"{prefix}: missing producing `workflow`.")
+    if rec.get("status") != "passed":
+        errs.append(f"{prefix}: status is `{rec.get('status')}` (must be `passed`).")
+
+    rev = rec.get("release_revision")
+    if not isinstance(rev, str) or not HEX_40_RE.match(rev):
+        errs.append(f"{prefix}: invalid 40-hex `release_revision`.")
+    else:
+        if expected_revision is not None and rev != expected_revision:
+            errs.append(f"{prefix}: release_revision `{rev}` != expected `{expected_revision}`.")
+        elif has_git and not _verify_git_commit_ancestor(repo_root, rev, git_cache):
+            errs.append(f"{prefix}: release_revision `{rev}` is not a verified Git commit ancestor of HEAD.")
+
+    art_rel = rec.get("artifact_path")
+    art_sha = rec.get("artifact_sha256")
+    if not isinstance(art_rel, str) or not isinstance(art_sha, str) or not HEX_64_RE.match(art_sha):
+        errs.append(f"{prefix}: missing valid `artifact_path` / 64-hex `artifact_sha256`.")
+    else:
+        art_path = _resolve_repo_relative_file(repo_root, art_rel)
+        if art_path is None:
+            errs.append(f"{prefix}: artifact `{art_rel}` does not resolve inside repo root.")
+        else:
+            actual_sha = hashlib.sha256(art_path.read_bytes()).hexdigest()
+            if actual_sha != art_sha:
+                errs.append(
+                    f"{prefix}: artifact SHA-256 mismatch for `{art_rel}` (declared `{art_sha}`, actual `{actual_sha}`)."
+                )
+
+    signer_id = rec.get("signer_key_id")
+    alg = rec.get("signature_algorithm")
+    sig_hex = rec.get("signature_hex")
+    if alg != "ed25519" or not isinstance(sig_hex, str) or not HEX_128_RE.match(sig_hex):
+        errs.append(f"{prefix}: missing or invalid Ed25519 signature.")
+    elif not isinstance(signer_id, str) or signer_id not in anchors:
+        errs.append(f"{prefix}: untrusted signer `{signer_id}`.")
+    else:
+        anchor = anchors[signer_id]
+        if anchor.get("status") != "active":
+            errs.append(f"{prefix}: signer `{signer_id}` is not active (status=`{anchor.get('status')}`).")
+        allowed_wfs = anchor.get("allowed_workflows")
+        if isinstance(allowed_wfs, list) and allowed_wfs and workflow not in allowed_wfs:
+            errs.append(f"{prefix}: signer `{signer_id}` is not authorized for workflow `{workflow}`.")
+        if not errs:
+            payload = canonical_evidence_payload(rec)
+            if not verify_ed25519_signature(anchor["public_key_hex"], payload, sig_hex):
+                errs.append(f"{prefix}: Ed25519 signature verification failed for signer `{signer_id}`.")
+    return errs
+
+
+def check_release_evidence_gate(
+    toml_data: dict,
+    target_release: str,
+    *,
+    repo_root: Path | None = None,
+    trust_anchors_path: Path | None = None,
+    expected_revision: str | None = None,
+) -> list[str]:
+    """Real release promotion gate: enforces machine-verifiable Ed25519-signed evidence & artifact provenance."""
     if target_release not in RELEASE_ORDER:
         return [f"Unsupported target release `{target_release}` (expected one of {sorted(RELEASE_ORDER)})."]
 
@@ -584,6 +800,12 @@ def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[st
             f"BLOCKED [{target_release}]: `{TRACEABILITY_REL}` missing non-empty `requirement` list."
         )
         return errors
+
+    anchors: dict[str, dict] = {}
+    anchors_errors: list[str] = []
+    anchors_loaded = False
+    has_git = repo_root is not None and (repo_root / ".git").exists()
+    git_cache: dict[str, bool] = {}
 
     matched_reqs = 0
     for req in reqs:
@@ -614,7 +836,7 @@ def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[st
             errors.append(f"BLOCKED [{target_release}] `{req_id}`: missing evidence entries.")
             continue
 
-        has_verifiable_digest = False
+        evidence_files: list[str] = []
         for item in evidence:
             if not isinstance(item, str) or not item.strip():
                 errors.append(f"BLOCKED [{target_release}] `{req_id}`: empty evidence entry.")
@@ -635,13 +857,54 @@ def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[st
                 rejected = True
             if rejected:
                 continue
-            if HEX_SHA_RE.search(item_stripped):
-                has_verifiable_digest = True
 
-        if not has_verifiable_digest:
+            if item_stripped.startswith("evidence:"):
+                evidence_files.append(item_stripped[len("evidence:"):].strip())
+            elif item_stripped.endswith(".evidence.json"):
+                evidence_files.append(item_stripped)
+
+        if not evidence_files:
             errors.append(
-                f"BLOCKED [{target_release}] `{req_id}`: evidence lacks a verifiable 40-char commit SHA or sha256 digest."
+                f"BLOCKED [{target_release}] `{req_id}`: evidence lacks a resolvable signed `.evidence.json` record (bare SHA strings are rejected)."
             )
+            continue
+
+        if repo_root is None:
+            errors.append(
+                f"BLOCKED [{target_release}] `{req_id}`: `repo_root` is required to verify signed evidence artifacts."
+            )
+            continue
+
+        if not anchors_loaded:
+            anchors_loaded = True
+            ta_path = trust_anchors_path if trust_anchors_path is not None else (repo_root / TRUST_ANCHORS_REL)
+            anchors, anchors_errors = _load_trust_anchors(ta_path)
+            if anchors_errors:
+                errors.extend(f"BLOCKED [{target_release}]: {e}" for e in anchors_errors)
+
+        if anchors_errors:
+            continue
+
+        valid_count = 0
+        req_ev_errors: list[str] = []
+        for ev_rel in evidence_files:
+            ev_errs = _verify_signed_evidence_record(
+                req_id=req_id,
+                target_release=target_release,
+                target_rank=target_rank,
+                evidence_rel=ev_rel,
+                repo_root=repo_root,
+                anchors=anchors,
+                expected_revision=expected_revision,
+                has_git=has_git,
+                git_cache=git_cache,
+            )
+            if ev_errs:
+                req_ev_errors.extend(ev_errs)
+            else:
+                valid_count += 1
+        if valid_count == 0 or req_ev_errors:
+            errors.extend(req_ev_errors)
 
     if matched_reqs == 0:
         errors.append(
@@ -1006,6 +1269,7 @@ def check_repo_consistency(
     *,
     mode: str = "design",
     target_release: str | None = None,
+    trust_anchors_path: Path | None = None,
 ) -> list[str]:
     errors: list[str] = []
 
@@ -1179,7 +1443,7 @@ def check_repo_consistency(
         if not target_release:
             errors.append("`--target-release` is required when `--mode release-gate` is selected.")
         elif toml_data is not None:
-            errors.extend(check_release_evidence_gate(toml_data, target_release))
+            errors.extend(check_release_evidence_gate(toml_data, target_release, repo_root=repo_root, trust_anchors_path=trust_anchors_path))
 
     return errors
 
@@ -1201,6 +1465,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Target release for `--mode release-gate` (e.g. 1.2.0 or 2.0.0).",
     )
+    parser.add_argument(
+        "--trust-anchors",
+        default=None,
+        help="Optional path to Ed25519 trust_anchors.json for `--mode release-gate`.",
+    )
     args = parser.parse_args(argv)
     if args.mode == "design" and args.target_release is not None:
         parser.error("--target-release is only valid with --mode release-gate")
@@ -1208,6 +1477,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.repo_root).resolve(),
         mode=args.mode,
         target_release=args.target_release,
+        trust_anchors_path=Path(args.trust_anchors).resolve() if args.trust_anchors else None,
     )
     if errors:
         for err in errors:

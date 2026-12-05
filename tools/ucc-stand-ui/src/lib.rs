@@ -6,16 +6,22 @@
 #![deny(clippy::disallowed_types)]
 
 pub mod gui;
+pub mod server;
 pub mod session;
 pub mod tui;
 
 pub use gui::{build_gui_frame_model, render_gui_html, GuiFrameModel};
+pub use server::{
+    GuiActionRequest, InteractiveGuiController, InteractiveGuiServer, InteractiveGuiState,
+    StandFixturePreset, INTERACTIVE_GUI_HTML,
+};
 pub use session::{
     InspectorView, StandSession, StandUiError, TimelineFrame, DEFAULT_MAX_BRANCHES,
     DEFAULT_MAX_FRAMES_PER_BRANCH,
 };
 pub use tui::{
-    apply_tui_action, parse_tui_command, render_tui_frame, sanitize_terminal_text, TuiAction,
+    apply_tui_action, parse_tui_command, render_tui_frame, run_interactive_tui,
+    sanitize_terminal_text, TuiAction, TuiRunSummary,
 };
 
 #[cfg(test)]

@@ -56,11 +56,14 @@ jobs:
           targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: win-gnu-cross
-      # Restricted to currently Windows-clean crates; ucc-hardware (and ucc-lighting/uccd
-      # via ucc-hardware) still has unconditional Unix modules in crates/ucc-hardware/src/lib.rs.
-      - name: Cross-check portable crates for Windows GNU
-        run: cargo check -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --target x86_64-pc-windows-gnu --locked
+          key: win-gnu-cross-v2
+      # Intentional Linux-only exclusions (tracked in #46):
+      # - ucc-hardware (and downstream ucc-lighting, uccd): contains unconditional Linux sysfs/ioctl
+      #   modules in crates/ucc-hardware/src/lib.rs; Windows hardware/service seams are covered by
+      #   linux-contract-tests until those modules are #[cfg(target_os = "linux")]-gated.
+      # - ucc-desktop, ucc-session-agent: Linux XDG/SNI/systemd user session daemons.
+      - name: Cross-check Windows-supported crates (including CLI) for Windows GNU
+        run: cargo check -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --target x86_64-pc-windows-gnu --locked
 
   windows-msvc-check:
     name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)
@@ -81,16 +84,30 @@ jobs:
           rustc -vV | grep -F 'host: x86_64-pc-windows-msvc'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: win-msvc-native-v2
+          key: win-msvc-native-v3
           workspaces: |
             . -> target
             tools -> tools/target
-      # Restricted to currently Windows-clean crates; ucc-hardware (and ucc-lighting/uccd
-      # via ucc-hardware) still has unconditional Unix modules in crates/ucc-hardware/src/lib.rs.
-      - name: Clippy on Windows MSVC
+      # Intentional Linux-only exclusions (tracked in #46):
+      # - ucc-hardware / ucc-lighting / uccd: pending #[cfg(target_os = "linux")] gating of
+      #   Linux sysfs/ioctl modules in crates/ucc-hardware/src/lib.rs.
+      # - ucc-desktop / ucc-session-agent: Linux-only XDG/SNI/systemd user session binaries.
+      - name: Clippy on Windows MSVC (portable core, IPC, contracts, daemon-core, CLI)
         shell: bash
-        run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --all-targets --locked -- -D warnings
-      - name: Test portable crates on Windows MSVC
-        run: cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --locked --no-fail-fast
-      - name: Check ucc-stand-ui on Windows MSVC
-        run: cargo check --manifest-path tools/Cargo.toml -p ucc-stand-ui --locked
+        run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --all-targets --locked -- -D warnings
+      - name: Test portable crates & CLI on Windows MSVC
+        run: cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --locked --no-fail-fast
+      - name: Smoke-test Windows ucc-cli binary
+        shell: bash
+        run: |
+          cargo run -p ucc-cli --locked -- --help >/dev/null
+      - name: Clippy & test stand UI and E6 registry on Windows MSVC
+        shell: bash
+        run: |
+          cargo clippy --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --all-targets --locked -- -D warnings
+          cargo test --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --locked --no-fail-fast
+      - name: Smoke-test Windows ucc-stand-ui deliverables (TUI & GUI export)
+        shell: bash
+        run: |
+          cargo run --manifest-path tools/Cargo.toml -p ucc-stand-ui --locked -- --mode tui --steps 3 >/dev/null
+          cargo run --manifest-path tools/Cargo.toml -p ucc-stand-ui --locked -- --mode gui-html --steps 3 >/dev/null

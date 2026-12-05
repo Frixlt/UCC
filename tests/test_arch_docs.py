@@ -295,9 +295,9 @@ BLOCKED
                 ]
         errors = check_arch_docs.check_release_evidence_gate(data, "1.2.0")
         self.assertTrue(any("fake or doc-only evidence rejected" in e for e in errors), errors[:5])
-        self.assertTrue(any("lacks a verifiable 40-char commit SHA" in e for e in errors), errors[:5])
+        self.assertTrue(any("lacks a resolvable signed `.evidence.json` record" in e for e in errors), errors[:5])
 
-    def test_release_gate_passes_only_with_verified_sha_evidence(self) -> None:
+    def test_release_gate_rejects_bare_unresolvable_sha_strings(self) -> None:
         data = self._load_live_toml()
         good_sha = "a" * 40
         for req in data["requirement"]:
@@ -308,7 +308,143 @@ BLOCKED
                     f"ci-attestation/run-12345@commit:{good_sha} sha256:{'b' * 64}"
                 ]
         errors = check_arch_docs.check_release_evidence_gate(data, "1.2.0")
-        self.assertEqual(errors, [], f"Expected clean release-gate pass, got: {errors}")
+        self.assertTrue(
+            any("lacks a resolvable signed `.evidence.json` record" in e for e in errors),
+            errors[:5],
+        )
+
+    def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
+        import hashlib
+        import json
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        priv = Ed25519PrivateKey.from_private_bytes(bytes([0x42] * 32))
+        pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        rev = "1" * 40
+
+        def make_signed_record(req_id: str, art_rel: str, art_bytes: bytes, *, workflow: str = ".github/workflows/build.yml", signer_key_id: str = "ci-release-signer-v1", sign_key=priv, override_req_id: str | None = None, tamper_sig: bool = False) -> dict:
+            rec = {
+                "schema_version": 1,
+                "requirement_id": override_req_id or req_id,
+                "target_release": "1.2.0",
+                "workflow": workflow,
+                "status": "passed",
+                "release_revision": rev,
+                "artifact_path": art_rel,
+                "artifact_sha256": hashlib.sha256(art_bytes).hexdigest(),
+                "signer_key_id": signer_key_id,
+                "signature_algorithm": "ed25519",
+            }
+            payload = check_arch_docs.canonical_evidence_payload(rec)
+            sig = sign_key.sign(payload).hex()
+            if tamper_sig:
+                sig = ("0" if sig[0] != "0" else "1") + sig[1:]
+            rec["signature_hex"] = sig
+            return rec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            ev_dir = tmp_root / "evidence"
+            ev_dir.mkdir(parents=True)
+            art_path = ev_dir / "ci_report.log"
+            art_bytes = b"UCC v1.2.0 verified CI attestation artifact\n"
+            art_path.write_bytes(art_bytes)
+
+            anchors_path = ev_dir / "trust_anchors.json"
+            anchors_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "signers": [
+                            {
+                                "key_id": "ci-release-signer-v1",
+                                "algorithm": "ed25519",
+                                "public_key_hex": pub_hex,
+                                "status": "active",
+                                "allowed_workflows": [".github/workflows/build.yml"],
+                            },
+                            {
+                                "key_id": "revoked-signer",
+                                "algorithm": "ed25519",
+                                "public_key_hex": pub_hex,
+                                "status": "revoked",
+                                "allowed_workflows": [".github/workflows/build.yml"],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            data = self._load_live_toml()
+            first_v12_id = None
+            for req in data["requirement"]:
+                if req["release"] == "1.2.0":
+                    req_id = req["id"]
+                    if first_v12_id is None:
+                        first_v12_id = req_id
+                    ev_rel = f"evidence/{req_id}.evidence.json"
+                    rec = make_signed_record(req_id, "evidence/ci_report.log", art_bytes)
+                    (tmp_root / ev_rel).write_text(json.dumps(rec), encoding="utf-8")
+                    req["status"] = "verified"
+                    req["evidence_status"] = "verified"
+                    req["evidence"] = [f"evidence:{ev_rel}"]
+
+            # 1. Genuine signed evidence from authorized signer PASSES
+            errors = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+            )
+            self.assertEqual(errors, [], f"Expected clean release-gate pass, got: {errors}")
+
+            # 2. Tampered artifact bytes FAIL
+            art_path.write_bytes(b"TAMPERED ARTIFACT\n")
+            errs_tampered = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+            )
+            self.assertTrue(any("artifact SHA-256 mismatch" in e for e in errs_tampered), errs_tampered[:3])
+            art_path.write_bytes(art_bytes)
+
+            # 3. Tampered signature FAILS
+            ev_first = tmp_root / f"evidence/{first_v12_id}.evidence.json"
+            ev_first.write_text(
+                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, tamper_sig=True)),
+                encoding="utf-8",
+            )
+            errs_sig = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+            )
+            self.assertTrue(any("Ed25519 signature verification failed" in e for e in errs_sig), errs_sig[:3])
+
+            # 4. Revoked signer FAILS
+            ev_first.write_text(
+                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, signer_key_id="revoked-signer")),
+                encoding="utf-8",
+            )
+            errs_rev = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+            )
+            self.assertTrue(any("is not active" in e for e in errs_rev), errs_rev[:3])
+
+            # 5. Disallowed workflow FAILS
+            ev_first.write_text(
+                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, workflow=".github/workflows/untrusted.yml")),
+                encoding="utf-8",
+            )
+            errs_wf = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+            )
+            self.assertTrue(any("is not authorized for workflow" in e for e in errs_wf), errs_wf[:3])
+
+            # 6. Cross-requirement replay FAILS
+            ev_first.write_text(
+                json.dumps(make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, override_req_id="OTHER.REQ")),
+                encoding="utf-8",
+            )
+            errs_replay = check_arch_docs.check_release_evidence_gate(
+                data, "1.2.0", repo_root=tmp_root, expected_revision=rev
+            )
+            self.assertTrue(any("requirement_id mismatch" in e for e in errs_replay), errs_replay[:3])
 
     def test_v2_thermal_pid_requirement_is_locked_and_enforced(self) -> None:
         self.assertIn("V2.THERMAL.PID", check_arch_docs.APPROVED_REQUIREMENT_IDS)
@@ -817,7 +953,7 @@ BLOCKED
                 f"Expected doc-only rejection for {bad_ev!r}, got: {errors[:5]}",
             )
             self.assertTrue(
-                any("lacks a verifiable 40-char commit SHA" in e for e in errors),
+                any("lacks a resolvable signed `.evidence.json` record" in e for e in errors),
                 f"Expected missing SHA error for {bad_ev!r}, got: {errors[:5]}",
             )
         # .md5 and .mdx are unaffected by DOC_PATH_SUFFIX_RE
