@@ -379,6 +379,17 @@ impl ObservedState {
         }
         self.domain_health.insert(domain.to_string(), health);
     }
+
+    /// Re-latches any `HardwareHealth::Poisoned` domain from `prev` so no commit or
+    /// telemetry patch can silently clear a poisoned domain.
+    pub(crate) fn preserve_poison_against(&mut self, prev: &Self) {
+        for (domain, health) in &prev.domain_health {
+            if *health == HardwareHealth::Poisoned {
+                self.domain_health
+                    .insert(domain.clone(), HardwareHealth::Poisoned);
+            }
+        }
+    }
 }
 
 impl Default for ObservedState {
@@ -552,11 +563,10 @@ impl StateStore {
             }
         }
         let prev_freshness = current.observed.freshness;
+        let prev_arbiter_epoch = current.observed.arbiter_epoch;
+        let prev_observed = Arc::clone(&current.observed);
         let prev_revisions = current.desired.revisions.clone();
-        let prev_applied_watermarks = (
-            current.applied.committed_gen,
-            current.applied.committed_at_ns,
-        );
+        let prev_applied = Arc::clone(&current.applied);
         let mut desired = (*current.desired).clone();
         let mut applied = (*current.applied).clone();
         let mut observed = (*current.observed).clone();
@@ -581,9 +591,10 @@ impl StateStore {
         };
 
         observed.freshness.clamp_monotonic_against(&prev_freshness);
+        observed.preserve_poison_against(&prev_observed);
+        observed.arbiter_epoch = observed.arbiter_epoch.max(prev_arbiter_epoch);
         desired.revisions.clamp_monotonic_against(&prev_revisions);
-        applied.committed_gen = applied.committed_gen.max(prev_applied_watermarks.0);
-        applied.committed_at_ns = applied.committed_at_ns.max(prev_applied_watermarks.1);
+        applied.clamp_monotonic_against(&prev_applied);
 
         let next_rev = prev_rev
             .checked_add(1)
@@ -653,6 +664,8 @@ impl StateStore {
         let prev_rev = current.published_revision;
         let prev_committed_gen = current.applied.committed_gen;
         let prev_committed_at_ns = current.applied.committed_at_ns;
+        let prev_arbiter_epoch = current.observed.arbiter_epoch;
+        let prev_observed = Arc::clone(&current.observed);
         let desired = Arc::clone(&current.desired);
         let applied = Arc::clone(&current.applied);
         let transition_status = current.transition_status;
@@ -679,6 +692,8 @@ impl StateStore {
                 .freshness
                 .clamp_monotonic_against(&after_sensors_freshness);
         }
+        observed.preserve_poison_against(&prev_observed);
+        observed.arbiter_epoch = observed.arbiter_epoch.max(prev_arbiter_epoch);
 
         let next_rev = prev_rev
             .checked_add(1)

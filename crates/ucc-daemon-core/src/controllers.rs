@@ -4,7 +4,7 @@
 //! (`M16.CORE`, `M16 §1.1`, `§1.3`, `§1.4`, `§2.3`).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -102,6 +102,8 @@ pub struct TelemetryStore {
     state_store: Arc<StateStore>,
     watchdog_armed_at_ns: AtomicU64,
     watchdog_tripped_at_ns: AtomicU64,
+    cpu_temp_seen: AtomicBool,
+    gpu_temp_seen: AtomicBool,
 }
 
 /// Raw telemetry sample produced by background P4 polling.
@@ -126,6 +128,8 @@ impl TelemetryStore {
             state_store,
             watchdog_armed_at_ns: AtomicU64::new(0),
             watchdog_tripped_at_ns: AtomicU64::new(0),
+            cpu_temp_seen: AtomicBool::new(false),
+            gpu_temp_seen: AtomicBool::new(false),
         }
     }
 
@@ -139,6 +143,16 @@ impl TelemetryStore {
     pub fn publish_sample(&self, sample: TelemetrySampleInput) -> TelemetryPatchOutcome {
         let ts = sample.sample_started_at_ns;
         let tripped_ref = &self.watchdog_tripped_at_ns;
+        if !sample.cancelled {
+            if sample.cpu_temp_c.is_some() {
+                self.cpu_temp_seen.store(true, Ordering::Release);
+            }
+            if sample.gpu_temp_c.is_some() {
+                self.gpu_temp_seen.store(true, Ordering::Release);
+            }
+        }
+        let cpu_seen = self.cpu_temp_seen.load(Ordering::Acquire);
+        let gpu_seen = self.gpu_temp_seen.load(Ordering::Acquire);
         self.state_store.patch_observed(
             ts,
             sample.sampled_committed_gen,
@@ -176,17 +190,38 @@ impl TelemetryStore {
                     (false, false) => false,
                 };
                 if temp_ok {
-                    obs.freshness.last_valid_temperature_ns = Some(ts);
+                    let omitted_unavailable = (sample.cpu_temp_c.is_none()
+                        && cpu_seen
+                        && matches!(obs.cpu_temp_c, Observation::Unavailable))
+                        || (sample.gpu_temp_c.is_none()
+                            && gpu_seen
+                            && matches!(obs.gpu_temp_c, Observation::Unavailable));
+                    if !omitted_unavailable {
+                        obs.freshness.last_valid_temperature_ns = Some(ts);
+                    }
                     obs.freshness.last_device_contact_ns = Some(ts);
                     // Exit SensorInvalid only on a sample strictly at/after the watchdog trip with
-                    // temp < 80 °C AND no omitted sensor still Unavailable or >= 80 °C.
-                    let obs_unsafe = |o: &Observation<f64>| {
-                        matches!(o, Observation::Unavailable)
-                            || matches!(o, Observation::Verified { value, .. } if *value >= SENSOR_RECOVERY_MAX_TEMP_C)
+                    // temp < 80 °C AND no previously observed omitted sensor Unavailable/Stale/pre-trip/>= 80 °C.
+                    let obs_unsafe = |o: &Observation<f64>| match o {
+                        Observation::Verified {
+                            value,
+                            measured_at_ns,
+                            ..
+                        } => *value >= SENSOR_RECOVERY_MAX_TEMP_C || *measured_at_ns < tripped_at,
+                        Observation::UnverifiedWriteThrough {
+                            value,
+                            written_at_ns,
+                            ..
+                        } => *value >= SENSOR_RECOVERY_MAX_TEMP_C || *written_at_ns < tripped_at,
+                        Observation::Unavailable
+                        | Observation::Stale { .. }
+                        | Observation::Unknown
+                        | Observation::Unsupported => true,
                     };
                     let omitted_sensor_unsafe = (sample.cpu_temp_c.is_none()
+                        && cpu_seen
                         && obs_unsafe(&obs.cpu_temp_c))
-                        || (sample.gpu_temp_c.is_none() && obs_unsafe(&obs.gpu_temp_c));
+                        || (sample.gpu_temp_c.is_none() && gpu_seen && obs_unsafe(&obs.gpu_temp_c));
                     if obs.thermal_safety == ThermalSafetyState::SensorInvalid
                         && ts >= tripped_at
                         && max_valid_temp < SENSOR_RECOVERY_MAX_TEMP_C
@@ -372,8 +407,7 @@ impl LightingController {
                 move |_| ec_power_on(),
             )
             .map_err(|e| {
-                self.mark_lighting_failed();
-                mirror_arbiter_domain_error(&self.state_store, HardwareDomain::Ec, &e);
+                self.mark_lighting_arbiter_error(HardwareDomain::Ec, &e);
                 e.to_string()
             })?;
         if let Err(err) = ec_res {
@@ -391,8 +425,7 @@ impl LightingController {
                 move |_| hid_write(),
             )
             .map_err(|e| {
-                self.mark_lighting_failed();
-                mirror_arbiter_domain_error(&self.state_store, HardwareDomain::HidLighting, &e);
+                self.mark_lighting_arbiter_error(HardwareDomain::HidLighting, &e);
                 e.to_string()
             })?;
         if let Err(err) = hid_res {
@@ -415,6 +448,17 @@ impl LightingController {
             st.applied.lighting_status = AppliedDomainStatus::Failed;
             *st.transition_status = TransitionStatus::PartialDegraded;
         });
+    }
+
+    fn mark_lighting_arbiter_error(&self, domain: HardwareDomain, err: &ArbiterError) {
+        if let Some(health) = arbiter_error_domain_health(&self.arbiter, domain, err) {
+            self.state_store.commit_transition(|st| {
+                st.applied.lighting_status = AppliedDomainStatus::Failed;
+                st.observed
+                    .set_domain_health_preserving_poison(domain.as_str(), health);
+                *st.transition_status = TransitionStatus::PartialDegraded;
+            });
+        }
     }
 
     /// Handles `LidStateChanged` event: saves keyboard state on lid close and returns saved state on open.
@@ -444,6 +488,8 @@ impl LightingController {
 pub struct CpuDomainController {
     arbiter: Arc<HardwareArbiter>,
     state_store: Arc<StateStore>,
+    hw_seq: Arc<AtomicU64>,
+    committed_seq: AtomicU64,
 }
 
 impl CpuDomainController {
@@ -453,6 +499,8 @@ impl CpuDomainController {
         Self {
             arbiter,
             state_store,
+            hw_seq: Arc::new(AtomicU64::new(0)),
+            committed_seq: AtomicU64::new(0),
         }
     }
 
@@ -461,16 +509,24 @@ impl CpuDomainController {
     where
         F: FnOnce() -> Result<(), String> + Send + 'static,
     {
+        let seq_counter = Arc::clone(&self.hw_seq);
         let res = self.arbiter.execute_sync(
             HardwareDomain::SysfsCpu,
             ArbiterPriority::P2Interactive,
             Some("cpu_policy".to_string()),
             Duration::from_millis(500),
-            move |_| op(),
+            move |_| {
+                let out = op();
+                let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                (seq, out)
+            },
         );
         match res {
-            Ok(Ok(())) => {
-                let (rev, _) = self.state_store.commit_transition(|st| {
+            Ok((seq, Ok(()))) => Ok(commit_sequenced(
+                &self.state_store,
+                &self.committed_seq,
+                seq,
+                |st| {
                     st.desired.revisions.cpu_overlay_rev =
                         st.desired.revisions.cpu_overlay_rev.saturating_add(1);
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
@@ -479,11 +535,10 @@ impl CpuDomainController {
                     st.observed
                         .set_domain_health_preserving_poison("sysfs_cpu", HardwareHealth::Healthy);
                     st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
-                });
-                Ok(rev)
-            }
-            Ok(Err(err)) => {
-                self.state_store.commit_transition(|st| {
+                },
+            )),
+            Ok((seq, Err(err))) => {
+                commit_sequenced(&self.state_store, &self.committed_seq, seq, |st| {
                     st.applied.cpu_status = AppliedDomainStatus::Failed;
                     st.observed
                         .set_domain_health_preserving_poison("sysfs_cpu", HardwareHealth::Degraded);
@@ -492,7 +547,9 @@ impl CpuDomainController {
                 Err(err)
             }
             Err(arb_err) => {
-                if let Some(health) = arbiter_error_domain_health(&arb_err) {
+                if let Some(health) =
+                    arbiter_error_domain_health(&self.arbiter, HardwareDomain::SysfsCpu, &arb_err)
+                {
                     self.state_store.commit_transition(|st| {
                         st.applied.cpu_status = AppliedDomainStatus::Failed;
                         st.observed
@@ -510,6 +567,8 @@ impl CpuDomainController {
 pub struct DisplayDeviceController {
     arbiter: Arc<HardwareArbiter>,
     state_store: Arc<StateStore>,
+    hw_seq: Arc<AtomicU64>,
+    committed_seq: AtomicU64,
 }
 
 impl DisplayDeviceController {
@@ -519,6 +578,8 @@ impl DisplayDeviceController {
         Self {
             arbiter,
             state_store,
+            hw_seq: Arc::new(AtomicU64::new(0)),
+            committed_seq: AtomicU64::new(0),
         }
     }
 
@@ -535,16 +596,24 @@ impl DisplayDeviceController {
         if percent > 100 {
             return Err(format!("display brightness percent={percent} exceeds 100"));
         }
+        let seq_counter = Arc::clone(&self.hw_seq);
         let res = self.arbiter.execute_sync(
             HardwareDomain::SysfsDevice,
             ArbiterPriority::P2Interactive,
             Some("display_brightness".to_string()),
             Duration::from_millis(500),
-            move |_| hw_write(percent),
+            move |_| {
+                let out = hw_write(percent);
+                let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                (seq, out)
+            },
         );
         match res {
-            Ok(Ok(())) => {
-                let (rev, _) = self.state_store.commit_transition(|st| {
+            Ok((seq, Ok(()))) => Ok(commit_sequenced(
+                &self.state_store,
+                &self.committed_seq,
+                seq,
+                |st| {
                     st.desired.display_brightness_overlay = Some(percent);
                     st.desired.revisions.display_gen =
                         st.desired.revisions.display_gen.saturating_add(1);
@@ -558,21 +627,25 @@ impl DisplayDeviceController {
                         st.desired.revisions.display_gen,
                     );
                     st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
-                });
-                Ok(rev)
-            }
-            Ok(Err(err)) => {
-                self.state_store.commit_transition(|st| {
+                },
+            )),
+            Ok((seq, Err(err))) => {
+                commit_sequenced(&self.state_store, &self.committed_seq, seq, |st| {
                     st.applied.display_status = AppliedDomainStatus::Failed;
                 });
                 Err(err)
             }
             Err(arb_err) => {
-                if let Some(health) = arbiter_error_domain_health(&arb_err) {
+                if let Some(health) = arbiter_error_domain_health(
+                    &self.arbiter,
+                    HardwareDomain::SysfsDevice,
+                    &arb_err,
+                ) {
                     self.state_store.commit_transition(|st| {
                         st.applied.display_status = AppliedDomainStatus::Failed;
                         st.observed
                             .set_domain_health_preserving_poison("sysfs_device", health);
+                        *st.transition_status = TransitionStatus::PartialDegraded;
                     });
                 }
                 Err(arb_err.to_string())
@@ -653,7 +726,12 @@ impl CoolingController {
                 },
             )
             .map_err(|e| {
-                mirror_arbiter_domain_error(&self.state_store, HardwareDomain::BleCooler, &e);
+                mirror_arbiter_domain_error(
+                    &self.arbiter,
+                    &self.state_store,
+                    HardwareDomain::BleCooler,
+                    &e,
+                );
                 e.to_string()
             })??;
         let (rev, _) = self.state_store.commit_transition(|st| {
@@ -670,6 +748,8 @@ impl CoolingController {
 pub struct PowerThermalController {
     arbiter: Arc<HardwareArbiter>,
     state_store: Arc<StateStore>,
+    hw_seq: Arc<AtomicU64>,
+    committed_seq: AtomicU64,
 }
 
 impl PowerThermalController {
@@ -679,6 +759,8 @@ impl PowerThermalController {
         Self {
             arbiter,
             state_store,
+            hw_seq: Arc::new(AtomicU64::new(0)),
+            committed_seq: AtomicU64::new(0),
         }
     }
 
@@ -701,16 +783,24 @@ impl PowerThermalController {
                 "invalid charge thresholds start={start_percent} (20..=95) end={end_percent} (20..=100)"
             ));
         }
+        let seq_counter = Arc::clone(&self.hw_seq);
         let res = self.arbiter.execute_sync(
             HardwareDomain::Ec,
             ArbiterPriority::P2Interactive,
             Some("charge_thresholds".to_string()),
             Duration::from_millis(500),
-            move |_| hw_write(start_percent, end_percent),
+            move |_| {
+                let out = hw_write(start_percent, end_percent);
+                let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                (seq, out)
+            },
         );
         match res {
-            Ok(Ok(())) => {
-                let (rev, _) = self.state_store.commit_transition(|st| {
+            Ok((seq, Ok(()))) => Ok(commit_sequenced(
+                &self.state_store,
+                &self.committed_seq,
+                seq,
+                |st| {
                     st.desired.revisions.charging_gen =
                         st.desired.revisions.charging_gen.saturating_add(1);
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
@@ -723,17 +813,18 @@ impl PowerThermalController {
                         st.desired.revisions.charging_gen,
                     );
                     st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
-                });
-                Ok(rev)
-            }
-            Ok(Err(err)) => {
-                self.state_store.commit_transition(|st| {
+                },
+            )),
+            Ok((seq, Err(err))) => {
+                commit_sequenced(&self.state_store, &self.committed_seq, seq, |st| {
                     st.applied.charging_status = AppliedDomainStatus::Failed;
                 });
                 Err(err)
             }
             Err(arb_err) => {
-                if let Some(health) = arbiter_error_domain_health(&arb_err) {
+                if let Some(health) =
+                    arbiter_error_domain_health(&self.arbiter, HardwareDomain::Ec, &arb_err)
+                {
                     self.state_store.commit_transition(|st| {
                         st.applied.charging_status = AppliedDomainStatus::Failed;
                         st.observed
@@ -747,26 +838,55 @@ impl PowerThermalController {
     }
 }
 
-const fn arbiter_error_domain_health(err: &ArbiterError) -> Option<HardwareHealth> {
+fn arbiter_error_domain_health(
+    arbiter: &HardwareArbiter,
+    domain: HardwareDomain,
+    err: &ArbiterError,
+) -> Option<HardwareHealth> {
     match err {
-        ArbiterError::TimedOut { .. } | ArbiterError::DomainPoisoned { .. } => {
-            Some(HardwareHealth::Poisoned)
-        }
+        ArbiterError::DomainPoisoned { .. } => Some(HardwareHealth::Poisoned),
+        ArbiterError::TimedOut { .. } => Some(match arbiter.domain_health(domain) {
+            HardwareHealth::Poisoned => HardwareHealth::Poisoned,
+            _ => HardwareHealth::Degraded,
+        }),
         ArbiterError::TaskPanicked { .. } => Some(HardwareHealth::Degraded),
         _ => None,
     }
 }
 
 fn mirror_arbiter_domain_error(
+    arbiter: &HardwareArbiter,
     state_store: &StateStore,
     domain: HardwareDomain,
     err: &ArbiterError,
 ) {
-    if let Some(health) = arbiter_error_domain_health(err) {
+    if let Some(health) = arbiter_error_domain_health(arbiter, domain, err) {
         state_store.commit_transition(|st| {
             st.observed
                 .set_domain_health_preserving_poison(domain.as_str(), health);
             *st.transition_status = TransitionStatus::PartialDegraded;
         });
+    }
+}
+
+fn commit_sequenced<F>(
+    state_store: &StateStore,
+    committed_seq: &AtomicU64,
+    seq: u64,
+    mutate: F,
+) -> u64
+where
+    F: FnOnce(&mut crate::state::StateTransition<'_>),
+{
+    match state_store.try_commit_transition_result(None, |st| {
+        if seq <= committed_seq.load(Ordering::Acquire) {
+            return Err(());
+        }
+        mutate(st);
+        committed_seq.store(seq, Ordering::Release);
+        Ok(())
+    }) {
+        Ok((rev, _, ())) => rev,
+        Err(_) => state_store.load().published_revision,
     }
 }

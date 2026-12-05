@@ -825,7 +825,9 @@ pub fn validate_fan_profile_pump_safety(val: &Value, depth: usize) -> Result<(),
         }
         Value::Array(arr) => {
             for item in arr {
-                validate_fan_profile_pump_safety(item, depth + 1)?;
+                if item.is_object() || item.is_array() {
+                    validate_fan_profile_pump_safety(item, depth + 1)?;
+                }
             }
             Ok(())
         }
@@ -1272,7 +1274,7 @@ fn manual_fan_speed_requires_manage_hardware(v: &Value) -> bool {
             if let Some(s) = n.as_i64() {
                 s == 0 || s < -1
             } else if let Some(f) = n.as_f64() {
-                !f.is_finite() || f.round() == 0.0 || f < -1.0
+                !f.is_finite() || (f.round() <= 0.0 && f != -1.0)
             } else {
                 true
             }
@@ -1338,9 +1340,15 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
             {
                 return true;
             }
-            // Fail closed when either canonical or alias WC fan table is absent/empty.
-            let wc_fan_absent_or_empty = fan_table_is_absent_or_empty(wc_primary)
-                || wc_alias.is_some_and(|v| fan_table_is_absent_or_empty(Some(v)));
+            // Fail closed when no valid non-empty WC fan table is present (or when both are supplied and either is empty/invalid).
+            let wc_fan_absent_or_empty = match (wc_primary, wc_alias) {
+                (None, None) => true,
+                (Some(p), None) => fan_table_is_absent_or_empty(Some(p)),
+                (None, Some(a)) => fan_table_is_absent_or_empty(Some(a)),
+                (Some(p), Some(a)) => {
+                    fan_table_is_absent_or_empty(Some(p)) || fan_table_is_absent_or_empty(Some(a))
+                }
+            };
             for k in ["tableCPU", "cpu", "tableGPU", "gpu"] {
                 if let Some(v) = obj.get(k) {
                     if !v.is_null() && !v.is_array() {

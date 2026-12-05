@@ -401,18 +401,23 @@ impl HardwareArbiter {
         let dom_idx = domain as usize;
         let exec = &self.executors[dom_idx];
         let (lock, cv) = &*exec.queue;
-        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.fence.health[dom_idx].store(HEALTH_POISONED, Ordering::Release);
-        let drained_p0 = q.drain_all_with(
-            &self.fence,
-            ArbiterError::DomainPoisoned {
-                domain: domain.as_str(),
-            },
-        );
-        if drained_p0 > 0 {
-            self.fence.p0_pending[dom_idx].fetch_sub(drained_p0, Ordering::AcqRel);
+        let drained_tasks = {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.fence.health[dom_idx].store(HEALTH_POISONED, Ordering::Release);
+            let (drained_p0, tasks) = q.take_all();
+            if drained_p0 > 0 {
+                self.fence.p0_pending[dom_idx].fetch_sub(drained_p0, Ordering::AcqRel);
+            }
+            cv.notify_all();
+            tasks
+        };
+        drop(_own_guard);
+        let err = ArbiterError::DomainPoisoned {
+            domain: domain.as_str(),
+        };
+        for task in drained_tasks {
+            let _ = catch_unwind(AssertUnwindSafe(|| task.cancel(&self.fence, err.clone())));
         }
-        cv.notify_all();
     }
 
     /// Returns the health status of `domain`.
@@ -524,7 +529,7 @@ impl HardwareArbiter {
         {
             let (lock, cvar) = &*exec.queue;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if q.stopped {
+            if q.stopped || self.fence.shutting_down.load(Ordering::Acquire) {
                 return Err(ArbiterError::WorkerStopped { domain: dom });
             }
             if self.fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
@@ -655,21 +660,31 @@ impl HardwareArbiter {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if !*done {
+                let mut to_cancel = Vec::new();
                 for (idx, exec) in self.executors.iter().enumerate() {
                     let domain = HardwareDomain::ALL[idx];
                     let (lock, cvar) = &*exec.queue;
-                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    q.stopped = true;
-                    let drained_p0 = q.drain_all_with(
-                        &self.fence,
-                        ArbiterError::WorkerStopped {
-                            domain: domain.as_str(),
-                        },
-                    );
-                    if drained_p0 > 0 {
-                        self.fence.p0_pending[idx].fetch_sub(drained_p0, Ordering::AcqRel);
+                    let tasks = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        q.stopped = true;
+                        let (drained_p0, tasks) = q.take_all();
+                        if drained_p0 > 0 {
+                            self.fence.p0_pending[idx].fetch_sub(drained_p0, Ordering::AcqRel);
+                        }
+                        cvar.notify_all();
+                        tasks
+                    };
+                    if !tasks.is_empty() {
+                        to_cancel.push((domain.as_str(), tasks));
                     }
-                    cvar.notify_all();
+                }
+                for (dom, tasks) in to_cancel {
+                    let err = ArbiterError::WorkerStopped { domain: dom };
+                    for task in tasks {
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            task.cancel(&self.fence, err.clone())
+                        }));
+                    }
                 }
                 let total = self.executors.len();
                 let (cnt_lock, cnt_cv) = &*self.exited_workers;

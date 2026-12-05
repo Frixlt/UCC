@@ -65,6 +65,12 @@ pub trait TxStep: Send + Sync {
     fn resource_key(&self) -> ResourceKey;
     /// Physical domain this step targets.
     fn domain(&self) -> HardwareDomain;
+    /// Returns `false` if this optional step is unsupported on the current hardware and should
+    /// be excluded before Phase 2 intent journaling so committed transactions do not replay
+    /// with mixed `ConfirmedApplied` / `ConfirmedNotApplied` entries.
+    fn is_supported(&self) -> bool {
+        true
+    }
     /// Planned target value persisted in durable intent BEFORE hardware dispatch (`C05`).
     fn planned_target(&self) -> ResourceValue {
         ResourceValue::Bool(true)
@@ -216,12 +222,21 @@ impl ProfileTxEngine {
 
         if req.software_only {
             let persist = persist_fn();
-            return self.finalize_persist(tx_id, &req, Vec::new(), &[], persist, false);
+            return self.finalize_persist(tx_id, &req, Vec::new(), persist, false);
         }
 
+        // Filter out unsupported optional steps before Phase 1/2 so committed transactions
+        // never persist mixed ConfirmedApplied + ConfirmedNotApplied entries.
+        let active_steps: Vec<&dyn TxStep> = req
+            .steps
+            .iter()
+            .filter(|s| s.is_supported())
+            .map(Box::as_ref)
+            .collect();
+
         // Phase 1: Capture mandatory baselines directly into JournalEntry vec (0 hardware writes).
-        let mut entries: Vec<JournalEntry> = Vec::with_capacity(req.steps.len());
-        for (idx, step) in req.steps.iter().enumerate() {
+        let mut entries: Vec<JournalEntry> = Vec::with_capacity(active_steps.len());
+        for (idx, step) in active_steps.iter().enumerate() {
             match step.capture_baseline() {
                 Ok(base) => entries.push(JournalEntry {
                     op_id: OpId((idx + 1) as u64),
@@ -263,13 +278,12 @@ impl ProfileTxEngine {
         let mut has_unknown_outcome = false;
         let mut unknown_domain: Option<HardwareDomain> = None;
         let mut journal_write_degraded = false;
-        let mut skipped_indices: Vec<usize> = Vec::new();
 
-        for (idx, step) in req.steps.iter().enumerate() {
+        for (idx, step) in active_steps.iter().enumerate() {
             if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
                 return self.reconcile_superseded(
                     tx_id,
-                    &req,
+                    &active_steps,
                     entries,
                     journal_write_degraded,
                     false,
@@ -288,7 +302,6 @@ impl ProfileTxEngine {
             match step.apply() {
                 Ok(StepApplyOutcome::SkippedUnsupported) => {
                     entries[idx].state = WriteState::ConfirmedNotApplied;
-                    skipped_indices.push(idx);
                     if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
                         journal_write_degraded = true;
                     }
@@ -347,9 +360,11 @@ impl ProfileTxEngine {
         // If a step timed out (`OutcomeUnknown`), do NOT auto-compensate before retire (`C04`).
         if has_unknown_outcome {
             let reason = failed_reason.unwrap_or_else(|| "step outcome unknown".to_string());
+            let mut effective_dur_unknown = journal_write_degraded;
             self.state_store.commit_transition(|st| {
                 st.applied.mode_reapply_pending = true;
                 st.applied.durability_unknown |= journal_write_degraded;
+                effective_dur_unknown = st.applied.durability_unknown;
                 if let Some(dom) = unknown_domain {
                     st.observed
                         .set_domain_health_preserving_poison(dom.as_str(), HardwareHealth::Unknown);
@@ -360,7 +375,7 @@ impl ProfileTxEngine {
                 tx_id,
                 outcome: TxOutcome::Unknown,
                 superseded: false,
-                durability_unknown: journal_write_degraded,
+                durability_unknown: effective_dur_unknown,
                 mode_reapply_pending: true,
                 entries,
                 detail: reason,
@@ -368,14 +383,21 @@ impl ProfileTxEngine {
         }
 
         if let Some(reason) = failed_reason {
-            return self.run_compensation(tx_id, &req, entries, reason, journal_write_degraded);
+            return self.run_compensation(
+                tx_id,
+                &req,
+                &active_steps,
+                entries,
+                reason,
+                journal_write_degraded,
+            );
         }
 
         // Check if superseded before Phase 4 persistence.
         if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
             return self.reconcile_superseded(
                 tx_id,
-                &req,
+                &active_steps,
                 entries,
                 journal_write_degraded,
                 false,
@@ -389,6 +411,7 @@ impl ProfileTxEngine {
             PersistOutcome::StaleRevision { expected, actual } => self.run_compensation(
                 tx_id,
                 &req,
+                &active_steps,
                 entries,
                 format!("persist stale revision (expected {expected}, actual {actual})"),
                 journal_write_degraded,
@@ -396,18 +419,12 @@ impl ProfileTxEngine {
             PersistOutcome::NotApplied { reason } => self.run_compensation(
                 tx_id,
                 &req,
+                &active_steps,
                 entries,
                 format!("persist failed before publish: {reason}"),
                 journal_write_degraded,
             ),
-            other => self.finalize_persist(
-                tx_id,
-                &req,
-                entries,
-                &skipped_indices,
-                other,
-                journal_write_degraded,
-            ),
+            other => self.finalize_persist(tx_id, &req, entries, other, journal_write_degraded),
         }
     }
 
@@ -416,7 +433,6 @@ impl ProfileTxEngine {
         tx_id: u64,
         req: &TxRequest,
         entries: Vec<JournalEntry>,
-        skipped_indices: &[usize],
         persist: PersistOutcome,
         journal_write_degraded: bool,
     ) -> TxExecutionReport {
@@ -424,7 +440,6 @@ impl ProfileTxEngine {
             && entries
                 .iter()
                 .any(|e| e.state == WriteState::ConfirmedApplied);
-        let _ = skipped_indices;
         let latest_gen = self.latest_profile_gen.load(Ordering::Acquire);
         match persist {
             PersistOutcome::Durable => {
@@ -452,13 +467,19 @@ impl ProfileTxEngine {
                     }
                     if !is_newest_desired || !is_newest_committed {
                         st.applied.mode_reapply_pending = true;
+                        if matches!(
+                            *st.transition_status,
+                            TransitionStatus::Converged | TransitionStatus::InProgress
+                        ) {
+                            *st.transition_status = TransitionStatus::PartialDegraded;
+                        }
                     } else if any_hw_applied {
                         st.applied.mode_reapply_pending = false;
                     }
-                    if !any_hw_applied {
-                        st.applied.durability_unknown |= journal_write_degraded;
-                    } else {
+                    if any_hw_applied && is_newest_desired && is_newest_committed {
                         st.applied.durability_unknown = journal_write_degraded;
+                    } else {
+                        st.applied.durability_unknown |= journal_write_degraded;
                     }
                     pending = st.applied.mode_reapply_pending;
                     dur_unknown = st.applied.durability_unknown;
@@ -500,6 +521,12 @@ impl ProfileTxEngine {
                     }
                     if !is_newest_desired || !is_newest_committed {
                         st.applied.mode_reapply_pending = true;
+                        if matches!(
+                            *st.transition_status,
+                            TransitionStatus::Converged | TransitionStatus::InProgress
+                        ) {
+                            *st.transition_status = TransitionStatus::PartialDegraded;
+                        }
                     } else if any_hw_applied {
                         st.applied.mode_reapply_pending = false;
                     }
@@ -562,6 +589,7 @@ impl ProfileTxEngine {
         &self,
         tx_id: u64,
         req: &TxRequest,
+        steps: &[&dyn TxStep],
         mut entries: Vec<JournalEntry>,
         reason: String,
         mut journal_write_degraded: bool,
@@ -574,7 +602,7 @@ impl ProfileTxEngine {
             if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
                 return self.reconcile_superseded(
                     tx_id,
-                    req,
+                    steps,
                     entries,
                     journal_write_degraded,
                     any_compensation_failure,
@@ -595,20 +623,20 @@ impl ProfileTxEngine {
                 entries[idx].state = WriteState::CompensationUnknown;
                 journal_write_degraded = true;
                 any_compensation_failure = true;
-                degraded_domains.push(req.steps[idx].domain());
+                degraded_domains.push(steps[idx].domain());
                 for (j, prev_entry) in entries.iter().enumerate().take(idx) {
                     if matches!(
                         prev_entry.state,
                         WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
                     ) {
-                        degraded_domains.push(req.steps[j].domain());
+                        degraded_domains.push(steps[j].domain());
                     }
                 }
                 let _ = io_err;
                 break;
             }
 
-            let cas = req.steps[idx].compensate(
+            let cas = steps[idx].compensate(
                 &entries[idx].baseline_value,
                 &entries[idx].target_value,
                 entries[idx].expected_resource_rev,
@@ -621,17 +649,17 @@ impl ProfileTxEngine {
                 CasOutcome::StaleRev { .. } => {
                     entries[idx].state = WriteState::CompensationConflict;
                     any_compensation_failure = true;
-                    degraded_domains.push(req.steps[idx].domain());
+                    degraded_domains.push(steps[idx].domain());
                 }
                 CasOutcome::Conflict { .. } => {
                     entries[idx].state = WriteState::CompensationConflict;
                     any_compensation_failure = true;
-                    degraded_domains.push(req.steps[idx].domain());
+                    degraded_domains.push(steps[idx].domain());
                 }
                 CasOutcome::Failed(_) => {
                     entries[idx].state = WriteState::CompensationFailed;
                     any_compensation_failure = true;
-                    degraded_domains.push(req.steps[idx].domain());
+                    degraded_domains.push(steps[idx].domain());
                 }
             }
             if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
@@ -685,7 +713,7 @@ impl ProfileTxEngine {
     fn reconcile_superseded(
         &self,
         tx_id: u64,
-        req: &TxRequest,
+        steps: &[&dyn TxStep],
         mut entries: Vec<JournalEntry>,
         mut journal_write_degraded: bool,
         prior_comp_failure: bool,
@@ -695,60 +723,56 @@ impl ProfileTxEngine {
         let mut repair_failed = false;
         let mut failed_domains: Vec<HardwareDomain> = Vec::new();
         let mut reconcile_indices: Vec<usize> = Vec::new();
+        let mut superseded_indices: Vec<usize> = Vec::new();
         let mut superseded_batch: Vec<JournalEntry> = Vec::new();
 
-        for (idx, entry) in entries.iter_mut().enumerate() {
+        for (idx, entry) in entries.iter().enumerate() {
             if matches!(
                 entry.state,
                 WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
             ) {
                 reconcile_indices.push(idx);
-            } else if entry.state.can_transition_to(WriteState::Superseded) {
-                entry.state = WriteState::Superseded;
-                superseded_batch.push(entry.clone());
+            }
+            if entry.state.can_transition_to(WriteState::Superseded) {
+                let mut candidate = entry.clone();
+                candidate.state = WriteState::Superseded;
+                superseded_indices.push(idx);
+                superseded_batch.push(candidate);
             }
         }
 
-        let mut journal_blocked = false;
-        if !superseded_batch.is_empty()
-            && self
+        // C04/C05: persist Superseded intent durably BEFORE any hardware reconciliation.
+        let mut journal_blocked = journal_write_degraded;
+        if !journal_blocked && !superseded_batch.is_empty() {
+            if self
                 .journal
                 .append_durable_batch(tx_id, &superseded_batch)
                 .is_err()
-        {
-            journal_write_degraded = true;
-            journal_blocked = true;
+            {
+                journal_write_degraded = true;
+                journal_blocked = true;
+            } else {
+                for &idx in &superseded_indices {
+                    entries[idx].state = WriteState::Superseded;
+                }
+            }
         }
 
         let has_reconcile_work = !reconcile_indices.is_empty();
         if journal_blocked && has_reconcile_work {
             repair_failed = true;
             for &idx in &reconcile_indices {
-                failed_domains.push(req.steps[idx].domain());
+                failed_domains.push(steps[idx].domain());
             }
         } else {
-            let mut post_batch: Vec<JournalEntry> = Vec::with_capacity(reconcile_indices.len());
             for &idx in &reconcile_indices {
-                if req.steps[idx]
+                if steps[idx]
                     .reconcile_with_winner(winner_gen, &entries[idx].baseline_value)
                     .is_err()
                 {
                     repair_failed = true;
-                    failed_domains.push(req.steps[idx].domain());
-                    entries[idx].state = WriteState::OutcomeUnknown;
-                    post_batch.push(entries[idx].clone());
-                } else if entries[idx].state.can_transition_to(WriteState::Superseded) {
-                    entries[idx].state = WriteState::Superseded;
-                    post_batch.push(entries[idx].clone());
+                    failed_domains.push(steps[idx].domain());
                 }
-            }
-            if !post_batch.is_empty()
-                && self
-                    .journal
-                    .append_durable_batch(tx_id, &post_batch)
-                    .is_err()
-            {
-                journal_write_degraded = true;
             }
         }
 

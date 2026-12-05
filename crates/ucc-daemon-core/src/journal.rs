@@ -29,7 +29,7 @@ struct JournalRecordLine {
     entry: JournalEntry,
 }
 
-/// Minimal header used to detect future `schema_version` before full deserialization (fail-closed downgrade).
+/// Streaming 64-bit FNV-1a hasher for per-record journal checksums.
 struct Fnv1a64(u64);
 
 impl Fnv1a64 {
@@ -281,7 +281,10 @@ impl TxJournal {
             // Trim trailing \r\n for parsing; ignore pure whitespace lines.
             let line_str = match std::str::from_utf8(&buf) {
                 Ok(s) => s.trim(),
-                Err(_) if at_eof => {
+                Err(e) if at_eof && !buf.ends_with(b"\n") => {
+                    if let Ok(prefix) = std::str::from_utf8(&buf[..e.valid_up_to()]) {
+                        check_incompatible_schema_prefix(prefix)?;
+                    }
                     truncated_torn_tail = true;
                     break;
                 }
@@ -341,11 +344,6 @@ impl TxJournal {
                                 "incompatible or corrupt TxJournal JSON at line {line_num}: {err}"
                             ),
                         ));
-                    }
-                    if at_eof {
-                        check_incompatible_schema_prefix(line_str)?;
-                        truncated_torn_tail = true;
-                        break;
                     }
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -414,15 +412,15 @@ impl TxJournal {
         let mut tmp_os = self.path.as_os_str().to_os_string();
         tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
         let tmp_path = PathBuf::from(tmp_os);
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let tmp = opts.open(&tmp_path)?;
         let write_and_rename = || -> io::Result<()> {
-            let mut opts = OpenOptions::new();
-            opts.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let tmp = opts.open(&tmp_path)?;
             let mut writer = BufWriter::new(tmp);
             let mut entry_buf = Vec::with_capacity(256);
             let mut line_buf = Vec::with_capacity(320);
@@ -471,26 +469,30 @@ fn check_incompatible_schema_prefix(line_str: &str) -> io::Result<()> {
         let rest = line_str[pos + KEY.len()..].trim_start();
         if let Some(after_colon) = rest.strip_prefix(':') {
             let val_part = after_colon.trim_start();
-            if val_part.starts_with('"') {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unsupported non-integer TxJournal schema_version",
-                ));
-            }
-            let digits: String = val_part
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '-')
-                .collect();
-            if !digits.is_empty() {
-                let is_delimited = val_part[digits.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| matches!(c, ',' | '}' | ' ' | '\t' | '\r' | '\n'));
-                if is_delimited && digits.parse::<u16>().ok() != Some(TX_JOURNAL_SCHEMA_VERSION) {
+            if !val_part.is_empty() {
+                let first = val_part.chars().next().unwrap_or_default();
+                if !first.is_ascii_digit() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsupported non-integer TxJournal schema_version",
+                    ));
+                }
+                let digits: String = val_part.chars().take_while(char::is_ascii_digit).collect();
+                if digits.parse::<u16>().ok() != Some(TX_JOURNAL_SCHEMA_VERSION) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("unsupported TxJournal schema_version {digits}"),
                     ));
+                }
+                if let Some(next_ch) = val_part[digits.len()..].chars().next() {
+                    if !matches!(next_ch, ',' | '}' | ' ' | '\t' | '\r' | '\n') {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "unsupported TxJournal schema_version token '{digits}{next_ch}'"
+                            ),
+                        ));
+                    }
                 }
             }
         }

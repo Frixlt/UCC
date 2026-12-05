@@ -35,7 +35,7 @@ pub use executor::{
     ActionExecutor, EdgeEmitError, EventBus, SafetyLatchSnapshot, MAX_IDEMPOTENCY_GLOBAL,
     MAX_IDEMPOTENCY_PER_PRINCIPAL,
 };
-pub use lease::{LeaseError, LeaseManager, LeaseQuotas};
+pub use lease::{LeaseError, LeaseManager, LeaseQuotas, LeaseSnapshot};
 pub use lifecycle::{
     LifecycleCoordinator, LifecycleError, P0SafetyHardwarePort, P0TriadReport, MAX_P0_TIMEOUT,
     MIN_P0_TIMEOUT,

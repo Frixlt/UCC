@@ -125,7 +125,11 @@ impl ActionExecutor {
     /// (`M16.LEASES`, issue #55). Checks active `TempProfile` leases atomically inside
     /// `commit_transition` to prevent TOCTOU races.
     pub fn set_base_profile_id(&self, profile_id: impl Into<String>) {
-        let base_id = profile_id.into();
+        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.set_base_profile_id_locked(profile_id.into());
+    }
+
+    pub(crate) fn set_base_profile_id_locked(&self, base_id: String) {
         let now_ns = self.clock.awake_now().as_nanos();
         let mut active_changed = false;
         let (rev, _) = self.state_store.commit_transition(|st| {
@@ -313,16 +317,19 @@ impl ActionExecutor {
 
     /// Checks whether the daemon is currently fenced, suspending/stopped, or EC-poisoned.
     pub(crate) fn is_exec_blocked(&self, snap: &StateSnapshot) -> bool {
+        self.is_observed_blocked(&snap.observed)
+    }
+
+    pub(crate) fn is_observed_blocked(&self, obs: &crate::state::ObservedState) -> bool {
         let arbiter_own = self.arbiter.ownership();
-        let eff_own = effective_ownership(snap.observed.ownership, arbiter_own);
-        let observed_ec = snap
-            .observed
+        let eff_own = effective_ownership(obs.ownership, arbiter_own);
+        let observed_ec = obs
             .domain_health
             .get(HardwareDomain::Ec.as_str())
             .copied()
             .unwrap_or(HardwareHealth::Unknown);
         let arbiter_ec = self.arbiter.domain_health(HardwareDomain::Ec);
-        is_state_blocked(snap.observed.lifecycle, eff_own)
+        is_state_blocked(obs.lifecycle, eff_own)
             || effective_domain_health(observed_ec, arbiter_ec) == HardwareHealth::Poisoned
     }
 
@@ -546,11 +553,25 @@ impl ActionExecutor {
                                 ));
                             }
                             let remaining = Duration::from_nanos(deadline_ns - now_ns);
-                            let (guard_next, _) = self
+                            let (guard_next, wait_res) = self
                                 .idempotency_cv
                                 .wait_timeout(cache, remaining)
                                 .unwrap_or_else(|e| e.into_inner());
                             cache = guard_next;
+                            if wait_res.timed_out()
+                                && matches!(
+                                    cache.get(
+                                        env.auth.principal.quota_key.as_str(),
+                                        idem_key.as_str()
+                                    ),
+                                    Some(IdempotencyEntry::InFlight { .. })
+                                )
+                            {
+                                return ActionOutcome::Rejected(ActionError::retryable(
+                                    ActionErrorCode::DeadlineExceeded,
+                                    "action deadline expired while waiting on in-flight idempotency key",
+                                ));
+                            }
                         } else {
                             cache = self
                                 .idempotency_cv

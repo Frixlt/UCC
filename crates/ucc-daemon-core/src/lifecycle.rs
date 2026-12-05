@@ -181,8 +181,8 @@ impl LifecycleCoordinator {
         Ok(epoch)
     }
 
-    /// Transitions `Running -> Suspending -> Suspended`, executing the P0 EC triad and
-    /// releasing the sleep inhibitor.
+    /// Transitions `Starting | Running -> Suspending -> Suspended`, executing the P0 EC triad
+    /// and releasing the sleep inhibitor.
     pub fn suspend<H: P0SafetyHardwarePort>(
         &self,
         hw: Arc<H>,
@@ -255,12 +255,8 @@ impl LifecycleCoordinator {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.p0_report = Some(report.clone());
-            inner.p0_in_flight = false;
-            guard.armed = false;
             // Only advance to Suspended if shutdown() did not pre-empt Suspending -> ShuttingDown.
             if inner.phase == LifecycleState::Suspending {
-                inner.phase = LifecycleState::Suspended;
-                inner.sleep_inhibitor_held = false;
                 let (own, epoch) = self.arbiter.release_ownership(OwnershipState::Fenced(0));
                 let ec_health = Self::ec_health_for_report(&report);
                 let ts = if report.all_ok() {
@@ -269,7 +265,11 @@ impl LifecycleCoordinator {
                     Some(TransitionStatus::Unknown)
                 };
                 self.publish_state_locked(LifecycleState::Suspended, own, epoch, ec_health, ts);
+                inner.phase = LifecycleState::Suspended;
+                inner.sleep_inhibitor_held = false;
             }
+            inner.p0_in_flight = false;
+            guard.armed = false;
             self.shutdown_cv.notify_all();
         }
 
@@ -416,8 +416,6 @@ impl LifecycleCoordinator {
 
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.phase = LifecycleState::Stopped;
-            inner.sleep_inhibitor_held = false;
             let target_own = if report.all_ok() {
                 OwnershipState::Free
             } else {
@@ -431,6 +429,8 @@ impl LifecycleCoordinator {
                 Some(TransitionStatus::Unknown)
             };
             self.publish_state_locked(LifecycleState::Stopped, own, epoch, ec_health, ts);
+            inner.phase = LifecycleState::Stopped;
+            inner.sleep_inhibitor_held = false;
             inner.shutdown_report = Some(report.clone());
             guard.armed = false;
             self.shutdown_cv.notify_all();

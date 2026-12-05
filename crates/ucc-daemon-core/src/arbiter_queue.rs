@@ -232,6 +232,7 @@ impl DomainQueue {
         }
         if self.consecutive_above_p4 >= 16 {
             if let Some(t) = Self::pop_live(&mut self.p4) {
+                self.consecutive_high_pri = 0;
                 self.consecutive_above_p4 = 0;
                 return (pruned_p0, Some((ArbiterPriority::P4Telemetry, t)));
             }
@@ -270,8 +271,12 @@ impl DomainQueue {
         (pruned_p0, None)
     }
 
-    pub(crate) fn drain_all_with(&mut self, fence: &FenceState, err: ArbiterError) -> usize {
+    /// Removes all queued tasks from every priority lane so callers can cancel and drop
+    /// closures outside the queue lock. Returns `(p0_drained, taken_tasks)`.
+    pub(crate) fn take_all(&mut self) -> (usize, Vec<QueuedTask>) {
         let p0_drained = self.p0.len();
+        let total = self.p0.len() + self.p1.len() + self.p2.len() + self.p3.len() + self.p4.len();
+        let mut taken = Vec::with_capacity(total);
         for q in [
             &mut self.p0,
             &mut self.p1,
@@ -279,10 +284,8 @@ impl DomainQueue {
             &mut self.p3,
             &mut self.p4,
         ] {
-            while let Some(t) = q.pop_front() {
-                t.cancel(fence, err.clone());
-            }
+            taken.extend(q.drain(..));
         }
-        p0_drained
+        (p0_drained, taken)
     }
 }

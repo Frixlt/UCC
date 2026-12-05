@@ -581,14 +581,19 @@ fn telemetry_arm_watchdog_after_resume_stale_p4_and_executor_redaction_and_gates
     let hw_writes = Arc::new(AtomicUsize::new(0));
     let hw_c = Arc::clone(&hw_writes);
     let cool_t = Arc::clone(&cool);
+    let pump_entered = Arc::new(Barrier::new(2));
+    let pump_entered_c = Arc::clone(&pump_entered);
     let pump_thread = std::thread::spawn(move || {
+        pump_entered_c.wait();
         cool_t.set_water_cooler_pump_voltage(0, 15_000_000_000, move |_| {
             hw_c.fetch_add(1, Ordering::AcqRel);
             Ok(())
         })
     });
-    // Wait briefly for pump_thread to pass fast check and enqueue, then trip SensorInvalid.
-    std::thread::yield_now();
+    // Synchronize start and allow pump_thread to pass the outer fast check and enqueue on BleCooler
+    // while ble_blocker holds the worker, then trip SensorInvalid before releasing ble_blocker.
+    pump_entered.wait();
+    std::thread::sleep(Duration::from_millis(25));
     ss_cool.commit_transition(|st| {
         st.observed.thermal_safety = ThermalSafetyState::SensorInvalid;
     });

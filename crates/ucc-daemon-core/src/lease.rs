@@ -18,14 +18,24 @@ const MAX_REVOKED_SESSIONS: usize = 4096;
 /// Configurable quota limits enforced by `LeaseManager` (`M16 §4.4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseQuotas {
-    /// Maximum active non-core leases across all principals.
+    /// Maximum active non-core leases across all principals per quota pool
+    /// (`PowerInhibit` is isolated in its own pool from other non-core lease resources).
     pub max_total_leases: usize,
-    /// Maximum active leases per `CallerPrincipal::quota_key`.
+    /// Maximum active non-core leases per `CallerPrincipal::quota_key` per quota pool
+    /// (`PowerInhibit` is isolated in its own pool from other non-core lease resources).
     pub max_leases_per_principal: usize,
     /// Dedicated reserved slots for `Zone1Core` (`Safety` / `HardwareKey`) immune to user DoS.
     pub core_reserved_slots: usize,
     /// Maximum allowed TTL in milliseconds (`<= MAX_LEASE_TTL_MS` = 24 h).
     pub max_ttl_ms: u64,
+}
+
+/// Snapshot of an overwritten lease handle returned by [`LeaseManager::acquire_with_previous`],
+/// carrying its original core-slot membership so rollback cannot spoof core reservation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaseSnapshot {
+    pub handle: LeaseHandle,
+    is_core: bool,
 }
 
 impl Default for LeaseQuotas {
@@ -124,6 +134,17 @@ impl LeaseManager {
     /// Priority is strictly server-validated: non-core callers (`uid != Some(0)` and not
     /// `internal:*`) cannot obtain `Safety` or `HardwareKey`.
     pub fn acquire(&self, req: LeaseRequest, now_awake_ns: u64) -> Result<LeaseHandle, LeaseError> {
+        self.acquire_with_previous(req, now_awake_ns)
+            .map(|(handle, _)| handle)
+    }
+
+    /// Acquires or upserts a lease and atomically returns `(new_handle, previous_snapshot)` when
+    /// an existing lease matching the exact upsert key was overwritten.
+    pub fn acquire_with_previous(
+        &self,
+        req: LeaseRequest,
+        now_awake_ns: u64,
+    ) -> Result<(LeaseHandle, Option<LeaseSnapshot>), LeaseError> {
         let is_core = req.principal.quota_key.starts_with("internal:")
             && req.principal.uid == Some(0)
             && req.principal.transport_id.is_none();
@@ -285,17 +306,25 @@ impl LeaseManager {
             payload: req.payload,
         };
 
+        let prev_is_core = existing_id.is_some_and(|id| st.core_lease_ids.contains(&id));
         if let Some(exp) = expires_at_awake_ns {
             st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
         }
-        st.leases.insert(lease_id, handle.clone());
+        let previous = st
+            .leases
+            .insert(lease_id, handle.clone())
+            .filter(|_| existing_id.is_some())
+            .map(|prev_handle| LeaseSnapshot {
+                handle: prev_handle,
+                is_core: prev_is_core,
+            });
         if is_core {
             st.core_lease_ids.insert(lease_id);
         } else {
             st.core_lease_ids.remove(&lease_id);
         }
         st.generation = st.generation.saturating_add(1);
-        Ok(handle)
+        Ok((handle, previous))
     }
 
     /// Explicitly releases a lease by ID with authorization check (`owner / root / Zone1Core`).
@@ -483,33 +512,20 @@ impl LeaseManager {
         removed
     }
 
-    /// Snapshots an existing upserting lease for `(resource, principal)` before a fallible
-    /// hardware apply so callers can restore it instead of deleting it on failure.
-    #[must_use]
-    pub fn find_principal_lease(
-        &self,
-        resource: &LeaseResource,
-        principal: &str,
-        now_awake_ns: u64,
-    ) -> Option<LeaseHandle> {
+    /// Restores a previously snapshotted lease returned by [`Self::acquire_with_previous`]
+    /// after a failed upsert mutation, preserving its exact `is_core` slot membership.
+    pub fn restore_snapshot(&self, snapshot: LeaseSnapshot) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::prune_expired_locked(&mut st, now_awake_ns);
-        st.leases
-            .values()
-            .find(|h| &h.resource == resource && h.principal == principal)
-            .cloned()
-    }
-
-    /// Restores a previously snapshotted lease handle after a failed upsert mutation.
-    pub fn restore_handle(&self, handle: LeaseHandle) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(exp) = handle.expires_at_awake_ns {
+        let lease_id = snapshot.handle.lease_id;
+        if let Some(exp) = snapshot.handle.expires_at_awake_ns {
             st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
         }
-        if handle.priority == LeasePriority::Safety || handle.principal.starts_with("internal:") {
-            st.core_lease_ids.insert(handle.lease_id);
+        if snapshot.is_core {
+            st.core_lease_ids.insert(lease_id);
+        } else {
+            st.core_lease_ids.remove(&lease_id);
         }
-        st.leases.insert(handle.lease_id, handle);
+        st.leases.insert(lease_id, snapshot.handle);
         st.generation = st.generation.saturating_add(1);
     }
 
@@ -584,7 +600,7 @@ impl LeaseManager {
             .max()
     }
 
-    /// Returns the number of currently stored leases.
+    /// Returns the number of currently stored leases (unpruned; use [`Self::active_count`] for TTL-filtered queries).
     #[must_use]
     pub fn len(&self) -> usize {
         self.state

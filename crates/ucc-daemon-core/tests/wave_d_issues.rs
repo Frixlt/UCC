@@ -633,3 +633,199 @@ fn issue_64_suspend_from_starting_executes_p0_pwup_off_handoff() {
     assert_eq!(hw.pwup_off.load(Ordering::SeqCst), 1);
     assert_eq!(coord.phase(), LifecycleState::Suspended);
 }
+
+#[test]
+fn round2_p1_temp_profile_rollback_multi_scope_and_acquire_lease_upsert() {
+    let clock = Arc::new(MockDeterministicClock::new(
+        [1u8; 16],
+        1_000_000_000,
+        1_000_000_000,
+        0,
+    ));
+    let port = Arc::new(RecordingPort::new());
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    store.commit_transition(|st| {
+        st.observed.lifecycle = LifecycleState::Running;
+        st.desired.base_profile_id = "balanced".to_string();
+        st.desired.active_profile_id = "balanced".to_string();
+    });
+    let leases = Arc::new(LeaseManager::new(LeaseQuotas::default()));
+    let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
+    let _ = arbiter.claim_ownership();
+    let caps = Arc::new(CapabilityRegistry::new(Default::default()));
+    let bus = Arc::new(EventBus::new());
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::clone(&leases),
+        Arc::clone(&arbiter),
+        caps,
+        bus,
+        clock.clone(),
+        false,
+        port.clone(),
+    );
+    exec.set_base_profile_id("balanced");
+
+    // 1. Acquire ExplicitOrProfileBound TempProfile("quiet")
+    let out1 = exec.execute(env_for(
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "quiet".to_string(),
+        }),
+        Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+        }),
+        None,
+        None,
+        TrustZone::Zone3UserSession,
+    ));
+    let lease1_id = match out1.outcome {
+        ActionOutcome::Applied { data, .. } => data["lease_id"].as_u64().unwrap(),
+        other => panic!("expected Applied, got {other:?}"),
+    };
+
+    // 2. Inject hardware failure on SetTempProfile with DIFFERENT scope (SessionBound) by same principal.
+    // Must release the newly created lease (no leak) and preserve lease #1 ("quiet").
+    port.fail_apply_temp.store(true, Ordering::SeqCst);
+    let env_sess = env_for(
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "turbo".to_string(),
+        }),
+        Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(60_000),
+        }),
+        None,
+        Some(SessionIdentity {
+            connection_id: ":1.55".to_string(),
+            generation: 1,
+            principal: "uid:1000".to_string(),
+        }),
+        TrustZone::Zone3UserSession,
+    );
+    assert!(matches!(
+        exec.execute(env_sess).outcome,
+        ActionOutcome::Rejected(_)
+    ));
+    let (_, active) = leases.active_leases(clock.awake_now().as_nanos());
+    assert_eq!(
+        active.len(),
+        1,
+        "failed multi-scope SetTempProfile must not leak a lease"
+    );
+    assert_eq!(active[0].lease_id, lease1_id);
+    assert_eq!(active[0].payload["profile_id"], "quiet");
+
+    // 3. Inject hardware failure on AcquireLease(TempProfile) upserting lease #1 ("quiet" -> "perf").
+    // Must restore lease #1 ("quiet") rather than deleting it!
+    let out_acq = exec.execute(env_for(
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: ucc_contracts::LeaseResource::TempProfile,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: json!({ "profile_id": "perf" }),
+        }),
+        None,
+        None,
+        None,
+        TrustZone::Zone3UserSession,
+    ));
+    assert!(matches!(out_acq.outcome, ActionOutcome::Rejected(_)));
+    let (_, active_after) = leases.active_leases(clock.awake_now().as_nanos());
+    assert_eq!(
+        active_after.len(),
+        1,
+        "failed AcquireLease upsert must restore prior lease"
+    );
+    assert_eq!(active_after[0].lease_id, lease1_id);
+    assert_eq!(active_after[0].payload["profile_id"], "quiet");
+    assert_eq!(store.load().desired.active_profile_id, "quiet");
+}
+
+#[test]
+fn round2_p1_arbiter_p2_queue_timeout_does_not_poison_state_store() {
+    use std::sync::Barrier;
+    use ucc_daemon_core::{ArbiterPriority, PowerThermalController};
+
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
+    let _ = arbiter.claim_ownership();
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let e_c = Arc::clone(&entered);
+    let r_c = Arc::clone(&release);
+    let arb_c = Arc::clone(&arbiter);
+    let p1_holder = std::thread::spawn(move || {
+        let _ = arb_c.execute_sync(
+            HardwareDomain::Ec,
+            ArbiterPriority::P1ProfileTx,
+            None,
+            Duration::from_secs(3),
+            move |_| {
+                e_c.wait();
+                r_c.wait();
+            },
+        );
+    });
+    entered.wait();
+
+    let ptc = PowerThermalController::new(Arc::clone(&arbiter), Arc::clone(&store));
+    let err = ptc
+        .set_charge_thresholds(40, 80, 1_000_000_000, |_, _| Ok(()))
+        .expect_err("P2 queued behind active P1 > 500ms must time out");
+    assert!(err.contains("timed out"), "unexpected error: {err}");
+
+    // Arbiter did NOT poison EC (task timed out while TASK_PENDING), so StateStore must be Degraded, NOT Poisoned.
+    assert_eq!(
+        arbiter.domain_health(HardwareDomain::Ec),
+        HardwareHealth::Healthy
+    );
+    assert_eq!(
+        store.load().observed.domain_health.get("ec").copied(),
+        Some(HardwareHealth::Degraded)
+    );
+
+    release.wait();
+    p1_holder.join().expect("p1 join");
+}
+
+#[test]
+fn round2_p1_journal_fail_closed_eof_corruption_and_schema_prefix() {
+    let dir = std::env::temp_dir().join(format!(
+        "ucc_round2_journal_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Newline-terminated corrupt JSON at EOF must fail closed (InvalidData)
+    let p1 = dir.join("corrupt_eof_nl.jsonl");
+    std::fs::write(&p1, "{\"schema_version\":1,\"tx_id\":1,BROKEN}\n").unwrap();
+    let j1 = TxJournal::new(&p1);
+    assert!(j1.replay_and_recover().is_err());
+
+    // 2. Unterminated future/invalid schema_version prefixes must fail closed
+    for (name, payload) in [
+        ("undelimited_v2", b"{\"schema_version\":2".as_slice()),
+        ("float_v", b"{\"schema_version\":1.5,\"tx_id\":1".as_slice()),
+        ("null_v", b"{\"schema_version\":null,\"tx_id\":1".as_slice()),
+        (
+            "torn_utf8_v2",
+            b"{\"schema_version\":2,\"k\":\"caf\xc3".as_slice(),
+        ),
+    ] {
+        let p = dir.join(format!("{name}.jsonl"));
+        std::fs::write(&p, payload).unwrap();
+        let j = TxJournal::new(&p);
+        assert!(
+            j.replay_and_recover().is_err(),
+            "case {name} must fail closed"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

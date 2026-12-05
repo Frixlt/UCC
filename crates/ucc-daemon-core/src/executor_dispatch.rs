@@ -48,23 +48,41 @@ impl ActionExecutor {
 
         match env.request.payload {
             ActionPayload::Core(CoreCommand::SetSensorDataCollectionStatus { enabled }) => {
-                let (rev, _) = self.state_store.commit_transition(|st| {
-                    st.desired.sensor_data_collection = enabled;
-                });
-                ActionOutcome::Applied {
-                    generation: rev,
-                    data: json!({ "sensor_data_collection": enabled }),
+                match self
+                    .state_store
+                    .try_commit_transition_result(expected_rev, |st| {
+                        if self.is_observed_blocked(st.observed) {
+                            return Err(hardware_unavailable_error());
+                        }
+                        st.desired.sensor_data_collection = enabled;
+                        Ok(())
+                    }) {
+                    Ok((rev, _, ())) => ActionOutcome::Applied {
+                        generation: rev,
+                        data: json!({ "sensor_data_collection": enabled }),
+                    },
+                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Err(err)) => ActionOutcome::Rejected(err),
                 }
             }
             ActionPayload::Core(CoreCommand::SetModeButtonAction { action }) => {
-                let (rev, _) = self.state_store.commit_transition(|st| {
-                    st.desired.mode_button_action = action.clone();
-                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                });
-                ActionOutcome::Applied {
-                    generation: rev,
-                    data: json!({ "mode_button_action": action }),
+                match self
+                    .state_store
+                    .try_commit_transition_result(expected_rev, |st| {
+                        if self.is_observed_blocked(st.observed) {
+                            return Err(hardware_unavailable_error());
+                        }
+                        st.desired.mode_button_action = action.clone();
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                        Ok(())
+                    }) {
+                    Ok((rev, _, ())) => ActionOutcome::Applied {
+                        generation: rev,
+                        data: json!({ "mode_button_action": action }),
+                    },
+                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Err(err)) => ActionOutcome::Rejected(err),
                 }
             }
             ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent }) => {
@@ -156,11 +174,6 @@ impl ActionExecutor {
                     .lease_manager
                     .effective_lease(&LeaseResource::TempProfile, now_ns)
                     .is_some();
-                let prev_principal_lease = self.lease_manager.find_principal_lease(
-                    &LeaseResource::TempProfile,
-                    &env.auth.principal.quota_key,
-                    now_ns,
-                );
                 let base_to_preserve = if !had_temp_lease
                     && cur_base_profile.is_empty()
                     && !cur_active_profile.is_empty()
@@ -180,10 +193,11 @@ impl ActionExecutor {
                     is_active_console: false,
                     payload: json!({ "profile_id": profile_id }),
                 };
-                let handle = match self.lease_manager.acquire(lease_req, now_ns) {
-                    Ok(h) => h,
-                    Err(e) => return ActionOutcome::Rejected(map_lease_error(e)),
-                };
+                let (handle, prev_snapshot) =
+                    match self.lease_manager.acquire_with_previous(lease_req, now_ns) {
+                        Ok(pair) => pair,
+                        Err(e) => return ActionOutcome::Rejected(map_lease_error(e)),
+                    };
                 let effective = self
                     .lease_manager
                     .effective_lease(&LeaseResource::TempProfile, now_ns);
@@ -194,8 +208,8 @@ impl ActionExecutor {
                 if profile_changed {
                     if let Some(port) = self.hardware_port.as_ref() {
                         if let Err(err) = port.apply_temp_profile(&effective_id) {
-                            if let Some(prev) = prev_principal_lease {
-                                self.lease_manager.restore_handle(prev);
+                            if let Some(prev) = prev_snapshot {
+                                self.lease_manager.restore_snapshot(prev);
                             } else {
                                 let _ = self.lease_manager.release_authorized(
                                     handle.lease_id,
@@ -268,6 +282,20 @@ impl ActionExecutor {
                 payload,
             }) => {
                 let is_temp_profile = resource == LeaseResource::TempProfile;
+                let had_temp_lease = is_temp_profile
+                    && self
+                        .lease_manager
+                        .effective_lease(&LeaseResource::TempProfile, now_ns)
+                        .is_some();
+                let base_to_preserve = if is_temp_profile
+                    && !had_temp_lease
+                    && cur_base_profile.is_empty()
+                    && !cur_active_profile.is_empty()
+                {
+                    Some(cur_active_profile.clone())
+                } else {
+                    None
+                };
                 let is_hw_key = matches!(env.origin, ActionOrigin::HardwareKey { .. });
                 let priority =
                     LeaseManager::resolve_server_priority(env.auth.trust_zone, is_hw_key);
@@ -282,16 +310,27 @@ impl ActionExecutor {
                     is_active_console: false,
                     payload,
                 };
-                match self.lease_manager.acquire(lease_req, now_ns) {
-                    Ok(handle) => {
+                match self.lease_manager.acquire_with_previous(lease_req, now_ns) {
+                    Ok((handle, prev_snapshot)) => {
                         if is_temp_profile {
                             if let Err(err) = self.reconcile_temp_profile_locked(now_ns) {
-                                let _ = self.lease_manager.release_authorized(
-                                    handle.lease_id,
-                                    &env.auth,
-                                    now_ns,
-                                );
+                                if let Some(prev) = prev_snapshot {
+                                    self.lease_manager.restore_snapshot(prev);
+                                } else {
+                                    let _ = self.lease_manager.release_authorized(
+                                        handle.lease_id,
+                                        &env.auth,
+                                        now_ns,
+                                    );
+                                }
                                 return ActionOutcome::Rejected(err);
+                            }
+                            if let Some(base) = base_to_preserve {
+                                self.state_store.commit_transition(|st| {
+                                    if st.desired.base_profile_id.is_empty() {
+                                        st.desired.base_profile_id = base;
+                                    }
+                                });
                             }
                             let rev = self.state_store.load().published_revision;
                             return ActionOutcome::Applied {
@@ -395,7 +434,7 @@ impl ActionExecutor {
                             let _ = self
                                 .lease_manager
                                 .revoke_profile_bound(&LeaseResource::TempProfile);
-                            self.set_base_profile_id(profile_id.clone());
+                            self.set_base_profile_id_locked(profile_id.clone());
                         }
                         ActionOutcome::Applied {
                             generation: self.state_store.load().published_revision,
