@@ -3924,7 +3924,7 @@ macro_rules! impl_uccd_methods {
                         "requestJson exceeds 256 KiB payload limit",
                     ));
                 }
-                let ingress_clock = crate::clock::default_clock();
+                let ingress_clock = std::sync::Arc::clone(&self.lanes.clock);
                 let ingress_now = ingress_clock.now();
                 let parsed = match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
                     Ok(req) => req,
@@ -4025,6 +4025,15 @@ macro_rules! impl_uccd_methods {
                 {
                     Ok(out) => out,
                     Err(msg) if msg.contains("busy") => {
+                        if deadline.is_some_and(|dl| ingress_clock.now() >= dl) {
+                            let dto = ucc_contracts::ExecuteActionResponseDto {
+                                contract_version: ucc_contracts::CONTRACT_VERSION,
+                                correlation_id: 0,
+                                outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                            };
+                            return serde_json::to_string(&dto)
+                                .unwrap_or_else(|_| "{}".to_string());
+                        }
                         return reject_json(ucc_contracts::ActionError::retryable(
                             ucc_contracts::ActionErrorCode::QueueFull,
                             "ExecuteActionJSON offload lane busy",

@@ -198,25 +198,58 @@ enum JournalCheckOutcome {
     Unreadable(String),
 }
 
+fn normalize_abs_path(path: &std::path::Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn is_live_system_config_target(custom_config: Option<&PathBuf>) -> bool {
     let Some(cfg) = custom_config else {
         return true;
     };
-    let default_path = ConfigManager::new().resolve_write_path();
-    if cfg == &default_path {
+    let norm_cfg = normalize_abs_path(cfg);
+    let norm_default = normalize_abs_path(&ConfigManager::new().resolve_write_path());
+    if norm_cfg == norm_default {
         return true;
-    }
-    if let (Ok(a), Ok(b)) = (
-        std::fs::canonicalize(cfg),
-        std::fs::canonicalize(&default_path),
-    ) {
-        if a == b {
-            return true;
-        }
     }
     #[cfg(unix)]
     {
-        if cfg.starts_with("/etc/ucc") || cfg.starts_with("/var/lib/ucc") {
+        if norm_cfg.starts_with("/etc/ucc") || norm_cfg.starts_with("/var/lib/ucc") {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let norm_sys = normalize_abs_path(&ucc_config::default_system_settings_path());
+        if norm_cfg == norm_sys
+            || norm_sys
+                .parent()
+                .is_some_and(|dir| norm_cfg.starts_with(dir))
+        {
             return true;
         }
     }
@@ -325,10 +358,23 @@ fn check_scoped_journal(custom_config: Option<&PathBuf>, live_target: bool) -> J
     // #49: Only inspect system-wide daemon journals when downgrading the live system config;
     // offline portable imports to an independent `--config` path must not fail on root-only `/run/ucc`.
     if live_target {
-        for sys_path in [
+        #[cfg(unix)]
+        let sys_paths = [
             PathBuf::from("/var/lib/ucc/tx_journal.json"),
             PathBuf::from("/run/ucc/tx_journal.json"),
-        ] {
+        ];
+        #[cfg(windows)]
+        let sys_paths = {
+            let sys_dir = ucc_config::default_system_settings_path()
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\ucc-rusted"));
+            [
+                sys_dir.join("tx_journal.json"),
+                sys_dir.join("run").join("tx_journal.json"),
+            ]
+        };
+        for sys_path in sys_paths {
             if !candidates.contains(&sys_path) {
                 candidates.push(sys_path);
             }
@@ -363,7 +409,16 @@ fn resolve_downgrade_guard(
         floor_candidates.push(parent.join(ucc_config::REVOCATION_FLOOR_FILENAME));
     }
     if live_target {
+        #[cfg(unix)]
         let sys_floor = PathBuf::from("/var/lib/ucc").join(ucc_config::REVOCATION_FLOOR_FILENAME);
+        #[cfg(windows)]
+        let sys_floor = ucc_config::default_system_settings_path()
+            .parent()
+            .map(|d| d.join(ucc_config::REVOCATION_FLOOR_FILENAME))
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\ProgramData\ucc-rusted")
+                    .join(ucc_config::REVOCATION_FLOOR_FILENAME)
+            });
         if !floor_candidates.contains(&sys_floor) {
             floor_candidates.push(sys_floor);
         }

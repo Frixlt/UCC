@@ -503,6 +503,9 @@ pub struct LiveUccdBackend {
     pub(super) uwcc_info: Option<UwccInfo>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(super) facade: Arc<crate::facade::UccdFacade>,
+    pub(super) tx_journal: Arc<ucc_daemon_core::TxJournal>,
+    pub(super) next_journal_tx_id: AtomicU64,
+    pub(super) p0_shutdown_done: AtomicBool,
     pub(super) sysfs: Arc<dyn Sysfs>,
     pub(super) sys_root: PathBuf,
     pub(super) capabilities: PlatformCapabilities,
@@ -636,12 +639,16 @@ impl LiveUccdBackend {
 
     /// Overrides the monotonic clock used by this backend (useful for deterministic tests).
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.facade = Arc::new(crate::facade::UccdFacade::from_hardware_clock(
-            Arc::clone(&clock),
+        let tx_journal = Arc::new(ucc_daemon_core::TxJournal::new(
             self.sys_root.join("var/lib/ucc/tx_journal.json"),
+        ));
+        self.facade = Arc::new(crate::facade::UccdFacade::from_hardware_clock_with_journal(
+            Arc::clone(&clock),
+            Arc::clone(&tx_journal),
             crate::facade::capability_snapshot_from_platform(&self.capabilities),
             ucc_config::is_read_only_preview(),
         ));
+        self.tx_journal = tx_journal;
         self.clock = clock;
         self
     }
@@ -813,18 +820,24 @@ impl LiveUccdBackend {
             cooling::apply_saved_wc_led_preference(&mut cooler_ctrl, led_val);
         }
         let (signal_tx, _) = broadcast::channel(256);
+        let tx_journal = Arc::new(ucc_daemon_core::TxJournal::new(
+            deps.sys_root.join("var/lib/ucc/tx_journal.json"),
+        ));
 
         Self {
             device_name: deps.device_name,
             platform: deps.platform,
             uwcc_info,
             clock: Arc::new(RealClock),
-            facade: Arc::new(crate::facade::UccdFacade::from_hardware_clock(
+            facade: Arc::new(crate::facade::UccdFacade::from_hardware_clock_with_journal(
                 Arc::new(RealClock),
-                deps.sys_root.join("var/lib/ucc/tx_journal.json"),
+                Arc::clone(&tx_journal),
                 crate::facade::capability_snapshot_from_platform(&capabilities),
                 ucc_config::is_read_only_preview(),
             )),
+            tx_journal,
+            next_journal_tx_id: AtomicU64::new(1),
+            p0_shutdown_done: AtomicBool::new(false),
             sysfs: deps.sysfs,
             sys_root: deps.sys_root,
             capabilities,
@@ -2216,7 +2229,8 @@ impl LiveUccdBackend {
         if target_id.is_empty() || target_id == base_id {
             let _ = ucc_dbus::UccdBackend::set_temp_profile(self, "");
         } else {
-            let _ = ucc_dbus::UccdBackend::set_temp_profile(self, target_id);
+            let resolved = self.resolve_temp_profile_alias(target_id);
+            let _ = ucc_dbus::UccdBackend::set_temp_profile(self, &resolved);
         }
     }
 
@@ -2327,6 +2341,9 @@ impl LiveUccdBackend {
             return;
         }
         if !skip_hw {
+            *self.lock_mutex(&self.temporary_fan_curves) = None;
+            *self.lock_mutex(&self.temporary_saved_fan_profile_id) = None;
+            self.fan_boost_hotkey_active.store(false, Ordering::SeqCst);
             self.lock_mutex(&self.fan_controller)
                 .clear_temporary_curves();
         }
@@ -2335,15 +2352,9 @@ impl LiveUccdBackend {
             .suspend_with_platform(Arc::clone(&self.platform), skip_hw);
         // #64: If suspend arrives during startup before `LifecycleCoordinator` reaches `Running`,
         // `suspend_with_platform` declines the transition without running the P0 triad. Execute a
-        // single direct P0 handoff (PWUP off -> mode_enable off -> fans auto) so cooler PWUP is
-        // never left enabled across suspend.
+        // single panic-isolated direct P0 handoff (PWUP off -> mode_enable off -> fans auto).
         if !skip_hw && !ran_p0_triad {
-            let pwup_res = self.platform.set_pwup(false, 0);
-            let mode_res = self.platform.set_mode_enable(false);
-            let fans_res = self.platform.set_fans_auto();
-            let degraded = matches!(pwup_res, Err(ref e) if !matches!(e, ucc_hardware::PlatformError::Unsupported(_)))
-                || matches!(mode_res, Err(ref e) if !matches!(e, ucc_hardware::PlatformError::Unsupported(_)))
-                || matches!(fans_res, Err(ref e) if !matches!(e, ucc_hardware::PlatformError::Unsupported(_)));
+            let degraded = self.run_direct_p0_triad_guarded(false);
             if degraded || suspend_res.is_err() {
                 tracing::warn!(
                     degraded,
@@ -2480,14 +2491,67 @@ impl LiveUccdBackend {
         &self.lid_controller
     }
 
-    /// Minimal non-blocking EC handoff fallback when the shutdown worker thread cannot be spawned.
+    fn run_direct_p0_triad_guarded(&self, via_fan_controller: bool) -> bool {
+        let mut degraded = false;
+        let pwup_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.platform.set_pwup(false, 0)
+        }));
+        if !matches!(
+            pwup_res,
+            Ok(Ok(())) | Ok(Err(ucc_hardware::PlatformError::Unsupported(_)))
+        ) {
+            degraded = true;
+        }
+        let mode_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.platform.set_mode_enable(false)
+        }));
+        if !matches!(
+            mode_res,
+            Ok(Ok(())) | Ok(Err(ucc_hardware::PlatformError::Unsupported(_)))
+        ) {
+            degraded = true;
+        }
+        let fans_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if via_fan_controller {
+                self.lock_mutex(&self.fan_controller)
+                    .restore_auto(self.platform.as_ref())
+            } else {
+                self.platform.set_fans_auto()
+            }
+        }));
+        if !matches!(
+            fans_res,
+            Ok(Ok(())) | Ok(Err(ucc_hardware::PlatformError::Unsupported(_)))
+        ) {
+            degraded = true;
+        }
+        degraded
+    }
+
+    /// Minimal non-blocking EC handoff fallback when the shutdown worker thread cannot be spawned
+    /// or during startup abort (`W-R1 P0-1`).
     pub fn emergency_ec_handoff(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.fan_control_enabled.store(false, Ordering::SeqCst);
         let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
-        let _ = self
+        if skip_hw {
+            return;
+        }
+        let lc = self.facade.state_store().snapshot().observed.lifecycle;
+        if lc == ucc_contracts::LifecycleState::ShuttingDown {
+            if !self.p0_shutdown_done.swap(true, Ordering::SeqCst) {
+                let _ = self.run_direct_p0_triad_guarded(false);
+            }
+            return;
+        }
+        let (_report, ran_fans_auto, _port_panicked) = self
             .facade
-            .shutdown_with_platform(Arc::clone(&self.platform), skip_hw);
+            .shutdown_with_platform(Arc::clone(&self.platform), false);
+        if ran_fans_auto {
+            self.p0_shutdown_done.store(true, Ordering::SeqCst);
+        } else if !self.p0_shutdown_done.swap(true, Ordering::SeqCst) {
+            let _ = self.run_direct_p0_triad_guarded(false);
+        }
     }
 
     /// Bounded hardware cleanup on shutdown (`M8.3`, `#37`).
@@ -2497,6 +2561,7 @@ impl LiveUccdBackend {
         let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
         if !skip_hw {
             *self.lock_mutex(&self.temporary_fan_curves) = None;
+            *self.lock_mutex(&self.temporary_saved_fan_profile_id) = None;
             self.lock_mutex(&self.fan_controller)
                 .clear_temporary_curves();
             self.lock_mutex(&self.cooler_controller).on_disconnected();
@@ -2508,15 +2573,12 @@ impl LiveUccdBackend {
         if !skip_hw && port_panicked {
             panic!("P0 shutdown hardware handoff callback panicked");
         }
-        if !skip_hw && !ran_fans_auto {
-            // LifecycleCoordinator skips the P0 triad when shutdown arrives during `Starting`
-            // before ownership is marked active; ensure EC mode-enable and firmware auto fans are
-            // still restored if startup activation had already touched hardware (`ta_03`).
-            let _ = self.platform.set_pwup(false, 0);
-            let _ = self.platform.set_mode_enable(false);
-            let _ = self
-                .lock_mutex(&self.fan_controller)
-                .restore_auto(self.platform.as_ref());
+        if !skip_hw {
+            if ran_fans_auto {
+                self.p0_shutdown_done.store(true, Ordering::SeqCst);
+            } else if !self.p0_shutdown_done.swap(true, Ordering::SeqCst) {
+                let _ = self.run_direct_p0_triad_guarded(true);
+            }
         }
         if !skip_hw && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
             let _ = self.restore_cpu_defaults();

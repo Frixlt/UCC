@@ -896,7 +896,12 @@ fn issue_56_55_52_58_65_50_production_regressions() {
     use ucc_hardware::{MockPlatformBackend, PlatformBackendKind};
 
     let tmp = tempfile::tempdir().unwrap();
-    let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    let mut uwcc_caps = PlatformCapabilities::default();
+    uwcc_caps.backend = PlatformBackendKind::Uwcc;
+    uwcc_caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    uwcc_caps.device.fan_control = true;
+    uwcc_caps.device.tdp_control = true;
+    let mock = Arc::new(MockPlatformBackend::new(uwcc_caps));
     let sysfs = Arc::new(MockSysfs::new());
     let clock = Arc::new(MockClock::new());
     clock.set_awake_now(10_000_000_000);
@@ -1072,4 +1077,61 @@ fn issue_56_55_52_58_65_50_production_regressions() {
         Some("unavailable")
     );
     assert_ne!(diag.transition_status, "converged");
+}
+
+#[test]
+fn issue_64_startup_suspend_and_emergency_handoff_disable_pwup_without_duplicates() {
+    use ucc_hardware::{MockPlatformBackend, PlatformWrite};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::new(MockSysfs::new()),
+        Arc::new(MockClock::new()),
+    );
+    // Still in Starting phase (before activate_hardware / mark_running).
+    backend.set_cooler_connected_state(true);
+    mock.clear_journal();
+
+    backend.on_system_suspend();
+    let pwup_offs = mock
+        .journal()
+        .iter()
+        .filter(|w| {
+            matches!(
+                w,
+                PlatformWrite::SetPwup {
+                    enable: false,
+                    level: 0
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        pwup_offs, 1,
+        "startup-phase suspend must execute PWUP off exactly once"
+    );
+
+    // Emergency handoff in Starting phase must also execute P0 handoff once without blocking.
+    mock.clear_journal();
+    backend.emergency_ec_handoff();
+    let emerg_pwup_offs = mock
+        .journal()
+        .iter()
+        .filter(|w| {
+            matches!(
+                w,
+                PlatformWrite::SetPwup {
+                    enable: false,
+                    level: 0
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        emerg_pwup_offs, 1,
+        "emergency_ec_handoff during Starting must execute PWUP off once"
+    );
 }

@@ -678,32 +678,42 @@ impl LiveUccdBackend {
             ));
         }
 
-        let loaded_driver_srcversion = self
-            .sysfs
-            .read(&self.sys_root.join("sys/module/uwcc_rs/srcversion"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let installed_driver_srcversion = self
-            .sysfs
-            .read(&self.sys_root.join("run/ucc/installed_uwcc_srcversion"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                if is_host_root && uwcc_module_exists && !kernel.is_empty() {
-                    std::process::Command::new("modinfo")
-                        .args(["-k", kernel, "-F", "srcversion", "uwcc_rs"])
-                        .output()
-                        .ok()
-                        .filter(|o| o.status.success())
-                        .and_then(|o| String::from_utf8(o.stdout).ok())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                } else {
-                    None
-                }
-            });
+        let loaded_driver_srcversion = if is_uwcc {
+            self.sysfs
+                .read(&self.sys_root.join("sys/module/uwcc_rs/srcversion"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let installed_driver_srcversion = if is_uwcc {
+            self.sysfs
+                .read(&self.sys_root.join("run/ucc/installed_uwcc_srcversion"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if is_host_root && uwcc_module_exists && !kernel.is_empty() {
+                        ["/usr/sbin/modinfo", "/sbin/modinfo", "modinfo"]
+                            .into_iter()
+                            .find_map(|bin| {
+                                std::process::Command::new(bin)
+                                    .args(["-k", kernel, "-F", "srcversion", "uwcc_rs"])
+                                    .output()
+                                    .ok()
+                                    .filter(|o| o.status.success())
+                                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                            })
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         let pending_reboot = matches!(
             (&loaded_driver_srcversion, &installed_driver_srcversion),
             (Some(loaded), Some(installed)) if loaded != installed

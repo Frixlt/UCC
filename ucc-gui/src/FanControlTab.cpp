@@ -24,6 +24,7 @@
 #include <QLineEdit>
 #include <QScrollArea>
 #include <QColorDialog>
+#include <QPointer>
 #include <QMainWindow>
 #include <QStatusBar>
 #include <QDebug>
@@ -931,11 +932,13 @@ void FanControlTab::onLEDModeChanged( int index )
 
 void FanControlTab::onColorPickerClicked()
 {
-  if ( readOnlyPreview ) return;
+  if ( readOnlyPreview || m_wcLedBusy ) return;
   const int prevR = m_currentRed, prevG = m_currentGreen, prevB = m_currentBlue;
   QColor currentColor( prevR, prevG, prevB );
+  QPointer< FanControlTab > self( this );
   QColor color = QColorDialog::getColor( currentColor, this, "Choose LED Color", QColorDialog::DontUseNativeDialog );
-  if ( !color.isValid() ) return;
+  if ( !self || !color.isValid() || m_wcLedBusy ) return;
+  if ( m_uccdClient && !m_uccdClient->isConnected() ) return;
   const int r = color.red(), g = color.green(), b = color.blue();
   const auto applyButtonColor = [this]( int cr, int cg, int cb ) {
     if ( m_colorPickerButton )

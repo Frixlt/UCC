@@ -49,50 +49,25 @@ pub struct M16HardwareEnvelope {
 thread_local! {
     static SCOPED_M16_DISPATCH_TX: RefCell<Option<mpsc::SyncSender<M16HardwareEnvelope>>> =
         const { RefCell::new(None) };
-    static IN_M16_STATE_STORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Returns `true` while executing a hardware callback invoked from inside an active
-/// `StateStore::try_commit_transition_result` critical section.
-#[must_use]
-pub fn is_in_m16_state_store_commit() -> bool {
-    IN_M16_STATE_STORE_COMMIT.with(std::cell::Cell::get)
+/// Re-entrant RAII guard installing a scoped hardware dispatch channel on the current worker thread (`#61`).
+pub struct ScopedM16DispatchGuard {
+    prev: Option<mpsc::SyncSender<M16HardwareEnvelope>>,
 }
-
-/// RAII guard marking that the current thread is serving an M16 callback invoked while
-/// `ActionExecutor` holds `StateStore`'s commit lock.
-pub struct M16StateStoreCommitGuard(bool);
-
-impl M16StateStoreCommitGuard {
-    #[must_use]
-    pub fn enter() -> Self {
-        let prev = IN_M16_STATE_STORE_COMMIT.with(|c| c.replace(true));
-        Self(prev)
-    }
-}
-
-impl Drop for M16StateStoreCommitGuard {
-    fn drop(&mut self) {
-        IN_M16_STATE_STORE_COMMIT.with(|c| c.set(self.0));
-    }
-}
-
-/// RAII guard installing a scoped hardware dispatch channel on the current worker thread (`#61`).
-pub struct ScopedM16DispatchGuard;
 
 impl ScopedM16DispatchGuard {
     pub fn enter(tx: mpsc::SyncSender<M16HardwareEnvelope>) -> Self {
-        SCOPED_M16_DISPATCH_TX.with(|cell| {
-            *cell.borrow_mut() = Some(tx);
-        });
-        Self
+        let prev = SCOPED_M16_DISPATCH_TX.with(|cell| cell.borrow_mut().replace(tx));
+        Self { prev }
     }
 }
 
 impl Drop for ScopedM16DispatchGuard {
     fn drop(&mut self) {
+        let prev = self.prev.take();
         SCOPED_M16_DISPATCH_TX.with(|cell| {
-            *cell.borrow_mut() = None;
+            *cell.borrow_mut() = prev;
         });
     }
 }
@@ -340,6 +315,7 @@ pub struct UccdFacade {
     clock: Arc<dyn DeterministicClock>,
     next_correlation_id: AtomicU64,
     session_epoch: AtomicU64,
+    journal_recovery_blocked: AtomicBool,
 }
 
 impl UccdFacade {
@@ -348,6 +324,23 @@ impl UccdFacade {
     pub fn from_hardware_clock(
         hw_clock: Arc<dyn HardwareClock>,
         journal_path: PathBuf,
+        initial_capabilities: CapabilitySnapshot,
+        read_only_preview: bool,
+    ) -> Self {
+        let journal = Arc::new(TxJournal::new(journal_path));
+        Self::from_hardware_clock_with_journal(
+            hw_clock,
+            journal,
+            initial_capabilities,
+            read_only_preview,
+        )
+    }
+
+    /// Builds a new `UccdFacade` sharing an explicit `TxJournal` handle with the backend (`#57`).
+    #[must_use]
+    pub fn from_hardware_clock_with_journal(
+        hw_clock: Arc<dyn HardwareClock>,
+        journal: Arc<TxJournal>,
         initial_capabilities: CapabilitySnapshot,
         read_only_preview: bool,
     ) -> Self {
@@ -372,8 +365,11 @@ impl UccdFacade {
             Arc::clone(&state_store),
             ucc_daemon_core::lifecycle::MAX_P0_TIMEOUT,
         ));
-        let journal = Arc::new(TxJournal::new(journal_path));
         let tx_engine = Arc::new(ProfileTxEngine::new(Arc::clone(&state_store), journal));
+        let post_replay = state_store.snapshot();
+        let blocked = post_replay.applied.durability_unknown
+            || (post_replay.applied.mode_reapply_pending
+                && post_replay.transition_status == TransitionStatus::Unknown);
         Self {
             state_store,
             lease_manager,
@@ -386,6 +382,7 @@ impl UccdFacade {
             clock,
             next_correlation_id: AtomicU64::new(1),
             session_epoch: AtomicU64::new(1),
+            journal_recovery_blocked: AtomicBool::new(blocked),
         }
     }
 
@@ -399,7 +396,13 @@ impl UccdFacade {
     /// Lock-free `GetActiveLeasesJSON() -> s`, redacting cross-principal fields (`M16 §4.3`).
     #[must_use]
     pub fn get_active_leases_json(&self, viewer: &str, viewer_uid: Option<u32>) -> String {
-        let mut dto = self.executor.get_active_leases_dto();
+        let now_ns = self.clock.awake_now().as_nanos();
+        let (generation, leases) = self.lease_manager.active_leases(now_ns);
+        let mut dto = ucc_contracts::GetActiveLeasesResponseDto {
+            contract_version: CONTRACT_VERSION,
+            generation,
+            leases,
+        };
         if !dto.leases.is_empty() && viewer_uid != Some(0) {
             let viewer_principal = build_caller_principal(viewer, viewer_uid);
             for h in &mut dto.leases {
@@ -428,21 +431,26 @@ impl UccdFacade {
     /// unresolved transactions requiring recovery (`#57`, `C05`).
     #[must_use]
     pub fn is_profile_journal_blocked(&self) -> bool {
-        let snap = self.state_store.snapshot();
-        snap.applied.durability_unknown
-            || (snap.applied.mode_reapply_pending
-                && snap.transition_status == TransitionStatus::Unknown)
+        if self.journal_recovery_blocked.load(Ordering::Acquire) {
+            return true;
+        }
+        self.state_store.snapshot().applied.durability_unknown
     }
 
     /// Returns `true` when the M16 lifecycle state permits hardware/state mutations (`#36`).
     #[must_use]
     pub fn allows_mutation(&self) -> bool {
+        let snap = self.state_store.snapshot();
         !matches!(
-            self.state_store.snapshot().observed.lifecycle,
+            snap.observed.lifecycle,
             ucc_contracts::LifecycleState::Suspending
                 | ucc_contracts::LifecycleState::Suspended
+                | ucc_contracts::LifecycleState::Resuming
                 | ucc_contracts::LifecycleState::ShuttingDown
                 | ucc_contracts::LifecycleState::Stopped
+        ) && !matches!(
+            self.arbiter.ownership(),
+            ucc_contracts::OwnershipState::Fenced(_) | ucc_contracts::OwnershipState::Revoking(_)
         )
     }
 
@@ -530,9 +538,9 @@ impl UccdFacade {
             .as_ref()
             .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound));
         let gen = if needs_session_bound_gen {
-            self.executor
-                .get_active_leases_dto()
-                .leases
+            self.lease_manager
+                .active_leases(self.clock.awake_now().as_nanos())
+                .1
                 .into_iter()
                 .find_map(|h| {
                     if h.scope != ucc_contracts::LeaseScope::SessionBound {
@@ -604,12 +612,9 @@ impl UccdFacade {
     /// Revokes `ExplicitOrProfileBound` leases marked `revoke_on_power_state_change` and
     /// recomputes the effective profile (`#55`).
     pub fn revoke_power_state_bound_leases(&self, base_profile_id: &str) -> Option<String> {
-        let removed = self.lease_manager.revoke_power_state_bound();
+        let _removed = self.lease_manager.revoke_power_state_bound();
         let now_ns = self.clock.awake_now().as_nanos();
         let _expired = self.lease_manager.expire_due(now_ns);
-        if removed.is_empty() {
-            return self.reconcile_effective_temp_profile_locked(now_ns, base_profile_id);
-        }
         self.reconcile_effective_temp_profile_locked(now_ns, base_profile_id)
     }
 
@@ -618,36 +623,32 @@ impl UccdFacade {
         now_ns: u64,
         base_profile_id: &str,
     ) -> Option<String> {
-        let active_lease_target = self
-            .lease_manager
-            .effective_lease(&LeaseResource::TempProfile, now_ns)
-            .and_then(|h| {
-                h.payload
-                    .get("profile_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToOwned::to_owned)
-            });
-        let cur = self
-            .state_store
-            .snapshot()
-            .desired
-            .active_profile_id
-            .clone();
-        // Do not trigger a synthetic profile reapply on cold startup before any lease/profile
-        // was recorded in StateStore (`TA-22`).
-        if cur.is_empty() && active_lease_target.is_none() {
-            return None;
-        }
-        let target = active_lease_target.unwrap_or_else(|| base_profile_id.to_string());
-        if cur == target {
-            return None;
-        }
+        // #55 / W-R1 P1-4: Read effective lease and active_profile_id atomically inside
+        // StateStore::try_commit_transition_result so concurrent SetTempProfile commits cannot
+        // be clobbered by a stale snapshot.
         let commit_res = self.state_store.try_commit_transition_result(None, |st| {
+            let active_lease_target = self
+                .lease_manager
+                .effective_lease(&LeaseResource::TempProfile, now_ns)
+                .and_then(|h| {
+                    h.payload
+                        .get("profile_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned)
+                });
+            let cur = &st.desired.active_profile_id;
+            if cur.is_empty() && active_lease_target.is_none() {
+                return Err(());
+            }
+            let target = active_lease_target.unwrap_or_else(|| base_profile_id.to_string());
+            if *cur == target {
+                return Err(());
+            }
             st.desired.active_profile_id = target.clone();
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-            Ok::<_, ()>(target.clone())
+            Ok(target)
         });
         if let Ok((rev, _, profile_id)) = commit_res {
             self.event_bus.emit_state(SystemEvent::ProfileApplied {
@@ -730,7 +731,7 @@ impl UccdFacade {
                         .and_then(serde_json::Value::as_str)
                         .map(ToOwned::to_owned)
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|| st.desired.base_profile_id.clone());
             st.desired.active_profile_id = next_profile.clone();
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
             Ok::<_, ()>(next_profile)
@@ -749,7 +750,11 @@ impl UccdFacade {
     /// Marks the core lifecycle as running after startup hardware activation or resume.
     pub fn mark_running(&self, degraded: bool) {
         if let Err(err) = self.lifecycle.mark_running(degraded) {
-            tracing::debug!("UccdFacade::mark_running transition skipped: {err}");
+            if matches!(err, ucc_daemon_core::lifecycle::LifecycleError::EcPoisoned) {
+                tracing::warn!("UccdFacade::mark_running blocked by EC poisoned latch: {err}");
+            } else {
+                tracing::debug!("UccdFacade::mark_running transition skipped: {err}");
+            }
         }
     }
 

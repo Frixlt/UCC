@@ -495,9 +495,11 @@ impl LiveUccdBackend {
                 .ok()
                 .and_then(|m| Self::parse_drm_mode_line(&m));
 
+            let mut used_compositor_modes = false;
             if let Some((comp_active, comp_modes)) = compositor_info {
                 if !comp_modes.is_empty() {
                     mode_source = "compositor";
+                    used_compositor_modes = true;
                     order.clear();
                     grouped.clear();
                     for ((w, h), mut rates) in comp_modes {
@@ -506,22 +508,30 @@ impl LiveUccdBackend {
                         order.push((w, h));
                         grouped.insert((w, h), rates);
                     }
+                    order.sort_unstable_by(|a, b| {
+                        (b.0 * b.1).cmp(&(a.0 * a.1)).then_with(|| b.0.cmp(&a.0))
+                    });
                 }
                 if let Some((cw, ch, chz)) = comp_active {
                     active = Some((cw, ch, Some(chz)));
                 }
-            } else {
-                // Only use EDID timings as fallback for DRM resolutions that have NO explicit
-                // DRM-enumerated refresh rates, and tag provenance as `edid_fallback`.
-                let any_missing_rates = grouped.values().any(Vec::is_empty);
-                if any_missing_rates {
+            }
+            if !used_compositor_modes {
+                let missing_resolutions: std::collections::BTreeSet<(i32, i32)> = grouped
+                    .iter()
+                    .filter(|(_, rates)| rates.is_empty())
+                    .map(|(res, _)| *res)
+                    .collect();
+                if !missing_resolutions.is_empty() {
                     if let Some(edid_bytes) = Self::read_connector_edid_bytes(&entry.join("edid")) {
                         let mut used_edid = false;
                         for (ew, eh, ehz) in Self::parse_edid_refresh_rates(&edid_bytes) {
-                            if let Some(rates) = grouped.get_mut(&(ew, eh)) {
-                                if !rates.contains(&ehz) {
-                                    rates.push(ehz);
-                                    used_edid = true;
+                            if missing_resolutions.contains(&(ew, eh)) {
+                                if let Some(rates) = grouped.get_mut(&(ew, eh)) {
+                                    if !rates.contains(&ehz) {
+                                        rates.push(ehz);
+                                        used_edid = true;
+                                    }
                                 }
                             }
                         }
@@ -584,7 +594,9 @@ impl LiveUccdBackend {
         let val: Value = serde_json::from_str(raw).ok()?;
         let monitors = val.as_array()?;
         for mon in monitors {
-            let name = mon.get("name").and_then(Value::as_str)?;
+            let Some(name) = mon.get("name").and_then(Value::as_str) else {
+                continue;
+            };
             if !name.eq_ignore_ascii_case(connector_name) {
                 continue;
             }
@@ -603,7 +615,7 @@ impl LiveUccdBackend {
                 for item in avail {
                     if let Some(s) = item.as_str() {
                         // Format: "2560x1600@240.00Hz" or "2560x1600@60Hz"
-                        let cleaned = s.trim().trim_end_matches("Hz").trim_end_matches("hz");
+                        let cleaned = s.trim().trim_end_matches(['H', 'h', 'Z', 'z', ' ']);
                         if let Some((res, hz_part)) = cleaned.split_once('@') {
                             if let Some((w_s, h_s)) = res.split_once('x') {
                                 if let (Ok(w), Ok(h), Ok(hz_f)) = (

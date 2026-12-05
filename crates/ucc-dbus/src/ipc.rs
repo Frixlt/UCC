@@ -963,6 +963,20 @@ pub fn dispatch_json_rpc_with_identity(
     req: &IpcRequest,
     caller: &CallerIdentity,
 ) -> IpcResponse {
+    let clock = crate::clock::default_clock();
+    let ingress_now = clock.now();
+    dispatch_json_rpc_with_identity_and_clock(backend, req, caller, clock.as_ref(), ingress_now)
+}
+
+/// Dispatches an authorized JSON-RPC request using an explicit monotonic clock and ingress
+/// timestamp captured before worker-pool queuing (`#56`, W-R5 P1-1).
+pub fn dispatch_json_rpc_with_identity_and_clock(
+    backend: &dyn UccdBackend,
+    req: &IpcRequest,
+    caller: &CallerIdentity,
+    clock: &dyn crate::clock::MonotonicClock,
+    ingress_now: std::time::Instant,
+) -> IpcResponse {
     if !caller.is_local {
         return IpcResponse::failure(
             req.id,
@@ -995,7 +1009,7 @@ pub fn dispatch_json_rpc_with_identity(
                             ),
                         );
                     }
-                    return dispatch_inner(backend, req, caller, true);
+                    return dispatch_inner(backend, req, caller, true, clock, ingress_now);
                 }
                 Err(err) => {
                     if !caller.allows(IpcAccessLevel::ManageHardware) {
@@ -1033,7 +1047,7 @@ pub fn dispatch_json_rpc_with_identity(
         );
     }
 
-    dispatch_inner(backend, req, caller, false)
+    dispatch_inner(backend, req, caller, false, clock, ingress_now)
 }
 
 fn dispatch_inner(
@@ -1041,6 +1055,8 @@ fn dispatch_inner(
     req: &IpcRequest,
     caller: &CallerIdentity,
     profile_prevalidated: bool,
+    clock: &dyn crate::clock::MonotonicClock,
+    ingress_now: std::time::Instant,
 ) -> IpcResponse {
     let p = &req.params;
     match req.method.as_str() {
@@ -1331,8 +1347,7 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "requestJson", request_json) {
                 return resp;
             }
-            let ingress_clock = crate::clock::default_clock();
-            let ingress_now = ingress_clock.now();
+
             let parsed = match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
                 Ok(parsed) => parsed,
                 Err(err) => {
@@ -1377,7 +1392,7 @@ fn dispatch_inner(
             let deadline = parsed
                 .deadline_ms
                 .map(|ms| ingress_now + std::time::Duration::from_millis(ms));
-            if deadline.is_some_and(|dl| ingress_clock.now() >= dl) {
+            if deadline.is_some_and(|dl| clock.now() >= dl) {
                 let dto = ucc_contracts::ExecuteActionResponseDto {
                     contract_version: ucc_contracts::CONTRACT_VERSION,
                     correlation_id: 0,

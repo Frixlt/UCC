@@ -230,19 +230,53 @@ impl LiveUccdBackend {
         }
         let committed_profile = self.resolve_profile_with_fan_preset(profile);
 
-        // #57: Verify durable journal writability by recording a bounded intent/outcome boundary
-        // through `ProfileTxEngine` before hardware dispatch when hardware writes will occur
-        // (skipping reentrant StateStore commit when already inside an M16 ActionExecutor commit).
-        if !self.is_vendor_unsupported()
-            && !crate::facade::is_in_m16_state_store_commit()
-            && !self.verify_profile_tx_journal_durable(&committed_profile.id)
-        {
-            warn!(
-                profile_id = %committed_profile.id,
-                "Profile apply blocked: durable TxJournal intent write failed before hardware dispatch"
-            );
-            return ApplyOutcome::Failed;
+        // #57 / W-R2 P0-2: Write a real durable `NotStarted` intent to persistent `TxJournal`
+        // BEFORE hardware dispatch (fail-closed on unwritable/ENOSPC storage), and commit the
+        // terminal `ConfirmedApplied`/`Compensated` record on exit without mutating `StateStore`
+        // prematurely.
+        let mut journal_tx_guard = if !self.is_vendor_unsupported() {
+            match self.begin_durable_profile_journal_intent(&committed_profile.id) {
+                Some(guard) => Some(guard),
+                None => {
+                    warn!(
+                        profile_id = %committed_profile.id,
+                        "Profile apply blocked: durable TxJournal intent write failed before hardware dispatch"
+                    );
+                    return ApplyOutcome::Failed;
+                }
+            }
+        } else {
+            None
+        };
+        let outcome = self.apply_profile_txn_inner(
+            committed_profile,
+            emit_signal,
+            persist_state_updates,
+            target_state_key,
+            persist_profile_update,
+            expected_stored_profile,
+            delete_profile_id,
+            temp_profile_op,
+        );
+        if let Some(ref mut guard) = journal_tx_guard {
+            guard.finish(matches!(outcome, ApplyOutcome::Committed));
         }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_profile_txn_inner(
+        &self,
+        committed_profile: UccProfile,
+        emit_signal: bool,
+        persist_state_updates: Option<&[(String, String)]>,
+        target_state_key: Option<&str>,
+        persist_profile_update: Option<(&UccProfile, bool)>,
+        expected_stored_profile: Option<&UccProfile>,
+        delete_profile_id: Option<&str>,
+        temp_profile_op: TempProfileOp,
+    ) -> ApplyOutcome {
+        let profile = &committed_profile;
 
         if self.is_vendor_unsupported() {
             {
@@ -2505,92 +2539,87 @@ impl LiveUccdBackend {
     }
 }
 
-struct ProfileIntentJournalStep {
-    profile_id: String,
-    prev_profile_id: String,
+struct DurableProfileJournalGuard<'a> {
+    journal: &'a ucc_daemon_core::TxJournal,
+    tx_id: u64,
+    entry: ucc_contracts::JournalEntry,
+    finished: bool,
 }
 
-impl ucc_daemon_core::TxStep for ProfileIntentJournalStep {
-    fn resource_key(&self) -> ucc_contracts::ResourceKey {
-        ucc_contracts::ResourceKey::new(format!("profile:{}", self.profile_id))
+impl DurableProfileJournalGuard<'_> {
+    fn finish(&mut self, committed: bool) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let mut final_entry = self.entry.clone();
+        final_entry.state = if committed {
+            ucc_contracts::WriteState::ConfirmedApplied
+        } else {
+            ucc_contracts::WriteState::Compensated
+        };
+        if let Err(err) = self
+            .journal
+            .append_durable_batch(self.tx_id, &[final_entry])
+        {
+            warn!(
+                tx_id = self.tx_id,
+                error = %err,
+                "Failed to persist terminal TxJournal outcome record"
+            );
+        }
     }
+}
 
-    fn domain(&self) -> ucc_daemon_core::HardwareDomain {
-        ucc_daemon_core::HardwareDomain::Ec
-    }
-
-    fn planned_target(&self) -> ucc_contracts::ResourceValue {
-        ucc_contracts::ResourceValue::Text(self.profile_id.clone())
-    }
-
-    fn capture_baseline(&self) -> Result<ucc_contracts::ResourceValue, ucc_daemon_core::StepError> {
-        Ok(ucc_contracts::ResourceValue::Text(
-            self.prev_profile_id.clone(),
-        ))
-    }
-
-    fn apply(&self) -> Result<ucc_daemon_core::StepApplyOutcome, ucc_daemon_core::StepError> {
-        Ok(ucc_daemon_core::StepApplyOutcome::Applied {
-            target_value: ucc_contracts::ResourceValue::Text(self.profile_id.clone()),
-        })
-    }
-
-    fn verify_readback(
-        &self,
-        _expected: &ucc_contracts::ResourceValue,
-    ) -> Result<(), ucc_daemon_core::StepError> {
-        Ok(())
-    }
-
-    fn compensate(
-        &self,
-        _baseline: &ucc_contracts::ResourceValue,
-        _target: &ucc_contracts::ResourceValue,
-        _expected_resource_rev: u64,
-    ) -> ucc_contracts::CasOutcome {
-        ucc_contracts::CasOutcome::Swapped
-    }
-
-    fn reconcile_with_winner(
-        &self,
-        _winner_gen: u64,
-        _baseline: &ucc_contracts::ResourceValue,
-    ) -> Result<(), ucc_daemon_core::StepError> {
-        Ok(())
+impl Drop for DurableProfileJournalGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(false);
+        }
     }
 }
 
 impl LiveUccdBackend {
-    fn verify_profile_tx_journal_durable(&self, target_profile_id: &str) -> bool {
-        let journal_dir = self.sys_root.join("var/lib/ucc");
-        if !journal_dir.exists() {
-            let _ = std::fs::create_dir_all(&journal_dir);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&journal_dir, std::fs::Permissions::from_mode(0o700));
+    fn begin_durable_profile_journal_intent(
+        &self,
+        target_profile_id: &str,
+    ) -> Option<DurableProfileJournalGuard<'_>> {
+        if let Some(parent) = self.tx_journal.path().parent() {
+            if !parent.exists() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    warn!(path = %parent.display(), error = %err, "Cannot create TxJournal directory");
+                    return None;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
             }
         }
+        let tx_id = self.next_journal_tx_id.fetch_add(1, Ordering::AcqRel);
         let prev_profile_id = self.read_rw(&self.active_profile).id.clone();
-        let snap = self.facade.state_store().snapshot();
-        let next_gen = snap.desired.revisions.profile_gen.saturating_add(1);
-        let req = ucc_daemon_core::TxRequest {
-            target_profile_id: target_profile_id.to_string(),
-            generation: next_gen,
-            expected_resource_rev: snap.published_revision,
-            now_awake_ns: self.facade.clock().awake_now().as_nanos(),
-            read_only_preview: ucc_config::is_read_only_preview(),
-            software_only: false,
-            steps: vec![Box::new(ProfileIntentJournalStep {
-                profile_id: target_profile_id.to_string(),
-                prev_profile_id,
-            })],
+        let entry = ucc_contracts::JournalEntry {
+            op_id: ucc_contracts::OpId(1),
+            resource: ucc_contracts::ResourceKey::new(format!("profile:{target_profile_id}")),
+            expected_resource_rev: self.facade.state_store().snapshot().published_revision,
+            baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id),
+            target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),
+            state: ucc_contracts::WriteState::NotStarted,
         };
-        let report = self
-            .facade
-            .tx_engine()
-            .execute(req, || ucc_daemon_core::PersistOutcome::Durable);
-        report.outcome == ucc_contracts::TxOutcome::Committed && !report.durability_unknown
+        if let Err(err) = self
+            .tx_journal
+            .append_durable_batch(tx_id, std::slice::from_ref(&entry))
+        {
+            warn!(tx_id, error = %err, "Durable TxJournal intent write failed");
+            return None;
+        }
+        Some(DurableProfileJournalGuard {
+            journal: self.tx_journal.as_ref(),
+            tx_id,
+            entry,
+            finished: false,
+        })
     }
 }

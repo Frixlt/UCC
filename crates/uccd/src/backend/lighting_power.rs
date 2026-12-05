@@ -1243,36 +1243,30 @@ impl LiveUccdBackend {
             return false;
         };
         let has_lid_logo = incoming_obj.contains_key("lid_logo");
-        let has_front_fields =
-            incoming_obj.contains_key("power_settings") || incoming_obj.contains_key("managed");
+        let has_front_fields = incoming_obj.contains_key("power_settings")
+            || incoming_obj.contains_key("managed")
+            || incoming_obj.contains_key("silent_mode")
+            || incoming_obj.contains_key("welcome_anim");
         let is_logo_only = has_lid_logo && !has_front_fields;
         let is_front_only = has_front_fields && !has_lid_logo;
         if self.write_aborted_by_shutdown() {
             return false;
         }
-        let (cfg_res, actual_json, normalized_json, prev_cfg, my_seq) = {
+        // #58 / W-R3 P1-6..P1-8: Hold `lightbar_ctrl` across merge, hardware apply, and
+        // `update_settings` so concurrent front-lightbar and lid-logo saves serialize cleanly,
+        // never observe an unpersisted failed state, and preserve all omitted fields.
+        let actual_json = {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown() {
                 return false;
             }
             let prev_cfg = lb.settings().clone();
-            // #58: Merge field-scoped updates atomically under `lightbar_ctrl` lock so concurrent
-            // front-lightbar and lid-logo saves never overwrite each other's newer fields.
-            let merged_val = if is_logo_only {
+            let merged_val = if is_logo_only || is_front_only {
                 let mut base = prev_cfg.to_json();
                 if let Some(base_obj) = base.as_object_mut() {
-                    if let Some(logo_v) = incoming_obj.get("lid_logo") {
-                        base_obj.insert("lid_logo".to_string(), logo_v.clone());
+                    for (k, v) in incoming_obj {
+                        base_obj.insert(k.clone(), v.clone());
                     }
-                }
-                base
-            } else if is_front_only {
-                let mut base = val.clone();
-                let current_json = prev_cfg.to_json();
-                if let (Some(base_obj), Some(cur_logo)) =
-                    (base.as_object_mut(), current_json.get("lid_logo").cloned())
-                {
-                    base_obj.insert("lid_logo".to_string(), cur_logo);
                 }
                 base
             } else {
@@ -1286,60 +1280,40 @@ impl LiveUccdBackend {
             let res = lb.configure(&merged_val);
             if let Err(ref err) = res {
                 if !matches!(err, ucc_lighting::LightingError::Unavailable) {
-                    lb.restore_config_preserving_error(prev_cfg.clone());
+                    lb.restore_config_preserving_error(prev_cfg);
+                    return false;
                 }
             }
             self.set_lightbar_animating(lb.is_animating());
-            let json = lb.settings_json().to_string();
-            let seq = match &res {
-                Ok(()) | Err(ucc_lighting::LightingError::Unavailable) => {
-                    Some(self.lightbar_commit_seq.fetch_add(1, Ordering::SeqCst) + 1)
-                }
-                Err(_) => None,
-            };
-            (res, json, normalized_json, prev_cfg, seq)
-        };
-        if let Err(err) = cfg_res {
-            if !matches!(err, ucc_lighting::LightingError::Unavailable) {
-                return false;
-            }
-        }
-        let Some(my_seq) = my_seq else {
-            return false;
-        };
-        let mut superseded = false;
-        if self
-            .update_settings(|s| {
-                if self.lightbar_commit_seq.load(Ordering::SeqCst) != my_seq {
-                    superseded = true;
-                    return None;
-                }
-                s.lightbar = Some(normalized_json.clone());
-                Some(())
-            })
-            .is_none()
-        {
-            if superseded {
-                return false;
-            }
-            if !self.write_aborted_by_shutdown()
-                && self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq
-            {
-                let persisted_json = self.read_rw(&self.settings).lightbar.clone();
-                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-                if self.write_aborted_by_shutdown() {
-                    self.lightbar_animating.store(false, Ordering::SeqCst);
-                } else if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
+            let my_seq = self.lightbar_commit_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let persisted = self
+                .update_settings(|s| {
+                    if self.lightbar_commit_seq.load(Ordering::SeqCst) != my_seq {
+                        return None;
+                    }
+                    s.lightbar = Some(normalized_json.clone());
+                    Some(())
+                })
+                .is_some();
+            if !persisted {
+                if !self.write_aborted_by_shutdown() {
+                    let persisted_json = self.read_rw(&self.settings).lightbar.clone();
                     let rollback_json = persisted_json.unwrap_or_else(|| prev_cfg.to_json());
-                    let _ = lb.configure(&rollback_json);
+                    if let Err(err) = lb.configure(&rollback_json) {
+                        tracing::warn!(
+                            error = %err,
+                            "Lightbar hardware rollback failed after settings persistence error"
+                        );
+                    }
                     self.set_lightbar_animating(lb.is_animating());
+                } else {
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
                 }
+                return false;
             }
-            return false;
-        }
-        if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
-            self.emit_signal(DbusSignalEvent::LightbarSettingsChanged { json: actual_json });
-        }
+            lb.settings_json().to_string()
+        };
+        self.emit_signal(DbusSignalEvent::LightbarSettingsChanged { json: actual_json });
         true
     }
 

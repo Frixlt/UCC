@@ -2037,7 +2037,6 @@ impl UccdBackend for LiveUccdBackend {
                         }
                     }
                     M16HardwareDispatchReq::ApplyTempProfile(profile_id) => {
-                        let _commit_guard = crate::facade::M16StateStoreCommitGuard::enter();
                         let resolved = self.resolve_temp_profile_alias(&profile_id);
                         if self.set_temp_profile(&resolved) {
                             applied_temp_hw = true;
@@ -2050,7 +2049,6 @@ impl UccdBackend for LiveUccdBackend {
                         }
                     }
                     M16HardwareDispatchReq::ClearTempProfile => {
-                        let _commit_guard = crate::facade::M16StateStoreCommitGuard::enter();
                         if self.set_temp_profile("") {
                             Ok(serde_json::Value::Null)
                         } else {
@@ -2080,7 +2078,7 @@ impl UccdBackend for LiveUccdBackend {
         // #61: If SetTempProfile applied hardware but lease acquisition was subsequently rejected,
         // immediately restore the base profile so rejected leases leave no stale hardware effect.
         if is_set_temp && applied_temp_hw && !matches!(dto.outcome, ActionOutcome::Applied { .. }) {
-            let _ = self.set_temp_profile("");
+            self.reconcile_expired_temp_profile_leases();
         }
 
         // #55: After ClearTempProfile or ReleaseLease, recompute the effective temporary-profile
@@ -2105,50 +2103,23 @@ impl UccdBackend for LiveUccdBackend {
         // #52: Keep process lifecycle (`Running`) distinct from physical EC ownership and hardware
         // domain availability so diagnostics agree with `GetDriverHealthJSON` and capabilities.
         if !hw_available || ro_preview {
-            dto.ownership = ucc_contracts::OwnershipState::Free;
+            if matches!(dto.ownership, ucc_contracts::OwnershipState::Claimed(_)) {
+                dto.ownership = ucc_contracts::OwnershipState::Free;
+            }
             if dto.transition_status == "converged" {
                 dto.transition_status = "unknown".to_string();
             }
         }
-        if !hw_available {
+        if !hw_available && dto.domain_health.get("ec").map(String::as_str) != Some("poisoned") {
             dto.domain_health
                 .insert("ec".to_string(), "unavailable".to_string());
-            dto.domain_health.insert(
-                "cooling".to_string(),
-                if self.capabilities.device.fan_control {
-                    "degraded"
-                } else {
-                    "unavailable"
-                }
-                .to_string(),
-            );
-            dto.domain_health.insert(
-                "power".to_string(),
-                if self.capabilities.device.tdp_control
-                    || self.capabilities.device.charging_thresholds
-                {
-                    "degraded"
-                } else {
-                    "unavailable"
-                }
-                .to_string(),
-            );
-            dto.domain_health.insert(
-                "gpu".to_string(),
-                if self.capabilities.device.ctgp_supported {
-                    "degraded"
-                } else {
-                    "unavailable"
-                }
-                .to_string(),
-            );
         }
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 }
 
 impl LiveUccdBackend {
-    fn resolve_temp_profile_alias(&self, profile_id: &str) -> String {
+    pub(super) fn resolve_temp_profile_alias(&self, profile_id: &str) -> String {
         let s = self.read_rw(&self.settings);
         if s.get_profile(profile_id).is_some()
             || s.profiles
@@ -2208,9 +2179,17 @@ impl LiveUccdBackend {
                     }
                     CoreCommand::ApplyProfile { profile_json } => self.apply_profile(profile_json),
                     CoreCommand::AddCustomProfile { profile_json }
-                    | CoreCommand::SaveCustomProfile { profile_json }
-                    | CoreCommand::UpdateCustomProfile { profile_json } => {
+                    | CoreCommand::SaveCustomProfile { profile_json } => {
                         self.save_custom_profile(profile_json)
+                    }
+                    CoreCommand::UpdateCustomProfile { profile_json } => {
+                        self.update_custom_profile(profile_json)
+                    }
+                    CoreCommand::RegisterPowerRequest { app_id, mode, .. } => {
+                        self.register_power_request(app_id, "m16_action", mode)
+                    }
+                    CoreCommand::UnregisterPowerRequest { app_id } => {
+                        self.unregister_power_request(app_id)
                     }
                     CoreCommand::DeleteCustomProfile { profile_id } => {
                         self.delete_custom_profile(profile_id)

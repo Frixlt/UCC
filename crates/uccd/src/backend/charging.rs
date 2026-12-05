@@ -1746,108 +1746,167 @@ impl LiveUccdBackend {
             ));
         }
 
-        // Serialize the entire paired transaction so concurrent requests cannot interleave.
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
-            return Err(ActionError::retryable(
-                ActionErrorCode::HardwareUnavailable,
-                "charge threshold update aborted by shutdown",
-            ));
-        }
+        // #63 / W-R3 P1-1: Enter both charging field in-flight guards and advance monotonic
+        // per-field sequence counters so concurrent single-field setters and profile rollbacks
+        // cannot interleave or overwrite the committed pair.
+        let start_seq_ctl = self.charging_u8_seq(true);
+        let end_seq_ctl = self.charging_u8_seq(false);
+        let _start_in_flight = ChargingFieldInFlightGuard::enter(start_seq_ctl);
+        let _end_in_flight = ChargingFieldInFlightGuard::enter(end_seq_ctl);
+        let my_start_seq = start_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let my_end_seq = end_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
 
-        let prev_start = self
-            .sysfs
-            .read(&start_path)
-            .ok()
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .ok_or_else(|| {
-                ActionError::retryable(
+        let mut degraded_rollback: Option<&'static str> = None;
+        let mut clean_rollback: Option<&'static str> = None;
+        let result = {
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.write_aborted_by_shutdown() {
+                Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
-                    "cannot read current charge_control_start_threshold baseline",
-                )
-            })?;
-        let prev_end = self
-            .sysfs
-            .read(&end_path)
-            .ok()
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .ok_or_else(|| {
-                ActionError::retryable(
-                    ActionErrorCode::HardwareUnavailable,
-                    "cannot read current charge_control_end_threshold baseline",
-                )
-            })?;
-
-        let raise_end_first = end > prev_end;
-        let first_ok = if raise_end_first {
-            self.write_charging_u8_checked(&end_path, end, false)
-        } else {
-            self.write_charging_u8_checked(&start_path, start, false)
-        };
-        if !first_ok {
-            let restore_first_ok = if raise_end_first {
-                self.write_charging_u8_checked(&end_path, prev_end, true)
+                    "charge threshold update aborted by shutdown",
+                ))
             } else {
-                self.write_charging_u8_checked(&start_path, prev_start, true)
-            };
-            return Err(self.paired_charge_rollback_error(
-                "first charge threshold write failed",
-                restore_first_ok,
-            ));
+                let prev_start = self
+                    .sysfs
+                    .read(&start_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u8>().ok());
+                let prev_end = self
+                    .sysfs
+                    .read(&end_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u8>().ok());
+                match (prev_start, prev_end) {
+                    (Some(prev_start), Some(prev_end)) => {
+                        let raise_end_first = end > prev_end;
+                        let first_ok = if raise_end_first {
+                            self.write_charging_u8_checked(&end_path, end, false)
+                        } else {
+                            self.write_charging_u8_checked(&start_path, start, false)
+                        };
+                        if !first_ok {
+                            // W-R3 P2-2: Only mark degraded if hardware is not already at prev_start/prev_end.
+                            let unchanged = self
+                                .sysfs
+                                .read(&start_path)
+                                .ok()
+                                .and_then(|s| s.trim().parse::<u8>().ok())
+                                == Some(prev_start)
+                                && self
+                                    .sysfs
+                                    .read(&end_path)
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<u8>().ok())
+                                    == Some(prev_end);
+                            let restored = unchanged
+                                || if raise_end_first {
+                                    self.write_charging_u8_checked(&end_path, prev_end, true)
+                                } else {
+                                    self.write_charging_u8_checked(&start_path, prev_start, true)
+                                };
+                            if restored {
+                                clean_rollback = Some("first charge threshold write failed");
+                            } else {
+                                degraded_rollback = Some("first charge threshold write failed");
+                            }
+                            Err(ActionError::retryable(
+                                ActionErrorCode::HardwareUnavailable,
+                                "first charge threshold write failed",
+                            ))
+                        } else {
+                            let second_ok = if raise_end_first {
+                                self.write_charging_u8_checked(&start_path, start, false)
+                            } else {
+                                self.write_charging_u8_checked(&end_path, end, false)
+                            };
+                            if !second_ok {
+                                let restored = self.restore_charge_pair_hardware(
+                                    &start_path,
+                                    &end_path,
+                                    prev_start,
+                                    prev_end,
+                                    !raise_end_first,
+                                );
+                                if restored {
+                                    clean_rollback = Some("second charge threshold write failed");
+                                } else {
+                                    degraded_rollback =
+                                        Some("second charge threshold write failed");
+                                }
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "second charge threshold write failed",
+                                ))
+                            } else {
+                                let persisted = self
+                                    .update_settings_with_commit(
+                                        |s| {
+                                            s.charge_start_threshold = Some(start);
+                                            s.charge_end_threshold = Some(end);
+                                            Some(())
+                                        },
+                                        || {
+                                            let mut committed =
+                                                self.lock_mutex(&self.charging_commit_state);
+                                            committed.start_threshold = Some(start);
+                                            committed.end_threshold = Some(end);
+                                            committed.start_seq =
+                                                committed.start_seq.max(my_start_seq);
+                                            committed.end_seq = committed.end_seq.max(my_end_seq);
+                                        },
+                                    )
+                                    .is_some();
+                                if !persisted {
+                                    let restored = self.restore_charge_pair_hardware(
+                                        &start_path,
+                                        &end_path,
+                                        prev_start,
+                                        prev_end,
+                                        !raise_end_first,
+                                    );
+                                    if restored {
+                                        clean_rollback =
+                                            Some("failed to persist charge threshold pair");
+                                    } else {
+                                        degraded_rollback =
+                                            Some("failed to persist charge threshold pair");
+                                    }
+                                    Err(ActionError::retryable(
+                                        ActionErrorCode::HardwareUnavailable,
+                                        "failed to persist charge threshold pair",
+                                    ))
+                                } else {
+                                    Ok(serde_json::json!({
+                                        "start_percent": start,
+                                        "end_percent": end,
+                                    }))
+                                }
+                            }
+                        }
+                    }
+                    _ => Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "cannot read current charge threshold baselines",
+                    )),
+                }
+            }
+        }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
+
+        if let Some(reason) = degraded_rollback {
+            return Err(self.paired_charge_rollback_error(reason, false));
         }
-
-        let second_ok = if raise_end_first {
-            self.write_charging_u8_checked(&start_path, start, false)
-        } else {
-            self.write_charging_u8_checked(&end_path, end, false)
-        };
-        if !second_ok {
-            let restored = self.restore_charge_pair_hardware(
-                &start_path,
-                &end_path,
-                prev_start,
-                prev_end,
-                !raise_end_first,
-            );
-            return Err(
-                self.paired_charge_rollback_error("second charge threshold write failed", restored)
-            );
+        if let Some(reason) = clean_rollback {
+            return Err(self.paired_charge_rollback_error(reason, true));
         }
-
-        // Persist both fields atomically under one settings commit.
-        let persisted = self
-            .update_settings_with_commit(
-                |s| {
-                    s.charge_start_threshold = Some(start);
-                    s.charge_end_threshold = Some(end);
-                    Some(())
-                },
-                || {
-                    let mut committed = self.lock_mutex(&self.charging_commit_state);
-                    committed.start_threshold = Some(start);
-                    committed.end_threshold = Some(end);
-                },
-            )
-            .is_some();
-
-        if !persisted {
-            let restored = self.restore_charge_pair_hardware(
-                &start_path,
-                &end_path,
-                prev_start,
-                prev_end,
-                !raise_end_first,
-            );
-            return Err(self.paired_charge_rollback_error(
-                "failed to persist charge threshold pair",
-                restored,
-            ));
+        if result.is_ok() {
+            // W-R3 P2-3: Clear PartialDegraded back to Converged on a subsequent confirmed pair commit.
+            self.facade.state_store().commit_transition(|st| {
+                if *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded {
+                    *st.transition_status = ucc_daemon_core::TransitionStatus::Converged;
+                }
+            });
         }
-
-        Ok(serde_json::json!({
-            "start_percent": start,
-            "end_percent": end,
-        }))
+        result
     }
 
     fn restore_charge_pair_hardware(
