@@ -765,7 +765,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn reconcile_to_latest_committed(&self, mut undo: TxUndo) -> ApplyOutcome {
-        if self.reconcile_aborted() {
+        if self.rollback_aborted() {
             return self.abort_reconcile();
         }
         let guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -777,7 +777,7 @@ impl LiveUccdBackend {
         undo: &mut TxUndo,
         guard: &std::sync::MutexGuard<'_, ()>,
     ) -> ApplyOutcome {
-        self.reconcile_to_latest_committed_inner(undo, guard, false)
+        self.reconcile_to_latest_committed_inner(undo, guard, true)
     }
 
     fn reconcile_to_latest_committed_inner(

@@ -886,7 +886,6 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
 
 void ProfileManager::onPowerStateChanged( const QString &state )
 {
-  ++m_activeProfileRequestSeq;
   qDebug() << "Power state changed:" << state;
 
   m_powerState = state;
@@ -902,6 +901,7 @@ void ProfileManager::onPowerStateChanged( const QString &state )
 
   if ( m_activeProfileId != desiredProfileId )
   {
+    ++m_activeProfileRequestSeq;
     m_activeProfileId = desiredProfileId;
     m_activeProfileSnapshot = QJsonObject();
     m_activeProfileSnapshotId.clear();
@@ -1170,8 +1170,9 @@ void ProfileManager::fetchBuiltinFanProfileAsync( const QString &fanProfileId,
   QPointer< ProfileManager > self( this );
   QPointer< QObject > ctxGuard( context );
   const bool hasCtx = ( context != nullptr );
+  const quint64 gen = m_refreshGen;
   readUccdAsync( this, QStringLiteral( "GetFanProfile" ), { fanProfileId },
-    [this, self, ctxGuard, hasCtx, fanProfileId, cb = std::move( callback )]( std::optional< QVariant > val ) {
+    [this, self, ctxGuard, hasCtx, gen, fanProfileId, cb = std::move( callback )]( std::optional< QVariant > val ) {
       if ( !self )
         return;
       QString result = QStringLiteral( "{}" );
@@ -1180,7 +1181,8 @@ void ProfileManager::fetchBuiltinFanProfileAsync( const QString &fanProfileId,
         const QString s = val->toString();
         if ( !s.isEmpty() && s != QLatin1String( "{}" ) )
         {
-          m_builtinFanProfileCache.insert( fanProfileId, s );
+          if ( gen == m_refreshGen && m_connected )
+            m_builtinFanProfileCache.insert( fanProfileId, s );
           result = s;
         }
       }

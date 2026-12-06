@@ -1061,30 +1061,14 @@ class UccIndicator extends PanelMenu.Button {
             this._client.getCustomFanProfiles(),
             this._client.getCustomKeyboardProfiles()
         ]), ([rawDef, rawCust, ap, fpRaw, rawFanCust, rawKbCust]) => {
-            if (rawDef === null && rawCust === null) return;
-            this._profilesLoaded = true;
+            const hasProfiles = rawDef !== null && rawCust !== null;
+            const hasFans = fpRaw !== null && rawFanCust !== null;
+            const hasKb = rawKbCust !== null;
+            if (!hasProfiles && !hasFans && !hasKb && ap === null) return;
+            if (hasProfiles && hasFans && hasKb) {
+                this._profilesLoaded = true;
+            }
             const s = this._state;
-
-            // Built-in profiles
-            const names = [], ids = [];
-            if (rawDef) {
-                try {
-                    for (const p of JSON.parse(rawDef)) {
-                        if (p.id) { ids.push(p.id); names.push(p.name ?? p.id); }
-                    }
-                } catch { /* ignore */ }
-            }
-
-            // Custom profiles from daemon (Primary Source)
-            if (rawCust) {
-                try {
-                    for (const p of JSON.parse(rawCust)) {
-                        if (p.id && !ids.includes(p.id)) {
-                            ids.push(p.id); names.push(p.name ?? p.id);
-                        }
-                    }
-                } catch { /* ignore */ }
-            }
 
             // Load uccrc once - QSettings (IniFormat) wraps byte arrays with
             // @ByteArray(...) which GLib.KeyFile returns verbatim.
@@ -1097,20 +1081,6 @@ class UccIndicator extends PanelMenu.Button {
                 uccrcKf.load_from_file(uccrc, GLib.KeyFileFlags.NONE);
             } catch { /* file may not exist */ }
 
-            // Fallback: Custom profiles from uccrc
-            if (uccrcKf) {
-                try {
-                    const cp = unwrapQByteArray(uccrcKf.get_value('General', 'customProfiles'));
-                    if (cp) {
-                        for (const p of JSON.parse(cp)) {
-                            if (p.id && !ids.includes(p.id)) {
-                                ids.push(p.id); names.push(p.name ?? p.id);
-                            }
-                        }
-                    }
-                } catch { /* ignore parse errors */ }
-            }
-
             const prevProfileIds = s.profileIds;
             const prevProfileNames = s.profileNames;
             const prevActiveProfileId = s.activeProfileId;
@@ -1121,8 +1091,39 @@ class UccIndicator extends PanelMenu.Button {
             const prevKbNames = s.keyboardProfileNames;
             const prevActiveKbId = s.activeKeyboardProfileId;
 
-            s.profileNames = names;
-            s.profileIds = ids;
+            if (hasProfiles) {
+                const names = [], ids = [];
+                if (rawDef) {
+                    try {
+                        for (const p of JSON.parse(rawDef)) {
+                            if (p.id) { ids.push(p.id); names.push(p.name ?? p.id); }
+                        }
+                    } catch { /* ignore */ }
+                }
+                if (rawCust) {
+                    try {
+                        for (const p of JSON.parse(rawCust)) {
+                            if (p.id && !ids.includes(p.id)) {
+                                ids.push(p.id); names.push(p.name ?? p.id);
+                            }
+                        }
+                    } catch { /* ignore */ }
+                }
+                if (uccrcKf) {
+                    try {
+                        const cp = unwrapQByteArray(uccrcKf.get_value('General', 'customProfiles'));
+                        if (cp) {
+                            for (const p of JSON.parse(cp)) {
+                                if (p.id && !ids.includes(p.id)) {
+                                    ids.push(p.id); names.push(p.name ?? p.id);
+                                }
+                            }
+                        }
+                    } catch { /* ignore parse errors */ }
+                }
+                s.profileNames = names;
+                s.profileIds = ids;
+            }
 
             // Active profile (parse once and reuse for keyboard profile resolution below)
             let activeProfileObj = null;
@@ -1147,78 +1148,72 @@ class UccIndicator extends PanelMenu.Button {
             }
 
             // Fan profiles
-            const fanNames = [], fanIds = [];
-            if (fpRaw) {
-                try {
-                    for (const p of JSON.parse(fpRaw)) {
-                        if (p.id) { fanIds.push(p.id); fanNames.push(p.name ?? p.id); }
-                    }
-                } catch { /* ignore */ }
-            }
-
-            // Custom fan profiles from daemon
-            if (rawFanCust) {
-                try {
-                    for (const p of JSON.parse(rawFanCust)) {
-                        if (p.id && !fanIds.includes(p.id)) {
-                            fanIds.push(p.id); fanNames.push(p.name ?? p.id);
+            if (hasFans) {
+                const fanNames = [], fanIds = [];
+                if (fpRaw) {
+                    try {
+                        for (const p of JSON.parse(fpRaw)) {
+                            if (p.id) { fanIds.push(p.id); fanNames.push(p.name ?? p.id); }
                         }
-                    }
-                } catch { /* ignore */ }
-            }
-
-            // Fallback: Custom fan profiles from uccrc
-            if (uccrcKf) {
-                try {
-                    const cfp = unwrapQByteArray(uccrcKf.get_value('General', 'customFanProfiles'));
-                    if (cfp) {
-                        for (const p of JSON.parse(cfp)) {
+                    } catch { /* ignore */ }
+                }
+                if (rawFanCust) {
+                    try {
+                        for (const p of JSON.parse(rawFanCust)) {
                             if (p.id && !fanIds.includes(p.id)) {
                                 fanIds.push(p.id); fanNames.push(p.name ?? p.id);
                             }
                         }
-                    }
-                } catch { /* ignore */ }
+                    } catch { /* ignore */ }
+                }
+                if (uccrcKf) {
+                    try {
+                        const cfp = unwrapQByteArray(uccrcKf.get_value('General', 'customFanProfiles'));
+                        if (cfp) {
+                            for (const p of JSON.parse(cfp)) {
+                                if (p.id && !fanIds.includes(p.id)) {
+                                    fanIds.push(p.id); fanNames.push(p.name ?? p.id);
+                                }
+                            }
+                        }
+                    } catch { /* ignore */ }
+                }
+                s.fanProfileNames = fanNames;
+                s.fanProfileIds = fanIds;
             }
-
-            s.fanProfileNames = fanNames;
-            s.fanProfileIds = fanIds;
 
             // Keyboard profiles
-            const kbNames = [], kbIds = [], kbData = [];
-
-            // Custom keyboard profiles from daemon
-            if (rawKbCust) {
-                try {
-                    for (const p of JSON.parse(rawKbCust)) {
-                        if (p.id) {
-                            kbIds.push(p.id);
-                            kbNames.push(p.name ?? p.id);
-                            kbData.push(p);
-                        }
-                    }
-                } catch { /* ignore */ }
-            }
-
-            // Fallback: Keyboard profiles from uccrc
-            if (uccrcKf) {
-                try {
-                    const ckp = unwrapQByteArray(uccrcKf.get_value('General', 'customKeyboardProfiles'));
-                    if (ckp) {
-                        for (const p of JSON.parse(ckp)) {
-                            if (p.id && !kbIds.includes(p.id)) {
+            if (hasKb) {
+                const kbNames = [], kbIds = [], kbData = [];
+                if (rawKbCust) {
+                    try {
+                        for (const p of JSON.parse(rawKbCust)) {
+                            if (p.id) {
                                 kbIds.push(p.id);
                                 kbNames.push(p.name ?? p.id);
                                 kbData.push(p);
                             }
                         }
-                    }
-                } catch { /* ignore */ }
+                    } catch { /* ignore */ }
+                }
+                if (uccrcKf) {
+                    try {
+                        const ckp = unwrapQByteArray(uccrcKf.get_value('General', 'customKeyboardProfiles'));
+                        if (ckp) {
+                            for (const p of JSON.parse(ckp)) {
+                                if (p.id && !kbIds.includes(p.id)) {
+                                    kbIds.push(p.id);
+                                    kbNames.push(p.name ?? p.id);
+                                    kbData.push(p);
+                                }
+                            }
+                        }
+                    } catch { /* ignore */ }
+                }
+                s.keyboardProfileNames = kbNames;
+                s.keyboardProfileIds = kbIds;
+                s.keyboardProfilesData = kbData;
             }
-
-            s.keyboardProfileNames = kbNames;
-            s.keyboardProfileIds = kbIds;
-            s.keyboardProfilesData = kbData;
 
             // Extract active keyboard profile from the parsed active profile JSON
             if (activeProfileObj &&

@@ -316,7 +316,7 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
         }
         let mut by_tx: std::collections::BTreeMap<
             u64,
-            std::collections::BTreeMap<u64, ucc_contracts::JournalEntry>,
+            std::collections::BTreeMap<u64, (ucc_contracts::JournalEntry, bool)>,
         > = std::collections::BTreeMap::new();
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -337,24 +337,37 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
                     path.display()
                 ));
             }
-            by_tx
-                .entry(rec.tx_id)
-                .or_default()
-                .insert(rec.entry.op_id.0, rec.entry);
+            let ops = by_tx.entry(rec.tx_id).or_default();
+            let prev_mutated = ops.get(&rec.entry.op_id.0).is_some_and(|(_, m)| *m);
+            let had_hw_mutation = prev_mutated
+                || matches!(
+                    rec.entry.state,
+                    ucc_contracts::WriteState::ConfirmedApplied
+                        | ucc_contracts::WriteState::OutcomeUnknown
+                );
+            ops.insert(rec.entry.op_id.0, (rec.entry, had_hw_mutation));
         }
+        let mut has_unresolved = false;
         for latest_ops in by_tx.values() {
             let latest_entries: Vec<ucc_contracts::JournalEntry> =
-                latest_ops.values().cloned().collect();
+                latest_ops.values().map(|(e, _)| e.clone()).collect();
+            let has_uncompensated_superseded = latest_ops
+                .values()
+                .any(|(e, m)| *m && e.state == ucc_contracts::WriteState::Superseded);
             let outcome = ucc_contracts::compute_tx_outcome(&latest_entries);
-            if !matches!(
-                outcome,
-                ucc_contracts::TxOutcome::Committed | ucc_contracts::TxOutcome::RolledBack
-            ) {
-                return JournalCheckOutcome::Torn(format!(
-                    "'{}' contains an unresolved transaction",
-                    path.display()
-                ));
+            if has_uncompensated_superseded {
+                has_unresolved = true;
+            } else if matches!(outcome, ucc_contracts::TxOutcome::Committed) {
+                has_unresolved = false;
+            } else if !matches!(outcome, ucc_contracts::TxOutcome::RolledBack) {
+                has_unresolved = true;
             }
+        }
+        if has_unresolved {
+            return JournalCheckOutcome::Torn(format!(
+                "'{}' contains an unresolved transaction",
+                path.display()
+            ));
         }
     }
     JournalCheckOutcome::Clean

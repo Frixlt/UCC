@@ -3905,19 +3905,21 @@ void MainWindow::onSaveClicked()
   }
 
   m_saveInProgress = true;
+  m_profileChanged = false;
   updateButtonStates();
 
-  auto finishSave = [this]( bool ok, const QString &err ) {
+  auto finishSave = [this, profileId]( bool ok, const QString &err ) {
     if ( m_closing )
       return;
     m_saveInProgress = false;
     if ( ok )
     {
-      m_profileChanged = false;
       statusBar()->showMessage( QStringLiteral( "Profile saved successfully" ) );
     }
     else
     {
+      if ( m_currentLoadedProfile == profileId )
+        m_profileChanged = true;
       const QString msg = err.isEmpty()
         ? QStringLiteral( "Failed to save profile" )
         : QStringLiteral( "Error: %1" ).arg( err );

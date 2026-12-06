@@ -2714,6 +2714,7 @@ impl LiveUccdBackend {
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
                     || !still_allowed
+                    || self.facade.is_profile_journal_blocked()
                 {
                     None
                 } else {

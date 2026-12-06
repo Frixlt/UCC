@@ -2649,7 +2649,7 @@ impl LiveUccdBackend {
     /// Epoch-guarded serialized suspend handler (`R6`).
     pub fn on_system_suspend_epoch(&self, epoch: u64) {
         let _sleep_guard = self.lock_mutex(&self.sleep_op_lock);
-        if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
+        if self.sleep_epoch.load(Ordering::SeqCst) != epoch || self.write_aborted_by_shutdown() {
             return;
         }
         let base_id = self.base_profile_id_for_current_power_state();
@@ -2669,7 +2669,7 @@ impl LiveUccdBackend {
         }
         let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
+        if self.sleep_epoch.load(Ordering::SeqCst) != epoch || self.write_aborted_by_shutdown() {
             return;
         }
         if !skip_hw {
@@ -2679,14 +2679,27 @@ impl LiveUccdBackend {
             self.lock_mutex(&self.fan_controller)
                 .clear_temporary_curves();
         }
+        let lc_before = self.facade.state_store().snapshot().observed.lifecycle;
         let (suspend_res, ran_p0_triad) = self
             .facade
             .suspend_with_platform(Arc::clone(&self.platform), skip_hw);
         let suspend_ec_poisoned = matches!(&suspend_res, Ok(report) if report.ec_poisoned);
+        let already_suspended_or_stopping = matches!(
+            lc_before,
+            ucc_contracts::LifecycleState::Suspended
+                | ucc_contracts::LifecycleState::ShuttingDown
+                | ucc_contracts::LifecycleState::Stopped
+        );
         // #64: If suspend arrives during startup before `LifecycleCoordinator` reaches `Running`,
         // `suspend_with_platform` declines the transition without running the P0 triad. Execute a
         // single panic-isolated direct P0 handoff (PWUP off -> mode_enable off -> fans auto).
-        if !skip_hw && !ran_p0_triad && !suspend_ec_poisoned && !self.is_ec_poisoned() {
+        if !skip_hw
+            && !ran_p0_triad
+            && !suspend_ec_poisoned
+            && !already_suspended_or_stopping
+            && !self.write_aborted_by_shutdown()
+            && !self.is_ec_poisoned()
+        {
             let degraded = self.run_direct_p0_triad_guarded(false);
             if degraded || suspend_res.is_err() {
                 tracing::warn!(
@@ -2829,6 +2842,9 @@ impl LiveUccdBackend {
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
             self.set_activation_pending(false);
             self.facade.mark_running(self.is_vendor_unsupported());
+            if !self.is_lid_closed() {
+                self.restore_lid_lighting();
+            }
             // After mark_running() re-claims Fenced ownership under sleep_op_lock, complete
             // full power-state hardware reconciliation (or expired temp-profile rollback).
             if reconcile_power && !applied_profile {

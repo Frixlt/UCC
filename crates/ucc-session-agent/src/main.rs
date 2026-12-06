@@ -2528,8 +2528,12 @@ async fn main() {
                             login1_active = true;
                             deactivate_upower!();
                         }
-                        lid_seeded = true;
-                        state.schedule_lid_check(closed, &comp_tx);
+                        if !lid_seeded {
+                            let _ = lid_handler.on_lid_state_changed(closed, &[]);
+                            lid_seeded = true;
+                        } else {
+                            state.schedule_lid_check(closed, &comp_tx);
+                        }
                     }
                     Some(Err(_)) => {}
                 }
@@ -2543,8 +2547,12 @@ async fn main() {
                     match run_rpc_or_shutdown(&shutdown_rx, prop.get()).await {
                         None => break,
                         Some(Ok(closed)) => {
-                            lid_seeded = true;
-                            state.schedule_lid_check(closed, &comp_tx);
+                            if !lid_seeded {
+                                let _ = lid_handler.on_lid_state_changed(closed, &[]);
+                                lid_seeded = true;
+                            } else {
+                                state.schedule_lid_check(closed, &comp_tx);
+                            }
                         }
                         Some(Err(_)) => {}
                     }
