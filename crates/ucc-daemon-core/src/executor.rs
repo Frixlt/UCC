@@ -624,9 +624,14 @@ impl ActionExecutor {
         // Step 6 & 7: Serialized dispatch for all 34 CoreCommand variants (zero wildcard no-ops!).
         let outcome = self.dispatch_command(env, deadline_awake_ns);
 
-        // Commit terminal Applied outcomes (otherwise IdemGuard aborts InFlight on drop).
+        // Commit terminal side-effecting outcomes (otherwise IdemGuard aborts InFlight on drop).
         if let Some(mut guard) = idem_guard {
-            if matches!(outcome, ActionOutcome::Applied { .. }) {
+            if matches!(
+                outcome,
+                ActionOutcome::Applied { .. }
+                    | ActionOutcome::PartiallyApplied { .. }
+                    | ActionOutcome::OutcomeUnknown { .. }
+            ) {
                 let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
                 cache.commit_completed(
                     Arc::clone(&guard.principal),

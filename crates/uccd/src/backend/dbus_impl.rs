@@ -69,6 +69,30 @@ impl LiveUccdBackend {
         }
     }
 
+    pub(super) fn set_sensor_data_collection_status_impl(&self, status: bool) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
+        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+            return false;
+        }
+        self.update_settings_with_commit(
+            |s| {
+                s.sensor_data_collection = Some(status);
+                Some(())
+            },
+            || {
+                self.sensor_data_collection.store(status, Ordering::SeqCst);
+                self.lock_mutex(&self.telemetry).reset_energy_baselines();
+                self.notify_telemetry_wake();
+            },
+        )
+        .is_some()
+    }
+
     pub(super) fn set_mode_button_action_impl(&self, action: &str) -> bool {
         if !self.facade.allows_mutation() {
             return false;
@@ -736,6 +760,7 @@ impl UccdBackend for LiveUccdBackend {
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
         {
             self.lightbar_animating.store(false, Ordering::SeqCst);
@@ -1705,7 +1730,10 @@ impl UccdBackend for LiveUccdBackend {
         if self.write_aborted_by_shutdown() {
             return Err("Daemon shutting down".to_string());
         }
-        if self.cooler_suspending.load(Ordering::SeqCst) || !self.facade.allows_mutation() {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
+        {
             return Err("daemon lifecycle does not permit mutations".to_string());
         }
         let prev_val = self
@@ -1726,6 +1754,7 @@ impl UccdBackend for LiveUccdBackend {
         if !persisted {
             if !self.shutdown_wait_expired.load(Ordering::SeqCst)
                 && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
             {
                 if let Some(prev) = prev_val {
                     if let Err(err) = self.sysfs.write(&path, &prev) {
@@ -1744,26 +1773,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_sensor_data_collection_status(&self, status: bool) {
-        if !self.facade.allows_mutation() {
-            return;
-        }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return;
-        };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
-            return;
-        }
-        let _ = self.update_settings_with_commit(
-            |s| {
-                s.sensor_data_collection = Some(status);
-                Some(())
-            },
-            || {
-                self.sensor_data_collection.store(status, Ordering::SeqCst);
-                self.lock_mutex(&self.telemetry).reset_energy_baselines();
-                self.notify_telemetry_wake();
-            },
-        );
+        let _ = self.set_sensor_data_collection_status_impl(status);
     }
 
     fn get_sensor_data_collection_status(&self) -> bool {
@@ -2882,6 +2892,12 @@ impl LiveUccdBackend {
                     }
                     CoreCommand::EnableWaterCooler { enabled } => {
                         self.enable_water_cooler(*enabled)
+                    }
+                    CoreCommand::SetModeButtonAction { action } => {
+                        self.set_mode_button_action_impl(action)
+                    }
+                    CoreCommand::SetSensorDataCollectionStatus { enabled } => {
+                        self.set_sensor_data_collection_status_impl(*enabled)
                     }
                     _ => false,
                 };

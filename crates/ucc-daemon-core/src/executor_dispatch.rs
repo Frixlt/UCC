@@ -63,42 +63,54 @@ impl ActionExecutor {
         drop(snap);
 
         match env.request.payload {
-            ActionPayload::Core(CoreCommand::SetSensorDataCollectionStatus { enabled }) => {
-                match self
-                    .state_store
-                    .try_commit_transition_result(expected_rev, |st| {
-                        if self.is_observed_blocked(st.observed) {
-                            return Err(hardware_unavailable_error());
-                        }
-                        st.desired.sensor_data_collection = enabled;
-                        Ok(())
-                    }) {
-                    Ok((rev, _, ())) => ActionOutcome::Applied {
-                        generation: rev,
-                        data: json!({ "sensor_data_collection": enabled }),
-                    },
-                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
-                    Err(Err(err)) => ActionOutcome::Rejected(err),
+            ActionPayload::Core(cmd @ CoreCommand::SetSensorDataCollectionStatus { enabled }) => {
+                let Some(port) = self.hardware_port.as_ref() else {
+                    return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
+                };
+                if let Err(err) = port.execute_domain_command(
+                    &cmd,
+                    &env.auth,
+                    env.session.as_ref(),
+                    env.request.lease.as_ref(),
+                    now_ns,
+                ) {
+                    return ActionOutcome::Rejected(err);
+                }
+                let (rev, _) = self.state_store.commit_transition(|st| {
+                    st.desired.sensor_data_collection = enabled;
+                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                });
+                ActionOutcome::Applied {
+                    generation: rev,
+                    data: json!({ "sensor_data_collection": enabled }),
                 }
             }
-            ActionPayload::Core(CoreCommand::SetModeButtonAction { action }) => {
-                match self
-                    .state_store
-                    .try_commit_transition_result(expected_rev, |st| {
-                        if self.is_observed_blocked(st.observed) {
-                            return Err(hardware_unavailable_error());
-                        }
-                        st.desired.mode_button_action = action.clone();
-                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                        Ok(())
-                    }) {
-                    Ok((rev, _, ())) => ActionOutcome::Applied {
-                        generation: rev,
-                        data: json!({ "mode_button_action": action }),
-                    },
-                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
-                    Err(Err(err)) => ActionOutcome::Rejected(err),
+            ActionPayload::Core(cmd @ CoreCommand::SetModeButtonAction { .. }) => {
+                let Some(port) = self.hardware_port.as_ref() else {
+                    return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
+                };
+                if let Err(err) = port.execute_domain_command(
+                    &cmd,
+                    &env.auth,
+                    env.session.as_ref(),
+                    env.request.lease.as_ref(),
+                    now_ns,
+                ) {
+                    return ActionOutcome::Rejected(err);
+                }
+                let action = match cmd {
+                    CoreCommand::SetModeButtonAction { action } => action,
+                    _ => unreachable!(),
+                };
+                let (rev, _) = self.state_store.commit_transition(|st| {
+                    st.desired.mode_button_action = action.clone();
+                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                });
+                ActionOutcome::Applied {
+                    generation: rev,
+                    data: json!({ "mode_button_action": action }),
                 }
             }
             ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent }) => {

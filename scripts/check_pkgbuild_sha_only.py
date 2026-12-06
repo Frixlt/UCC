@@ -18,11 +18,28 @@ _ALLOWED_PKGBUILDS: frozenset[str] = frozenset(
 )
 _OLD_SHA_RE = re.compile(r"^-_release_sha256='([0-9a-f]{64}|SKIP)'$")
 _NEW_SHA_RE = re.compile(r"^\+_release_sha256='[0-9a-f]{64}'$")
+_IN_PLACE_HUNK_RE = re.compile(r"^@@ -(\d+) \+\1 @@(?: .*)?$")
+_FORBIDDEN_LINE_SEPS = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+
+
+def _split_lf_strict(text: str) -> list[str] | None:
+    if any(sep in text for sep in _FORBIDDEN_LINE_SEPS):
+        return None
+    if text.endswith("\n"):
+        text = text[:-1]
+    if not text:
+        return []
+    return text.split("\n")
 
 
 def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str) -> bool:
     """Return True iff the diff changes only `_release_sha256='...'` in allowlisted PKGBUILDs."""
-    status_lines = [line for line in name_status.splitlines() if line.strip()]
+    raw_status_lines = _split_lf_strict(name_status)
+    raw_diff_lines = _split_lf_strict(raw_diff)
+    unified_lines = _split_lf_strict(unified_diff)
+    if raw_status_lines is None or raw_diff_lines is None or unified_lines is None:
+        return False
+    status_lines = [line for line in raw_status_lines if line.strip()]
     if not status_lines:
         return False
     changed_paths: list[str] = []
@@ -34,7 +51,7 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
             return False
         changed_paths.append(parts[1])
 
-    raw_lines = [line for line in raw_diff.splitlines() if line.strip()]
+    raw_lines = [line for line in raw_diff_lines if line.strip()]
     if len(raw_lines) != len(changed_paths):
         return False
     raw_paths: set[str] = set()
@@ -53,35 +70,26 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
     if raw_paths != set(changed_paths):
         return False
 
-    # Fail closed on CR or non-LF Unicode/ASCII line separators that could split a malicious
-    # payload across apparent lines when parsed by `.splitlines()` or universal newlines.
-    if any(ch in unified_diff for ch in ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")):
-        return False
-
-    # Group +/- lines per file section, requiring explicit `@@ ` hunk headers and rejecting
-    # any unexpected non-`+/-` line once inside a hunk.
-    sections: list[list[str]] = []
-    current: list[str] | None = None
+    # Group +/- lines per file section, requiring exactly one in-place `@@ -N +N @@` hunk
+    # header per file and rejecting any unexpected non-`+/-` line once inside a hunk.
+    sections: list[tuple[int, list[str]]] = []
+    current_idx: int | None = None
     in_hunk = False
-    saw_hunk = False
-    lines = unified_diff.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    for line in lines:
+    for line in unified_lines:
         if line.startswith("diff --git "):
-            if current is not None and not saw_hunk:
-                return False
-            current = []
-            sections.append(current)
+            sections.append((0, []))
+            current_idx = len(sections) - 1
             in_hunk = False
-            saw_hunk = False
             continue
         if line.startswith("@@ "):
-            if current is None:
-                current = []
-                sections.append(current)
+            if not _IN_PLACE_HUNK_RE.match(line):
+                return False
+            if current_idx is None:
+                sections.append((0, []))
+                current_idx = 0
+            hunk_count, change_lines = sections[current_idx]
+            sections[current_idx] = (hunk_count + 1, change_lines)
             in_hunk = True
-            saw_hunk = True
             continue
         if not in_hunk:
             if line.startswith(("+++ ", "--- ", "index ", "old mode ", "new mode ")):
@@ -90,18 +98,16 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
         if line.startswith("\\"):
             return False
         if line.startswith(("+", "-")):
-            assert current is not None
-            current.append(line)
+            assert current_idx is not None
+            sections[current_idx][1].append(line)
         else:
             return False
-    if current is not None and not saw_hunk:
-        return False
 
     if len(sections) != len(changed_paths):
         return False
 
-    for change_lines in sections:
-        if len(change_lines) != 2:
+    for hunk_count, change_lines in sections:
+        if hunk_count != 1 or len(change_lines) != 2:
             return False
         removed = [line for line in change_lines if line.startswith("-")]
         added = [line for line in change_lines if line.startswith("+")]
@@ -142,7 +148,7 @@ def detect_pkgbuild_sha_only(
             repo_root,
             ["diff", "--unified=0", "--no-color", base_ref, head_ref, "--", *allowed_args],
         )
-    except (subprocess.CalledProcessError, OSError):
+    except (subprocess.CalledProcessError, OSError, UnicodeDecodeError):
         return False
 
     return is_pkgbuild_sha_only_diff(name_status, raw_diff, unified_diff)

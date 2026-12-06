@@ -502,13 +502,7 @@ impl UccdFacade {
             }
         })?;
 
-        let required = match &request.payload {
-            ucc_contracts::ActionPayload::Core(
-                ucc_contracts::CoreCommand::SetModeButtonAction { .. }
-                | ucc_contracts::CoreCommand::EnableWaterCooler { enabled: false },
-            ) => PrivilegeLevel::ManageHardware,
-            other => other.required_privilege(),
-        };
+        let required = request.payload.required_privilege();
         if granted < required {
             return Err(ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
@@ -872,11 +866,6 @@ impl UccdFacade {
                 return false;
             }
         }
-        if revoke_profile_bound_leases {
-            let _ = self
-                .lease_manager
-                .revoke_profile_bound(&LeaseResource::TempProfile);
-        }
         let now_ns = self.clock.awake_now().as_nanos();
         let mut rejected_stale_epoch = false;
         let commit_res = self.state_store.try_commit_transition_result(None, |st| {
@@ -885,6 +874,11 @@ impl UccdFacade {
                     rejected_stale_epoch = true;
                     return Err(());
                 }
+            }
+            if revoke_profile_bound_leases {
+                let _ = self
+                    .lease_manager
+                    .revoke_profile_bound(&LeaseResource::TempProfile);
             }
             let active_lease_target = self
                 .lease_manager

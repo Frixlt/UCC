@@ -2717,9 +2717,16 @@ impl LiveUccdBackend {
         if !ucc_config::is_read_only_preview()
             && !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
+            && !self.is_ec_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && self.sleep_epoch.load(Ordering::SeqCst) == epoch
         {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if self.write_aborted_by_shutdown() {
+            if self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.sleep_epoch.load(Ordering::SeqCst) != epoch
+            {
                 self.lightbar_animating.store(false, Ordering::SeqCst);
             } else {
                 let _ = lb.on_resume();
@@ -2731,9 +2738,17 @@ impl LiveUccdBackend {
             if !ucc_config::is_read_only_preview()
                 && !self.is_vendor_unsupported()
                 && !self.write_aborted_by_shutdown()
+                && !self.is_ec_poisoned()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
             {
                 let mut kb = self.lock_mutex(&self.keyboard_ctrl);
-                if !self.write_aborted_by_shutdown() && !self.is_lid_closed() {
+                if !self.write_aborted_by_shutdown()
+                    && !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                    && !self.is_lid_closed()
+                {
                     self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                     let _ = kb.on_resume();
                     self.kb_write_seq.fetch_add(1, Ordering::SeqCst);

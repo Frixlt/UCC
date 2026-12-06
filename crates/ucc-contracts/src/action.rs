@@ -377,8 +377,10 @@ impl ActionPayload {
                 | CoreCommand::SetMuxBootMode { .. }
                 | CoreCommand::SetChargeThresholds { .. }
                 | CoreCommand::SetChargeProfile { .. }
+                | CoreCommand::SetModeButtonAction { .. }
                 | CoreCommand::SetWaterCoolerPumpVoltage { .. }
-                | CoreCommand::SetWaterCoolerAutoControl { enabled: false } => {
+                | CoreCommand::SetWaterCoolerAutoControl { enabled: false }
+                | CoreCommand::EnableWaterCooler { enabled: false } => {
                     PrivilegeLevel::ManageHardware
                 }
                 CoreCommand::SetWaterCoolerFanSpeed { percent: 0 } => {
@@ -392,7 +394,6 @@ impl ActionPayload {
                 | CoreCommand::SetManualPowerMode { .. }
                 | CoreCommand::SetStateMap { .. }
                 | CoreCommand::SetBatchStateMap { .. }
-                | CoreCommand::SetModeButtonAction { .. }
                 | CoreCommand::RevertFanProfiles
                 | CoreCommand::SetDisplayBrightness { .. }
                 | CoreCommand::SetWebcam { .. }
@@ -402,7 +403,7 @@ impl ActionPayload {
                 | CoreCommand::SetLightbarSettings { .. }
                 | CoreCommand::SetWaterCoolerFanSpeed { .. }
                 | CoreCommand::SetWaterCoolerAutoControl { enabled: true }
-                | CoreCommand::EnableWaterCooler { .. }
+                | CoreCommand::EnableWaterCooler { enabled: true }
                 | CoreCommand::SetSensorDataCollectionStatus { .. }
                 | CoreCommand::ReleaseLease { .. }
                 | CoreCommand::RegisterPowerRequest { .. }
@@ -414,10 +415,7 @@ impl ActionPayload {
     /// Returns `true` if this command is allowed in `ReadOnlyPreview` mode (`M16 §2.1`).
     #[must_use]
     pub const fn is_read_only_preview_exempt(&self) -> bool {
-        matches!(
-            self,
-            Self::Core(CoreCommand::SetSensorDataCollectionStatus { .. })
-        )
+        false
     }
 
     /// Structural pre-auth validation of `CoreCommand` fields (`M16 §2.1`, `C06`).

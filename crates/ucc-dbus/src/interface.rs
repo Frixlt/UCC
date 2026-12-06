@@ -37,14 +37,7 @@ pub enum OffloadLane {
 pub(crate) fn effective_required_privilege(
     payload: &ucc_contracts::ActionPayload,
 ) -> ucc_contracts::PrivilegeLevel {
-    use ucc_contracts::{ActionPayload, CoreCommand, PrivilegeLevel};
-    match payload {
-        ActionPayload::Core(CoreCommand::SetModeButtonAction { .. })
-        | ActionPayload::Core(CoreCommand::EnableWaterCooler { enabled: false }) => {
-            PrivilegeLevel::ManageHardware
-        }
-        other => other.required_privilege(),
-    }
+    payload.required_privilege()
 }
 
 /// Maps typed M16 `ActionPayload` to its isolated `OffloadLane` (`DEEP-02`).

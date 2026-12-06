@@ -1337,6 +1337,7 @@ impl LiveUccdBackend {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
                 || !self.facade.allows_mutation()
             {
                 return false;
@@ -1428,6 +1429,7 @@ impl LiveUccdBackend {
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
         {
             self.lightbar_animating.store(false, Ordering::SeqCst);
