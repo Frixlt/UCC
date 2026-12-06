@@ -372,6 +372,7 @@ impl LiveUccdBackend {
             expected_stored_profile,
             delete_profile_id,
             &temp_profile_op,
+            allow_during_resume,
             journal_tx_guard.as_mut(),
             &mut rollback_failed,
             deleted_profile_name_out,
@@ -474,6 +475,7 @@ impl LiveUccdBackend {
         expected_stored_profile: Option<&UccProfile>,
         delete_profile_id: Option<&str>,
         temp_profile_op: &TempProfileOp,
+        allow_during_resume: bool,
         mut journal_tx_guard: Option<&mut DurableProfileJournalGuard<'_>>,
         rollback_failed: &mut bool,
         mut deleted_profile_name_out: Option<&mut Option<String>>,
@@ -483,7 +485,12 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported() {
             {
                 let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                if self.write_aborted_by_shutdown() {
+                let lifecycle_ok = if allow_during_resume {
+                    self.facade.allows_resume_reconcile()
+                } else {
+                    self.facade.allows_mutation()
+                };
+                if self.write_aborted_by_shutdown() || !lifecycle_ok {
                     return ApplyOutcome::Failed;
                 }
                 if self.facade.is_profile_journal_blocked() {
@@ -1519,7 +1526,15 @@ impl LiveUccdBackend {
                     &guard,
                 );
             }
-            if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+            let lifecycle_ok = if allow_during_resume {
+                self.facade.allows_resume_reconcile()
+            } else {
+                self.facade.allows_mutation()
+            };
+            if self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+                || !lifecycle_ok
+            {
                 *rollback_failed = true;
                 self.mark_rollback_dirty_if_live_abort();
                 return ApplyOutcome::Failed;

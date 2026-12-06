@@ -146,7 +146,7 @@ make dist
 Direct invocation on an already extracted source tree:
 
 ```bash
-bash contrib/package-rust-vendor.sh /path/to/exported/ucc-1.0.0
+bash contrib/package-rust-vendor.sh /path/to/exported/ucc-1.1.3
 ```
 
 ---

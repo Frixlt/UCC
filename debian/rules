@@ -47,6 +47,12 @@ override_dh_auto_build:
 	unset RUSTFLAGS; \
 	CARGO_ENCODED_RUSTFLAGS="$$encoded_rustflags" cargo build --workspace --release --locked $(CARGO_OFFLINE_FLAGS) $(CARGO_JOBS_FLAGS) --bins --target-dir "$(RUST_TARGET_DIR)"
 
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	gui_bin=$$(find obj-* -maxdepth 3 -type f -name ucc-gui -perm /111 | head -n 1); \
+	[ -n "$$gui_bin" ] && bash scripts/check_gui_ldd.sh "$$gui_bin"
+endif
+
 override_dh_auto_install:
 	dh_auto_install --destdir=debian/tmp
 	"$(RUST_TARGET_DIR)/release/xtask" install-runtime debian/tmp/usr "$(RUST_TARGET_DIR)/release"

@@ -48,31 +48,34 @@ fn parse_args() -> Result<CliArgs, String> {
         Ok(PathBuf::from(v))
     };
 
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
+    let mut args = env::args_os().skip(1);
+    let next_utf8 =
+        |it: &mut std::iter::Skip<env::ArgsOs>, flag: &str, kind: &str| -> Result<String, String> {
+            let raw = it
+                .next()
+                .ok_or_else(|| format!("{flag} requires a {kind}"))?;
+            raw.into_string()
+                .map_err(|_| format!("{flag} value is not valid UTF-8"))
+        };
+    while let Some(raw_arg) = args.next() {
+        let arg = raw_arg
+            .into_string()
+            .map_err(|_| "CLI argument is not valid UTF-8".to_string())?;
         match arg.as_str() {
             "--repo-root" => {
-                let v = args
-                    .next()
-                    .ok_or_else(|| "--repo-root requires a path".to_string())?;
+                let v = next_utf8(&mut args, "--repo-root", "path")?;
                 repo_root = validate_path_arg("--repo-root", v)?;
             }
             "--hil-snapshot" => {
-                let v = args
-                    .next()
-                    .ok_or_else(|| "--hil-snapshot requires a path".to_string())?;
+                let v = next_utf8(&mut args, "--hil-snapshot", "path")?;
                 hil_snapshot = Some(validate_path_arg("--hil-snapshot", v)?);
             }
             "--out-report" => {
-                let v = args
-                    .next()
-                    .ok_or_else(|| "--out-report requires a path".to_string())?;
+                let v = next_utf8(&mut args, "--out-report", "path")?;
                 out_report = Some(validate_path_arg("--out-report", v)?);
             }
             "--max-steps" => {
-                let v = args
-                    .next()
-                    .ok_or_else(|| "--max-steps requires a u64".to_string())?;
+                let v = next_utf8(&mut args, "--max-steps", "u64")?;
                 max_steps = v
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --max-steps '{v}': {e}"))?;

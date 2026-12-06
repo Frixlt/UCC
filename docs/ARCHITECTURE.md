@@ -47,7 +47,7 @@
 |  +--------------------------------------------------------------------------------+  |
 |  | uccd (uccd.service, Type=dbus, BusName=com.uniwill.uccd, /run/uccd.pid flock)  |  |
 |  | - DaemonRuntime + LiveUccdBackend + 8 D-Bus OffloadLanes                       |  |
-|  | - 5 OS periodic workers (tel 800ms, fan 1s, pow 200ms, cpu 10s, lb 20ms)       |  |
+|  | - OS workers (event-driven/parked tel & pow, fan 1s, cpu 10s, lb 20ms, wmi)    |  |
 |  | - Async tasks: D-Bus signal dispatcher, NameOwnerChanged, BlueZ BLE, logind    |  |
 |  +--------------------------------------------------------------------------------+  |
 |                                                                                      |
@@ -145,9 +145,9 @@
 | `ucc-config` | `ucc-core` | `serde`, `serde_json`, `thiserror` | `ConfigManager`, атомарное сохранение, бэкапы/миграции, восстановление повреждённых файлов, импорт legacy, `platform_paths` |
 | `ucc-hardware` | `ucc-core` | `libc`, `nix`, `tokio`, `zbus`, `libloading`, `tracing`, `thiserror` | `PlatformBackend`, `TuxedoIoBackend`, `WindowsWmiEcBackend`, `CpuController`/`CpuTopology`, `FanController`, `CoolerController`/`BluezCoolerClient`, `NvmlWrapper`/`NvidiaPowerGuard`, `PowerDeviceController`, `TelemetryCollector` |
 | `ucc-lighting` | `ucc-core`, `ucc-hardware` | `serde`, `serde_json`, `thiserror`, `tracing` | `LightingTransport`, `SysfsLedTransport`, `UniwillHidTransport` (`048D:600B/CE00/7001/7000`), `KeyboardBacklightController`, `LightbarController` |
-| `ucc-dbus` | `ucc-core` | `zbus 5.5`, `tokio 1.43`, `serde`, `serde_json`, `thiserror`, `tracing` | `UccdBackend` trait, `UccdInterface` (`com.uniwill.uccd`), `UccdLegacyInterface` (`de.uniwill.uccd`), `PolkitAuthorizer`, `OffloadLane`, `UccdProxy`, `ipc` JSON-RPC + Windows Named Pipe framing |
-| `uccd` | `ucc-core`, `ucc-config`, `ucc-hardware`, `ucc-lighting`, `ucc-dbus` | `tokio`, `zbus`, `nix`, `tracing`, `tracing-subscriber`, `thiserror` | Бинарники: `uccd`, `ucc-sleep`, `ucc-hardware`, `ucc-import-check`; модули `DaemonRuntime`, `LiveUccdBackend`, `LidController`/`WakeupPolicy`, `SleepStateStore` |
-| `ucc-cli` | `ucc-dbus` | `clap 4.5`, `clap_complete`, `clap_mangen`, `zbus`, `tokio`, `serde_json` | Бинарник `ucc-cli` (подкоманды управления и мониторинга, completions и man) |
+| `ucc-dbus` | `ucc-core`, `ucc-contracts` | `zbus 5.5`, `tokio 1.43`, `serde`, `serde_json`, `thiserror`, `tracing` | `UccdBackend` trait, `UccdInterface` (`com.uniwill.uccd`), `UccdLegacyInterface` (`de.uniwill.uccd`), `PolkitAuthorizer`, `OffloadLane`, `UccdProxy`, `ipc` JSON-RPC + Windows Named Pipe framing |
+| `uccd` | `ucc-core`, `ucc-config`, `ucc-contracts`, `ucc-daemon-core`, `ucc-hardware`, `ucc-lighting`, `ucc-dbus` | `tokio`, `zbus`, `nix`, `tracing`, `tracing-subscriber`, `thiserror` | Бинарники: `uccd`, `ucc-sleep`, `ucc-hardware`, `ucc-import-check`; модули `DaemonRuntime`, `LiveUccdBackend`, `LidController`/`WakeupPolicy`, `SleepStateStore` |
+| `ucc-cli` | `ucc-config`, `ucc-contracts`, `ucc-dbus` | `clap 4.5`, `clap_complete`, `clap_mangen`, `zbus`, `tokio`, `serde_json` | Бинарник `ucc-cli` (подкоманды управления и мониторинга, completions и man) |
 | `ucc-desktop` | `ucc-dbus`, `ucc-config` | `ksni 0.3.7`, `zbus`, `nix`, `tokio`, `tracing` | Бинарник `ucc-desktop-tray`: SNI-трей (`ADR-03`), `launcher` (`XDG_ACTIVATION_TOKEN`), `ProcessTerminator` (`pidfd_open`) |
 | `ucc-session-agent` | `ucc-dbus`, `ucc-config` | `zbus`, `tokio`, `nix`, `serde_json`, `tracing` | Бинарник `ucc-session-agent`: `LidDisplayHandler`, `RefreshAdvisor`, `NotificationMonitorParser`, `DriverAlertState`, `PowerSourceAlertState` |
 | `xtask` | `ucc-cli`, `ucc-config` | `clap_complete`, `serde`, `serde_json`, `thiserror` | Автоматизация сборки, генерация completions/man, проверка версий, упаковки, CI и maintenance workflows |
@@ -172,11 +172,12 @@
 
 | Поток | Период | Операция | Назначение |
 |---|---|---|---|
-| `uccd-worker-tel` | `800 ms` | `poll_telemetry_once()` | Сбор CPU/iGPU/dGPU/fan телеметрии в snapshot (`Arc<RwLock<...>>`) |
+| `uccd-worker-tel` | Event-driven (`Condvar` park, `M15.9`) | `poll_telemetry_once()` | Сбор CPU/iGPU/dGPU/fan телеметрии по требованию/активному мониторингу в snapshot |
 | `uccd-worker-fan` | `1 s` | `tick_fans_once()` | Расчёт кривых `FanControlLogic` и запись скважности в `PlatformBackend` |
-| `uccd-worker-pow` | `200 ms` | `reconcile_power_state(false)` | Детект смены источника (`ac`/`type_c`/`bat`) и согласование профиля |
+| `uccd-worker-pow` | Event-driven (udev/netlink + fallback, `M15.9`) | `reconcile_power_state(false)` | Детект смены источника (`ac`/`type_c`/`bat`) и согласование профиля |
 | `uccd-worker-cpu` | `10 s` | `validate_and_reapply_cpu_once()` | Контроль дрейфа governor/EPP/частот (`MAX_REAPPLY_ATTEMPTS = 3`) |
-| `uccd-worker-lightbar` | `20 ms` (50 Гц) | `tick_lightbar_animation()` | Кадровая генерация анимаций передней полосы (`LIGHTBAR_FRAME_INTERVAL`) |
+| `uccd-worker-lightbar` | `20 ms` (50 Гц, когда активна анимация) | `tick_lightbar_animation()` | Кадровая генерация анимаций передней полосы (`LIGHTBAR_FRAME_INTERVAL`) |
+| `uccd-worker-wmi` / `uccd-worker-wmi-action` | Event-driven (`/dev/uwcc` WMI) | `poll_wmi_event()` | Приём аппаратных WMI-событий (`0x00B0` и др.) и безопасный диспатч действий |
 
 ### 3.2. D-Bus Offload Lanes (`crates/ucc-dbus/src/interface.rs`)
 

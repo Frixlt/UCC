@@ -124,8 +124,29 @@ stdenv.mkDerivation {
   '';
 
   postBuild = ''
-    (cd "$rustSourceRoot" &&
-      cargo build --workspace --exclude xtask --bins --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-target")
+    (
+      cd "$rustSourceRoot"
+      sep=$(printf '\037')
+      encoded_rustflags=""
+      if [ -n "''${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+        encoded_rustflags="$CARGO_ENCODED_RUSTFLAGS"
+      elif [ -n "''${RUSTFLAGS:-}" ]; then
+        set -f; set -- $RUSTFLAGS; set +f
+        if [ "$#" -gt 0 ]; then
+          old_ifs="$IFS"; IFS="$sep"; encoded_rustflags="$*"; IFS="$old_ifs"
+        fi
+      fi
+      remap_src="--remap-path-prefix=$rustSourceRoot=."
+      remap_cargo="--remap-path-prefix=''${CARGO_HOME:-$NIX_BUILD_TOP/.cargo}=/cargo"
+      if [ -n "$encoded_rustflags" ]; then
+        encoded_rustflags="''${encoded_rustflags}''${sep}''${remap_src}''${sep}''${remap_cargo}"
+      else
+        encoded_rustflags="''${remap_src}''${sep}''${remap_cargo}"
+      fi
+      unset RUSTFLAGS
+      CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" \
+        cargo build --workspace --exclude xtask --bins --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-target"
+    )
   '';
 
   postInstall = ''

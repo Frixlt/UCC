@@ -138,8 +138,8 @@ sensors | grep -A 8 uwcc
 ### 4.4. Правила `udev` и `modprobe`
 
 - `kernel/uwcc-rs/udev/99-uwcc.rules`:
-  - `/dev/uwcc` (`ACTION=="add|change", KERNEL=="uwcc", SUBSYSTEM=="misc", MODE="0660", GROUP="root", TAG+="systemd"`);
-  - `hidraw`-устройства подсветки ITE (`ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", MODE="0660", GROUP="root"`):
+  - `/dev/uwcc` (`ACTION=="add|change", KERNEL=="uwcc", SUBSYSTEM=="misc", OWNER="root", GROUP="root", MODE="0600", TAG+="systemd"`);
+  - `hidraw`-устройства подсветки ITE (`ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", OWNER="root", GROUP="root", MODE="0600"`):
     - `048d:600b` — per-key RGB-клавиатура ITE 8291r3 (`048D:600B`);
     - `048d:ce00` — RGB-клавиатура ITE 8291r3 / 4-зонная (`048D:CE00`);
     - `048d:7001` — передняя полоса Lightbar 4-zone + Zone 3 логотип (`048D:7001`);
@@ -179,14 +179,14 @@ sudo systemctl start uccd.service
 | # | Проверка | Критерий приёмки |
 |---|---|---|
 | 1 | Сборка DKMS и загрузка модуля | `dkms status` показывает `uwcc-rs/1.1.3, installed`; `dmesg` содержит строку инициализации `project_id=0x1a` без `BUG`/`WARNING` |
-| 2 | Устройство `/dev/uwcc` и `UWCC_IOC_GET_INFO` | Права `0660 root:root`; `api_version == 1`, `project_id == 0x1A`, выставлены флаги `HAS_EC` и `HAS_HWMON` |
+| 2 | Устройство `/dev/uwcc` и `UWCC_IOC_GET_INFO` | Права `0600 root:root`; `api_version == 1`, `project_id == 0x1A`, выставлены флаги `HAS_EC` и `HAS_HWMON` |
 | 3 | Валидация границ и прав | Непривилегированный `EC_WRITE`/`PWUP`/`GPU_POWER`/`MUX_SET` возвращает `EPERM`; запись в `0x043E`/`0x044F`/`0x0464` возвращает `EACCES`; `SMRW` с `len=0`/`len=65` и `PWUP(1, 0)` возвращают `EINVAL` |
 | 4 | Нативный `hwmon` (`sensors` / `btop`) | Присутствуют `fan1_input`, `fan2_input` (реальные RPM), `pwm1`, `pwm2`, `temp1_input`, `temp2_input` |
 | 5 | Сохранение `D3cold` NVIDIA RTX | При простое `/sys/bus/pci/devices/<rtx_bdf>/power/runtime_status` остаётся `suspended` во время многократного опроса `sensors` и `hwmon` |
 | 6 | Таблица `SMRW`, `PL1`/`PL2`/`PL4`, CPU `TCC` | `UWCC_IOC_SMRW` возвращает ненулевые заводские лимиты; запись `PL1`/`PL2`/`PL4` и `TCC` подтверждается чтением EC |
 | 7 | `RamFan 1.5` и аварийный возврат авто-режима | 16-точечные кривые (`0xF00–0xF5C`, `CUME`/`UFME`) и `Fan Boost` применяются; останов `uccd` и `ucc-hardware --fan-auto` возвращают firmware auto |
 | 8 | Внешняя СЖО `LCT22002` и `PWUP` | `UWCC_IOC_PWUP` переключает уровень мощности СЖО (`1..=7`); `PumpVoltage::V12` (`1`) остаётся заблокированным |
-| 9 | Прямой `hidraw` подсветки (`048D:600B`, `048D:CE00`, `048D:7001`, `048D:7000`) | Права `0660 root:root` из `99-uwcc.rules`; клавиатура сохраняет калибровку (`LCtrl=0`, `LShift=21`, `Enter=56`); работают Lightbar, логотип крышки с координацией EC-шины `0x0748` и 5 анимаций без `ite_8291*` |
+| 9 | Прямой `hidraw` подсветки (`048D:600B`, `048D:CE00`, `048D:7001`, `048D:7000`) | Права `0600 root:root` из `99-uwcc.rules`; клавиатура сохраняет калибровку (`LCtrl=0`, `LShift=21`, `Enter=56`); работают Lightbar, логотип крышки с координацией EC-шины `0x0748` и 5 анимаций без `ite_8291*` |
 | 10 | Зарядка, EC-переключатели и USB-камера | Применяются пороги/режимы заряда, Fn Lock, Win Lock, USB sleep charging и отключение комбинированной USB RGB+IR веб-камеры |
 | 11 | WMI-события (`read()`/`poll()`), крышка и sleep/resume | Нажатия Fn-клавиш доставляются в `/dev/uwcc` с монотонными метками; переходы suspend/resume не ломают EC/hwmon/BLE |
 | 12 | Чистый откат (`M14.8`) | Процедура из раздела 5 восстанавливает `tuxedo-drivers-dkms` + `TuxedoIoBackend` без остаточных конфликтов модулей |

@@ -159,6 +159,7 @@ Workflow definition: [`.github/workflows/windows-check.yml`](../../.github/workf
 
 | CI Job | Runner | Trigger | Scope & Commands |
 |---|---|---|---|
+| `changes` | `ubuntu-24.04` | `pull_request` only | Runs `scripts/check_pkgbuild_sha_only.py` (`pkgbuild_sha_only`) to skip Windows jobs on `PKGBUILD` `_release_sha256`-only PRs |
 | `linux-contract-tests` | `ubuntu-24.04` | `workflow_dispatch` only | `--locked` contract tests for `ucc-dbus`, `ucc-hardware`, `ucc-lighting`, `ucc-config`, `uccd` |
 | `windows-gnu-cross-check` | `ubuntu-24.04` | `push`, `pull_request`, `workflow_dispatch` | `cargo check` for `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, plus `tools/Cargo.toml` crates `ucc-e6-registry` and `ucc-stand-ui` (`x86_64-pc-windows-gnu`, `--locked`) |
 | `windows-msvc-check` | `windows-2022` | `push`, `pull_request`, `workflow_dispatch` | `cargo clippy ... --all-targets -- -D warnings`, `cargo test ... --no-fail-fast`, and binary smoke tests for `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, and `ucc-stand-ui` |

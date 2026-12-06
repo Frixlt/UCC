@@ -16,7 +16,7 @@ Hybrid Linux laptop control center (`v1.1.3` / `phase3/v1.2.0`): 12 Rust crates 
 | Oneshot helpers | `crates/uccd/src/bin/{ucc-hardware,ucc-sleep,ucc-import-check}.rs` |
 | CLI / Tray / Session Agent | `crates/ucc-cli/src/`, `crates/ucc-desktop/src/`, `crates/ucc-session-agent/src/` |
 | Linux kernel driver (`uwcc-rs`, `INOU0000`) | `kernel/uwcc-rs/src/{uwcc_rs.rs,validation.rs,validation_gen.rs,ring_buffer.rs,acpi_shim.c,acpi_shim.h}`, `kernel/uwcc-rs/{Kbuild,Makefile,dkms.conf}` |
-| Simulation Stand & E6 Registry (`tools/Cargo.toml`) | `tools/{ucc-e6-registry,ucc-safety-contract,ucc-sim-runtime,ucc-sim-verify,ucc-cleanroom-sim,ucc-stand-ui,ucc-spec-gen,driver-in-vm}/` |
+| Simulation Stand & E6 Registry (`tools/Cargo.toml`) | `tools/{ucc-e6-registry,ucc-safety-contract,ucc-sim-cal,ucc-sim-periph,ucc-sim-runtime,ucc-sim-verify,ucc-cleanroom-sim,ucc-stand-ui,ucc-spec-gen,driver-in-vm}/` |
 | Transitional C++20 Qt6 GUI & D-Bus client | `ucc-gui/src/`, `libucc-dbus/` |
 | Packaging / versions / CI / xtask | `crates/xtask/src/{main,maintenance}.rs`, `PKGBUILD`, `CMakeLists.txt`, `debian/`, `ucc.spec`, `package.nix`, `.github/workflows/` |
 | `hardening/v1.0-ga` audit logs | `docs/hardening/v1.0-agent{1,2,3,4}.md` |

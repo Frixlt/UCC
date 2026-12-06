@@ -47,7 +47,7 @@ ucc-cli [GLOBAL_FLAGS] <COMMAND> [ARGS...]
   - операции записи: `WRITE_RPC_TIMEOUT = 45 с` (`with_write_rpc_timeout`, с запасом на интерактивную авторизацию Polkit);
   - ограничение параллельных чтений одного клиента: `MAX_CONCURRENT_READ_RPCS = 6` (строго ниже лимита демона `MAX_PER_SENDER_READ_AUTH = 8`).
   - при превышении таймаута RPC возвращается ошибка `RPC call deadline exceeded` (код выхода `1`).
-- Команды `completions`, `man` и `version` выполняются локально и не требуют запущенного `uccd`.
+- Команды `completions`, `man`, `version`, `export` и `import` выполняются локально и не требуют запущенного `uccd`.
 
 ---
 
@@ -108,7 +108,7 @@ ucc-cli monitor -n 5 --json
 |---|---|---|---|---|
 | `list` | `ls` | — | `GetDefaultProfilesJSON`, `GetCustomProfilesJSON`, `GetProfilesJSON`, `GetActiveProfileJSON` | Список всех профилей с тегами привязок `[AC, BAT, ...]` и активным профилем. |
 | `get` | `show`, `active` | `[ID]` | `GetActiveProfileJSON` / списки профилей | Детали активного профиля (если `ID` опущен) или профиля с указанным `ID`. |
-| `set` | `activate` | `<ID>` | `SetActiveProfile` | Активация профиля по `ID`. |
+| `set` | `activate` | `<ID> [--for <DURATION>]` | `SetActiveProfile` / `SetTempProfile` | Активация профиля по `ID`; с `--for` (например, `30s`, `15m`, `2h`) активирует временный профиль с автоматическим возвратом. |
 | `defaults` | `default` | — | `GetDefaultProfilesJSON` | Список встроенных профилей. |
 | `customs` | `custom` | — | `GetCustomProfilesJSON` | Список пользовательских профилей. |
 | `apply` | — | `<JSON>` | `ApplyProfile` | Применение профиля напрямую из JSON-строки (JSON валидируется локально до обращения к D-Bus). |
@@ -121,6 +121,7 @@ ucc-cli monitor -n 5 --json
 ucc-cli profile list --json
 ucc-cli prof get
 ucc-cli profile set __balanced__
+ucc-cli profile set __performance__ --for 15m
 ucc-cli profile delete custom-gaming
 ```
 

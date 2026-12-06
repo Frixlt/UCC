@@ -980,9 +980,10 @@ static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_g
 		ret = -ESTALE;
 	} else if (!uwcc_deadman.armed || uwcc_deadman.owner_generation == 0ULL) {
 		ret = -EPIPE;
-	} else if (uwcc_deadman.owner_ctx != owner_ctx ||
-		   uwcc_deadman.owner_generation != expected_gen) {
+	} else if (uwcc_deadman.owner_ctx != owner_ctx) {
 		ret = -EBUSY;
+	} else if (uwcc_deadman.owner_generation != expected_gen) {
+		ret = -ESTALE;
 	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
 		uwcc_deadman.owner_ctx = NULL;
 		uwcc_deadman.owner_tgid = 0;

@@ -68,16 +68,15 @@ The deprecated Plasma C++/QML applet (`ucc-tray`) is excluded from packaged buil
 
 ## GUI Sections
 
-`ucc-gui` exposes 11 functional tabs plus an inline driver-health warning banner on `Overview`:
+`ucc-gui` exposes 10 top-level sections plus an inline driver-health warning banner on `Overview`:
 
-| GUI Tab / State | Scope |
+| GUI Section / State | Scope |
 | --- | --- |
 | Overview | CPU/GPU telemetry, active profile, water-cooler quick controls, driver status |
 | Profiles | CPU cores/frequencies, power limits, TCC/Dynamic Boost, charging, display refresh, keyboard, state assignments |
 | Cooler Settings | CPU/GPU fan curves, copy/save presets, `sameSpeed` shared fan duty |
 | Watercool Settings | Bluetooth LCT connection, fan/pump manual overrides, LED, temperature curves |
-| Keyboard & Hardware | Per-key RGB editor, brightness, hardware toggles (webcam, Fn Lock, display) |
-| Lightbar | Per-power-mode color/brightness, 5 notification animations, Silent, Welcome, Test |
+| Lighting | Consolidated Keyboard (per-key RGB, brightness), Lightbar (per-power-mode color/brightness, 5 animations, Silent/Welcome/Test), and Logo subtabs |
 | Power & Devices | Independent AC / Type-C / Battery CPU & device policies (governor, EPP, turbo, ASPM, PCI/USB PM, Wi-Fi) |
 | Battery & Processes | Battery discharge watts, current user's NVIDIA processes, startup & KDE refresh preferences |
 | Monitor | Time-series history (temperature, power, clocks, fans, voltage) with zoom and markers |
@@ -162,7 +161,7 @@ UCC_SOURCE_DIR="$PWD" makepkg -si
 
 ### Debian / Ubuntu (DEB)
 
-Packaging metadata resides in `debian/` (requires `rustc >= 1.89`, `cargo`, `cmake >= 3.20`, `g++ >= 9`, `pkgconf`, `qt6-base-dev`, `qt6-charts-dev`, `qt6-tools-dev`, `nlohmann-json3-dev`, `libsystemd-dev`, `libxrandr-dev`, `libudev-dev`):
+Packaging metadata resides in `debian/` (requires `debhelper >= 13`, `rustc >= 1.89`, `cargo`, `cmake >= 3.20`, `ninja-build`, `g++ >= 10`, `pkgconf`, `qt6-base-dev`, `qt6-charts-dev`, `libxcb1-dev`):
 
 ```bash
 make deb
@@ -189,7 +188,7 @@ nix flake check
 
 ### Building from Source
 
-Prerequisites: Rust toolchain `>= 1.89` (CI pinned to `1.99.1` via [`rust-toolchain.toml`](rust-toolchain.toml)), CMake `>= 3.20`, Ninja, C++20 compiler, `qt6-base`, `qt6-charts`, `nlohmann-json`, `systemd` / `dbus` / `polkit` headers.
+Prerequisites: Rust toolchain `>= 1.89` (CI pinned to `1.99.1` via [`rust-toolchain.toml`](rust-toolchain.toml)), CMake `>= 3.20`, Ninja, C++20 compiler, `qt6-base`, `qt6-charts`, `libxcb`, `systemd` / `dbus` / `polkit` runtime packages.
 
 ```bash
 git clone https://github.com/Frixlt/UCC.git
@@ -281,7 +280,7 @@ Inspect `ucc-gui` against an isolated fixture without touching `/etc/ucc` or liv
 
 ## Verification & Testing
 
-The repository ships **1,388 Rust workspace tests** across 12 crates plus **21** host-testable `no_std` unit tests in `kernel/uwcc-rs/src/` (**1,409 Rust tests** total), and **28 CTest targets** (3 C++ unit tests, 6 Python contract suites, 4 GNOME Shell tests, 12 Qt6 GUI tests including 5 `test_gui_audit_*` shards, `libucc_dbus_async`, `test_rust_uccd_interop`, and `test_gui_ldd_invariants` verifying zero `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth`, or `libucc-dbus.so` links per `M12.7` / `ADR-01`). CI enforces real MSRV `1.89` alongside the pinned `1.99.1` toolchain (`rust-toolchain.toml`), 40-char SHA-pinned GitHub Actions, `cargo-audit`, `cargo-deny` ([`deny.toml`](deny.toml)), strict SPDX enforcement (`510/510`), reproducible `make dist` + CycloneDX SBOM, and Windows L1/L2 checks (`windows-check.yml`). Detailed `hardening/v1.0-ga` audit logs are recorded in [`docs/hardening/`](docs/hardening/).
+The repository ships **1,403 Rust workspace tests** across 12 crates plus **21** host-testable `no_std` unit tests in `kernel/uwcc-rs/src/` (**1,424 Rust tests** total), and **28 CTest targets** (3 C++ unit tests, 6 Python contract suites, 4 GNOME Shell tests, 12 Qt6 GUI tests including 5 `test_gui_audit_*` shards, `libucc_dbus_async`, `test_rust_uccd_interop`, and `test_gui_ldd_invariants` verifying zero `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth`, or `libucc-dbus.so` links per `M12.7` / `ADR-01`). CI enforces real MSRV `1.89` alongside the pinned `1.99.1` toolchain (`rust-toolchain.toml`), 40-char SHA-pinned GitHub Actions, `cargo-audit`, `cargo-deny` ([`deny.toml`](deny.toml)), strict SPDX enforcement (`510/510`), reproducible `make dist` + CycloneDX SBOM, and Windows L1/L2 checks (`windows-check.yml`). Detailed `hardening/v1.0-ga` audit logs are recorded in [`docs/hardening/`](docs/hardening/).
 
 ```bash
 export CARGO_TARGET_DIR=/tmp/ucc-cargo-target
@@ -307,7 +306,7 @@ Full CTest (`normal` `-DUCC_READ_ONLY_PREVIEW=OFF` and `preview` `-DUCC_READ_ONL
 - **Privilege separation**: Only `uccd` (and root helper hooks `ucc-hardware`, `ucc-sleep`) executes privileged hardware operations. `ucc-gui`, `ucc-cli`, `ucc-desktop-tray`, and `ucc-session-agent` run unprivileged.
 - **Polkit authorization**: D-Bus and IPC access is uniformly gated by `com.uniwill.uccd.read`, `com.uniwill.uccd.control`, and `com.uniwill.uccd.manage-hardware` (with legacy `de.uniwill.uccd.*` fallback), backed by fail-closed `PolkitCancelGuard` and isolated per-UID / per-sender read quotas. Active local sessions are authorized for standard control.
 - **Process termination boundary**: `ucc-desktop-tray` / `ucc-gui` terminate only the current unprivileged user's NVIDIA client processes via `pidfd` after confirmation. No privileged process-kill D-Bus API exists in `uccd`.
-- **Supply-chain & udev hardening**: [`deny.toml`](deny.toml) enforces license, crate-source, and RustSec advisory checks across Linux and Windows CI targets (`cargo-deny`), and [`kernel/uwcc-rs/udev/99-uwcc.rules`](kernel/uwcc-rs/udev/99-uwcc.rules) restricts the ITE HID lighting device (`048d:ce00`) to `MODE="0660", GROUP="root"`.
+- **Supply-chain & udev hardening**: [`deny.toml`](deny.toml) enforces license, crate-source, and RustSec advisory checks across Linux and Windows CI targets (`cargo-deny`), and [`kernel/uwcc-rs/udev/99-uwcc.rules`](kernel/uwcc-rs/udev/99-uwcc.rules) restricts `/dev/uwcc` and the ITE HID lighting devices (`048d:600b`, `048d:ce00` interface `01`, `048d:7001`, `048d:7000`) to `OWNER="root", GROUP="root", MODE="0600"`.
 - **Systemd sandboxing**: `uccd.service` enforces `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=true`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK`, and `CapabilityBoundingSet=CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN`.
 
 ### Hardware & Behavioral Invariants
@@ -333,7 +332,7 @@ Full CTest (`normal` `-DUCC_READ_ONLY_PREVIEW=OFF` and `preview` `-DUCC_READ_ONL
 | [`docs/DBUS_API.md`](docs/DBUS_API.md) | Complete reference for `com.uniwill.uccd` / `de.uniwill.uccd` (135 methods including `HasTemporaryFanCurves`, 7 signals, Polkit actions) |
 | [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) | `ucc-cli` subcommands, flags, JSON output schemas, exit codes |
 | [`docs/BUILDING.md`](docs/BUILDING.md) | Build dependencies, CMake/Cargo flags, packaging (Arch/DEB/RPM/Nix), preview mode |
-| [`docs/TESTING.md`](docs/TESTING.md) | Workspace tests (1,388+21 Rust / 28 CTest), `ucc-gui` `ldd` invariants, D-Bus interop, GUI audit fixtures |
+| [`docs/TESTING.md`](docs/TESTING.md) | Workspace tests (1,403+21 Rust / 28 CTest), `ucc-gui` `ldd` invariants, D-Bus interop, GUI audit fixtures |
 | [`docs/MIGRATION_AND_RECOVERY.md`](docs/MIGRATION_AND_RECOVERY.md) | Offline config migration, backup/rollback procedures, kernel driver recovery |
 | [`docs/COMPARISON.md`](docs/COMPARISON.md) | Feature and architectural comparison against `0.3.0`, upstream UCC Revorked (`eb98bfa`), and 6 tools |
 | [`docs/releases/1.1.3.md`](docs/releases/1.1.3.md) | `v1.1.3` Release Notes ([RU](docs/releases/1.1.3.ru.md)) |

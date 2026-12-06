@@ -596,12 +596,13 @@ BLOCKED
             self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
 
             # 11. Real Git fixture: HEAD ancestor passes, nonexistent commit fails
-            subprocess.run(["git", "init", "-q"], cwd=tmp_root, check=True)
-            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_root, check=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_root, check=True)
-            subprocess.run(["git", "add", "evidence/ci_report.log"], cwd=tmp_root, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_root, check=True)
-            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_root, text=True).strip()
+            clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            subprocess.run(["git", "init", "-q"], cwd=tmp_root, env=clean_git_env, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_root, env=clean_git_env, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_root, env=clean_git_env, check=True)
+            subprocess.run(["git", "add", "evidence/ci_report.log"], cwd=tmp_root, env=clean_git_env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_root, env=clean_git_env, check=True)
+            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_root, env=clean_git_env, text=True).strip()
             for req in data["requirement"]:
                 req_id = req["id"]
                 rec = make_signed_record(req_id, "evidence/ci_report.log", art_bytes, override_rev=head_sha)
@@ -638,12 +639,13 @@ BLOCKED
         )
 
     def _init_git_fixture(self, root: Path, files: dict[str, bytes]) -> None:
-        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", "init", "-q", str(root)], env=clean_git_env, check=True)
         for rel, content in files.items():
             dst = root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(content)
-        subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "."], env=clean_git_env, check=True)
 
     def test_leak_guard_live_repo_passes(self) -> None:
         errors = list(self._live_leak_guard_errors)

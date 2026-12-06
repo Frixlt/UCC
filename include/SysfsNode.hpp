@@ -206,7 +206,7 @@ private:
     std::string line;
     std::getline( file, line );
 
-    if ( file.fail() or line.empty() )
+    if ( file.fail() )
       return std::nullopt;
 
     std::vector< int32_t > result;
@@ -292,7 +292,7 @@ private:
     std::string line;
     std::getline( file, line );
 
-    if ( file.fail() or line.empty() )
+    if ( file.fail() )
       return std::nullopt;
 
     std::vector< std::string > result;

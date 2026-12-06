@@ -41,7 +41,7 @@
 - **Ключевые улучшения безопасности и упаковки**:
   - **`deny.toml`**: конфигурация `cargo-deny` v2 покрывает 4 целевых платформы (`x86_64`/`aarch64` Linux GNU и `x86_64` Windows MSVC/GNU), строгий SPDX-белый список (совместимый с `GPL-3.0-or-later`), запрет `yanked`-крейтов и явные обоснованные исключения для информационных уведомлений `zbus 5.x` (`RUSTSEC-2026-0370/0371/0372`) до миграции на `zbus 6`.
   - **`O_NOFOLLOW` и dirfd-pinned I/O**: чтение/запись конфигов в `ucc-config` (`#![forbid(unsafe_code)]`), `PidLock` / `sleep_state` в `uccd`, single-instance lock в `ucc-session-agent`, staging развёртывания в `xtask` (`O_NOFOLLOW | O_NONBLOCK` против симлинков и FIFO DoS) и ограниченные по размеру чтения sysfs/hidraw в `ucc-hardware` / `ucc-lighting`.
-  - **udev для `048d:ce00` и HID-подсветки**: [`kernel/uwcc-rs/udev/99-uwcc.rules`](kernel/uwcc-rs/udev/99-uwcc.rules) ограничивает доступ к `/dev/uwcc` и всем четырём ITE USB HID-контроллерам (`048d:600b`, `048d:ce00`, `048d:7001`, `048d:7000`) правами `MODE="0660", GROUP="root"`.
+  - **udev для `048d:ce00` и HID-подсветки**: [`kernel/uwcc-rs/udev/99-uwcc.rules`](kernel/uwcc-rs/udev/99-uwcc.rules) ограничивает доступ к `/dev/uwcc` и всем четырём ITE USB HID-контроллерам (`048d:600b`, `048d:ce00`, `048d:7001`, `048d:7000`) правами `OWNER="root", GROUP="root", MODE="0600"`.
   - **Надёжность CI и воспроизводимость**: закреплённый `rust-toolchain.toml` (`channel = "1.99.1"`, `profile = "minimal"`), реальная проверка `RUSTUP_TOOLCHAIN=1.89.0` (MSRV) в CI, пиннинг всех GitHub Actions по 40-символьному SHA, `strip = "symbols"` в `[profile.release]` и `--remap-path-prefix` в сборках пакетов.
 
 ---
@@ -86,16 +86,15 @@
 
 ## Разделы GUI
 
-Интерфейс `ucc-gui` содержит 11 рабочих вкладок и баннер предупреждения о состоянии драйвера на вкладке `Overview`:
+Интерфейс `ucc-gui` содержит 10 основных разделов и баннер предупреждения о состоянии драйвера на вкладке `Overview`:
 
-| Вкладка / состояние GUI | Содержимое |
+| Раздел / состояние GUI | Содержимое |
 | --- | --- |
 | Overview | Телеметрия CPU/GPU, активный профиль, быстрые контролы водянки, статус драйвера |
 | Profiles | Ядра и частоты CPU, лимиты мощности, TCC/Dynamic Boost, зарядка, частота экрана, клавиатура, привязка профилей |
 | Cooler Settings | Температурные кривые CPU/GPU, копирование/сохранение пресетов, совместная скорость `sameSpeed` |
 | Watercool Settings | Подключение Bluetooth LCT, ручное управление вентилятором и помпой, LED, кривые |
-| Keyboard & Hardware | Поклавишный RGB-редактор, яркость, аппаратные переключатели (веб-камера, Fn Lock, экран) |
-| Lightbar | Цвет и яркость по режимам питания, 5 анимаций уведомлений, Silent, Welcome, Test |
+| Lighting | Объединённый раздел подсветки: подвкладки Keyboard (поклавишный RGB, яркость), Lightbar (цвет/яркость по режимам, 5 анимаций, Silent/Welcome/Test) и Logo |
 | Power & Devices | Раздельные политики CPU и устройств для AC / Type-C / Battery (governor, EPP, turbo, ASPM, PCI/USB PM, Wi-Fi) |
 | Battery & Processes | Расход батареи (Вт), пользовательские процессы NVIDIA, параметры запуска и частоты KDE |
 | Monitor | Графики истории (температура, мощность, частоты, обороты, напряжение), масштаб и маркеры |
@@ -180,7 +179,7 @@ UCC_SOURCE_DIR="$PWD" makepkg -si
 
 ### Debian / Ubuntu (DEB)
 
-Метаданные пакета находятся в `debian/` (требуются `rustc >= 1.89`, `cargo`, `cmake >= 3.20`, `g++ >= 9`, `pkgconf`, `qt6-base-dev`, `qt6-charts-dev`, `qt6-tools-dev`, `nlohmann-json3-dev`, `libsystemd-dev`, `libxrandr-dev`, `libudev-dev`; runtime-зависимость обновлена до `polkitd`):
+Метаданные пакета находятся в `debian/` (требуются `debhelper >= 13`, `rustc >= 1.89`, `cargo`, `cmake >= 3.20`, `ninja-build`, `g++ >= 10`, `pkgconf`, `qt6-base-dev`, `qt6-charts-dev`, `libxcb1-dev`; runtime-зависимость обновлена до `polkitd`):
 
 ```bash
 make deb
@@ -207,7 +206,7 @@ nix flake check
 
 ### Сборка из исходного кода
 
-Зависимости: Rust toolchain `>= 1.89` (в CI и [`rust-toolchain.toml`](rust-toolchain.toml) закреплена версия `1.99.1`, `profile = "minimal"`), CMake `>= 3.20`, Ninja, компилятор C++20, `qt6-base`, `qt6-charts`, `nlohmann-json`, заголовочные файлы `systemd` / `dbus` / `polkit`.
+Зависимости: Rust toolchain `>= 1.89` (в CI и [`rust-toolchain.toml`](rust-toolchain.toml) закреплена версия `1.99.1`, `profile = "minimal"`), CMake `>= 3.20`, Ninja, компилятор C++20, `qt6-base`, `qt6-charts`, `libxcb`, системные пакеты `systemd` / `dbus` / `polkit`.
 
 ```bash
 git clone https://github.com/Frixlt/UCC.git
@@ -299,7 +298,7 @@ ucc-session-agent               # Запуск сессионного агент
 
 ## Проверка и тестирование
 
-Репозиторий включает расширенный набор Rust-тестов по **12 крейтам workspace** (**1 388** workspace-тестов + **21** host-тест `no_std` в `kernel/uwcc-rs/src/`, итого **1 409** тестов Rust), а также **28 целей CTest** (3 C++ unit-теста, 6 Python-тестов, 4 теста GNOME Shell, 12 Qt6 GUI-тестов включая 5 шардов `test_gui_audit_*`, `libucc_dbus_async`, `test_rust_uccd_interop` и `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`).
+Репозиторий включает расширенный набор Rust-тестов по **12 крейтам workspace** (**1 403** workspace-теста + **21** host-тест `no_std` в `kernel/uwcc-rs/src/`, итого **1 424** теста Rust), а также **28 целей CTest** (3 C++ unit-теста, 6 Python-тестов, 4 теста GNOME Shell, 12 Qt6 GUI-тестов включая 5 шардов `test_gui_audit_*`, `libucc_dbus_async`, `test_rust_uccd_interop` и `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`).
 
 В CI (на закреплённом toolchain `1.99.1` с отдельной проверкой реального MSRV `1.89.0`) также выполняются `cargo-audit`, `cargo deny --locked check` по [`deny.toml`](deny.toml), строгий контроль SPDX (`510/510`), воспроизводимый `make dist` + CycloneDX SBOM и проверки Windows L1/L2 (`windows-check.yml`).
 
@@ -326,7 +325,7 @@ dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 ### Разделение привилегий, udev и изоляция systemd
 
 - **Граница прав**: привилегированные операции с оборудованием выполняются только в `uccd` (и служебных root-утилитах `ucc-hardware`, `ucc-sleep`). `ucc-gui`, `ucc-cli`, `ucc-desktop-tray` и `ucc-session-agent` работают от имени обычного пользователя.
-- **Правила udev (`kernel/uwcc-rs/udev/99-uwcc.rules`)**: `/dev/uwcc` и USB HID-устройства подсветки (`048d:600b`, `048d:ce00`, `048d:7001`, `048d:7000`) ограничены правами `MODE="0660", GROUP="root"`.
+- **Правила udev (`kernel/uwcc-rs/udev/99-uwcc.rules`)**: `/dev/uwcc` и USB HID-устройства подсветки (`048d:600b`, `048d:ce00`, `048d:7001`, `048d:7000`) ограничены правами `OWNER="root", GROUP="root", MODE="0600"`.
 - **Авторизация Polkit**: вызовы D-Bus контролируются действиями `com.uniwill.uccd.read`, `com.uniwill.uccd.control` и `com.uniwill.uccd.manage-hardware` (с резервной проверкой `de.uniwill.uccd.*`), с единой классификацией между D-Bus и Named Pipe IPC и раздельными квотами чтения per-UID / per-sender. Активным локальным сессиям разрешено штатное управление.
 - **Завершение процессов**: `ucc-desktop-tray` и `ucc-gui` завершают только NVIDIA-процессы текущего пользователя через `pidfd` после подтверждения (с повторной проверкой `start_time` и дескрипторов NVIDIA после `pidfd_open`). Привилегированный D-Bus API для завершения процессов в `uccd` отсутствует.
 - **Ограничения `uccd.service` и `uccd-sleep.service`**: включены `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=true`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK` (`AF_UNIX` в `uccd-sleep.service`) и `CapabilityBoundingSet=CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN` (синхронизировано с `nix/nixos-module.nix`).

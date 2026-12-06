@@ -973,6 +973,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
         {
             return false;
         }
