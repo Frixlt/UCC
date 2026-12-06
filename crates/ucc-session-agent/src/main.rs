@@ -84,7 +84,6 @@ fn use_session_bus_for_lid(flag: Option<&str>) -> bool {
     flag.and_then(parse_env_bool_value).unwrap_or(false)
 }
 
-#[cfg(unix)]
 fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::fd::OwnedFd> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -179,7 +178,6 @@ fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::
     Ok(dir_fd)
 }
 
-#[cfg(unix)]
 fn open_lock_file_at(dir_fd: &std::os::fd::OwnedFd) -> io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     const LOCK_NAME: &[u8] = b"ucc-session-agent.lock\0";
@@ -208,42 +206,27 @@ fn acquire_single_instance_lock_in(
     xdg_runtime_dir: Option<&Path>,
     fallback_root: &Path,
 ) -> io::Result<Option<std::fs::File>> {
-    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
     let euid = unsafe { nix::libc::geteuid() };
-    #[cfg(not(unix))]
-    let euid = 0u32;
 
     let (lock_path, file) = match xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
         Some(dir) => {
             let path = dir.join("ucc-session-agent.lock");
             let mut opts = OpenOptions::new();
-            opts.create(true).write(true).truncate(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600)
-                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-            }
+            opts.create(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
             let f = opts.open(&path)?;
             (path, f)
         }
         None => {
             let private_dir = fallback_root.join(format!("ucc-session-agent-{euid}"));
             let path = private_dir.join("ucc-session-agent.lock");
-            #[cfg(unix)]
-            let f = {
-                let dir_fd = open_verified_private_lock_dir(&private_dir, euid)?;
-                open_lock_file_at(&dir_fd)?
-            };
-            #[cfg(not(unix))]
-            let f = {
-                std::fs::create_dir_all(&private_dir)?;
-                OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(&path)?
-            };
+            let dir_fd = open_verified_private_lock_dir(&private_dir, euid)?;
+            let f = open_lock_file_at(&dir_fd)?;
             (path, f)
         }
     };
@@ -254,22 +237,18 @@ fn acquire_single_instance_lock_in(
             format!("lock path {} is not a regular file", lock_path.display()),
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.uid() != euid {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "lock file {} is owned by uid {}, expected {}",
-                    lock_path.display(),
-                    meta.uid(),
-                    euid
-                ),
-            ));
-        }
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    if meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "lock file {} is owned by uid {}, expected {}",
+                lock_path.display(),
+                meta.uid(),
+                euid
+            ),
+        ));
     }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     let rc = unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
     if rc == 0 {
         Ok(Some(file))

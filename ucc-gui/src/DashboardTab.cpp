@@ -269,7 +269,7 @@ void DashboardTab::setupUI()
   };
   auto *profile=FluentTheme::createCard();auto *profileLayout=new QHBoxLayout(profile);profileLayout->setContentsMargins(24,18,24,18);
   auto *profileText=new QVBoxLayout;profileText->setSpacing(6);profileText->addWidget(muted("Active profile"));
-  m_activeProfileLabel=new QLabel(m_profileManager->activeProfileName());m_activeProfileLabel->setObjectName("sectionTitle");
+  m_activeProfileLabel=new QLabel(m_profileManager ? m_profileManager->activeProfileName() : QStringLiteral("—"));m_activeProfileLabel->setObjectName("sectionTitle");
   profileText->addWidget(m_activeProfileLabel);profileText->addWidget(muted("Power, cooling and lighting"));profileLayout->addLayout(profileText,1);
   auto *manage=new QPushButton("Manage profiles");profileLayout->addWidget(manage);
   connect(manage,&QPushButton::clicked,this,[this]{if(auto *pages=window()->findChild<QTabWidget*>("pages")) pages->setCurrentIndex(1);});
@@ -426,65 +426,73 @@ void DashboardTab::setupUI()
   connect(waterControls,&QPushButton::clicked,this,[this]{if(auto *navigation=window()->findChild<QListWidget *>("navigation")) navigation->setCurrentRow(3);});
   m_waterCoolerCard = water;
   m_waterCoolerCard->setVisible(m_waterCoolerSupported);layout->addWidget(m_waterCoolerCard);
-  layout->addWidget(new HardwareTab(m_systemMonitor,body));
+  if (m_systemMonitor)
+    layout->addWidget(new HardwareTab(m_systemMonitor,body));
   layout->addStretch();
 }
 
 void DashboardTab::connectSignals()
 {
-  connect( m_systemMonitor, &SystemMonitor::cpuTempChanged,
-           this, &DashboardTab::onCpuTempChanged );
-  connect( m_systemMonitor, &SystemMonitor::cpuFrequencyChanged,
-           this, &DashboardTab::onCpuFrequencyChanged );
-  connect( m_systemMonitor, &SystemMonitor::cpuPowerChanged,
-           this, &DashboardTab::onCpuPowerChanged );
-  connect( m_systemMonitor, &SystemMonitor::gpuTempChanged,
-           this, &DashboardTab::onGpuTempChanged );
-  connect( m_systemMonitor, &SystemMonitor::gpuFrequencyChanged,
-           this, &DashboardTab::onGpuFrequencyChanged );
-  connect( m_systemMonitor, &SystemMonitor::gpuPowerChanged,
-           this, &DashboardTab::onGpuPowerChanged );
-  connect( m_systemMonitor, &SystemMonitor::iGpuFrequencyChanged,
-           this, &DashboardTab::onIGpuFrequencyChanged );
-  connect( m_systemMonitor, &SystemMonitor::iGpuPowerChanged,
-           this, &DashboardTab::onIGpuPowerChanged );
-  connect( m_systemMonitor, &SystemMonitor::iGpuTempChanged,
-           this, &DashboardTab::onIGpuTempChanged );
-  connect( m_systemMonitor, &SystemMonitor::fanSpeedChanged,
-           this, &DashboardTab::onFanSpeedChanged );
-  connect( m_systemMonitor, &SystemMonitor::gpuFanSpeedChanged,
-           this, &DashboardTab::onGpuFanSpeedChanged );
-  connect( m_systemMonitor, &SystemMonitor::cpuFanRpmChanged,
-           this, &DashboardTab::onCpuFanRpmChanged );
-  connect( m_systemMonitor, &SystemMonitor::gpuFanRpmChanged,
-           this, &DashboardTab::onGpuFanRpmChanged );
-  onCpuFanRpmChanged();
-  onGpuFanRpmChanged();
-  connect( m_systemMonitor, &SystemMonitor::dGpuComputeUtilChanged,
-           this, &DashboardTab::onDGpuComputeUtilChanged );
-  connect( m_systemMonitor, &SystemMonitor::dGpuMemoryUtilChanged,
-           this, &DashboardTab::onDGpuMemoryUtilChanged );
-  connect( m_systemMonitor, &SystemMonitor::dGpuPstateChanged,
-           this, &DashboardTab::onDGpuPstateChanged );
-  connect( m_systemMonitor, &SystemMonitor::dGpuGrClockOffsetChanged,
-           this, &DashboardTab::onDGpuClockOffsetsChanged );
-  connect( m_systemMonitor, &SystemMonitor::dGpuMemClockOffsetChanged,
-           this, &DashboardTab::onDGpuClockOffsetsChanged );
-  connect( m_systemMonitor, &SystemMonitor::cpuLimitsChanged,
-           this, &DashboardTab::onCpuLimitsChanged );
-  connect( m_systemMonitor, &SystemMonitor::dGpuLimitsChanged,
-           this, &DashboardTab::onDGpuLimitsChanged );
-  onCpuLimitsChanged();
-  onDGpuLimitsChanged();
+  if ( m_systemMonitor )
+  {
+    connect( m_systemMonitor, &SystemMonitor::cpuTempChanged,
+             this, &DashboardTab::onCpuTempChanged );
+    connect( m_systemMonitor, &SystemMonitor::cpuFrequencyChanged,
+             this, &DashboardTab::onCpuFrequencyChanged );
+    connect( m_systemMonitor, &SystemMonitor::cpuPowerChanged,
+             this, &DashboardTab::onCpuPowerChanged );
+    connect( m_systemMonitor, &SystemMonitor::gpuTempChanged,
+             this, &DashboardTab::onGpuTempChanged );
+    connect( m_systemMonitor, &SystemMonitor::gpuFrequencyChanged,
+             this, &DashboardTab::onGpuFrequencyChanged );
+    connect( m_systemMonitor, &SystemMonitor::gpuPowerChanged,
+             this, &DashboardTab::onGpuPowerChanged );
+    connect( m_systemMonitor, &SystemMonitor::iGpuFrequencyChanged,
+             this, &DashboardTab::onIGpuFrequencyChanged );
+    connect( m_systemMonitor, &SystemMonitor::iGpuPowerChanged,
+             this, &DashboardTab::onIGpuPowerChanged );
+    connect( m_systemMonitor, &SystemMonitor::iGpuTempChanged,
+             this, &DashboardTab::onIGpuTempChanged );
+    connect( m_systemMonitor, &SystemMonitor::fanSpeedChanged,
+             this, &DashboardTab::onFanSpeedChanged );
+    connect( m_systemMonitor, &SystemMonitor::gpuFanSpeedChanged,
+             this, &DashboardTab::onGpuFanSpeedChanged );
+    connect( m_systemMonitor, &SystemMonitor::cpuFanRpmChanged,
+             this, &DashboardTab::onCpuFanRpmChanged );
+    connect( m_systemMonitor, &SystemMonitor::gpuFanRpmChanged,
+             this, &DashboardTab::onGpuFanRpmChanged );
+    onCpuFanRpmChanged();
+    onGpuFanRpmChanged();
+    connect( m_systemMonitor, &SystemMonitor::dGpuComputeUtilChanged,
+             this, &DashboardTab::onDGpuComputeUtilChanged );
+    connect( m_systemMonitor, &SystemMonitor::dGpuMemoryUtilChanged,
+             this, &DashboardTab::onDGpuMemoryUtilChanged );
+    connect( m_systemMonitor, &SystemMonitor::dGpuPstateChanged,
+             this, &DashboardTab::onDGpuPstateChanged );
+    connect( m_systemMonitor, &SystemMonitor::dGpuGrClockOffsetChanged,
+             this, &DashboardTab::onDGpuClockOffsetsChanged );
+    connect( m_systemMonitor, &SystemMonitor::dGpuMemClockOffsetChanged,
+             this, &DashboardTab::onDGpuClockOffsetsChanged );
+    connect( m_systemMonitor, &SystemMonitor::cpuLimitsChanged,
+             this, &DashboardTab::onCpuLimitsChanged );
+    connect( m_systemMonitor, &SystemMonitor::dGpuLimitsChanged,
+             this, &DashboardTab::onDGpuLimitsChanged );
+    onCpuLimitsChanged();
+    onDGpuLimitsChanged();
+  }
 
   // Connect to profile manager for active profile changes and renames
-  auto updateActiveProfileLabel = [this]() {
-    m_activeProfileLabel->setText( m_profileManager->activeProfileName() );
-  };
-  connect( m_profileManager, &ProfileManager::activeProfileIndexChanged,
-           this, updateActiveProfileLabel );
-  connect( m_profileManager, &ProfileManager::allProfilesChanged,
-           this, updateActiveProfileLabel );
+  if ( m_profileManager )
+  {
+    auto updateActiveProfileLabel = [this]() {
+      if ( m_activeProfileLabel && m_profileManager )
+        m_activeProfileLabel->setText( m_profileManager->activeProfileName() );
+    };
+    connect( m_profileManager, &ProfileManager::activeProfileIndexChanged,
+             this, updateActiveProfileLabel );
+    connect( m_profileManager, &ProfileManager::allProfilesChanged,
+             this, updateActiveProfileLabel );
+  }
 
 
   // Water cooler enable switch -> emit signal for cross-tab sync and update status

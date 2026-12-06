@@ -707,7 +707,9 @@ impl LiveUccdBackend {
                         .to_string(),
                 );
             }
+        }
 
+        if !is_windows_wmi {
             let board_name: std::borrow::Cow<'_, str> = match self.cached_system_info.get() {
                 Some(c) => std::borrow::Cow::Borrowed(c.2.as_str()),
                 None => std::borrow::Cow::Owned(self.read_dmi_field("board_name")),

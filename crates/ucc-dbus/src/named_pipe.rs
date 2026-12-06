@@ -326,13 +326,17 @@ impl NamedPipeConnection for MockNamedPipeConnection {
         let Some(frame) = self.incoming.pop_front() else {
             return Ok(None);
         };
-        if frame.len() > max_bytes {
+        let payload = frame
+            .strip_suffix("\r\n")
+            .or_else(|| frame.strip_suffix('\n'))
+            .unwrap_or(&frame);
+        if payload.len() > max_bytes {
             return Err(NamedPipeError::FrameTooLarge {
-                actual: frame.len(),
+                actual: payload.len(),
                 max: max_bytes,
             });
         }
-        Ok(Some(frame))
+        Ok(Some(payload.to_string()))
     }
 
     fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
@@ -981,6 +985,82 @@ mod win32 {
         }
     }
 
+    fn wait_overlapped_accept(
+        handle: *mut c_void,
+        ov: *mut Overlapped,
+        io_event: *mut c_void,
+        shutdown_event: *mut c_void,
+        shutdown: Option<&AtomicBool>,
+        poll_ms: u32,
+    ) -> OverlappedWait {
+        let handles = [io_event, shutdown_event];
+        loop {
+            // SAFETY: `handles` are valid kernel event handles.
+            let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, poll_ms) };
+            let wait_err = unsafe { GetLastError() };
+            if wait_res == WAIT_OBJECT_0 {
+                let mut transferred: u32 = 0;
+                // SAFETY: `ov` is the pending OVERLAPPED structure for `handle`.
+                let ok = unsafe { GetOverlappedResult(handle, ov, &mut transferred, 1) };
+                if ok != 0 {
+                    return OverlappedWait::Completed(transferred);
+                }
+                let err = unsafe { GetLastError() };
+                return match err {
+                    ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_OPERATION_ABORTED => {
+                        OverlappedWait::Disconnected
+                    }
+                    other => OverlappedWait::Error(other),
+                };
+            }
+            if wait_res == WAIT_TIMEOUT {
+                if !shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    // Keep the pending ConnectNamedPipe active without cancelling on poll timeout.
+                    continue;
+                }
+                // Real shutdown requested: cancel pending I/O and drain GetOverlappedResult.
+                let mut transferred: u32 = 0;
+                let ok = unsafe {
+                    CancelIoEx(handle, ov);
+                    GetOverlappedResult(handle, ov, &mut transferred, 1)
+                };
+                if ok != 0 {
+                    unsafe {
+                        DisconnectNamedPipe(handle);
+                    }
+                }
+                return OverlappedWait::Shutdown;
+            }
+            // Shutdown event signaled or WaitForMultipleObjects failed: cancel pending I/O
+            // and ALWAYS wait for GetOverlappedResult(..., 1) before returning.
+            let mut transferred: u32 = 0;
+            let ok = unsafe {
+                CancelIoEx(handle, ov);
+                GetOverlappedResult(handle, ov, &mut transferred, 1)
+            };
+            if wait_res == WAIT_OBJECT_0 + 1 {
+                if ok != 0 {
+                    unsafe {
+                        DisconnectNamedPipe(handle);
+                    }
+                }
+                return OverlappedWait::Shutdown;
+            }
+            if ok != 0 {
+                // ConnectNamedPipe completed concurrently before CancelIoEx took effect.
+                return OverlappedWait::Completed(transferred);
+            }
+            let ov_err = unsafe { GetLastError() };
+            if ov_err == ERROR_OPERATION_ABORTED {
+                if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    return OverlappedWait::Shutdown;
+                }
+                return OverlappedWait::Disconnected;
+            }
+            return OverlappedWait::Error(wait_err);
+        }
+    }
+
     #[link(name = "advapi32")]
     extern "system" {
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1325,10 +1405,15 @@ mod win32 {
         loop {
             if let Some(rel) = pending[scan_from..].iter().position(|&b| b == b'\n') {
                 let pos = scan_from + rel;
-                if pos > max_bytes {
+                let payload_len = if pos > 0 && pending[pos - 1] == b'\r' {
+                    pos - 1
+                } else {
+                    pos
+                };
+                if payload_len > max_bytes {
                     pending.clear();
                     return Err(NamedPipeError::FrameTooLarge {
-                        actual: pos,
+                        actual: payload_len,
                         max: max_bytes,
                     });
                 }
@@ -1343,11 +1428,15 @@ mod win32 {
                     .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
                 return Ok(Some(line));
             }
-            if pending.len() > max_bytes {
-                let actual = pending.len();
+            let effective_pending_len = if pending.last() == Some(&b'\r') {
+                pending.len() - 1
+            } else {
+                pending.len()
+            };
+            if effective_pending_len > max_bytes {
                 pending.clear();
                 return Err(NamedPipeError::FrameTooLarge {
-                    actual,
+                    actual: effective_pending_len,
                     max: max_bytes,
                 });
             }
@@ -1416,6 +1505,12 @@ mod win32 {
                                 return Ok(None);
                             }
                             let tail = std::mem::take(pending);
+                            if tail.len() > max_bytes {
+                                return Err(NamedPipeError::FrameTooLarge {
+                                    actual: tail.len(),
+                                    max: max_bytes,
+                                });
+                            }
                             let line = String::from_utf8(tail)
                                 .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
                             return Ok(Some(line));
@@ -1431,6 +1526,12 @@ mod win32 {
                         return Ok(None);
                     }
                     let tail = std::mem::take(pending);
+                    if tail.len() > max_bytes {
+                        return Err(NamedPipeError::FrameTooLarge {
+                            actual: tail.len(),
+                            max: max_bytes,
+                        });
+                    }
                     let line = String::from_utf8(tail)
                         .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
                     return Ok(Some(line));
@@ -1445,6 +1546,12 @@ mod win32 {
                     return Ok(None);
                 }
                 let tail = std::mem::take(pending);
+                if tail.len() > max_bytes {
+                    return Err(NamedPipeError::FrameTooLarge {
+                        actual: tail.len(),
+                        max: max_bytes,
+                    });
+                }
                 let line = String::from_utf8(tail)
                     .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
                 return Ok(Some(line));
@@ -1766,28 +1873,28 @@ mod win32 {
                     break;
                 }
                 if err == ERROR_IO_PENDING {
-                    match wait_overlapped_io(
+                    match wait_overlapped_accept(
                         handle.as_raw(),
                         ov_raw,
                         io_event.as_raw(),
-                        Some(self.shutdown_event.as_raw()),
+                        self.shutdown_event.as_raw(),
+                        shutdown,
                         poll_ms,
                     ) {
                         OverlappedWait::Completed(_) => break,
-                        OverlappedWait::Shutdown => return Ok(None),
+                        OverlappedWait::Shutdown => {
+                            if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                                self.signal_shutdown();
+                            }
+                            return Ok(None);
+                        }
                         OverlappedWait::Disconnected => {
                             unsafe {
                                 DisconnectNamedPipe(handle.as_raw());
                             }
                             continue;
                         }
-                        OverlappedWait::TimedOut => {
-                            if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
-                                self.signal_shutdown();
-                                return Ok(None);
-                            }
-                            continue;
-                        }
+                        OverlappedWait::TimedOut => continue,
                         OverlappedWait::Error(e) => {
                             if let Ok(replacement) = self.create_pipe_instance(false) {
                                 let mut slot =

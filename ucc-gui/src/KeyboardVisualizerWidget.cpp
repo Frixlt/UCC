@@ -119,8 +119,8 @@ KeyboardVisualizerWidget::~KeyboardVisualizerWidget()
     QThread *thread = m_layoutThread.data();
     thread->disconnect( this );
     thread->requestInterruption();
-    if ( thread->wait( 300 ) )
-      delete thread;
+    thread->wait();
+    delete thread;
     m_layoutThread = nullptr;
   }
 }
@@ -204,6 +204,13 @@ void KeyboardVisualizerWidget::setupKeyboardLayout()
     const int cols = ( m_zones <= 4 ) ? qMax( 1, m_zones ) : ( m_zones <= 12 ? 4 : 8 );
     for ( int i = 0; i < m_zones; ++i )
     {
+      if ( m_calibratedLayout )
+      {
+        const QString zoneLabel = QString( "Zone %1" ).arg( i + 1 );
+        m_zoneMappings[i] = zoneLabel;
+        if ( i < static_cast< int >( m_keys.size() ) )
+          m_keys[i].label = zoneLabel;
+      }
       const int row = i / cols;
       const int col = i % cols;
       createKeyButton( i, getKeyLabel( i ), row, col );
@@ -563,9 +570,9 @@ QColor ucc::KeyboardVisualizerWidget::applyBrightness( const QColor &color, int 
   const int clampedBrightness = ( m_maxBrightness > 0 ) ? qBound( 0, brightness, m_maxBrightness ) : 0;
   const double factor = ( m_maxBrightness > 0 ) ? static_cast< double >( clampedBrightness ) / m_maxBrightness : 1.0;
 
-  const int r = qBound( 0, static_cast< int >( color.red() * factor ), 255 );
-  const int g = qBound( 0, static_cast< int >( color.green() * factor ), 255 );
-  const int b = qBound( 0, static_cast< int >( color.blue() * factor ), 255 );
+  int r = std::clamp( static_cast< int >( color.red() * factor ), 0, 255 );
+  int g = std::clamp( static_cast< int >( color.green() * factor ), 0, 255 );
+  int b = std::clamp( static_cast< int >( color.blue() * factor ), 0, 255 );
 
   return QColor( r, g, b );
 }
@@ -573,17 +580,20 @@ QColor ucc::KeyboardVisualizerWidget::applyBrightness( const QColor &color, int 
 void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states, int overrideBrightness )
 {
   const int limit = qMin( static_cast< int >( states.size() ), static_cast< int >( m_keys.size() ) );
+  const int maxBrightness = std::max( 0, m_maxBrightness );
+  const int clampedOverride = ( overrideBrightness >= 0 ) ? std::clamp( overrideBrightness, 0, maxBrightness ) : -1;
   QVector< bool > changed( static_cast< int >( m_keys.size() ), false );
   bool anyChanged = false;
   for ( int i = 0; i < limit; ++i )
   {
     const QJsonObject state = states[i].toObject();
-    const QColor color(
-        qBound( 0, state["red"].toInt(), 255 ),
-        qBound( 0, state["green"].toInt(), 255 ),
-        qBound( 0, state["blue"].toInt(), 255 ) );
-    const int rawBrightness = ( overrideBrightness >= 0 ) ? overrideBrightness : state["brightness"].toInt();
-    const int brightness = ( m_maxBrightness > 0 ) ? qBound( 0, rawBrightness, m_maxBrightness ) : qMax( 0, rawBrightness );
+    const int r = std::clamp( state["red"].toInt(), 0, 255 );
+    const int g = std::clamp( state["green"].toInt(), 0, 255 );
+    const int b = std::clamp( state["blue"].toInt(), 0, 255 );
+    const QColor color( r, g, b );
+    const int brightness = ( clampedOverride >= 0 )
+        ? clampedOverride
+        : std::clamp( state["brightness"].toInt(), 0, maxBrightness );
     if ( m_keys[i].color != color || m_keys[i].brightness != brightness )
     {
       m_keys[i].color = color;
@@ -592,7 +602,7 @@ void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states, in
       anyChanged = true;
     }
   }
-  if ( overrideBrightness >= 0 )
+  if ( clampedOverride >= 0 )
   {
     const int clampedOverride = ( m_maxBrightness > 0 ) ? qBound( 0, overrideBrightness, m_maxBrightness ) : qMax( 0, overrideBrightness );
     for ( int i = limit; i < static_cast< int >( m_keys.size() ); ++i )

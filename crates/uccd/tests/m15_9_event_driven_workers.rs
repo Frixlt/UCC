@@ -2,17 +2,88 @@
 
 //! Regression tests for `M15.9` event-driven workers and sysfs power_supply TTL caching.
 
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
 use std::path::Path;
+#[cfg(unix)]
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 use ucc_config::ConfigManager;
 use ucc_dbus::UccdBackend;
+#[cfg(unix)]
+use ucc_dbus::{AllowAllAuthorizer, UccdProxy, DBUS_PATH};
 use ucc_hardware::{
     default_process_runner, MockClock, MockPlatformBackend, MockSysfs, PlatformCapabilities,
     PowerDeviceController, TelemetryConfig,
 };
 use ucc_lighting::MockLightingTransport;
 use uccd::backend::{LiveUccdBackend, UccdDependencies};
+#[cfg(unix)]
+use uccd::DaemonRuntime;
+
+#[cfg(unix)]
+struct PrivateDbusDaemon {
+    child: Child,
+    address: String,
+}
+
+#[cfg(unix)]
+impl PrivateDbusDaemon {
+    fn spawn() -> Self {
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("dbus-daemon must be installed to run private D-Bus worker tests");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("failed reading dbus-daemon address");
+        let address = line.trim().to_string();
+        assert!(!address.is_empty(), "empty dbus-daemon address");
+        Self { child, address }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateDbusDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+fn build_backend_for_runtime(dir: &Path) -> Arc<LiveUccdBackend> {
+    let sysfs = Arc::new(MockSysfs::new());
+    let platform = Arc::new(MockPlatformBackend::new(PlatformCapabilities::default()));
+    let lighting = Arc::new(MockLightingTransport::new());
+    Arc::new(LiveUccdBackend::new(UccdDependencies {
+        device_name: "m15-9-runtime-test".into(),
+        platform,
+        sysfs,
+        lighting_transport: lighting,
+        config_manager: ConfigManager::with_custom_path(dir.join("settings.json")),
+        sys_root: dir.to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: dir.to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            dir.join("sys"),
+            dir.join("proc"),
+            default_process_runner(),
+            dir.join("bin"),
+        ),
+        lid_policy: Default::default(),
+    }))
+}
 
 fn build_backend_with_clock(
     dir: &Path,
@@ -100,22 +171,83 @@ fn m15_9_power_supply_dir_cache_respects_5s_ttl_and_invalidates_on_power_event()
     );
 }
 
-#[test]
-fn m15_9_telemetry_status_toggle_and_shutdown_are_non_blocking() {
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m15_9_telemetry_status_toggle_and_shutdown_are_non_blocking() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let clock = Arc::new(MockClock::new());
-    let (backend, _sysfs) = build_backend_with_clock(tmp.path(), clock);
-    backend.activate_hardware();
+    let backend = build_backend_for_runtime(tmp.path());
+    let daemon = PrivateDbusDaemon::spawn();
+    let bus_name = format!("org.test.uccd.m15_9_workers_{}", std::process::id());
 
-    // Toggling sensor_data_collection updates status and wakes telemetry worker cleanly.
-    let _ = backend.set_sensor_data_collection_status(false);
+    let server_conn = zbus::connection::Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let runtime = DaemonRuntime::start_on_connection(
+        server_conn,
+        &bus_name,
+        Arc::clone(&backend),
+        Arc::new(AllowAllAuthorizer),
+        true,
+    )
+    .await
+    .expect("DaemonRuntime should start with spawn_workers = true");
+
+    let client_conn = zbus::connection::Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let proxy = UccdProxy::builder(&client_conn)
+        .destination(bus_name.as_str())
+        .unwrap()
+        .path(DBUS_PATH)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    // Give background workers time to enter their event-driven wait loops.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Toggling SetSensorDataCollectionStatus over D-Bus updates state and wakes the telemetry worker.
+    proxy
+        .set_sensor_data_collection_status(false)
+        .await
+        .expect("SetSensorDataCollectionStatus(false) should succeed");
+    assert!(!proxy
+        .get_sensor_data_collection_status()
+        .await
+        .expect("GetSensorDataCollectionStatus should succeed"));
     assert!(!backend.get_sensor_data_collection_status());
-    let _ = backend.set_sensor_data_collection_status(true);
+
+    proxy
+        .set_sensor_data_collection_status(true)
+        .await
+        .expect("SetSensorDataCollectionStatus(true) should succeed");
+    assert!(proxy
+        .get_sensor_data_collection_status()
+        .await
+        .expect("GetSensorDataCollectionStatus should succeed"));
     assert!(backend.get_sensor_data_collection_status());
 
-    // Shutdown sets shutting_down and wakes all parked condition variables.
-    backend.begin_shutdown();
+    // Event-driven workers must wake and exit promptly on DaemonRuntime::shutdown.
+    let shutdown_started = Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.shutdown(Duration::from_secs(2)),
+    )
+    .await
+    .expect("DaemonRuntime::shutdown timed out waiting for event-driven workers");
+    let elapsed = shutdown_started.elapsed();
+
     assert!(backend.is_shutting_down());
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "DaemonRuntime::shutdown with spawn_workers=true took {:?}, expected < 1 s",
+        elapsed
+    );
 }
 
 #[cfg(target_os = "linux")]

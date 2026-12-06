@@ -327,14 +327,29 @@ fn t_daemon_11_read_rpcs_avoid_unwrap_lock_poison_panics() {
         files.len() >= 2,
         "expected src/backend.rs and src/backend/*.rs modules to be scanned"
     );
-    let mut unwrap_count = 0usize;
+    const FORBIDDEN_LOCK_UNWRAPS: &[&str] = &[
+        ".lock().unwrap()",
+        ".read().unwrap()",
+        ".write().unwrap()",
+        ".lock().expect(",
+        ".read().expect(",
+        ".write().expect(",
+    ];
+    let mut violations = Vec::new();
     for path in &files {
         let src = std::fs::read_to_string(path).unwrap();
-        unwrap_count += src.matches(".unwrap()").count();
+        let compact: String = src.split_whitespace().collect();
+        for pattern in FORBIDDEN_LOCK_UNWRAPS {
+            let count = compact.matches(pattern).count();
+            if count > 0 {
+                violations.push(format!("{}: {count}x `{pattern}`", path.display()));
+            }
+        }
     }
     assert!(
-        unwrap_count <= 5,
-        "crates/uccd/src/backend{{.rs,/*.rs}} still has {unwrap_count} raw .unwrap() calls on locks/state that cause cascading panics after worker unwind (ISSUE-19)"
+        violations.is_empty(),
+        "crates/uccd/src/backend{{.rs,/*.rs}} must have 0 raw lock/RwLock unwrap/expect calls (ISSUE-19), found: {:?}",
+        violations
     );
 }
 

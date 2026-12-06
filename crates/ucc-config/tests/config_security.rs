@@ -208,25 +208,44 @@ fn t_cfg_06_cleanup_temp_files_removes_restore_temp_orphans() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn t_sec_02_resolve_read_path_checks_euid_before_user_config() {
-    let src = include_str!("../src/manager.rs");
-    let fn_start = src.find("pub fn resolve_read_path").unwrap();
-    let fn_end = src[fn_start..]
-        .find("pub fn resolve_write_path")
-        .map(|off| fn_start + off)
-        .unwrap();
-    let resolve_read_body = &src[fn_start..fn_end];
-    let user_pos = resolve_read_body
-        .find("user_config_path()")
-        .expect("resolve_read_path references user_config_path");
-    let euid_pos = resolve_read_body
-        .find("geteuid")
-        .expect("resolve_read_path must guard user_config_path with geteuid() == 0");
-    assert!(
-        euid_pos < user_pos,
-        "resolve_read_path must check geteuid() before reading user_config_path"
+    struct XdgEnvGuard(Option<std::ffi::OsString>);
+    impl Drop for XdgEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(prev) => std::env::set_var("XDG_CONFIG_HOME", prev),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
+
+    let dir = unique_temp_dir("resolve_read_euid");
+    let user_settings = dir.join("ucc").join("settings");
+    fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
+    fs::write(&user_settings, "{}\n").unwrap();
+
+    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    std::env::set_var("XDG_CONFIG_HOME", &dir);
+    let _env_guard = XdgEnvGuard(prev_xdg);
+
+    let mgr = ConfigManager::new();
+    let non_root_path = mgr.resolve_read_path_for_euid(1000);
+    assert_eq!(
+        non_root_path.as_deref(),
+        Some(user_settings.as_path()),
+        "non-root euid (1000) must resolve to the user config file"
     );
+
+    let root_path = mgr.resolve_read_path_for_euid(0);
+    assert_ne!(
+        root_path.as_deref(),
+        Some(user_settings.as_path()),
+        "root euid (0) must never resolve to an unprivileged user's config file"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]

@@ -108,7 +108,15 @@ impl SleepStateStore {
     }
 
     pub fn load(&self) -> Result<Option<SleepState>, String> {
-        let Some(dir_file) = self.open_verified_directory(false)? else {
+        self.load_with_dir_create(false)
+    }
+
+    fn load_for_prepare(&self) -> Result<Option<SleepState>, String> {
+        self.load_with_dir_create(true)
+    }
+
+    fn load_with_dir_create(&self, create_dir: bool) -> Result<Option<SleepState>, String> {
+        let Some(dir_file) = self.open_verified_directory(create_dir)? else {
             return Ok(None);
         };
         let Some(file) = self.open_verified_file_in_dir(&dir_file)? else {
@@ -268,7 +276,7 @@ pub trait SleepOperations {
 }
 
 pub fn prepare_sleep(store: &SleepStateStore, ops: &dyn SleepOperations) -> Result<(), String> {
-    let previous = match store.load() {
+    let previous = match store.load_for_prepare() {
         Ok(state) => state,
         Err(err) if err == "Invalid sleep snapshot" => {
             tracing::warn!(

@@ -7,17 +7,20 @@
 //! - N29: Polkit timeout must use a non-empty `cancellation_id` and invoke `CancelCheckAuthorization`
 
 use serde_json::json;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ucc_dbus::{
-    register_uccd_service, AllowAllAuthorizer, AuthAction, DefaultUccdBackend, DenyAllAuthorizer,
-    TrackingAuthorizer, UccdBackend, UccdLegacyProxy, UccdProxy, DBUS_PATH, DBUS_PATH_ALT,
+    register_uccd_service, AllowAllAuthorizer, AuthAction, Authorizer, DefaultUccdBackend,
+    DenyAllAuthorizer, PolkitAuthorizer, TrackingAuthorizer, UccdBackend, UccdLegacyProxy,
+    UccdProxy, DBUS_PATH, DBUS_PATH_ALT,
 };
 use zbus::connection::Builder;
+use zbus::zvariant::OwnedValue;
 
 struct PrivateDbusDaemon {
     child: Child,
@@ -318,46 +321,260 @@ async fn r22_dbus_aliases_share_single_offload_lanes_budget() {
     );
 }
 
-/// N29: `crates/ucc-dbus/src/auth.rs` must pass a non-empty `cancellation_id` to Polkit
-/// `CheckAuthorization` and invoke `CancelCheckAuthorization` when the authorization check times out.
-#[test]
-fn n29_polkit_timeout_sends_cancel_check_authorization() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let auth_path = manifest_dir.join("src/auth.rs");
-    let source = std::fs::read_to_string(&auth_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", auth_path.display()));
+struct MockTimeoutPolkitAuthority {
+    received_cancel_ids: Arc<Mutex<Vec<String>>>,
+    cancelled_ids: Arc<Mutex<Vec<String>>>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+}
 
+#[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+impl MockTimeoutPolkitAuthority {
+    async fn check_authorization(
+        &self,
+        _subject: (String, HashMap<String, OwnedValue>),
+        _action_id: String,
+        _details: HashMap<String, String>,
+        _flags: u32,
+        cancellation_id: String,
+    ) -> (bool, bool, HashMap<String, String>) {
+        self.received_cancel_ids
+            .lock()
+            .unwrap()
+            .push(cancellation_id);
+        let notified = self.cancel_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let _ = tokio::time::timeout(Duration::from_secs(10), notified).await;
+        (false, false, HashMap::new())
+    }
+
+    async fn cancel_check_authorization(&self, cancellation_id: String) {
+        self.cancelled_ids.lock().unwrap().push(cancellation_id);
+        self.cancel_notify.notify_waiters();
+    }
+}
+
+/// N29: `PolkitAuthorizer` must pass a non-empty `cancellation_id` to Polkit
+/// `CheckAuthorization` and invoke `CancelCheckAuthorization` with the matching ID on timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n29_polkit_timeout_sends_cancel_check_authorization() {
+    let daemon = PrivateDbusDaemon::spawn();
+    let received_cancel_ids = Arc::new(Mutex::new(Vec::new()));
+    let cancelled_ids = Arc::new(Mutex::new(Vec::new()));
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
+
+    let _authority_conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .name("org.freedesktop.PolicyKit1")
+        .unwrap()
+        .serve_at(
+            "/org/freedesktop/PolicyKit1/Authority",
+            MockTimeoutPolkitAuthority {
+                received_cancel_ids: Arc::clone(&received_cancel_ids),
+                cancelled_ids: Arc::clone(&cancelled_ids),
+                cancel_notify: Arc::clone(&cancel_notify),
+            },
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    let caller_conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let unique = caller_conn
+        .unique_name()
+        .expect("unique bus name")
+        .as_str()
+        .to_string();
+
+    let auth = PolkitAuthorizer::new();
+    let allowed = auth
+        .check_auth(&caller_conn, Some(&unique), AuthAction::Read)
+        .await;
     assert!(
-        !source.contains("let cancellation_id = \"\";"),
-        "N29: auth.rs must generate a non-empty cancellation_id instead of hardcoding empty string"
+        !allowed,
+        "N29: timed-out Polkit CheckAuthorization must deny authorization"
+    );
+
+    let received = received_cancel_ids.lock().unwrap().clone();
+    let cancelled = cancelled_ids.lock().unwrap().clone();
+    assert_eq!(
+        received.len(),
+        1,
+        "N29: expected exactly 1 CheckAuthorization call, got {received:?}"
     );
     assert!(
-        source.contains("cancel_check_authorization")
-            || source.contains("CancelCheckAuthorization"),
-        "N29: auth.rs must define and invoke CancelCheckAuthorization on Polkit timeout"
+        !received[0].is_empty(),
+        "N29: CheckAuthorization must pass a non-empty cancellation_id"
+    );
+    assert_eq!(
+        cancelled, received,
+        "N29: CancelCheckAuthorization must be called with the exact matching cancellation_id"
     );
 }
 
-/// M-SEC-03: Polkit rate-limit quotas must be keyed by Unix UID (not per-connection D-Bus unique
-/// sender name), and `AuthAction::Control` must be isolated from `AuthAction::ManageHardware`.
-#[test]
-fn m_sec_03_polkit_quotas_keyed_by_uid_and_control_isolated_from_manage_hardware() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let auth_path = manifest_dir.join("src/auth.rs");
-    let source = std::fs::read_to_string(&auth_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", auth_path.display()));
+struct MockUidQuotaPolkitAuthority {
+    control_in_flight: Arc<AtomicUsize>,
+    control_calls: Arc<AtomicUsize>,
+    manage_hw_calls: Arc<AtomicUsize>,
+    released: Arc<AtomicBool>,
+    gate: Arc<tokio::sync::Notify>,
+}
 
-    assert!(
-        !source.contains("let sender_key = format!(\"{}:{sender}\", conn.server_guid());"),
-        "M-SEC-03: Polkit quotas must be keyed by Unix UID rather than D-Bus unique sender name"
+#[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+impl MockUidQuotaPolkitAuthority {
+    async fn check_authorization(
+        &self,
+        _subject: (String, HashMap<String, OwnedValue>),
+        action_id: String,
+        _details: HashMap<String, String>,
+        _flags: u32,
+        _cancellation_id: String,
+    ) -> (bool, bool, HashMap<String, String>) {
+        if action_id == "com.uniwill.uccd.control" {
+            self.control_calls.fetch_add(1, Ordering::SeqCst);
+            self.control_in_flight.fetch_add(1, Ordering::SeqCst);
+            if !self.released.load(Ordering::SeqCst) {
+                let notified = self.gate.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.released.load(Ordering::SeqCst) {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+                }
+            }
+            self.control_in_flight.fetch_sub(1, Ordering::SeqCst);
+            (true, false, HashMap::new())
+        } else {
+            self.manage_hw_calls.fetch_add(1, Ordering::SeqCst);
+            (true, false, HashMap::new())
+        }
+    }
+}
+
+/// M-SEC-03: Polkit rate-limit quotas must be keyed by Unix UID (shared across distinct D-Bus
+/// connections from the same user), and `AuthAction::Control` must be isolated from
+/// `AuthAction::ManageHardware`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m_sec_03_polkit_quotas_keyed_by_uid_and_control_isolated_from_manage_hardware() {
+    let daemon = PrivateDbusDaemon::spawn();
+    let control_in_flight = Arc::new(AtomicUsize::new(0));
+    let control_calls = Arc::new(AtomicUsize::new(0));
+    let manage_hw_calls = Arc::new(AtomicUsize::new(0));
+    let released = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(tokio::sync::Notify::new());
+
+    let _authority_conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .name("org.freedesktop.PolicyKit1")
+        .unwrap()
+        .serve_at(
+            "/org/freedesktop/PolicyKit1/Authority",
+            MockUidQuotaPolkitAuthority {
+                control_in_flight: Arc::clone(&control_in_flight),
+                control_calls: Arc::clone(&control_calls),
+                manage_hw_calls: Arc::clone(&manage_hw_calls),
+                released: Arc::clone(&released),
+                gate: Arc::clone(&gate),
+            },
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    let conn1 = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let conn2 = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let unique1 = conn1.unique_name().expect("conn1 unique name").to_string();
+    let unique2 = conn2.unique_name().expect("conn2 unique name").to_string();
+    assert_ne!(
+        unique1, unique2,
+        "two client connections must have distinct unique bus names"
     );
 
-    let has_shared_interactive_bucket = source
-        .contains("let is_interactive = !matches!(action, AuthAction::Read);")
-        && source.contains("interactive_polkit_semaphore()");
+    let auth = PolkitAuthorizer::new();
+    let c1 = conn1.clone();
+    let u1 = unique1.clone();
+    let t1 =
+        tokio::spawn(async move { auth.check_auth(&c1, Some(&u1), AuthAction::Control).await });
+
+    let c2 = conn2.clone();
+    let u2 = unique2.clone();
+    let t2 =
+        tokio::spawn(async move { auth.check_auth(&c2, Some(&u2), AuthAction::Control).await });
+
+    // Wait until both Control checks (one per connection, same UID) are in-flight at Polkit.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while control_in_flight.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        control_in_flight.load(Ordering::SeqCst),
+        2,
+        "M-SEC-03: expected 2 in-flight Control checks across two connections"
+    );
+
+    // A 3rd Control check for the same UID must be denied immediately even though conn2 only holds 1 slot.
+    let third_control = tokio::time::timeout(
+        Duration::from_millis(500),
+        auth.check_auth(&conn2, Some(&unique2), AuthAction::Control),
+    )
+    .await
+    .expect("M-SEC-03: 3rd Control check must fail fast instead of blocking");
     assert!(
-        !has_shared_interactive_bucket,
-        "M-SEC-03: AuthAction::Control and AuthAction::ManageHardware must not share a single interactive semaphore/quota bucket"
+        !third_control,
+        "M-SEC-03: Control quota must be keyed by UID across separate connections"
+    );
+    assert_eq!(
+        control_calls.load(Ordering::SeqCst),
+        2,
+        "M-SEC-03: rejected 3rd Control check must not reach Polkit authority"
+    );
+
+    // ManageHardware must remain available while Control quota is saturated.
+    let manage_hw_ok = tokio::time::timeout(
+        Duration::from_millis(500),
+        auth.check_auth(&conn2, Some(&unique2), AuthAction::ManageHardware),
+    )
+    .await
+    .expect("M-SEC-03: ManageHardware must not block when Control quota is saturated");
+    assert!(
+        manage_hw_ok,
+        "M-SEC-03: ManageHardware must remain available while Control quota is exhausted"
+    );
+    assert_eq!(
+        manage_hw_calls.load(Ordering::SeqCst),
+        1,
+        "M-SEC-03: ManageHardware must reach Polkit independently of Control"
+    );
+
+    released.store(true, Ordering::SeqCst);
+    gate.notify_waiters();
+    assert!(
+        t1.await.unwrap(),
+        "first Control check should succeed once released"
+    );
+    assert!(
+        t2.await.unwrap(),
+        "second Control check should succeed once released"
+    );
+
+    // Verify Control quota slots recover after in-flight checks complete.
+    assert!(
+        auth.check_auth(&conn1, Some(&unique1), AuthAction::Control)
+            .await,
+        "M-SEC-03: Control quota must recover after in-flight checks complete"
     );
 }
 

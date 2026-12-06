@@ -1054,7 +1054,7 @@ impl DaemonRuntime {
                     .name("uccd-worker-lightbar".to_string())
                     .spawn(move || {
                         let mut anim_started: Option<Instant> = None;
-                        let mut next_tick = ucc_hardware::traits::RealClock.now();
+                        let mut next_tick = lb_backend.clock.now();
                         loop {
                             if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
                                 || lb_backend.is_shutting_down()
@@ -1075,11 +1075,11 @@ impl DaemonRuntime {
                                     seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
                                 }
                                 drop(seq);
-                                next_tick = ucc_hardware::traits::RealClock.now();
+                                next_tick = lb_backend.clock.now();
                                 continue;
                             }
-                            let wait_dur = next_tick
-                                .saturating_duration_since(ucc_hardware::traits::RealClock.now());
+                            let wait_dur =
+                                next_tick.saturating_duration_since(lb_backend.clock.now());
                             if !wait_dur.is_zero() {
                                 let stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
                                 if *stopped {
@@ -1111,7 +1111,7 @@ impl DaemonRuntime {
                                     format_panic_payload(payload)
                                 );
                             }
-                            let now = ucc_hardware::traits::RealClock.now();
+                            let now = lb_backend.clock.now();
                             next_tick =
                                 (next_tick + ucc_lighting::LIGHTBAR_FRAME_INTERVAL).max(now);
                         }
@@ -1455,11 +1455,11 @@ impl DaemonRuntime {
                                             let system_action: Option<&'static str> = match evt.code {
                                                 wmi_code::DC_ADAPTER_CHANGED => {
                                                     if last_dc_adapter_trigger.is_some_and(|t| {
-                                                        ucc_hardware::traits::RealClock.elapsed_since(t) < DC_ADAPTER_DEBOUNCE_WINDOW
+                                                        wmi_backend.clock.elapsed_since(t) < DC_ADAPTER_DEBOUNCE_WINDOW
                                                     }) {
                                                         continue;
                                                     }
-                                                    last_dc_adapter_trigger = Some(ucc_hardware::traits::RealClock.now());
+                                                    last_dc_adapter_trigger = Some(wmi_backend.clock.now());
                                                     Some("dc_adapter_changed")
                                                 }
                                                 WMI_FAN_BOOST_AUTO_OFF_AA
@@ -1513,15 +1513,15 @@ impl DaemonRuntime {
                                             ) {
                                                 const DAEMON_WIN_LOCK_SUPPRESS_MS: u64 = 1200;
                                                 if wmi_backend.is_recent_daemon_win_lock(DAEMON_WIN_LOCK_SUPPRESS_MS) {
-                                                    last_win_lock_trigger = Some(ucc_hardware::traits::RealClock.now());
+                                                    last_win_lock_trigger = Some(wmi_backend.clock.now());
                                                     continue;
                                                 }
                                                 if last_win_lock_trigger.is_some_and(|t| {
-                                                    ucc_hardware::traits::RealClock.elapsed_since(t) < WIN_LOCK_DEDUP_WINDOW
+                                                    wmi_backend.clock.elapsed_since(t) < WIN_LOCK_DEDUP_WINDOW
                                                 }) {
                                                     continue;
                                                 }
-                                                last_win_lock_trigger = Some(ucc_hardware::traits::RealClock.now());
+                                                last_win_lock_trigger = Some(wmi_backend.clock.now());
                                             }
                                             let key_id: Option<&'static str> = match evt.code {
                                                 wmi_code::PERF_MODE_CYCLE => Some("mode_button"),
@@ -1591,13 +1591,13 @@ impl DaemonRuntime {
                                         }
                                         Err(err) => {
                                             let should_log = last_err_log.is_none_or(|t| {
-                                                ucc_hardware::traits::RealClock.elapsed_since(t) >= ERR_LOG_INTERVAL
+                                                wmi_backend.clock.elapsed_since(t) >= ERR_LOG_INTERVAL
                                             });
                                             if should_log {
                                                 warn!(
                                                     "WMI event poll failed (suppressed {suppressed_errs} errors since last log): {err}"
                                                 );
-                                                last_err_log = Some(ucc_hardware::traits::RealClock.now());
+                                                last_err_log = Some(wmi_backend.clock.now());
                                                 suppressed_errs = 0;
                                             } else {
                                                 suppressed_errs = suppressed_errs.saturating_add(1);

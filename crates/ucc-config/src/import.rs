@@ -989,6 +989,14 @@ fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), Config
             )));
         }
     }
+    if let Some(v) = fan.get("manualFanSpeed").filter(|v| !v.is_null()) {
+        let speed = require_strict_int(v, "Invalid manualFanSpeed")?;
+        if speed != -1 && !(0..=100).contains(&speed) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid manualFanSpeed={speed} (expected -1 or 0..=100)"
+            )));
+        }
+    }
     for key in ["tablePump", "pump"] {
         if let Some(v) = fan.get(key).filter(|v| !v.is_null()) {
             let arr = v

@@ -213,15 +213,23 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Result<String, serde_json::Error> 
     Ok(line)
 }
 
+fn strip_frame_delimiter(frame: &str) -> &str {
+    frame
+        .strip_suffix("\r\n")
+        .or_else(|| frame.strip_suffix('\n'))
+        .unwrap_or(frame)
+}
+
 /// Decodes a single newline-delimited UTF-8 JSON frame, enforcing [`MAX_IPC_FRAME_BYTES`].
 pub fn decode_frame<T: for<'de> Deserialize<'de>>(frame: &str) -> Result<T, serde_json::Error> {
-    if frame.len() > MAX_IPC_FRAME_BYTES {
+    let payload = strip_frame_delimiter(frame);
+    if payload.len() > MAX_IPC_FRAME_BYTES {
         return Err(serde_json::Error::custom(format!(
             "IPC frame exceeds maximum size of {MAX_IPC_FRAME_BYTES} bytes (got {} bytes)",
-            frame.len()
+            payload.len()
         )));
     }
-    serde_json::from_str(frame.trim())
+    serde_json::from_str(payload.trim())
 }
 
 /// Decodes a single newline-delimited UTF-8 JSON frame with an explicit byte bound.
@@ -229,13 +237,14 @@ pub fn decode_frame_bounded<T: for<'de> Deserialize<'de>>(
     frame: &str,
     max_bytes: usize,
 ) -> Result<T, IpcFrameError> {
-    if frame.len() > max_bytes {
+    let payload = strip_frame_delimiter(frame);
+    if payload.len() > max_bytes {
         return Err(IpcFrameError::Oversized {
-            actual: frame.len(),
+            actual: payload.len(),
             max: max_bytes,
         });
     }
-    let trimmed = frame.trim();
+    let trimmed = payload.trim();
     if trimmed.is_empty() {
         return Err(IpcFrameError::Empty);
     }
@@ -600,6 +609,9 @@ fn profile_value_requires_manage_hardware(val: &Value) -> bool {
     let has_zero_wc_fan_table = fan.is_some_and(|f| {
         f.get("tableWaterCoolerFan")
             .is_some_and(wc_fan_table_has_zero_speed)
+            || ["tableCPU", "tableGPU"]
+                .iter()
+                .any(|k| f.get(*k).is_some_and(|v| !v.is_null() && !v.is_array()))
             || (fan_table_is_absent_or_empty(f.get("tableWaterCoolerFan"))
                 && (f.get("tableCPU").is_some_and(wc_fan_table_has_zero_speed)
                     || f.get("tableGPU").is_some_and(wc_fan_table_has_zero_speed)))
@@ -1060,7 +1072,7 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                             ),
                         );
                     }
-                    return dispatch_inner(backend, req, caller, true, clock, ingress_now);
+                    return dispatch_inner(backend, req, caller, true, None, clock, ingress_now);
                 }
                 Err(err) => {
                     if !caller.allows(IpcAccessLevel::ManageHardware) {
@@ -1074,6 +1086,94 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                     }
                     return IpcResponse::failure(req.id, err);
                 }
+            }
+        }
+    }
+
+    // Single-pass parse/classify for ExecuteActionJSON to avoid double ActionRequest parsing.
+    if req.method == "ExecuteActionJSON" {
+        let Some(request_json) = str_param(&req.params, "requestJson")
+            .or_else(|| str_param(&req.params, "request_json"))
+        else {
+            if !caller.allows(IpcAccessLevel::ManageHardware) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!(
+                        "authorization denied: method '{}' requires privileged ManageHardware access",
+                        req.method
+                    ),
+                );
+            }
+            return IpcResponse::failure(req.id, "missing string param 'requestJson'");
+        };
+        if let Err(resp) = check_payload_size(req.id, "requestJson", request_json) {
+            if !caller.allows(IpcAccessLevel::ManageHardware) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!(
+                        "authorization denied: method '{}' requires privileged ManageHardware access",
+                        req.method
+                    ),
+                );
+            }
+            return resp;
+        }
+        match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
+            Ok(parsed) => {
+                let required_priv = crate::interface::effective_required_privilege(&parsed.payload);
+                let required_level = match required_priv {
+                    ucc_contracts::PrivilegeLevel::Read => IpcAccessLevel::Read,
+                    ucc_contracts::PrivilegeLevel::Control => IpcAccessLevel::Control,
+                    ucc_contracts::PrivilegeLevel::ManageHardware
+                    | ucc_contracts::PrivilegeLevel::ManagePlugins => {
+                        IpcAccessLevel::ManageHardware
+                    }
+                };
+                if !caller.allows(required_level) {
+                    return IpcResponse::failure(
+                        req.id,
+                        format!(
+                            "authorization denied: method '{}' requires privileged ManageHardware access",
+                            req.method
+                        ),
+                    );
+                }
+                return dispatch_inner(
+                    backend,
+                    req,
+                    caller,
+                    false,
+                    Some((parsed, required_priv)),
+                    clock,
+                    ingress_now,
+                );
+            }
+            Err(mut err) => {
+                if !caller.allows(IpcAccessLevel::ManageHardware) {
+                    return IpcResponse::failure(
+                        req.id,
+                        format!(
+                            "authorization denied: method '{}' requires privileged ManageHardware access",
+                            req.method
+                        ),
+                    );
+                }
+                if err.message.len() > 256 {
+                    let mut cut = 256;
+                    while cut > 0 && !err.message.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    err.message.truncate(cut);
+                }
+                let dto = ucc_contracts::ExecuteActionResponseDto {
+                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                    correlation_id: 0,
+                    outcome: ucc_contracts::ActionOutcome::Rejected(err),
+                };
+                return IpcResponse::success(
+                    req.id,
+                    Value::String(serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())),
+                );
             }
         }
     }
@@ -1098,7 +1198,7 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
         );
     }
 
-    dispatch_inner(backend, req, caller, false, clock, ingress_now)
+    dispatch_inner(backend, req, caller, false, None, clock, ingress_now)
 }
 
 fn dispatch_inner(
@@ -1106,6 +1206,7 @@ fn dispatch_inner(
     req: &IpcRequest,
     caller: &CallerIdentity,
     profile_prevalidated: bool,
+    preparsed_action: Option<(ucc_contracts::ActionRequest, ucc_contracts::PrivilegeLevel)>,
     clock: &dyn crate::clock::MonotonicClock,
     ingress_now: std::time::Instant,
 ) -> IpcResponse {
@@ -1395,34 +1496,40 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'requestJson'");
             };
-            if let Err(resp) = check_payload_size(req.id, "requestJson", request_json) {
-                return resp;
-            }
-
-            let parsed = match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
-                Ok(parsed) => parsed,
-                Err(mut err) => {
-                    if err.message.len() > 256 {
-                        let mut cut = 256;
-                        while cut > 0 && !err.message.is_char_boundary(cut) {
-                            cut -= 1;
-                        }
-                        err.message.truncate(cut);
+            let (parsed, required) = match preparsed_action {
+                Some(pair) => pair,
+                None => {
+                    if let Err(resp) = check_payload_size(req.id, "requestJson", request_json) {
+                        return resp;
                     }
-                    let dto = ucc_contracts::ExecuteActionResponseDto {
-                        contract_version: ucc_contracts::CONTRACT_VERSION,
-                        correlation_id: 0,
-                        outcome: ucc_contracts::ActionOutcome::Rejected(err),
+                    let parsed = match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
+                        Ok(parsed) => parsed,
+                        Err(mut err) => {
+                            if err.message.len() > 256 {
+                                let mut cut = 256;
+                                while cut > 0 && !err.message.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                err.message.truncate(cut);
+                            }
+                            let dto = ucc_contracts::ExecuteActionResponseDto {
+                                contract_version: ucc_contracts::CONTRACT_VERSION,
+                                correlation_id: 0,
+                                outcome: ucc_contracts::ActionOutcome::Rejected(err),
+                            };
+                            return IpcResponse::success(
+                                req.id,
+                                Value::String(
+                                    serde_json::to_string(&dto)
+                                        .unwrap_or_else(|_| "{}".to_string()),
+                                ),
+                            );
+                        }
                     };
-                    return IpcResponse::success(
-                        req.id,
-                        Value::String(
-                            serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string()),
-                        ),
-                    );
+                    let required = crate::interface::effective_required_privilege(&parsed.payload);
+                    (parsed, required)
                 }
             };
-            let required = crate::interface::effective_required_privilege(&parsed.payload);
             if required == ucc_contracts::PrivilegeLevel::ManagePlugins {
                 let dto = ucc_contracts::ExecuteActionResponseDto {
                     contract_version: ucc_contracts::CONTRACT_VERSION,

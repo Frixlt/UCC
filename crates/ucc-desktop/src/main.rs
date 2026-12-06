@@ -92,24 +92,27 @@ fn install_shutdown_watch() -> (watch::Sender<bool>, watch::Receiver<bool>) {
         }
     };
     tokio::spawn(async move {
-        tokio::select! {
-            res = tokio::signal::ctrl_c() => {
-                if let Err(err) = res {
+        let ctrl_c_fut = async {
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => info!("Received SIGINT, closing tray"),
+                Err(err) => {
                     warn!("SIGINT listener failed: {err}");
-                } else {
-                    info!("Received SIGINT, closing tray");
+                    std::future::pending::<()>().await;
                 }
             }
-            _ = async {
-                match sigterm.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                    }
-                    None => std::future::pending::<()>().await,
+        };
+        let sigterm_fut = async {
+            match sigterm.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    info!("Received SIGTERM, closing tray");
                 }
-            } => {
-                info!("Received SIGTERM, closing tray");
+                None => std::future::pending::<()>().await,
             }
+        };
+        tokio::select! {
+            _ = ctrl_c_fut => {}
+            _ = sigterm_fut => {}
         }
         signal_tx.send_replace(true);
     });
@@ -138,6 +141,12 @@ fn is_disconnect_error(err: &RpcError) -> bool {
             "org.freedesktop.DBus.Error.ServiceUnknown"
                 | "org.freedesktop.DBus.Error.NameHasNoOwner"
                 | "org.freedesktop.DBus.Error.Disconnected"
+        ),
+        RpcError::Dbus(zbus::Error::FDO(fdo)) => matches!(
+            **fdo,
+            zbus::fdo::Error::ServiceUnknown(_)
+                | zbus::fdo::Error::NameHasNoOwner(_)
+                | zbus::fdo::Error::Disconnected(_)
         ),
         RpcError::Dbus(zbus::Error::InputOutput(_) | zbus::Error::Connection(_, _)) => true,
         RpcError::Dbus(_) => false,
@@ -200,6 +209,40 @@ where
             Ok(Ok(v)) => Some(Ok(v)),
             Ok(Err(e)) => Some(Err(RpcError::Dbus(e))),
             Err(_) => Some(Err(RpcError::Timeout)),
+        }
+    }
+}
+
+async fn resolve_bus_name_owner(
+    conn: &Connection,
+    dest: zbus::names::BusName<'_>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Option<Result<String, ()>> {
+    let dbus_proxy = match run_rpc_raw_with_timeout_or_shutdown(
+        shutdown_rx,
+        rpc_timeout_duration(),
+        zbus::fdo::DBusProxy::builder(conn)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build(),
+    )
+    .await
+    {
+        None => return None,
+        Some(Ok(p)) => p,
+        Some(Err(_)) => return Some(Err(())),
+    };
+    if *shutdown_rx.borrow() {
+        return None;
+    }
+    let mut stop_rx = shutdown_rx.clone();
+    tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|&stop| stop) => None,
+        res = tokio::time::timeout(rpc_timeout_duration(), dbus_proxy.get_name_owner(dest)) => {
+            match res {
+                Ok(Ok(owner)) => Some(Ok(owner.as_str().to_string())),
+                Ok(Err(_)) | Err(_) => Some(Err(())),
+            }
         }
     }
 }
@@ -1288,10 +1331,11 @@ async fn main() {
     let mut profile_stream = None;
     let mut wc_stream = None;
     let mut owner_stream = None;
+    let mut uccd_owner: Option<String> = None;
     let mut snapshot_cache = SnapshotCache::default();
 
     macro_rules! subscribe_uccd_signals {
-        ($proxy:expr, $on_shutdown:expr) => {{
+        ($conn:expr, $proxy:expr, $on_shutdown:expr) => {{
             let need_profile = profile_stream.is_none();
             let need_wc = wc_stream.is_none();
             let need_owner = owner_stream.is_none();
@@ -1369,6 +1413,21 @@ async fn main() {
                             None
                         }
                     };
+                    if owner_stream.is_some() && uccd_owner.is_none() {
+                        match resolve_bus_name_owner(
+                            $conn,
+                            $proxy.inner().destination().clone(),
+                            &shutdown_rx,
+                        )
+                        .await
+                        {
+                            None => $on_shutdown,
+                            Some(Ok(owner)) => {
+                                uccd_owner = Some(owner);
+                            }
+                            Some(Err(())) => {}
+                        }
+                    }
                 }
             }
         }};
@@ -1382,8 +1441,8 @@ async fn main() {
             res.ok().and_then(Result::ok)
         }
     };
-    if let Some((_, ref proxy)) = conn_pair {
-        subscribe_uccd_signals!(proxy, return);
+    if let Some((ref conn, ref proxy)) = conn_pair {
+        subscribe_uccd_signals!(conn, proxy, return);
     }
     let read_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS));
     let (mut connected, mut state) = match conn_pair.as_ref() {
@@ -1401,6 +1460,7 @@ async fn main() {
                     profile_stream = None;
                     wc_stream = None;
                     owner_stream = None;
+                    uccd_owner = None;
                     snapshot_cache.clear();
                     (false, DaemonSnapshot::default())
                 }
@@ -1483,6 +1543,7 @@ async fn main() {
             profile_stream = None;
             wc_stream = None;
             owner_stream = None;
+            uccd_owner = None;
             snapshot_cache.clear();
             slow_refresh = false;
             refresh = make_refresh_interval(false);
@@ -1737,13 +1798,16 @@ async fn main() {
                     }
                     Some(Some(new_owner)) => {
                         let new_name = new_owner.as_str();
-                        if connected {
+                        if uccd_owner.is_none() {
+                            uccd_owner = Some(new_name.to_string());
+                            if !connected {
+                                info!("uccd D-Bus owner appeared ({new_name}); refreshing snapshot");
+                                snapshot_cache.clear();
+                                refresh_from_proxy!();
+                            }
+                        } else if uccd_owner.as_deref() != Some(new_name) {
                             info!("uccd D-Bus owner changed to {new_name}; resetting connection");
                             mark_disconnected!("uccd D-Bus owner changed");
-                        } else {
-                            info!("uccd D-Bus owner appeared ({new_name}); refreshing snapshot");
-                            snapshot_cache.clear();
-                            refresh_from_proxy!();
                         }
                     }
                 }
@@ -1772,13 +1836,13 @@ async fn main() {
                             res.ok().and_then(Result::ok)
                         }
                     };
-                    if let Some((_, ref proxy)) = conn_pair {
+                    if let Some((ref conn, ref proxy)) = conn_pair {
                         snapshot_cache.clear();
-                        subscribe_uccd_signals!(proxy, break);
+                        subscribe_uccd_signals!(conn, proxy, break);
                     }
                 } else if profile_stream.is_none() || wc_stream.is_none() || owner_stream.is_none() {
-                    if let Some((_, ref proxy)) = conn_pair {
-                        subscribe_uccd_signals!(proxy, break);
+                    if let Some((ref conn, ref proxy)) = conn_pair {
+                        subscribe_uccd_signals!(conn, proxy, break);
                     }
                 }
                 refresh_from_proxy!();

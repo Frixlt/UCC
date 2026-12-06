@@ -266,6 +266,14 @@ fn test_permission_denied_on_readonly_directory() {
 
     if nix::unistd::geteuid().is_root() {
         let _ = fs::remove_dir_all(&temp_dir);
+        if std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").as_deref() == Ok("1") {
+            panic!(
+                "test_permission_denied_on_readonly_directory cannot be skipped under root when UCC_REQUIRE_NON_ROOT_TESTS=1"
+            );
+        }
+        eprintln!(
+            "SKIPPED (running as root): test_permission_denied_on_readonly_directory requires non-root EUID"
+        );
         return;
     }
     // Strip write permission from directory

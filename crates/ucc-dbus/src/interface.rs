@@ -1226,7 +1226,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Display,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_webcam(enabled),
                 )
@@ -1306,7 +1306,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Display,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_display_brightness(brightness),
                 )
@@ -1343,7 +1343,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Display,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_display_refresh_rate(&display, refresh_rate),
                 )
@@ -1550,7 +1550,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_power_device_settings_json(&json),
                 )
@@ -1574,7 +1574,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     |b| b.scan_power_devices(),
                 )
@@ -1703,7 +1703,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Lighting,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_lightbar_settings_json(&json),
                 )
@@ -1728,7 +1728,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Lighting,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.trigger_lightbar_animation(force),
                 )
@@ -1753,7 +1753,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Lighting,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.trigger_lightbar_notification(dnd_active),
                 )
@@ -1782,7 +1782,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_manual_power_mode(&mode_val),
                 )
@@ -1825,7 +1825,7 @@ macro_rules! impl_uccd_methods {
                     .offload_or_checked(
                         OffloadLane::PowerGpu,
                         conn,
-                        header.sender().map(|s| s.as_str()),
+                        sender,
                         || false,
                         move |b| {
                             b.register_power_request_with_sender(
@@ -1873,7 +1873,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.unregister_power_request_with_sender(&sender_owned, &name),
                 )
@@ -1902,7 +1902,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_temp_profile(&profile_name),
                 )
@@ -1931,7 +1931,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_active_profile(&id),
                 )
@@ -1945,9 +1945,6 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                if !payload_within_limit("ApplyProfile", profile_json) {
-                    return false;
-                }
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
@@ -1971,7 +1968,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.apply_profile(&profile_json),
                 )
@@ -2035,7 +2032,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_fan_profile_cpu(&points_json),
                 )
@@ -2065,7 +2062,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_fan_profile_dgpu(&points_json),
                 )
@@ -2101,7 +2098,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.apply_fan_profiles(&fan_profiles_json),
                 )
@@ -2125,7 +2122,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     |b| b.revert_fan_profiles(),
                 )
@@ -2210,9 +2207,6 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                if !payload_within_limit("AddCustomProfile", profile_json) {
-                    return false;
-                }
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
@@ -2236,7 +2230,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.add_custom_profile(&profile_json),
                 )
@@ -2250,9 +2244,6 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                if !payload_within_limit("SaveCustomProfile", profile_json) {
-                    return false;
-                }
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
@@ -2276,7 +2267,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.save_custom_profile(&profile_json),
                 )
@@ -2305,7 +2296,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.delete_custom_profile(&profile_id),
                 )
@@ -2319,9 +2310,6 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                if !payload_within_limit("UpdateCustomProfile", profile_json) {
-                    return false;
-                }
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
@@ -2345,7 +2333,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.update_custom_profile(&profile_json),
                 )
@@ -2424,7 +2412,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_fan_profile(&name, &json),
                 )
@@ -2474,7 +2462,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_state_map(&state, &profile_id),
                 )
@@ -2503,7 +2491,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_batch_state_map(&state_map_json),
                 )
@@ -2603,7 +2591,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Lighting,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_keyboard_backlight_states_json(&keyboard_backlight_states_json),
                 )
@@ -2656,7 +2644,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Lighting,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.save_custom_keyboard_profile(&id, &name, &json),
                 )
@@ -2685,7 +2673,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Lighting,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.delete_custom_keyboard_profile(&id),
                 )
@@ -2745,7 +2733,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.save_custom_fan_profile(&id, &name, &json),
                 )
@@ -2774,7 +2762,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Profile,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.delete_custom_fan_profile(&id),
                 )
@@ -2871,7 +2859,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Charging,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_charging_profile(&profile_descriptor),
                 )
@@ -2934,7 +2922,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Charging,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_charging_priority(&priority_descriptor),
                 )
@@ -3031,7 +3019,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Charging,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_charge_start_threshold(value),
                 )
@@ -3060,7 +3048,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Charging,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_charge_end_threshold(value),
                 )
@@ -3106,7 +3094,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Charging,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_charge_type(&type_val),
                 )
@@ -3167,7 +3155,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_fdo_result(
                     OffloadLane::Misc,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     move |b| b.set_fn_lock_status(status),
                 )
                 .await
@@ -3309,7 +3297,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_nvidia_power_offset(offset),
                 )
@@ -3471,7 +3459,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.enable_water_cooler(enable),
                 )
@@ -3520,7 +3508,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_water_cooler_fan_speed(duty_cycle_percent),
                 )
@@ -3559,7 +3547,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_water_cooler_pump_voltage(voltage),
                 )
@@ -3597,7 +3585,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_water_cooler_led_color(red, green, blue, mode_val),
                 )
@@ -3621,7 +3609,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     |b| b.turn_off_water_cooler_led(),
                 )
@@ -3645,7 +3633,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     |b| b.turn_off_water_cooler_fan(),
                 )
@@ -3669,7 +3657,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     |b| b.turn_off_water_cooler_pump(),
                 )
@@ -3712,7 +3700,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Cooler,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_water_cooler_auto_control(enabled),
                 )
@@ -3899,7 +3887,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Misc,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_mode_button_action(action),
                 )
@@ -3963,7 +3951,7 @@ macro_rules! impl_uccd_methods {
                 self.offload_or_checked(
                     OffloadLane::Misc,
                     conn,
-                    header.sender().map(|s| s.as_str()),
+                    sender,
                     || false,
                     move |b| b.set_hotkey_action(key, action),
                 )

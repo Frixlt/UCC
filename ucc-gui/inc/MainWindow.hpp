@@ -316,9 +316,13 @@ namespace ucc
     QString m_currentFanProfile;
     bool m_loadedFanProfileHasWaterCooler = false;
     bool m_saveInProgress = false;
+    bool m_keyboardProfileDirty = false;
+    bool m_keyboardSaveInProgress = false;
     bool m_closing = false;
     bool m_resumingFromSleep = false;
     QPointer<QDBusPendingCallWatcher> m_pendingApplyWatcher;
+    QPointer<QDBusPendingCallWatcher> m_pendingFanApplyWatcher;
+    bool m_fanApplyInProgress = false;
     bool m_initializing = true;  // true during constructor, prevents hardware writes
 
     // Device capability flags (queried from daemon at startup)
@@ -332,6 +336,7 @@ namespace ucc
     int m_gpuDefaultPowerLimit = 0;  // Default GPU power limit in watts, queried from daemon
     int m_gpuMaxPowerLimit = 0;      // Max GPU power limit in watts, queried from daemon
     bool m_systemInfoLoaded = false;
+    bool m_cpuCoreCountLoaded = false;
     bool m_cpuFreqLimitsLoaded = false;
     bool m_lidDefaultsLoaded = false;
     bool m_capabilitiesInFlight = false;

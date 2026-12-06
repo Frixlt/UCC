@@ -336,7 +336,7 @@ void MainWindow::updateKeyboardProfileButtonStates()
 
   m_keyboardProfileCombo->setEnabled( canMutate );
   m_copyKeyboardProfileButton->setEnabled( hasProfile && canMutate );
-  m_saveKeyboardProfileButton->setEnabled( hasSelection && canMutate );
+  m_saveKeyboardProfileButton->setEnabled( hasSelection && canMutate && !m_keyboardSaveInProgress );
   m_removeKeyboardProfileButton->setEnabled( canRemove && canMutate );
 }
 
@@ -376,6 +376,8 @@ void MainWindow::onKeyboardBrightnessChanged( int value )
 
   if ( m_initializing || readOnlyPreview )
     return;
+
+  m_keyboardProfileDirty = true;
 
   // Update visualizer preview - block colorsChanged signal to avoid double hardware write
   if ( m_keyboardVisualizer )
@@ -479,6 +481,7 @@ void MainWindow::onKeyboardColorClicked()
     return;
   if ( color.isValid() )
   {
+    m_keyboardProfileDirty = true;
     // Update visualizer if it exists
     if ( m_keyboardVisualizer )
       m_keyboardVisualizer->setGlobalColor( color );
@@ -537,6 +540,8 @@ void MainWindow::onKeyboardVisualizerColorsChanged()
   if ( m_initializing || readOnlyPreview )
     return;
 
+  m_keyboardProfileDirty = true;
+
   if ( statesArray.empty() )
     return;
 
@@ -577,6 +582,7 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
     return;
   }
 
+  m_keyboardProfileDirty = false;
   QJsonDocument doc = QJsonDocument::fromJson( json.toUtf8() );
 
   // Parse as object first to check for top-level brightness
@@ -792,7 +798,7 @@ void MainWindow::onCopyKeyboardProfileClicked()
 
 void MainWindow::onSaveKeyboardProfileClicked()
 {
-  if ( readOnlyPreview )
+  if ( readOnlyPreview || m_keyboardSaveInProgress )
     return;
 
   QString currentId = m_keyboardProfileCombo->currentData().toString();
@@ -805,26 +811,37 @@ void MainWindow::onSaveKeyboardProfileClicked()
   if ( currentId.isEmpty() )
     currentId = QUuid::createUuid().toString( QUuid::WithoutBraces );
 
+  m_keyboardSaveInProgress = true;
+  updateKeyboardProfileButtonStates();
+
   auto finishSave = [this, currentId, currentName]( const QString &json ) {
     if ( m_closing )
+    {
+      m_keyboardSaveInProgress = false;
       return;
+    }
     if ( json.isEmpty() )
     {
+      m_keyboardSaveInProgress = false;
+      updateKeyboardProfileButtonStates();
       QMessageBox::warning( this, "Save Failed", "Unable to get current keyboard state." );
       return;
     }
     m_profileManager->setKeyboardProfileAsync( currentId, currentName, json, this,
       [this, currentId, currentName, json]( bool ok, const QString &err ) {
+        m_keyboardSaveInProgress = false;
         if ( m_closing )
           return;
         if ( !ok )
         {
+          updateKeyboardProfileButtonStates();
           QMessageBox::warning(
             this, "Save Failed",
             err.isEmpty() ? QStringLiteral( "Failed to save keyboard profile." )
                           : QStringLiteral( "Failed to save keyboard profile: %1" ).arg( err ) );
           return;
         }
+        m_keyboardProfileDirty = false;
 
         // Select the saved profile (especially when newly created) without firing a duplicate apply
         if ( m_keyboardProfileCombo )
@@ -898,7 +915,12 @@ void MainWindow::onSaveKeyboardProfileClicked()
     readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
       [this, gen, finishSave]( std::optional< QVariant > states ) {
         if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
+        {
+          m_keyboardSaveInProgress = false;
+          if ( !m_closing )
+            updateKeyboardProfileButtonStates();
           return;
+        }
         QString json;
         if ( states )
         {

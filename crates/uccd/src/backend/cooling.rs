@@ -1373,6 +1373,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_water_cooler_auto_control_impl(&self, enabled: bool) -> bool {
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };

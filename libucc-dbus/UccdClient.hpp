@@ -18,6 +18,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QJsonObject>
 #include <QDBusInterface>
 #include <QDBusConnection>
 #include <QDBusPendingCallWatcher>
@@ -61,6 +62,7 @@ public:
   ~UccdClient() override = default;
 
   // System Information
+  static QJsonObject normalizeSystemInfoJson( QJsonObject object );
   std::optional< std::string > getSystemInfoJSON();
   std::optional< bool > isDeviceSupported();
   DeviceSupportStatus checkDeviceSupport( QString *errorDetail = nullptr );

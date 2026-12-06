@@ -88,7 +88,7 @@ QWidget *createAboutPage(QWidget *parent) {
   const char *names[] = {"aboutVersion","aboutCommit","aboutQtVersion","aboutArchitecture"};
   for (int i=0;i<4;++i) {
     auto *column = new QVBoxLayout;column->setSpacing(5);column->addWidget(text(labels[i],"muted"));
-    auto *value = text(values[i],"detailValue");value->setObjectName(names[i]);value->setProperty("aboutMetadata",true);column->addWidget(value);metadata->addLayout(column,1);
+    auto *value = text(values[i],names[i]);value->setProperty("aboutMetadata",true);column->addWidget(value);metadata->addLayout(column,1);
   }
   hero->addLayout(metadata);
   auto *actions = new QHBoxLayout;actions->setSpacing(8);
@@ -137,7 +137,7 @@ QWidget *createAboutPage(QWidget *parent) {
   QObject::connect(saveLogs,&QCheckBox::toggled,diagnostics,[saveLogs,loggingStatus](bool enabled) {
     if(!AppLogging::setEnabled(enabled)) {
       const QSignalBlocker blocker(saveLogs);saveLogs->setChecked(AppLogging::isEnabled());
-      loggingStatus->setText("Could not enable logging: "+AppLogging::lastError());return;
+      loggingStatus->setText((enabled ? "Could not enable logging: " : "Could not disable logging: ")+AppLogging::lastError());return;
     }
     loggingStatus->setText(enabled ? "Logging enabled. Reproduce the issue and share the newest log file." : "Logging disabled. Existing files remain in the logs folder.");
   });

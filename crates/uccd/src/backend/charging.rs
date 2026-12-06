@@ -1871,6 +1871,12 @@ impl LiveUccdBackend {
     ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
         use ucc_contracts::{ActionError, ActionErrorCode};
 
+        if ucc_config::is_read_only_preview() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ReadOnlyPreview,
+                "daemon is running in read-only preview mode",
+            ));
+        }
         if self.is_vendor_unsupported() {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::CapabilityUnavailable,
@@ -2068,10 +2074,12 @@ impl LiveUccdBackend {
             (res, my_start_seq, my_end_seq)
         }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
 
-        let is_latest_pair = start_seq_ctl.seq.load(Ordering::SeqCst) == my_start_seq
-            && end_seq_ctl.seq.load(Ordering::SeqCst) == my_end_seq;
+        let start_seq = start_seq_ctl.seq.load(Ordering::SeqCst);
+        let end_seq = end_seq_ctl.seq.load(Ordering::SeqCst);
+        let is_latest_pair = start_seq == my_start_seq && end_seq == my_end_seq;
+        let both_superseded = start_seq != my_start_seq && end_seq != my_end_seq;
         if let Some(reason) = degraded_rollback {
-            if is_latest_pair {
+            if !both_superseded {
                 return Err(self.paired_charge_rollback_error(reason, false));
             }
             return Err(ActionError::retryable(

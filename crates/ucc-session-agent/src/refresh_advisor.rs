@@ -512,11 +512,7 @@ impl RefreshAdvisor {
             else {
                 continue;
             };
-            if plan.target_hz.is_finite()
-                && w == plan.width
-                && h == plan.height
-                && (hz - plan.target_hz).abs() < 2.0
-            {
+            if w == plan.width && h == plan.height && (hz - plan.target_hz).abs() < 2.0 {
                 return true;
             }
         }

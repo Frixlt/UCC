@@ -187,6 +187,8 @@ private:
   quint64 m_wcLedGen = 0;
   bool m_lastAppliedLedEnabled = true;
   int m_lastAppliedLedModeIndex = 0;
+  bool m_renameBusy = false;
+  quint64 m_renameGen = 0;
 };
 
 } // namespace ucc

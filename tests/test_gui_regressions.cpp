@@ -963,6 +963,7 @@ private slots:
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("PATH"), fakeBinDir.path() + QStringLiteral(":/usr/bin:/bin"));
     env.insert(QStringLiteral("XDG_CURRENT_DESKTOP"), QStringLiteral("KDE"));
+    env.remove(QStringLiteral("XKB_DEFAULT_LAYOUT"));
 
     QProcess probe;
     probe.setProcessEnvironment(env);

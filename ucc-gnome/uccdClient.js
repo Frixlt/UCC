@@ -368,7 +368,6 @@ export class UccdClient {
     }
 
     async setWebcamEnabled(v) {
-        // Try both method names for compatibility
         return await this._callVoid('SetWebcam', [v], 'b');
     }
 

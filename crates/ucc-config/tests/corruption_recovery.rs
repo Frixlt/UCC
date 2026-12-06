@@ -355,6 +355,14 @@ fn test_atomic_write_preserves_target_on_failure() {
     // 2. Make target file read-only to simulate write failure
     if nix::unistd::geteuid().is_root() {
         let _ = fs::remove_dir_all(&temp_dir);
+        if std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").as_deref() == Ok("1") {
+            panic!(
+                "test_atomic_write_preserves_target_on_failure cannot be skipped under root when UCC_REQUIRE_NON_ROOT_TESTS=1"
+            );
+        }
+        eprintln!(
+            "SKIPPED (running as root): test_atomic_write_preserves_target_on_failure requires non-root EUID"
+        );
         return;
     }
     fs::set_permissions(&config_file, fs::Permissions::from_mode(0o444)).expect("set readonly");
@@ -669,6 +677,14 @@ fn readonly_target_file_rejected_cross_platform_and_no_temp_left() {
     #[cfg(unix)]
     {
         if nix::unistd::geteuid().is_root() {
+            if std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").as_deref() == Ok("1") {
+                panic!(
+                    "readonly_target_file_rejected_cross_platform_and_no_temp_left cannot be skipped under root when UCC_REQUIRE_NON_ROOT_TESTS=1"
+                );
+            }
+            eprintln!(
+                "SKIPPED (running as root): readonly_target_file_rejected_cross_platform_and_no_temp_left requires non-root EUID"
+            );
             return;
         }
     }

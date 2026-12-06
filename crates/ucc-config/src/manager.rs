@@ -189,6 +189,19 @@ impl ConfigManager {
     /// 3. System config path (`/etc/ucc/settings`, falling back to `/etc/ucc/settings.json`).
     /// 4. None (indicating default settings should be generated).
     pub fn resolve_read_path(&self) -> Option<PathBuf> {
+        #[cfg(unix)]
+        let euid = nix::unistd::geteuid().as_raw();
+        #[cfg(not(unix))]
+        let euid = 1000;
+
+        self.resolve_read_path_for_euid(euid)
+    }
+
+    /// Determines the active file path to read from for an explicit effective UID (`euid`).
+    ///
+    /// When `euid == 0`, per-user config paths are skipped so a root process never reads an
+    /// unprivileged user's configuration.
+    pub fn resolve_read_path_for_euid(&self, euid: u32) -> Option<PathBuf> {
         if let Some(ref p) = self.custom_path {
             if entry_exists(p) || Self::backup_paths(p).iter().any(|b| entry_exists(b)) {
                 return Some(p.clone());
@@ -196,12 +209,7 @@ impl ConfigManager {
             return None;
         }
 
-        #[cfg(unix)]
-        let is_root = nix::unistd::geteuid().is_root();
-        #[cfg(not(unix))]
-        let is_root = false;
-
-        if !is_root {
+        if euid != 0 {
             if let Some(user_path) = user_config_path() {
                 if entry_exists(&user_path)
                     || Self::backup_paths(&user_path)

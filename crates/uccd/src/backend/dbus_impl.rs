@@ -1941,14 +1941,16 @@ impl UccdBackend for LiveUccdBackend {
         if !self.capabilities.device.ctgp_supported {
             return false;
         }
-        let has_nvml_limit = self
-            .read_rw(&self.latest_telemetry)
-            .as_ref()
-            .and_then(|s| s.dgpu.as_ref())
-            .is_some_and(|d| {
-                d.max_power_limit_w
-                    .is_some_and(|w| w.is_finite() && w > 0.0)
-            });
+        let has_nvml_limit = self.nvml_wrapper().is_some()
+            && self
+                .read_rw(&self.latest_telemetry)
+                .as_ref()
+                .and_then(|s| s.dgpu.as_ref())
+                .is_some_and(|d| {
+                    d.bdf.is_some()
+                        && d.max_power_limit_w
+                            .is_some_and(|w| w.is_finite() && w > 0.0)
+                });
         has_nvml_limit
             || self.nvidia_ctgp_sysfs_path().is_some()
             || self.platform.read_ctgp_limits().is_some()
@@ -2529,18 +2531,20 @@ impl UccdBackend for LiveUccdBackend {
         );
         let mut revoked_disconnected_caller = false;
         if let Some(before_seq) = sender_disconnect_seq_before {
-            if outcome_committed
-                && self
+            if outcome_committed {
+                let sender_disconnect_seq_after = self
                     .lock_mutex(&self.disconnected_senders)
                     .0
                     .get(caller)
                     .copied()
-                    .unwrap_or(0)
-                    > before_seq
-            {
-                let _ = self.facade.revoke_session_leases(caller);
-                self.reconcile_expired_temp_profile_leases();
-                revoked_disconnected_caller = true;
+                    .unwrap_or_else(|| {
+                        self.disconnected_senders_evicted_seq.load(Ordering::SeqCst)
+                    });
+                if sender_disconnect_seq_after > before_seq {
+                    let _ = self.facade.revoke_session_leases(caller);
+                    self.reconcile_expired_temp_profile_leases();
+                    revoked_disconnected_caller = true;
+                }
             }
         }
 

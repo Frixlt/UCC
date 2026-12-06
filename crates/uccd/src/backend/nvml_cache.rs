@@ -35,6 +35,7 @@ impl LiveUccdBackend {
         let mut cache = self.lock_mutex(&self.nvml_power_cache);
         cache.cache_epoch = cache.cache_epoch.wrapping_add(1);
         cache.default_power_limit_w = None;
+        cache.power_offset = None;
     }
 
     /// Returns the cached NVIDIA default power limit (watts) if populated.
@@ -286,6 +287,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_nvidia_power_offset_impl(&self, offset: i32) -> bool {
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };

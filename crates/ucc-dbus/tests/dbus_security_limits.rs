@@ -364,19 +364,58 @@ fn t_sec_08_dbus_policy_conf_allows_legacy_alias_and_restricts_method_call() {
     let conf_path = manifest.join("../../uccd/com.uniwill.uccd.conf");
     let content = std::fs::read_to_string(&conf_path).expect("read com.uniwill.uccd.conf");
 
+    let default_start = content
+        .find("<policy context=\"default\">")
+        .expect("com.uniwill.uccd.conf must define `<policy context=\"default\">`");
+    let default_after = &content[default_start..];
+    let default_end = default_after
+        .find("</policy>")
+        .expect("unterminated `<policy context=\"default\">` block");
+    let default_section = &default_after[..default_end];
+
+    let mut allow_tags = Vec::new();
+    let mut rest = default_section;
+    while let Some(start) = rest.find("<allow") {
+        let after = &rest[start..];
+        let end = after.find("/>").expect("unterminated <allow tag");
+        let normalized: String = after[..end + 2]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        allow_tags.push(normalized);
+        rest = &after[end + 2..];
+    }
+
     assert!(
-        content.contains("send_interface=\"de.uniwill.uccd\"")
-            || content.contains("send_destination=\"de.uniwill.uccd\""),
+        allow_tags.iter().any(|tag| {
+            tag.contains("send_interface=\"de.uniwill.uccd\"")
+                || tag.contains("send_destination=\"de.uniwill.uccd\"")
+        }),
         "com.uniwill.uccd.conf must allow legacy de.uniwill.uccd interface per DIFF-09"
     );
     assert!(
-        content.contains("send_type=\"method_call\""),
+        allow_tags
+            .iter()
+            .any(|tag| tag.contains("send_type=\"method_call\"")),
         "client <allow send_destination=... rules must restrict send_type=\"method_call\""
     );
+
+    let receive_com_tags: Vec<&String> = allow_tags
+        .iter()
+        .filter(|tag| tag.contains("receive_sender=\"com.uniwill.uccd\""))
+        .collect();
     assert!(
-        !content.contains("<policy context=\"default\">\n                <allow receive_sender=\"com.uniwill.uccd\""),
-        "default policy should not blindly broadcast signals via unrestricted receive_sender"
+        !receive_com_tags.is_empty(),
+        "default policy must include explicit signal receive rules for com.uniwill.uccd"
     );
+    for tag in receive_com_tags {
+        assert!(
+            tag.contains("receive_type=\"signal\"")
+                && tag.contains("receive_interface=\"")
+                && !tag.contains("receive_interface=\"\""),
+            "default policy receive_sender=\"com.uniwill.uccd\" rule must specify receive_type=\"signal\" and an explicit receive_interface; got: {tag}"
+        );
+    }
 }
 
 // Re-export check helper to keep UccdInterface directly constructible

@@ -428,18 +428,30 @@ bool UccdClient::callVoidMethod( const QString &method, const Args &...args ) co
 }
 
 // System Information
+QJsonObject UccdClient::normalizeSystemInfoJson( QJsonObject object )
+{
+  // Preserve OEM identity even when a still-running older daemon reports the
+  // compatibility alias as its model. This only changes presentation.
+  if ( object.value( "sysVendor" ).toString().compare( "MECHREVO", Qt::CaseInsensitive ) == 0 &&
+       !object.value( "boardName" ).toString().isEmpty() )
+  {
+    object["manufacturer"] = "MECHREVO";
+    object["laptopModel"] = "MECHREVO " + object.value( "boardName" ).toString();
+  }
+  return object;
+}
+
 std::optional< std::string > UccdClient::getSystemInfoJSON()
 {
   if ( auto result = callMethod< QString >( "GetSystemInfoJSON" ) )
   {
-    // Preserve OEM identity even when a still-running older daemon reports the
-    // compatibility alias as its model. This only changes presentation.
-    auto object = QJsonDocument::fromJson(result->toUtf8()).object();
-    if (object.value("sysVendor").toString().compare("MECHREVO", Qt::CaseInsensitive) == 0 &&
-        !object.value("boardName").toString().isEmpty()) {
-      object["manufacturer"] = "MECHREVO";
-      object["laptopModel"] = "MECHREVO " + object.value("boardName").toString();
-      return QJsonDocument(object).toJson(QJsonDocument::Compact).toStdString();
+    const auto doc = QJsonDocument::fromJson( result->toUtf8() );
+    if ( doc.isObject() )
+    {
+      const auto raw = doc.object();
+      const auto normalized = normalizeSystemInfoJson( raw );
+      if ( normalized != raw )
+        return QJsonDocument( normalized ).toJson( QJsonDocument::Compact ).toStdString();
     }
     return result->toStdString();
   }

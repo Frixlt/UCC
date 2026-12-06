@@ -1162,7 +1162,13 @@ pub fn write_atomic_with_gate(
                             .unwrap_or(false)
                     });
                     if !has_valid_backup {
-                        let _ = rotate_backup(&target_bytes, &bak_path);
+                        if let Err(err) = rotate_backup(&target_bytes, &bak_path) {
+                            tracing::warn!(
+                                path = %bak_path.display(),
+                                error = %err,
+                                "Failed to write fallback .bak copy"
+                            );
+                        }
                     }
                 }
             }

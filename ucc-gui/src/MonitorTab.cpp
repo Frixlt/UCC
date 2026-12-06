@@ -967,7 +967,7 @@ void MonitorTab::installHoverCallout( QChart *chart )
   for ( auto *abstractSeries : chart->series() )
   {
     auto *ls = qobject_cast< QLineSeries * >( abstractSeries );
-    if ( !ls || ls->property( "_isAnchor" ).toBool() )
+    if ( !ls || ls->property( "_isAnchor" ).toBool() || ls->name().isEmpty() )
       continue;
 
     connect( ls, &QLineSeries::hovered,

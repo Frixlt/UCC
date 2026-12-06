@@ -84,14 +84,13 @@ impl LiveUccdBackend {
     }
 
     /// Selects best backlight device using `DisplayBacklight.hpp` priority (DRM topology + `raw`>`platform`>`firmware`).
-    /// Standard Linux `amdgpu_bl` is non-inverted, so `is_amdgpu` inversion is disabled.
-    pub(super) fn discover_backlight_device(&self) -> Option<(PathBuf, i32, bool)> {
+    pub(super) fn discover_backlight_device(&self) -> Option<(PathBuf, i32)> {
         let bl_dir = self.sys_root.join("sys/class/backlight");
         let Ok(mut entries) = self.sysfs.read_dir(&bl_dir) else {
             return None;
         };
         entries.sort();
-        let mut best: Option<(i32, PathBuf, i32, bool)> = None;
+        let mut best: Option<(i32, PathBuf, i32)> = None;
         for entry in entries {
             let Ok(max_raw) = self.sysfs.read(&entry.join("max_brightness")) else {
                 continue;
@@ -113,19 +112,18 @@ impl LiveUccdBackend {
                 _ => 0,
             };
             let score = topo * 10 + type_bonus;
-            let is_amdgpu = false;
 
             match best {
-                Some((best_score, _, _, _)) if score <= best_score => {}
+                Some((best_score, _, _)) if score <= best_score => {}
                 _ => {
-                    best = Some((score, entry, max_val, is_amdgpu));
+                    best = Some((score, entry, max_val));
                 }
             }
         }
-        best.map(|(_, path, max_val, is_amdgpu)| (path, max_val, is_amdgpu))
+        best.map(|(_, path, max_val)| (path, max_val))
     }
 
-    fn read_backlight_percent(&self, dev: &Path, max_val: i32, is_amdgpu: bool) -> i32 {
+    fn read_backlight_percent(&self, dev: &Path, max_val: i32) -> i32 {
         let raw = self
             .sysfs
             .read(&dev.join("actual_brightness"))
@@ -134,11 +132,7 @@ impl LiveUccdBackend {
             .and_then(|s| s.trim().parse::<i32>().ok());
         match raw {
             Some(v) if v >= 0 => {
-                let adjusted = if is_amdgpu {
-                    (max_val - v).clamp(0, max_val)
-                } else {
-                    v.clamp(0, max_val)
-                };
+                let adjusted = v.clamp(0, max_val);
                 ((f64::from(adjusted) / f64::from(max_val)) * 100.0)
                     .round()
                     .clamp(0.0, 100.0) as i32
@@ -148,10 +142,10 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_display_brightness_impl(&self) -> i32 {
-        let Some((dev, max_val, is_amdgpu)) = self.discover_backlight_device() else {
+        let Some((dev, max_val)) = self.discover_backlight_device() else {
             return -1;
         };
-        self.read_backlight_percent(&dev, max_val, is_amdgpu)
+        self.read_backlight_percent(&dev, max_val)
     }
 
     pub(super) fn set_display_brightness_internal(&self, brightness: i32) -> bool {
@@ -174,7 +168,7 @@ impl LiveUccdBackend {
         if !(0..=100).contains(&brightness) || aborted() {
             return false;
         }
-        let Some((dev, max_val, is_amdgpu)) = self.discover_backlight_device() else {
+        let Some((dev, max_val)) = self.discover_backlight_device() else {
             return false;
         };
         let brightness_path = dev.join("brightness");
@@ -182,12 +176,9 @@ impl LiveUccdBackend {
         if aborted() {
             return false;
         }
-        let mut raw = ((f64::from(brightness) / 100.0) * f64::from(max_val))
+        let raw = ((f64::from(brightness) / 100.0) * f64::from(max_val))
             .round()
             .clamp(0.0, f64::from(max_val)) as i32;
-        if is_amdgpu {
-            raw = (max_val - raw).clamp(0, max_val);
-        }
         let actual_path = dev.join("actual_brightness");
         let mut has_actual = true;
         if prev_raw
@@ -211,11 +202,7 @@ impl LiveUccdBackend {
             return false;
         }
         let raw_to_percent = |v: i32| -> i32 {
-            let adjusted = if is_amdgpu {
-                (max_val - v).clamp(0, max_val)
-            } else {
-                v.clamp(0, max_val)
-            };
+            let adjusted = v.clamp(0, max_val);
             ((f64::from(adjusted) / f64::from(max_val)) * 100.0)
                 .round()
                 .clamp(0.0, 100.0) as i32
@@ -703,11 +690,13 @@ impl LiveUccdBackend {
                                     h_s.parse::<i32>(),
                                     hz_part.parse::<f64>(),
                                 ) {
-                                    let hz = hz_f.round() as i32;
-                                    if w > 0 && h > 0 && hz > 0 {
-                                        let rates = grouped.entry((w, h)).or_default();
-                                        if !rates.contains(&hz) {
-                                            rates.push(hz);
+                                    if hz_f.is_finite() {
+                                        let hz = hz_f.round() as i32;
+                                        if w > 0 && h > 0 && (20..=1000).contains(&hz) {
+                                            let rates = grouped.entry((w, h)).or_default();
+                                            if !rates.contains(&hz) {
+                                                rates.push(hz);
+                                            }
                                         }
                                     }
                                 }

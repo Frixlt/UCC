@@ -95,7 +95,7 @@ function mapPowerState(raw) {
  *
  * GLib.KeyFile.get_value() returns the raw line value, so we must:
  * 1. Strip the surrounding double-quotes
- * 2. Unescape INI encoding (\x -> x)
+ * 2. Unescape QSettings::IniFormat sequences (\xNN, \\, \", \n, \r, \t, \0)
  * 3. Strip the @ByteArray(...) wrapper
  * before JSON.parse() can consume the payload.
  */
@@ -105,8 +105,48 @@ function unwrapQByteArray(raw) {
     // 1. Strip surrounding double-quotes added by QSettings IniFormat
     if (val.startsWith('"') && val.endsWith('"'))
         val = val.slice(1, -1);
-    // 2. Unescape: \" -> ", \\ -> \ (any \x -> x in one pass)
-    val = val.replace(/\\(.)/g, '$1');
+    // 2. Unescape QSettings::IniFormat sequences (\xNN, \\, \", \n, \r, \t, \0)
+    //    Collect raw bytes so multi-byte UTF-8 sequences (e.g. Cyrillic) decode intact.
+    const bytes = [];
+    const encoder = new TextEncoder();
+    for (let i = 0; i < val.length; i++) {
+        if (val[i] === '\\' && i + 1 < val.length) {
+            const next = val[i + 1];
+            if (next === 'x' && i + 3 < val.length && /^[0-9a-fA-F]{2}$/.test(val.slice(i + 2, i + 4))) {
+                bytes.push(parseInt(val.slice(i + 2, i + 4), 16));
+                i += 3;
+                continue;
+            }
+            switch (next) {
+                case '\\': bytes.push(0x5c); i++; continue;
+                case '"':  bytes.push(0x22); i++; continue;
+                case 'n':  bytes.push(0x0a); i++; continue;
+                case 'r':  bytes.push(0x0d); i++; continue;
+                case 't':  bytes.push(0x09); i++; continue;
+                case '0':  bytes.push(0x00); i++; continue;
+                default: {
+                    const cp = val.codePointAt(i + 1);
+                    if (cp < 0x80) {
+                        bytes.push(cp);
+                    } else {
+                        for (const b of encoder.encode(String.fromCodePoint(cp)))
+                            bytes.push(b);
+                    }
+                    i += cp > 0xffff ? 2 : 1;
+                    continue;
+                }
+            }
+        }
+        const cp = val.codePointAt(i);
+        if (cp < 0x80) {
+            bytes.push(cp);
+        } else {
+            for (const b of encoder.encode(String.fromCodePoint(cp)))
+                bytes.push(b);
+            if (cp > 0xffff) i++;
+        }
+    }
+    val = new TextDecoder('utf-8').decode(Uint8Array.from(bytes));
     // 3. Strip @ByteArray(...) wrapper
     const m = val.match(/^@ByteArray\((.*)\)$/s);
     return m ? m[1] : val;
@@ -128,7 +168,7 @@ class UccIndicator extends PanelMenu.Button {
         this._lastBrightnessSent = null;
         this._lastWcFanSent = null;
 
-        // Panel icon - use the project's own tray icon (installed to share/pixmaps)
+        // Panel icon - use the project's own tray icon (installed to share/icons/hicolor)
         this._icon = new St.Icon({
             icon_name: 'ucc-tray',
             style_class: 'system-status-icon',
@@ -382,9 +422,9 @@ class UccIndicator extends PanelMenu.Button {
         box.add_child(gpuGrid);
 
         // Water cooler metrics (hidden until supported)
-        this._wcMetricsBox = new St.BoxLayout({ ...boxOrientationProps(true), style_class: 'ucc-cpu-gpu-model' });
+        this._wcMetricsBox = new St.BoxLayout({ ...boxOrientationProps(true), style_class: 'ucc-grid' });
         this._wcMetricsBox.visible = false;
-        this._wcMetricsBox.add_child(new St.Label({ text: 'Water Cooler', style_class: 'ucc-section-title' }));
+        this._wcMetricsBox.add_child(new St.Label({ text: 'Water Cooler', style_class: 'ucc-cpu-gpu-model' }));
         this._lWcFan  = labelRow('Fan');   this._wcMetricsBox.add_child(this._lWcFan.box);
         this._lWcPump = labelRow('Pump');  this._wcMetricsBox.add_child(this._lWcPump.box);
         box.add_child(this._wcMetricsBox);
@@ -396,8 +436,8 @@ class UccIndicator extends PanelMenu.Button {
     //               like the Power Mode / Wi-Fi / Bluetooth selectors)
 
     _buildProfileTab() {
-        // We use a PopupMenuSection so we get native GNOME menu items
-        // with ornament support (Ornament.DOT for the active choice).
+        // Scrollable container (St.ScrollView + St.BoxLayout) populated with
+        // _makeChooserRow() items for profile and fan profile selection.
         const scroll = new St.ScrollView({
             style_class: 'ucc-profile-scroll',
             x_expand: true,
@@ -1011,6 +1051,7 @@ class UccIndicator extends PanelMenu.Button {
             if (!supported) {
                 console.log('[UCC] Device not supported — hiding indicator');
                 this._stopTimers();
+                this.menu?.close();
                 this.visible = false;
                 return;
             }
@@ -1607,7 +1648,7 @@ class UccIndicator extends PanelMenu.Button {
             if (btn.reactive !== enabled) btn.reactive = enabled;
         }
 
-        // Enable/LED toggles: require wcConnected
+        // LED toggle: requires wcConnected (enable toggle stays active)
         if (this._wcLedSwitch && this._wcLedSwitch.reactive !== wcConnected) {
             this._wcLedSwitch.reactive = wcConnected;
         }
@@ -1628,15 +1669,17 @@ class UccIndicator extends PanelMenu.Button {
 
             this._uccrcMonitorChangedId = this._uccrcMonitor.connect('changed', (_monitor, changedFile, otherFile, eventType) => {
                 if (this._destroyed) return;
-                // React to CREATED / CHANGED / CHANGES_DONE_HINT / atomic rename for uccrc
+                // React to CREATED / CHANGED / CHANGES_DONE_HINT / DELETED / atomic rename/move for uccrc
                 const isTarget = changedFile?.get_basename() === 'uccrc' ||
                     otherFile?.get_basename() === 'uccrc';
                 if (!isTarget) return;
                 if (eventType !== Gio.FileMonitorEvent.CHANGES_DONE_HINT &&
                     eventType !== Gio.FileMonitorEvent.CREATED &&
                     eventType !== Gio.FileMonitorEvent.CHANGED &&
+                    eventType !== Gio.FileMonitorEvent.DELETED &&
                     eventType !== Gio.FileMonitorEvent.RENAMED &&
                     eventType !== Gio.FileMonitorEvent.MOVED_IN &&
+                    eventType !== Gio.FileMonitorEvent.MOVED_OUT &&
                     eventType !== Gio.FileMonitorEvent.MOVED) return;
 
                 // Debounce: delay reload slightly (some editors do delete + create)

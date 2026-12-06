@@ -864,6 +864,21 @@ impl LiveUccdBackend {
             return true;
         }
 
+        self.blank_lid_lighting();
+        true
+    }
+
+    /// Blanks lid-logo, keyboard backlight, and optional water cooler LED in RAM while `lid_closed == true`.
+    pub(super) fn blank_lid_lighting(&self) {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || !self.facade.allows_mutation()
+            || !self.is_lid_closed()
+        {
+            return;
+        }
         {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown()
@@ -944,7 +959,6 @@ impl LiveUccdBackend {
                 }
             }
         }
-        true
     }
 
     /// Returns `true` when `uccd` has a configured lid-close policy (either on the active profile
@@ -1401,10 +1415,7 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if ucc_config::is_read_only_preview()
-            || self.shutting_down.load(Ordering::SeqCst)
-            || json_str.len() > 1024 * 1024
-        {
+        if json_str.len() > 1024 * 1024 {
             return false;
         }
         let trimmed_id = id.trim();
@@ -1489,6 +1500,9 @@ impl LiveUccdBackend {
             || incoming_obj.contains_key("managed")
             || incoming_obj.contains_key("silent_mode")
             || incoming_obj.contains_key("welcome_anim");
+        if !has_front_fields && !has_lid_logo {
+            return false;
+        }
         let is_logo_only = has_lid_logo && !has_front_fields;
         let is_front_only = has_front_fields && !has_lid_logo;
         if self.write_aborted_by_shutdown() {
@@ -1517,7 +1531,7 @@ impl LiveUccdBackend {
             } else if is_front_only {
                 merged_cfg.merge_front_from_json(&val)
             } else {
-                Ok(())
+                return false;
             };
             if merge_res.is_err() {
                 return false;
@@ -1636,7 +1650,10 @@ impl LiveUccdBackend {
                 disconnected.1.push_back(owner.to_string());
                 if disconnected.1.len() > 1024 {
                     if let Some(oldest) = disconnected.1.pop_front() {
-                        disconnected.0.remove(&oldest);
+                        if let Some(old_seq) = disconnected.0.remove(&oldest) {
+                            self.disconnected_senders_evicted_seq
+                                .fetch_max(old_seq, Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -1693,6 +1710,9 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if !self.facade.allows_mutation() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return false;
+        }
         if json_str.len() > 1024 * 1024 {
             tracing::warn!(
                 len = json_str.len(),
@@ -1775,6 +1795,9 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if !self.facade.allows_mutation() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return false;
+        }
         let scanned = self.power_devices.scan();
         if PowerDeviceController::validate(&scanned).is_err() {
             return false;

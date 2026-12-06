@@ -205,6 +205,7 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         && power_state.is_none()
         && active_profile.is_none()
         && power_policy.is_none()
+        && driver_health.is_none()
         && cpu.temperature.is_none()
         && cpu.frequency.is_none()
         && cpu.power.is_none()

@@ -400,13 +400,18 @@ impl SettingsManager {
             Err(_) => {}
         }
 
-        // Fallback to .bak or .backup
-        let candidate_backups = [
+        // Fallback to .bak or .backup (deduplicated while preserving priority order)
+        let mut candidate_backups = Vec::with_capacity(4);
+        for candidate in [
             append_suffix(&self.settings_file, ".bak"),
             append_suffix(&self.settings_file, ".backup"),
             self.settings_file.with_extension("json.backup"),
             self.settings_file.with_extension("bak"),
-        ];
+        ] {
+            if !candidate_backups.contains(&candidate) {
+                candidate_backups.push(candidate);
+            }
+        }
 
         for backup_file in &candidate_backups {
             if let Ok(content) = read_bounded_to_string(backup_file) {

@@ -446,11 +446,25 @@ impl LiveUccdBackend {
             || self.is_ec_poisoned()
     }
 
+    fn mark_facade_partial_degraded(&self) {
+        let _ = self
+            .facade
+            .state_store()
+            .try_commit_transition_result(None, |st| {
+                st.applied.mode_reapply_pending = true;
+                if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                    *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                }
+                Ok::<_, ()>(())
+            });
+    }
+
     pub(super) fn mark_rollback_dirty_if_live_abort(&self) {
         if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
             *self.lock_mutex(&self.last_applied_profile_state) = None;
             *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
             self.set_mode_reapply_pending(true);
+            self.mark_facade_partial_degraded();
         }
     }
 
@@ -711,6 +725,7 @@ impl LiveUccdBackend {
             *self.lock_mutex(&self.last_applied_profile_state) = None;
             *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
             self.set_mode_reapply_pending(true);
+            self.mark_facade_partial_degraded();
         }
         ok
     }
@@ -760,6 +775,7 @@ impl LiveUccdBackend {
             *self.lock_mutex(&self.last_applied_profile_state) = None;
             *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
             self.set_mode_reapply_pending(true);
+            self.mark_facade_partial_degraded();
         }
         ApplyOutcome::Failed
     }
@@ -1019,12 +1035,12 @@ impl LiveUccdBackend {
         // Reconcile cTGP (no swallowed errors)
         if let Some(offset) = latest.profile.nvidia_ctgp_offset {
             if self.has_ctgp_controller()
-                && !self
+                && self
                     .set_nvidia_power_offset_internal_checked(
                         offset,
                         allow_during_shutdown_rollback,
                     )
-                    .is_some()
+                    .is_none()
             {
                 warn!(offset, "reconcile: set_nvidia_power_offset_internal failed");
                 repair_ok = false;
@@ -1138,6 +1154,7 @@ impl LiveUccdBackend {
             *self.lock_mutex(&self.last_applied_profile_state) = None;
             *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
             self.set_mode_reapply_pending(true);
+            self.mark_facade_partial_degraded();
             ApplyOutcome::Failed
         }
     }

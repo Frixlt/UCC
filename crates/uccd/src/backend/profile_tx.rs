@@ -322,26 +322,6 @@ impl LiveUccdBackend {
             );
             return ApplyOutcome::Failed;
         }
-        if let Some(max_temp_c) = profile.cpu.max_temp_c {
-            if !(80..=105).contains(&max_temp_c) {
-                warn!(
-                    profile_id = %profile.id,
-                    max_temp_c,
-                    "Profile apply failed: cpu.max_temp_c outside 80..=105 C"
-                );
-                return ApplyOutcome::Failed;
-            }
-        }
-        if let Some(db_w) = profile.nvidia_dynamic_boost_w {
-            if db_w > 25 {
-                warn!(
-                    profile_id = %profile.id,
-                    db_w,
-                    "Profile apply failed: nvidia_dynamic_boost_w outside 0..=25 W"
-                );
-                return ApplyOutcome::Failed;
-            }
-        }
         let committed_profile = self.resolve_profile_with_fan_preset(profile);
 
         // #57 / W-R2 P0-2: Write a real durable `NotStarted` intent to persistent `TxJournal`
@@ -2504,6 +2484,7 @@ impl LiveUccdBackend {
         }
 
         let mut applied_profile_now = false;
+        let mut ran_profile_apply = profile_pending;
         if let Some(ref lease_profile_id) = surviving_lease_target {
             let resolved_lease_id = self.resolve_temp_profile_alias(lease_profile_id);
             let temp_matches_lease = matches!(
@@ -2512,6 +2493,7 @@ impl LiveUccdBackend {
             );
             if state_changed || effective_profile_changed || force_apply || !temp_matches_lease {
                 let base_id = self.base_profile_id_for_decision(&policy_state_dec);
+                ran_profile_apply = true;
                 applied_profile_now =
                     self.apply_reconciled_lease_profile(lease_profile_id, &base_id, force_apply);
             }
@@ -2707,7 +2689,7 @@ impl LiveUccdBackend {
         // Re-check whether physical power source, water cooler connection, or power policy
         // changed while the slow profile apply loop ran so a slower reconcile cannot overwrite
         // a newer state or emit stale signals (`V6-03`).
-        let snapshot_still_current = !profile_pending
+        let snapshot_still_current = !ran_profile_apply
             || (self.detect_physical_power_source() == phys_src
                 && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
                 && self.read_rw(&self.power_policy).revision() == policy_state_dec.revision);
