@@ -1905,7 +1905,8 @@ impl LiveUccdBackend {
             && (self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.water_cooler_connected.load(Ordering::SeqCst)
-                || !self.facade.allows_mutation())
+                || !self.facade.allows_mutation()
+                || self.facade.is_profile_journal_blocked())
         {
             return;
         }

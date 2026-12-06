@@ -4284,7 +4284,14 @@ void MainWindow::onKeyboardProfileComboRenamed()
 
   // "Default" is built-in
   QString keyboardProfileId = m_keyboardProfileCombo->itemData( idx ).toString();
-  if ( keyboardProfileId.isEmpty() || !m_profileManager->customKeyboardProfiles().contains( oldName ) ) {
+  bool isCustomKeyboardProfile = false;
+  for ( const auto &v : m_profileManager->customKeyboardProfilesData() ) {
+    if ( v.toObject()["id"].toString() == keyboardProfileId ) {
+      isCustomKeyboardProfile = true;
+      break;
+    }
+  }
+  if ( keyboardProfileId.isEmpty() || !isCustomKeyboardProfile ) {
     m_keyboardProfileCombo->setEditText( oldName );
     return;
   }

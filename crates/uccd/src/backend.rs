@@ -1343,12 +1343,15 @@ impl LiveUccdBackend {
                     code = format_args!("0x{:04x}", raw_evt.code),
                     "EC DC adapter change event received; restoring charging state and reconciling power profile"
                 );
-                if self.facade.allows_mutation() {
+                if self.facade.allows_mutation() && !self.facade.is_profile_journal_blocked() {
                     self.restore_usb_sleep_charging_from_settings();
                 }
                 self.invalidate_power_supply_cache();
                 let applied_profile = self.reconcile_power_state_checked(true);
-                if !applied_profile && self.facade.allows_mutation() {
+                if !applied_profile
+                    && self.facade.allows_mutation()
+                    && !self.facade.is_profile_journal_blocked()
+                {
                     let active = self.read_rw(&self.active_profile).clone();
                     self.apply_charging_settings_for_profile(&active);
                 }
@@ -1447,6 +1450,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.facade.is_profile_journal_blocked()
         {
             return;
         }
@@ -1512,6 +1516,7 @@ impl LiveUccdBackend {
                 if ucc_config::is_read_only_preview()
                     || self.write_aborted_by_shutdown()
                     || !self.facade.allows_mutation()
+                    || self.facade.is_profile_journal_blocked()
                 {
                     return;
                 }
@@ -1522,6 +1527,7 @@ impl LiveUccdBackend {
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || self.is_ec_poisoned()
                             || !self.facade.allows_mutation()
+                            || self.facade.is_profile_journal_blocked()
                         {
                             return;
                         }
@@ -1631,6 +1637,7 @@ impl LiveUccdBackend {
                 && !self.write_aborted_by_shutdown()
                 && !self.is_vendor_unsupported()
                 && self.facade.allows_mutation()
+                && !self.facade.is_profile_journal_blocked()
                 && self.platform.is_available()
             {
                 let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -1638,6 +1645,7 @@ impl LiveUccdBackend {
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
                     || !self.facade.allows_mutation()
+                    || self.facade.is_profile_journal_blocked()
                 {
                     return;
                 }
@@ -1782,6 +1790,7 @@ impl LiveUccdBackend {
                     && !self.write_aborted_by_shutdown()
                     && !self.is_vendor_unsupported()
                     && self.facade.allows_mutation()
+                    && !self.facade.is_profile_journal_blocked()
                     && self.platform.is_available()
                 {
                     let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -1789,6 +1798,7 @@ impl LiveUccdBackend {
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
                         || !self.facade.allows_mutation()
+                        || self.facade.is_profile_journal_blocked()
                     {
                         return;
                     }
@@ -1806,6 +1816,7 @@ impl LiveUccdBackend {
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
                         || !self.facade.allows_mutation()
+                        || self.facade.is_profile_journal_blocked()
                     {
                         return;
                     }

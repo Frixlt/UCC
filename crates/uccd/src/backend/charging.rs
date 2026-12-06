@@ -1673,7 +1673,10 @@ impl LiveUccdBackend {
     /// Best-effort charging wrapper used by shutdown/AC/resume restore (`ISSUE-08`, `ISSUE-24`).
     pub(super) fn apply_charging_settings_for_profile(&self, profile: &UccProfile) {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.facade.is_profile_journal_blocked()
+        {
             return;
         }
         match self.apply_charging_settings_checked(profile, None, None, ChargingSkipMask::default())

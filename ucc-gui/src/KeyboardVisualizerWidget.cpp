@@ -604,7 +604,6 @@ void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states, in
   }
   if ( clampedOverride >= 0 )
   {
-    const int clampedOverride = ( m_maxBrightness > 0 ) ? qBound( 0, overrideBrightness, m_maxBrightness ) : qMax( 0, overrideBrightness );
     for ( int i = limit; i < static_cast< int >( m_keys.size() ); ++i )
     {
       if ( m_keys[i].brightness != clampedOverride )

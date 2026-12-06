@@ -339,7 +339,7 @@ shellcheck -s bash -S warning PKGBUILD
 test -z "$(git ls-files -ci --exclude-standard)"
 ```
 
-CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/`, `specs/**/*.json`, `ucc-gnome/metadata.json`, and `ucc-gui/resources/keyboard-layout.json`, and checks that all tracked source files (excluding `uccd/3rdparty/`, `target/`, and `docs/`) include an `SPDX-License-Identifier:` header within the first 10 lines.
+CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/`, `specs/**/*.json`, `evidence/**/*.json`, `ucc-gnome/metadata.json`, and `ucc-gui/resources/keyboard-layout.json`, and checks that all tracked source files (excluding `uccd/3rdparty/`, `target/`, and `docs/`) include an `SPDX-License-Identifier:` header within the first 10 lines.
 
 ---
 
@@ -352,7 +352,7 @@ The repository ships **7** GitHub Actions workflows (pinning all **17** unique a
 | Job | Runner / Toolchain | Scope |
 | --- | --- | --- |
 | `changes` | `ubuntu-24.04` | Runs `scripts/check_pkgbuild_sha_only.py` (`pkgbuild_sha_only`) to fast-path `PKGBUILD` `_release_sha256`-only PRs. |
-| `docs-hygiene` | `ubuntu-24.04` | Tracked-ignored file check, JSON validation (`docs/rust/**/*.json`, `specs/**/*.json`, `ucc-gnome/metadata.json`, `ucc-gui/resources/keyboard-layout.json`), `scripts/check_arch_docs.py`, `scripts/badge_stats.py`, `tests/test_pkgbuild_sha_only.py`, `bash -n` & `shellcheck` across scripts/`PKGBUILD`/`ucc.install`, and `SPDX-License-Identifier` header check. |
+| `docs-hygiene` | `ubuntu-24.04` | Tracked-ignored file check, JSON validation (`docs/rust/**/*.json`, `specs/**/*.json`, `evidence/**/*.json`, `ucc-gnome/metadata.json`, `ucc-gui/resources/keyboard-layout.json`), `scripts/check_arch_docs.py`, `scripts/badge_stats.py`, `tests/test_pkgbuild_sha_only.py`, `bash -n` & `shellcheck` across scripts/`PKGBUILD`/`ucc.install`, and `SPDX-License-Identifier` header check. |
 | `security-audit` | `ubuntu-24.04`, Rust `1.99.1` | `cargo audit` and `cargo deny --locked check`. |
 | `uwcc-kernel-uapi` | `ubuntu-24.04`, Rust `1.99.1` | C11 (`gnu11`) and C++20 `uwcc.h` UAPI ABI layout assertions, `rustfmt --edition 2021 --check` on `kernel/uwcc-rs/src/*.rs`, `rustc --test` on `ring_buffer.rs` and `validation.rs`, and Arch `PKGBUILD`/DKMS/udev/modprobe/`modules-load` checks. |
 | `rust-primary` | `ubuntu-24.04`, Rust `1.99.1` | `cargo fmt --all -- --check`, `cargo run -p xtask --locked -- check-versions` / `arch-check` / `baseline-check` / `phase2-check` / `phase3-check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'`, and `tools/Cargo.toml` `sim-mode-a` clippy/test/`ucc-e6-verify` checks. |
