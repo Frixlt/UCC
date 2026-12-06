@@ -125,6 +125,31 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
             )
         )
 
+    def test_valid_dual_root_and_dkms_pkgbuild_sha_only(self) -> None:
+        name_status = "M\tPKGBUILD\nM\tkernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+        raw_diff = (
+            ":100644 100644 1111111 2222222 M\tPKGBUILD\n"
+            ":100644 100644 3333333 4444444 M\tkernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+        )
+        unified_ok = (
+            "diff --git a/PKGBUILD b/PKGBUILD\n"
+            "--- a/PKGBUILD\n"
+            "+++ b/PKGBUILD\n"
+            "@@ -31 +31 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+            "diff --git a/kernel/uwcc-rs/packaging/arch/PKGBUILD b/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+            "--- a/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+            "+++ b/kernel/uwcc-rs/packaging/arch/PKGBUILD\n"
+            "@@ -22 +22 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+        )
+        self.assertTrue(is_pkgbuild_sha_only_diff(name_status, raw_diff, unified_ok))
+        self.assertFalse(
+            is_pkgbuild_sha_only_diff(name_status, raw_diff, unified_ok + "+pkgrel=2\n")
+        )
+
     def test_non_pull_request_events_return_false(self) -> None:
         for ev in ("push", "workflow_dispatch", "schedule"):
             with self.subTest(ev=ev):

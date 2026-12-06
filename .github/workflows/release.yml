@@ -93,7 +93,9 @@ jobs:
       - name: Run cargo audit & cargo deny check
         run: |
           cargo audit
+          cargo audit --file tools/Cargo.lock
           cargo deny --locked check
+          cargo deny --config deny.toml --manifest-path tools/Cargo.toml --locked check
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -404,7 +406,7 @@ jobs:
             bash -euo pipefail -c '
               sed -i "s/^#DisableSandbox/DisableSandbox/" /etc/pacman.conf || true
               pacman -Syu --noconfirm --needed \
-                base-devel cmake ninja pkgconf rust qt6-base qt6-charts \
+                base-devel cmake ninja pkgconf rust qt6-base qt6-charts qt6-svg \
                 systemd-libs dbus polkit hicolor-icon-theme libxcb dkms
               bash /repo/scripts/build_arch_repo.sh \
                 --mode build-only \

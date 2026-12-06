@@ -10,45 +10,82 @@ import re
 import subprocess
 import sys
 
+_ALLOWED_PKGBUILDS: frozenset[str] = frozenset(
+    {
+        "PKGBUILD",
+        "kernel/uwcc-rs/packaging/arch/PKGBUILD",
+    }
+)
 _OLD_SHA_RE = re.compile(r"^-_release_sha256='([0-9a-f]{64}|SKIP)'$")
 _NEW_SHA_RE = re.compile(r"^\+_release_sha256='[0-9a-f]{64}'$")
 
 
 def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str) -> bool:
-    """Return True iff the diff changes only `_release_sha256='...'` in `PKGBUILD`."""
+    """Return True iff the diff changes only `_release_sha256='...'` in allowlisted PKGBUILDs."""
     status_lines = [line for line in name_status.splitlines() if line.strip()]
-    if status_lines != ["M\tPKGBUILD"]:
+    if not status_lines:
         return False
+    changed_paths: list[str] = []
+    for line in status_lines:
+        parts = line.split("\t")
+        if len(parts) != 2 or parts[0] != "M" or parts[1] not in _ALLOWED_PKGBUILDS:
+            return False
+        if parts[1] in changed_paths:
+            return False
+        changed_paths.append(parts[1])
 
     raw_lines = [line for line in raw_diff.splitlines() if line.strip()]
-    if len(raw_lines) != 1 or not raw_lines[0].startswith(":"):
+    if len(raw_lines) != len(changed_paths):
         return False
-    parts = raw_lines[0].split()
-    if len(parts) < 5:
-        return False
-    old_mode = parts[0][1:]
-    new_mode = parts[1]
-    if old_mode != new_mode:
+    raw_paths: set[str] = set()
+    for raw_line in raw_lines:
+        if not raw_line.startswith(":"):
+            return False
+        meta, sep, path_part = raw_line.partition("\t")
+        parts = meta.split()
+        if not sep or len(parts) != 5 or path_part not in _ALLOWED_PKGBUILDS:
+            return False
+        old_mode = parts[0][1:]
+        new_mode = parts[1]
+        if old_mode != new_mode:
+            return False
+        raw_paths.add(path_part)
+    if raw_paths != set(changed_paths):
         return False
 
-    change_lines: list[str] = []
+    # Group +/- lines per file section when `diff --git` headers are present (multi-file
+    # or full git diff), or treat as a single file section when unified_diff is a raw hunk.
+    sections: list[list[str]] = []
+    current: list[str] | None = None
     for line in unified_diff.splitlines():
+        if line.startswith("diff --git "):
+            current = []
+            sections.append(current)
+            continue
         if line.startswith("+++ ") or line.startswith("--- "):
             continue
         if line.startswith("\\"):
             return False
         if line.startswith(("+", "-")):
-            change_lines.append(line)
+            if current is None:
+                current = []
+                sections.append(current)
+            current.append(line)
 
-    if len(change_lines) != 2:
+    if len(sections) != len(changed_paths):
         return False
 
-    removed = [line for line in change_lines if line.startswith("-")]
-    added = [line for line in change_lines if line.startswith("+")]
-    if len(removed) != 1 or len(added) != 1:
-        return False
+    for change_lines in sections:
+        if len(change_lines) != 2:
+            return False
+        removed = [line for line in change_lines if line.startswith("-")]
+        added = [line for line in change_lines if line.startswith("+")]
+        if len(removed) != 1 or len(added) != 1:
+            return False
+        if not (_OLD_SHA_RE.match(removed[0]) and _NEW_SHA_RE.match(added[0])):
+            return False
 
-    return bool(_OLD_SHA_RE.match(removed[0]) and _NEW_SHA_RE.match(added[0]))
+    return True
 
 
 def _run_git(repo_root: pathlib.Path, args: list[str]) -> str:
@@ -75,10 +112,11 @@ def detect_pkgbuild_sha_only(
         _run_git(repo_root, ["rev-parse", "--verify", base_ref])
         _run_git(repo_root, ["rev-parse", "--verify", head_ref])
         name_status = _run_git(repo_root, ["diff", "--name-status", base_ref, head_ref])
-        raw_diff = _run_git(repo_root, ["diff", "--raw", base_ref, head_ref, "--", "PKGBUILD"])
+        allowed_args = sorted(_ALLOWED_PKGBUILDS)
+        raw_diff = _run_git(repo_root, ["diff", "--raw", base_ref, head_ref, "--", *allowed_args])
         unified_diff = _run_git(
             repo_root,
-            ["diff", "--unified=0", "--no-color", base_ref, head_ref, "--", "PKGBUILD"],
+            ["diff", "--unified=0", "--no-color", base_ref, head_ref, "--", *allowed_args],
         )
     except (subprocess.CalledProcessError, OSError):
         return False
