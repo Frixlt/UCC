@@ -164,11 +164,12 @@ impl LiveUccdBackend {
         allow_during_shutdown_rollback: bool,
     ) -> bool {
         let aborted = || {
-            if allow_during_shutdown_rollback {
+            let shutdown_aborted = if allow_during_shutdown_rollback {
                 self.shutdown_wait_expired.load(Ordering::SeqCst)
             } else {
                 self.write_aborted_by_shutdown()
-            }
+            };
+            shutdown_aborted || self.cooler_suspending.load(Ordering::SeqCst)
         };
         if !(0..=100).contains(&brightness) || aborted() {
             return false;
@@ -258,7 +259,10 @@ impl LiveUccdBackend {
             std::thread::sleep(step.min(remaining));
             step = (step * 2).min(BACKLIGHT_RAMP_MAX_STEP);
         }
-        if !allow_during_shutdown_rollback && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if !allow_during_shutdown_rollback
+            && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
             if let Some(prev) = prev_raw {
                 self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
                 let _ = self.sysfs.write(&brightness_path, prev.trim());
@@ -538,7 +542,10 @@ impl LiveUccdBackend {
                     .collect();
                 if !missing_resolutions.is_empty() {
                     if let Some(edid_bytes) = Self::read_connector_edid_bytes(&entry.join("edid")) {
-                        let mux_state = if !not_internal && !self.is_ec_poisoned() {
+                        let mux_state = if !not_internal
+                            && !self.is_ec_poisoned()
+                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                        {
                             self.platform.read_mux_state().ok()
                         } else {
                             None
@@ -862,7 +869,7 @@ impl LiveUccdBackend {
             && !self.is_vendor_unsupported()
             && !self.is_ec_poisoned()
             && self.platform.is_available();
-        let mux_res = if self.is_ec_poisoned() {
+        let mux_res = if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
             Err(ucc_hardware::PlatformError::Unavailable)
         } else {
             self.platform.read_mux_state()

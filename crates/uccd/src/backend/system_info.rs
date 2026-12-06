@@ -467,11 +467,12 @@ impl LiveUccdBackend {
             "perfProfilesAvailable": self.capabilities.perf_profiles_available,
         });
         if let Some(obj) = payload.as_object_mut() {
-            let tcc_offset_res = if self.is_ec_poisoned() {
-                Err(ucc_hardware::PlatformError::Unavailable)
-            } else {
-                self.platform.read_tcc_offset()
-            };
+            let tcc_offset_res =
+                if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+                    Err(ucc_hardware::PlatformError::Unavailable)
+                } else {
+                    self.platform.read_tcc_offset()
+                };
             let tcc_supported = !matches!(
                 tcc_offset_res,
                 Err(ucc_hardware::PlatformError::Unsupported(_)
@@ -490,7 +491,10 @@ impl LiveUccdBackend {
                 );
             }
             let cached_rpms = self.read_rw(&self.latest_fan_rpms).clone();
-            let rpms = if cached_rpms.is_empty() && !self.is_ec_poisoned() {
+            let rpms = if cached_rpms.is_empty()
+                && !self.is_ec_poisoned()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 self.sample_fan_rpms(self.capabilities.device.number_of_fans)
             } else {
                 cached_rpms
@@ -498,7 +502,7 @@ impl LiveUccdBackend {
             if rpms.iter().any(Option::is_some) {
                 obj.insert("realRpm".to_string(), json!(rpms));
             }
-            if !self.is_ec_poisoned() {
+            if !self.is_ec_poisoned() && !self.cooler_suspending.load(Ordering::SeqCst) {
                 if let Ok(mux) = self.platform.read_mux_state() {
                     obj.insert(
                         "mux".to_string(),
@@ -892,7 +896,10 @@ impl LiveUccdBackend {
             })
         };
         if let Some(obj) = val.as_object_mut() {
-            if self.platform.is_available() && !self.is_ec_poisoned() {
+            if self.platform.is_available()
+                && !self.is_ec_poisoned()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 if let Ok(ctgp_w) = self.platform.read_ctgp_watts() {
                     obj.insert("ctgpW".to_string(), json!(ctgp_w));
                 }

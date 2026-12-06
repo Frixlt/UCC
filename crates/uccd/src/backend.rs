@@ -1137,7 +1137,11 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_webcam_internal(&self, enabled: bool) -> bool {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) || !self.webcam_sw_available_impl() {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.webcam_sw_available_impl()
+        {
             return false;
         }
         self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -1809,7 +1813,7 @@ impl LiveUccdBackend {
 
     /// Reads real tachometer RPMs for all configured fans (entries are `None` when unsupported).
     pub(super) fn sample_fan_rpms(&self, num_fans: usize) -> Vec<Option<u32>> {
-        if self.is_ec_poisoned() {
+        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
             return vec![None; num_fans];
         }
         (0..num_fans)
@@ -2462,11 +2466,17 @@ impl LiveUccdBackend {
                 self.set_temp_profile_with_resume(&resolved, allow_during_resume)
             };
             if ok {
-                self.set_mode_reapply_pending(false);
-                if self
-                    .facade
-                    .commit_reconciled_temp_profile(&cur_target, base_id)
-                {
+                if self.is_vendor_unsupported() && !self.cooler_suspending.load(Ordering::SeqCst) {
+                    self.set_mode_reapply_pending(false);
+                }
+                let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned();
+                if self.facade.commit_reconciled_temp_profile_with_pending(
+                    &cur_target,
+                    base_id,
+                    reapply_pending,
+                ) {
                     return true;
                 }
                 // If a concurrent M16 action changed the effective lease while we were writing

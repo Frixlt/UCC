@@ -370,11 +370,12 @@ impl LiveUccdBackend {
         allow_during_shutdown_rollback: bool,
     ) -> Option<i32> {
         let aborted = || {
-            if allow_during_shutdown_rollback {
+            let shutdown_aborted = if allow_during_shutdown_rollback {
                 self.shutdown_wait_expired.load(Ordering::SeqCst)
             } else {
                 self.write_aborted_by_shutdown()
-            }
+            };
+            shutdown_aborted || self.cooler_suspending.load(Ordering::SeqCst)
         };
         if ucc_config::is_read_only_preview()
             || aborted()
@@ -408,7 +409,10 @@ impl LiveUccdBackend {
                     return Some(offset);
                 }
                 if let Some(prev) = prev_sysfs {
-                    if prev != offset && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                    if prev != offset
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                         let _ = self.sysfs.write(&ctgp_path, &prev.to_string());
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -446,7 +450,10 @@ impl LiveUccdBackend {
                     return Some(clamped_offset);
                 }
                 if let Some(pw) = prev_w {
-                    if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                    if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.is_ec_poisoned()
+                    {
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                         let _ = self.platform.set_ctgp_watts(pw);
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -530,7 +537,9 @@ impl LiveUccdBackend {
                                 return Some(offset);
                             }
                             if let Some(pmw) = prev_mw {
-                                if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                                {
                                     self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                                     let _ = nvml.set_power_limit_by_bdf(bdf, pmw);
                                     self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -558,7 +567,10 @@ impl LiveUccdBackend {
                 .and_then(|raw| raw.trim().parse::<i32>().ok());
         }
         if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
-            if !self.is_ec_poisoned() && min_w <= max_w {
+            if !self.is_ec_poisoned()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && min_w <= max_w
+            {
                 if let Ok(cur_w) = self.platform.read_ctgp_watts() {
                     return Some(
                         cur_w
@@ -606,7 +618,10 @@ impl LiveUccdBackend {
     ) -> bool {
         let superseded =
             start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || superseded
+        {
             return false;
         }
         let Some(prev_offset) = prev else {

@@ -291,8 +291,8 @@ impl LiveUccdBackend {
         val: &str,
         rollback: &mut Vec<(PathBuf, String)>,
     ) -> Result<(), String> {
-        if self.write_aborted_by_shutdown() {
-            return Err("Shutdown in progress".to_string());
+        if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return Err("Shutdown or suspend in progress".to_string());
         }
         let prev = self
             .sysfs
@@ -301,8 +301,8 @@ impl LiveUccdBackend {
         if prev.trim() == val.trim() {
             return Ok(());
         }
-        if self.write_aborted_by_shutdown() {
-            return Err("Shutdown in progress".to_string());
+        if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return Err("Shutdown or suspend in progress".to_string());
         }
         self.sysfs
             .write(path, val)
@@ -325,7 +325,9 @@ impl LiveUccdBackend {
             },
         );
         for (path, prev) in ordered {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 return false;
             }
             let is_epp =
@@ -338,7 +340,9 @@ impl LiveUccdBackend {
             {
                 continue;
             }
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 return false;
             }
             self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -527,14 +531,18 @@ impl LiveUccdBackend {
                     )?;
                 }
                 if apply_epp {
-                    if self.write_aborted_by_shutdown() {
-                        return Err("Shutdown deadline expired".to_string());
+                    if self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        return Err("Shutdown or suspend in progress".to_string());
                     }
                     let epp_path = cpufreq.join("energy_performance_preference");
                     match self.sysfs.read(&epp_path) {
                         Ok(prev_epp) => {
-                            if self.write_aborted_by_shutdown() {
-                                return Err("Shutdown deadline expired".to_string());
+                            if self.write_aborted_by_shutdown()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                            {
+                                return Err("Shutdown or suspend in progress".to_string());
                             }
                             if let Err(err) = self
                                 .sysfs
@@ -687,14 +695,23 @@ impl LiveUccdBackend {
                 if !rollback_internally_on_err {
                     return Err((err, rollback));
                 }
-                if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    if self.cooler_suspending.load(Ordering::SeqCst) {
+                        *self.lock_mutex(&self.last_applied_profile_state) = None;
+                        *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                        self.set_mode_reapply_pending(true);
+                    }
                     return Err((err, Vec::new()));
                 }
                 if !self.rollback_cpu_writes(rollback) {
                     if self.shutdown_wait_expired.load(Ordering::SeqCst) {
                         return Err((err, Vec::new()));
                     }
-                    self.sync_active_profile_from_hw_readback();
+                    if !self.cooler_suspending.load(Ordering::SeqCst) {
+                        self.sync_active_profile_from_hw_readback();
+                    }
                     *self.lock_mutex(&self.last_applied_profile_state) = None;
                     *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
                     self.set_mode_reapply_pending(true);

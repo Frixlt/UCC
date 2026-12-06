@@ -2278,9 +2278,13 @@ impl LiveUccdBackend {
                         if decision_matches && stored_matches {
                             *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
                             applied_profile_now = true;
-                            let _ = self.facade.commit_reconciled_temp_profile(
+                            let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                                || self.is_ec_poisoned();
+                            let _ = self.facade.commit_reconciled_temp_profile_with_pending(
                                 &target_profile.id,
                                 &target_profile.id,
+                                reapply_pending,
                             );
                             break;
                         }
@@ -2289,7 +2293,6 @@ impl LiveUccdBackend {
                     }
                     ApplyOutcome::SupersededReconciled => {
                         *self.lock_mutex(&self.reconcile_backoff) = None;
-                        self.set_mode_reapply_pending(false);
                         applied_profile_now = true;
                         break;
                     }

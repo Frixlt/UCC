@@ -731,14 +731,27 @@ impl UccdFacade {
     /// Commits a previously applied temp-profile rollback to `StateStore` and emits
     /// `SystemEvent::ProfileApplied` ONLY after hardware application succeeded (`#55`).
     pub fn commit_reconciled_temp_profile(&self, target_id: &str, base_profile_id: &str) -> bool {
+        self.commit_reconciled_temp_profile_with_pending(target_id, base_profile_id, false)
+    }
+
+    pub fn commit_reconciled_temp_profile_with_pending(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+    ) -> bool {
         let snap = self.state_store.load();
-        if snap.desired.active_profile_id == target_id && !snap.applied.mode_reapply_pending {
+        if snap.desired.active_profile_id == target_id
+            && snap.applied.mode_reapply_pending == mode_reapply_pending
+        {
             return false;
         }
         drop(snap);
         let now_ns = self.clock.awake_now().as_nanos();
         let commit_res = self.state_store.try_commit_transition_result(None, |st| {
-            if st.desired.active_profile_id == target_id && !st.applied.mode_reapply_pending {
+            if st.desired.active_profile_id == target_id
+                && st.applied.mode_reapply_pending == mode_reapply_pending
+            {
                 return Err(());
             }
             let active_lease_target = self
@@ -759,8 +772,12 @@ impl UccdFacade {
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-            st.applied.mode_reapply_pending = false;
-            if *st.transition_status == TransitionStatus::PartialDegraded {
+            st.applied.mode_reapply_pending = mode_reapply_pending;
+            if mode_reapply_pending {
+                if *st.transition_status != TransitionStatus::Unknown {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
+            } else if *st.transition_status == TransitionStatus::PartialDegraded {
                 *st.transition_status = TransitionStatus::Converged;
             }
             Ok(target_id.to_string())
