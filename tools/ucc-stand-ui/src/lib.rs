@@ -387,6 +387,10 @@ mod tests {
             gui::escape_html("a&b<c>d\"e'f"),
             "a&amp;b&lt;c&gt;d&quot;e&#x27;f"
         );
+        assert_eq!(
+            gui::escape_html("ok\u{202E}spoof\u{2066}bid\u{2069}\u{061C}"),
+            "okspoofbid"
+        );
         assert_eq!(gui::svg_polyline(&[(0.0, 10.0)], 0.0, 100.0, 100.0), "");
         assert_eq!(gui::svg_polyline(&[(0.0, 10.0)], -5.0, 100.0, 100.0), "");
         assert_eq!(
@@ -412,7 +416,7 @@ mod tests {
     #[test]
     fn tui_sanitizes_ansi_bidi_clamps_width_and_parses_commands() {
         // ANSI CSI, OSC, raw control chars, and BiDi overrides are stripped.
-        let dirty = "\x1b[31mRED\x1b[0m\x1b]0;title\x07\u{202E}spoof\u{2066}\n\r\tOK";
+        let dirty = "\x1b[31mRED\x1b[0m\x1b]0;title\x07\x1b]2;c1st\u{009C}\x1bPdcs\x1b\\\x1b_apc\u{009C}\x1b^pm\x1b\\\x1bXsos\u{009C}\u{202E}spoof\u{2066}\n\r\tOK";
         assert_eq!(sanitize_terminal_text(dirty), "REDspoofOK");
 
         let mut session = StandSession::new(42, "\x1b[31mattack\x1b[0m\u{202E}scenario");

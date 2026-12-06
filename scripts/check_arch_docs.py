@@ -1339,12 +1339,70 @@ def _is_valid_webp_structure(data: bytes) -> bool:
             if chunk_size < 5 or data[payload_start] != 0x2F:
                 return False
             saw_bitstream = True
-        elif fourcc in WEBP_BITSTREAM_CHUNKS:
-            if chunk_size < 16:
+        elif fourcc == b"ANMF":
+            # ANMF payload is a 16-byte frame header followed by RIFF sub-chunks (ALPH, VP8 , VP8L).
+            if chunk_size < 24:
+                return False
+            sub_off = payload_start + 16
+            sub_end = payload_start + chunk_size
+            saw_frame_bitstream = False
+            while sub_off < sub_end:
+                if sub_off + 8 > sub_end:
+                    return False
+                sub_fourcc = data[sub_off : sub_off + 4]
+                sub_size = struct.unpack("<I", data[sub_off + 4 : sub_off + 8])[0]
+                sub_payload = sub_off + 8
+                sub_next = sub_payload + sub_size + (sub_size & 1)
+                if sub_next > sub_end:
+                    return False
+                if sub_fourcc == b"VP8 ":
+                    if sub_size < 10 or data[sub_payload + 3 : sub_payload + 6] != b"\x9d\x01\x2a":
+                        return False
+                    saw_frame_bitstream = True
+                elif sub_fourcc == b"VP8L":
+                    if sub_size < 5 or data[sub_payload] != 0x2F:
+                        return False
+                    saw_frame_bitstream = True
+                elif sub_fourcc != b"ALPH":
+                    return False
+                sub_off = sub_next
+            if not saw_frame_bitstream or sub_off != sub_end:
                 return False
             saw_bitstream = True
         offset = chunk_end
     return saw_bitstream and offset == total
+
+
+def _is_valid_jp2_structure(data: bytes) -> bool:
+    """Walk ISO/IEC 15444-1 JP2 boxes to exact EOF, requiring jP, ftyp, jp2h, and jp2c boxes."""
+    total = len(data)
+    if total < 24 or not data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n"):
+        return False
+    offset = 0
+    seen: set[bytes] = set()
+    while offset < total:
+        if offset + 8 > total:
+            return False
+        box_len = struct.unpack_from(">I", data, offset)[0]
+        box_type = data[offset + 4 : offset + 8]
+        if box_len == 0:
+            box_end = total
+        elif box_len == 1:
+            if offset + 16 > total:
+                return False
+            ext_len = struct.unpack_from(">Q", data, offset + 8)[0]
+            if ext_len < 16:
+                return False
+            box_end = offset + ext_len
+        elif box_len < 8:
+            return False
+        else:
+            box_end = offset + box_len
+        if box_end > total:
+            return False
+        seen.add(box_type)
+        offset = box_end
+    return offset == total and {b"jP  ", b"ftyp", b"jp2h", b"jp2c"}.issubset(seen)
 
 
 def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
@@ -1373,7 +1431,7 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
                 ):
                     return False
             elif data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n", payload_start, payload_end):
-                if payload_len < 24:
+                if not _is_valid_jp2_structure(data[payload_start:payload_end]):
                     return False
             else:
                 return False

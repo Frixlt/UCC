@@ -905,9 +905,15 @@ BLOCKED
                 ".webp", b"RIFF" + struct.pack("<I", len(vp8_blob)) + vp8_blob
             )
         )
+        anmf_blob = b"WEBP" + b"ANMF" + struct.pack("<I", 16 + len(big_blob)) + b"\x00" * 16 + big_blob
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".webp", b"RIFF" + struct.pack("<I", len(anmf_blob)) + anmf_blob
+            )
+        )
         self.assertFalse(check_arch_docs._has_valid_image_magic(".webp", valid_webp + b"trailing"))
         # Container-wrapping bypass: unknown FourCC rejected
-        fake_chunk_body = b"WEBP" + b"VP8 " + struct.pack("<I", 4) + b"\x00" * 4 + b"FAKE" + struct.pack("<I", 4) + b"dump"
+        fake_chunk_body = b"WEBP" + b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload + b"FAKE" + struct.pack("<I", 4) + b"dump"
         self.assertFalse(
             check_arch_docs._has_valid_image_magic(
                 ".webp", b"RIFF" + struct.pack("<I", len(fake_chunk_body)) + fake_chunk_body
@@ -943,6 +949,13 @@ BLOCKED
         self.assertFalse(
             check_arch_docs._has_valid_image_magic(
                 ".icns", b"icns" + struct.pack(">I", 8 + len(raw_ic07_elem)) + raw_ic07_elem
+            )
+        )
+        fake_jp2 = b"\x00\x00\x00\x0cjP  \r\n\x87\n" + big_blob
+        fake_jp2_elem = b"ic08" + struct.pack(">I", 8 + len(fake_jp2)) + fake_jp2
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".icns", b"icns" + struct.pack(">I", 8 + len(fake_jp2_elem)) + fake_jp2_elem
             )
         )
         # Valid ICNS with embedded valid PNG passes
@@ -1071,7 +1084,25 @@ BLOCKED
         )
         self.assertFalse(check_arch_docs._has_valid_image_magic(".ico", fake_dib_ico))
         # _has_valid_image_magic respects check_acpi=True uniformly for .jpg and .webp
-        self.assertFalse(check_arch_docs._has_valid_image_magic(".webp", valid_webp + b"DSDT"))
+        acpi_hdr = b"DSDT" + struct.pack("<I", 36) + b"\x00" * 28
+        webp_with_acpi_body = (
+            b"WEBP"
+            + b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload
+            + b"EXIF" + struct.pack("<I", len(acpi_hdr)) + acpi_hdr
+        )
+        webp_with_acpi = b"RIFF" + struct.pack("<I", len(webp_with_acpi_body)) + webp_with_acpi_body
+        self.assertTrue(check_arch_docs._has_valid_image_magic(".webp", webp_with_acpi, check_acpi=False))
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".webp", webp_with_acpi, check_acpi=True))
+        jpg_with_acpi = (
+            b"\xff\xd8"
+            + b"\xff\xfe" + struct.pack(">H", 2 + len(acpi_hdr)) + acpi_hdr
+            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\x11\x22"
+            + b"\xff\xd9"
+        )
+        self.assertTrue(check_arch_docs._has_valid_image_magic(".jpg", jpg_with_acpi, check_acpi=False))
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".jpg", jpg_with_acpi, check_acpi=True))
 
     def test_leak_guard_blocks_new_archive_extensions_and_numeric_ec_operation_region(self) -> None:
         numeric_ec_0x03 = (
