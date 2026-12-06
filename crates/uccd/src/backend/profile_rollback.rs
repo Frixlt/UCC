@@ -512,7 +512,7 @@ impl LiveUccdBackend {
             || start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
         if superseded() {
             if matches!(
-                self.reconcile_to_latest_committed_locked(undo, guard),
+                self.reconcile_to_latest_committed_inner(undo, guard, true),
                 ApplyOutcome::Failed
             ) {
                 warn!("Superseded rollback reconciliation to latest committed profile failed");
@@ -715,25 +715,35 @@ impl LiveUccdBackend {
         ok
     }
 
-    pub(super) fn abort_apply_on_shutdown(&self, mut undo: TxUndo) -> ApplyOutcome {
+    pub(super) fn abort_apply_on_shutdown(
+        &self,
+        mut undo: TxUndo,
+        start_epoch: u64,
+        rollback_failed: &mut bool,
+    ) -> ApplyOutcome {
         if self.rollback_aborted() {
             self.mark_rollback_dirty_if_live_abort();
+            *rollback_failed = true;
             return ApplyOutcome::Failed;
         }
         let guard = self.lock_mutex(&self.hw_reconcile_lock);
-        self.abort_apply_on_shutdown_locked(&mut undo, &guard)
+        self.abort_apply_on_shutdown_locked(&mut undo, start_epoch, rollback_failed, &guard)
     }
 
     pub(super) fn abort_apply_on_shutdown_locked(
         &self,
         undo: &mut TxUndo,
+        start_epoch: u64,
+        rollback_failed: &mut bool,
         guard: &std::sync::MutexGuard<'_, ()>,
     ) -> ApplyOutcome {
         if self.rollback_aborted() {
             self.mark_rollback_dirty_if_live_abort();
+            *rollback_failed = true;
             return ApplyOutcome::Failed;
         }
-        if !self.rollback_tx_locked(undo, None, guard) {
+        if !self.rollback_tx_locked(undo, Some(start_epoch), guard) {
+            *rollback_failed = true;
             warn!("Shutdown rollback during profile apply was incomplete");
         }
         ApplyOutcome::Failed
@@ -765,9 +775,25 @@ impl LiveUccdBackend {
     pub(super) fn reconcile_to_latest_committed_locked(
         &self,
         undo: &mut TxUndo,
-        _guard: &std::sync::MutexGuard<'_, ()>,
+        guard: &std::sync::MutexGuard<'_, ()>,
     ) -> ApplyOutcome {
-        if self.reconcile_aborted() {
+        self.reconcile_to_latest_committed_inner(undo, guard, false)
+    }
+
+    fn reconcile_to_latest_committed_inner(
+        &self,
+        undo: &mut TxUndo,
+        _guard: &std::sync::MutexGuard<'_, ()>,
+        allow_during_shutdown_rollback: bool,
+    ) -> ApplyOutcome {
+        let aborted = || {
+            if allow_during_shutdown_rollback {
+                self.rollback_aborted()
+            } else {
+                self.reconcile_aborted()
+            }
+        };
+        if aborted() {
             return self.abort_reconcile();
         }
         let latest = self.lock_mutex(&self.latest_committed_profile).clone();
@@ -781,13 +807,13 @@ impl LiveUccdBackend {
         if !self.rollback_cpu_writes(cpu_rb) {
             repair_ok = false;
         }
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
         if self.apply_cpu_settings(&latest.profile).is_err() {
             repair_ok = false;
         }
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
 
@@ -833,7 +859,7 @@ impl LiveUccdBackend {
                 repair_ok = false;
             }
         }
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
 
@@ -844,7 +870,7 @@ impl LiveUccdBackend {
         };
         if self.platform.is_available() && self.capabilities.tdp_channels > 0 {
             for (idx, &watts) in latest.profile.odm_power_limits.iter().enumerate() {
-                if self.reconcile_aborted() {
+                if aborted() {
                     return self.abort_reconcile();
                 }
                 let Ok(w_i32) = i32::try_from(watts) else {
@@ -862,7 +888,7 @@ impl LiveUccdBackend {
                 undo_tdp_count
             };
             for idx in latest.profile.odm_power_limits.len()..unmanaged_tdp_count {
-                if self.reconcile_aborted() {
+                if aborted() {
                     return self.abort_reconcile();
                 }
                 let expected = latest
@@ -883,7 +909,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
 
@@ -917,7 +943,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
 
@@ -931,12 +957,14 @@ impl LiveUccdBackend {
                 repair_ok = false;
             }
         }
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
         if undo.wrote_brightness && !latest.profile.display.use_brightness {
             if let Some(prev) = latest.hw_brightness.or(undo.prev_brightness) {
-                if !self.set_display_brightness_internal(prev) {
+                if !self
+                    .set_display_brightness_internal_checked(prev, allow_during_shutdown_rollback)
+                {
                     repair_ok = false;
                 }
             } else {
@@ -944,7 +972,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
 
@@ -956,7 +984,7 @@ impl LiveUccdBackend {
                 repair_ok = false;
             }
         }
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
         let skip = {
@@ -975,13 +1003,20 @@ impl LiveUccdBackend {
         {
             repair_ok = false;
         }
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
 
         // Reconcile cTGP (no swallowed errors)
         if let Some(offset) = latest.profile.nvidia_ctgp_offset {
-            if self.has_ctgp_controller() && !self.set_nvidia_power_offset_internal(offset) {
+            if self.has_ctgp_controller()
+                && !self
+                    .set_nvidia_power_offset_internal_checked(
+                        offset,
+                        allow_during_shutdown_rollback,
+                    )
+                    .is_some()
+            {
                 warn!(offset, "reconcile: set_nvidia_power_offset_internal failed");
                 repair_ok = false;
             }
@@ -1005,7 +1040,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
 
@@ -1032,7 +1067,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
 
@@ -1063,21 +1098,21 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
 
         if !self.apply_fan_and_device_state_locked(&latest.profile, true) {
             repair_ok = false;
         }
-        if self.reconcile_aborted() {
+        if aborted() {
             return self.abort_reconcile();
         }
 
         if repair_ok {
             ApplyOutcome::SupersededReconciled
         } else {
-            if !self.reconcile_aborted() {
+            if !aborted() {
                 self.sync_active_profile_from_hw_readback();
             }
             *self.lock_mutex(&self.last_applied_profile_state) = None;

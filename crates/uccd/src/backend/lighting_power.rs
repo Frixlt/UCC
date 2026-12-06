@@ -693,6 +693,7 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
         {
             return;
         }
@@ -702,12 +703,16 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
         {
             self.set_lightbar_animating(false);
             return;
         }
-        if let Err(err) = lb.set_lid_closed(closed) {
-            tracing::warn!("Failed to sync initial lid state ({closed}) to lightbar: {err}");
+        let effective_closed = self.is_lid_closed();
+        if let Err(err) = lb.set_lid_closed(effective_closed) {
+            tracing::warn!(
+                "Failed to sync initial lid state ({effective_closed}) to lightbar: {err}"
+            );
         }
         self.set_lightbar_animating(lb.is_animating());
     }
@@ -746,9 +751,10 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.is_ec_poisoned()
                     || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.facade.allows_mutation()
                 {
                     self.set_lightbar_animating(false);
-                } else {
+                } else if !self.is_lid_closed() {
                     if let Err(err) = lb.set_lid_closed(false) {
                         tracing::warn!("Failed to restore lid-logo lighting on lid open: {err}");
                     }
@@ -764,9 +770,10 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.is_ec_poisoned()
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.facade.allows_mutation()
             {
                 self.set_lightbar_animating(false);
-            } else {
+            } else if self.is_lid_closed() {
                 if let Err(err) = lb.set_lid_closed(true) {
                     tracing::warn!("Failed to blank lid-logo lighting on lid close: {err}");
                 }
@@ -912,6 +919,16 @@ impl LiveUccdBackend {
             || self.is_vendor_unsupported()
         {
             return;
+        }
+        {
+            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if !self.write_aborted_by_shutdown()
+                && !self.is_ec_poisoned()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                let _ = lb.set_lid_closed(self.is_lid_closed());
+                self.set_lightbar_animating(lb.is_animating());
+            }
         }
         {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
@@ -1454,23 +1471,13 @@ impl LiveUccdBackend {
 
     /// Advances an active lightbar animation deterministically on periodic daemon ticks (`M8-REVIEW-18`).
     pub fn tick_lightbar_animation(&self, started_at: &mut Option<std::time::Instant>) {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
-            || self.is_vendor_unsupported()
-            || !self.facade.allows_mutation()
-            || ucc_config::is_read_only_preview()
-        {
-            self.lightbar_animating.store(false, Ordering::SeqCst);
-            *started_at = None;
-            return;
-        }
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || self.is_vendor_unsupported()
             || !self.facade.allows_mutation()
+            || ucc_config::is_read_only_preview()
         {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             *started_at = None;

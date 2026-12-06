@@ -2676,7 +2676,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   {
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
       [this, loadGen]( std::optional< QVariant > value ) {
-        if ( m_closing || loadGen != m_profileLoadGen || !value )
+        if ( m_closing || loadGen != m_profileLoadGen || m_profileChanged || !value )
           return;
         const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
         if ( runtimeFan.contains( "autoControlWC" ) )

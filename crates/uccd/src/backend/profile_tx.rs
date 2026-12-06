@@ -371,7 +371,7 @@ impl LiveUccdBackend {
                 ApplyOutcome::Failed => {
                     if rollback_failed {
                         ucc_contracts::WriteState::CompensationFailed
-                    } else if self.write_aborted_by_shutdown() {
+                    } else if self.shutdown_wait_expired.load(Ordering::SeqCst) {
                         ucc_contracts::WriteState::OutcomeUnknown
                     } else {
                         ucc_contracts::WriteState::Compensated
@@ -464,6 +464,12 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported() {
             {
                 let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self.write_aborted_by_shutdown() {
+                    return ApplyOutcome::Failed;
+                }
+                if self.facade.is_profile_journal_blocked() {
+                    return ApplyOutcome::OutcomeUnknown;
+                }
                 if persist_state_updates.is_some()
                     || persist_profile_update.is_some()
                     || delete_profile_id.is_some()
@@ -528,6 +534,9 @@ impl LiveUccdBackend {
                         } else {
                             ApplyOutcome::Failed
                         };
+                    }
+                    if self.facade.is_profile_journal_blocked() {
+                        return ApplyOutcome::OutcomeUnknown;
                     }
                     if let Some(slot) = deleted_profile_name_out.as_deref_mut() {
                         *slot = deleted_name;
@@ -789,7 +798,7 @@ impl LiveUccdBackend {
                     "Profile apply failed: apply_cpu_settings error"
                 );
                 if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo);
+                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if matches!(
@@ -812,7 +821,7 @@ impl LiveUccdBackend {
         let post_phase1_cpu_seq = self.cpu_write_seq.load(Ordering::SeqCst);
 
         if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo);
+            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -839,7 +848,7 @@ impl LiveUccdBackend {
         if target_odm_code.is_some() && has_tdps && !hw_odm_prev_present {
             for (idx, &w) in target_tdps.iter().enumerate() {
                 if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo);
+                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                 }
                 if let Some(prev_w) = undo.prev_tdps[idx] {
                     self.record_in_flight_tdp_baseline(tx_id, idx, prev_w);
@@ -849,7 +858,7 @@ impl LiveUccdBackend {
                 self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
                 undo.tdps_written = idx + 1;
                 if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo);
+                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if set_ok {
@@ -883,7 +892,7 @@ impl LiveUccdBackend {
 
             if let Some(code) = target_odm_code {
                 if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo);
+                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                 }
                 for (i, slot) in undo.prev_tdps.iter().enumerate() {
                     if let Some(w) = *slot {
@@ -900,7 +909,7 @@ impl LiveUccdBackend {
                 }
                 if self.shutting_down.load(Ordering::SeqCst) {
                     undo.wrote_odm = true;
-                    return self.abort_apply_on_shutdown(undo);
+                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if odm_ok {
@@ -930,7 +939,7 @@ impl LiveUccdBackend {
 
                 for (idx, &w) in target_tdps.iter().enumerate() {
                     if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo);
+                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                     }
                     if let Some(prev_w) = undo.prev_tdps[idx] {
                         self.record_in_flight_tdp_baseline(tx_id, idx, prev_w);
@@ -942,7 +951,7 @@ impl LiveUccdBackend {
                     self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
                     own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
                     if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo);
+                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if set_ok {
@@ -977,7 +986,7 @@ impl LiveUccdBackend {
         } else {
             if let Some(code) = target_odm_code {
                 if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo);
+                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                 }
                 if let Some(prev_code) = undo.hw_odm_prev {
                     self.record_in_flight_odm_baseline(tx_id, prev_code);
@@ -994,7 +1003,7 @@ impl LiveUccdBackend {
                 undo.wrote_odm = true;
                 undo.tdps_written = undo.prev_tdps.len();
                 if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo);
+                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if odm_ok {
@@ -1025,7 +1034,7 @@ impl LiveUccdBackend {
             if has_tdps {
                 for (idx, &w) in target_tdps.iter().enumerate() {
                     if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo);
+                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                     }
                     if let Some(prev_w) = undo.prev_tdps[idx] {
                         self.record_in_flight_tdp_baseline(tx_id, idx, prev_w);
@@ -1040,7 +1049,7 @@ impl LiveUccdBackend {
                         undo.tdps_written = idx + 1;
                     }
                     if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo);
+                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if set_ok {
@@ -1084,7 +1093,7 @@ impl LiveUccdBackend {
         }
 
         if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo);
+            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -1117,7 +1126,11 @@ impl LiveUccdBackend {
                     }
                     Err(err) => {
                         if self.shutting_down.load(Ordering::SeqCst) {
-                            return self.abort_apply_on_shutdown(undo);
+                            return self.abort_apply_on_shutdown(
+                                undo,
+                                start_epoch,
+                                rollback_failed,
+                            );
                         }
                         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                             if matches!(
@@ -1148,7 +1161,7 @@ impl LiveUccdBackend {
         let post_phase2_tcc_seq = self.tcc_write_seq.load(Ordering::SeqCst);
 
         if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo);
+            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -1164,7 +1177,7 @@ impl LiveUccdBackend {
                 undo.wrote_brightness =
                     self.brightness_write_seq.load(Ordering::SeqCst) != pre_brightness_seq;
                 if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo);
+                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                 }
                 warn!(
                     profile_id = %profile.id,
@@ -1190,7 +1203,7 @@ impl LiveUccdBackend {
         }
         let post_phase2_brightness_seq = self.brightness_write_seq.load(Ordering::SeqCst);
         if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo);
+            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
         }
         if profile.webcam.use_status && self.webcam_sw_available_impl() {
             if let Some(prev_wc) = undo.prev_webcam {
@@ -1198,7 +1211,7 @@ impl LiveUccdBackend {
             }
             if !self.set_webcam_internal(profile.webcam.status) {
                 if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo);
+                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                 }
                 warn!(
                     profile_id = %profile.id,
@@ -1237,7 +1250,7 @@ impl LiveUccdBackend {
             Err(partial_rb) => {
                 undo.charging_rb = Some(*partial_rb);
                 if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo);
+                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if matches!(
@@ -1274,7 +1287,7 @@ impl LiveUccdBackend {
             target_ctgp_offset.and_then(|_| self.snapshot_unmanaged_ctgp_baseline(tx_id));
 
         if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo);
+            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -1302,7 +1315,7 @@ impl LiveUccdBackend {
                 }
                 if !recorded_baseline {
                     if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo);
+                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if matches!(
@@ -1329,7 +1342,7 @@ impl LiveUccdBackend {
                 } else {
                     undo.wrote_ctgp = undo.prev_ctgp.is_some();
                     if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo);
+                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if matches!(
@@ -1356,7 +1369,7 @@ impl LiveUccdBackend {
         let post_phase2_ctgp_seq = self.ctgp_write_seq.load(Ordering::SeqCst);
 
         if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo);
+            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -1387,7 +1400,11 @@ impl LiveUccdBackend {
                     }
                     Err(err) => {
                         if self.shutting_down.load(Ordering::SeqCst) {
-                            return self.abort_apply_on_shutdown(undo);
+                            return self.abort_apply_on_shutdown(
+                                undo,
+                                start_epoch,
+                                rollback_failed,
+                            );
                         }
                         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                             if matches!(
@@ -1417,7 +1434,7 @@ impl LiveUccdBackend {
         let post_phase2_dynamic_boost_seq = self.dynamic_boost_write_seq.load(Ordering::SeqCst);
 
         if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo);
+            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -1439,7 +1456,7 @@ impl LiveUccdBackend {
                     }
                     undo.wrote_kb = true;
                     if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo);
+                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
                     }
                     warn!(
                         profile_id = %profile.id,
@@ -1465,7 +1482,7 @@ impl LiveUccdBackend {
         let post_phase2_kb_seq = self.kb_write_seq.load(Ordering::SeqCst);
 
         if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo);
+            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -1476,7 +1493,12 @@ impl LiveUccdBackend {
         {
             let guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.shutting_down.load(Ordering::SeqCst) {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
                 *rollback_failed = true;
@@ -1491,7 +1513,12 @@ impl LiveUccdBackend {
             let managed_tdp_len = if has_tdps { target_tdps.len() } else { 0 };
             let mut rewrote_odm_in_phase3 = false;
             if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             if let Some(code) = target_odm_code {
                 let odm_dirty = self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq;
@@ -1546,7 +1573,12 @@ impl LiveUccdBackend {
                 }
             }
             if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             let tdp_dirty = rewrote_odm_in_phase3
                 || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq;
@@ -1592,7 +1624,12 @@ impl LiveUccdBackend {
                 }
             }
             if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq {
                 // Restore unmanaged baselines first so a competing tx's uncommitted complementary
@@ -1654,7 +1691,12 @@ impl LiveUccdBackend {
                 return ApplyOutcome::Failed;
             }
             if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             if self.ctgp_write_seq.load(Ordering::SeqCst) != post_phase2_ctgp_seq
                 || (has_other_in_flight_tx && target_ctgp_offset.is_none())
@@ -1699,7 +1741,12 @@ impl LiveUccdBackend {
                 }
             }
             if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             if self.kb_write_seq.load(Ordering::SeqCst) != post_phase2_kb_seq
                 || (has_other_in_flight_tx && !Self::profile_has_keyboard(committed_profile))
@@ -1740,7 +1787,12 @@ impl LiveUccdBackend {
                 }
             }
             if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             if self.cpu_write_seq.load(Ordering::SeqCst) != post_phase1_cpu_seq {
                 match self.apply_cpu_settings_deferred_rollback(profile) {
@@ -1771,7 +1823,12 @@ impl LiveUccdBackend {
                 }
             }
             if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             if (self.tcc_write_seq.load(Ordering::SeqCst) != post_phase2_tcc_seq
                 || (has_other_in_flight_tx && committed_profile.cpu.max_temp_c.is_none()))
@@ -1816,7 +1873,12 @@ impl LiveUccdBackend {
                 }
             }
             if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             if (self.brightness_write_seq.load(Ordering::SeqCst) != post_phase2_brightness_seq
                 || (has_other_in_flight_tx && !profile.display.use_brightness))
@@ -1854,7 +1916,12 @@ impl LiveUccdBackend {
                 }
             }
             if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             if (self.webcam_write_seq.load(Ordering::SeqCst) != post_phase2_webcam_seq
                 || (has_other_in_flight_tx && !profile.webcam.use_status))
@@ -1888,7 +1955,12 @@ impl LiveUccdBackend {
                 }
             }
             if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
             if (self.dynamic_boost_write_seq.load(Ordering::SeqCst)
                 != post_phase2_dynamic_boost_seq
@@ -1935,7 +2007,12 @@ impl LiveUccdBackend {
             }
 
             if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+                return self.abort_apply_on_shutdown_locked(
+                    &mut undo,
+                    start_epoch,
+                    rollback_failed,
+                    &guard,
+                );
             }
 
             let mut pending_settings_save: Option<ucc_config::UccSettings> = None;
@@ -2115,8 +2192,8 @@ impl LiveUccdBackend {
                 }
             }
             drop(cfg_mgr_guard);
-            if let (Some(name), Some(slot)) = (pending_deleted_name, deleted_profile_name_out) {
-                *slot = Some(name);
+            if let Some(slot) = deleted_profile_name_out {
+                *slot = pending_deleted_name;
             }
 
             *self.write_rw(&self.active_profile) = committed_profile.clone();
@@ -2477,6 +2554,7 @@ impl LiveUccdBackend {
                 ) {
                     ApplyOutcome::Committed => {
                         *self.lock_mutex(&self.reconcile_backoff) = None;
+                        let _pub_guard = self.lock_mutex(&self.hw_reconcile_lock);
                         let dec_now =
                             self.current_decision_state_for(self.detect_physical_power_source());
                         let decision_matches = dec_now.profile_state.as_str() == apply_state;
@@ -2493,23 +2571,21 @@ impl LiveUccdBackend {
                                 cur_mapped.is_none()
                             }
                         };
-                        if decision_matches && stored_matches {
+                        if decision_matches
+                            && stored_matches
+                            && self.read_rw(&self.active_profile).id == target_profile.id
+                            && self.read_rw(&self.temp_profile_name).is_none()
+                        {
                             *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
                             applied_profile_now = true;
-                            let _pub_guard = self.lock_mutex(&self.hw_reconcile_lock);
-                            if self.read_rw(&self.active_profile).id == target_profile.id
-                                && self.read_rw(&self.temp_profile_name).is_none()
-                            {
-                                let reapply_pending =
-                                    self.mode_reapply_pending.load(Ordering::SeqCst)
-                                        || self.cooler_suspending.load(Ordering::SeqCst)
-                                        || self.is_ec_poisoned();
-                                let _ = self.facade.commit_reconciled_temp_profile_with_pending(
-                                    &target_profile.id,
-                                    &target_profile.id,
-                                    reapply_pending,
-                                );
-                            }
+                            let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                                || self.is_ec_poisoned();
+                            let _ = self.facade.commit_reconciled_temp_profile_with_pending(
+                                &target_profile.id,
+                                &target_profile.id,
+                                reapply_pending,
+                            );
                             break;
                         }
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
@@ -2734,6 +2810,7 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
             || profile_json.len() > MAX_PROFILE_JSON_BYTES
         {
             return false;
@@ -2811,7 +2888,8 @@ impl LiveUccdBackend {
             }
 
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.shutting_down.load(Ordering::SeqCst) {
+            if self.shutting_down.load(Ordering::SeqCst) || self.facade.is_profile_journal_blocked()
+            {
                 return false;
             }
             if self.read_rw(&self.active_profile).id == prof.id {
@@ -2844,6 +2922,7 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -3015,7 +3094,8 @@ impl LiveUccdBackend {
             }
 
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.shutting_down.load(Ordering::SeqCst) {
+            if self.shutting_down.load(Ordering::SeqCst) || self.facade.is_profile_journal_blocked()
+            {
                 return false;
             }
             if self.read_rw(&self.active_profile).id == profile_id {

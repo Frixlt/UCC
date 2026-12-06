@@ -909,6 +909,9 @@ impl UccdBackend for LiveUccdBackend {
                 Some(&prof),
                 TempProfileOp::Clear,
             ) {
+                // By contract (daemon_concurrency_and_faults stress_2/stress_5): a superseded
+                // profile switch that reconciled cleanly to the newer committed profile returns
+                // true rather than surfacing a spurious error to clients.
                 ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => return true,
                 ApplyOutcome::StaleRevision => continue,
                 ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return false,
@@ -940,8 +943,9 @@ impl UccdBackend for LiveUccdBackend {
             None,
             TempProfileOp::Clear,
         ) {
-            ApplyOutcome::Committed => true,
-            ApplyOutcome::SupersededReconciled => true,
+            // By contract (daemon_concurrency_and_faults stress_2/stress_5): clean superseded
+            // reconciliation succeeds rather than erroring.
+            ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => true,
             ApplyOutcome::StaleRevision | ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
                 false
             }

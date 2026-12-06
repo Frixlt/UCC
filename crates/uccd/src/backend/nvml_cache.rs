@@ -364,7 +364,7 @@ impl LiveUccdBackend {
         self.set_nvidia_power_offset_internal_checked(offset, false)
     }
 
-    fn set_nvidia_power_offset_internal_checked(
+    pub(super) fn set_nvidia_power_offset_internal_checked(
         &self,
         offset: i32,
         allow_during_shutdown_rollback: bool,

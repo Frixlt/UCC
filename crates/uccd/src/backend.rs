@@ -1131,7 +1131,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn webcam_sw_available_impl(&self) -> bool {
-        self.capabilities.device.webcam_switch && self.platform.is_available()
+        !self.is_vendor_unsupported()
+            && self.capabilities.device.webcam_switch
+            && self.platform.is_available()
     }
 
     /// Synchronizes `latest_committed_profile` in-place when a direct setter commits a
@@ -1282,6 +1284,7 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
+            || !self.facade.allows_mutation()
         {
             return;
         }
@@ -1293,6 +1296,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
+                || !self.facade.allows_mutation()
             {
                 return;
             }
@@ -1325,10 +1329,12 @@ impl LiveUccdBackend {
                     code = format_args!("0x{:04x}", raw_evt.code),
                     "EC DC adapter change event received; restoring charging state and reconciling power profile"
                 );
-                self.restore_usb_sleep_charging_from_settings();
+                if self.facade.allows_mutation() {
+                    self.restore_usb_sleep_charging_from_settings();
+                }
                 self.invalidate_power_supply_cache();
                 let applied_profile = self.reconcile_power_state_checked(true);
-                if !applied_profile {
+                if !applied_profile && self.facade.allows_mutation() {
                     let active = self.read_rw(&self.active_profile).clone();
                     self.apply_charging_settings_for_profile(&active);
                 }
@@ -1401,7 +1407,9 @@ impl LiveUccdBackend {
                     "EC liquid cooler power level change (EV_HWOC 0x00C2) received; refreshing NVML baseline & PWUP"
                 );
                 self.invalidate_nvml_power_caches();
-                if self.water_cooler_connected.load(Ordering::SeqCst) {
+                if self.water_cooler_connected.load(Ordering::SeqCst)
+                    && self.facade.allows_mutation()
+                {
                     self.sync_water_cooler_pwup(true);
                 }
             }
@@ -1489,6 +1497,7 @@ impl LiveUccdBackend {
                 if !ucc_config::is_read_only_preview()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_vendor_unsupported()
+                    && self.facade.allows_mutation()
                     && self.platform.is_available()
                 {
                     let boost_res = {
@@ -1496,6 +1505,7 @@ impl LiveUccdBackend {
                         if self.write_aborted_by_shutdown()
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || self.is_ec_poisoned()
+                            || !self.facade.allows_mutation()
                         {
                             return;
                         }
@@ -1604,12 +1614,14 @@ impl LiveUccdBackend {
                 && !ucc_config::is_read_only_preview()
                 && !self.write_aborted_by_shutdown()
                 && !self.is_vendor_unsupported()
+                && self.facade.allows_mutation()
                 && self.platform.is_available()
             {
                 let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
+                    || !self.facade.allows_mutation()
                 {
                     return;
                 }
@@ -1750,12 +1762,14 @@ impl LiveUccdBackend {
                     && !ucc_config::is_read_only_preview()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_vendor_unsupported()
+                    && self.facade.allows_mutation()
                     && self.platform.is_available()
                 {
                     let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
                     if self.write_aborted_by_shutdown()
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
+                        || !self.facade.allows_mutation()
                     {
                         return;
                     }
@@ -1772,6 +1786,7 @@ impl LiveUccdBackend {
                     if self.write_aborted_by_shutdown()
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
+                        || !self.facade.allows_mutation()
                     {
                         return;
                     }
@@ -2737,7 +2752,11 @@ impl LiveUccdBackend {
             {
                 self.lightbar_animating.store(false, Ordering::SeqCst);
             } else {
-                let _ = lb.on_resume();
+                let lid_closed = self.is_lid_closed();
+                let _ = lb.set_lid_closed(lid_closed);
+                if !lid_closed {
+                    let _ = lb.on_resume();
+                }
                 self.set_lightbar_animating(lb.is_animating());
             }
         }
@@ -2912,6 +2931,9 @@ impl LiveUccdBackend {
         self.fan_control_enabled.store(false, Ordering::SeqCst);
         let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
         if skip_hw {
+            let _ = self
+                .facade
+                .shutdown_with_platform(Arc::clone(&self.platform), true);
             return;
         }
         let lc = self.facade.state_store().snapshot().observed.lifecycle;
