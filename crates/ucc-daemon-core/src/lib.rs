@@ -47,8 +47,8 @@ pub use lifecycle::{
 pub use ports::{ActionHardwarePort, UnboundHardwarePort};
 pub use state::{
     AppliedDomainStatus, AppliedState, DesiredState, DomainRevisions, EcLiveSnapshot,
-    FreshnessMetrics, HardwareHealth, Observation, ObservedState, StateSnapshot, StateStore,
-    StateTransition, TelemetryPatchOutcome, ThermalSafetyState, TransitionStatus,
+    FreshnessMetrics, HardwareHealth, LazyArcMut, Observation, ObservedState, StateSnapshot,
+    StateStore, StateTransition, TelemetryPatchOutcome, ThermalSafetyState, TransitionStatus,
 };
 pub use tx::{
     JournalReplayReport, OdmTdpHardwarePort, OdmTdpStep, PersistOutcome, ProfileTxEngine,

@@ -164,10 +164,12 @@ impl NvidiaPowerGuard {
             match file.read(&mut raw[n..]) {
                 Ok(0) => break,
                 Ok(read) => {
-                    let prev = n;
                     n += read;
-                    if raw[prev..n].contains(&b'\n') {
-                        break;
+                    if let Some(tok_start) = raw[..n].iter().position(|b| !b.is_ascii_whitespace())
+                    {
+                        if raw[tok_start..n].contains(&b'\n') {
+                            break;
+                        }
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,

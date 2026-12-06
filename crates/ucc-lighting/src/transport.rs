@@ -689,11 +689,16 @@ impl LightingTransport for SysfsLedTransport {
         // multi_intensity in kernel memory and only flush to hardware on a brightness write.
         let commit_brightness = last_brightness.or_else(|| {
             let b = self.read_u32(&lb.brightness)?;
-            self.cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .last_lightbar_brightness = Some(b);
-            Some(b)
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .lightbar
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &lb))
+            {
+                Some(*cache.last_lightbar_brightness.get_or_insert(b))
+            } else {
+                Some(b)
+            }
         });
         if let Some(b) = commit_brightness {
             self.sysfs.write(&lb.brightness, &b.to_string())?;
@@ -752,11 +757,16 @@ impl LightingTransport for SysfsLedTransport {
         self.sysfs.write(&lb.multi_intensity, &payload)?;
         let commit_brightness = last_brightness.or_else(|| {
             let b = self.read_u32(&lb.brightness)?;
-            self.cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .last_lightbar_brightness = Some(b);
-            Some(b)
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache
+                .lightbar
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &lb))
+            {
+                Some(*cache.last_lightbar_brightness.get_or_insert(b))
+            } else {
+                Some(b)
+            }
         });
         if let Some(b) = commit_brightness {
             self.sysfs.write(&lb.brightness, &b.to_string())?;

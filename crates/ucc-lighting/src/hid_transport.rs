@@ -677,6 +677,11 @@ impl UniwillHidTransport {
         if let Some(hook) = &self.ec_lightbar_power_hook {
             hook(enabled)?;
             state.last_ec_lightbar_power = Some(enabled);
+            if !enabled {
+                state.lightbar_7001_powered = false;
+                state.lightbar_7001_zone3_powered = false;
+                state.lightbar_7000_active = false;
+            }
         }
         Ok(())
     }
@@ -1113,11 +1118,11 @@ impl UniwillHidTransport {
                 let pwr_off = [0x1A, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
                 self.hid.send_feature_report(&dev.path, &reset)?;
                 self.hid.send_feature_report(&dev.path, &stop_fx)?;
-                self.hid.send_feature_report(&dev.path, &clear_z3)?;
-                self.hid.send_feature_report(&dev.path, &pwr_off)?;
-                // `0x08 0x05` extinguishes Zone 2 as a side effect, and `0x1A 0x03 0x00` powers off Zone 3.
+                // `0x08 0x05` extinguishes Zone 2 as a side effect and resets active FX state.
                 state.lightbar_7001_powered = false;
                 state.lightbar_7001_zone3_powered = false;
+                self.hid.send_feature_report(&dev.path, &clear_z3)?;
+                self.hid.send_feature_report(&dev.path, &pwr_off)?;
                 if let Some(ref hook) = self.ec_lid_logo_hook {
                     hook(false, RgbColor::BLACK, 0)?;
                 }
@@ -1502,6 +1507,7 @@ impl LightingTransport for UniwillHidTransport {
                         let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &reset)?;
                         self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                        state.lightbar_7001_powered = false;
                         state.lightbar_7001_zone3_powered = false;
                     }
                     self.hid.send_feature_report(&dev.path, &clear_z2)?;
