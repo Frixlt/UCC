@@ -198,14 +198,46 @@ pub async fn run_charging(
                 client.read_rpc(client.proxy().get_charge_end_available_thresholds()),
             );
 
-            let profiles_avail_raw = profiles_res.map_err(|err| {
-                emit_rpc_error(&err, "Could not retrieve charging profiles", json_mode)
-            })?;
+            let profiles_avail_raw = match profiles_res {
+                Ok(raw) => raw,
+                Err(err) => {
+                    let mut errs: Vec<&zbus::Error> = vec![&err];
+                    if let Err(ref e) = priorities_res {
+                        errs.push(e);
+                    }
+                    if let Err(ref e) = end_avail_res {
+                        errs.push(e);
+                    }
+                    let primary = pick_primary_rpc_error(&errs).unwrap_or(&err);
+                    return Err(emit_rpc_error(
+                        primary,
+                        "Could not retrieve charging profiles",
+                        json_mode,
+                    ));
+                }
+            };
             let profiles_val =
                 parse_daemon_json_mode(&profiles_avail_raw, "charging profiles", json_mode)?;
+            if !profiles_val.is_array() {
+                return Err(err_json(
+                    "Invalid charging profiles JSON from daemon: expected JSON array",
+                    json_mode,
+                    1,
+                ));
+            }
 
             let priorities_val = match priorities_res {
-                Ok(raw) => parse_daemon_json_mode(&raw, "charging priorities", json_mode)?,
+                Ok(raw) => {
+                    let val = parse_daemon_json_mode(&raw, "charging priorities", json_mode)?;
+                    if !val.is_array() {
+                        return Err(err_json(
+                            "Invalid charging priorities JSON from daemon: expected JSON array",
+                            json_mode,
+                            1,
+                        ));
+                    }
+                    val
+                }
                 Err(err) if is_access_denied(&err) || is_transport_error(&err) => {
                     return Err(emit_rpc_error(
                         &err,
@@ -217,7 +249,17 @@ pub async fn run_charging(
             };
 
             let end_avail_val = match end_avail_res {
-                Ok(raw) => parse_daemon_json_mode(&raw, "charging thresholds", json_mode)?,
+                Ok(raw) => {
+                    let val = parse_daemon_json_mode(&raw, "charging thresholds", json_mode)?;
+                    if !val.is_array() {
+                        return Err(err_json(
+                            "Invalid charging thresholds JSON from daemon: expected JSON array",
+                            json_mode,
+                            1,
+                        ));
+                    }
+                    val
+                }
                 Err(err) if is_access_denied(&err) || is_transport_error(&err) => {
                     return Err(emit_rpc_error(
                         &err,

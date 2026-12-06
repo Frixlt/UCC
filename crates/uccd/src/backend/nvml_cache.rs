@@ -138,7 +138,10 @@ impl LiveUccdBackend {
             return;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
             || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
         {
             return;
@@ -280,6 +283,12 @@ impl LiveUccdBackend {
             return false;
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+        {
+            return false;
+        }
         let prev_hw_offset = self.snapshot_unmanaged_ctgp_baseline(0);
         let Some(applied_offset) = self.set_nvidia_power_offset_internal_value(offset) else {
             return false;

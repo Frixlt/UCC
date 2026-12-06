@@ -782,6 +782,7 @@ impl LiveUccdBackend {
     pub fn tick_fans_once(&self) -> FanTickSnapshot {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
         {
             return self
                 .read_rw(&self.latest_fans)
@@ -824,6 +825,7 @@ impl LiveUccdBackend {
         let mut ctrl = self.lock_mutex(&self.fan_controller);
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
         {
             drop(ctrl);
             return self
@@ -842,11 +844,13 @@ impl LiveUccdBackend {
         let tick = ctrl.tick_cancellable(self.platform.as_ref(), enabled, ts, || {
             self.shutting_down.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
         });
         drop(ctrl);
 
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
         {
             return tick;
         }
@@ -1720,7 +1724,10 @@ impl LiveUccdBackend {
 
     /// Toggles platform water-cooler `PWUP` when supported by the active backend (`M14` / `ADR-05`).
     pub(super) fn sync_water_cooler_pwup(&self, enabled: bool) {
-        if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
+        if ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.is_ec_poisoned()
+        {
             return;
         }
         let _cooler_guard = self.lock_mutex(&self.cooler_controller);

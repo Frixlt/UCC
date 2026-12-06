@@ -892,7 +892,25 @@ impl CliClient {
         self.try_get_gpu_metrics().await.0
     }
 
-    /// Fetch CPU and GPU metrics for `monitor`, failing if every underlying D-Bus RPC errors.
+    fn take_primary_rpc_error(mut errs: Vec<zbus::Error>) -> Option<zbus::Error> {
+        if errs.is_empty() {
+            return None;
+        }
+        let idx = {
+            let refs: Vec<&zbus::Error> = errs.iter().collect();
+            pick_primary_rpc_error(&refs)
+                .and_then(|p| errs.iter().position(|e| std::ptr::eq(e, p)))
+                .unwrap_or(0)
+        };
+        Some(errs.swap_remove(idx))
+    }
+
+    fn take_primary_fatal_rpc_error(mut errs: Vec<zbus::Error>) -> Option<zbus::Error> {
+        errs.retain(|e| is_access_denied(e) || is_transport_error(e));
+        Self::take_primary_rpc_error(errs)
+    }
+
+    /// Fetch CPU and GPU metrics for `monitor`, failing on fatal errors or if every RPC errors.
     pub async fn try_get_monitor_metrics(&self) -> Result<(CpuMetrics, GpuMetrics), (i32, String)> {
         let (fan_res, freq_res, pow_res, dgpu_res, gpu1_res, gpu2_res) = tokio::join!(
             self.read_rpc(self.proxy.get_fan_data_cpu()),
@@ -903,11 +921,38 @@ impl CliClient {
             self.read_rpc(self.proxy.get_fan_data_gpu2()),
         );
 
-        if let (Err(e_fan), Err(e_freq), Err(e_pow), Err(e_dgpu), Err(e_g1), Err(e_g2)) = (
-            &fan_res, &freq_res, &pow_res, &dgpu_res, &gpu1_res, &gpu2_res,
-        ) {
-            let primary = pick_primary_rpc_error(&[e_fan, e_freq, e_pow, e_dgpu, e_g1, e_g2])
-                .unwrap_or(e_fan);
+        let mut errs: Vec<&zbus::Error> = Vec::new();
+        if let Err(ref e) = fan_res {
+            errs.push(e);
+        }
+        if let Err(ref e) = freq_res {
+            errs.push(e);
+        }
+        if let Err(ref e) = pow_res {
+            errs.push(e);
+        }
+        if let Err(ref e) = dgpu_res {
+            errs.push(e);
+        }
+        if let Err(ref e) = gpu1_res {
+            errs.push(e);
+        }
+        if let Err(ref e) = gpu2_res {
+            errs.push(e);
+        }
+        let fatal_errs: Vec<&zbus::Error> = errs
+            .iter()
+            .copied()
+            .filter(|e| is_access_denied(e) || is_transport_error(e))
+            .collect();
+        if let Some(primary) = pick_primary_rpc_error(&fatal_errs) {
+            return Err(classify_rpc_error(
+                primary,
+                "Could not retrieve telemetry from uccd",
+            ));
+        }
+        if errs.len() == 6 {
+            let primary = pick_primary_rpc_error(&errs).unwrap_or(errs[0]);
             return Err(classify_rpc_error(
                 primary,
                 "Could not retrieve telemetry from uccd",
@@ -991,18 +1036,60 @@ impl CliClient {
             self.read_rpc(self.proxy.get_water_cooler_connected()),
             self.read_rpc(self.proxy.is_water_cooler_enabled()),
         );
-        let connected = connected_res?;
-        let enabled = enabled_res.ok();
+        let mut stage1_errs = Vec::new();
+        let connected_opt = match connected_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                stage1_errs.push(e);
+                None
+            }
+        };
+        let enabled = match enabled_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                stage1_errs.push(e);
+                None
+            }
+        };
+        let connected = match connected_opt {
+            Some(v) => {
+                if let Some(fatal) = Self::take_primary_fatal_rpc_error(stage1_errs) {
+                    return Err(fatal);
+                }
+                v
+            }
+            None => {
+                if let Some(primary) = Self::take_primary_rpc_error(stage1_errs) {
+                    return Err(primary);
+                }
+                false
+            }
+        };
 
         let (fan_speed, pump_level) = if connected {
             let (fan_res, pump_res) = tokio::join!(
                 self.read_rpc(self.proxy.get_water_cooler_fan_speed()),
                 self.read_rpc(self.proxy.get_water_cooler_pump_level()),
             );
-            (
-                fan_res.ok().filter(|&v| v >= 0),
-                pump_res.ok().filter(|&v| v >= 0),
-            )
+            let mut stage2_errs = Vec::new();
+            let fan = match fan_res {
+                Ok(v) => (v >= 0).then_some(v),
+                Err(e) => {
+                    stage2_errs.push(e);
+                    None
+                }
+            };
+            let pump = match pump_res {
+                Ok(v) => (v >= 0).then_some(v),
+                Err(e) => {
+                    stage2_errs.push(e);
+                    None
+                }
+            };
+            if let Some(fatal) = Self::take_primary_fatal_rpc_error(stage2_errs) {
+                return Err(fatal);
+            }
+            (fan, pump)
         } else {
             (None, None)
         };
@@ -1028,22 +1115,58 @@ impl CliClient {
             self.read_rpc(self.proxy.get_charging_priorities_available()),
             self.read_rpc(self.proxy.get_charge_end_available_thresholds()),
         );
-        let raw = profiles_res?;
+        let mut errs = Vec::new();
+        let raw_opt = match profiles_res {
+            Ok(s) => Some(s),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let priorities_raw = match priorities_res {
+            Ok(s) => Some(s),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let end_avail_raw = match end_avail_res {
+            Ok(s) => Some(s),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let raw = match raw_opt {
+            Some(s) => {
+                if let Some(fatal) = Self::take_primary_fatal_rpc_error(errs) {
+                    return Err(fatal);
+                }
+                s
+            }
+            None => {
+                return Err(Self::take_primary_rpc_error(errs).unwrap_or_else(|| {
+                    zbus::Error::Failure("Failed to query charging profiles".to_string())
+                }));
+            }
+        };
         let has_profiles = serde_json::from_str::<Value>(&raw)
             .ok()
             .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
-        let has_priorities = priorities_res
-            .ok()
+        let has_priorities = priorities_raw
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
-        let has_end_thresholds = end_avail_res
-            .ok()
+        let has_end_thresholds = end_avail_raw
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
         let has_hw = has_profiles || has_priorities || has_end_thresholds;
-        Ok(self
-            .get_charging_metrics_with_thresholds(has_hw, has_end_thresholds)
-            .await)
+        let (ch, ch_errs) = self
+            .try_get_charging_metrics_with_thresholds(has_hw, has_end_thresholds)
+            .await;
+        if let Some(fatal) = Self::take_primary_fatal_rpc_error(ch_errs) {
+            return Err(fatal);
+        }
+        Ok(ch)
     }
 
     pub async fn get_charging_metrics(&self) -> ChargingMetrics {

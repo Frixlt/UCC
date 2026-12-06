@@ -81,7 +81,11 @@ impl LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
+        {
             return false;
         }
         let prev_enable = {
@@ -180,7 +184,11 @@ impl LiveUccdBackend {
         }
         if key_t == "mode_button" {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.write_aborted_by_shutdown() {
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+                || !self.facade.allows_mutation()
+            {
                 return false;
             }
             let prev_enable = {
@@ -2113,12 +2121,20 @@ impl UccdBackend for LiveUccdBackend {
                 .as_ref()
                 .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound));
 
-        // R10 P1-1 / R2-10 P1: Snapshot `dbus_disconnect_epoch` before dispatch without erasing
-        // `disconnected_senders` tombstones (preserving 1-to-1 `.0`/`.1` sync and
-        // `register_power_request` protection, while allowing reconnecting clients with a reused
-        // session key and catching any `NameOwnerChanged` disconnect that races during dispatch).
-        let disconnect_epoch_before = if acquires_session_bound && caller.starts_with(':') {
-            Some(self.dbus_disconnect_epoch.load(Ordering::SeqCst))
+        // R10 P1-1 / R3-6 P1-1: Snapshot this caller's per-sender monotonic disconnect sequence
+        // before dispatch so: (a) a reconnecting client with a reused session key is never locked
+        // out, (b) unrelated client disconnects cannot trigger false revocation, and (c) any
+        // concurrent `NameOwnerChanged` disconnect of `caller` during dispatch (even across FIFO
+        // eviction) yields `after_seq > before_seq` and immediately revokes the lease.
+        // Note: on live D-Bus, `ucc-dbus` also verifies `NameHasOwner` before and after dispatch.
+        let sender_disconnect_seq_before = if acquires_session_bound && caller.starts_with(':') {
+            Some(
+                self.lock_mutex(&self.disconnected_senders)
+                    .0
+                    .get(caller)
+                    .copied()
+                    .unwrap_or(0),
+            )
         } else {
             None
         };
@@ -2266,17 +2282,18 @@ impl UccdBackend for LiveUccdBackend {
             self.reconcile_expired_temp_profile_leases();
         }
 
-        // R10 P1-1 / R2-10 P1: Re-check `dbus_disconnect_epoch` and `disconnected_senders` after
-        // dispatch completes so a NameOwnerChanged disconnect racing with SessionBound lease
-        // acquisition cannot leave an orphaned lease.
-        if let Some(before_epoch) = disconnect_epoch_before {
+        // R10 P1-1 / R3-6 P1-1: Re-check this caller's per-sender disconnect sequence after
+        // dispatch completes so a concurrent NameOwnerChanged disconnect cannot leave an orphaned
+        // SessionBound lease without false-revoking on unrelated client disconnects or evictions.
+        if let Some(before_seq) = sender_disconnect_seq_before {
             if matches!(dto.outcome, ActionOutcome::Applied { .. })
-                && self.dbus_disconnect_epoch.load(Ordering::SeqCst) != before_epoch
-                && {
-                    self.lock_mutex(&self.disconnected_senders)
-                        .0
-                        .contains(caller)
-                }
+                && self
+                    .lock_mutex(&self.disconnected_senders)
+                    .0
+                    .get(caller)
+                    .copied()
+                    .unwrap_or(0)
+                    > before_seq
             {
                 let _ = self.facade.revoke_session_leases(caller);
                 self.reconcile_expired_temp_profile_leases();
@@ -2477,7 +2494,7 @@ impl LiveUccdBackend {
         let ok = {
             let _disc_guard = if owner.starts_with(':') {
                 let disconnected = self.lock_mutex(&self.disconnected_senders);
-                if disconnected.0.contains(owner) {
+                if disconnected.0.contains_key(owner) {
                     return false;
                 }
                 Some(disconnected)

@@ -2,7 +2,9 @@
 //! CPU command implementation.
 
 use crate::cli::CpuAction;
-use crate::client::{emit_rpc_error, pick_primary_rpc_error, CliClient};
+use crate::client::{
+    emit_rpc_error, is_access_denied, is_transport_error, pick_primary_rpc_error, CliClient,
+};
 use crate::format::*;
 use crate::outln;
 use serde_json::{json, Value};
@@ -94,6 +96,17 @@ pub async fn run_cpu(
                 }
             };
 
+            let fatal_errs: Vec<&zbus::Error> = rpc_errs
+                .iter()
+                .filter(|e| is_access_denied(e) || is_transport_error(e))
+                .collect();
+            if let Some(primary) = pick_primary_rpc_error(&fatal_errs) {
+                return Err(emit_rpc_error(
+                    primary,
+                    "Could not retrieve CPU status",
+                    json_mode,
+                ));
+            }
             if cores.is_none()
                 && govs_raw.is_none()
                 && epps_raw.is_none()

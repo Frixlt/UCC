@@ -1358,7 +1358,9 @@ impl LiveUccdBackend {
         }
         if owner.starts_with(':') {
             let mut disconnected = self.lock_mutex(&self.disconnected_senders);
-            if disconnected.0.insert(owner.to_string()) {
+            disconnected.2 = disconnected.2.saturating_add(1);
+            let seq = disconnected.2;
+            if disconnected.0.insert(owner.to_string(), seq).is_none() {
                 disconnected.1.push_back(owner.to_string());
                 if disconnected.1.len() > 1024 {
                     if let Some(oldest) = disconnected.1.pop_front() {
@@ -1366,7 +1368,6 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            self.dbus_disconnect_epoch.fetch_add(1, Ordering::SeqCst);
         }
         let revoked_leases = self.facade.revoke_session_leases(owner) > 0;
         let mut policy = self.write_rw(&self.power_policy);

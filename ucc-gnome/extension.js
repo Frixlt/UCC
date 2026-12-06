@@ -656,6 +656,7 @@ class UccIndicator extends PanelMenu.Button {
                 } finally {
                     this._updatingControls = false;
                 }
+                this._pollSlowState();
             }
         });
         this._wcFanValueLabel = new St.Label({

@@ -1326,6 +1326,11 @@ impl LiveUccdBackend {
             if self.shutting_down.load(Ordering::SeqCst) {
                 return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
             }
+            if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+                *rollback_failed = true;
+                self.set_mode_reapply_pending(true);
+                return ApplyOutcome::Failed;
+            }
             if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                 return self.reconcile_latest_locked_recording(&mut undo, &guard, rollback_failed);
             }

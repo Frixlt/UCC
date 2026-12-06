@@ -66,7 +66,8 @@ fn find_custom_fan_profile(val: Value, id: &str) -> Option<CustomFanProfileMatch
         }),
         Some(Value::Array(a)) => Ok(Some(Value::Array(a))),
         Some(Value::String(s)) => parse_fan_profile_value(&s),
-        _ => Ok(None),
+        None | Some(Value::Null) => Ok(None),
+        Some(other) => Ok(Some(other)),
     };
     Some((name, json))
 }
@@ -229,6 +230,13 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                     Ok(cust_raw) => {
                         let val =
                             parse_daemon_json_mode(&cust_raw, "custom fan profiles", json_mode)?;
+                        if !val.is_array() {
+                            return Err(err_json(
+                                "Invalid custom fan profiles JSON from daemon: expected JSON array",
+                                json_mode,
+                                1,
+                            ));
+                        }
                         if let Some((name, json)) = find_custom_fan_profile(val, id) {
                             if let Some(n) = name {
                                 display_name = Cow::Owned(n);
@@ -305,6 +313,13 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                     Ok(cust_raw) => {
                         let val =
                             parse_daemon_json_mode(&cust_raw, "custom fan profiles", json_mode)?;
+                        if !val.is_array() {
+                            return Err(err_json(
+                                "Invalid custom fan profiles JSON from daemon: expected JSON array",
+                                json_mode,
+                                1,
+                            ));
+                        }
                         if let Some((_, json)) = find_custom_fan_profile(val, id) {
                             found_val = json;
                         }

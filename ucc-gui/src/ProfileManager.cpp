@@ -258,7 +258,7 @@ void ProfileManager::refreshAsync( bool reloadSettings )
         }
       }
 
-      if ( m_defaultProfilesData.isEmpty() && data.contains( QStringLiteral( "GetDefaultProfilesJSON" ) ) )
+      if ( ( reloadSettings || m_defaultProfilesData.isEmpty() ) && data.contains( QStringLiteral( "GetDefaultProfilesJSON" ) ) )
       {
         parseNamedJsonArray(
           data.value( QStringLiteral( "GetDefaultProfilesJSON" ) ).toString().toUtf8(),

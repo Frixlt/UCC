@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! GPU command implementation.
 
-use crate::client::{emit_rpc_error, pick_primary_rpc_error, CliClient, IGpuMetrics};
+use crate::client::{
+    emit_rpc_error, is_access_denied, is_transport_error, pick_primary_rpc_error, CliClient,
+    IGpuMetrics,
+};
 use crate::format::*;
 use crate::outln;
 use serde_json::json;
@@ -53,6 +56,17 @@ pub async fn run_gpu(client: &CliClient, json_mode: bool) -> Result<(), i32> {
         }
     };
 
+    let fatal_errs: Vec<&zbus::Error> = rpc_errs
+        .iter()
+        .filter(|e| is_access_denied(e) || is_transport_error(e))
+        .collect();
+    if let Some(primary) = pick_primary_rpc_error(&fatal_errs) {
+        return Err(emit_rpc_error(
+            primary,
+            "Could not retrieve GPU status",
+            json_mode,
+        ));
+    }
     if ctgp_avail.is_none()
         && ctgp_max.is_none()
         && ctgp_def.is_none()

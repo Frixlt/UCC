@@ -2,8 +2,8 @@
 //! Status command implementation.
 
 use crate::client::{
-    emit_rpc_error, pick_primary_rpc_error, ChargingMetrics, CliClient, IGpuMetrics,
-    WaterCoolerMetrics,
+    emit_rpc_error, is_access_denied, is_transport_error, pick_primary_rpc_error, ChargingMetrics,
+    CliClient, IGpuMetrics, WaterCoolerMetrics,
 };
 use crate::format::*;
 use crate::outln;
@@ -129,9 +129,14 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         client.try_get_water_cooler_metrics(),
         client.try_get_charging_metrics(),
     );
-    let driver_health = driver_health_res.ok().flatten();
-
     let mut rpc_errs: Vec<zbus::Error> = Vec::new();
+    let driver_health = match driver_health_res {
+        Ok(v) => v,
+        Err(e) => {
+            rpc_errs.push(e);
+            None
+        }
+    };
     let sys_info = match sys_info_res {
         Ok(v) => v,
         Err(e) => {
@@ -185,6 +190,17 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         }
     };
 
+    let fatal_errs: Vec<&zbus::Error> = rpc_errs
+        .iter()
+        .filter(|e| is_access_denied(e) || is_transport_error(e))
+        .collect();
+    if let Some(primary) = pick_primary_rpc_error(&fatal_errs) {
+        return Err(emit_rpc_error(
+            primary,
+            "Could not retrieve system status",
+            json_mode,
+        ));
+    }
     if sys_info.is_none()
         && power_state.is_none()
         && active_profile.is_none()
