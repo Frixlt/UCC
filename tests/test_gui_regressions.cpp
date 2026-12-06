@@ -519,9 +519,6 @@ private slots:
     window.resize(1280, 960);
     window.show();
 
-    // Single-zone keyboard intentionally has no KeyboardVisualizerWidget.
-    QVERIFY(window.findChild<ucc::KeyboardVisualizerWidget *>() == nullptr);
-
     auto *lightingTabs = window.findChild<QTabWidget *>(QStringLiteral("lightingTabs"));
     QVERIFY(lightingTabs != nullptr);
     QSlider *brightnessSlider = nullptr;
@@ -535,6 +532,8 @@ private slots:
       return false;
     };
     QTRY_VERIFY_WITH_TIMEOUT(findBrightnessSlider(), 3000);
+    // Single-zone keyboard intentionally has no KeyboardVisualizerWidget.
+    QVERIFY(window.findChild<ucc::KeyboardVisualizerWidget *>() == nullptr);
     QVERIFY2(brightnessSlider != nullptr, "Expected single-zone keyboard brightness slider (max=50)");
 
     brightnessSlider->setValue(25);

@@ -2693,6 +2693,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.facade.is_profile_journal_blocked()
         {
             return applied_profile_now;
         }
@@ -2768,6 +2769,7 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
+                    || self.facade.is_profile_journal_blocked()
                     || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
                 {
                     return applied_profile_now;
@@ -2776,6 +2778,7 @@ impl LiveUccdBackend {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
+                    || self.facade.is_profile_journal_blocked()
                     || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
                 {
                     return applied_profile_now;
@@ -3248,16 +3251,10 @@ impl DurableProfileJournalGuard<'_> {
             self.facade.mark_journal_durability_unknown();
             false
         } else {
-            // Only decrement the in-flight/unresolved counter for resolved terminal outcomes;
-            // unresolved outcomes (`CompensationFailed` / `OutcomeUnknown`) keep `io_state.0 >= 1`
-            // so runtime compaction can never erase crash-recovery records (`#57`).
-            if matches!(
-                final_state,
-                ucc_contracts::WriteState::ConfirmedApplied
-                    | ucc_contracts::WriteState::Compensated
-            ) {
-                io_state.0 = io_state.0.saturating_sub(1);
-            }
+            // Unconditionally decrement the in-flight counter; preservation of unresolved
+            // crash-recovery records is guaranteed by `!self.facade.is_profile_journal_blocked()`
+            // and `r.unresolved_tx_ids.is_empty()` inside `replay_and_recover()`.
+            io_state.0 = io_state.0.saturating_sub(1);
             if io_state.0 == 0
                 && !self.facade.is_profile_journal_blocked()
                 && !ucc_config::is_read_only_preview()

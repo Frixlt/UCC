@@ -210,11 +210,36 @@ impl LiveUccdBackend {
                     };
                     let mut io_state = self.lock_mutex(&self.tx_journal_io_lock);
                     if let Some(parent) = self.tx_journal.path().parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                        if !parent.exists() {
+                            if let Err(dir_err) = std::fs::create_dir_all(parent) {
+                                tracing::warn!(
+                                    path = %parent.display(),
+                                    error = %dir_err,
+                                    "Cannot create TxJournal directory"
+                                );
+                            } else {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    let _ = std::fs::set_permissions(
+                                        parent,
+                                        std::fs::Permissions::from_mode(0o700),
+                                    );
+                                }
+                            }
+                        }
                     }
-                    let _ = self
+                    if let Err(jerr) = self
                         .tx_journal
-                        .append_durable_batch(tx_id, std::slice::from_ref(&entry));
+                        .append_durable_batch(tx_id, std::slice::from_ref(&entry))
+                    {
+                        io_state.1 = false;
+                        tracing::warn!(
+                            tx_id,
+                            error = %jerr,
+                            "Failed to persist OutcomeUnknown TxJournal record for settings.json"
+                        );
+                    }
                     io_state.0 = io_state.0.saturating_add(1);
                     drop(io_state);
                     self.facade.mark_journal_durability_unknown();

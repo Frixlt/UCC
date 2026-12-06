@@ -38,6 +38,7 @@ pub(crate) fn effective_required_privilege(
     payload: &ucc_contracts::ActionPayload,
 ) -> ucc_contracts::PrivilegeLevel {
     use ucc_contracts::{ActionPayload, CoreCommand, PrivilegeLevel};
+    let base = payload.required_privilege();
     match payload {
         ActionPayload::Core(
             CoreCommand::ApplyProfile { profile_json, .. }
@@ -45,10 +46,10 @@ pub(crate) fn effective_required_privilege(
             | CoreCommand::SaveCustomProfile { profile_json, .. }
             | CoreCommand::UpdateCustomProfile { profile_json, .. },
         ) => match validate_and_classify_profile_json(profile_json) {
-            Ok((_, true)) | Err(_) => PrivilegeLevel::ManageHardware,
-            Ok((_, false)) => PrivilegeLevel::Control,
+            Ok((_, true)) | Err(_) => base.max(PrivilegeLevel::ManageHardware),
+            Ok((_, false)) => base,
         },
-        _ => payload.required_privilege(),
+        _ => base,
     }
 }
 

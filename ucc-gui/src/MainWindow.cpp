@@ -1714,9 +1714,12 @@ void MainWindow::populateGovernorCombo()
     return;
 
   const quint64 gen = ++m_governorReadGen;
-  readUccdAsync( this, QStringLiteral( "GetAvailableCpuGovernors" ), {},
+  readUccdAsync( this, QStringLiteral( "GetAvailableGovernors" ), {},
     [this, gen]( std::optional< QVariant > val ) {
       if ( m_closing || gen != m_governorReadGen || !m_governorCombo || !val )
+        return;
+      const QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8() );
+      if ( !doc.isArray() )
         return;
       QString previous = m_governorCombo->currentData().toString();
       if ( previous.isEmpty() && m_profileManager && !m_currentLoadedProfile.isEmpty() )
@@ -1726,9 +1729,12 @@ void MainWindow::populateGovernorCombo()
       }
       const QSignalBlocker blocker( m_governorCombo );
       m_governorCombo->clear();
-      const QStringList governors = val->toStringList();
-      for ( const QString &gov : governors )
-        m_governorCombo->addItem( gov, gov );
+      for ( const QJsonValue &v : doc.array() )
+      {
+        const QString gov = v.toString();
+        if ( !gov.isEmpty() )
+          m_governorCombo->addItem( gov, gov );
+      }
       if ( !previous.isEmpty() )
       {
         const int idx = m_governorCombo->findData( previous );
@@ -1748,6 +1754,9 @@ void MainWindow::populateEppCombo()
     [this, gen]( std::optional< QVariant > val ) {
       if ( m_closing || gen != m_eppReadGen || !m_eppCombo || !val )
         return;
+      const QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8() );
+      if ( !doc.isArray() )
+        return;
       QString previous = m_eppCombo->currentData().toString();
       if ( previous.isEmpty() && m_profileManager && !m_currentLoadedProfile.isEmpty() )
       {
@@ -1756,9 +1765,12 @@ void MainWindow::populateEppCombo()
       }
       const QSignalBlocker blocker( m_eppCombo );
       m_eppCombo->clear();
-      const QStringList epps = val->toStringList();
-      for ( const QString &epp : epps )
-        m_eppCombo->addItem( epp, epp );
+      for ( const QJsonValue &v : doc.array() )
+      {
+        const QString epp = v.toString();
+        if ( !epp.isEmpty() )
+          m_eppCombo->addItem( epp, epp );
+      }
       if ( !previous.isEmpty() )
       {
         const int idx = m_eppCombo->findData( previous );
@@ -3423,7 +3435,7 @@ void MainWindow::fetchStartupCapabilities()
     {
       const QJsonDocument sysDoc = QJsonDocument::fromJson(
         values.value( QStringLiteral( "GetSystemInfoJSON" ) ).toString().toUtf8() );
-      if ( sysDoc.isObject() )
+      if ( sysDoc.isObject() && !sysDoc.object().isEmpty() )
       {
         m_systemInfoLoaded = true;
         const QJsonObject sysObj = sysDoc.object();
@@ -3453,19 +3465,39 @@ void MainWindow::fetchStartupCapabilities()
       }
     }
 
+    const std::optional< QJsonObject > loadedProfileObj =
+      ( !m_profileChanged && !m_saveInProgress && !m_currentLoadedProfile.isEmpty() && m_profileManager )
+        ? m_profileManager->profileObjectById( m_currentLoadedProfile )
+        : std::nullopt;
+
     if ( values.contains( QStringLiteral( "GetCpuCoreCount" ) ) && m_cpuCoresSlider )
     {
       const int nCores = values.value( QStringLiteral( "GetCpuCoreCount" ) ).toInt();
       if ( nCores >= 1 )
       {
         const QSignalBlocker blocker( m_cpuCoresSlider );
-        const bool wasDefaultMax = ( m_cpuCoresSlider->value() == m_cpuCoresSlider->maximum() );
         m_cpuCoresSlider->setMaximum( nCores );
-        if ( wasDefaultMax && !m_profileChanged )
+        if ( !m_profileChanged && !m_saveInProgress )
         {
-          m_cpuCoresSlider->setValue( nCores );
+          int targetCores = nCores;
+          if ( loadedProfileObj )
+          {
+            const QJsonObject cpuObj = loadedProfileObj->value( QStringLiteral( "cpu" ) ).toObject();
+            if ( cpuObj.value( QStringLiteral( "enabledCores" ) ).isArray() )
+              targetCores = cpuObj.value( QStringLiteral( "enabledCores" ) ).toArray().size();
+            else if ( cpuObj.contains( QStringLiteral( "onlineCores" ) ) )
+            {
+              const int onlineCores = cpuObj.value( QStringLiteral( "onlineCores" ) ).toInt( -1 );
+              if ( onlineCores > 0 )
+                targetCores = onlineCores;
+            }
+          }
+          targetCores = std::clamp( targetCores, 1, nCores );
+          m_cpuCoresSlider->setValue( targetCores );
           if ( m_cpuCoresValue )
-            m_cpuCoresValue->setText( QString::number( nCores ) );
+            m_cpuCoresValue->setText( QString::number( targetCores ) );
+          if ( m_cpuCoreSelection )
+            m_cpuCoreSelection->setLegacyCount( targetCores );
         }
       }
     }
@@ -3489,10 +3521,6 @@ void MainWindow::fetchStartupCapabilities()
                             && m_profileManager->isCustomProfile( m_currentLoadedProfile );
       m_ctgpSlider->setEnabled( isCustom && !readOnlyPreview && ctgpValid );
     }
-    const std::optional< QJsonObject > loadedProfileObj =
-      ( !m_profileChanged && !m_saveInProgress && !m_currentLoadedProfile.isEmpty() && m_profileManager )
-        ? m_profileManager->profileObjectById( m_currentLoadedProfile )
-        : std::nullopt;
 
     if ( m_ctgpSlider && ctgpValid && !m_currentLoadedProfile.isEmpty() )
     {
@@ -4472,6 +4500,9 @@ void MainWindow::onUccdConnectionChanged( bool connected )
   {
     ++m_capabilitiesGen;
     ++m_keyboardLightingGen;
+    ++m_kbInfoReadGen;
+    ++m_governorReadGen;
+    ++m_eppReadGen;
     m_capabilitiesInFlight = false;
     m_systemInfoLoaded = false;
     ++m_muxGen;

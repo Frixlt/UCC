@@ -174,7 +174,6 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs,
   m_keyboardStatusLabel = new QLabel( "Keyboard backlight not available." );
   lightingLayout->addWidget( m_keyboardStatusLabel );
 
-  refreshKeyboardBacklightCapabilitiesAsync();
   updateKeyboardProfileButtonStates();
 
   mainLayout->addStretch();
@@ -209,7 +208,7 @@ void MainWindow::applyKeyboardBacklightInfo( const QString &infoJson )
     return;
 
   const QJsonDocument doc = QJsonDocument::fromJson( infoJson.toUtf8() );
-  if ( !doc.isObject() )
+  if ( !doc.isObject() || !doc.object().contains( QStringLiteral( "zones" ) ) )
   {
     if ( m_keyboardStatusLabel )
       m_keyboardStatusLabel->setText( QStringLiteral( "Keyboard backlight not available." ) );
