@@ -4,12 +4,10 @@
 //! parser-check workflows ported to pure Rust (`M11.1–M11.4`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -19,7 +17,9 @@ use ucc_config::{
     write_offline_import_bundle, OfflineUserData,
 };
 
-use crate::sha256_reader;
+use crate::{create_unique_temp_file, sha256_reader};
+#[cfg(unix)]
+use crate::{o_nofollow_flag, o_nonblock_flag, unique_temp_path};
 
 pub const OLD_UNITS: [&str; 3] = ["tccd-sleep.service", "tccd.service", "tuxedo-power.service"];
 pub const NEW_UNITS: [&str; 2] = ["uccd.service", "uccd-sleep.service"];
@@ -64,10 +64,10 @@ pub const GALLERY_PAGES: [&str; 11] = [
     "cooler-settings",
     "watercool-settings",
     "monitor",
-    "keyboard-hardware",
+    "lighting",
     "about",
     "power-devices",
-    "lightbar",
+    "experimental",
     "battery-processes",
     "driver-warning",
 ];
@@ -197,19 +197,6 @@ fn read_regular_json<T: serde::de::DeserializeOwned>(path: &Path, ctx: &str) -> 
         .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
 }
 
-fn unique_temp_path(path: &Path) -> PathBuf {
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut name = OsString::from(".");
-    if let Some(file_name) = path.file_name() {
-        name.push(file_name);
-    } else {
-        name.push("ucc");
-    }
-    name.push(format!(".tmp.{}.{seq}", std::process::id()));
-    path.with_file_name(name)
-}
-
 fn open_regular_file_nofollow(
     path: &Path,
     open_ctx: &str,
@@ -245,21 +232,17 @@ fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         src_meta.permissions().mode() & 0o777
     };
+    #[cfg(not(unix))]
+    let mode: u32 = {
+        let _ = src_meta;
+        0o644
+    };
 
     if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir restore failed: {e}"))?;
     }
-    let tmp = unique_temp_path(dst);
-    let mut dst_opts = fs::OpenOptions::new();
-    dst_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        dst_opts.mode(mode).custom_flags(o_nofollow_flag());
-    }
-    let mut dst_file = dst_opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed creating {}: {e}", tmp.display()))?;
+    let (tmp, mut dst_file) = create_unique_temp_file(dst, mode)
+        .map_err(|e| format!("Failed creating temp file for {}: {e}", dst.display()))?;
     let copy_res = (|| -> io::Result<()> {
         io::copy(&mut src_file, &mut dst_file)?;
         #[cfg(unix)]
@@ -288,17 +271,8 @@ fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), Strin
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
     }
-    let tmp = unique_temp_path(path);
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode).custom_flags(o_nofollow_flag());
-    }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed to create {}: {e}", tmp.display()))?;
+    let (tmp, mut file) = create_unique_temp_file(path, mode)
+        .map_err(|e| format!("Failed to create temp file for {}: {e}", path.display()))?;
     let write_res = (|| -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -322,84 +296,6 @@ fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), Strin
     Ok(())
 }
 
-#[cfg(unix)]
-const fn o_nofollow_flag() -> i32 {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100000
-    }
-    #[cfg(all(
-        target_os = "linux",
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    {
-        0o400000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
-}
-
-#[cfg(unix)]
-pub(crate) const fn o_nonblock_flag() -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        0o4000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0004
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
-}
-
 fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -413,7 +309,13 @@ fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     let src_dir_meta =
-        fs::metadata(src).map_err(|e| format!("Stat failed on {}: {e}", src.display()))?;
+        fs::symlink_metadata(src).map_err(|e| format!("Stat failed on {}: {e}", src.display()))?;
+    if src_dir_meta.file_type().is_symlink() || !src_dir_meta.is_dir() {
+        return Err(format!(
+            "Refusing to recursively copy non-directory or symlink {}",
+            src.display()
+        ));
+    }
     fs::create_dir_all(dst).map_err(|e| format!("Failed to create {}: {e}", dst.display()))?;
     for entry in fs::read_dir(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| format!("Dir entry error in {}: {e}", src.display()))?;
@@ -426,9 +328,18 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             {
                 let target = fs::read_link(&src_path)
                     .map_err(|e| format!("read_link failed on {}: {e}", src_path.display()))?;
-                let tmp = unique_temp_path(&dst_path);
-                std::os::unix::fs::symlink(&target, &tmp)
-                    .map_err(|e| format!("symlink failed on {}: {e}", tmp.display()))?;
+                let mut tmp = unique_temp_path(&dst_path);
+                for attempt in 0..64usize {
+                    match std::os::unix::fs::symlink(&target, &tmp) {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt + 1 < 64 => {
+                            tmp = unique_temp_path(&dst_path);
+                        }
+                        Err(e) => {
+                            return Err(format!("symlink failed on {}: {e}", tmp.display()));
+                        }
+                    }
+                }
                 if let Err(e) = fs::rename(&tmp, &dst_path) {
                     let _ = fs::remove_file(&tmp);
                     return Err(format!(
@@ -495,17 +406,8 @@ fn create_private_dir(path: &Path, ctx: &str) -> Result<(), String> {
 
 fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
     let (mut src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
-    let tmp = unique_temp_path(dst);
-    let mut dst_opts = fs::OpenOptions::new();
-    dst_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        dst_opts.mode(0o600).custom_flags(o_nofollow_flag());
-    }
-    let mut dst_file = dst_opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed creating private copy {}: {e}", tmp.display()))?;
+    let (tmp, mut dst_file) = create_unique_temp_file(dst, 0o600)
+        .map_err(|e| format!("Failed creating private copy for {}: {e}", dst.display()))?;
     let copy_res = (|| -> io::Result<()> {
         io::copy(&mut src_file, &mut dst_file)?;
         #[cfg(unix)]
@@ -535,17 +437,8 @@ fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
 fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<String, String> {
     let (src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
 
-    let tmp = unique_temp_path(dst);
-    let mut dst_opts = fs::OpenOptions::new();
-    dst_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        dst_opts.mode(0o600).custom_flags(o_nofollow_flag());
-    }
-    let mut dst_file = dst_opts
-        .open(&tmp)
-        .map_err(|e| format!("Failed creating private copy {}: {e}", tmp.display()))?;
+    let (tmp, mut dst_file) = create_unique_temp_file(dst, 0o600)
+        .map_err(|e| format!("Failed creating private copy for {}: {e}", dst.display()))?;
     let tee = TeeReader {
         reader: src_file,
         writer: &mut dst_file,
@@ -1295,15 +1188,9 @@ pub fn prepare_deployment(
         .map_err(|e| format!("Failed reading CMakeLists.txt: {e}"))?;
     let base_version = parse_cmake_version(&cmake_lists)?;
     let commit_prefix: String = commit.chars().take(8).collect();
-    let epoch = fs::read_to_string(repo_root.join("PKGBUILD"))
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|line| line.strip_prefix("epoch=").map(str::trim))
-                .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "1".to_string());
+    let pkgbuild_content = fs::read_to_string(repo_root.join("PKGBUILD"))
+        .map_err(|e| format!("Failed reading PKGBUILD: {e}"))?;
+    let epoch = parse_pkgbuild_epoch(&pkgbuild_content)?;
     let version = format!("{base_version}.r{revision}.g{commit_prefix}-1");
     let epoch_prefix = if epoch == "0" {
         String::new()
@@ -1463,6 +1350,43 @@ pub struct DeploymentState {
     pub units: BTreeMap<String, UnitSnapshot>,
 }
 
+fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
+    let mut found: Option<String> = None;
+    for line in pkgbuild.lines() {
+        let code = crate::strip_toml_comment(line).trim();
+        if let Some(rest) = code.strip_prefix("epoch=") {
+            let trimmed = rest.trim();
+            let unquoted = if trimmed.starts_with('"') {
+                trimmed
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .ok_or_else(|| {
+                        format!("Unterminated double-quoted epoch= in PKGBUILD: {line}")
+                    })?
+            } else if trimmed.starts_with('\'') {
+                trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                    .ok_or_else(|| {
+                        format!("Unterminated single-quoted epoch= in PKGBUILD: {line}")
+                    })?
+            } else {
+                trimmed
+            };
+            if unquoted.is_empty()
+                || !unquoted.chars().all(|c| c.is_ascii_digit())
+                || unquoted.parse::<u64>().is_err()
+            {
+                return Err(format!(
+                    "Invalid epoch= in PKGBUILD (expected non-negative integer): {line}"
+                ));
+            }
+            found = Some(unquoted.to_string());
+        }
+    }
+    Ok(found.unwrap_or_else(|| "0".to_string()))
+}
+
 fn sanitize_root_relative_path(abs_path: &str) -> Result<PathBuf, String> {
     if abs_path.is_empty() || abs_path.contains('\0') {
         return Err(format!("Invalid deployment path: {abs_path:?}"));
@@ -1511,16 +1435,71 @@ impl<'a> DeploymentManager<'a> {
         root: &Path,
         runner: &'a dyn CommandRunner,
     ) -> Result<Self, String> {
-        let state: DeploymentState =
-            read_regular_json(&backup.join("state.json"), "reading backup state.json")?;
+        let probe = Self {
+            bundle: backup.to_path_buf(),
+            root: root.to_path_buf(),
+            runner,
+            backup: None,
+            state: None,
+        };
+        let deployments_dir = probe.path("/var/lib/ucc/deployments")?;
+        let canonical_deployments = fs::canonicalize(&deployments_dir).map_err(|e| {
+            format!(
+                "Failed resolving deployments directory {}: {e}",
+                deployments_dir.display()
+            )
+        })?;
+        let canonical_backup = fs::canonicalize(backup)
+            .map_err(|e| format!("Failed resolving backup {}: {e}", backup.display()))?;
+        if !canonical_backup.starts_with(&canonical_deployments)
+            || canonical_backup == canonical_deployments
+        {
+            return Err(format!(
+                "Refusing backup outside {}: {}",
+                canonical_deployments.display(),
+                canonical_backup.display()
+            ));
+        }
+        let backup_meta = fs::symlink_metadata(&canonical_backup).map_err(|e| {
+            format!(
+                "Failed inspecting backup {}: {e}",
+                canonical_backup.display()
+            )
+        })?;
+        if !backup_meta.is_dir() {
+            return Err(format!(
+                "Backup path is not a directory: {}",
+                canonical_backup.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            if canonical_root == Path::new("/") {
+                let mode = backup_meta.permissions().mode() & 0o777;
+                if backup_meta.uid() != 0 || (mode & 0o022) != 0 {
+                    return Err(format!(
+                        "Refusing untrusted backup directory {} (uid={}, mode={:04o}; expected uid=0 without group/other write bits)",
+                        canonical_backup.display(),
+                        backup_meta.uid(),
+                        mode
+                    ));
+                }
+            }
+        }
+        let state: DeploymentState = read_regular_json(
+            &canonical_backup.join("state.json"),
+            "reading backup state.json",
+        )?;
         if state.phase == "rolled-back" {
             return Err("This deployment was already rolled back".to_string());
         }
         Ok(Self {
-            bundle: backup.to_path_buf(),
+            bundle: canonical_backup.clone(),
             root: root.to_path_buf(),
             runner,
-            backup: Some(backup.to_path_buf()),
+            backup: Some(canonical_backup),
             state: Some(state),
         })
     }
@@ -1916,6 +1895,16 @@ impl<'a> DeploymentManager<'a> {
         let prev_out = run_checked(self.runner, "ucc-cli", &["--json", "power", "status"], &[])?;
         let previous: Value = serde_json::from_str(&prev_out.stdout)
             .map_err(|e| format!("Invalid JSON from ucc-cli power status: {e}"))?;
+        let prev_manual_mode = previous
+            .get("manual_mode")
+            .and_then(Value::as_str)
+            .filter(|m| matches!(*m, "auto" | "ac" | "type_c" | "bat"))
+            .ok_or_else(|| {
+                format!(
+                    "Invalid manual power mode before sleep: {:?}",
+                    previous.get("manual_mode")
+                )
+            })?;
         run_checked(self.runner, "/usr/lib/ucc/ucc-sleep", &["prepare"], &[])?;
         run_checked(self.runner, "/usr/lib/ucc/ucc-sleep", &["resume"], &[])?;
         self.health()?;
@@ -1923,8 +1912,20 @@ impl<'a> DeploymentManager<'a> {
         let res_out = run_checked(self.runner, "ucc-cli", &["--json", "power", "status"], &[])?;
         let resumed: Value = serde_json::from_str(&res_out.stdout)
             .map_err(|e| format!("Invalid JSON from ucc-cli power status after resume: {e}"))?;
-        if resumed.get("manual_mode") != previous.get("manual_mode") {
-            return Err("Resume lifecycle did not preserve the manual power mode".to_string());
+        let resumed_manual_mode = resumed
+            .get("manual_mode")
+            .and_then(Value::as_str)
+            .filter(|m| matches!(*m, "auto" | "ac" | "type_c" | "bat"))
+            .ok_or_else(|| {
+                format!(
+                    "Invalid manual power mode after resume: {:?}",
+                    resumed.get("manual_mode")
+                )
+            })?;
+        if resumed_manual_mode != prev_manual_mode {
+            return Err(format!(
+                "Resume lifecycle did not preserve the manual power mode (before={prev_manual_mode}, after={resumed_manual_mode})"
+            ));
         }
 
         if let Some(state) = self.state.as_mut() {
@@ -2036,9 +2037,39 @@ impl<'a> DeploymentManager<'a> {
                         .map_err(|e| format!("Failed removing /etc/ucc on rollback retry: {e}"))?;
                 }
             }
-            let previous = backup.join("etc/ucc");
-            if previous.exists() {
-                copy_dir_recursive(&previous, &settings_dir)?;
+            let previous_etc = backup.join("etc");
+            if let Ok(etc_meta) = fs::symlink_metadata(&previous_etc) {
+                if etc_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to follow symlink in backup restore path: {}",
+                        previous_etc.display()
+                    ));
+                }
+            }
+            let previous = previous_etc.join("ucc");
+            match fs::symlink_metadata(&previous) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to follow symlink in backup restore path: {}",
+                            previous.display()
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "Backup restore path is not a directory: {}",
+                            previous.display()
+                        ));
+                    }
+                    copy_dir_recursive(&previous, &settings_dir)?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "Failed inspecting backup restore path {}: {err}",
+                        previous.display()
+                    ));
+                }
             }
             state.package_installed = false;
             self.state = Some(state.clone());
@@ -2046,11 +2077,12 @@ impl<'a> DeploymentManager<'a> {
         }
 
         if state.services_touched {
-            let _ = run_unchecked(
+            run_checked(
                 self.runner,
                 "systemctl",
                 &["unmask", "--runtime", "tccd.service", "tccd-sleep.service"],
-            );
+                &[],
+            )?;
             run_checked(self.runner, "systemctl", &["daemon-reload"], &[])?;
             let _ = run_unchecked(self.runner, "systemctl", &["reload", "dbus.service"]);
 
@@ -3332,5 +3364,79 @@ mod tests {
             "expected symlink rejection in activate, got: {err}"
         );
         assert!(!outside.join("control-center.desktop").exists());
+    }
+
+    #[test]
+    fn from_backup_enforces_deployments_containment_and_rollback_rejects_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sysroot");
+        let deployments = root.join("var/lib/ucc/deployments");
+        let valid_backup = deployments.join("20261206-1");
+        let outside_backup = tmp.path().join("outside-backup");
+        fs::create_dir_all(&valid_backup).unwrap();
+        fs::create_dir_all(&outside_backup).unwrap();
+
+        let state = DeploymentState {
+            phase: "installed".to_string(),
+            package: "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst".to_string(),
+            manifest: json!({}),
+            package_installed: true,
+            package_install_started: true,
+            services_touched: false,
+            units: BTreeMap::new(),
+        };
+        let state_json = serde_json::to_string_pretty(&state).unwrap();
+        fs::write(valid_backup.join("state.json"), &state_json).unwrap();
+        fs::write(outside_backup.join("state.json"), &state_json).unwrap();
+        fs::write(deployments.join("state.json"), &state_json).unwrap();
+
+        let runner = MockRunner::default();
+        let err_outside = DeploymentManager::from_backup(&outside_backup, &root, &runner)
+            .err()
+            .expect("outside backup must be rejected");
+        assert!(
+            err_outside.contains("Refusing backup outside"),
+            "unexpected error: {err_outside}"
+        );
+        assert!(DeploymentManager::from_backup(&deployments, &root, &runner).is_err());
+
+        let mut mgr = DeploymentManager::from_backup(&valid_backup, &root, &runner)
+            .expect("backup strictly inside deployments dir must succeed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret_dir = tmp.path().join("secret");
+            fs::create_dir_all(&secret_dir).unwrap();
+            fs::write(secret_dir.join("leak"), b"sensitive").unwrap();
+            fs::create_dir_all(valid_backup.join("etc")).unwrap();
+            symlink(&secret_dir, valid_backup.join("etc/ucc")).unwrap();
+
+            let err_sym = mgr
+                .rollback()
+                .expect_err("rollback must reject symlinked backup/etc/ucc");
+            assert!(
+                err_sym.contains("symlink"),
+                "expected symlink rejection in rollback, got: {err_sym}"
+            );
+            assert!(!root.join("etc/ucc/leak").exists());
+        }
+        #[cfg(not(unix))]
+        let _ = &mut mgr;
+    }
+
+    #[test]
+    fn parse_pkgbuild_epoch_strips_comments_quotes_and_rejects_invalid() {
+        assert_eq!(
+            parse_pkgbuild_epoch("pkgname=ucc\nepoch=2 # comment\n").unwrap(),
+            "2"
+        );
+        assert_eq!(parse_pkgbuild_epoch("epoch=\"3\" # quoted\n").unwrap(), "3");
+        assert_eq!(parse_pkgbuild_epoch("epoch='0'\n").unwrap(), "0");
+        assert_eq!(parse_pkgbuild_epoch("pkgname=ucc\n").unwrap(), "0");
+        assert!(parse_pkgbuild_epoch("epoch=-1\n").is_err());
+        assert!(parse_pkgbuild_epoch("epoch=abc\n").is_err());
+        assert!(parse_pkgbuild_epoch("epoch=\"1\n").is_err());
+        assert!(parse_pkgbuild_epoch("epoch=\"\"\n").is_err());
     }
 }

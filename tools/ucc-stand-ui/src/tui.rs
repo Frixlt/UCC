@@ -227,20 +227,156 @@ pub fn sanitize_terminal_text(s: &str) -> String {
     out
 }
 
-fn push_truncated_line(out: &mut String, line: &str, max_width: usize) {
-    if let Some((end_idx, _)) = line.char_indices().nth(max_width) {
-        if max_width <= 3 {
-            out.push_str(&line[..end_idx]);
-        } else {
-            let cut = line
-                .char_indices()
-                .nth(max_width - 3)
-                .map_or(line.len(), |(idx, _)| idx);
-            out.push_str(&line[..cut]);
-            out.push_str("...");
-        }
+fn is_zero_width_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{0300}'..='\u{036F}'
+                | '\u{0483}'..='\u{0489}'
+                | '\u{0591}'..='\u{05BD}'
+                | '\u{05BF}'
+                | '\u{05C1}'..='\u{05C2}'
+                | '\u{05C4}'..='\u{05C5}'
+                | '\u{05C7}'
+                | '\u{0610}'..='\u{061A}'
+                | '\u{061C}'
+                | '\u{064B}'..='\u{065F}'
+                | '\u{0670}'
+                | '\u{06D6}'..='\u{06DC}'
+                | '\u{06DF}'..='\u{06E4}'
+                | '\u{06E7}'..='\u{06E8}'
+                | '\u{06EA}'..='\u{06ED}'
+                | '\u{0711}'
+                | '\u{0730}'..='\u{074A}'
+                | '\u{0901}'..='\u{0902}'
+                | '\u{093C}'
+                | '\u{0941}'..='\u{0948}'
+                | '\u{094D}'
+                | '\u{0951}'..='\u{0957}'
+                | '\u{0962}'..='\u{0963}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180E}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FE20}'..='\u{FE2F}'
+                | '\u{FEFF}'
+                | '\u{E0100}'..='\u{E01EF}'
+        )
+}
+
+fn is_wide_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1100}'..='\u{115E}'
+            | '\u{231A}'..='\u{231B}'
+            | '\u{2329}'..='\u{232A}'
+            | '\u{23E9}'..='\u{23EC}'
+            | '\u{23F0}'
+            | '\u{23F3}'
+            | '\u{25FD}'..='\u{25FE}'
+            | '\u{2614}'..='\u{2615}'
+            | '\u{2648}'..='\u{2653}'
+            | '\u{267F}'
+            | '\u{2693}'
+            | '\u{26A1}'
+            | '\u{26AA}'..='\u{26AB}'
+            | '\u{26BD}'..='\u{26BE}'
+            | '\u{26C4}'..='\u{26C5}'
+            | '\u{26CE}'
+            | '\u{26D4}'
+            | '\u{26EA}'
+            | '\u{26F2}'..='\u{26F3}'
+            | '\u{26F5}'
+            | '\u{26FA}'
+            | '\u{26FD}'
+            | '\u{2705}'
+            | '\u{270A}'..='\u{270B}'
+            | '\u{2728}'
+            | '\u{274C}'
+            | '\u{274E}'
+            | '\u{2753}'..='\u{2755}'
+            | '\u{2757}'
+            | '\u{2795}'..='\u{2797}'
+            | '\u{27B0}'
+            | '\u{27BF}'
+            | '\u{2B1B}'..='\u{2B1C}'
+            | '\u{2B50}'
+            | '\u{2B55}'
+            | '\u{2E80}'..='\u{303E}'
+            | '\u{3040}'..='\u{3247}'
+            | '\u{3250}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{A4C6}'
+            | '\u{A960}'..='\u{A97C}'
+            | '\u{AC00}'..='\u{D7A3}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE10}'..='\u{FE19}'
+            | '\u{FE30}'..='\u{FE6B}'
+            | '\u{FF01}'..='\u{FF60}'
+            | '\u{FFE0}'..='\u{FFE6}'
+            | '\u{1F004}'
+            | '\u{1F0CF}'
+            | '\u{1F18E}'
+            | '\u{1F191}'..='\u{1F19A}'
+            | '\u{1F1E6}'..='\u{1F1FF}'
+            | '\u{1F200}'..='\u{1F2FF}'
+            | '\u{1F300}'..='\u{1F64F}'
+            | '\u{1F680}'..='\u{1F6FF}'
+            | '\u{1F900}'..='\u{1FAFF}'
+            | '\u{20000}'..='\u{2FFFD}'
+            | '\u{30000}'..='\u{3FFFD}'
+    )
+}
+
+fn char_display_width(c: char) -> usize {
+    if is_zero_width_char(c) {
+        0
+    } else if is_wide_char(c) {
+        2
     } else {
+        1
+    }
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn push_truncated_line(out: &mut String, line: &str, max_width: usize) {
+    if display_width(line) <= max_width {
         out.push_str(line);
+    } else if max_width <= 3 {
+        let mut used = 0usize;
+        let mut cut = 0usize;
+        for (idx, ch) in line.char_indices() {
+            let cw = char_display_width(ch);
+            if used + cw > max_width {
+                break;
+            }
+            used += cw;
+            cut = idx + ch.len_utf8();
+        }
+        out.push_str(&line[..cut]);
+    } else {
+        let budget = max_width - 3;
+        let mut used = 0usize;
+        let mut cut = 0usize;
+        for (idx, ch) in line.char_indices() {
+            let cw = char_display_width(ch);
+            if used + cw > budget {
+                break;
+            }
+            used += cw;
+            cut = idx + ch.len_utf8();
+        }
+        out.push_str(&line[..cut]);
+        out.push_str("...");
     }
     out.push('\n');
 }
@@ -836,5 +972,52 @@ mod tests {
             sanitize_terminal_text("\u{009B}31\x1b[32mSAFE\x1b[0m"),
             "SAFE"
         );
+    }
+
+    #[test]
+    fn push_truncated_line_respects_display_column_width_for_cjk_emoji_and_combining() {
+        // CJK wide characters (2 columns each): "漢字テスト" has width 10.
+        let mut out = String::new();
+        push_truncated_line(&mut out, "漢字テスト", 8);
+        assert_eq!(out, "漢字...\n");
+        assert!(display_width(out.trim_end_matches('\n')) <= 8);
+
+        // Emoji (2 columns each): "🚀🔥✅🎯" has width 8; max_width 7 -> budget 4 -> "🚀🔥..." (width 7).
+        out.clear();
+        push_truncated_line(&mut out, "🚀🔥✅🎯", 7);
+        assert_eq!(out, "🚀🔥...\n");
+        assert!(display_width(out.trim_end_matches('\n')) <= 7);
+
+        // Combining marks (0 columns): 4 composed e + acute fit in width 4 without truncation.
+        out.clear();
+        let combining = "e\u{0301}e\u{0301}e\u{0301}e\u{0301}";
+        push_truncated_line(&mut out, combining, 4);
+        assert_eq!(out, format!("{combining}\n"));
+        assert_eq!(display_width(out.trim_end_matches('\n')), 4);
+
+        // Truncating combining marks preserves trailing combining mark on the last kept base char.
+        out.clear();
+        let combining_long = "e\u{0301}e\u{0301}e\u{0301}e\u{0301}e\u{0301}";
+        push_truncated_line(&mut out, combining_long, 4);
+        assert_eq!(out, "e\u{0301}...\n");
+        assert_eq!(display_width(out.trim_end_matches('\n')), 4);
+
+        // Narrow max_width <= 3 does not overflow column budget with wide chars.
+        out.clear();
+        push_truncated_line(&mut out, "漢字", 3);
+        assert_eq!(out, "漢\n");
+        assert_eq!(display_width(out.trim_end_matches('\n')), 2);
+
+        // End-to-end render_tui_frame with CJK and emoji scenario/branch names never exceeds width.
+        let mut session = StandSession::new(9, "シナリオ漢字テスト🚀🔥✅🎯".repeat(4));
+        session.create_branch("branch_漢字🚀🔥".repeat(3)).unwrap();
+        let frame = render_tui_frame(&session, 60);
+        for line in frame.lines() {
+            assert!(
+                display_width(line) <= 60,
+                "rendered line exceeded 60 display columns (width={}): {line}",
+                display_width(line)
+            );
+        }
     }
 }

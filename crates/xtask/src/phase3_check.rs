@@ -340,26 +340,32 @@ fn type_contains_lock(
     false
 }
 
-/// Strips leading outer attributes (`#[...]`) from a field declaration slice.
+/// Strips leading outer attributes (`#[...]` / `# [...]`) from a field declaration slice.
 fn strip_leading_attributes(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         let bytes = s.as_bytes();
-        if bytes.len() >= 2 && bytes[0] == b'#' && bytes[1] == b'[' {
-            let mut depth = 1usize;
-            let mut j = 2usize;
-            while j < bytes.len() && depth > 0 {
-                match bytes[j] {
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    _ => {}
-                }
+        if bytes.first() == Some(&b'#') {
+            let mut j = 1usize;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            s = &s[j..];
-        } else {
-            break;
+            if j < bytes.len() && bytes[j] == b'[' {
+                let mut depth = 1usize;
+                j += 1;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                s = &s[j..];
+                continue;
+            }
         }
+        break;
     }
     s.trim()
 }
@@ -997,6 +1003,10 @@ fn combine_multiline_toml_statements(content: &str) -> Vec<(usize, String)> {
 /// and returns parsed `[workspace] members` entries.
 fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<String>) -> Vec<String> {
     let path = tools_dir.join("Cargo.toml");
+    if let Err(err) = check_file_not_symlink(&path) {
+        violations.push(format!("tools/Cargo.toml: {err}"));
+        return Vec::new();
+    }
     let content = match fs::read_to_string(&path) {
         Ok(c) => c,
         Err(err) => {
@@ -1428,6 +1438,61 @@ fn extract_inline_table_string_field(inline_table: &str, key: &str) -> Option<St
     None
 }
 
+fn validate_explicit_crate_target(cdir: &Path, rel: &str) -> Result<Option<PathBuf>, String> {
+    let rel = rel.trim();
+    if rel.is_empty() {
+        return Ok(None);
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return Err(format!(
+            "{}: target path `{rel}` escapes crate directory",
+            cdir.display()
+        ));
+    }
+    let normal_components: Vec<&std::ffi::OsStr> = rel_path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if normal_components.is_empty() {
+        return Ok(None);
+    }
+    let mut cur = cdir.to_path_buf();
+    for comp in &normal_components[..normal_components.len() - 1] {
+        cur.push(comp);
+        if !check_dir_not_symlink(&cur)? {
+            return Ok(None);
+        }
+    }
+    let candidate = cur.join(normal_components[normal_components.len() - 1]);
+    if !check_file_not_symlink(&candidate)? {
+        return Ok(None);
+    }
+    let canonical_cdir = fs::canonicalize(cdir)
+        .map_err(|e| format!("canonicalize {} failed: {e}", cdir.display()))?;
+    let canonical_candidate = fs::canonicalize(&candidate)
+        .map_err(|e| format!("canonicalize {} failed: {e}", candidate.display()))?;
+    if !canonical_candidate.starts_with(&canonical_cdir) {
+        return Err(format!(
+            "{}: canonical target path `{}` escapes crate directory `{}`",
+            cdir.display(),
+            canonical_candidate.display(),
+            canonical_cdir.display()
+        ));
+    }
+    Ok(Some(candidate))
+}
+
 fn collect_crate_root_targets_with_statements(
     cdir: &Path,
     manifest_stmts: Option<&[(usize, String)]>,
@@ -1440,31 +1505,33 @@ fn collect_crate_root_targets_with_statements(
             out.push(candidate);
         }
     }
-    let bin_dir = cdir.join("src/bin");
-    if check_dir_not_symlink(&bin_dir)? {
-        let entries = fs::read_dir(&bin_dir)
-            .map_err(|e| format!("read_dir {} failed: {e}", bin_dir.display()))?;
-        let mut bins = Vec::new();
-        for entry in entries {
-            let entry =
-                entry.map_err(|e| format!("dir entry error in {}: {e}", bin_dir.display()))?;
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| format!("symlink_metadata failed for {}: {e}", path.display()))?;
-            if meta.file_type().is_symlink() {
-                return Err(format!("symlink is forbidden: {}", path.display()));
-            }
-            if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                bins.push(path);
-            } else if meta.is_dir() {
-                let main_rs = path.join("main.rs");
-                if check_file_not_symlink(&main_rs)? {
-                    bins.push(main_rs);
+    for sub in ["src/bin", "tests", "examples", "benches"] {
+        let sub_dir = cdir.join(sub);
+        if check_dir_not_symlink(&sub_dir)? {
+            let entries = fs::read_dir(&sub_dir)
+                .map_err(|e| format!("read_dir {} failed: {e}", sub_dir.display()))?;
+            let mut targets = Vec::new();
+            for entry in entries {
+                let entry =
+                    entry.map_err(|e| format!("dir entry error in {}: {e}", sub_dir.display()))?;
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path)
+                    .map_err(|e| format!("symlink_metadata failed for {}: {e}", path.display()))?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!("symlink is forbidden: {}", path.display()));
+                }
+                if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    targets.push(path);
+                } else if meta.is_dir() {
+                    let main_rs = path.join("main.rs");
+                    if check_file_not_symlink(&main_rs)? {
+                        targets.push(main_rs);
+                    }
                 }
             }
+            targets.sort();
+            out.extend(targets);
         }
-        bins.sort();
-        out.extend(bins);
     }
     let decoded_owned;
     let stmts_opt = if let Some(stmts) = manifest_stmts {
@@ -1502,7 +1569,12 @@ fn collect_crate_root_targets_with_statements(
 
             let mut rel_targets: Vec<String> = Vec::new();
             match seg_refs.as_slice() {
-                ["lib", "path"] | ["bin", "path"] | ["package", "build"] => {
+                ["lib", "path"]
+                | ["bin", "path"]
+                | ["test", "path"]
+                | ["example", "path"]
+                | ["bench", "path"]
+                | ["package", "build"] => {
                     if let Some(rel) = parse_toml_string_literal(rhs) {
                         rel_targets.push(rel);
                     }
@@ -1517,24 +1589,22 @@ fn collect_crate_root_targets_with_statements(
                         rel_targets.push(rel);
                     }
                 }
-                ["bin"] => {
+                ["bin"] | ["test"] | ["example"] | ["bench"] => {
                     if let Some(arr_body) = extract_toml_array_body(rhs) {
                         for elem in split_toml_top_level_commas(arr_body) {
                             if let Some(rel) = extract_inline_table_string_field(elem, "path") {
                                 rel_targets.push(rel);
                             }
                         }
+                    } else if let Some(rel) = extract_inline_table_string_field(rhs, "path") {
+                        rel_targets.push(rel);
                     }
                 }
                 _ => {}
             }
             for rel in rel_targets {
-                let rel = rel.trim();
-                if !rel.is_empty() {
-                    let candidate = cdir.join(rel);
-                    if check_file_not_symlink(&candidate)? {
-                        explicit_targets.push(candidate);
-                    }
+                if let Some(candidate) = validate_explicit_crate_target(cdir, &rel)? {
+                    explicit_targets.push(candidate);
                 }
             }
         }
@@ -2003,6 +2073,16 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
 
 fn check_requirements_traceability_present(repo_root: &Path) -> Phase3GateReport {
     let path = repo_root.join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml");
+    if let Err(err) = check_file_not_symlink(&path) {
+        return Phase3GateReport {
+            rule: "REQUIREMENTS_TRACEABILITY_PRESENT",
+            passed: false,
+            items_checked: 0,
+            violations: vec![format!(
+                "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: {err}"
+            )],
+        };
+    }
     match fs::read_to_string(&path) {
         Ok(content) => check_requirements_traceability_content(&content),
         Err(err) => Phase3GateReport {
@@ -2904,5 +2984,166 @@ bin = [
             report.violations
         );
         assert_eq!(report.items_checked, 47);
+    }
+
+    #[test]
+    fn round6_collect_crate_root_targets_includes_tests_examples_benches_and_explicit_tables() {
+        let tmp = TempDir::new().unwrap();
+        let cdir = tmp.path().join("crate_all_targets");
+        fs::create_dir_all(cdir.join("src")).unwrap();
+        fs::create_dir_all(cdir.join("tests/nested_t")).unwrap();
+        fs::create_dir_all(cdir.join("examples/nested_e")).unwrap();
+        fs::create_dir_all(cdir.join("benches/nested_b")).unwrap();
+        fs::create_dir_all(cdir.join("custom")).unwrap();
+
+        for rel in [
+            "src/lib.rs",
+            "tests/flat_t.rs",
+            "tests/nested_t/main.rs",
+            "examples/flat_e.rs",
+            "examples/nested_e/main.rs",
+            "benches/flat_b.rs",
+            "benches/nested_b/main.rs",
+            "custom/exp_test.rs",
+            "custom/exp_example.rs",
+            "custom/exp_bench.rs",
+            "custom/inline_test.rs",
+        ] {
+            fs::write(cdir.join(rel), "").unwrap();
+        }
+        fs::write(
+            cdir.join("Cargo.toml"),
+            r#"[package]
+name = "crate_all_targets"
+version = "0.1.0"
+
+[[test]]
+name = "t1"
+path = "custom/exp_test.rs"
+
+[[example]]
+name = "e1"
+path = "custom/exp_example.rs"
+
+[[bench]]
+name = "b1"
+path = "custom/exp_bench.rs"
+"#,
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        collect_crate_root_targets(&cdir, &mut out).unwrap();
+        for rel in [
+            "src/lib.rs",
+            "tests/flat_t.rs",
+            "tests/nested_t/main.rs",
+            "examples/flat_e.rs",
+            "examples/nested_e/main.rs",
+            "benches/flat_b.rs",
+            "benches/nested_b/main.rs",
+            "custom/exp_test.rs",
+            "custom/exp_example.rs",
+            "custom/exp_bench.rs",
+        ] {
+            assert!(
+                out.contains(&cdir.join(rel)),
+                "missing expected crate root target `{rel}` in {out:?}"
+            );
+        }
+
+        let cdir_inline = tmp.path().join("crate_inline_teb");
+        fs::create_dir_all(cdir_inline.join("custom")).unwrap();
+        fs::write(cdir_inline.join("custom/it.rs"), "").unwrap();
+        fs::write(cdir_inline.join("custom/ie.rs"), "").unwrap();
+        fs::write(cdir_inline.join("custom/ib.rs"), "").unwrap();
+        fs::write(
+            cdir_inline.join("Cargo.toml"),
+            r#"test = [{ name = "it", path = "custom/it.rs" }]
+example = [{ name = "ie", path = "custom/ie.rs" }]
+bench = [{ name = "ib", path = "custom/ib.rs" }]
+"#,
+        )
+        .unwrap();
+        let mut out_inline = Vec::new();
+        collect_crate_root_targets(&cdir_inline, &mut out_inline).unwrap();
+        assert!(out_inline.contains(&cdir_inline.join("custom/it.rs")));
+        assert!(out_inline.contains(&cdir_inline.join("custom/ie.rs")));
+        assert!(out_inline.contains(&cdir_inline.join("custom/ib.rs")));
+    }
+
+    #[test]
+    fn round6_collect_crate_root_targets_rejects_escaping_paths_and_symlink_parent_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let outside_dir = tmp.path().join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("escape.rs");
+        fs::write(&outside_file, "").unwrap();
+
+        let c_parent = tmp.path().join("crate_parent_dir");
+        fs::create_dir_all(&c_parent).unwrap();
+        fs::write(
+            c_parent.join("Cargo.toml"),
+            r#"[lib]
+path = "../outside/escape.rs"
+"#,
+        )
+        .unwrap();
+        let mut out1 = Vec::new();
+        let err1 = collect_crate_root_targets(&c_parent, &mut out1)
+            .expect_err("ParentDir in lib.path must be rejected");
+        assert!(
+            err1.contains("escapes crate directory"),
+            "unexpected: {err1}"
+        );
+
+        let c_root = tmp.path().join("crate_root_dir");
+        fs::create_dir_all(&c_root).unwrap();
+        fs::write(
+            c_root.join("Cargo.toml"),
+            format!(
+                "[lib]\npath = \"{}\"\n",
+                outside_file.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let mut out2 = Vec::new();
+        let err2 = collect_crate_root_targets(&c_root, &mut out2)
+            .expect_err("RootDir in lib.path must be rejected");
+        assert!(
+            err2.contains("escapes crate directory"),
+            "unexpected: {err2}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let c_sym = tmp.path().join("crate_sym_parent");
+            fs::create_dir_all(&c_sym).unwrap();
+            symlink(&outside_dir, c_sym.join("sub")).unwrap();
+            fs::write(
+                c_sym.join("Cargo.toml"),
+                r#"[lib]
+path = "sub/escape.rs"
+"#,
+            )
+            .unwrap();
+            let mut out3 = Vec::new();
+            let err3 = collect_crate_root_targets(&c_sym, &mut out3)
+                .expect_err("intermediate symlink dir in lib.path must be rejected");
+            assert!(err3.contains("symlink"), "unexpected: {err3}");
+        }
+    }
+
+    #[test]
+    fn round6_strip_leading_attributes_handles_whitespace_between_hash_and_bracket() {
+        assert_eq!(
+            strip_leading_attributes("# [allow(dead_code)] x: u8"),
+            "x: u8"
+        );
+        assert_eq!(
+            strip_leading_attributes("#  [cfg(feature = \"a\")] #[doc = \"b\"] pub y: Mutex<u8>"),
+            "pub y: Mutex<u8>"
+        );
     }
 }

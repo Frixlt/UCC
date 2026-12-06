@@ -67,6 +67,9 @@ pub const ML_DSA_87_CONTEXT: &[u8] = b"";
 /// Maximum byte size accepted when reading a persisted [`DurableTrustFloor`] file (1 MiB).
 pub const MAX_TRUST_FLOOR_BYTES: usize = 1024 * 1024;
 
+/// Maximum byte size accepted when deserializing a [`RegistryBundle`] JSON payload (16 MiB).
+pub const MAX_BUNDLE_JSON_BYTES: usize = 16 * 1024 * 1024;
+
 /// Canonical length-prefixed domain separator for [`SignedEvidenceRecord`] payloads.
 pub const RECORD_SIGNING_DOMAIN: &str = "UCC-E6-RECORD-V3";
 /// Canonical length-prefixed domain separator for [`RegistryBundle`] payloads.
@@ -348,6 +351,33 @@ impl MaintainerSigner {
     ) -> Result<Self, RegistryError> {
         let key_id = key_id.into();
         validate_identifier_field("key_id", &key_id)?;
+        let mut ed_nonzero = 0u8;
+        let mut ml_nonzero = 0u8;
+        let mut diff = 0u8;
+        for (&e, &m) in ed25519_seed.iter().zip(ml_dsa_87_seed.iter()) {
+            ed_nonzero |= e;
+            ml_nonzero |= m;
+            diff |= e ^ m;
+        }
+        if ed_nonzero == 0 {
+            return Err(RegistryError::InvalidField {
+                field: "ed25519_seed".to_string(),
+                reason: "ed25519_seed must not be all-zero".to_string(),
+            });
+        }
+        if ml_nonzero == 0 {
+            return Err(RegistryError::InvalidField {
+                field: "ml_dsa_87_seed".to_string(),
+                reason: "ml_dsa_87_seed must not be all-zero".to_string(),
+            });
+        }
+        if diff == 0 {
+            return Err(RegistryError::InvalidField {
+                field: "ml_dsa_87_seed".to_string(),
+                reason: "ed25519_seed and ml_dsa_87_seed must be independent (non-identical)"
+                    .to_string(),
+            });
+        }
         let ed25519_signing_key = Ed25519SigningKey::from_bytes(ed25519_seed);
         let ml_seed = Zeroizing::new(MlDsaSeed::from(*ml_dsa_87_seed));
         let ml_dsa_87_signing_key = Box::new(MlDsaSigningKey::<MlDsa87>::from_seed(&ml_seed));
@@ -601,6 +631,14 @@ impl RegistryBundle {
     /// Deserializes a JSON registry bundle directly (rejecting unknown fields and legacy v1/HMAC
     /// or v2/Ed25519-only bundles fail-closed).
     pub fn from_json_str(json: &str) -> Result<Self, RegistryError> {
+        if json.len() > MAX_BUNDLE_JSON_BYTES {
+            return Err(RegistryError::MalformedBundleJson {
+                reason: format!(
+                    "registry bundle JSON ({} bytes) exceeds maximum allowed size of {MAX_BUNDLE_JSON_BYTES} bytes",
+                    json.len()
+                ),
+            });
+        }
         match serde_json::from_str::<Self>(json) {
             Ok(bundle) => {
                 if bundle.schema_version != E6_REGISTRY_SCHEMA_VERSION {
@@ -612,13 +650,18 @@ impl RegistryBundle {
                 Ok(bundle)
             }
             Err(err) => {
-                if let Ok(probe) = serde_json::from_str::<SchemaProbe>(json) {
-                    if let Some(v) = probe.schema_version {
-                        if v != E6_REGISTRY_SCHEMA_VERSION {
-                            return Err(RegistryError::UnsupportedSchemaVersion {
-                                found: v,
-                                expected: E6_REGISTRY_SCHEMA_VERSION,
-                            });
+                if err.is_data()
+                    && json.trim_start().starts_with('{')
+                    && json.contains(r#""schema_version""#)
+                {
+                    if let Ok(probe) = serde_json::from_str::<SchemaProbe>(json) {
+                        if let Some(v) = probe.schema_version {
+                            if v != E6_REGISTRY_SCHEMA_VERSION {
+                                return Err(RegistryError::UnsupportedSchemaVersion {
+                                    found: v,
+                                    expected: E6_REGISTRY_SCHEMA_VERSION,
+                                });
+                            }
                         }
                     }
                 }
@@ -1086,6 +1129,14 @@ impl UpgradeBundleV2ToV3 {
     /// Verifies a `v2 -> v3` upgrade envelope against the trusted legacy v2 Ed25519 public key
     /// and current legacy epoch, returning a fresh v3 [`TrustedE6Registry`] initialized at
     /// `self.registry_epoch` with all new v3 anchors and preserved revocation state.
+    ///
+    /// # Security Warning
+    ///
+    /// This convenience method passes an **empty** `known_v2_keys` map and therefore assumes
+    /// there is no prior history of revoked or retired legacy v2 keys beyond the single
+    /// `trusted_v2_key_id` continuity anchor. Because it cannot detect stripped v2 revocations,
+    /// callers migrating from an existing v2 registry **MUST** call
+    /// [`Self::verify_and_upgrade_with_known_v2`] with all previously known v2 key records instead.
     pub fn verify_and_upgrade(
         &self,
         trusted_v2_key_id: &str,
@@ -5728,6 +5779,147 @@ mod tests {
                 key_id: k_rev.key_id().to_string(),
                 revoked_at_epoch: 5,
             })
+        );
+    }
+
+    #[test]
+    fn maintainer_signer_rejects_identical_and_all_zero_seeds() {
+        let zero = [0u8; 32];
+        let seed_a = [0x12u8; 32];
+        let mut seed_b = [0x12u8; 32];
+        seed_b[31] ^= 0x01;
+
+        // All-zero ed25519 seed rejected.
+        assert!(matches!(
+            MaintainerSigner::from_seed_refs("zero-ed", &zero, &seed_a),
+            Err(RegistryError::InvalidField { ref field, .. }) if field == "ed25519_seed"
+        ));
+        assert!(matches!(
+            MaintainerSigner::from_seed_bytes("zero-ed", zero, seed_a),
+            Err(RegistryError::InvalidField { ref field, .. }) if field == "ed25519_seed"
+        ));
+
+        // All-zero ml_dsa_87 seed rejected.
+        assert!(matches!(
+            MaintainerSigner::from_seed_refs("zero-ml", &seed_a, &zero),
+            Err(RegistryError::InvalidField { ref field, .. }) if field == "ml_dsa_87_seed"
+        ));
+        assert!(matches!(
+            MaintainerSigner::from_seed_bytes("zero-ml", seed_a, zero),
+            Err(RegistryError::InvalidField { ref field, .. }) if field == "ml_dsa_87_seed"
+        ));
+
+        // Both all-zero rejected.
+        assert!(matches!(
+            MaintainerSigner::from_seed_refs("both-zero", &zero, &zero),
+            Err(RegistryError::InvalidField { .. })
+        ));
+
+        // Identical non-zero seeds rejected.
+        assert!(matches!(
+            MaintainerSigner::from_seed_refs("same-seeds", &seed_a, &seed_a),
+            Err(RegistryError::InvalidField { ref field, .. }) if field == "ml_dsa_87_seed"
+        ));
+        assert!(matches!(
+            MaintainerSigner::from_seed_bytes("same-seeds", seed_a, seed_a),
+            Err(RegistryError::InvalidField { ref field, .. }) if field == "ml_dsa_87_seed"
+        ));
+
+        // Independent non-zero seeds (even differing by a single bit) succeed.
+        let signer = MaintainerSigner::from_seed_refs("distinct-seeds", &seed_a, &seed_b)
+            .expect("distinct non-zero seeds must succeed");
+        assert_eq!(signer.key_id(), "distinct-seeds");
+    }
+
+    #[test]
+    fn bundle_from_json_str_enforces_size_limit_and_skips_schema_probe_on_structural_errors() {
+        // Oversized payload is rejected fail-closed before JSON parsing / SchemaProbe.
+        let prefix = r#"{"schema_version":2,"pad":""#;
+        let suffix = r#""}"#;
+        let pad_len = MAX_BUNDLE_JSON_BYTES + 1 - prefix.len() - suffix.len();
+        let oversized = format!("{prefix}{}{suffix}", "a".repeat(pad_len));
+        assert_eq!(oversized.len(), MAX_BUNDLE_JSON_BYTES + 1);
+        let err_oversized =
+            RegistryBundle::from_json_str(&oversized).expect_err("oversized bundle JSON must fail");
+        assert!(
+            matches!(
+                err_oversized,
+                RegistryError::MalformedBundleJson { ref reason }
+                    if reason.contains("exceeds maximum allowed size")
+            ),
+            "expected size-limit MalformedBundleJson, got: {err_oversized:?}"
+        );
+
+        // Truncated / syntactically invalid JSON returns MalformedBundleJson (not UnsupportedSchemaVersion).
+        let truncated_v2 = r#"{"schema_version":2,"keys":{"#;
+        assert!(matches!(
+            RegistryBundle::from_json_str(truncated_v2),
+            Err(RegistryError::MalformedBundleJson { .. })
+        ));
+
+        // Non-object JSON and object without schema_version return MalformedBundleJson.
+        assert!(matches!(
+            RegistryBundle::from_json_str("[1, 2, 3]"),
+            Err(RegistryError::MalformedBundleJson { .. })
+        ));
+        assert!(matches!(
+            RegistryBundle::from_json_str("{}"),
+            Err(RegistryError::MalformedBundleJson { .. })
+        ));
+    }
+
+    #[test]
+    fn durable_trust_floor_save_atomic_over_corrupted_file_fails_without_overwriting() {
+        let dir = TempDirGuard::new("ucc_e6_floor_corrupt_save");
+        let floor_path = dir.path().join("trust_floor.json");
+        let corrupted = b"{corrupted trust floor json";
+        fs::write(&floor_path, corrupted).unwrap();
+
+        let floor = DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, 10).unwrap();
+        let err = floor
+            .save_atomic(&floor_path)
+            .expect_err("save_atomic over corrupted floor file must fail closed");
+        assert!(
+            matches!(err, RegistryError::MalformedBundleJson { .. }),
+            "expected MalformedBundleJson, got: {err:?}"
+        );
+        assert_eq!(
+            fs::read(&floor_path).unwrap(),
+            corrupted,
+            "corrupted floor file must not be overwritten on failed save_atomic"
+        );
+    }
+
+    #[test]
+    fn decode_hex_fixed_and_zeroizing_reject_uppercase_hex() {
+        let upper_32 = "AA".repeat(32);
+        let mixed_32 = format!("{}Ab", "aa".repeat(31));
+        let lower_32 = "aa".repeat(32);
+
+        assert!(matches!(
+            decode_hex_fixed::<32>(&upper_32, "test_hex"),
+            Err(RegistryError::InvalidField { ref field, .. }) if field == "test_hex"
+        ));
+        assert!(matches!(
+            decode_hex_fixed::<32>(&mixed_32, "test_hex"),
+            Err(RegistryError::InvalidField { ref field, .. }) if field == "test_hex"
+        ));
+        assert_eq!(
+            decode_hex_fixed::<32>(&lower_32, "test_hex").unwrap(),
+            [0xAA; 32]
+        );
+
+        assert!(matches!(
+            decode_hex_fixed_zeroizing::<32>(&upper_32, "test_secret_hex"),
+            Err(RegistryError::InvalidField { ref field, .. }) if field == "test_secret_hex"
+        ));
+        assert!(matches!(
+            decode_hex_fixed_zeroizing::<32>(&mixed_32, "test_secret_hex"),
+            Err(RegistryError::InvalidField { ref field, .. }) if field == "test_secret_hex"
+        ));
+        assert_eq!(
+            *decode_hex_fixed_zeroizing::<32>(&lower_32, "test_secret_hex").unwrap(),
+            [0xAA; 32]
         );
     }
 }

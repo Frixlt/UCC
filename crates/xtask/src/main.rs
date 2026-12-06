@@ -786,14 +786,33 @@ fn parse_cargo_lock_packages(lock_content: &str) -> Vec<LockPkg<'_>> {
     pkgs
 }
 
-pub fn generate_sbom_json(
-    root: &Path,
-    app_version: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
+fn push_purl_percent_encoded(out: &mut String, raw: &str) {
+    use std::fmt::Write as _;
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+}
+
+fn generate_sbom_json_from_lock(lock_raw: &str, app_version: &str) -> String {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Write as _;
 
-    let lock_raw = fs::read_to_string(root.join("Cargo.lock"))?;
-    let pkgs = parse_cargo_lock_packages(&lock_raw);
+    let parsed = parse_cargo_lock_packages(lock_raw);
+    let mut seen_exact: BTreeSet<(&str, &str, Option<&str>, Option<&str>)> = BTreeSet::new();
+    let mut pkgs: Vec<LockPkg<'_>> = Vec::with_capacity(parsed.len());
+    let mut nv_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for pkg in parsed {
+        if seen_exact.insert((pkg.name, pkg.version, pkg.source, pkg.checksum)) {
+            *nv_counts.entry((pkg.name, pkg.version)).or_insert(0) += 1;
+            pkgs.push(pkg);
+        }
+    }
+
+    let mut used_purls: BTreeSet<String> = BTreeSet::new();
     let mut out = String::with_capacity(lock_raw.len().saturating_mul(2));
     out.push_str(
         "{\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.5\",\n  \"metadata\": {\n    \"component\": {\n      \"type\": \"application\",\n      \"name\": \"ucc-rusted\",\n      \"version\": \"",
@@ -801,14 +820,35 @@ pub fn generate_sbom_json(
     push_json_escaped(&mut out, app_version);
     out.push_str("\"\n    }\n  },\n  \"components\": [\n");
     for (idx, pkg) in pkgs.iter().enumerate() {
+        let mut purl = format!("pkg:cargo/{}@{}", pkg.name, pkg.version);
+        if nv_counts
+            .get(&(pkg.name, pkg.version))
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            purl.push_str("?source=");
+            push_purl_percent_encoded(&mut purl, pkg.source.unwrap_or("path"));
+            if used_purls.contains(&purl) {
+                let mut instance = 2usize;
+                loop {
+                    let candidate = format!("{purl}&instance={instance}");
+                    if !used_purls.contains(&candidate) {
+                        purl = candidate;
+                        break;
+                    }
+                    instance += 1;
+                }
+            }
+        }
+        used_purls.insert(purl.clone());
+
         out.push_str("    {\"type\": \"library\", \"name\": \"");
         push_json_escaped(&mut out, pkg.name);
         out.push_str("\", \"version\": \"");
         push_json_escaped(&mut out, pkg.version);
-        out.push_str("\", \"purl\": \"pkg:cargo/");
-        push_json_escaped(&mut out, pkg.name);
-        out.push('@');
-        push_json_escaped(&mut out, pkg.version);
+        out.push_str("\", \"purl\": \"");
+        push_json_escaped(&mut out, &purl);
         out.push('"');
         if let Some(source) = pkg.source {
             out.push_str(", \"description\": \"");
@@ -824,7 +864,15 @@ pub fn generate_sbom_json(
         let _ = writeln!(out, "}}{comma}");
     }
     out.push_str("  ]\n}\n");
-    Ok(out)
+    out
+}
+
+pub fn generate_sbom_json(
+    root: &Path,
+    app_version: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let lock_raw = fs::read_to_string(root.join("Cargo.lock"))?;
+    Ok(generate_sbom_json_from_lock(&lock_raw, app_version))
 }
 
 fn current_git_short_sha(root: &Path) -> String {
@@ -1287,6 +1335,17 @@ fn format_with_preserved_comment(line: &str, code: &str, replacement: String) ->
     }
 }
 
+fn is_rpm_spec_section_boundary(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    ["%package", "%description", "%prep", "%changelog"]
+        .iter()
+        .any(|section| {
+            trimmed
+                .strip_prefix(section)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
+}
+
 fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, String> {
     match kind {
         ManifestKind::CargoToml => {
@@ -1318,7 +1377,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut pkgver = None;
             let mut distver = None;
             for line in content.lines() {
-                let code = xtask::strip_toml_comment(line).trim();
+                let code = xtask::strip_toml_comment(line).trim_end();
                 if let Some(rest) = code.strip_prefix("pkgver=") {
                     pkgver = Some(parse_shell_value_strict(rest)?);
                 } else if let Some(rest) = code.strip_prefix("_distver=") {
@@ -1341,6 +1400,9 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut ver = None;
             let mut dist_ver = None;
             for line in content.lines() {
+                if is_rpm_spec_section_boundary(line) {
+                    break;
+                }
                 if let Some(rest) = line.strip_prefix("Version:") {
                     ver = Some(rest.trim().to_string());
                 } else if let Some(rest) = line.strip_prefix("%global dist_version ") {
@@ -1413,7 +1475,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut pkgver = None;
             let mut dkms_ver = None;
             for line in content.lines() {
-                let code = xtask::strip_toml_comment(line).trim();
+                let code = xtask::strip_toml_comment(line).trim_end();
                 if let Some(rest) = code.strip_prefix("pkgver=") {
                     pkgver = Some(parse_shell_value_strict(rest)?);
                 } else if let Some(rest) = code.strip_prefix("_dkms_ver=") {
@@ -1541,7 +1603,7 @@ fn rewrite_manifest_version(
             let mut found_distver = false;
             for (idx, line) in lines.iter_mut().enumerate() {
                 let code = xtask::strip_toml_comment(line);
-                let trimmed = code.trim();
+                let trimmed = code.trim_end();
                 if let Some(rest) = trimmed.strip_prefix("pkgver=") {
                     let _ = parse_shell_value_strict(rest)?;
                     let updated =
@@ -1576,6 +1638,9 @@ fn rewrite_manifest_version(
             let rpm_ver = format_tilde_version(new_version);
             let mut found_ver = false;
             for line in &mut lines {
+                if is_rpm_spec_section_boundary(line) {
+                    break;
+                }
                 if line.starts_with("Version:") {
                     *line = format!("Version:        {rpm_ver}");
                     found_ver = true;
@@ -1676,7 +1741,7 @@ fn rewrite_manifest_version(
             let mut found_dkms_ver = false;
             for (idx, line) in lines.iter_mut().enumerate() {
                 let code = xtask::strip_toml_comment(line);
-                let trimmed = code.trim();
+                let trimmed = code.trim_end();
                 if let Some(rest) = trimmed.strip_prefix("pkgver=") {
                     let _ = parse_shell_value_strict(rest)?;
                     let updated =
@@ -2334,5 +2399,97 @@ mod tests {
             rewrite_manifest_version(ManifestKind::RpmSpec, rpm_spec, "1.2.1").unwrap(),
             "%global dist_version 1.2.1\nName:           ucc\nVersion:        1.2.1\nRelease:        1%{?dist}\n"
         );
+    }
+
+    #[test]
+    fn pkgbuild_ignores_indented_assignments_and_rpm_spec_stops_at_sections() {
+        let pkgbuild = concat!(
+            "pkgname=ucc-rusted\n",
+            "pkgver=1.2.0\n",
+            "pkgrel=3\n",
+            "build() {\n",
+            "  pkgver=9.9.9\n",
+            "  pkgrel=9\n",
+            "}\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::Pkgbuild, pkgbuild).unwrap(),
+            "1.2.0"
+        );
+        let rewritten_pkg =
+            rewrite_manifest_version(ManifestKind::Pkgbuild, pkgbuild, "1.2.1").unwrap();
+        assert!(rewritten_pkg.contains("pkgver=1.2.1\npkgrel=1\n"));
+        assert!(rewritten_pkg.contains("  pkgver=9.9.9\n  pkgrel=9\n"));
+
+        let kernel_pkgbuild = concat!(
+            "pkgname=uwcc-dkms\n",
+            "pkgver=1.2.0\n",
+            "_dkms_ver=1.2.0\n",
+            "pkgrel=2\n",
+            "package() {\n",
+            "\tpkgver=8.8.8\n",
+            "\tpkgrel=8\n",
+            "}\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::KernelPkgbuild, kernel_pkgbuild).unwrap(),
+            "1.2.0"
+        );
+        let rewritten_kpkg =
+            rewrite_manifest_version(ManifestKind::KernelPkgbuild, kernel_pkgbuild, "1.2.1")
+                .unwrap();
+        assert!(rewritten_kpkg.contains("pkgver=1.2.1\n_dkms_ver=1.2.1\npkgrel=1\n"));
+        assert!(rewritten_kpkg.contains("\tpkgver=8.8.8\n\tpkgrel=8\n"));
+
+        let rpm_spec = concat!(
+            "%global dist_version 1.2.0\n",
+            "Name:           ucc\n",
+            "Version:        1.2.0\n",
+            "Release:        2%{?dist}\n",
+            "%package doc\n",
+            "Version:        9.9.9\n",
+            "Release:        9%{?dist}\n",
+            "%description\n",
+            "Version: 8.8.8\n",
+            "%prep\n",
+            "%changelog\n",
+            "* Sun Dec 06 2026 Dev - 1.2.0-2\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::RpmSpec, rpm_spec).unwrap(),
+            "1.2.0"
+        );
+        let rewritten_spec =
+            rewrite_manifest_version(ManifestKind::RpmSpec, rpm_spec, "1.2.1").unwrap();
+        assert!(rewritten_spec.contains("Version:        1.2.1\nRelease:        1%{?dist}\n"));
+        assert!(rewritten_spec
+            .contains("%package doc\nVersion:        9.9.9\nRelease:        9%{?dist}\n"));
+    }
+
+    #[test]
+    fn generate_sbom_json_disambiguates_duplicate_name_version_by_source() {
+        let lock = concat!(
+            "[[package]]\n",
+            "name = \"dup\"\n",
+            "version = \"1.0.0\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "checksum = \"aaaa\"\n\n",
+            "[[package]]\n",
+            "name = \"dup\"\n",
+            "version = \"1.0.0\"\n",
+            "source = \"git+https://example.com/dup.git#deadbeef\"\n\n",
+            "[[package]]\n",
+            "name = \"dup\"\n",
+            "version = \"1.0.0\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "checksum = \"aaaa\"\n",
+        );
+        let sbom = generate_sbom_json_from_lock(lock, "1.2.0");
+        let count = maintenance::verify_cyclonedx_sbom_json(&sbom).unwrap();
+        assert_eq!(
+            count, 2,
+            "exact duplicate must be deduplicated and distinct sources disambiguated"
+        );
+        assert!(sbom.contains("pkg:cargo/dup@1.0.0?source="));
     }
 }

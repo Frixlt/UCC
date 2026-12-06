@@ -33,7 +33,7 @@ fn filter_slash_comment_lines(text: &str) -> String {
         .join("\n")
 }
 
-fn assert_no_secrets_in_run_expressions(line: &str, line_no: usize) {
+fn assert_no_secrets_in_run_expressions(workflow_name: &str, line: &str, line_no: usize) {
     let mut rest = line;
     while let Some(start) = rest.find("${{") {
         let after_open = &rest[start + 3..];
@@ -50,7 +50,7 @@ fn assert_no_secrets_in_run_expressions(line: &str, line_no: usize) {
             !compact.contains("secrets.")
                 && !compact.contains("secrets[")
                 && !compact.contains("tojson(secrets)"),
-            "release.yml:{line_no} must pass secrets via env:, not inside run: expression '${{{{ {expr} }}}}'"
+            "{workflow_name}:{line_no} must pass secrets via env:, not inside run: expression '${{{{ {expr} }}}}'"
         );
         rest = next;
     }
@@ -579,29 +579,56 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         "release.yml publish-arch-repo must upload release assets before the freshness check and Pages deployment"
     );
 
-    let mut run_indent: Option<usize> = None;
-    for (idx, line) in raw_workflow.lines().enumerate() {
-        let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
-        if let Some(ri) = run_indent {
-            if !trimmed.is_empty() && indent <= ri {
-                run_indent = None;
-            } else {
-                assert_no_secrets_in_run_expressions(line, idx + 1);
+    let workflows_dir = workspace_root().join(".github/workflows");
+    let mut workflow_files: Vec<PathBuf> = fs::read_dir(&workflows_dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflows_dir.display()))
+        .map(|entry| entry.expect("workflow dir entry").path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+                })
+        })
+        .collect();
+    workflow_files.sort();
+    assert!(
+        !workflow_files.is_empty(),
+        "expected at least one workflow file under {}",
+        workflows_dir.display()
+    );
+
+    for wf_path in workflow_files {
+        let wf_name = wf_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workflow.yml");
+        let wf_raw = fs::read_to_string(&wf_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", wf_path.display()));
+        let mut run_indent: Option<usize> = None;
+        for (idx, line) in wf_raw.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let indent = line.len() - trimmed.len();
+            if let Some(ri) = run_indent {
+                if !trimmed.is_empty() && indent <= ri {
+                    run_indent = None;
+                } else {
+                    assert_no_secrets_in_run_expressions(wf_name, line, idx + 1);
+                    continue;
+                }
+            }
+            if trimmed.starts_with('#') {
                 continue;
             }
-        }
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        let without_dash = trimmed
-            .strip_prefix('-')
-            .map(str::trim_start)
-            .unwrap_or(trimmed);
-        if without_dash.starts_with("run:") {
-            let run_col = line.len() - without_dash.len();
-            run_indent = Some(run_col);
-            assert_no_secrets_in_run_expressions(line, idx + 1);
+            let without_dash = trimmed
+                .strip_prefix('-')
+                .map(str::trim_start)
+                .unwrap_or(trimmed);
+            if without_dash.starts_with("run:") {
+                let run_col = line.len() - without_dash.len();
+                run_indent = Some(run_col);
+                assert_no_secrets_in_run_expressions(wf_name, line, idx + 1);
+            }
         }
     }
 }

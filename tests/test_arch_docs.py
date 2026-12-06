@@ -50,6 +50,16 @@ def _jpeg_sof0(height: int = 1, width: int = 1, nf: int = 1) -> bytes:
     return b"\xff\xc0" + struct.pack(">HBHHB", 8 + 3 * nf, 8, height, width, nf) + (b"\x01\x11\x00" * nf)
 
 
+def _jpeg_sos(ns: int = 1) -> bytes:
+    """Build a valid JPEG SOS marker segment (seg_len=6+2*Ns)."""
+    return (
+        b"\xff\xda"
+        + struct.pack(">HB", 6 + 2 * ns, ns)
+        + (b"\x01\x00" * ns)
+        + b"\x00\x3f\x00"
+    )
+
+
 def _jp2_codestream(extra: bytes = b"", *, xsiz: int = 16, ysiz: int = 16, l_siz: int = 41) -> bytes:
     """Build a minimal JPEG 2000 codestream with SOC + SIZ (L_siz >= 41) + optional payload + EOC."""
     siz_body = struct.pack(
@@ -145,13 +155,39 @@ class ArchDocsConsistencyTests(unittest.TestCase):
         self.assertTrue(errors, "Live repo must be BLOCKED on release-gate before evidence is verified.")
         self.assertTrue(any("BLOCKED [1.2.0]" in e for e in errors), errors[:5])
 
+        verifier_bin = self._resolve_ucc_e6_verify_bin()
+        committed_evidence_files = sorted((REPO_ROOT / "evidence").glob("*.evidence.json"))
+        if committed_evidence_files and verifier_bin is not None:
+            for ev_path in committed_evidence_files:
+                rec = json.loads(ev_path.read_text(encoding="utf-8"))
+                signer_id = rec.get("signer_key_id")
+                self.assertIn(signer_id, anchors, f"{ev_path.name}: unknown signer `{signer_id}`")
+                anchor = anchors[signer_id]
+                self.assertEqual(
+                    anchor.get("status"),
+                    "active",
+                    f"{ev_path.name}: signer `{signer_id}` is not active",
+                )
+                ok, verify_err = check_arch_docs._verify_hybrid_pqc_signature_detailed(
+                    anchor["ed25519_public_key_hex"],
+                    anchor["ml_dsa_87_public_key_hex"],
+                    check_arch_docs.canonical_evidence_payload(rec),
+                    rec["ed25519_signature_hex"],
+                    rec["ml_dsa_87_signature_hex"],
+                    repo_root=REPO_ROOT,
+                    pqc_verifier_bin=verifier_bin,
+                )
+                self.assertTrue(
+                    ok,
+                    f"Committed evidence `{ev_path.name}` failed hybrid PQC signature verification: {verify_err}",
+                )
+
         verified_reqs = [
             req
             for req in self._LIVE_TOML.get("requirement", [])
             if req.get("evidence_status") == "verified"
         ]
         if verified_reqs:
-            verifier_bin = self._resolve_ucc_e6_verify_bin()
             if (
                 verifier_bin is None
                 and not os.environ.get("UCC_E6_VERIFY_BIN", "").strip()
@@ -1087,7 +1123,7 @@ BLOCKED
             b"\xff\xd8"
             + b"\xff\xe0" + struct.pack(">H", 4) + b"\x00\x01"
             + _jpeg_sof0()
-            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
+            + _jpeg_sos()
             + b"\x11\x22\xff\x00\x33\xff\xd0\x44"
             + b"\xff\xd9"
         )
@@ -1101,7 +1137,7 @@ BLOCKED
         # Missing SOF rejected
         jpeg_no_sof = (
             b"\xff\xd8"
-            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
+            + _jpeg_sos()
             + b"\x11\x22"
             + b"\xff\xd9"
         )
@@ -1192,7 +1228,7 @@ BLOCKED
             b"\xff\xd8"
             + b"\xff\xfe" + struct.pack(">H", 2 + len(acpi_hdr)) + acpi_hdr
             + _jpeg_sof0()
-            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
+            + _jpeg_sos()
             + b"\x11\x22"
             + b"\xff\xd9"
         )
@@ -1526,23 +1562,52 @@ acceptance_tests = ["test_x"]
             custom_bin.parent.mkdir(parents=True, exist_ok=True)
             custom_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
             custom_bin.chmod(0o755)
+            non_exec_bin = fake_repo / "bin/non-exec-verify"
+            non_exec_bin.write_bytes(b"not executable\n")
+            non_exec_bin.chmod(0o644)
+
+            def _mock_access(p: object, mode: int) -> bool:
+                try:
+                    st = Path(p).stat()
+                except OSError:
+                    return False
+                if mode & os.X_OK:
+                    return bool(st.st_mode & 0o111)
+                return True
 
             prev = os.environ.get("UCC_E6_VERIFY_BIN")
             try:
-                os.environ.pop("UCC_E6_VERIFY_BIN", None)
-                self.assertEqual(
-                    check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None),
-                    [str(sim_bin)],
-                )
-                os.environ["UCC_E6_VERIFY_BIN"] = "bin/custom-verify"
-                self.assertEqual(
-                    check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None),
-                    [str(custom_bin)],
-                )
-                os.environ["UCC_E6_VERIFY_BIN"] = "bin/does-not-exist"
-                self.assertIsNone(
-                    check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None)
-                )
+                with mock.patch.object(check_arch_docs.os, "access", side_effect=_mock_access):
+                    os.environ.pop("UCC_E6_VERIFY_BIN", None)
+                    self.assertEqual(
+                        check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None),
+                        [str(sim_bin)],
+                    )
+                    self.assertEqual(
+                        check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, custom_bin),
+                        [str(custom_bin)],
+                    )
+                    self.assertIsNone(
+                        check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, non_exec_bin)
+                    )
+                    os.environ["UCC_E6_VERIFY_BIN"] = "bin/custom-verify"
+                    self.assertEqual(
+                        check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None),
+                        [str(custom_bin)],
+                    )
+                    os.environ["UCC_E6_VERIFY_BIN"] = "bin/non-exec-verify"
+                    self.assertIsNone(
+                        check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None)
+                    )
+                    os.environ["UCC_E6_VERIFY_BIN"] = "bin/does-not-exist"
+                    self.assertIsNone(
+                        check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None)
+                    )
+                    os.environ.pop("UCC_E6_VERIFY_BIN", None)
+                    sim_bin.chmod(0o644)
+                    self.assertIsNone(
+                        check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None)
+                    )
             finally:
                 if prev is None:
                     os.environ.pop("UCC_E6_VERIFY_BIN", None)
@@ -1720,7 +1785,7 @@ acceptance_tests = ["test_x"]
             b"\xff\xd8"
             + b"\xff\xfe" + struct.pack(">H", 2 + len(acpi_hdr)) + acpi_hdr
             + _jpeg_sof0()
-            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
+            + _jpeg_sos()
             + b"\x11\x22"
             + b"\xff\xd9"
         )
@@ -1877,7 +1942,7 @@ acceptance_tests = ["test_x"]
 
         sos_before_sof_jpg = (
             b"\xff\xd8"
-            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01" + b"\x11\x22"
+            + _jpeg_sos() + b"\x11\x22"
             + _jpeg_sof0()
             + b"\xff\xd9"
         )
@@ -1885,7 +1950,7 @@ acceptance_tests = ["test_x"]
         bad_stuffing_jpg = (
             b"\xff\xd8"
             + _jpeg_sof0()
-            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
+            + _jpeg_sos()
             + b"\x11\xff\xff\x00\x22"
             + b"\xff\xd9"
         )
@@ -2013,7 +2078,7 @@ acceptance_tests = ["test_x"]
             b"\xff\xd8"
             + b"\xff\xc8" + struct.pack(">H", 4) + b"\x00\x01"  # JPG reserved marker not in allowlist
             + _jpeg_sof0()
-            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01" + b"\x11\x22"
+            + _jpeg_sos() + b"\x11\x22"
             + b"\xff\xd9"
         )
         self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_bad_marker))
@@ -2023,7 +2088,7 @@ acceptance_tests = ["test_x"]
             + b"\xff\xe1" + struct.pack(">H", 32770) + (b"A" * 32768)
             + b"\xff\xfe" + struct.pack(">H", 32770) + (b"B" * 32768)
             + _jpeg_sof0()
-            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01" + b"\x11\x22"
+            + _jpeg_sos() + b"\x11\x22"
             + b"\xff\xd9"
         )
         self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_meta_smuggle))
@@ -2036,7 +2101,7 @@ acceptance_tests = ["test_x"]
             bad_jpg = (
                 b"\xff\xd8"
                 + bad_sof
-                + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01" + b"\x11\x22"
+                + _jpeg_sos() + b"\x11\x22"
                 + b"\xff\xd9"
             )
             self.assertFalse(check_arch_docs._is_valid_jpeg_structure(bad_jpg))
@@ -2224,7 +2289,7 @@ acceptance_tests = ["test_x"]
         self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8x_chunk + anim_chunk + anmf_dup_alph)))
 
         # 3. JPEG: cumulative DQT/DHT >= 64 KiB, DRI/DNL seg_len != 4, duplicate SOF, bad SOF Nf/len
-        sos_eoi = b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01\x11\x22\xff\xd9"
+        sos_eoi = _jpeg_sos() + b"\x11\x22\xff\xd9"
         # Valid DRI (seg_len == 4) and DNL (seg_len == 4) pass
         jpg_good_dri_dnl = (
             b"\xff\xd8"
@@ -2403,6 +2468,255 @@ acceptance_tests = ["test_x"]
                     evidence_list=["evidence:evidence/V2.REQ.evidence.json", "docs/README.md"],
                 )
             self.assertTrue(any("fake or doc-only evidence rejected" in e and "docs/README.md" in e for e in errs_mixed), errs_mixed)
+
+    def test_r6_round6_jpeg_sos_ico_overlap_png_adam7_cap_and_webp_bits(self) -> None:
+        # 1. JPEG SOS: valid 8-byte Ns=1, valid repeating SOS (multi-scan), oversized/malformed SOS rejected
+        valid_multi_sos = (
+            b"\xff\xd8"
+            + _jpeg_sof0(nf=1)
+            + _jpeg_sos(ns=1) + b"\x11\x22"
+            + _jpeg_sos(ns=1) + b"\x33\x44"
+            + b"\xff\xd9"
+        )
+        self.assertTrue(check_arch_docs._is_valid_jpeg_structure(valid_multi_sos))
+
+        # Oversized SOS (seg_len != 6 + 2 * Ns) rejected on first and on repeating SOS
+        oversized_sos = b"\xff\xda" + struct.pack(">HB", 20, 1) + b"\x01\x00" + b"\x00\x3f\x00" + (b"\x00" * 12)
+        self.assertFalse(
+            check_arch_docs._is_valid_jpeg_structure(b"\xff\xd8" + _jpeg_sof0(nf=1) + oversized_sos + b"\x11\xff\xd9")
+        )
+        self.assertFalse(
+            check_arch_docs._is_valid_jpeg_structure(
+                b"\xff\xd8" + _jpeg_sof0(nf=1) + _jpeg_sos(ns=1) + b"\x11" + oversized_sos + b"\x22\xff\xd9"
+            )
+        )
+        # SOS with seg_len < 8, Ns == 0, Ns > sof_nf, Ns > 4 rejected
+        short_sos = b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
+        ns0_sos = b"\xff\xda" + struct.pack(">HB", 6, 0) + b"\x00\x3f\x00"
+        ns2_sos = _jpeg_sos(ns=2)
+        ns5_sos = _jpeg_sos(ns=5)
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(b"\xff\xd8" + _jpeg_sof0(nf=1) + short_sos + b"\x11\xff\xd9"))
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(b"\xff\xd8" + _jpeg_sof0(nf=1) + ns0_sos + b"\x11\xff\xd9"))
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(b"\xff\xd8" + _jpeg_sof0(nf=1) + ns2_sos + b"\x11\xff\xd9"))
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(b"\xff\xd8" + _jpeg_sof0(nf=5) + ns5_sos + b"\x11\xff\xd9"))
+
+        # 2. ICO overlap-before-parse: overlapping entries rejected BEFORE PNG/DIB parsing is invoked
+        valid_png = _make_valid_png(2, 2)
+        dir_end = 6 + 2 * 16
+        overlap_ico = (
+            struct.pack("<HHH", 0, 1, 2)
+            + struct.pack("<BBBBHHII", 2, 2, 0, 0, 1, 32, len(valid_png), dir_end)
+            + struct.pack("<BBBBHHII", 2, 2, 0, 0, 1, 32, len(valid_png), dir_end)
+            + valid_png
+        )
+        with (
+            mock.patch.object(check_arch_docs, "_is_valid_png_structure") as mock_png,
+            mock.patch.object(check_arch_docs, "_is_valid_ico_dib") as mock_dib,
+        ):
+            self.assertFalse(check_arch_docs._is_valid_ico_structure(overlap_ico, check_acpi=False))
+            mock_png.assert_not_called()
+            mock_dib.assert_not_called()
+
+        # 3. Adam7 interlaced PNG: valid exact size passes; wrong decompressed size rejected
+        adam7_w, adam7_h = 5, 5
+        adam7_expected = check_arch_docs._png_expected_decompressed_size(adam7_w, adam7_h, 8, 2, 1)
+        adam7_ihdr = struct.pack(">IIBBBBB", adam7_w, adam7_h, 8, 2, 0, 0, 1)
+        valid_adam7_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", adam7_ihdr)
+            + _png_chunk(b"IDAT", zlib.compress(b"\x00" * adam7_expected))
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertTrue(check_arch_docs._is_valid_png_structure(valid_adam7_png))
+        bad_adam7_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", adam7_ihdr)
+            + _png_chunk(b"IDAT", zlib.compress(b"\x00" * (adam7_expected + 1)))
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertFalse(check_arch_docs._is_valid_png_structure(bad_adam7_png))
+
+        # 4. PNG >64 MiB decompression cap rejected
+        huge_ihdr = struct.pack(">IIBBBBB", 4096, 6000, 8, 2, 0, 0, 0)  # ~73.7 MiB > 64 MiB
+        huge_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", huge_ihdr)
+            + _png_chunk(b"IDAT", zlib.compress(b"\x00" * 16))
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertFalse(check_arch_docs._is_valid_png_structure(huge_png))
+
+        # 5. WebP: VP8 frame_type bit 0 != 0 and VP8L version_number != 0 rejected (top-level & ANMF)
+        def wrap_webp(body: bytes) -> bytes:
+            return b"RIFF" + struct.pack("<I", len(body)) + body
+
+        bad_vp8_inter = b"\x11\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"  # bit 0 == 1 (interframe)
+        bad_vp8l_ver = b"\x2f\x00\x00\x00\x20"  # (0x20 >> 5) == 1 != 0
+        self.assertFalse(
+            check_arch_docs._is_valid_webp_structure(
+                wrap_webp(b"WEBP" + b"VP8 " + struct.pack("<I", len(bad_vp8_inter)) + bad_vp8_inter)
+            )
+        )
+        self.assertFalse(
+            check_arch_docs._is_valid_webp_structure(
+                wrap_webp(b"WEBP" + b"VP8L" + struct.pack("<I", len(bad_vp8l_ver)) + bad_vp8l_ver + b"\x00")
+            )
+        )
+        vp8x_chunk = b"VP8X" + struct.pack("<I", 10) + (b"\x00" * 10)
+        anim_chunk = b"ANIM" + struct.pack("<I", 6) + (b"\x00" * 6)
+        anmf_bad_vp8_payload = (b"\x00" * 16) + b"VP8 " + struct.pack("<I", len(bad_vp8_inter)) + bad_vp8_inter
+        anmf_bad_vp8l_payload = (b"\x00" * 16) + b"VP8L" + struct.pack("<I", len(bad_vp8l_ver)) + bad_vp8l_ver
+        self.assertFalse(
+            check_arch_docs._is_valid_webp_structure(
+                wrap_webp(b"WEBP" + vp8x_chunk + anim_chunk + b"ANMF" + struct.pack("<I", len(anmf_bad_vp8_payload)) + anmf_bad_vp8_payload)
+            )
+        )
+        self.assertFalse(
+            check_arch_docs._is_valid_webp_structure(
+                wrap_webp(b"WEBP" + vp8x_chunk + anim_chunk + b"ANMF" + struct.pack("<I", len(anmf_bad_vp8l_payload)) + anmf_bad_vp8l_payload + b"\x00")
+            )
+        )
+
+    def test_r6_round6_symlink_dir_path_guards_dbus_old_plan_cli_nongit_and_design_evidence(self) -> None:
+        # 1. Leak-Guard intermediate symlink directory escape & _resolve_repo_relative_file guards
+        with tempfile.TemporaryDirectory() as td:
+            outside = Path(td) / "outside"
+            outside.mkdir()
+            (outside / "secret.txt").write_bytes(b"ok")
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            (repo / "linkdir").symlink_to(outside, target_is_directory=True)
+            errs_symdir = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["linkdir/secret.txt"])
+            self.assertTrue(any("outside repository root" in e for e in errs_symdir), errs_symdir)
+
+            (repo / "ok.txt").write_text("ok", encoding="utf-8")
+            self.assertIsNone(check_arch_docs._resolve_repo_relative_file(repo, str(repo / "ok.txt")))
+            self.assertIsNone(check_arch_docs._resolve_repo_relative_file(repo, "sub\\ok.txt"))
+
+        # 2. M16_REL and MIGRATION_REL D-Bus parity mismatch & OLD_PLAN_NAME checks
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "repo"
+            _copy_minimal_repo_fixture(copy_root)
+            m16_path = copy_root / check_arch_docs.M16_REL
+            m16_path.write_text(
+                m16_path.read_text(encoding="utf-8").replace("D-Bus/IPC методов и ", "D-Bus/IPC методов и 999"),
+                encoding="utf-8",
+            )
+            mig_path = copy_root / check_arch_docs.MIGRATION_REL
+            mig_path.write_text(
+                mig_path.read_text(encoding="utf-8").replace("D-Bus методов + ", "D-Bus методов + 999"),
+                encoding="utf-8",
+            )
+            (copy_root / "docs/architecture" / check_arch_docs.OLD_PLAN_NAME).write_text("stale", encoding="utf-8")
+            (copy_root / "README.md").write_text(f"Ref {check_arch_docs.OLD_PLAN_NAME}\n", encoding="utf-8")
+            errs = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(any(f"{check_arch_docs.M16_REL} out of sync" in e for e in errs), errs)
+            self.assertTrue(any(f"{check_arch_docs.MIGRATION_REL} missing exact live D-Bus count" in e for e in errs), errs)
+            self.assertTrue(any("Old versioned plan file still exists" in e for e in errs), errs)
+            self.assertTrue(any(f"Stale reference to `{check_arch_docs.OLD_PLAN_NAME}`" in e for e in errs), errs)
+
+        # 3. CLI --mode design rejects --trust-anchors, --expected-revision, --pqc-verifier; --expected-revision validates HEX_40_RE
+        for flag_args in (
+            ["--mode", "design", "--trust-anchors", "evidence/trust_anchors.json"],
+            ["--mode", "design", "--expected-revision", "a" * 40],
+            ["--mode", "design", "--pqc-verifier", "/bin/true"],
+            ["--mode", "release-gate", "--target-release", "1.2.0", "--expected-revision", "not-a-sha"],
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as ctx:
+                    check_arch_docs.main(flag_args)
+            self.assertEqual(ctx.exception.code, 2, f"Expected exit 2 for {flag_args}, stderr={stderr.getvalue()}")
+
+        # 4. Non-git release-gate without --expected-revision fails; with --expected-revision passes
+        ed_pk = "11" * 32
+        ml_pk = "22" * 2592
+        fp = check_arch_docs.compute_hybrid_key_fingerprint(ed_pk, ml_pk)
+        rev = "c" * 40
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "nongit_repo"
+            ev_dir = repo / "evidence"
+            ev_dir.mkdir(parents=True)
+            art_bytes = b"non-git artifact\n"
+            (ev_dir / "art.log").write_bytes(art_bytes)
+            art_sha = hashlib.sha256(art_bytes).hexdigest()
+            (ev_dir / "trust_anchors.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 3,
+                        "signers": [
+                            {
+                                "key_id": "signer-ng",
+                                "algorithm": "hybrid-ed25519-ml-dsa-87",
+                                "ed25519_public_key_hex": ed_pk,
+                                "ml_dsa_87_public_key_hex": ml_pk,
+                                "key_fingerprint_sha256": fp,
+                                "status": "active",
+                                "allowed_workflows": ["ci.yml"],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ev_dir / "REQ.NG.evidence.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 3,
+                        "requirement_id": "REQ.NG",
+                        "target_release": "1.2.0",
+                        "workflow": "ci.yml",
+                        "status": "passed",
+                        "release_revision": rev,
+                        "artifact_path": "evidence/art.log",
+                        "artifact_sha256": art_sha,
+                        "signer_key_id": "signer-ng",
+                        "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
+                        "ed25519_signature_hex": "33" * 64,
+                        "ml_dsa_87_signature_hex": "44" * 4627,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            toml_data = {
+                "requirement": [
+                    {
+                        "id": "REQ.NG",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": ["evidence:evidence/REQ.NG.evidence.json"],
+                    }
+                ]
+            }
+            with mock.patch.object(
+                check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, None)
+            ):
+                errs_no_git = check_arch_docs.check_release_evidence_gate(
+                    toml_data, "1.2.0", repo_root=repo, expected_revision=None
+                )
+                self.assertTrue(any("without a Git repository" in e for e in errs_no_git), errs_no_git)
+                errs_with_rev = check_arch_docs.check_release_evidence_gate(
+                    toml_data, "1.2.0", repo_root=repo, expected_revision=rev
+                )
+                self.assertEqual(errs_with_rev, [], errs_with_rev)
+
+        # 5. Design-mode evidence integrity check validates trust_anchors & existing evidence/*.evidence.json without requiring HEAD revision
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "design_ev_repo"
+            _copy_minimal_repo_fixture(copy_root)
+            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
+            # Valid copy (non-git, so release_revision != HEAD) must pass design mode
+            errs_ok = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertEqual(errs_ok, [], errs_ok)
+            # Tampering artifact_sha256 in a referenced evidence file must fail design mode
+            ev_file = copy_root / "evidence" / "STAND.DRIVER.evidence.json"
+            rec = json.loads(ev_file.read_text(encoding="utf-8"))
+            rec["artifact_sha256"] = "0" * 64
+            ev_file.write_text(json.dumps(rec), encoding="utf-8")
+            errs_bad_sha = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(any("artifact SHA-256 mismatch" in e for e in errs_bad_sha), errs_bad_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -635,17 +635,21 @@ def canonical_evidence_payload(record: dict) -> bytes:
     return b"".join(parts)
 
 
+def _is_executable_file(path: Path) -> bool:
+    return path.is_file() and (os.name == "nt" or os.access(path, os.X_OK))
+
+
 def _resolve_pqc_verifier_cmd(repo_root: Path | None, pqc_verifier_bin: Path | None) -> list[str] | None:
     if pqc_verifier_bin is not None:
-        return [str(pqc_verifier_bin)] if pqc_verifier_bin.is_file() else None
+        return [str(pqc_verifier_bin)] if _is_executable_file(pqc_verifier_bin) else None
     env_bin = os.environ.get("UCC_E6_VERIFY_BIN", "").strip()
     if env_bin:
         cand = Path(env_bin)
-        if cand.is_file():
+        if _is_executable_file(cand):
             return [str(cand)]
         if not cand.is_absolute() and repo_root is not None:
             rel_cand = repo_root / cand
-            if rel_cand.is_file():
+            if _is_executable_file(rel_cand):
                 return [str(rel_cand)]
         return None
     if repo_root is not None:
@@ -658,7 +662,7 @@ def _resolve_pqc_verifier_cmd(repo_root: Path | None, pqc_verifier_bin: Path | N
             f"target/debug/ucc-e6-verify{ext}",
         ):
             cand = repo_root / rel
-            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+            if _is_executable_file(cand):
                 return [str(cand)]
         tools_manifest = repo_root / "tools" / "Cargo.toml"
         if tools_manifest.is_file():
@@ -809,7 +813,14 @@ def _load_trust_anchors(path: Path) -> tuple[dict[str, dict], list[str]]:
 
 
 def _resolve_repo_relative_file(repo_root: Path, rel_path: str) -> Path | None:
-    if not rel_path or "\x00" in rel_path or rel_path.startswith("/") or ".." in Path(rel_path).parts:
+    if (
+        not rel_path
+        or "\x00" in rel_path
+        or "\\" in rel_path
+        or rel_path.startswith("/")
+        or Path(rel_path).is_absolute()
+        or ".." in Path(rel_path).parts
+    ):
         return None
     try:
         root_resolved = repo_root.resolve()
@@ -876,8 +887,12 @@ def _verify_signed_evidence_record(
     git_cache: dict[str, bool],
     pqc_verifier_bin: Path | None = None,
     artifact_sha_cache: dict[Path, str] | None = None,
+    verify_revision: bool = True,
+    verify_signature: bool = True,
+    prefix_label: str | None = None,
 ) -> list[str]:
-    prefix = f"BLOCKED [{target_release}] `{req_id}` (`{evidence_rel}`)"
+    label = prefix_label if prefix_label is not None else f"BLOCKED [{target_release}]"
+    prefix = f"{label} `{req_id}` (`{evidence_rel}`)"
     ev_path = _resolve_repo_relative_file(repo_root, evidence_rel)
     if ev_path is None:
         return [f"{prefix}: evidence file does not resolve inside repo root."]
@@ -908,7 +923,7 @@ def _verify_signed_evidence_record(
     rev = rec.get("release_revision")
     if not isinstance(rev, str) or not HEX_40_RE.match(rev):
         errs.append(f"{prefix}: invalid 40-hex `release_revision`.")
-    else:
+    elif verify_revision:
         if expected_revision is not None:
             if rev != expected_revision:
                 errs.append(f"{prefix}: release_revision `{rev}` != expected `{expected_revision}`.")
@@ -964,7 +979,7 @@ def _verify_signed_evidence_record(
         allowed_wfs = anchor.get("allowed_workflows")
         if allowed_wfs is not None and (not isinstance(allowed_wfs, list) or workflow not in allowed_wfs):
             errs.append(f"{prefix}: signer `{signer_id}` is not authorized for workflow `{workflow}`.")
-        if not errs:
+        if verify_signature and not errs:
             payload = canonical_evidence_payload(rec)
             ok, verify_err = _verify_hybrid_pqc_signature_detailed(
                 anchor["ed25519_public_key_hex"],
@@ -1329,6 +1344,7 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
         return False
     offset = 2
     saw_sof = False
+    sof_nf = 0
     saw_sos = False
     metadata_bytes = 0
     table_bytes = 0
@@ -1373,10 +1389,15 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
             if height == 0 or width == 0 or nf < 1 or seg_len != 8 + 3 * nf:
                 return False
             saw_sof = True
+            sof_nf = nf
+        elif marker == 0xDA:  # SOS
+            if not saw_sof or seg_len < 8:
+                return False
+            ns = data[offset + 2]
+            if not (1 <= ns <= min(sof_nf, 4)) or seg_len != 6 + 2 * ns:
+                return False
         offset += seg_len
         if marker == 0xDA:  # SOS: scan entropy-coded data to next non-RST marker
-            if not saw_sof:
-                return False
             saw_sos = True
             while offset < total:
                 ff_pos = data.find(b"\xff", offset)
@@ -1457,11 +1478,6 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
         size, img_offset = struct.unpack_from("<II", data, entry_off + 8)
         if size == 0 or img_offset < dir_end or img_offset + size > total:
             return False
-        if data.startswith(b"\x89PNG\r\n\x1a\n", img_offset, img_offset + size):
-            if not _is_valid_png_structure(data[img_offset : img_offset + size], check_acpi=False):
-                return False
-        elif not _is_valid_ico_dib(data, img_offset, size):
-            return False
         spans.append((img_offset, img_offset + size))
     spans.sort()
     covered_bytes = dir_end
@@ -1471,7 +1487,16 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
             return False
         covered_bytes += end - start
         prev_end = end
-    return (total - covered_bytes) <= 64
+    if (total - covered_bytes) > 64:
+        return False
+    for start, end in spans:
+        size = end - start
+        if data.startswith(b"\x89PNG\r\n\x1a\n", start, end):
+            if not _is_valid_png_structure(data[start:end], check_acpi=False):
+                return False
+        elif not _is_valid_ico_dib(data, start, size):
+            return False
+    return True
 
 
 def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
@@ -1520,8 +1545,12 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
             if alph_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
                 return False
         elif fourcc == b"VP8 ":
-            # RFC 6386 keyframe start code 0x9d 0x01 0x2a at bytes 3..6 and non-zero 14-bit width/height at 6..10.
-            if chunk_size < 10 or data[payload_start + 3 : payload_start + 6] != b"\x9d\x01\x2a":
+            # RFC 6386 keyframe: frame_type bit 0 == 0, start code 0x9d 0x01 0x2a at bytes 3..6, non-zero 14-bit width/height at 6..10.
+            if (
+                chunk_size < 10
+                or (data[payload_start] & 1) != 0
+                or data[payload_start + 3 : payload_start + 6] != b"\x9d\x01\x2a"
+            ):
                 return False
             vp8_w = struct.unpack_from("<H", data, payload_start + 6)[0] & 0x3FFF
             vp8_h = struct.unpack_from("<H", data, payload_start + 8)[0] & 0x3FFF
@@ -1529,8 +1558,8 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
                 return False
             saw_bitstream = True
         elif fourcc == b"VP8L":
-            # WebP lossless bitstream signature byte 0x2f at offset 0.
-            if chunk_size < 5 or data[payload_start] != 0x2F:
+            # WebP lossless bitstream signature byte 0x2f at offset 0 and 3-bit version_number == 0.
+            if chunk_size < 5 or data[payload_start] != 0x2F or (data[payload_start + 4] >> 5) != 0:
                 return False
             saw_bitstream = True
         elif fourcc == b"ANMF":
@@ -1553,7 +1582,11 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
                 elif sub_next > sub_end:
                     return False
                 if sub_fourcc == b"VP8 ":
-                    if sub_size < 10 or data[sub_payload + 3 : sub_payload + 6] != b"\x9d\x01\x2a":
+                    if (
+                        sub_size < 10
+                        or (data[sub_payload] & 1) != 0
+                        or data[sub_payload + 3 : sub_payload + 6] != b"\x9d\x01\x2a"
+                    ):
                         return False
                     sub_w = struct.unpack_from("<H", data, sub_payload + 6)[0] & 0x3FFF
                     sub_h = struct.unpack_from("<H", data, sub_payload + 8)[0] & 0x3FFF
@@ -1561,7 +1594,7 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
                         return False
                     saw_frame_bitstream = True
                 elif sub_fourcc == b"VP8L":
-                    if sub_size < 5 or data[sub_payload] != 0x2F:
+                    if sub_size < 5 or data[sub_payload] != 0x2F or (data[sub_payload + 4] >> 5) != 0:
                         return False
                     saw_frame_bitstream = True
                 elif sub_fourcc == b"ALPH":
@@ -1869,6 +1902,7 @@ def check_firmware_leak_guard(
     errors: list[str] = []
     files = _list_tracked_files(repo_root) if tracked_files is None else tracked_files
 
+    root_resolved = repo_root.resolve()
     root_str = str(repo_root)
     for rel in files:
         rel_posix = posixpath.normpath(rel.replace("\\", "/"))
@@ -1887,6 +1921,13 @@ def check_firmware_leak_guard(
 
         full_path = os.path.join(root_str, rel_posix)
         if os.path.islink(full_path) or not os.path.isfile(full_path):
+            continue
+        try:
+            Path(full_path).resolve().relative_to(root_resolved)
+        except (ValueError, OSError):
+            errors.append(
+                f"Leak-Guard (B5): invalid path outside repository root: `{rel}`."
+            )
             continue
 
         try:
@@ -2047,6 +2088,61 @@ def check_repo_consistency(
 
     if toml_data is not None:
         errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
+        if mode == "design" and (repo_root / TRUST_ANCHORS_REL).exists():
+            resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
+            if resolved_ta is None:
+                errors.append(f"Design evidence check: trust anchors `{TRUST_ANCHORS_REL}` does not resolve inside repo root.")
+            else:
+                design_anchors, design_anchor_errs = _load_trust_anchors(resolved_ta)
+                if design_anchor_errs:
+                    errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)
+                else:
+                    max_rank = max(RELEASE_ORDER.values())
+                    design_sha_cache: dict[Path, str] = {}
+                    reqs = toml_data.get("requirement")
+                    if isinstance(reqs, list):
+                        for req in reqs:
+                            if not isinstance(req, dict):
+                                continue
+                            req_id = req.get("id", "<unknown>")
+                            req_rel = req.get("release")
+                            if not isinstance(req_rel, str) or req_rel not in RELEASE_ORDER:
+                                continue
+                            evidence = req.get("evidence")
+                            if not isinstance(evidence, list):
+                                continue
+                            for item in evidence:
+                                if not isinstance(item, str):
+                                    continue
+                                item_stripped = item.strip()
+                                if item_stripped.startswith("evidence:"):
+                                    ev_rel = item_stripped[len("evidence:"):].strip()
+                                elif item_stripped.endswith(".evidence.json"):
+                                    ev_rel = item_stripped
+                                else:
+                                    continue
+                                if not ev_rel.endswith(".evidence.json"):
+                                    continue
+                                if _resolve_repo_relative_file(repo_root, ev_rel) is None:
+                                    continue
+                                errors.extend(
+                                    _verify_signed_evidence_record(
+                                        req_id=req_id,
+                                        req_rank=RELEASE_ORDER[req_rel],
+                                        target_release=req_rel,
+                                        target_rank=max_rank,
+                                        evidence_rel=ev_rel,
+                                        repo_root=repo_root,
+                                        anchors=design_anchors,
+                                        expected_revision=None,
+                                        has_git=False,
+                                        git_cache={},
+                                        artifact_sha_cache=design_sha_cache,
+                                        verify_revision=False,
+                                        verify_signature=False,
+                                        prefix_label="Design evidence check",
+                                    )
+                                )
 
     # 4. Verify all gate IDs referenced in Master Plan, Migration Plan & v1.1 ADRs/Feasibility exist in FINAL_ROADMAP.md
     migration_text = (repo_root / MIGRATION_REL).read_text(encoding="utf-8")
@@ -2229,6 +2325,12 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--target-release is only valid with --mode release-gate")
         if args.release_version is not None:
             parser.error("--release-version is only valid with --mode auto")
+        if args.trust_anchors is not None:
+            parser.error("--trust-anchors is not valid with --mode design")
+        if args.expected_revision is not None:
+            parser.error("--expected-revision is not valid with --mode design")
+        if args.pqc_verifier is not None:
+            parser.error("--pqc-verifier is not valid with --mode design")
         effective_mode = "design"
         effective_target = None
         is_prerelease = False
@@ -2257,6 +2359,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--trust-anchors must be a non-empty path")
     if args.pqc_verifier is not None and not args.pqc_verifier.strip():
         parser.error("--pqc-verifier must be a non-empty path")
+    if args.expected_revision is not None and not HEX_40_RE.match(args.expected_revision):
+        parser.error("--expected-revision must be a 40-character lowercase hex Git commit SHA")
     errors = check_repo_consistency(
         Path(args.repo_root).resolve(),
         mode=effective_mode,

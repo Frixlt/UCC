@@ -274,6 +274,34 @@ pub fn open_regular_file_nonblock(path: &Path) -> io::Result<(fs::File, fs::Meta
     Ok((file, meta))
 }
 
+/// Creates a unique sibling temporary file via `create_new(true)` (+ `O_NOFOLLOW` on Unix),
+/// retrying with a fresh suffix on `ErrorKind::AlreadyExists`.
+pub fn create_unique_temp_file(path: &Path, mode: u32) -> io::Result<(PathBuf, fs::File)> {
+    const MAX_ATTEMPTS: usize = 64;
+    #[cfg(not(unix))]
+    let _ = mode;
+    for attempt in 0..MAX_ATTEMPTS {
+        let tmp = unique_temp_path(path);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode).custom_flags(o_nofollow_flag());
+        }
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
 /// Atomically writes a file via a sibling temporary file (`create_new(true)` + `O_NOFOLLOW`),
 /// preserving existing permissions (unless `mode` is explicitly provided), calling `sync_all()`
 /// and setting permissions before `fs::rename`, and removing the temporary file on error.
@@ -290,24 +318,20 @@ where
         use std::os::unix::fs::PermissionsExt;
         match mode {
             Some(m) => m & 0o777,
-            None => fs::metadata(path)
+            None => fs::symlink_metadata(path)
                 .ok()
+                .filter(|m| !m.file_type().is_symlink())
                 .map(|m| m.permissions().mode() & 0o777)
                 .unwrap_or(0o644),
         }
     };
     #[cfg(not(unix))]
-    let _ = mode;
+    let effective_mode: u32 = {
+        let _ = mode;
+        0o644
+    };
 
-    let tmp = unique_temp_path(path);
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(effective_mode).custom_flags(o_nofollow_flag());
-    }
-    let mut file = opts.open(&tmp)?;
+    let (tmp, mut file) = create_unique_temp_file(path, effective_mode)?;
     let result = (|| -> io::Result<T> {
         let out = write_fn(&mut file)?;
         #[cfg(unix)]

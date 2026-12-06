@@ -319,6 +319,9 @@ async function act(payload) {
     if (seq !== reqSeq) return;
     if (!res.ok) {
       errEl.textContent = stripBidi((data && data.error) || `Action failed (${res.status})`);
+      if (data && typeof data.playing === 'boolean') {
+        updatePlayingCard(data.playing);
+      }
       return;
     }
     if (!data) {
@@ -331,16 +334,21 @@ async function act(payload) {
     errEl.textContent = stripBidi((e && e.message) ? `Action failed: ${e.message}` : 'Action failed');
   }
 }
-function makeCard(title, value) {
+function makeCard(title, value, valueId) {
   const card = document.createElement('div');
   card.className = 'card';
   const b = document.createElement('b');
   b.textContent = stripBidi(title);
   const v = document.createElement('div');
+  if (valueId) v.id = valueId;
   v.textContent = stripBidi(value);
   card.appendChild(b);
   card.appendChild(v);
   return card;
+}
+function updatePlayingCard(playing) {
+  const el = document.getElementById('playingValue');
+  if (el) el.textContent = playing ? 'RUNNING' : 'PAUSED';
 }
 function render(state) {
   const seedLabel = state.seed_str ?? state.seed;
@@ -375,7 +383,7 @@ function render(state) {
     makeCard('Fixture / Seed', state.custom_session ? `custom (seed ${seedLabel})` : `${state.fixture} (seed ${seedLabel})`),
     makeCard('Branch', insp.active_branch),
     makeCard('Step / Total', `${insp.current_step} / ${Math.max(0, insp.total_steps - 1)}`),
-    makeCard('Playing', state.playing ? 'RUNNING' : 'PAUSED'),
+    makeCard('Playing', state.playing ? 'RUNNING' : 'PAUSED', 'playingValue'),
     makeCard('Oracle', typeof insp.verdict === 'string' ? insp.verdict : Object.keys(insp.verdict || {})[0] || JSON.stringify(insp.verdict))
   );
   document.getElementById('inspector').textContent = stripBidi(JSON.stringify(state.model, null, 2));
@@ -645,24 +653,12 @@ fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
     false
 }
 
-fn is_allowed_origin(origin: &str, bound_addr: SocketAddr) -> bool {
-    let port = bound_addr.port();
-    let orig_lc = trim_http_ows(origin).to_ascii_lowercase();
-    if (bound_addr.ip().is_loopback() && orig_lc == format!("http://{bound_addr}"))
-        || orig_lc == format!("http://127.0.0.1:{port}")
-        || orig_lc == format!("http://localhost:{port}")
-        || orig_lc == format!("http://[::1]:{port}")
-    {
-        return true;
+fn is_allowed_origin(origin: &str, host: &str, bound_addr: SocketAddr) -> bool {
+    if !is_allowed_host(host, bound_addr) {
+        return false;
     }
-    if port == 80 {
-        return (bound_addr.ip().is_loopback()
-            && orig_lc == format!("http://{}", format_host_ip(bound_addr.ip())))
-            || orig_lc == "http://127.0.0.1"
-            || orig_lc == "http://localhost"
-            || orig_lc == "http://[::1]";
-    }
-    false
+    let expected = format!("http://{}", trim_http_ows(host).to_ascii_lowercase());
+    trim_http_ows(origin).to_ascii_lowercase() == expected
 }
 
 fn is_valid_http_token(name: &str) -> bool {
@@ -961,7 +957,7 @@ fn handle_http_connection_with_timeout(
         );
     }
     if let Some(ref origin) = origin_header {
-        if !is_allowed_origin(origin, bound_addr) {
+        if !is_allowed_origin(origin, host, bound_addr) {
             return write_resp(
                 "403 Forbidden",
                 "application/json",
@@ -1050,7 +1046,8 @@ fn handle_http_connection_with_timeout(
                         }
                         Err(err) => {
                             let out = serde_json::to_vec(&serde_json::json!({
-                                "error": err.to_string()
+                                "error": err.to_string(),
+                                "playing": false
                             }))
                             .map_err(|e| io::Error::other(e.to_string()))?;
                             write_resp("400 Bad Request", "application/json", &out)
@@ -1696,25 +1693,47 @@ mod tests {
         assert!(is_allowed_host("127.0.0.2:8787", non80));
         assert!(!is_allowed_host("127.0.0.2", non80));
         assert!(!is_allowed_host("127.0.0.3:8787", non80));
-        assert!(is_allowed_origin("http://127.0.0.2:8787", non80));
-        assert!(!is_allowed_origin("http://127.0.0.2", non80));
-        assert!(!is_allowed_origin("http://127.0.0.3:8787", non80));
+        assert!(is_allowed_origin(
+            "http://127.0.0.2:8787",
+            "127.0.0.2:8787",
+            non80
+        ));
+        assert!(!is_allowed_origin(
+            "http://127.0.0.2",
+            "127.0.0.2:8787",
+            non80
+        ));
+        assert!(!is_allowed_origin(
+            "http://127.0.0.3:8787",
+            "127.0.0.2:8787",
+            non80
+        ));
+        assert!(!is_allowed_origin(
+            "http://127.0.0.3:8787",
+            "127.0.0.3:8787",
+            non80
+        ));
 
         let port80: SocketAddr = "127.0.0.2:80".parse().unwrap();
         assert!(is_allowed_host("127.0.0.2:80", port80));
         assert!(is_allowed_host("127.0.0.2", port80));
         assert!(!is_allowed_host("127.0.0.3", port80));
-        assert!(is_allowed_origin("http://127.0.0.2:80", port80));
-        assert!(is_allowed_origin("http://127.0.0.2", port80));
-        assert!(!is_allowed_origin("http://127.0.0.3", port80));
+        assert!(is_allowed_origin(
+            "http://127.0.0.2:80",
+            "127.0.0.2:80",
+            port80
+        ));
+        assert!(is_allowed_origin("http://127.0.0.2", "127.0.0.2", port80));
+        assert!(!is_allowed_origin("http://127.0.0.3", "127.0.0.2", port80));
+        assert!(!is_allowed_origin("http://127.0.0.3", "127.0.0.3", port80));
 
         let v6_port80: SocketAddr = "[::1]:80".parse().unwrap();
         assert!(is_allowed_host("[::1]", v6_port80));
         assert!(is_allowed_host("[::1]:80", v6_port80));
         assert!(!is_allowed_host("::1", v6_port80));
-        assert!(is_allowed_origin("http://[::1]", v6_port80));
-        assert!(is_allowed_origin("http://[::1]:80", v6_port80));
-        assert!(!is_allowed_origin("http://::1", v6_port80));
+        assert!(is_allowed_origin("http://[::1]", "[::1]", v6_port80));
+        assert!(is_allowed_origin("http://[::1]:80", "[::1]:80", v6_port80));
+        assert!(!is_allowed_origin("http://::1", "[::1]", v6_port80));
     }
 
     #[test]
@@ -2122,5 +2141,134 @@ mod tests {
         assert!(INTERACTIVE_GUI_HTML.contains("let reqSeq = 0;"));
         assert!(INTERACTIVE_GUI_HTML.contains("const seq = ++reqSeq;"));
         assert!(INTERACTIVE_GUI_HTML.contains("if (seq !== reqSeq) return;"));
+    }
+
+    #[test]
+    fn action_400_error_returns_playing_false_and_ui_syncs_playing_card() {
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        // Start playing so server state has playing = true.
+        let play_payload = r#"{"action":"play","steps":1}"#;
+        let (h_play, b_play) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{play_payload}",
+                play_payload.len()
+            ),
+        );
+        assert!(h_play.starts_with("HTTP/1.1 200 OK"), "got: {h_play}");
+        let st_play: InteractiveGuiState = serde_json::from_str(&b_play).unwrap();
+        assert!(st_play.playing);
+
+        // Trigger a 400 action error; response must carry both "error" and "playing": false.
+        let bad_payload = r#"{"action":"switch","name":"nonexistent"}"#;
+        let (h_err, b_err) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_payload}",
+                bad_payload.len()
+            ),
+        );
+        assert!(
+            h_err.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 Bad Request, got: {h_err}"
+        );
+        let err_json: serde_json::Value = serde_json::from_str(&b_err).unwrap();
+        assert!(
+            err_json["error"].is_string(),
+            "expected error string: {b_err}"
+        );
+        assert_eq!(
+            err_json["playing"],
+            serde_json::json!(false),
+            "400 action error must include playing=false: {b_err}"
+        );
+
+        // Confirm /api/state also reflects playing = false.
+        let (h_state, b_state) = http_request(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(h_state.starts_with("HTTP/1.1 200 OK"), "got: {h_state}");
+        let st_after: InteractiveGuiState = serde_json::from_str(&b_state).unwrap();
+        assert!(!st_after.playing);
+
+        // Confirm browser UI updates the Playing card on !res.ok without clearing #err.
+        assert!(INTERACTIVE_GUI_HTML.contains("function updatePlayingCard(playing)"));
+        assert!(INTERACTIVE_GUI_HTML.contains("if (data && typeof data.playing === 'boolean')"));
+        assert!(INTERACTIVE_GUI_HTML.contains("updatePlayingCard(data.playing);"));
+        assert!(INTERACTIVE_GUI_HTML.contains("'playingValue'"));
+    }
+
+    #[test]
+    fn origin_must_exactly_match_validated_host_rejecting_loopback_alias_mismatch() {
+        let bound: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        assert!(is_allowed_origin(
+            "http://127.0.0.1:8787",
+            "127.0.0.1:8787",
+            bound
+        ));
+        assert!(is_allowed_origin(
+            "HTTP://LOCALHOST:8787",
+            "localhost:8787",
+            bound
+        ));
+        assert!(is_allowed_origin("http://[::1]:8787", "[::1]:8787", bound));
+        assert!(!is_allowed_origin(
+            "http://[::1]:8787",
+            "127.0.0.1:8787",
+            bound
+        ));
+        assert!(!is_allowed_origin(
+            "http://localhost:8787",
+            "127.0.0.1:8787",
+            bound
+        ));
+        assert!(!is_allowed_origin(
+            "http://127.0.0.1:8787",
+            "localhost:8787",
+            bound
+        ));
+        assert!(!is_allowed_origin(
+            "http://127.0.0.1:8787",
+            "[::1]:8787",
+            bound
+        ));
+
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        // Matching Host + Origin succeeds.
+        let (h_ok, _) = http_request(
+            addr,
+            &format!(
+                "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert!(h_ok.starts_with("HTTP/1.1 200 OK"), "got: {h_ok}");
+
+        // Mismatched loopback aliases (127.0.0.1 vs [::1] and localhost) must be rejected with 403.
+        for mismatched_origin in [
+            format!("http://[::1]:{port}"),
+            format!("http://localhost:{port}"),
+        ] {
+            let (h_rej, _) = http_request(
+                addr,
+                &format!(
+                    "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {mismatched_origin}\r\n\r\n"
+                ),
+            );
+            assert!(
+                h_rej.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403 for Host 127.0.0.1:{port} + Origin {mismatched_origin}, got: {h_rej}"
+            );
+        }
     }
 }

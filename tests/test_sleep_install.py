@@ -39,7 +39,6 @@ class SleepInstallTest(unittest.TestCase):
         # No system manager calls: all commands use the temporary --root tree.
         lines = [
             'set -e',
-            'source "$1"',
             'systemctl() { '
             'local arg has_root=0; '
             'for arg in "$@"; do '
@@ -53,6 +52,7 @@ class SleepInstallTest(unittest.TestCase):
             'fi; '
             'command systemctl "$@"; '
             '}',
+            'source "$1"',
         ]
         if check_enabled:
             lines.append(

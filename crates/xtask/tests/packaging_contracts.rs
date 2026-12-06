@@ -451,19 +451,31 @@ fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
         "SetNVIDIAPowerOffset",
     ];
 
-    // 1. Inspect every callVoidMethod(...) call site, normalizing whitespace and optional
-    //    QStringLiteral(...), and forbid any of the 14 bool-returning D-Bus methods.
-    for (idx, _) in cpp.match_indices("callVoidMethod(") {
-        if cpp[..idx].ends_with("::") {
+    // 1. Inspect every callVoidMethod(...) call site (including whitespace before `(`),
+    //    normalizing optional QStringLiteral(...), forbidding non-literal method names and
+    //    any of the 14 bool-returning D-Bus methods.
+    for (idx, _) in cpp.match_indices("callVoidMethod") {
+        let prev_char = cpp[..idx].chars().next_back();
+        if prev_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
-        let after_paren = &cpp[idx + "callVoidMethod(".len()..];
-        if let Some(method) = extract_first_string_arg(after_paren) {
-            assert!(
-                !BOOL_METHODS.contains(&method),
-                "UccdClient.cpp discards bool return value of {method} via callVoidMethod"
-            );
+        if cpp[..idx].trim_end().ends_with("::") {
+            continue;
         }
+        let after_ident = &cpp[idx + "callVoidMethod".len()..];
+        let Some(after_paren) = after_ident.trim_start().strip_prefix('(') else {
+            continue;
+        };
+        let method = extract_first_string_arg(after_paren).unwrap_or_else(|| {
+            let snippet: String = after_paren.chars().take(60).collect();
+            panic!(
+                "UccdClient.cpp calls callVoidMethod with a non-literal first argument (cannot audit bool-returning methods): {snippet:?}"
+            );
+        });
+        assert!(
+            !BOOL_METHODS.contains(&method),
+            "UccdClient.cpp discards bool return value of {method} via callVoidMethod"
+        );
     }
 
     // 2. Collect all callMethod<bool, ...>(...) and callBoolAsync[Impl](...) call sites.

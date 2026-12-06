@@ -371,24 +371,24 @@ fn deployment_install_rollback_and_checksum_verification() {
     runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":null}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"auto"}"#),
     );
     runner.push_reply("systemctl", CmdOutput::ok("active\n")); // health is-active
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
 
     let mut mgr = DeploymentManager::new(&bundle, &root, &runner);
@@ -473,7 +473,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     fail_runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     fail_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Custom"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     fail_runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     fail_runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
@@ -482,7 +482,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     fail_runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     fail_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":null}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"auto"}"#),
     );
 
     let auto_rb_root = tmp.path().join("sysroot-auto-rb");
@@ -776,6 +776,63 @@ fn capture_gallery_verifies_all_pages_and_writes_manifest() {
     // Remove one page and ensure verify_gallery_output rejects incomplete captures.
     fs::remove_file(output_dir.join("light/overview.png")).unwrap();
     assert!(verify_gallery_output(&output_dir.join("light")).is_err());
+
+    // Verify GALLERY_PAGES stays in exact sync with tests/test_gui_audit/preview_and_gallery.cpp.
+    let cpp_path = repo_root.join("tests/test_gui_audit/preview_and_gallery.cpp");
+    let cpp = fs::read_to_string(&cpp_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", cpp_path.display()));
+    let fn_start = cpp
+        .find("void GuiAudit::renderReleaseGallery()")
+        .expect("renderReleaseGallery() not found in preview_and_gallery.cpp");
+    let after_start = &cpp[fn_start..];
+    let fn_end = after_start[1..]
+        .find("\nvoid GuiAudit::")
+        .map(|rel| rel + 1)
+        .unwrap_or(after_start.len());
+    let body = &after_start[..fn_end];
+
+    let mut cpp_pages = std::collections::BTreeSet::new();
+    let list_marker = "const QStringList names={";
+    let list_start = body
+        .find(list_marker)
+        .expect("const QStringList names={...} not found in renderReleaseGallery()");
+    let list_rest = &body[list_start + list_marker.len()..];
+    let list_end = list_rest
+        .find('}')
+        .expect("unterminated QStringList names={...} in renderReleaseGallery()");
+    let mut scan = &list_rest[..list_end];
+    while let Some(open) = scan.find('"') {
+        let after_open = &scan[open + 1..];
+        let close = after_open
+            .find('"')
+            .expect("unterminated string literal in QStringList names");
+        cpp_pages.insert(after_open[..close].to_string());
+        scan = &after_open[close + 1..];
+    }
+
+    let save_marker = "output+\"/";
+    let mut save_scan = body;
+    while let Some(pos) = save_scan.find(save_marker) {
+        let after = &save_scan[pos + save_marker.len()..];
+        if let Some(end_quote) = after.find('"') {
+            let literal = &after[..end_quote];
+            if let Some(stem) = literal.strip_suffix(".png") {
+                if !stem.is_empty() {
+                    cpp_pages.insert(stem.to_string());
+                }
+            }
+            save_scan = &after[end_quote + 1..];
+        } else {
+            break;
+        }
+    }
+
+    let rust_pages: std::collections::BTreeSet<String> =
+        GALLERY_PAGES.iter().map(|s| (*s).to_string()).collect();
+    assert_eq!(
+        rust_pages, cpp_pages,
+        "GALLERY_PAGES in maintenance.rs must match renderReleaseGallery() in preview_and_gallery.cpp"
+    );
 }
 
 #[test]
@@ -968,24 +1025,24 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
     install_runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     install_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":null}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"auto"}"#),
     );
     install_runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     install_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     install_runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     install_runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     install_runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     install_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     install_runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     install_runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
 
     let mut install_mgr = DeploymentManager::new(&bundle, &root, &install_runner);
@@ -1337,24 +1394,24 @@ fn deployment_skips_absent_legacy_units_and_retries_partial_rollback_idempotentl
     runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"auto"}"#),
     );
     runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
     runner.push_reply("busctl", CmdOutput::ok("b true\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
     runner.push_reply("systemctl", CmdOutput::ok("active\n"));
     runner.push_reply(
         "ucc-cli",
-        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"ac"}"#),
     );
 
     let mut mgr = DeploymentManager::new(&bundle, &root, &runner);

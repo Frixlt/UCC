@@ -457,14 +457,42 @@ fn collect_instant_alias_pairs(preprocessed: &str, pairs: &mut Vec<(String, Stri
                             break;
                         }
                     }
-                    if !rhs.contains('<') && !rhs.contains('(') && !rhs.contains('[') {
-                        let last_seg = rhs.rsplit("::").next().unwrap_or("").trim();
-                        let target = last_seg.strip_prefix("r#").unwrap_or(last_seg);
-                        if !target.is_empty()
-                            && target.bytes().all(is_ident_continue)
-                            && alias_name != "_"
-                        {
-                            pairs.push((alias_name.to_string(), target.to_string()));
+                    if alias_name != "_" {
+                        let rhs_bytes = rhs.as_bytes();
+                        let mut ri = 0usize;
+                        while ri < rhs_bytes.len() {
+                            if is_ident_start(rhs_bytes[ri]) {
+                                let is_raw = ri + 2 < rhs_bytes.len()
+                                    && rhs_bytes[ri] == b'r'
+                                    && rhs_bytes[ri + 1] == b'#'
+                                    && is_ident_start(rhs_bytes[ri + 2]);
+                                if let Some((tok, rend)) = read_rust_ident(rhs_bytes, ri) {
+                                    let is_kw = !is_raw
+                                        && matches!(
+                                            tok,
+                                            "as" | "dyn"
+                                                | "impl"
+                                                | "for"
+                                                | "where"
+                                                | "mut"
+                                                | "const"
+                                                | "fn"
+                                                | "unsafe"
+                                                | "extern"
+                                                | "pub"
+                                                | "crate"
+                                                | "super"
+                                                | "self"
+                                                | "Self"
+                                        );
+                                    if !is_kw && !tok.is_empty() && tok != alias_name {
+                                        pairs.push((alias_name.to_string(), tok.to_string()));
+                                    }
+                                    ri = rend;
+                                    continue;
+                                }
+                            }
+                            ri += 1;
                         }
                     }
                     i = semi + 1;
@@ -673,14 +701,43 @@ fn impl_header_targets_instant(
             break;
         }
     }
-    if target.contains('<') || target.contains('(') || target.contains('[') {
-        return false;
+    let target_bytes = target.as_bytes();
+    let mut ti = 0usize;
+    while ti < target_bytes.len() {
+        if is_ident_start(target_bytes[ti]) {
+            let is_raw = ti + 2 < target_bytes.len()
+                && target_bytes[ti] == b'r'
+                && target_bytes[ti + 1] == b'#'
+                && is_ident_start(target_bytes[ti + 2]);
+            if let Some((ident, tend)) = read_rust_ident(target_bytes, ti) {
+                let is_kw = !is_raw
+                    && matches!(
+                        ident,
+                        "as" | "dyn"
+                            | "impl"
+                            | "for"
+                            | "where"
+                            | "mut"
+                            | "const"
+                            | "fn"
+                            | "unsafe"
+                            | "extern"
+                            | "pub"
+                            | "crate"
+                            | "super"
+                            | "self"
+                            | "Self"
+                    );
+                if !is_kw && (ident == "Instant" || instant_aliases.contains(ident)) {
+                    return true;
+                }
+                ti = tend;
+                continue;
+            }
+        }
+        ti += 1;
     }
-    let last_seg = target.rsplit("::").next().unwrap_or("").trim();
-    let ident = last_seg.strip_prefix("r#").unwrap_or(last_seg);
-    !ident.is_empty()
-        && ident.bytes().all(is_ident_continue)
-        && (ident == "Instant" || instant_aliases.contains(ident))
+    false
 }
 
 /// Scans a single Rust source file for forbidden `Instant::now` calls.
@@ -751,23 +808,25 @@ fn scan_rust_source_for_instant_now(
                 i += 1;
             }
             b'{' => {
-                if pending_real_clock_impl {
-                    in_real_clock_impl_until_depth = Some(brace_depth);
-                    pending_real_clock_impl = false;
-                }
-                if pending_real_clock_inherent {
-                    in_real_clock_inherent_until_depth = Some(brace_depth);
-                    pending_real_clock_inherent = false;
-                }
-                if pending_monotonic_now {
-                    in_monotonic_now_until_depth = Some(brace_depth);
-                    pending_monotonic_now = false;
-                }
-                if pending_instant_impl {
-                    if in_instant_impl_until_depth.is_none() {
-                        in_instant_impl_until_depth = Some(brace_depth);
+                if paren_depth == 0 && bracket_depth == 0 {
+                    if pending_real_clock_impl {
+                        in_real_clock_impl_until_depth = Some(brace_depth);
+                        pending_real_clock_impl = false;
                     }
-                    pending_instant_impl = false;
+                    if pending_real_clock_inherent {
+                        in_real_clock_inherent_until_depth = Some(brace_depth);
+                        pending_real_clock_inherent = false;
+                    }
+                    if pending_monotonic_now {
+                        in_monotonic_now_until_depth = Some(brace_depth);
+                        pending_monotonic_now = false;
+                    }
+                    if pending_instant_impl {
+                        if in_instant_impl_until_depth.is_none() {
+                            in_instant_impl_until_depth = Some(brace_depth);
+                        }
+                        pending_instant_impl = false;
+                    }
                 }
                 brace_depth += 1;
                 i += 1;
@@ -838,8 +897,69 @@ fn scan_rust_source_for_instant_now(
                     || (ident == "Self" && in_instant_impl_until_depth.is_some())
                 {
                     let mut p1 = skip_ws(bytes, end);
-                    while p1 < len && (bytes[p1] == b')' || bytes[p1] == b'>') {
-                        p1 = skip_ws(bytes, p1 + 1);
+                    loop {
+                        if p1 < len && (bytes[p1] == b')' || bytes[p1] == b'>') {
+                            p1 = skip_ws(bytes, p1 + 1);
+                            continue;
+                        }
+                        let generic_start = if p1 < len && (bytes[p1] == b'<' || bytes[p1] == b',')
+                        {
+                            Some(p1)
+                        } else if p1 + 1 < len && bytes[p1] == b':' && bytes[p1 + 1] == b':' {
+                            let after_colons = skip_ws(bytes, p1 + 2);
+                            if after_colons < len && bytes[after_colons] == b'<' {
+                                Some(after_colons)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(g_start) = generic_start {
+                            let mut g = g_start + 1;
+                            let mut g_angle = 1usize;
+                            let mut g_paren = 0usize;
+                            let mut g_bracket = 0usize;
+                            let mut closed = false;
+                            while g < len {
+                                if bytes[g] == b'-' && g + 1 < len && bytes[g + 1] == b'>' {
+                                    g += 2;
+                                    continue;
+                                }
+                                match bytes[g] {
+                                    b'(' => g_paren += 1,
+                                    b')' => {
+                                        if g_paren == 0 {
+                                            break;
+                                        }
+                                        g_paren -= 1;
+                                    }
+                                    b'[' => g_bracket += 1,
+                                    b']' => {
+                                        if g_bracket == 0 {
+                                            break;
+                                        }
+                                        g_bracket -= 1;
+                                    }
+                                    b';' | b'{' | b'}' if g_paren == 0 && g_bracket == 0 => break,
+                                    b'<' if g_paren == 0 && g_bracket == 0 => g_angle += 1,
+                                    b'>' if g_paren == 0 && g_bracket == 0 => {
+                                        g_angle -= 1;
+                                        if g_angle == 0 {
+                                            p1 = skip_ws(bytes, g + 1);
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                g += 1;
+                            }
+                            if closed {
+                                continue;
+                            }
+                        }
+                        break;
                     }
                     if p1 + 1 < len && bytes[p1] == b':' && bytes[p1 + 1] == b':' {
                         let mut p2 = skip_ws(bytes, p1 + 2);
@@ -1067,6 +1187,17 @@ pub(crate) fn check_dir_not_symlink(p: &Path) -> Result<bool, String> {
     }
 }
 
+pub(crate) fn check_file_not_symlink(p: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(format!("symlink is forbidden: {}", p.display()))
+        }
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("symlink_metadata failed for {}: {e}", p.display())),
+    }
+}
+
 pub(crate) fn expand_workspace_member_pattern(
     base: &Path,
     segments: &[&str],
@@ -1075,12 +1206,8 @@ pub(crate) fn expand_workspace_member_pattern(
     if segments.is_empty() {
         if check_dir_not_symlink(base)? {
             let manifest = base.join("Cargo.toml");
-            match fs::symlink_metadata(&manifest) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    return Err(format!("symlink is forbidden: {}", manifest.display()));
-                }
-                Ok(m) if m.is_file() => out.push(base.to_path_buf()),
-                _ => {}
+            if check_file_not_symlink(&manifest)? {
+                out.push(base.to_path_buf());
             }
         }
         return Ok(());
@@ -1091,45 +1218,51 @@ pub(crate) fn expand_workspace_member_pattern(
         expand_workspace_member_pattern(base, rest, out)?;
     } else if seg == "**" {
         expand_workspace_member_pattern(base, rest, out)?;
-        if let Ok(entries) = fs::read_dir(base) {
-            let mut subdirs = Vec::new();
-            for entry in entries {
-                let entry = entry
-                    .map_err(|e| format!("Failed reading entry in {}: {e}", base.display()))?;
-                let p = entry.path();
-                if matches!(
-                    p.file_name().and_then(|n| n.to_str()),
-                    Some("target" | ".git")
-                ) {
-                    continue;
-                }
-                if check_dir_not_symlink(&p)? {
-                    subdirs.push(p);
-                }
+        let entries = match fs::read_dir(base) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Failed to read {}: {e}", base.display())),
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("Failed reading entry in {}: {e}", base.display()))?;
+            let p = entry.path();
+            if matches!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some("target" | ".git")
+            ) {
+                continue;
             }
-            subdirs.sort();
-            for subdir in subdirs {
-                expand_workspace_member_pattern(&subdir, segments, out)?;
+            if check_dir_not_symlink(&p)? {
+                subdirs.push(p);
             }
         }
+        subdirs.sort();
+        for subdir in subdirs {
+            expand_workspace_member_pattern(&subdir, segments, out)?;
+        }
     } else if seg.contains('*') || seg.contains('?') {
-        if let Ok(entries) = fs::read_dir(base) {
-            let mut subdirs = Vec::new();
-            for entry in entries {
-                let entry = entry
-                    .map_err(|e| format!("Failed reading entry in {}: {e}", base.display()))?;
-                let p = entry.path();
-                if p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-                    name != "target" && name != ".git" && glob_segment_matches(seg, name)
-                }) && check_dir_not_symlink(&p)?
-                {
-                    subdirs.push(p);
-                }
+        let entries = match fs::read_dir(base) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Failed to read {}: {e}", base.display())),
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("Failed reading entry in {}: {e}", base.display()))?;
+            let p = entry.path();
+            if p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                name != "target" && name != ".git" && glob_segment_matches(seg, name)
+            }) && check_dir_not_symlink(&p)?
+            {
+                subdirs.push(p);
             }
-            subdirs.sort();
-            for subdir in subdirs {
-                expand_workspace_member_pattern(&subdir, rest, out)?;
-            }
+        }
+        subdirs.sort();
+        for subdir in subdirs {
+            expand_workspace_member_pattern(&subdir, rest, out)?;
         }
     } else {
         if seg == ".git" {
@@ -1164,12 +1297,8 @@ fn collect_tools_manifest_dirs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
             continue;
         }
         let manifest = path.join("Cargo.toml");
-        match fs::symlink_metadata(&manifest) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(format!("symlink is forbidden: {}", manifest.display()));
-            }
-            Ok(m) if m.is_file() => out.push(path.clone()),
-            _ => {}
+        if check_file_not_symlink(&manifest)? {
+            out.push(path.clone());
         }
         collect_tools_manifest_dirs(&path, out)?;
     }
@@ -1352,6 +1481,15 @@ pub fn check_no_sim_deps_in_prod_lock(repo_root: &Path) -> SimDepsLockReport {
     }
 
     let lock_path = repo_root.join("Cargo.lock");
+    if let Err(err) = check_file_not_symlink(&lock_path) {
+        return SimDepsLockReport {
+            rule: "NO_SIM_DEPS_IN_PROD_LOCK",
+            passed: false,
+            packages_scanned: 0,
+            violations: Vec::new(),
+            error: Some(err),
+        };
+    }
     let content = match fs::read_to_string(&lock_path) {
         Ok(c) => c,
         Err(err) => {
@@ -1531,13 +1669,20 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
 
     // 2. kernel/uwcc-rs presence invariant
     let kernel_dir = repo_root.join("kernel/uwcc-rs");
-    let kernel_uwcc_rs_present = kernel_dir.is_dir();
-    if !kernel_uwcc_rs_present {
-        errors.push(format!(
-            "Missing required kernel directory: {}",
-            kernel_dir.display()
-        ));
-    }
+    let kernel_uwcc_rs_present = match check_dir_not_symlink(&kernel_dir) {
+        Ok(true) => true,
+        Ok(false) => {
+            errors.push(format!(
+                "Missing required kernel directory: {}",
+                kernel_dir.display()
+            ));
+            false
+        }
+        Err(err) => {
+            errors.push(err);
+            false
+        }
+    };
 
     // 3. specs/perf-baseline-v1.0.json presence & schema validity
     let spec_valid = match fs::read_to_string(&spec_path) {
@@ -2344,6 +2489,7 @@ fn preprocess_rust_source_impl(
             let mut ang = 1usize;
             let mut p = 0usize;
             let mut br = 0usize;
+            let mut bc = 0usize;
             while j < limit {
                 if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'/' {
                     j += 2;
@@ -2399,20 +2545,20 @@ fn preprocess_rust_source_impl(
                     continue;
                 }
                 if j + 1 < len && bytes[j] == b'=' && bytes[j + 1] == b'>' {
-                    if p == 0 && br == 0 {
+                    if p == 0 && br == 0 && bc == 0 {
                         return false;
                     }
                     j += 2;
                     continue;
                 }
                 if j + 1 < len
-                    && ((bytes[j] == b'>' && bytes[j + 1] == b'=')
+                    && ((in_expr_context && bytes[j] == b'>' && bytes[j + 1] == b'=')
                         || (bytes[j] == b'=' && bytes[j + 1] == b'=')
                         || (bytes[j] == b'!' && bytes[j + 1] == b'=')
                         || (bytes[j] == b'&' && bytes[j + 1] == b'&')
                         || (bytes[j] == b'|' && bytes[j + 1] == b'|'))
                 {
-                    if p == 0 && br == 0 {
+                    if p == 0 && br == 0 && bc == 0 {
                         return false;
                     }
                     j += 2;
@@ -2446,17 +2592,34 @@ fn preprocess_rust_source_impl(
                         br -= 1;
                         j += 1;
                     }
-                    b'{' | b'}' | b';' | b'.' => {
-                        if p == 0 && br == 0 {
+                    b'{' => {
+                        if p == 0 && br == 0 && in_expr_context {
+                            return false;
+                        }
+                        bc += 1;
+                        j += 1;
+                    }
+                    b'}' => {
+                        if bc == 0 {
+                            if p == 0 && br == 0 {
+                                return false;
+                            }
+                        } else {
+                            bc -= 1;
+                        }
+                        j += 1;
+                    }
+                    b';' | b'.' => {
+                        if p == 0 && br == 0 && bc == 0 {
                             return false;
                         }
                         j += 1;
                     }
-                    b'<' if p == 0 && br == 0 => {
+                    b'<' if p == 0 && br == 0 && bc == 0 => {
                         ang += 1;
                         j += 1;
                     }
-                    b'>' if p == 0 && br == 0 => {
+                    b'>' if p == 0 && br == 0 && bc == 0 => {
                         ang -= 1;
                         if ang == 0 {
                             let mut k = j + 1;
@@ -2493,13 +2656,14 @@ fn preprocess_rust_source_impl(
                                 let next = bytes[k];
                                 let allowed = match next {
                                     b',' | b';' | b')' | b']' | b'}' | b'=' | b'+' => true,
-                                    b':' => !in_expr_context || is_turbofish,
+                                    b'(' | b':' => !in_expr_context || is_turbofish,
                                     b'{' => !in_expr_context,
                                     b'-' => k + 1 < len && bytes[k + 1] == b'>',
                                     b if is_ident_start(b) => {
-                                        read_ident(bytes, k).is_some_and(|(ident, _)| {
-                                            matches!(ident, "where" | "for" | "as" | "in")
-                                        })
+                                        !in_expr_context
+                                            || read_ident(bytes, k).is_some_and(|(ident, _)| {
+                                                matches!(ident, "where" | "for" | "as" | "in")
+                                            })
                                     }
                                     _ => false,
                                 };
@@ -2781,7 +2945,13 @@ fn preprocess_rust_source_impl(
             last_two_code_bytes = (last_two_code_bytes.1, b);
         }
         if b == b'{' {
-            if strip_cfg_test && pending_cfg_test && !in_cfg_test {
+            if strip_cfg_test
+                && pending_cfg_test
+                && !in_cfg_test
+                && brace_depth == pending_depth
+                && paren_depth == pending_paren
+                && bracket_depth_code == pending_bracket
+            {
                 in_cfg_test = true;
                 cfg_test_depth = brace_depth;
                 pending_cfg_test = false;
@@ -2967,30 +3137,42 @@ fn preprocess_rust_source_impl(
                 }
                 bracket_depth_code = bracket_depth_code.saturating_sub(1);
             }
-            b'<' if !is_cmp_or_shift_lt
-                && (!pending_cfg_test || {
-                    let in_call_or_array_expr = paren_depth > 0 || bracket_depth_code > 0;
-                    let in_expr_context = in_call_or_array_expr || brace_depth > 0;
-                    let is_turbofish = prev_two_code_bytes == (b':', b':');
-                    let prev = prev_two_code_bytes.1;
-                    let prev_is_expr_value = prev.is_ascii_alphanumeric()
-                        || prev == b'_'
-                        || prev >= 0x80
-                        || matches!(prev, b')' | b']' | b'"' | b'\'');
-                    (!in_call_or_array_expr
-                        || angle_depth > 0
-                        || is_turbofish
-                        || !prev_is_expr_value)
-                        && has_matching_generic_close(i + 1, in_expr_context, is_turbofish)
-                }) =>
+            b'<' if !is_cmp_or_shift_lt && {
+                let in_call_or_array_expr = paren_depth > 0 || bracket_depth_code > 0;
+                let in_expr_context = in_call_or_array_expr || brace_depth > 0;
+                let is_turbofish = prev_two_code_bytes == (b':', b':');
+                let prev = prev_two_code_bytes.1;
+                let prev_is_expr_value = prev.is_ascii_alphanumeric()
+                    || prev == b'_'
+                    || prev >= 0x80
+                    || matches!(prev, b')' | b']' | b'"' | b'\'');
+                (!in_call_or_array_expr || angle_depth > 0 || is_turbofish || !prev_is_expr_value)
+                    && has_matching_generic_close(i + 1, in_expr_context, is_turbofish)
+            } =>
             {
                 angle_depth = angle_depth.saturating_add(1);
             }
             b'>' if is_fat_arrow_gt => {
                 angle_depth = 0;
+                in_pipe_params = false;
+                if pending_cfg_test
+                    && brace_depth == pending_depth
+                    && paren_depth == pending_paren
+                    && bracket_depth_code == pending_bracket
+                {
+                    pending_angle = 0;
+                }
             }
             b'>' if !is_non_generic_gt => {
                 angle_depth = angle_depth.saturating_sub(1);
+                if pending_cfg_test
+                    && brace_depth == pending_depth
+                    && paren_depth == pending_paren
+                    && bracket_depth_code == pending_bracket
+                    && pending_angle > angle_depth
+                {
+                    pending_angle = angle_depth;
+                }
             }
             b'|' if is_single_pipe => {
                 if in_pipe_params {
@@ -3002,12 +3184,19 @@ fn preprocess_rust_source_impl(
             b';' => {
                 angle_depth = 0;
                 in_pipe_params = false;
+                if pending_cfg_test
+                    && brace_depth == pending_depth
+                    && paren_depth == pending_paren
+                    && bracket_depth_code == pending_bracket
+                {
+                    pending_angle = 0;
+                }
             }
             _ => {}
         }
 
         let comma_can_terminate = b == b','
-            && angle_depth == pending_angle
+            && angle_depth <= pending_angle
             && (pending_depth > 0
                 || pending_paren > 0
                 || pending_bracket > 0
@@ -3125,12 +3314,33 @@ fn check_safety_contract_isolation_with_preloaded(
 
     // Verify tools/Cargo.toml workspace dependencies and [patch] do not redirect allowlisted crates.
     let tools_manifest_path = repo_root.join("tools/Cargo.toml");
-    match fs::read_to_string(&tools_manifest_path) {
-        Ok(tools_manifest) => {
-            violations.extend(check_tools_workspace_manifest_for_safety_contract(
-                &tools_manifest,
-            ));
+    match fs::symlink_metadata(&tools_manifest_path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Phase2GateReport {
+                rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                passed: false,
+                violations,
+                error: Some(format!(
+                    "symlink is forbidden: {}",
+                    tools_manifest_path.display()
+                )),
+            };
         }
+        Ok(_) => match fs::read_to_string(&tools_manifest_path) {
+            Ok(tools_manifest) => {
+                violations.extend(check_tools_workspace_manifest_for_safety_contract(
+                    &tools_manifest,
+                ));
+            }
+            Err(err) => {
+                return Phase2GateReport {
+                    rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                    passed: false,
+                    violations,
+                    error: Some(format!("Failed reading tools/Cargo.toml: {err}")),
+                };
+            }
+        },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
             return Phase2GateReport {
@@ -8258,6 +8468,172 @@ version = "0.1.0"
                 .any(|v| v.contains("tools/ucc-safety-contract/build.rs")),
             "root build.rs must be flagged: {:?}",
             bad_report.violations
+        );
+    }
+
+    #[test]
+    fn round6_match_lt_before_cfg_test_arm_does_not_mask_subsequent_arm() {
+        let src = r#"pub fn f(x: u8, y: u8) -> bool {
+    match x {
+        1 => x < y,
+        #[cfg(test)]
+        2 => false,
+        _ => {
+            let _ = std::time::Instant::now();
+            false
+        }
+    }
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            1,
+            "Instant::now() in arm after `1 => x < y, #[cfg(test)] 2 => false,` must be caught: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round6_generic_and_assoc_instant_aliases_impl_and_turbofish_caught() {
+        let src = r#"type Id<T> = T;
+type Hidden = Id<std::time::Instant>;
+trait C { type I; }
+impl C for () { type I = std::time::Instant; }
+type AssocHidden = <() as C>::I;
+type GenAlias<T> = std::time::Instant;
+
+trait Helper { fn leak(); }
+impl Helper for Id<std::time::Instant> {
+    fn leak() {
+        let _ = Self::now();
+    }
+}
+impl Helper for <() as C>::I {
+    fn leak() {
+        let _ = Self::now();
+    }
+}
+
+pub fn calls() {
+    let _ = Hidden::now();
+    let _ = AssocHidden::now();
+    let _ = GenAlias::<u8>::now();
+    let _ = <GenAlias<u8>>::now();
+}
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("Hidden"),
+            "Hidden must resolve: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("AssocHidden"),
+            "AssocHidden must resolve: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("GenAlias"),
+            "GenAlias must resolve: {aliases:?}"
+        );
+
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            Some(&preprocessed),
+            &aliases,
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            6,
+            "expected all 6 Instant::now() calls (2 Self::now in impls + 4 alias/turbofish calls) to be caught, got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round6_cfg_test_const_array_brace_and_impl_const_generic_brace() {
+        let cfg_src = r#"#[cfg(test)]
+fn helper(buf: [u8; { 1 + 1 }]) {
+    let _ = std::time::Instant::now();
+}
+pub fn prod() {
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut v1 = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            cfg_src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut v1,
+        );
+        assert_eq!(
+            v1.len(),
+            1,
+            "only prod() Instant::now() should be flagged, not #[cfg(test)] fn with [u8; {{ 1 + 1 }}]: {v1:?}"
+        );
+        assert_eq!(v1[0].line, 6);
+
+        let impl_src = r#"trait MyTrait<T> { fn leak(); }
+impl<const N: usize> MyTrait<[u8; { 1 }]> for std::time::Instant {
+    fn leak() {
+        let _ = Self::now();
+    }
+}
+"#;
+        let mut v2 = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            impl_src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut v2,
+        );
+        assert_eq!(
+            v2.len(),
+            1,
+            "Self::now() inside impl<const N: usize> MyTrait<[u8; {{ 1 }}]> for Instant must be caught: {v2:?}"
+        );
+    }
+
+    #[test]
+    fn round6_leading_pipe_in_match_resets_pipe_state_on_fat_arrow() {
+        let src = r#"pub fn f(x: u8) {
+    match x {
+        | 1 => {
+            let _ = 1;
+        }
+        _ => {}
+    }
+    let _ = match x {
+        | 1 => |#[cfg(test)] _a: u8| std::time::Instant::now(),
+        _ => |#[cfg(test)] _b: u8| std::time::Instant::now(),
+    };
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            2,
+            "leading `|` in match arm must reset in_pipe_params on `=>` so closure #[cfg(test)] param does not mask Instant::now(): {violations:?}"
         );
     }
 }

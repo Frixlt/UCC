@@ -304,18 +304,53 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
                 )
 
     def test_rejects_cr_and_non_lf_line_separator_injection(self) -> None:
+        name_status = "M\tPKGBUILD\n"
+        raw_diff = ":100644 100644 1111111 2222222 M\tPKGBUILD\n"
         for sep in ("\r", "\x0b", "\x0c", "\u2028", "\u2029"):
-            with self.subTest(sep=repr(sep)):
+            with self.subTest(where="sha_line", sep=repr(sep)):
                 self.assertFalse(
                     is_pkgbuild_sha_only_diff(
-                        "M\tPKGBUILD\n",
-                        ":100644 100644 1111111 2222222 M\tPKGBUILD\n",
+                        name_status,
+                        raw_diff,
                         _make_unified(
                             f"-_release_sha256='{SHA_A}'",
                             f"+_release_sha256='{SHA_B}'{sep}; echo pwned",
                         ),
                     )
                 )
+            with self.subTest(where="hunk_header_tail", sep=repr(sep)):
+                self.assertFalse(
+                    is_pkgbuild_sha_only_diff(
+                        name_status,
+                        raw_diff,
+                        _make_unified(
+                            f"-_release_sha256='{SHA_A}'",
+                            f"+_release_sha256='{SHA_B}'",
+                            hunk_header=f"@@ -28 +28 @@ {sep}tail",
+                        ),
+                    )
+                )
+        valid_lf = _make_unified(
+            f"-_release_sha256='{SHA_A}'",
+            f"+_release_sha256='{SHA_B}'",
+        )
+        self.assertTrue(is_pkgbuild_sha_only_diff(name_status, raw_diff, valid_lf))
+        with self.subTest(where="crlf_unified"):
+            self.assertFalse(
+                is_pkgbuild_sha_only_diff(
+                    name_status,
+                    raw_diff,
+                    valid_lf.replace("\n", "\r\n"),
+                )
+            )
+        with self.subTest(where="crlf_all"):
+            self.assertFalse(
+                is_pkgbuild_sha_only_diff(
+                    name_status.replace("\n", "\r\n"),
+                    raw_diff.replace("\n", "\r\n"),
+                    valid_lf.replace("\n", "\r\n"),
+                )
+            )
 
     def test_non_pull_request_events_return_false(self) -> None:
         for ev in ("push", "workflow_dispatch", "schedule"):
@@ -401,6 +436,46 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
             self._git(repo, "checkout", "main")
             self._git(repo, "merge", "--no-ff", "pr-bad-utf8", "-m", "merge pr-bad-utf8")
             self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
+
+        # Also verify UnicodeDecodeError on an otherwise valid sha-only diff
+        # (invalid UTF-8 bytes only in the `@@` hunk header tail).
+        valid_name_status = b"M\tPKGBUILD\n"
+        valid_raw_diff = b":100644 100644 1111111 2222222 M\tPKGBUILD\n"
+        valid_unified_bad_utf8_tail = (
+            b"diff --git a/PKGBUILD b/PKGBUILD\n"
+            b"index 1111111..2222222 100644\n"
+            b"--- a/PKGBUILD\n"
+            b"+++ b/PKGBUILD\n"
+            b"@@ -28 +28 @@ \xff\xfe\n"
+            + f"-_release_sha256='{SHA_A}'\n".encode("utf-8")
+            + f"+_release_sha256='{SHA_B}'\n".encode("utf-8")
+        )
+        self.assertTrue(
+            is_pkgbuild_sha_only_diff(
+                valid_name_status.decode("utf-8"),
+                valid_raw_diff.decode("utf-8"),
+                valid_unified_bad_utf8_tail.decode("utf-8", errors="replace"),
+            )
+        )
+        responses = [
+            subprocess.CompletedProcess(
+                ["git"], 0, stdout=b"1111111111111111111111111111111111111111\n", stderr=b""
+            ),
+            subprocess.CompletedProcess(
+                ["git"], 0, stdout=b"2222222222222222222222222222222222222222\n", stderr=b""
+            ),
+            subprocess.CompletedProcess(["git"], 0, stdout=valid_name_status, stderr=b""),
+            subprocess.CompletedProcess(["git"], 0, stdout=valid_raw_diff, stderr=b""),
+            subprocess.CompletedProcess(["git"], 0, stdout=valid_unified_bad_utf8_tail, stderr=b""),
+        ]
+        with mock.patch("check_pkgbuild_sha_only.subprocess.run", side_effect=responses) as mock_run:
+            with mock.patch(
+                "check_pkgbuild_sha_only.is_pkgbuild_sha_only_diff",
+                wraps=is_pkgbuild_sha_only_diff,
+            ) as spy_diff:
+                self.assertFalse(detect_pkgbuild_sha_only("pull_request", REPO_ROOT))
+        self.assertEqual(mock_run.call_count, 5)
+        spy_diff.assert_not_called()
 
     def test_temp_repo_merge_commit_sha_only_vs_other_edit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

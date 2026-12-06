@@ -28,6 +28,7 @@ const RESERVED_REGISTRY_DOMAINS: [&str; 3] = [
     BUNDLE_SIGNING_DOMAIN,
     UPGRADE_SIGNING_DOMAIN,
 ];
+const RESERVED_REGISTRY_DOMAIN_PREFIX: &[u8] = b"UCC-E6-";
 
 fn reject_reserved_registry_domain(payload: &[u8]) -> Result<(), String> {
     for domain in RESERVED_REGISTRY_DOMAINS {
@@ -38,6 +39,20 @@ fn reject_reserved_registry_domain(payload: &[u8]) -> Result<(), String> {
             return Err(format!(
                 "refusing to sign payload with reserved registry domain `{domain}`"
             ));
+        }
+    }
+    if payload.len() >= 8 + RESERVED_REGISTRY_DOMAIN_PREFIX.len() {
+        let domain_len = u64::from_be_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+            payload[7],
+        ]);
+        if domain_len >= RESERVED_REGISTRY_DOMAIN_PREFIX.len() as u64
+            && payload[8..].starts_with(RESERVED_REGISTRY_DOMAIN_PREFIX)
+        {
+            return Err(
+                "refusing to sign payload with reserved registry domain prefix `UCC-E6-`"
+                    .to_string(),
+            );
         }
     }
     Ok(())
@@ -164,12 +179,12 @@ fn run_with_io<R: Read, W: Write>(
         }
         "sign-hybrid" => {
             let flags = parse_flags(&args[2..], &["--ed25519-seed-file", "--mldsa87-seed-file"])?;
+            let payload = read_all(input)?;
+            reject_reserved_registry_domain(&payload)?;
             let ed_seed =
                 read_seed_secret(&flags, "--ed25519-seed-file", "UCC_E6_ED25519_SEED_HEX")?;
             let ml_seed =
                 read_seed_secret(&flags, "--mldsa87-seed-file", "UCC_E6_MLDSA87_SEED_HEX")?;
-            let payload = read_all(input)?;
-            reject_reserved_registry_domain(&payload)?;
             let signer = MaintainerSigner::from_seed_refs("cli-signer", &ed_seed, &ml_seed)
                 .map_err(|e| e.to_string())?;
             let sig = signer
@@ -732,5 +747,51 @@ mod tests {
             &mut Vec::new(),
         )
         .expect("verify-hybrid must accept UCC-RELEASE-EVIDENCE-V3 signature");
+    }
+
+    #[test]
+    fn sign_hybrid_validates_payload_before_loading_seeds_and_rejects_ucc_e6_prefix() {
+        // Non-existent seed paths verify that stdin reading & domain validation run BEFORE
+        // touching secret seed files/env.
+        let sign_args = strings(&[
+            "ucc-e6-verify",
+            "sign-hybrid",
+            "--ed25519-seed-file",
+            "/nonexistent/ucc_e6_test_ed25519.seed",
+            "--mldsa87-seed-file",
+            "/nonexistent/ucc_e6_test_mldsa87.seed",
+        ]);
+
+        for domain in ["UCC-E6-", "UCC-E6-FUTURE-V4"] {
+            let mut lp_payload = Vec::with_capacity(8 + domain.len() + 8);
+            lp_payload.extend_from_slice(&(domain.len() as u64).to_be_bytes());
+            lp_payload.extend_from_slice(domain.as_bytes());
+            lp_payload.extend_from_slice(b"body");
+
+            let err = run_with_io(&sign_args, &mut Cursor::new(lp_payload), &mut Vec::new())
+                .expect_err("UCC-E6-* length-prefixed domain must be rejected before seed load");
+            assert!(
+                err.contains("reserved registry domain prefix `UCC-E6-`"),
+                "expected reserved prefix error before seed I/O for {domain}, got: {err}"
+            );
+        }
+
+        // Oversized stdin payload also fails before loading seeds.
+        let oversized = vec![0x42u8; MAX_PAYLOAD_BYTES + 1];
+        let err_oversized = run_with_io(&sign_args, &mut Cursor::new(oversized), &mut Vec::new())
+            .expect_err("oversized payload must be rejected before seed load");
+        assert!(
+            err_oversized.contains("exceeds maximum allowed size"),
+            "expected oversized payload error before seed I/O, got: {err_oversized}"
+        );
+
+        // Length-prefixed UCC-RELEASE-EVIDENCE-V3 remains allowed by reject_reserved_registry_domain.
+        let release_domain = "UCC-RELEASE-EVIDENCE-V3";
+        let mut release_payload = Vec::with_capacity(8 + release_domain.len() + 8);
+        release_payload.extend_from_slice(&(release_domain.len() as u64).to_be_bytes());
+        release_payload.extend_from_slice(release_domain.as_bytes());
+        release_payload.extend_from_slice(b"body");
+        reject_reserved_registry_domain(&release_payload)
+            .expect("UCC-RELEASE-EVIDENCE-V3 must remain allowed");
     }
 }
