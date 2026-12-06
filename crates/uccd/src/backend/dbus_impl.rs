@@ -2475,9 +2475,13 @@ impl UccdBackend for LiveUccdBackend {
         // R10 P1-1 / R3-6 P1-1: Re-check this caller's per-sender disconnect sequence BEFORE
         // no-hw lease reconciliation so an already-disconnected caller's SessionBound lease is
         // revoked first and cannot spuriously apply hardware or clobber a legacy temp profile.
+        let outcome_committed = matches!(
+            dto.outcome,
+            ActionOutcome::Applied { .. } | ActionOutcome::PartiallyApplied { .. }
+        );
         let mut revoked_disconnected_caller = false;
         if let Some(before_seq) = sender_disconnect_seq_before {
-            if matches!(dto.outcome, ActionOutcome::Applied { .. })
+            if outcome_committed
                 && self
                     .lock_mutex(&self.disconnected_senders)
                     .0
@@ -2494,10 +2498,7 @@ impl UccdBackend for LiveUccdBackend {
 
         // #61: If SetTempProfile applied hardware but lease acquisition was subsequently rejected,
         // immediately restore the base profile so rejected leases leave no stale hardware effect.
-        if is_temp_lease_cmd
-            && applied_temp_hw
-            && !matches!(dto.outcome, ActionOutcome::Applied { .. })
-        {
+        if is_temp_lease_cmd && applied_temp_hw && !outcome_committed {
             self.reconcile_expired_temp_profile_leases();
         }
         // Reconcile hardware immediately when AcquireLease(TempProfile) or a no-hw SetTempProfile
@@ -2505,7 +2506,7 @@ impl UccdBackend for LiveUccdBackend {
         if !revoked_disconnected_caller
             && is_temp_lease_cmd
             && !applied_temp_hw
-            && matches!(dto.outcome, ActionOutcome::Applied { .. })
+            && outcome_committed
         {
             if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
                 let resolved_lease_id = self.resolve_temp_profile_alias(&lease_target);
@@ -2522,7 +2523,7 @@ impl UccdBackend for LiveUccdBackend {
 
         // #55: After ClearTempProfile or ReleaseLease, recompute the effective temporary-profile
         // lease and restore the next eligible lease or base profile into StateStore + hardware.
-        if is_clear_or_release && matches!(dto.outcome, ActionOutcome::Applied { .. }) {
+        if is_clear_or_release && outcome_committed {
             self.reconcile_expired_temp_profile_leases();
         }
 
@@ -2647,6 +2648,7 @@ impl LiveUccdBackend {
                     if self.write_aborted_by_shutdown()
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || !still_allowed
+                        || self.facade.is_profile_journal_blocked()
                     {
                         return false;
                     }

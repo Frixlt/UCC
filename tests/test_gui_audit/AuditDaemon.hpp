@@ -142,9 +142,9 @@ public:
     else if (method=="TestDeviceSupported") { deviceSupported=msg.arguments().value(0).toBool();result=true; }
     else if (method=="TestFailReads") { failReads=msg.arguments().value(0).toBool();result=true; }
     else if ((method=="ApplyProfile" || method=="SetActiveProfile") && applyDelayMs>0) {
-      const int delay=applyDelayMs;const bool fail=failControl;const QString arg=msg.arguments().value(0).toString();
-      QTimer::singleShot(delay,this,[this,msg,bus,fail,method,arg] {
-        if(fail) {bus.send(msg.createReply(false));return;}
+      const int delay=applyDelayMs;const bool fail=failControl;const quint64 gen=resetGen;const QString arg=msg.arguments().value(0).toString();
+      QTimer::singleShot(delay,this,[this,msg,bus,fail,gen,method,arg] {
+        if(fail || gen!=resetGen) {bus.send(msg.createReply(false));return;}
         writes.append(method);if(method=="ApplyProfile") lastAppliedProfile=arg;bus.send(msg.createReply(true));
       });
       return true;

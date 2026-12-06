@@ -1355,11 +1355,12 @@ impl LiveUccdBackend {
                 self.sync_fan_state_from_ec();
             }
             "sync_fn_lock_from_ec" => {
-                if !self.is_vendor_unsupported() {
+                if !self.is_vendor_unsupported() && self.facade.allows_mutation() {
                     let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
                     if self.write_aborted_by_shutdown()
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || self.is_ec_poisoned()
+                        || !self.facade.allows_mutation()
                     {
                         return;
                     }
@@ -1494,12 +1495,13 @@ impl LiveUccdBackend {
                 }
             }
             "toggle_custom_max" => {
-                if !ucc_config::is_read_only_preview()
-                    && !self.write_aborted_by_shutdown()
-                    && !self.is_vendor_unsupported()
-                    && self.facade.allows_mutation()
-                    && self.platform.is_available()
+                if ucc_config::is_read_only_preview()
+                    || self.write_aborted_by_shutdown()
+                    || !self.facade.allows_mutation()
                 {
+                    return;
+                }
+                if !self.is_vendor_unsupported() && self.platform.is_available() {
                     let boost_res = {
                         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
                         if self.write_aborted_by_shutdown()
@@ -1709,6 +1711,7 @@ impl LiveUccdBackend {
                     };
                     if !ucc_config::is_read_only_preview()
                         && !self.write_aborted_by_shutdown()
+                        && !self.is_vendor_unsupported()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.facade.allows_mutation()
                     {

@@ -810,7 +810,10 @@ impl LiveUccdBackend {
         if aborted() {
             return self.abort_reconcile();
         }
-        if self.apply_cpu_settings(&latest.profile).is_err() {
+        if self
+            .apply_cpu_settings_for_reconcile(&latest.profile, allow_during_shutdown_rollback)
+            .is_err()
+        {
             repair_ok = false;
         }
         if aborted() {
@@ -998,7 +1001,13 @@ impl LiveUccdBackend {
             }
         };
         if self
-            .apply_charging_settings_checked(&latest.profile, None, None, skip)
+            .apply_charging_settings_for_reconcile(
+                &latest.profile,
+                None,
+                None,
+                skip,
+                allow_during_shutdown_rollback,
+            )
             .is_err()
         {
             repair_ok = false;
@@ -1073,7 +1082,14 @@ impl LiveUccdBackend {
 
         // Reconcile Keyboard (no swallowed errors)
         if Self::profile_has_keyboard(&latest.profile) {
-            if self.apply_profile_keyboard(&latest.profile, None).is_err() {
+            if self
+                .apply_profile_keyboard_for_reconcile(
+                    &latest.profile,
+                    None,
+                    allow_during_shutdown_rollback,
+                )
+                .is_err()
+            {
                 warn!("reconcile: apply_profile_keyboard failed");
                 repair_ok = false;
             }
@@ -1102,7 +1118,11 @@ impl LiveUccdBackend {
             return self.abort_reconcile();
         }
 
-        if !self.apply_fan_and_device_state_locked(&latest.profile, true) {
+        if !self.apply_fan_and_device_state_locked_checked(
+            &latest.profile,
+            true,
+            allow_during_shutdown_rollback,
+        ) {
             repair_ok = false;
         }
         if aborted() {

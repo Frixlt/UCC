@@ -400,9 +400,20 @@ impl LiveUccdBackend {
     pub(super) fn apply_charging_settings_checked(
         &self,
         profile: &UccProfile,
+        start_epoch: Option<u64>,
+        tx_id: Option<u64>,
+        skip: ChargingSkipMask,
+    ) -> Result<ChargingRollback, Box<ChargingRollback>> {
+        self.apply_charging_settings_for_reconcile(profile, start_epoch, tx_id, skip, false)
+    }
+
+    pub(super) fn apply_charging_settings_for_reconcile(
+        &self,
+        profile: &UccProfile,
         _start_epoch: Option<u64>,
         tx_id: Option<u64>,
         skip: ChargingSkipMask,
+        allow_during_shutdown_rollback: bool,
     ) -> Result<ChargingRollback, Box<ChargingRollback>> {
         let tx_baseline_key = tx_id.map(|id| id | (1u64 << 63));
         let mut rb = ChargingRollback::default();
@@ -618,7 +629,11 @@ impl LiveUccdBackend {
                                 self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                             }
                             rb.wrote_end = true;
-                            if !self.write_charging_u8_checked(&end_path, e, false) {
+                            if !self.write_charging_u8_checked(
+                                &end_path,
+                                e,
+                                allow_during_shutdown_rollback,
+                            ) {
                                 return Err(());
                             }
                         }
@@ -648,7 +663,11 @@ impl LiveUccdBackend {
                                 self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                             }
                             rb.wrote_start = true;
-                            if !self.write_charging_u8_checked(&start_path, s, false) {
+                            if !self.write_charging_u8_checked(
+                                &start_path,
+                                s,
+                                allow_during_shutdown_rollback,
+                            ) {
                                 return Err(());
                             }
                         }
@@ -681,7 +700,11 @@ impl LiveUccdBackend {
                             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                         }
                         rb.wrote_type = true;
-                        if !self.write_charging_token_checked(&ct_path, &ct, false) {
+                        if !self.write_charging_token_checked(
+                            &ct_path,
+                            &ct,
+                            allow_during_shutdown_rollback,
+                        ) {
                             return Err(Box::new(rb));
                         }
                     }
@@ -727,7 +750,11 @@ impl LiveUccdBackend {
                             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                         }
                         rb.wrote_profile = true;
-                        if !self.write_charging_token_checked(&cur_path, desc, false) {
+                        if !self.write_charging_token_checked(
+                            &cur_path,
+                            desc,
+                            allow_during_shutdown_rollback,
+                        ) {
                             return Err(Box::new(rb));
                         }
                     }
@@ -755,8 +782,11 @@ impl LiveUccdBackend {
                             return Err(Box::new(rb));
                         }
                         if has_inflight_prof || live_prof.as_deref() != Some(desc) {
-                            if self.write_aborted_by_shutdown()
-                                || self.cooler_suspending.load(Ordering::SeqCst)
+                            if (if allow_during_shutdown_rollback {
+                                self.shutdown_wait_expired.load(Ordering::SeqCst)
+                            } else {
+                                self.write_aborted_by_shutdown()
+                            }) || self.cooler_suspending.load(Ordering::SeqCst)
                                 || self.is_ec_poisoned()
                             {
                                 return Err(Box::new(rb));
@@ -829,7 +859,11 @@ impl LiveUccdBackend {
                             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                         }
                         rb.wrote_priority = true;
-                        if !self.write_charging_token_checked(&cur_path, desc, false) {
+                        if !self.write_charging_token_checked(
+                            &cur_path,
+                            desc,
+                            allow_during_shutdown_rollback,
+                        ) {
                             return Err(Box::new(rb));
                         }
                     }

@@ -537,6 +537,15 @@ impl LiveUccdBackend {
         profile: &UccProfile,
         in_flight_tx_id: Option<u64>,
     ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), Option<KeyboardRollbackSnapshot>> {
+        self.apply_profile_keyboard_for_reconcile(profile, in_flight_tx_id, false)
+    }
+
+    pub(super) fn apply_profile_keyboard_for_reconcile(
+        &self,
+        profile: &UccProfile,
+        in_flight_tx_id: Option<u64>,
+        allow_during_shutdown_rollback: bool,
+    ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), Option<KeyboardRollbackSnapshot>> {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return Ok((false, None));
         }
@@ -566,11 +575,20 @@ impl LiveUccdBackend {
         let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy_for(profile);
         let (captured_snap, blanked_under_lid, hw_res) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if self.write_aborted_by_shutdown()
+            let shutdown_aborted = if allow_during_shutdown_rollback {
+                self.shutdown_wait_expired.load(Ordering::SeqCst)
+            } else {
+                self.write_aborted_by_shutdown()
+            };
+            if shutdown_aborted
                 || self.is_ec_poisoned()
                 || self.cooler_suspending.load(Ordering::SeqCst)
             {
-                return Ok((false, None));
+                return if allow_during_shutdown_rollback {
+                    Err(None)
+                } else {
+                    Ok((false, None))
+                };
             }
             if !ctrl.is_available() {
                 let _ = ctrl.init();
@@ -618,7 +636,12 @@ impl LiveUccdBackend {
         }
         if !blanked_under_lid {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if !self.write_aborted_by_shutdown()
+            let shutdown_aborted = if allow_during_shutdown_rollback {
+                self.shutdown_wait_expired.load(Ordering::SeqCst)
+            } else {
+                self.write_aborted_by_shutdown()
+            };
+            if !shutdown_aborted
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
             {
@@ -729,6 +752,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
+            || !self.facade.allows_mutation()
         {
             self.lid_closed.store(closed, Ordering::SeqCst);
             return false;
@@ -761,7 +785,7 @@ impl LiveUccdBackend {
                     self.set_lightbar_animating(lb.is_animating());
                 }
             }
-            self.restore_lid_lighting();
+            self.restore_lid_lighting_inner(true);
             return true;
         }
 
@@ -788,6 +812,7 @@ impl LiveUccdBackend {
             if !self.write_aborted_by_shutdown()
                 && !self.is_ec_poisoned()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.facade.allows_mutation()
                 && self.is_lid_closed()
             {
                 if !ctrl.is_available() {
@@ -827,6 +852,7 @@ impl LiveUccdBackend {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.facade.allows_mutation()
                 && self.is_lid_closed()
             {
                 let current_rgb = cooler.desired_rgb_target();
@@ -913,10 +939,15 @@ impl LiveUccdBackend {
 
     /// Restores keyboard backlight and water cooler LED previously blanked by lid close (`M8.10`).
     pub fn restore_lid_lighting(&self) {
+        self.restore_lid_lighting_inner(false);
+    }
+
+    fn restore_lid_lighting_inner(&self, require_allows_mutation: bool) {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
+            || (require_allows_mutation && !self.facade.allows_mutation())
         {
             return;
         }
@@ -925,6 +956,7 @@ impl LiveUccdBackend {
             if !self.write_aborted_by_shutdown()
                 && !self.is_ec_poisoned()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
+                && (!require_allows_mutation || self.facade.allows_mutation())
             {
                 let _ = lb.set_lid_closed(self.is_lid_closed());
                 self.set_lightbar_animating(lb.is_animating());
@@ -935,6 +967,7 @@ impl LiveUccdBackend {
             if !self.write_aborted_by_shutdown()
                 && !self.is_ec_poisoned()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
+                && (!require_allows_mutation || self.facade.allows_mutation())
                 && !self.is_lid_closed()
             {
                 let saved_kbd = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
@@ -965,6 +998,7 @@ impl LiveUccdBackend {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
+                && (!require_allows_mutation || self.facade.allows_mutation())
                 && !self.is_lid_closed()
             {
                 let saved_wc = self.lock_mutex(&self.lid_saved_wc_rgb).take();
@@ -1476,11 +1510,21 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || self.is_vendor_unsupported()
-            || !self.facade.allows_mutation()
             || ucc_config::is_read_only_preview()
         {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             *started_at = None;
+            return;
+        }
+        if !self.facade.allows_mutation() {
+            // During LifecycleState::Resuming, keep `lightbar_animating` intact so the
+            // lightbar worker resumes ticking once `mark_running()` completes.
+            if self.facade.state_store().snapshot().observed.lifecycle
+                != ucc_contracts::LifecycleState::Resuming
+            {
+                self.lightbar_animating.store(false, Ordering::SeqCst);
+                *started_at = None;
+            }
             return;
         }
         if lb.is_animating() {

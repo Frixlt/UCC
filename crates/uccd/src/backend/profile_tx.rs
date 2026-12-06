@@ -71,15 +71,34 @@ impl LiveUccdBackend {
         profile: &UccProfile,
         apply_display_webcam: bool,
     ) -> bool {
+        self.apply_fan_and_device_state_locked_checked(profile, apply_display_webcam, false)
+    }
+
+    pub(super) fn apply_fan_and_device_state_locked_checked(
+        &self,
+        profile: &UccProfile,
+        apply_display_webcam: bool,
+        allow_during_shutdown_rollback: bool,
+    ) -> bool {
+        let shutdown_aborted = || {
+            if allow_during_shutdown_rollback {
+                self.shutdown_wait_expired.load(Ordering::SeqCst)
+            } else {
+                self.write_aborted_by_shutdown()
+            }
+        };
         let mut device_ok = true;
         if apply_display_webcam {
             if profile.display.use_brightness
                 && self.discover_backlight_device().is_some()
-                && !self.set_display_brightness_internal(profile.display.brightness)
+                && !self.set_display_brightness_internal_checked(
+                    profile.display.brightness,
+                    allow_during_shutdown_rollback,
+                )
             {
                 device_ok = false;
             }
-            if self.write_aborted_by_shutdown() {
+            if shutdown_aborted() {
                 return false;
             }
             if profile.webcam.use_status
@@ -90,7 +109,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.write_aborted_by_shutdown() {
+        if shutdown_aborted() {
             return false;
         }
 
@@ -103,7 +122,7 @@ impl LiveUccdBackend {
             let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
             let mut temp_saved = self.lock_mutex(&self.temporary_saved_fan_profile_id);
             let mut fc = self.lock_mutex(&self.fan_controller);
-            if self.write_aborted_by_shutdown() {
+            if shutdown_aborted() {
                 return false;
             }
             self.fan_control_enabled
@@ -127,7 +146,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.write_aborted_by_shutdown() {
+        if shutdown_aborted() {
             return false;
         }
 
@@ -140,7 +159,7 @@ impl LiveUccdBackend {
         }
         {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
-            if self.write_aborted_by_shutdown() {
+            if shutdown_aborted() {
                 return false;
             }
             cooler.apply_manual_profile_targets(
@@ -187,7 +206,7 @@ impl LiveUccdBackend {
 
     fn reconcile_latest_recording(&self, undo: TxUndo, rollback_failed: &mut bool) -> ApplyOutcome {
         let outcome = self.reconcile_to_latest_committed(undo);
-        if matches!(outcome, ApplyOutcome::Failed) && !self.write_aborted_by_shutdown() {
+        if matches!(outcome, ApplyOutcome::Failed) {
             *rollback_failed = true;
         }
         outcome
@@ -200,7 +219,7 @@ impl LiveUccdBackend {
         rollback_failed: &mut bool,
     ) -> ApplyOutcome {
         let outcome = self.reconcile_to_latest_committed_locked(undo, guard);
-        if matches!(outcome, ApplyOutcome::Failed) && !self.write_aborted_by_shutdown() {
+        if matches!(outcome, ApplyOutcome::Failed) {
             *rollback_failed = true;
         }
         outcome
@@ -2588,6 +2607,11 @@ impl LiveUccdBackend {
                             );
                             break;
                         }
+                        if matches!(temp_op, TempProfileOp::Keep)
+                            && self.read_rw(&self.temp_profile_name).is_some()
+                        {
+                            break;
+                        }
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                         self.set_mode_reapply_pending(true);
                     }
@@ -2888,14 +2912,16 @@ impl LiveUccdBackend {
             }
 
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.shutting_down.load(Ordering::SeqCst) || self.facade.is_profile_journal_blocked()
+            if self.write_aborted_by_shutdown()
+                || !self.facade.allows_mutation()
+                || self.facade.is_profile_journal_blocked()
             {
                 return false;
             }
             if self.read_rw(&self.active_profile).id == prof.id {
                 continue;
             }
-            return self
+            let persisted = self
                 .update_settings(|s| {
                     if require_existing && !s.profiles.contains_key(&prof.id) {
                         return None;
@@ -2914,6 +2940,7 @@ impl LiveUccdBackend {
                     Some(())
                 })
                 .is_some();
+            return persisted && !self.facade.is_profile_journal_blocked();
         }
         false
     }
@@ -3094,7 +3121,9 @@ impl LiveUccdBackend {
             }
 
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.shutting_down.load(Ordering::SeqCst) || self.facade.is_profile_journal_blocked()
+            if self.write_aborted_by_shutdown()
+                || !self.facade.allows_mutation()
+                || self.facade.is_profile_journal_blocked()
             {
                 return false;
             }
@@ -3110,6 +3139,9 @@ impl LiveUccdBackend {
                 }
                 Some(removed.name)
             });
+            if self.facade.is_profile_journal_blocked() {
+                return false;
+            }
             if let Some(removed_name) = removed_name {
                 {
                     let mut temp = self.write_rw(&self.temp_profile_name);

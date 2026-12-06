@@ -183,7 +183,7 @@ class UccIndicator extends PanelMenu.Button {
             if (open && !this._destroyed && this.visible) {
                 if (this._state.connected) {
                     this._startTimers();
-                    if (!this._profilesLoaded) this._loadProfiles();
+                    this._loadProfiles();
                     if (!this._activeTab || this._activeTab === 'dashboard') this._pollMetrics();
                     this._pollSlowState();
                 }
@@ -326,6 +326,9 @@ class UccIndicator extends PanelMenu.Button {
             }
         } else {
             this._stopFastTimer();
+        }
+        if (id === 'profile' && this.menu?.isOpen && this._state.connected) {
+            this._loadProfiles();
         }
         if ((id === 'hardware' || id === 'profile' || id === 'watercooler') &&
             this.menu?.isOpen && this._state.connected) {
@@ -1004,7 +1007,7 @@ class UccIndicator extends PanelMenu.Button {
             this._client.getSystemInfoJSON()
         ]), ([supported, wc, sysInfoRaw]) => {
             if (supported === null) return;
-            this._capabilitiesLoaded = true;
+            this._capabilitiesLoaded = !supported || (wc !== null && sysInfoRaw !== null);
             if (!supported) {
                 console.log('[UCC] Device not supported — hiding indicator');
                 this._stopTimers();
@@ -1407,37 +1410,48 @@ class UccIndicator extends PanelMenu.Button {
             if (webcam !== null &&
                 startWebcamSeq === (this._webcamReqSeq ?? 0) &&
                 !(this._inFlightWrites?.get('webcam') > 0) &&
-                webcam !== s.webcamEnabled) {
+                (webcam !== s.webcamEnabled ||
+                 (this._webcamSwitch && this._webcamSwitch.checked !== webcam))) {
                 s.webcamEnabled = webcam;
-                this._webcamSwitch.checked = webcam;
-                this._webcamSwitch.label = webcam ? 'ON' : 'OFF';
+                if (this._webcamSwitch) {
+                    this._webcamSwitch.checked = webcam;
+                    this._webcamSwitch.label = webcam ? 'ON' : 'OFF';
+                }
             }
 
             if (fn !== null &&
                 startFnLockSeq === (this._fnLockReqSeq ?? 0) &&
                 !(this._inFlightWrites?.get('fnLock') > 0) &&
-                fn !== s.fnLock) {
+                (fn !== s.fnLock ||
+                 (this._fnLockSwitch && this._fnLockSwitch.checked !== fn))) {
                 s.fnLock = fn;
-                this._fnLockSwitch.checked = fn;
-                this._fnLockSwitch.label = fn ? 'ON' : 'OFF';
+                if (this._fnLockSwitch) {
+                    this._fnLockSwitch.checked = fn;
+                    this._fnLockSwitch.label = fn ? 'ON' : 'OFF';
+                }
             }
 
             if (br !== null &&
                 startBrightnessSeq === (this._brightnessReqSeq ?? 0) &&
                 !(this._inFlightWrites?.get('brightness') > 0)) {
                 if (br >= 0) {
-                    if (!this._brightnessSlider.reactive) this._brightnessSlider.reactive = true;
-                    if (this._brightnessSlider.opacity !== 255) this._brightnessSlider.opacity = 255;
-                    if (br !== s.displayBrightness) {
+                    if (this._brightnessSlider) {
+                        if (!this._brightnessSlider.reactive) this._brightnessSlider.reactive = true;
+                        if (this._brightnessSlider.opacity !== 255) this._brightnessSlider.opacity = 255;
+                    }
+                    const sliderVal = this._brightnessSlider ? Math.round(this._brightnessSlider.value * 100) : br;
+                    if (br !== s.displayBrightness || sliderVal !== br) {
                         s.displayBrightness = br;
                         this._lastBrightnessSent = br;
-                        this._brightnessSlider.value = br / 100;
+                        if (this._brightnessSlider) this._brightnessSlider.value = br / 100;
                         setLabelText(this._brightnessValueLabel, `${br}%`);
                     }
                 } else {
                     s.displayBrightness = -1;
-                    if (this._brightnessSlider.reactive) this._brightnessSlider.reactive = false;
-                    if (this._brightnessSlider.opacity !== 128) this._brightnessSlider.opacity = 128;
+                    if (this._brightnessSlider) {
+                        if (this._brightnessSlider.reactive) this._brightnessSlider.reactive = false;
+                        if (this._brightnessSlider.opacity !== 128) this._brightnessSlider.opacity = 128;
+                    }
                     setLabelText(this._brightnessValueLabel, '—');
                 }
             }
@@ -1447,16 +1461,20 @@ class UccIndicator extends PanelMenu.Button {
                 if (wcEn !== null &&
                     startWcEnableSeq === (this._wcEnableReqSeq ?? 0) &&
                     !(this._inFlightWrites?.get('wcEnable') > 0) &&
-                    wcEn !== s.wcEnabled) {
+                    (wcEn !== s.wcEnabled ||
+                     (this._wcEnableSwitch && this._wcEnableSwitch.checked !== wcEn))) {
                     s.wcEnabled = wcEn;
-                    this._wcEnableSwitch.checked = wcEn;
-                    this._wcEnableSwitch.label = wcEn ? 'ON' : 'OFF';
+                    if (this._wcEnableSwitch) {
+                        this._wcEnableSwitch.checked = wcEn;
+                        this._wcEnableSwitch.label = wcEn ? 'ON' : 'OFF';
+                    }
                 }
                 if (wcFan !== null && wcFan >= 0 &&
                     startWcFanSeq === (this._wcFanReqSeq ?? 0) &&
                     !(this._inFlightWrites?.get('wcFan') > 0)) {
                     const clamped = Math.max(0, Math.min(100, Math.round(wcFan)));
-                    if (clamped !== s.wcFanPercent) {
+                    const sliderVal = this._wcFanSlider ? Math.round(this._wcFanSlider.value * 100) : clamped;
+                    if (clamped !== s.wcFanPercent || sliderVal !== clamped) {
                         s.wcFanPercent = clamped;
                         this._lastWcFanSent = clamped;
                         if (this._wcFanSlider) this._wcFanSlider.value = clamped / 100;
@@ -1465,8 +1483,7 @@ class UccIndicator extends PanelMenu.Button {
                 }
                 if (wcPump !== null && wcPump >= 0 && wcPump < PUMP_LABELS.length &&
                     startWcPumpSeq === (this._wcPumpReqSeq ?? 0) &&
-                    !(this._inFlightWrites?.get('wcPump') > 0) &&
-                    wcPump !== s.wcPumpVoltageCode) {
+                    !(this._inFlightWrites?.get('wcPump') > 0)) {
                     s.wcPumpVoltageCode = wcPump;
                     if (this._pumpVoltageButtons) this._updatePumpVoltageUI();
                 }
@@ -1543,6 +1560,37 @@ class UccIndicator extends PanelMenu.Button {
             powerState: '',
         });
         if (this._powerLabel) this._powerLabel.text = '';
+        this._updatingControls = true;
+        try {
+            const s = this._state;
+            if (this._webcamSwitch) {
+                this._webcamSwitch.checked = Boolean(s.webcamEnabled);
+                this._webcamSwitch.label = s.webcamEnabled ? 'ON' : 'OFF';
+            }
+            if (this._fnLockSwitch) {
+                this._fnLockSwitch.checked = Boolean(s.fnLock);
+                this._fnLockSwitch.label = s.fnLock ? 'ON' : 'OFF';
+            }
+            if (this._brightnessSlider && s.displayBrightness >= 0) {
+                this._brightnessSlider.value = s.displayBrightness / 100;
+                setLabelText(this._brightnessValueLabel, `${s.displayBrightness}%`);
+            }
+            if (this._wcEnableSwitch) {
+                this._wcEnableSwitch.checked = Boolean(s.wcEnabled);
+                this._wcEnableSwitch.label = s.wcEnabled ? 'ON' : 'OFF';
+            }
+            if (this._wcLedSwitch) {
+                this._wcLedSwitch.checked = Boolean(s.wcLedEnabled);
+                this._wcLedSwitch.label = s.wcLedEnabled ? 'ON' : 'OFF';
+            }
+            if (this._wcFanSlider && typeof s.wcFanPercent === 'number') {
+                this._wcFanSlider.value = s.wcFanPercent / 100;
+                setLabelText(this._wcFanValueLabel, `${s.wcFanPercent}%`);
+            }
+            if (this._pumpVoltageButtons) this._updatePumpVoltageUI();
+        } finally {
+            this._updatingControls = false;
+        }
         this._updateDashboard();
         this._updateWaterCoolerControlsEnabled();
     }
