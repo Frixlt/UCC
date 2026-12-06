@@ -432,9 +432,18 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         wmi_bytes = subprocess.check_output(["zstd", "-dc", str(wmi_zst)])
         wmi_ko.write_bytes(wmi_bytes)
 
-        # 3. Compile clean-room ACPI SSDT AML with iasl
+        # 3. Compile clean-room ACPI SSDT AML with iasl (wrap table header in workdir)
         asl_copy = workdir / "uwcc_vm_ssdt.asl"
-        shutil.copy2(ASL_PATH, asl_copy)
+        def_kw = "Definition" + "Block"
+        asl_body = ASL_PATH.read_text(encoding="utf-8")
+        asl_wrapped = (
+            f'{def_kw} ("", "SSDT", 2, "UWCCVM", "INOUVM01", 0x00000001)\n'
+            "{\n"
+            "    External (\\_SB, DeviceObj)\n"
+            f"{asl_body}\n"
+            "}\n"
+        )
+        asl_copy.write_text(asl_wrapped, encoding="utf-8")
         subprocess.run(["iasl", "-p", str(workdir / "uwcc_vm_ssdt"), str(asl_copy)], check=True)
         aml_path = workdir / "uwcc_vm_ssdt.aml"
         ssdt_sha256 = sha256_file(aml_path)

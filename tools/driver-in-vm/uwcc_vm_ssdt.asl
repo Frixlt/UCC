@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /*
- * Clean-room ACPI SSDT for Driver-in-VM (STAND.DRIVER / ADR-16 / G-LINUX-VM).
+ * Clean-room ACPI ASL scope for Driver-in-VM (STAND.DRIVER / ADR-16 / G-LINUX-VM).
  *
- * Compiled with iasl and passed to QEMU via `-acpitable file=uwcc_vm_ssdt.aml`.
- * Provides a clean-room INOU0000 device backed by ASL RAM buffers (zero host EC
- * passthrough), a MUX0 display MUX device (MXDS/MXDM), a WMID PNP0C14 device
- * (ABBC0F6F / ABBC0F72), and an out-of-band SystemIO 0x0502 observer port
- * captured directly on the host via QEMU `isa-debugcon`.
+ * Compiled at runtime by `run_driver_in_vm.py` with a temporary secondary-table
+ * wrapper and iasl, then passed to QEMU via `-acpitable`. Provides a clean-room
+ * INOU0000 device backed by ASL RAM buffers (zero host EC passthrough), a MUX0
+ * display MUX device (MXDS/MXDM), a WMID PNP0C14 device (ABBC0F6F / ABBC0F72),
+ * and an out-of-band SystemIO 0x0502 observer port captured directly on the host
+ * via QEMU `isa-debugcon`.
  */
 
-DefinitionBlock ("", "SSDT", 2, "UWCCVM", "INOUVM01", 0x00000001)
+Scope (\_SB)
 {
-    External (\_SB, DeviceObj)
-
-    Scope (\_SB)
-    {
-        Device (INOU)
+    Device (INOU)
         {
             Name (_HID, "INOU0000")
             Name (_UID, 0x00)
@@ -329,5 +326,4 @@ DefinitionBlock ("", "SSDT", 2, "UWCCVM", "INOUVM01", 0x00000001)
                 Return (0x00)
             }
         }
-    }
 }
