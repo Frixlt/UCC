@@ -1061,8 +1061,18 @@ fn handle_http_connection_with_timeout(
     }
 }
 
-fn write_all_with_deadline(
-    mut stream: &TcpStream,
+trait DeadlineWriter: Write {
+    fn set_deadline_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
+}
+
+impl DeadlineWriter for &TcpStream {
+    fn set_deadline_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.set_write_timeout(timeout)
+    }
+}
+
+fn write_all_with_deadline<W: DeadlineWriter>(
+    stream: &mut W,
     mut buf: &[u8],
     deadline: Instant,
 ) -> io::Result<()> {
@@ -1076,7 +1086,7 @@ fn write_all_with_deadline(
                 "overall response write deadline exceeded",
             ));
         };
-        let _ = stream.set_write_timeout(Some(rem));
+        let _ = stream.set_deadline_write_timeout(Some(rem));
         match stream.write(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -1092,8 +1102,8 @@ fn write_all_with_deadline(
     Ok(())
 }
 
-fn write_vectored_all_with_deadline(
-    mut stream: &TcpStream,
+fn write_vectored_all_with_deadline<W: DeadlineWriter>(
+    stream: &mut W,
     mut head: &[u8],
     mut body: &[u8],
     deadline: Instant,
@@ -1108,7 +1118,7 @@ fn write_vectored_all_with_deadline(
                 "overall response write deadline exceeded",
             ));
         };
-        let _ = stream.set_write_timeout(Some(rem));
+        let _ = stream.set_deadline_write_timeout(Some(rem));
         let res = if !head.is_empty() && !body.is_empty() {
             let slices = [io::IoSlice::new(head), io::IoSlice::new(body)];
             stream.write_vectored(&slices)
@@ -1140,8 +1150,8 @@ fn write_vectored_all_with_deadline(
     Ok(())
 }
 
-fn write_http_response_with_deadline(
-    mut stream: &TcpStream,
+fn write_http_response_with_deadline<W: DeadlineWriter>(
+    mut stream: W,
     status: &str,
     content_type: &str,
     body: &[u8],
@@ -1157,11 +1167,11 @@ fn write_http_response_with_deadline(
     let head_len = cur.position() as usize;
     if head_len + body.len() <= head_buf.len() {
         head_buf[head_len..head_len + body.len()].copy_from_slice(body);
-        write_all_with_deadline(stream, &head_buf[..head_len + body.len()], deadline)?;
+        write_all_with_deadline(&mut stream, &head_buf[..head_len + body.len()], deadline)?;
     } else {
-        write_vectored_all_with_deadline(stream, &head_buf[..head_len], body, deadline)?;
+        write_vectored_all_with_deadline(&mut stream, &head_buf[..head_len], body, deadline)?;
     }
-    // All response bytes have already been written to the TcpStream.
+    // All response bytes have already been written to the stream.
     stream.flush()
 }
 
@@ -1447,44 +1457,115 @@ mod tests {
 
     #[test]
     fn write_http_response_enforces_cumulative_write_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_c = Arc::clone(&stop);
-        let client_handle = thread::spawn(move || {
-            let _client = TcpStream::connect(addr).unwrap();
-            let hold_until = Instant::now() + Duration::from_secs(2);
-            while !stop_c.load(Ordering::Relaxed) && Instant::now() < hold_until {
-                thread::sleep(Duration::from_millis(10));
+        // Deterministic stalled/slow-drip writer so cumulative deadline enforcement
+        // is verified identically on Linux, Windows MSVC, and macOS without relying
+        // on OS-dependent loopback socket buffer backpressure (Issue #84).
+        struct SlowDripWriter {
+            chunk_cap: usize,
+            per_write_delay: Duration,
+            timeouts_seen: Vec<Duration>,
+            bytes_written: usize,
+        }
+
+        impl Write for SlowDripWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let last_timeout = self.timeouts_seen.last().copied().unwrap_or(Duration::ZERO);
+                if last_timeout < self.per_write_delay {
+                    thread::sleep(last_timeout);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "simulated socket write timeout",
+                    ));
+                }
+                thread::sleep(self.per_write_delay);
+                let n = buf.len().min(self.chunk_cap);
+                self.bytes_written += n;
+                Ok(n)
             }
-        });
-        let (server_stream, _) = listener.accept().unwrap();
-        // Large payload exceeds loopback TCP send+recv buffers, forcing backpressure + write timeout.
-        let large_body = vec![b'x'; 16 * 1024 * 1024];
+
+            fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+                let total: usize = bufs.iter().map(|s| s.len()).sum();
+                let last_timeout = self.timeouts_seen.last().copied().unwrap_or(Duration::ZERO);
+                if last_timeout < self.per_write_delay {
+                    thread::sleep(last_timeout);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "simulated vectored write timeout",
+                    ));
+                }
+                thread::sleep(self.per_write_delay);
+                let n = total.min(self.chunk_cap);
+                self.bytes_written += n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl DeadlineWriter for &mut SlowDripWriter {
+            fn set_deadline_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+                if let Some(dur) = timeout {
+                    self.timeouts_seen.push(dur);
+                }
+                Ok(())
+            }
+        }
+
+        // 1) Large body exercises write_vectored_all_with_deadline with slow partial progress.
+        let mut writer = SlowDripWriter {
+            chunk_cap: 64,
+            per_write_delay: Duration::from_millis(25),
+            timeouts_seen: Vec::new(),
+            bytes_written: 0,
+        };
+        let large_body = vec![b'x'; 4096];
         let started = Instant::now();
         let deadline = started + Duration::from_millis(120);
         let err = write_http_response_with_deadline(
-            &server_stream,
+            &mut writer,
             "200 OK",
             "application/octet-stream",
             &large_body,
             deadline,
         )
-        .expect_err("stalled reader must trigger cumulative write deadline");
+        .expect_err("slow-drip vectored write must trigger cumulative write deadline");
         let elapsed = started.elapsed();
-        stop.store(true, Ordering::Relaxed);
-        client_handle.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(
-            matches!(
-                err.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ),
-            "expected TimedOut/WouldBlock, got {err:?}"
+            writer.timeouts_seen.len() >= 2,
+            "expected multiple partial writes before deadline, saw {:?}",
+            writer.timeouts_seen
+        );
+        assert!(
+            writer.timeouts_seen.last() < writer.timeouts_seen.first(),
+            "per-write timeout must shrink toward the cumulative deadline: {:?}",
+            writer.timeouts_seen
         );
         assert!(
             elapsed < Duration::from_millis(700),
             "write deadline took too long: {elapsed:?}"
         );
+
+        // 2) Small body exercises write_all_with_deadline with slow partial progress.
+        let mut small_writer = SlowDripWriter {
+            chunk_cap: 32,
+            per_write_delay: Duration::from_millis(25),
+            timeouts_seen: Vec::new(),
+            bytes_written: 0,
+        };
+        let small_started = Instant::now();
+        let small_err = write_http_response_with_deadline(
+            &mut small_writer,
+            "200 OK",
+            "text/plain",
+            b"ok",
+            small_started + Duration::from_millis(80),
+        )
+        .expect_err("slow-drip single-buffer write must trigger cumulative write deadline");
+        assert_eq!(small_err.kind(), io::ErrorKind::TimedOut);
+        assert!(small_writer.timeouts_seen.len() >= 2);
     }
 
     #[test]

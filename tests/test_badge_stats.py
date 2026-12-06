@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -338,85 +339,161 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
         )
         self.assertFalse(not_descendant_same_sha)
 
-        if (REPO_ROOT / ".git").exists():
-            head_sha = subprocess.check_output(
-                ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
-                text=True,
-            ).strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_repo = Path(tmp) / "repo"
+            tmp_repo.mkdir()
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith("GIT_")
+            }
+            clean_env.update(
+                {
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_TERMINAL_PROMPT": "0",
+                }
+            )
+            subprocess.run(
+                ["git", "-C", str(tmp_repo), "init", "-q"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                ["git", "-C", str(tmp_repo), "config", "user.name", "UCC Test"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(tmp_repo),
+                    "config",
+                    "user.email",
+                    "ucc-test@example.invalid",
+                ],
+                check=True,
+                env=clean_env,
+            )
+            (tmp_repo / "file.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(tmp_repo), "add", "file.txt"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(tmp_repo),
+                    "commit",
+                    "-q",
+                    "--no-gpg-sign",
+                    "-m",
+                    "parent",
+                ],
+                check=True,
+                env=clean_env,
+            )
             parent_sha = subprocess.check_output(
-                ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD~1"],
+                ["git", "-C", str(tmp_repo), "rev-parse", "HEAD"],
                 text=True,
+                env=clean_env,
             ).strip()
-            with tempfile.TemporaryDirectory() as tmp:
-                meta_path = Path(tmp) / "meta.json"
-                meta_path.write_text(
-                    json.dumps(
-                        {
-                            "commit_sha": head_sha[:10].upper(),
-                            "commit_timestamp": 1700000500,
-                            "run_number": 20,
-                        }
-                    )
-                    + "\n",
-                    encoding="utf-8",
+            (tmp_repo / "file.txt").write_text("v2\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(tmp_repo), "add", "file.txt"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(tmp_repo),
+                    "commit",
+                    "-q",
+                    "--no-gpg-sign",
+                    "-m",
+                    "head",
+                ],
+                check=True,
+                env=clean_env,
+            )
+            head_sha = subprocess.check_output(
+                ["git", "-C", str(tmp_repo), "rev-parse", "HEAD"],
+                text=True,
+                env=clean_env,
+            ).strip()
+
+            meta_path = Path(tmp) / "meta.json"
+            meta_path.write_text(
+                json.dumps(
+                    {
+                        "commit_sha": head_sha[:10].upper(),
+                        "commit_timestamp": 1700000500,
+                        "run_number": 20,
+                    }
                 )
-                # Same commit (short uppercase vs full lowercase), older run -> stale
-                self.assertEqual(
-                    badge_stats.main(
-                        [
-                            "check-freshness",
-                            "--existing-meta",
-                            str(meta_path),
-                            "--repo-root",
-                            str(REPO_ROOT),
-                            "--commit-sha",
-                            head_sha.lower(),
-                            "--commit-timestamp",
-                            "1700000500",
-                            "--run-number",
-                            "19",
-                        ]
-                    ),
-                    badge_stats.EXIT_STALE,
-                )
-                # Same commit (short uppercase vs full lowercase), newer run -> fresh
-                self.assertEqual(
-                    badge_stats.main(
-                        [
-                            "check-freshness",
-                            "--existing-meta",
-                            str(meta_path),
-                            "--repo-root",
-                            str(REPO_ROOT),
-                            "--commit-sha",
-                            head_sha.lower(),
-                            "--commit-timestamp",
-                            "1700000500",
-                            "--run-number",
-                            "21",
-                        ]
-                    ),
-                    0,
-                )
-                # Ancestor commit (parent) against HEAD -> stale even with newer timestamp
-                self.assertEqual(
-                    badge_stats.main(
-                        [
-                            "check-freshness",
-                            "--existing-meta",
-                            str(meta_path),
-                            "--repo-root",
-                            str(REPO_ROOT),
-                            "--commit-sha",
-                            parent_sha[:10].upper(),
-                            "--commit-timestamp",
-                            "1700000900",
-                            "--run-number",
-                            "99",
-                        ]
-                    ),
-                    badge_stats.EXIT_STALE,
-                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Same commit (short uppercase vs full lowercase), older run -> stale
+            self.assertEqual(
+                badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_path),
+                        "--repo-root",
+                        str(tmp_repo),
+                        "--commit-sha",
+                        head_sha.lower(),
+                        "--commit-timestamp",
+                        "1700000500",
+                        "--run-number",
+                        "19",
+                    ]
+                ),
+                badge_stats.EXIT_STALE,
+            )
+            # Same commit (short uppercase vs full lowercase), newer run -> fresh
+            self.assertEqual(
+                badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_path),
+                        "--repo-root",
+                        str(tmp_repo),
+                        "--commit-sha",
+                        head_sha.lower(),
+                        "--commit-timestamp",
+                        "1700000500",
+                        "--run-number",
+                        "21",
+                    ]
+                ),
+                0,
+            )
+            # Ancestor commit (parent) against HEAD -> stale even with newer timestamp
+            self.assertEqual(
+                badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_path),
+                        "--repo-root",
+                        str(tmp_repo),
+                        "--commit-sha",
+                        parent_sha[:10].upper(),
+                        "--commit-timestamp",
+                        "1700000900",
+                        "--run-number",
+                        "99",
+                    ]
+                ),
+                badge_stats.EXIT_STALE,
+            )
 
     def test_cli_end_to_end_generate_and_freshness(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
