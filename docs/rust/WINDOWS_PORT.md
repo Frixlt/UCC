@@ -155,13 +155,13 @@ Driverless WMI is the default Windows path; any feature requiring `SMRW`, `PWUP`
 
 ### Exact CI Coverage (`.github/workflows/windows-check.yml`) & Local Commands
 
-Workflow definition: [`.github/workflows/windows-check.yml`](../../.github/workflows/windows-check.yml) (pinned Rust toolchain `1.99.1`; triggers on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, on `pull_request`, and on `workflow_dispatch`).
+Workflow definition: [`.github/workflows/windows-check.yml`](../../.github/workflows/windows-check.yml) (pinned Rust toolchain `1.99.1`; triggers on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, `phase2/**`, `phase3/**`, on `pull_request`, and on `workflow_dispatch`).
 
 | CI Job | Runner | Trigger | Scope & Commands |
 |---|---|---|---|
 | `linux-contract-tests` | `ubuntu-24.04` | `workflow_dispatch` only | `--locked` contract tests for `ucc-dbus`, `ucc-hardware`, `ucc-lighting`, `ucc-config`, `uccd` |
-| `windows-gnu-cross-check` | `ubuntu-24.04` | `push`, `pull_request`, `workflow_dispatch` | `cargo check -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-gnu --locked` |
-| `windows-msvc-check` | `windows-2022` | `push`, `pull_request`, `workflow_dispatch` | `cargo clippy ... --all-targets -- -D warnings` and `cargo test ... --no-fail-fast` for `ucc-core`, `ucc-config`, `ucc-dbus` |
+| `windows-gnu-cross-check` | `ubuntu-24.04` | `push`, `pull_request`, `workflow_dispatch` | `cargo check` for `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, plus `tools/Cargo.toml` crates `ucc-e6-registry` and `ucc-stand-ui` (`x86_64-pc-windows-gnu`, `--locked`) |
+| `windows-msvc-check` | `windows-2022` | `push`, `pull_request`, `workflow_dispatch` | `cargo clippy ... --all-targets -- -D warnings`, `cargo test ... --no-fail-fast`, and binary smoke tests for `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, and `ucc-stand-ui` |
 
 1. **Linux contract tests for Windows protocol seams:**
    ```bash
@@ -175,13 +175,17 @@ Workflow definition: [`.github/workflows/windows-check.yml`](../../.github/workf
 2. **Linux-hosted Windows GNU cross-compilation check:**
    ```bash
    rustup target add x86_64-pc-windows-gnu
-   cargo check -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-gnu --locked
+   cargo check -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --target x86_64-pc-windows-gnu --locked
+   cargo check --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --target x86_64-pc-windows-gnu --locked
    ```
 
 3. **Native Windows MSVC clippy & tests:**
    ```powershell
-   cargo clippy -p ucc-core -p ucc-config -p ucc-dbus --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
-   cargo test -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-msvc --locked --no-fail-fast
+   cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
+   cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --target x86_64-pc-windows-msvc --locked --no-fail-fast
+   cargo test -p ucc-cli --lib --bins --test cli_tests --test cli_fan_payload_validation --test cli_v1_2_commands --target x86_64-pc-windows-msvc --locked --no-fail-fast
+   cargo clippy --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
+   cargo test --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --target x86_64-pc-windows-msvc --locked --no-fail-fast
    ```
 
-Note: `windows-gnu-cross-check` and `windows-msvc-check` are currently scoped to the Windows-clean crates (`ucc-core`, `ucc-config`, `ucc-dbus`) because `crates/ucc-hardware/src/lib.rs` still contains unconditional Unix modules (which also blocks Windows target compilation for `ucc-lighting` and `uccd`).
+Note: `windows-gnu-cross-check` and `windows-msvc-check` are currently scoped to the Windows-clean crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, `ucc-stand-ui`) because `crates/ucc-hardware/src/lib.rs` still contains unconditional Unix modules (which also blocks Windows target compilation for `ucc-lighting` and `uccd`).

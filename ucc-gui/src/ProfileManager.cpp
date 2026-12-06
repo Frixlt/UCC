@@ -300,6 +300,8 @@ void ProfileManager::refreshAsync( bool reloadSettings )
             if ( m_activeProfileId != mapped )
             {
               m_activeProfileId = mapped;
+              m_activeKeyboardProfileId.clear();
+              m_activeFanProfileId.clear();
               emitActiveChanged = true;
             }
           }
@@ -320,6 +322,8 @@ void ProfileManager::refreshAsync( bool reloadSettings )
               if ( !id.isEmpty() && m_activeProfileId != id )
               {
                 m_activeProfileId = id;
+                m_activeKeyboardProfileId.clear();
+                m_activeFanProfileId.clear();
                 emitActiveChanged = true;
               }
             }
