@@ -152,6 +152,38 @@ mod unix_io {
         }
     }
 
+    #[cfg(test)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum UnixIoFault {
+        None,
+        FileSyncEio,
+        RenameTargetEio,
+        DirSyncEio,
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static UNIX_IO_FAULT: std::cell::Cell<UnixIoFault> =
+            const { std::cell::Cell::new(UnixIoFault::None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_unix_io_fault(fault: UnixIoFault) {
+        UNIX_IO_FAULT.with(|c| c.set(fault));
+    }
+
+    #[cfg(test)]
+    fn take_unix_io_fault(expected: UnixIoFault) -> bool {
+        UNIX_IO_FAULT.with(|c| {
+            if c.get() == expected {
+                c.set(UnixIoFault::None);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
     pub(crate) fn map_errno(err: Errno, context: &str) -> ConfigError {
         match err {
             Errno::EACCES | Errno::EPERM | Errno::ELOOP | Errno::EROFS => {
@@ -451,6 +483,10 @@ mod unix_io {
             temp_file.write_all(content)?;
             fchmod(&temp_file, Mode::from_bits_truncate(mode))
                 .map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
+            #[cfg(test)]
+            if take_unix_io_fault(UnixIoFault::FileSyncEio) {
+                return Err(ConfigError::Io(std::io::Error::from(Errno::EIO)));
+            }
             fsync(&temp_file).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
         }
 
@@ -481,6 +517,15 @@ mod unix_io {
         dest_name: &OsStr,
         context_dir: &Path,
     ) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        {
+            let is_backup_dest = dest_name
+                .to_str()
+                .is_some_and(|s| s.ends_with(".bak") || s.ends_with(".backup"));
+            if !is_backup_dest && take_unix_io_fault(UnixIoFault::RenameTargetEio) {
+                return Err(ConfigError::Io(std::io::Error::from(Errno::EIO)));
+            }
+        }
         renameat(dir_fd, guard.name(), dir_fd, dest_name).map_err(|err| {
             map_errno(
                 err,
@@ -506,13 +551,44 @@ mod unix_io {
         rename_temp_in_dir(dir_fd, &mut guard, dest_name, context_dir)
     }
 
-    pub(crate) fn sync_dir_logged(dir: &Dir, parent: &Path) {
-        if let Err(err) = fsync(dir) {
+    pub(crate) fn sync_dir(dir: &Dir, parent: &Path) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        if take_unix_io_fault(UnixIoFault::DirSyncEio) {
+            let io_err = std::io::Error::from(Errno::EIO);
             tracing::warn!(
                 path = %parent.display(),
-                error = %std::io::Error::from(err),
+                error = %io_err,
                 "Failed to sync parent directory after atomic config write"
             );
+            return Err(ConfigError::DurabilityUncertain {
+                path: parent.to_path_buf(),
+                source: io_err,
+            });
+        }
+        loop {
+            match fsync(dir) {
+                Ok(()) => return Ok(()),
+                Err(Errno::EINTR) => continue,
+                Err(Errno::EINVAL | Errno::EOPNOTSUPP | Errno::ENOSYS) => {
+                    tracing::debug!(
+                        path = %parent.display(),
+                        "Parent directory fsync unsupported on underlying filesystem"
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    let io_err = std::io::Error::from(err);
+                    tracing::warn!(
+                        path = %parent.display(),
+                        error = %io_err,
+                        "Failed to sync parent directory after atomic config write"
+                    );
+                    return Err(ConfigError::DurabilityUncertain {
+                        path: parent.to_path_buf(),
+                        source: io_err,
+                    });
+                }
+            }
         }
     }
 
@@ -918,8 +994,8 @@ pub fn write_atomic_with_gate(
         // 6. Atomically rename the pre-staged, fsynced temp file over the target
         unix_io::rename_temp_in_dir(dir_fd, &mut target_temp_guard, file_name, parent)?;
 
-        // 7. Ensure directory durability once and log any error
-        unix_io::sync_dir_logged(&dir_handle, parent);
+        // 7. Ensure directory durability and propagate any fsync uncertainty to callers (#72)
+        unix_io::sync_dir(&dir_handle, parent)?;
         Ok(true)
     }
 
@@ -1150,7 +1226,7 @@ pub(crate) fn write_atomic_restore(
         temp_name.push(format!(".tmp_restore.{pid}.{seq}.{nanos}"));
 
         unix_io::write_temp_and_rename_in_dir(dir_fd, temp_name, file_name, content, mode, parent)?;
-        unix_io::sync_dir_logged(&dir_handle, parent);
+        unix_io::sync_dir(&dir_handle, parent)?;
         Ok(())
     }
 
@@ -1532,5 +1608,127 @@ mod tests {
         );
 
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+
+    #[cfg(unix)]
+    struct UnixIoFaultReset;
+
+    #[cfg(unix)]
+    impl Drop for UnixIoFaultReset {
+        fn drop(&mut self) {
+            unix_io::set_unix_io_fault(unix_io::UnixIoFault::None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_72_file_sync_failure_returns_io_error_without_touching_target() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
+        let _fault_reset = UnixIoFaultReset;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mgr = crate::manager::ConfigManager::with_custom_path(&path);
+
+        let initial = crate::settings::create_default_settings();
+        mgr.save(&initial).expect("initial save");
+        let before = fs::read_to_string(&path).expect("read initial");
+
+        let mut next = initial.clone();
+        next.fan_control_enabled = Some(false);
+        unix_io::set_unix_io_fault(unix_io::UnixIoFault::FileSyncEio);
+        let err = mgr.save(&next).expect_err("file fsync EIO must fail save");
+        assert!(
+            !err.is_durability_uncertain(),
+            "pre-rename file sync failure must NOT be classified as DurabilityUncertain: {err:?}"
+        );
+        assert!(
+            matches!(err, ConfigError::Io(_)),
+            "expected Io error, got {err:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read after"), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_72_rename_failure_returns_io_error_without_touching_target() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
+        let _fault_reset = UnixIoFaultReset;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mgr = crate::manager::ConfigManager::with_custom_path(&path);
+
+        let initial = crate::settings::create_default_settings();
+        mgr.save(&initial).expect("initial save");
+        let before = fs::read_to_string(&path).expect("read initial");
+
+        let mut next = initial.clone();
+        next.fan_control_enabled = Some(false);
+        unix_io::set_unix_io_fault(unix_io::UnixIoFault::RenameTargetEio);
+        let err = mgr.save(&next).expect_err("renameat EIO must fail save");
+        assert!(
+            !err.is_durability_uncertain(),
+            "rename failure must NOT be classified as DurabilityUncertain: {err:?}"
+        );
+        assert!(
+            matches!(err, ConfigError::Io(_)),
+            "expected Io error, got {err:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read after"), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_72_post_rename_dir_sync_failure_on_save_returns_durability_uncertain() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
+        let _fault_reset = UnixIoFaultReset;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mgr = crate::manager::ConfigManager::with_custom_path(&path);
+
+        let initial = crate::settings::create_default_settings();
+        mgr.save(&initial).expect("initial save");
+
+        let mut next = initial.clone();
+        next.fan_control_enabled = Some(false);
+        unix_io::set_unix_io_fault(unix_io::UnixIoFault::DirSyncEio);
+        let err = mgr
+            .save(&next)
+            .expect_err("post-rename dir fsync EIO must return DurabilityUncertain");
+        assert!(err.is_durability_uncertain(), "got {err:?}");
+        assert!(
+            matches!(err, ConfigError::DurabilityUncertain { ref path, .. } if path == dir.path()),
+            "expected DurabilityUncertain on {}, got {err:?}",
+            dir.path().display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_72_post_rename_dir_sync_failure_on_restore_returns_durability_uncertain() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
+        let _fault_reset = UnixIoFaultReset;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mgr = crate::manager::ConfigManager::with_custom_path(&path);
+
+        let initial = crate::settings::create_default_settings();
+        mgr.save(&initial).expect("initial save");
+        let mut updated = initial.clone();
+        updated.fan_control_enabled = Some(false);
+        mgr.save(&updated).expect("rotate backup");
+        fs::write(&path, "{ invalid json").expect("corrupt target");
+
+        unix_io::set_unix_io_fault(unix_io::UnixIoFault::DirSyncEio);
+        let err = crate::manager::ConfigManager::restore_from_backup(&path)
+            .expect_err("post-rename dir fsync EIO on restore must return DurabilityUncertain");
+        assert!(err.is_durability_uncertain(), "got {err:?}");
     }
 }

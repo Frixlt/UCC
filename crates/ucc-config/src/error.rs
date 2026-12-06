@@ -9,6 +9,13 @@ pub enum ConfigError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("Durability uncertain after atomic replace in {}: {source}", path.display())]
+    DurabilityUncertain {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -29,4 +36,13 @@ pub enum ConfigError {
 
     #[error("Profile not found: {0}")]
     ProfileNotFound(String),
+}
+
+impl ConfigError {
+    /// Returns `true` when atomic rename succeeded but post-rename parent-directory durability
+    /// (`fsync`) could not be established (`#72`).
+    #[must_use]
+    pub fn is_durability_uncertain(&self) -> bool {
+        matches!(self, Self::DurabilityUncertain { .. })
+    }
 }
