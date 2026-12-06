@@ -1083,7 +1083,10 @@ impl UccdBackend for LiveUccdBackend {
                 .is_some();
             if cleared {
                 let dec = self.current_decision();
-                if dec.profile_state.as_str() == key.as_str()
+                let base_changed = self.base_profile_id_for_current_power_state()
+                    != self.facade.state_store().load().desired.base_profile_id;
+                if base_changed
+                    || dec.profile_state.as_str() == key.as_str()
                     || dec.effective.as_str() == key.as_str()
                 {
                     *self.lock_mutex(&self.last_applied_profile_state) = None;
@@ -1120,7 +1123,7 @@ impl UccdBackend for LiveUccdBackend {
                     | ApplyOutcome::OutcomeUnknown => return false,
                 }
             } else {
-                return self
+                let updated = self
                     .update_settings(|s| {
                         if !s.profiles.contains_key(&prof.id) {
                             return None;
@@ -1129,6 +1132,13 @@ impl UccdBackend for LiveUccdBackend {
                         Some(())
                     })
                     .is_some();
+                if updated
+                    && self.base_profile_id_for_current_power_state()
+                        != self.facade.state_store().load().desired.base_profile_id
+                {
+                    *self.lock_mutex(&self.last_applied_profile_state) = None;
+                }
+                return updated;
             }
         }
         false
@@ -1247,7 +1257,9 @@ impl UccdBackend for LiveUccdBackend {
                                 || k.as_str() == dec.profile_state.as_str()
                                 || k.as_str() == dec.effective.as_str())
                     });
-                    if cleared_active {
+                    let base_changed = self.base_profile_id_for_current_power_state()
+                        != self.facade.state_store().load().desired.base_profile_id;
+                    if cleared_active || base_changed {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                     }
                 }
