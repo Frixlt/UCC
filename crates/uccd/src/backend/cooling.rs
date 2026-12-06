@@ -783,6 +783,7 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
         {
             return self
                 .read_rw(&self.latest_fans)
@@ -826,6 +827,7 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
         {
             drop(ctrl);
             return self
@@ -845,6 +847,7 @@ impl LiveUccdBackend {
             self.shutting_down.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
+                || !self.facade.allows_mutation()
         });
         drop(ctrl);
 
@@ -887,6 +890,7 @@ impl LiveUccdBackend {
                 if !self.shutting_down.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.water_cooler_enabled.load(Ordering::SeqCst)
+                    && self.facade.allows_mutation()
                 {
                     let _ = cooler.apply_profile_temperature(&fan_profile, max_temp);
                 }

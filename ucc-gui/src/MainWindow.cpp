@@ -2528,6 +2528,9 @@ void MainWindow::onActiveProfileIndexChanged()
     m_profileCombo->blockSignals( false );
   }
   m_selectedProfileIndex = activeIndex;
+  const QString activeId = activeIndex >= 0 ? m_profileCombo->itemData( activeIndex ).toString() : QString();
+  if ( !activeId.isEmpty() && activeId != m_currentLoadedProfile )
+    loadProfileDetails( activeId );
   updateButtonStates();
 }
 
@@ -2676,7 +2679,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   {
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
       [this, loadGen]( std::optional< QVariant > value ) {
-        if ( m_closing || loadGen != m_profileLoadGen || m_profileChanged || !value )
+        if ( m_closing || loadGen != m_profileLoadGen || m_profileChanged || m_saveInProgress || !value )
           return;
         const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
         if ( runtimeFan.contains( "autoControlWC" ) )
@@ -2875,7 +2878,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
           m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
           m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
           m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
-          if ( !m_profileChanged )
+          if ( !m_profileChanged && !m_saveInProgress )
           {
             if ( reqMinKHz >= 0 )
               m_minFrequencySlider->setValue( reqMinKHz );
@@ -3072,7 +3075,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         if ( pdLid.contains( "turnOffWaterCoolerLedOnLidClose" ) )
           m_cachedDefaultLidOffWcLed = pdLid.value( "turnOffWaterCoolerLedOnLidClose" ).toBool( false );
         m_lidDefaultsLoaded = true;
-        if ( loadGen != m_profileLoadGen || m_profileChanged )
+        if ( loadGen != m_profileLoadGen || m_profileChanged || m_saveInProgress )
           return;
         if ( m_profileLidOffKbd && !hasKbdOverride )
         {
@@ -3276,7 +3279,7 @@ void MainWindow::applyHwpDynamicBoostSupported( bool supported )
   if ( m_hwpDynamicBoostCheckBox )
   {
     m_hwpDynamicBoostCheckBox->setVisible( supported );
-    if ( supported && !m_profileChanged && !m_currentLoadedProfile.isEmpty() && m_profileManager )
+    if ( supported && !m_profileChanged && !m_saveInProgress && !m_currentLoadedProfile.isEmpty() && m_profileManager )
     {
       const auto profObj = m_profileManager->profileObjectById( m_currentLoadedProfile );
       const QJsonObject cpuObj = profObj ? profObj->value( "cpu" ).toObject() : QJsonObject();
@@ -3309,7 +3312,7 @@ void MainWindow::applyTccCapabilities( bool supported, int minC, int maxC )
     const QSignalBlocker bSlider( m_cpuMaxTempSlider );
     m_cpuMaxTempSlider->setMinimum( m_tccMinC );
     m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
-    if ( !m_profileChanged && !m_currentLoadedProfile.isEmpty() && m_profileManager )
+    if ( !m_profileChanged && !m_saveInProgress && !m_currentLoadedProfile.isEmpty() && m_profileManager )
     {
       const auto profObj = m_profileManager->profileObjectById( m_currentLoadedProfile );
       const QJsonObject cpuObj = profObj ? profObj->value( "cpu" ).toObject() : QJsonObject();
@@ -3428,7 +3431,7 @@ void MainWindow::fetchStartupCapabilities()
       m_ctgpSlider->setEnabled( isCustom && !readOnlyPreview && ctgpValid );
     }
     const std::optional< QJsonObject > loadedProfileObj =
-      ( !m_profileChanged && !m_currentLoadedProfile.isEmpty() && m_profileManager )
+      ( !m_profileChanged && !m_saveInProgress && !m_currentLoadedProfile.isEmpty() && m_profileManager )
         ? m_profileManager->profileObjectById( m_currentLoadedProfile )
         : std::nullopt;
 

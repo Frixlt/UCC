@@ -1188,7 +1188,7 @@ impl LiveUccdBackend {
             );
             if rb_notify_lightbar {
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-                if !self.write_aborted_by_shutdown()
+                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
                     && self.facade.allows_mutation()
@@ -1469,7 +1469,7 @@ impl LiveUccdBackend {
                 .is_some();
             if !persisted {
                 if !passive_mode
-                    && !self.write_aborted_by_shutdown()
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
                     && self.facade.allows_mutation()
@@ -1482,7 +1482,9 @@ impl LiveUccdBackend {
                             "Lightbar hardware rollback failed after settings persistence error"
                         );
                     }
-                    self.set_lightbar_animating(lb.is_animating());
+                    self.set_lightbar_animating(
+                        !self.write_aborted_by_shutdown() && lb.is_animating(),
+                    );
                 } else {
                     lb.restore_config_preserving_error(prev_cfg);
                     self.lightbar_animating.store(false, Ordering::SeqCst);

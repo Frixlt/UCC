@@ -1431,7 +1431,8 @@ impl LiveUccdBackend {
         target: u8,
         prev_hw: u8,
     ) -> bool {
-        if self.write_aborted_by_shutdown()
+        if self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
         {
@@ -1551,7 +1552,8 @@ impl LiveUccdBackend {
         target: &str,
         prev_hw: &str,
     ) -> bool {
-        if self.write_aborted_by_shutdown()
+        if self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
         {
@@ -1735,7 +1737,8 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn commit_platform_charging_profile(&self, desc: &str, prev_hw: &str) -> bool {
-        if self.write_aborted_by_shutdown()
+        if self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
@@ -1868,6 +1871,12 @@ impl LiveUccdBackend {
     ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
         use ucc_contracts::{ActionError, ActionErrorCode};
 
+        if self.is_vendor_unsupported() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::CapabilityUnavailable,
+                "charge threshold control is unavailable on unsupported hardware",
+            ));
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,

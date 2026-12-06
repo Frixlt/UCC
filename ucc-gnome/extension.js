@@ -1064,10 +1064,11 @@ class UccIndicator extends PanelMenu.Button {
             const hasProfiles = rawDef !== null && rawCust !== null;
             const hasFans = fpRaw !== null && rawFanCust !== null;
             const hasKb = rawKbCust !== null;
-            if (!hasProfiles && !hasFans && !hasKb && ap === null) return;
-            if (hasProfiles && hasFans && hasKb) {
-                this._profilesLoaded = true;
+            if (!hasProfiles && !hasFans && !hasKb && ap === null) {
+                this._profilesLoaded = false;
+                return;
             }
+            this._profilesLoaded = hasProfiles && hasFans && hasKb;
             const s = this._state;
 
             // Load uccrc once - QSettings (IniFormat) wraps byte arrays with
@@ -1645,8 +1646,8 @@ class UccIndicator extends PanelMenu.Button {
                 this._uccrcReloadId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
                     this._uccrcReloadId = 0;
                     if (this._destroyed) return GLib.SOURCE_REMOVE;
+                    this._profilesLoaded = false;
                     if (!this.menu?.isOpen) {
-                        this._profilesLoaded = false;
                         return GLib.SOURCE_REMOVE;
                     }
                     console.log('[UCC] uccrc changed, reloading profiles…');

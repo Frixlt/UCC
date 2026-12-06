@@ -2753,6 +2753,7 @@ impl LiveUccdBackend {
         if self.water_cooler_enabled.load(Ordering::SeqCst) {
             self.replay_active_cooler_profile();
         }
+        let mut resumed_lb = false;
         if !ucc_config::is_read_only_preview()
             && !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
@@ -2772,10 +2773,12 @@ impl LiveUccdBackend {
                 let _ = lb.set_lid_closed(lid_closed);
                 if !lid_closed {
                     let _ = lb.on_resume();
+                    resumed_lb = true;
                 }
                 self.set_lightbar_animating(lb.is_animating());
             }
         }
+        let mut resumed_kb = false;
         if !self.is_lid_closed() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
             self.restore_lid_lighting();
             if !ucc_config::is_read_only_preview()
@@ -2795,6 +2798,7 @@ impl LiveUccdBackend {
                     self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                     let _ = kb.on_resume();
                     self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                    resumed_kb = true;
                 }
             }
         }
@@ -2843,7 +2847,47 @@ impl LiveUccdBackend {
             self.set_activation_pending(false);
             self.facade.mark_running(self.is_vendor_unsupported());
             if !self.is_lid_closed() {
+                if !resumed_lb
+                    && !ucc_config::is_read_only_preview()
+                    && !self.is_vendor_unsupported()
+                    && !self.write_aborted_by_shutdown()
+                    && !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                {
+                    let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                    if !self.write_aborted_by_shutdown()
+                        && !self.is_ec_poisoned()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                        && !self.is_lid_closed()
+                    {
+                        let _ = lb.set_lid_closed(false);
+                        let _ = lb.on_resume();
+                        self.set_lightbar_animating(lb.is_animating());
+                    }
+                }
                 self.restore_lid_lighting();
+                if !resumed_kb
+                    && !ucc_config::is_read_only_preview()
+                    && !self.is_vendor_unsupported()
+                    && !self.write_aborted_by_shutdown()
+                    && !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                {
+                    let mut kb = self.lock_mutex(&self.keyboard_ctrl);
+                    if !self.write_aborted_by_shutdown()
+                        && !self.is_ec_poisoned()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                        && !self.is_lid_closed()
+                    {
+                        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                        let _ = kb.on_resume();
+                        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
             }
             // After mark_running() re-claims Fenced ownership under sleep_op_lock, complete
             // full power-state hardware reconciliation (or expired temp-profile rollback).

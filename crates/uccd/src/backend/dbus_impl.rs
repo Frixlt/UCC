@@ -482,7 +482,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_webcam(&self, enabled: bool) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation()
+            || ucc_config::is_read_only_preview()
+            || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -496,6 +499,7 @@ impl UccdBackend for LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -571,7 +575,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_display_brightness(&self, brightness: i32) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -748,7 +752,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn trigger_lightbar_animation(&self, force: bool) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -786,7 +790,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn trigger_lightbar_notification(&self, dnd_active: bool) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1149,7 +1153,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_state_map(&self, state: &str, profile_id: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation()
+            || ucc_config::is_read_only_preview()
+            || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1177,7 +1184,7 @@ impl UccdBackend for LiveUccdBackend {
                     *self.lock_mutex(&self.last_applied_profile_state) = None;
                 }
             }
-            return cleared;
+            return cleared && !self.facade.is_profile_journal_blocked();
         }
         for _ in 0..3 {
             let resolved = {
@@ -1223,14 +1230,17 @@ impl UccdBackend for LiveUccdBackend {
                 {
                     *self.lock_mutex(&self.last_applied_profile_state) = None;
                 }
-                return updated;
+                return updated && !self.facade.is_profile_journal_blocked();
             }
         }
         false
     }
 
     fn set_batch_state_map(&self, state_map_json: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation()
+            || ucc_config::is_read_only_preview()
+            || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
         if state_map_json.len() > MAX_STATE_MAP_JSON_BYTES {
@@ -1348,7 +1358,7 @@ impl UccdBackend for LiveUccdBackend {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                     }
                 }
-                return updated;
+                return updated && !self.facade.is_profile_journal_blocked();
             }
         }
         false
@@ -1507,6 +1517,9 @@ impl UccdBackend for LiveUccdBackend {
         if !self.facade.allows_mutation() {
             return false;
         }
+        if ucc_config::is_read_only_preview() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1567,7 +1580,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charging_priority(&self, priority_descriptor: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1631,7 +1644,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charge_start_threshold(&self, value: i32) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1667,7 +1680,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charge_end_threshold(&self, value: i32) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1713,7 +1726,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charge_type(&self, type_val: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1761,6 +1774,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_fn_lock_status(&self, status: bool) -> Result<(), String> {
+        if ucc_config::is_read_only_preview() {
+            return Err("Daemon is running in read-only preview mode".to_string());
+        }
         if !self.facade.allows_mutation() {
             return Err("daemon lifecycle does not permit mutations".to_string());
         }
@@ -1979,7 +1995,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn enable_water_cooler(&self, enable: bool) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation()
+            || ucc_config::is_read_only_preview()
+            || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1992,6 +2011,7 @@ impl UccdBackend for LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }

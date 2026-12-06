@@ -4114,10 +4114,12 @@ macro_rules! impl_uccd_methods {
                 };
                 let acquires_session_bound = matches!(
                     &parsed.payload,
-                    ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::AcquireLease {
-                        scope: ucc_contracts::LeaseScope::SessionBound,
-                        ..
-                    })
+                    ucc_contracts::ActionPayload::Core(
+                        ucc_contracts::CoreCommand::AcquireLease {
+                            scope: ucc_contracts::LeaseScope::SessionBound,
+                            ..
+                        } | ucc_contracts::CoreCommand::RegisterPowerRequest { .. }
+                    )
                 ) || parsed
                     .lease
                     .as_ref()
