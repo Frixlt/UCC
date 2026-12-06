@@ -299,6 +299,7 @@ impl BackwardEulerSolver {
             || !temp_prev_c.is_finite()
             || !ambient_c.is_finite()
             || !power_w.is_finite()
+            || power_w < 0.0
             || !dt_s.is_finite()
             || dt_s <= 0.0
         {

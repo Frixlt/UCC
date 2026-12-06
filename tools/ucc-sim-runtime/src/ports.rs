@@ -555,6 +555,22 @@ impl SimExecutionPorts {
         faults: &mut FaultEngine,
     ) -> (ExecutionOutcome, PersistOutcome) {
         let op_id = op.op_id;
+        if op.retired {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: "operation already retired".to_owned(),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
+        if op.started {
+            return (
+                ExecutionOutcome::OutcomeUnknown {
+                    reason: "operation already started / in-flight".to_owned(),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
         // Re-verify lifecycle and ownership fencing before executing a queued op (C01/C02).
         if !matches!(
             self.execution.lifecycle,

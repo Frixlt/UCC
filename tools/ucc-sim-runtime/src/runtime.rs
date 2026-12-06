@@ -184,7 +184,11 @@ impl SimRuntime {
                         t_next_s,
                         self.ports.hardware.cpu_temp_c,
                         self.ports.hardware.ambient_temp_c,
-                        *power_w + noise,
+                        if *power_w < 0.0 {
+                            *power_w
+                        } else {
+                            (*power_w + noise).max(0.0)
+                        },
                         self.ports.hardware.r_th_base,
                         self.ports.hardware.c_th,
                         fan_duty,

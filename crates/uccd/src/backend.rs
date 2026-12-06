@@ -2809,7 +2809,9 @@ impl LiveUccdBackend {
         }
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(false);
-        if self.water_cooler_enabled.load(Ordering::SeqCst) {
+        if self.water_cooler_enabled.load(Ordering::SeqCst)
+            && !self.facade.is_profile_journal_blocked()
+        {
             self.replay_active_cooler_profile();
         }
         self.lightbar_resume_pending.store(false, Ordering::SeqCst);
@@ -2818,12 +2820,14 @@ impl LiveUccdBackend {
             && !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
             && !self.is_ec_poisoned()
+            && !self.facade.is_profile_journal_blocked()
             && !self.cooler_suspending.load(Ordering::SeqCst)
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch
         {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown()
                 || self.is_ec_poisoned()
+                || self.facade.is_profile_journal_blocked()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.sleep_epoch.load(Ordering::SeqCst) != epoch
             {
@@ -2845,12 +2849,14 @@ impl LiveUccdBackend {
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
+                    && !self.facade.is_profile_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                 {
                     let mut kb = self.lock_mutex(&self.keyboard_ctrl);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
+                        && !self.facade.is_profile_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                     {
@@ -2920,12 +2926,14 @@ impl LiveUccdBackend {
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
+                    && !self.facade.is_profile_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                 {
                     let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
+                        && !self.facade.is_profile_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                         && !self.is_lid_closed()
@@ -2941,12 +2949,14 @@ impl LiveUccdBackend {
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
+                    && !self.facade.is_profile_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                 {
                     let mut kb = self.lock_mutex(&self.keyboard_ctrl);
                     if !self.write_aborted_by_shutdown()
                         && !self.is_ec_poisoned()
+                        && !self.facade.is_profile_journal_blocked()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                         && !self.is_lid_closed()

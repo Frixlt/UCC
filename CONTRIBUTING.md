@@ -90,7 +90,7 @@ Versioning follows **Semantic Versioning 2.0.0**:
    ```bash
    cargo run -p xtask --locked --offline -- release <X.Y.Z> --dry-run
    ```
-3. Apply version bump across all 9 manifests (and update `CHANGELOG.md` automatically if `git-cliff` is available on `PATH`). If the release tarball or its SHA-256 digest is already available, pass `--tarball <path>` or `--sha256 <hex>` to populate `_release_sha256` in `PKGBUILD` in the same step:
+3. Apply version bump across all 10 manifests (and update `CHANGELOG.md` automatically if `git-cliff` is available on `PATH`). If the release tarball or its SHA-256 digest is already available, pass `--tarball <path>` or `--sha256 <hex>` to populate `_release_sha256` in `PKGBUILD` in the same step:
    ```bash
    cargo run -p xtask --locked --offline -- release <X.Y.Z>
    # or, once dist/ucc-<X.Y.Z>.tar.gz has been built:

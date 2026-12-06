@@ -763,6 +763,7 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.is_ec_poisoned()
+            || self.facade.is_profile_journal_blocked()
             || !self.facade.allows_mutation()
         {
             return;
@@ -773,6 +774,7 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || self.is_ec_poisoned()
+            || self.facade.is_profile_journal_blocked()
             || !self.facade.allows_mutation()
         {
             self.set_lightbar_animating(false);
@@ -799,6 +801,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
+            || self.facade.is_profile_journal_blocked()
             || !self.facade.allows_mutation()
         {
             self.lid_closed.store(closed, Ordering::SeqCst);
@@ -821,6 +824,7 @@ impl LiveUccdBackend {
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                 if self.write_aborted_by_shutdown()
                     || self.is_ec_poisoned()
+                    || self.facade.is_profile_journal_blocked()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || !self.facade.allows_mutation()
                 {
@@ -843,6 +847,7 @@ impl LiveUccdBackend {
                 && !self.is_vendor_unsupported()
                 && !self.write_aborted_by_shutdown()
                 && !self.is_ec_poisoned()
+                && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.facade.allows_mutation()
                 && !self.is_lid_closed()
@@ -850,6 +855,7 @@ impl LiveUccdBackend {
                 let mut kb = self.lock_mutex(&self.keyboard_ctrl);
                 if !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
+                    && !self.facade.is_profile_journal_blocked()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.facade.allows_mutation()
                     && !self.is_lid_closed()
@@ -874,6 +880,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
+            || self.facade.is_profile_journal_blocked()
             || !self.facade.allows_mutation()
             || !self.is_lid_closed()
         {
@@ -883,6 +890,7 @@ impl LiveUccdBackend {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown()
                 || self.is_ec_poisoned()
+                || self.facade.is_profile_journal_blocked()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.facade.allows_mutation()
             {
@@ -901,6 +909,7 @@ impl LiveUccdBackend {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if !self.write_aborted_by_shutdown()
                 && !self.is_ec_poisoned()
+                && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.facade.allows_mutation()
                 && self.is_lid_closed()
@@ -941,6 +950,7 @@ impl LiveUccdBackend {
         if blank_wc_led_on_lid_close && self.is_water_cooler_connected_now() {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
             if !self.write_aborted_by_shutdown()
+                && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.facade.allows_mutation()
                 && self.is_lid_closed()
@@ -1036,6 +1046,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
+            || self.facade.is_profile_journal_blocked()
             || (require_allows_mutation && !self.facade.allows_mutation())
         {
             return;
@@ -1044,6 +1055,7 @@ impl LiveUccdBackend {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if !self.write_aborted_by_shutdown()
                 && !self.is_ec_poisoned()
+                && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && (!require_allows_mutation || self.facade.allows_mutation())
             {
@@ -1055,6 +1067,7 @@ impl LiveUccdBackend {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if !self.write_aborted_by_shutdown()
                 && !self.is_ec_poisoned()
+                && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && (!require_allows_mutation || self.facade.allows_mutation())
                 && !self.is_lid_closed()
@@ -1086,6 +1099,7 @@ impl LiveUccdBackend {
         {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
             if !self.write_aborted_by_shutdown()
+                && !self.facade.is_profile_journal_blocked()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && (!require_allows_mutation || self.facade.allows_mutation())
                 && !self.is_lid_closed()

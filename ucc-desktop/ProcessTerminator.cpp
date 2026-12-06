@@ -32,7 +32,7 @@ ProcessTerminator::ProcessTerminator(SessionPaths paths,QObject *parent):QObject
     finish();
   });
 }
-void ProcessTerminator::clearTargets() {for(auto &target:m_targets) {target->notifier.reset();if(target->fd>=0) close(target->fd);} m_targets.clear();}
+void ProcessTerminator::clearTargets() {for(auto &target:m_targets) {if(target->notifier) {target->notifier->setEnabled(false);target->notifier->disconnect(this);target->notifier->setParent(this);target->notifier.release()->deleteLater();} if(target->fd>=0) {close(target->fd);target->fd=-1;}} m_targets.clear();}
 ProcessTerminator::~ProcessTerminator() {clearTargets();}
 bool ProcessTerminator::start(const QJsonArray &selected) {
   if(m_running || selected.isEmpty()) return false;
@@ -61,7 +61,7 @@ void ProcessTerminator::exited(Target *target) {
   if(target->done) return;
   target->done=true;target->notifier->setEnabled(false);
   if(target->killed) ++m_killed;else ++m_terminated;
-  if(!m_starting) finishIfReady();
+  if(!m_starting) QTimer::singleShot(0,this,&ProcessTerminator::finishIfReady);
 }
 void ProcessTerminator::finishIfReady() {if(m_running && !m_starting && std::all_of(m_targets.begin(),m_targets.end(),[](const auto &t){return t->done;})) finish();}
 void ProcessTerminator::finish() {

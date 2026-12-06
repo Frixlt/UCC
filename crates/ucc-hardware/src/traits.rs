@@ -706,6 +706,21 @@ fn read_bounded_stream<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
     out
 }
 
+fn terminate_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pid as libc::pid_t),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl ProcessRunner for RealProcessRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutput, std::io::Error> {
         if !std::path::Path::new(program).is_absolute() {
@@ -714,13 +729,18 @@ impl ProcessRunner for RealProcessRunner {
                 format!("program path must be absolute: {program}"),
             ));
         }
-        let mut child = std::process::Command::new(program)
-            .env_clear()
+        let mut cmd = std::process::Command::new(program);
+        cmd.env_clear()
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn()?;
 
         let stdout_handle = child.stdout.take().map(|r| {
             std::thread::spawn(move || read_bounded_stream(r, REAL_PROCESS_MAX_OUTPUT_BYTES))
@@ -731,17 +751,14 @@ impl ProcessRunner for RealProcessRunner {
 
         let deadline = Instant::now() + REAL_PROCESS_TIMEOUT;
         let status = loop {
-            match child.try_wait()? {
-                Some(status) => break status,
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    terminate_child_tree(&mut child);
+                    // Do not block indefinitely on reader threads if a grandchild escaped the
+                    // process group and still holds a pipe write end open.
+                    drop(stdout_handle);
+                    drop(stderr_handle);
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         format!(
@@ -750,7 +767,14 @@ impl ProcessRunner for RealProcessRunner {
                         ),
                     ));
                 }
-                None => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    terminate_child_tree(&mut child);
+                    drop(stdout_handle);
+                    drop(stderr_handle);
+                    return Err(e);
+                }
             }
         };
 

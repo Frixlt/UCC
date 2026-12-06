@@ -409,7 +409,11 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
                     .map(|e| e.resource.0.as_str())
                     .collect();
                 unresolved_resources.retain(|_, res_set| {
-                    !res_set.is_empty() && !res_set.iter().all(|r| covered.contains(r.as_str()))
+                    if res_set.is_empty() {
+                        return true;
+                    }
+                    res_set.retain(|r| !covered.contains(r.as_str()));
+                    !res_set.is_empty()
                 });
             }
         }

@@ -1267,6 +1267,7 @@ pub fn validate_semver(version: &str) -> Result<(), String> {
 enum ManifestKind {
     CargoToml,
     CMakeLists,
+    LibUccDbusCMakeLists,
     Pkgbuild,
     RpmSpec,
     PackageNix,
@@ -1275,10 +1276,14 @@ enum ManifestKind {
     KernelPkgbuild,
 }
 
-const VERSIONED_MANIFESTS: [(&str, ManifestKind); 9] = [
+const VERSIONED_MANIFESTS: [(&str, ManifestKind); 10] = [
     ("Cargo.toml", ManifestKind::CargoToml),
     ("tools/Cargo.toml", ManifestKind::CargoToml),
     ("CMakeLists.txt", ManifestKind::CMakeLists),
+    (
+        "libucc-dbus/CMakeLists.txt",
+        ManifestKind::LibUccDbusCMakeLists,
+    ),
     ("PKGBUILD", ManifestKind::Pkgbuild),
     ("ucc.spec", ManifestKind::RpmSpec),
     ("package.nix", ManifestKind::PackageNix),
@@ -1369,6 +1374,35 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             Ok(match info.prerelease {
                 Some(pre) => format!("{}-{pre}", info.base),
                 None => info.base,
+            })
+        }
+        ManifestKind::LibUccDbusCMakeLists => {
+            let mut base = None;
+            let mut pre = None;
+            for line in content.lines() {
+                let code = xtask::strip_toml_comment(line).trim();
+                if let Some(rest) = code.strip_prefix("set(").and_then(|r| r.strip_suffix(')')) {
+                    let inner = rest.trim();
+                    if let Some(val) = inner.strip_prefix("_ucc_dbus_ver") {
+                        let parsed = parse_quoted_string_strict(val)?;
+                        if parsed != "${CMAKE_PROJECT_VERSION}" {
+                            base = Some(parsed);
+                        }
+                    } else if let Some(val) = inner.strip_prefix("_ucc_dbus_prerelease") {
+                        let parsed = parse_quoted_string_strict(val)?;
+                        if !parsed.is_empty() {
+                            pre = Some(parsed);
+                        }
+                    }
+                }
+            }
+            let base = base.ok_or_else(|| {
+                "Missing fallback set( _ucc_dbus_ver \"...\" ) in libucc-dbus/CMakeLists.txt"
+                    .to_string()
+            })?;
+            Ok(match pre {
+                Some(p) => format!("{base}-{p}"),
+                None => base,
             })
         }
         ManifestKind::Pkgbuild => {
@@ -1656,6 +1690,55 @@ fn rewrite_manifest_version(
             }
         }
         ManifestKind::CMakeLists => unreachable!(),
+        ManifestKind::LibUccDbusCMakeLists => {
+            let (base, pre) = split_semver_prerelease(new_version);
+            let pre_str = pre.unwrap_or("");
+            let mut replaced_base = None;
+            let mut replaced_pre = false;
+            for (idx, line) in lines.iter_mut().enumerate() {
+                let code = xtask::strip_toml_comment(line);
+                let trimmed = code.trim();
+                if let Some(rest) = trimmed
+                    .strip_prefix("set(")
+                    .and_then(|r| r.strip_suffix(')'))
+                {
+                    let inner = rest.trim();
+                    if let Some(val) = inner.strip_prefix("_ucc_dbus_ver") {
+                        let parsed = parse_quoted_string_strict(val)?;
+                        if parsed != "${CMAKE_PROJECT_VERSION}" {
+                            let leading_ws = &code[..code.len() - code.trim_start().len()];
+                            *line = format_with_preserved_comment(
+                                line,
+                                code,
+                                format!("{leading_ws}set( _ucc_dbus_ver \"{base}\" )"),
+                            );
+                            replaced_base = Some(idx);
+                        }
+                    } else if let Some(val) = inner.strip_prefix("_ucc_dbus_prerelease") {
+                        let _ = parse_quoted_string_strict(val)?;
+                        let leading_ws = &code[..code.len() - code.trim_start().len()];
+                        *line = format_with_preserved_comment(
+                            line,
+                            code,
+                            format!("{leading_ws}set( _ucc_dbus_prerelease \"{pre_str}\" )"),
+                        );
+                        replaced_pre = true;
+                    }
+                }
+            }
+            let Some(base_idx) = replaced_base else {
+                return Err(
+                    "Could not update fallback _ucc_dbus_ver in libucc-dbus/CMakeLists.txt"
+                        .to_string(),
+                );
+            };
+            if !replaced_pre && !pre_str.is_empty() {
+                lines.insert(
+                    base_idx + 1,
+                    format!("  set( _ucc_dbus_prerelease \"{pre_str}\" )"),
+                );
+            }
+        }
         ManifestKind::Pkgbuild => {
             let version_changed = parse_manifest_version(ManifestKind::Pkgbuild, content)
                 .map(|cur| cur != new_version)
@@ -2016,7 +2099,7 @@ mod tests {
     fn live_repo_manifests_have_matching_versions() {
         let versions = check_versions_in_root(&repo_root())
             .expect("all 9 repo manifests must match on valid SemVer");
-        assert_eq!(versions.len(), 9);
+        assert_eq!(versions.len(), 10);
     }
 
     #[test]
@@ -2073,22 +2156,28 @@ mod tests {
             "PACKAGE_NAME=\"uwcc-rs\"\nPACKAGE_VERSION=\"0.3.0\"\n",
         )
         .unwrap();
+        fs::create_dir_all(root.join("libucc-dbus")).unwrap();
+        fs::write(
+            root.join("libucc-dbus/CMakeLists.txt"),
+            "set( _ucc_dbus_ver \"${CMAKE_PROJECT_VERSION}\" )\nif( NOT _ucc_dbus_ver )\n  set( _ucc_dbus_ver \"0.3.0\" )\nendif()\n",
+        )
+        .unwrap();
         fs::write(
             root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"),
             "pkgname=uwcc-dkms\npkgver=0.3.0\n_dkms_ver=0.3.0\npkgrel=2\n",
         )
         .unwrap();
 
-        // Dry run leaves 0.3.0 intact and reports all 9 manifests that would change
+        // Dry run leaves 0.3.0 intact and reports all 10 manifests that would change
         let dry_changed = bump_versions_in_root(root, "0.4.0", true).unwrap();
-        assert_eq!(dry_changed.len(), 9);
+        assert_eq!(dry_changed.len(), 10);
         assert_eq!(check_versions_in_root(root).unwrap()[0].1, "0.3.0");
 
-        // Actual bump updates all 9 manifests and resets pkgrel/Release
+        // Actual bump updates all 10 manifests and resets pkgrel/Release
         let first_changed = bump_versions_in_root(root, "0.4.0", false).unwrap();
-        assert_eq!(first_changed.len(), 9);
+        assert_eq!(first_changed.len(), 10);
         let bumped = check_versions_in_root(root).unwrap();
-        assert_eq!(bumped.len(), 9);
+        assert_eq!(bumped.len(), 10);
         assert!(bumped.iter().all(|(_, v)| v == "0.4.0"));
         assert!(fs::read_to_string(root.join("PKGBUILD"))
             .unwrap()
@@ -2106,9 +2195,9 @@ mod tests {
 
         // Prerelease bump formats per-ecosystem versions cleanly and still passes check_versions
         let rc_changed = bump_versions_in_root(root, "1.0.0-rc1", false).unwrap();
-        assert_eq!(rc_changed.len(), 9);
+        assert_eq!(rc_changed.len(), 10);
         let rc_versions = check_versions_in_root(root).unwrap();
-        assert_eq!(rc_versions.len(), 9);
+        assert_eq!(rc_versions.len(), 10);
         assert!(rc_versions.iter().all(|(_, v)| v == "1.0.0-rc1"));
         assert!(fs::read_to_string(root.join("PKGBUILD"))
             .unwrap()
@@ -2374,6 +2463,12 @@ mod tests {
             "PACKAGE_NAME=\"uwcc-rs\"\nPACKAGE_VERSION=\"1.1.0\"\n",
         )
         .unwrap();
+        fs::create_dir_all(root.join("libucc-dbus")).unwrap();
+        fs::write(
+            root.join("libucc-dbus/CMakeLists.txt"),
+            "set( _ucc_dbus_ver \"${CMAKE_PROJECT_VERSION}\" )\nif( NOT _ucc_dbus_ver )\n  set( _ucc_dbus_ver \"1.1.0\" )\nendif()\n",
+        )
+        .unwrap();
         fs::write(
             root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"),
             "pkgname=uwcc-dkms\npkgver=1.1.0\n_dkms_ver=1.1.0\npkgrel=1\n",
@@ -2381,7 +2476,7 @@ mod tests {
         .unwrap();
 
         let changed = bump_versions_in_root(root, "1.2.0-rc-1", false).unwrap();
-        assert_eq!(changed.len(), 9);
+        assert_eq!(changed.len(), 10);
         assert!(fs::read_to_string(root.join("ucc.spec"))
             .unwrap()
             .contains("Version:        1.2.0~rc.1"));
@@ -2393,7 +2488,7 @@ mod tests {
             .starts_with("ucc (1:1.2.0~rc.1)"));
 
         let checked = check_versions_in_root(root).unwrap();
-        assert_eq!(checked.len(), 9);
+        assert_eq!(checked.len(), 10);
 
         // Idempotent re-bump does not prepend a duplicate changelog entry.
         let second = bump_versions_in_root(root, "1.2.0-rc-1", false).unwrap();

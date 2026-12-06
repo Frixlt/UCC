@@ -81,6 +81,10 @@ pub enum TxDiagnostic {
         resource: ResourceKey,
         reason: String,
     },
+    DispatchRejected {
+        resource: ResourceKey,
+        reason: String,
+    },
 }
 
 /// Controller health state (Master Plan §2.1).
@@ -208,21 +212,52 @@ impl ProfileTxController {
         self.state.next_tx_id = self.state.next_tx_id.saturating_add(1);
 
         if steps.is_empty() {
-            // An empty transaction must never report Committed (SAFE-CTRL-001) and must not
-            // bypass auth/lifecycle/ownership/deadline validation.
-            let _ = (
-                auth.authorized,
+            let mut diagnostics = Vec::new();
+            if !auth.authorized {
+                diagnostics.push(TxDiagnostic::DispatchRejected {
+                    resource: ResourceKey::FanMode,
+                    reason: "unauthorized empty transaction".to_owned(),
+                });
+            } else if !matches!(
                 ports.execution.lifecycle,
+                LifecycleState::Starting | LifecycleState::Running
+            ) {
+                diagnostics.push(TxDiagnostic::DispatchRejected {
+                    resource: ResourceKey::FanMode,
+                    reason: format!(
+                        "lifecycle {:?} rejects empty transaction",
+                        ports.execution.lifecycle
+                    ),
+                });
+            } else if !matches!(
                 ports.execution.ownership,
-                clock.is_expired(&deadline),
-            );
+                OwnershipState::Claimed(g) if g > 0 && g == auth.owner_generation
+            ) {
+                diagnostics.push(TxDiagnostic::DispatchRejected {
+                    resource: ResourceKey::FanMode,
+                    reason: format!(
+                        "stale or fenced owner generation (auth={}, current={:?})",
+                        auth.owner_generation, ports.execution.ownership
+                    ),
+                });
+            } else if clock.is_expired(&deadline) {
+                diagnostics.push(TxDiagnostic::DispatchRejected {
+                    resource: ResourceKey::FanMode,
+                    reason: "deadline expired before empty transaction".to_owned(),
+                });
+            } else {
+                diagnostics.push(TxDiagnostic::DispatchRejected {
+                    resource: ResourceKey::FanMode,
+                    reason: "empty transaction plan rejected (SAFE-CTRL-001)".to_owned(),
+                });
+            }
             self.state.last_tx_entries.clear();
             self.state.last_tx_outcome = Some(TxOutcome::Rejected);
             return ProfileTxReport {
                 tx_id,
                 outcome: TxOutcome::Rejected,
                 entries: Vec::new(),
-                diagnostics: Vec::new(),
+                diagnostics,
             };
         }
 
@@ -266,7 +301,7 @@ impl ProfileTxController {
                     }
                     Err(reject) => {
                         entry.state = WriteState::ConfirmedNotApplied;
-                        diagnostics.push(TxDiagnostic::OutcomeUnknown {
+                        diagnostics.push(TxDiagnostic::DispatchRejected {
                             resource: entry.resource.clone(),
                             reason: format!("dispatch rejected: {reject}"),
                         });
@@ -418,11 +453,12 @@ impl ProfileTxController {
                     entry.state = WriteState::Compensated;
                 }
                 CasOutcome::StaleRev { actual_rev } => {
-                    entry.state = WriteState::Superseded;
+                    entry.state = WriteState::CompensationConflict;
                     all_compensated = false;
-                    diagnostics.push(TxDiagnostic::Superseded {
+                    has_conflict = true;
+                    diagnostics.push(TxDiagnostic::CompensationConflict {
                         resource: entry.resource.clone(),
-                        actual_rev,
+                        observed: ResourceValue::Int(actual_rev.min(i64::MAX as u64) as i64),
                     });
                 }
                 CasOutcome::Conflict { observed } => {
@@ -454,8 +490,17 @@ impl ProfileTxController {
             }
         }
 
+        let any_written_or_unknown = entries.iter().any(|e| {
+            !matches!(
+                e.state,
+                WriteState::NotStarted | WriteState::ConfirmedNotApplied
+            )
+        });
         // RolledBack is ONLY valid when every ConfirmedApplied/OutcomeUnknown entry reached Compensated.
-        let outcome = if all_compensated {
+        // If zero steps were applied or left OutcomeUnknown (e.g. step 0 dispatch rejected), report Rejected.
+        let outcome = if !any_written_or_unknown {
+            TxOutcome::Rejected
+        } else if all_compensated {
             // Preserve existing health; never silently clear Degraded/Poisoned on rollback.
             TxOutcome::RolledBack
         } else {
@@ -669,9 +714,8 @@ impl FanSafetyController {
                             .state
                             .last_tx_entries
                             .iter_mut()
-                            .find(|e| e.resource == resource)
+                            .find(|e| e.op_id == op_id && e.resource == resource)
                         {
-                            entry.op_id = op_id;
                             entry.state = WriteState::OutcomeUnknown;
                         } else {
                             let (baseline_value, expected_resource_rev) = ports
@@ -711,12 +755,20 @@ impl FanSafetyController {
             }
         }
 
-        // Disarm manual fan control and clear any latched fan thermal overrides before sleep.
-        if let Some(slot) = ports.hardware.resources.get_mut(&ResourceKey::FanMode) {
-            slot.value = ResourceValue::Text("auto".to_owned());
-            slot.rev = slot.rev.saturating_add(1);
-            slot.last_origin = WriteOrigin::SafeReset;
-            slot.thermal_override_active = false;
+        // Disarm manual fan control (safe triad: FanMode=auto, Pwup=false, ModeEnable=false),
+        // clear latched fan thermal overrides, and synchronize desired_state before sleep.
+        for (key, safe_val) in [
+            (ResourceKey::FanMode, ResourceValue::Text("auto".to_owned())),
+            (ResourceKey::Pwup, ResourceValue::Bool(false)),
+            (ResourceKey::ModeEnable, ResourceValue::Bool(false)),
+        ] {
+            if let Some(slot) = ports.hardware.resources.get_mut(&key) {
+                slot.value = safe_val.clone();
+                slot.rev = slot.rev.saturating_add(1);
+                slot.last_origin = WriteOrigin::SafeReset;
+                slot.thermal_override_active = false;
+            }
+            controller.state.desired_state.insert(key, safe_val);
         }
         for (key, slot) in &mut ports.hardware.resources {
             if matches!(key, ResourceKey::FanDuty(_)) {
@@ -764,11 +816,11 @@ impl FanSafetyController {
             .retain(|_, dl| !clock.is_expired(dl));
         let expired_boot_leases = leases_before - controller.state.active_boot_leases.len();
 
-        // Clear any leftover pre-sleep pending ops with Awake deadlines in-place.
-        ports
-            .execution
-            .pending_ops
-            .retain(|_, op| !matches!(op.command.deadline, OpDeadline::Awake(_)));
+        // Clear any leftover pre-sleep pending ops (stale generation <= old_gen or Awake deadline)
+        // so retired pre-sleep ops never leak `max_in_flight` slots.
+        ports.execution.pending_ops.retain(|_, op| {
+            op.owner_generation > old_gen && !matches!(op.command.deadline, OpDeadline::Awake(_))
+        });
 
         // P0 readback of every resource in OutcomeUnknown / CompensationUnknown.
         let mut readback_resources = 0usize;
@@ -783,25 +835,69 @@ impl FanSafetyController {
                         .state
                         .desired_state
                         .insert(entry.resource.clone(), slot.value.clone());
+                    entry.state = match entry.state {
+                        WriteState::OutcomeUnknown => {
+                            if slot.value == entry.target_value {
+                                WriteState::ConfirmedApplied
+                            } else if slot.value == entry.baseline_value {
+                                WriteState::ConfirmedNotApplied
+                            } else {
+                                WriteState::Superseded
+                            }
+                        }
+                        WriteState::CompensationUnknown => {
+                            if slot.value == entry.baseline_value {
+                                WriteState::Compensated
+                            } else {
+                                WriteState::CompensationConflict
+                            }
+                        }
+                        other => other,
+                    };
                 }
             }
         }
 
         // Previous ManualArmed never carries over across suspend (C02).
+        // Verify FanMode == "auto" and finite safe CPU temperature before reporting AutoVerified.
+        let fan_auto_verified = ports
+            .read_resource(&ResourceKey::FanMode)
+            .is_some_and(|slot| slot.value == ResourceValue::Text("auto".to_owned()));
+        let temp_safe = ports.hardware.cpu_temp_c.is_finite()
+            && ports.hardware.cpu_temp_c >= 1.0
+            && ports.hardware.cpu_temp_c < 95.0;
+
         controller.state.thermal_state = if controller.state.health == ControllerHealth::Poisoned {
             ThermalSafetyState::Unknown
         } else if ports.hardware.deadman_tripped {
             ThermalSafetyState::FailsafeVerified
-        } else {
+        } else if fan_auto_verified && temp_safe {
             ThermalSafetyState::AutoVerified
+        } else {
+            ThermalSafetyState::Unknown
         };
-        if let ControllerHealth::Degraded { .. } = controller.state.health {
-            let _ = controller.exit_degraded_resume_verify(ports);
-        }
 
-        let new_generation = old_gen.saturating_add(1);
-        ports.execution.ownership = OwnershipState::Claimed(new_generation);
-        ports.execution.lifecycle = LifecycleState::Running;
+        let degraded_exit_ok = if let ControllerHealth::Degraded { .. } = controller.state.health {
+            controller.exit_degraded_resume_verify(ports).is_ok()
+        } else {
+            true
+        };
+
+        let next_gen = old_gen.checked_add(1);
+        let new_generation = if controller.state.health == ControllerHealth::Poisoned
+            || !degraded_exit_ok
+            || next_gen.is_none()
+        {
+            ports.execution.ownership = OwnershipState::Fenced(old_gen);
+            old_gen
+        } else if let Some(fresh_gen) = next_gen {
+            ports.execution.ownership = OwnershipState::Claimed(fresh_gen);
+            ports.execution.lifecycle = LifecycleState::Running;
+            fresh_gen
+        } else {
+            ports.execution.ownership = OwnershipState::Fenced(old_gen);
+            old_gen
+        };
         controller.state.resume_count = controller.state.resume_count.saturating_add(1);
 
         ResumeReconcileReport {

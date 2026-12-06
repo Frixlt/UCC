@@ -53,7 +53,21 @@ impl FanWritersRefcount {
     /// Atomically decrements the active writer count and returns `true` iff this
     /// caller transitioned the count from `1 -> 0` (triggering auto-fan restore).
     pub fn release_and_should_restore_auto(&self) -> bool {
-        self.active.fetch_sub(1, Ordering::AcqRel) == 1
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur <= 0 {
+                return false;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(prev) => return prev == 1,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     #[must_use]
