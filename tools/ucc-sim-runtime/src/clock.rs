@@ -165,7 +165,10 @@ impl SimClock {
         match deadline {
             OpDeadline::Awake(d) => self.awake >= *d,
             OpDeadline::Boot(d) => {
-                if d.boot_id != self.boot.boot_id {
+                if d.boot_id == [0u8; 16]
+                    || self.boot.boot_id == [0u8; 16]
+                    || d.boot_id != self.boot.boot_id
+                {
                     true
                 } else {
                     self.boot.boot_ns >= d.boot_ns

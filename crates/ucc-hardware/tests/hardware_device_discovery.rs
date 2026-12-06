@@ -159,7 +159,7 @@ fn ancestor_replacement_cannot_truncate_an_external_file() {
         let so_path = compile_open_ancestor(preload_dir.path());
 
         let exe = std::env::current_exe().unwrap();
-        let status = Command::new(exe)
+        let out = Command::new(exe)
             .env_remove("UCC_E1_FIXTURE_REVERSED_ORDER")
             .env_remove("UCC_E1_FIXTURE_SLOW_INIT")
             .env("LD_PRELOAD", &so_path)
@@ -169,11 +169,13 @@ fn ancestor_replacement_cannot_truncate_an_external_file() {
                 "ancestor_replacement_cannot_truncate_an_external_file",
                 "--nocapture",
             ])
-            .status()
+            .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            status.success(),
-            "preload child failed for ancestor_replacement_cannot_truncate_an_external_file"
+            out.status.success() && stdout.contains("1 passed"),
+            "preload child did not pass 1 test for ancestor_replacement_cannot_truncate_an_external_file:\nstdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
         return;
     }

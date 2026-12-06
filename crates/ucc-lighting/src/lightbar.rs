@@ -829,6 +829,7 @@ impl LightbarController {
             if let Some(logo) = self.config.lid_logo {
                 self.lid_logo_welcome_done = true;
                 if logo.welcome_anim && self.has_lid_logo && !self.lid_closed {
+                    let front_started = self.animating;
                     if let Err(err) = self.start_lid_logo_animation(&logo) {
                         self.animating = false;
                         self.anim_started = None;
@@ -838,6 +839,9 @@ impl LightbarController {
                                 self.current_profile().mode,
                                 LightbarAnimation::Flash | LightbarAnimation::PulseOff
                             );
+                        if front_started {
+                            self.restore_front_idle_hardware();
+                        }
                         return Err(err);
                     }
                 }

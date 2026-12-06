@@ -136,7 +136,7 @@ pub fn drm_card_is_runtime_active(sys_root: &Path, sysfs: &dyn Sysfs, card_name:
     sysfs
         .read(&status_path)
         .ok()
-        .is_some_and(|status| status.trim() == "active")
+        .is_some_and(|status| matches!(status.trim(), "active" | "unsupported"))
 }
 
 #[cfg(target_os = "linux")]
@@ -501,13 +501,22 @@ mod tests {
         let suspended_path = tmp
             .path()
             .join("sys/class/drm/card1/device/power/runtime_status");
+        let unsupported_path = tmp
+            .path()
+            .join("sys/class/drm/card3/device/power/runtime_status");
         sysfs.set_file(&active_path, "active\n");
         sysfs.set_file(&suspended_path, "suspended\n");
+        sysfs.set_file(&unsupported_path, "unsupported\n");
 
         assert!(drm_card_is_runtime_active(
             tmp.path(),
             sysfs.as_ref(),
             "card0"
+        ));
+        assert!(drm_card_is_runtime_active(
+            tmp.path(),
+            sysfs.as_ref(),
+            "card3"
         ));
         assert!(!drm_card_is_runtime_active(
             tmp.path(),

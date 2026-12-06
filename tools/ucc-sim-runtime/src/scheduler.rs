@@ -232,7 +232,16 @@ impl DeterministicScheduler {
                     }
                     RetroPolicy::RescheduleNextTick { tick_ns } => {
                         let step = tick_ns.max(1);
-                        target_t_ns = frontier.t_ns.saturating_add(step);
+                        target_t_ns =
+                            frontier
+                                .t_ns
+                                .checked_add(step)
+                                .ok_or(SchedulerError::RetroEvent {
+                                    attempted_t_ns: t_ns,
+                                    attempted_phase: phase,
+                                    frontier_t_ns: frontier.t_ns,
+                                    frontier_phase: frontier.phase,
+                                })?;
                         target_microstep = 0;
                     }
                 }

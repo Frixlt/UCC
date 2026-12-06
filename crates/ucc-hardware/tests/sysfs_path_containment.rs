@@ -62,10 +62,10 @@ fn contained_write_survives_symlink_swap_after_validation() {
             .env("UCC_VERIFY_3F4_REEXEC", "1")
             .output()
             .expect("re-exec sysfs_path_containment with LD_PRELOAD");
+        let stdout = String::from_utf8_lossy(&child.stdout);
         assert!(
-            child.status.success(),
-            "LD_PRELOAD sysfs_path_containment child failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&child.stdout),
+            child.status.success() && stdout.contains("1 passed"),
+            "LD_PRELOAD sysfs_path_containment child did not pass 1 test:\nstdout: {stdout}\nstderr: {}",
             String::from_utf8_lossy(&child.stderr)
         );
         return;

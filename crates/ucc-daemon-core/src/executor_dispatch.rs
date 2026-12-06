@@ -272,12 +272,25 @@ impl ActionExecutor {
                 if profile_changed {
                     self.publish_profile_applied(effective_id.clone(), rev);
                 }
-                ActionOutcome::Applied {
-                    generation: rev,
-                    data: json!({
-                        "lease_id": handle.lease_id,
-                        "effective_profile_id": effective_id,
-                    }),
+                let data = json!({
+                    "lease_id": handle.lease_id,
+                    "effective_profile_id": effective_id,
+                });
+                let post_snap = self.state_store.load();
+                if profile_changed && post_snap.applied.mode_reapply_pending {
+                    ActionOutcome::PartiallyApplied {
+                        details: json!({
+                            "generation": rev,
+                            "mode_reapply_pending": true,
+                            "transition_status": post_snap.transition_status.as_str(),
+                            "data": data,
+                        }),
+                    }
+                } else {
+                    ActionOutcome::Applied {
+                        generation: rev,
+                        data,
+                    }
                 }
             }
             ActionPayload::Core(CoreCommand::ClearTempProfile) => {
@@ -296,14 +309,26 @@ impl ActionExecutor {
                             });
                             r
                         };
-                        let effective_id =
-                            self.state_store.load().desired.active_profile_id.clone();
-                        ActionOutcome::Applied {
-                            generation: rev,
-                            data: json!({
-                                "revoked_count": revoked.len(),
-                                "effective_profile_id": effective_id,
-                            }),
+                        let post_snap = self.state_store.load();
+                        let effective_id = post_snap.desired.active_profile_id.clone();
+                        let data = json!({
+                            "revoked_count": revoked.len(),
+                            "effective_profile_id": effective_id,
+                        });
+                        if changed.is_some() && post_snap.applied.mode_reapply_pending {
+                            ActionOutcome::PartiallyApplied {
+                                details: json!({
+                                    "generation": rev,
+                                    "mode_reapply_pending": true,
+                                    "transition_status": post_snap.transition_status.as_str(),
+                                    "data": data,
+                                }),
+                            }
+                        } else {
+                            ActionOutcome::Applied {
+                                generation: rev,
+                                data,
+                            }
                         }
                     }
                     Err(err) => {
@@ -420,9 +445,21 @@ impl ActionExecutor {
                             if profile_changed {
                                 self.publish_profile_applied(effective_id, rev);
                             }
+                            let data = json!({ "lease_id": handle.lease_id });
+                            let post_snap = self.state_store.load();
+                            if profile_changed && post_snap.applied.mode_reapply_pending {
+                                return ActionOutcome::PartiallyApplied {
+                                    details: json!({
+                                        "generation": rev,
+                                        "mode_reapply_pending": true,
+                                        "transition_status": post_snap.transition_status.as_str(),
+                                        "data": data,
+                                    }),
+                                };
+                            }
                             return ActionOutcome::Applied {
                                 generation: rev,
-                                data: json!({ "lease_id": handle.lease_id }),
+                                data,
                             };
                         }
                         ActionOutcome::Applied {
@@ -450,14 +487,26 @@ impl ActionExecutor {
                     Ok(handle) => {
                         if handle.resource == LeaseResource::TempProfile {
                             match self.reconcile_temp_profile_locked(now_ns) {
-                                Ok(_) => {
+                                Ok(changed) => {
                                     let snap = self.state_store.load();
-                                    ActionOutcome::Applied {
-                                        generation: snap.published_revision,
-                                        data: json!({
-                                            "released_lease_id": handle.lease_id,
-                                            "effective_profile_id": snap.desired.active_profile_id,
-                                        }),
+                                    let data = json!({
+                                        "released_lease_id": handle.lease_id,
+                                        "effective_profile_id": snap.desired.active_profile_id,
+                                    });
+                                    if changed.is_some() && snap.applied.mode_reapply_pending {
+                                        ActionOutcome::PartiallyApplied {
+                                            details: json!({
+                                                "generation": snap.published_revision,
+                                                "mode_reapply_pending": true,
+                                                "transition_status": snap.transition_status.as_str(),
+                                                "data": data,
+                                            }),
+                                        }
+                                    } else {
+                                        ActionOutcome::Applied {
+                                            generation: snap.published_revision,
+                                            data,
+                                        }
                                     }
                                 }
                                 Err(err) => {

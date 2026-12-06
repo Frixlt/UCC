@@ -167,7 +167,7 @@ fn root_replacement_cannot_authorize_an_external_file() {
         let _lock = E16_TEST_MUTEX.lock().unwrap();
 
         let exe = std::env::current_exe().unwrap();
-        let status = Command::new(exe)
+        let out = Command::new(exe)
             .env("LD_PRELOAD", &so_path)
             .env("UCC_PRELOAD_CHILD", "1")
             .args([
@@ -175,11 +175,13 @@ fn root_replacement_cannot_authorize_an_external_file() {
                 "root_replacement_cannot_authorize_an_external_file",
                 "--nocapture",
             ])
-            .status()
+            .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            status.success(),
-            "preload child failed for root_replacement_cannot_authorize_an_external_file"
+            out.status.success() && stdout.contains("1 passed"),
+            "preload child did not pass 1 test for root_replacement_cannot_authorize_an_external_file:\nstdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
         return;
     }

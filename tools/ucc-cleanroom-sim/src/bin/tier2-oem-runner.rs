@@ -535,7 +535,14 @@ fn run() -> Result<bool, String> {
     let manifest = LocalFwManifest::load_from_env(&cli.repo_root)
         .map_err(|e| format!("UCC_LOCAL_FW_MANIFEST validation failed: {e}"))?;
 
-    let rom = read_regular_file_bounded(&manifest.ec_rom.path, MAX_ROM_READ_BYTES, "ec_rom")?;
+    let canonical_repo =
+        fs::canonicalize(&cli.repo_root).map_err(|e| format!("canonicalize repo_root: {e}"))?;
+    let canonical_rom =
+        fs::canonicalize(&manifest.ec_rom.path).map_err(|e| format!("canonicalize ec_rom: {e}"))?;
+    if canonical_rom.starts_with(&canonical_repo) {
+        return Err("ec_rom must live outside the git repository".into());
+    }
+    let rom = read_regular_file_bounded(&canonical_rom, MAX_ROM_READ_BYTES, "ec_rom")?;
     let rom_sha = sha256_hex(&rom);
     if rom_sha != manifest.ec_rom.sha256.to_ascii_lowercase() {
         return Err("runtime ec_rom sha256 mismatch".into());

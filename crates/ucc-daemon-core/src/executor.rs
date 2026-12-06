@@ -638,8 +638,15 @@ impl ActionExecutor {
             }
         }
 
-        if let ActionOutcome::Applied { generation, .. } = &outcome {
-            self.event_bus.notify_stream(*generation);
+        match &outcome {
+            ActionOutcome::Applied { generation, .. } => {
+                self.event_bus.notify_stream(*generation);
+            }
+            ActionOutcome::PartiallyApplied { .. } | ActionOutcome::OutcomeUnknown { .. } => {
+                self.event_bus
+                    .notify_stream(self.state_store.load().published_revision);
+            }
+            _ => {}
         }
 
         outcome

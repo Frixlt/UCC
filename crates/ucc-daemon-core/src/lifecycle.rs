@@ -522,9 +522,12 @@ impl LifecycleCoordinator {
                 st.observed.set_domain_health_preserving_poison("ec", h);
             }
             if let Some(ts) = transition_status {
-                let keep_unknown = *st.transition_status == TransitionStatus::Unknown
-                    && (st.applied.durability_unknown || st.applied.mode_reapply_pending);
-                if !keep_unknown || ts == TransitionStatus::Unknown {
+                let keep_degraded = matches!(
+                    *st.transition_status,
+                    TransitionStatus::Unknown | TransitionStatus::PartialDegraded
+                ) && (st.applied.durability_unknown
+                    || st.applied.mode_reapply_pending);
+                if !keep_degraded || ts == TransitionStatus::Unknown {
                     *st.transition_status = ts;
                 }
             }
