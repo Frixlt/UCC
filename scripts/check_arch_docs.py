@@ -241,8 +241,7 @@ LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
 _ASCII_LOWER_TABLE = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
 _DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
 _OPERATION_REGION_EC_LOWER_RE = re.compile(
-    rb"\boperationregion\s*\([^,)]*,\s*(?:embeddedcontrol|0x0*3|0*3)\b",
-    re.DOTALL,
+    rb"\boperationregion\s*\([^,)]*,\s*(?:embeddedcontrol|0x0*3|0*3)\b"
 )
 ACPI_TABLE_TEXT_RE = re.compile(rb"\b(?:DSDT|SSDT)\b", re.IGNORECASE)
 ACPI_TABLE_SIGNATURES: tuple[bytes, ...] = (b"DSDT", b"SSDT", b"FACP")
@@ -1180,17 +1179,18 @@ ICNS_PNG_OR_JP2_TYPES: frozenset[bytes] = frozenset(
         b"icp6",
     }
 )
+ICNS_EXACT_MASK_SIZES: dict[bytes, int] = {
+    b"s8mk": 256,
+    b"l8mk": 1024,
+    b"h8mk": 2304,
+    b"t8mk": 16384,
+}
 ICNS_LEGACY_MAX_PAYLOAD: dict[bytes, int] = {
     b"is32": 4096,
     b"il32": 16384,
     b"ih32": 32768,
     b"it32": 65536,
-    b"s8mk": 1024,
-    b"l8mk": 4096,
-    b"h8mk": 16384,
-    b"t8mk": 65536,
     b"TOC ": 4096,
-    b"icnV": 4,
 }
 
 
@@ -1320,7 +1320,7 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
             return False
         covered_bytes += end - start
         prev_end = end
-    return (total - prev_end) <= 64 and (total - covered_bytes) <= 64
+    return (total - covered_bytes) <= 64
 
 
 def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
@@ -1376,7 +1376,9 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
                 sub_size = struct.unpack("<I", data[sub_off + 4 : sub_off + 8])[0]
                 sub_payload = sub_off + 8
                 sub_next = sub_payload + sub_size + (sub_size & 1)
-                if sub_next > sub_end:
+                if sub_next == sub_end + 1 and (sub_size & 1) == 1:
+                    sub_next = sub_end
+                elif sub_next > sub_end:
                     return False
                 if sub_fourcc == b"VP8 ":
                     if sub_size < 10 or data[sub_payload + 3 : sub_payload + 6] != b"\x9d\x01\x2a":
@@ -1532,6 +1534,9 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
                 return False
         elif ostype == b"icnV":
             if payload_len != 4:
+                return False
+        elif ostype in ICNS_EXACT_MASK_SIZES:
+            if payload_len != ICNS_EXACT_MASK_SIZES[ostype]:
                 return False
         elif ostype in ICNS_LEGACY_MAX_PAYLOAD:
             if payload_len == 0 or payload_len > ICNS_LEGACY_MAX_PAYLOAD[ostype]:

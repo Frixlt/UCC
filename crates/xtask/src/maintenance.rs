@@ -497,7 +497,16 @@ fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
     let mut dst_file = dst_opts
         .open(&tmp)
         .map_err(|e| format!("Failed creating private copy {}: {e}", tmp.display()))?;
-    if let Err(e) = io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all()) {
+    let copy_res = (|| -> io::Result<()> {
+        io::copy(&mut src_file, &mut dst_file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        dst_file.sync_all()
+    })();
+    if let Err(e) = copy_res {
         drop(dst_file);
         let _ = fs::remove_file(&tmp);
         return Err(format!(
@@ -533,6 +542,11 @@ fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<Strin
         writer: &mut dst_file,
     };
     let digest = match sha256_reader(tee).and_then(|(_, d)| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         dst_file.sync_all()?;
         Ok(d)
     }) {
@@ -887,22 +901,78 @@ fn has_child_tag(body: &str, tag: &str) -> bool {
 }
 
 fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
-    let mut pos = 0;
-    while let Some(rel) = tag[pos..].find(attr) {
-        let start = pos + rel;
-        let before_ok = start == 0 || tag.as_bytes()[start - 1].is_ascii_whitespace();
-        let after = start + attr.len();
-        if before_ok && tag[after..].starts_with('=') {
-            let rest = &tag[after + 1..];
-            if let Some(q) = rest.as_bytes().first().copied() {
-                if q == b'"' || q == b'\'' {
-                    if let Some(end) = rest[1..].find(q as char) {
-                        return Some(rest[1..1 + end].to_string());
-                    }
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    if i < len && bytes[i] == b'<' {
+        i += 1;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+            i += 1;
+        }
+    }
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name_end = i;
+        if name_start == name_end {
+            i += 1;
+            continue;
+        }
+        let key = &tag[name_start..name_end];
+
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' {
+            i += 1;
+            let val_start = i;
+            while i < len && bytes[i] != q {
+                i += 1;
+            }
+            if i < len && bytes[i] == q {
+                let val_end = i;
+                i += 1;
+                if key == attr {
+                    return Some(tag[val_start..val_end].to_string());
                 }
+            } else {
+                break;
+            }
+        } else {
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/'
+            {
+                i += 1;
             }
         }
-        pos = after;
     }
     None
 }
@@ -1318,13 +1388,23 @@ pub fn prepare_deployment(
         "arch = x86_64".to_string(),
         "license = GPL-3.0-or-later".to_string(),
         "backup = etc/ucc/settings".to_string(),
+    ];
+    for autostart_rel in [
+        "etc/xdg/autostart/ucc-desktop-tray.desktop",
+        "etc/xdg/autostart/ucc-session-agent.desktop",
+    ] {
+        if stage.join(autostart_rel).is_file() {
+            metadata.push(format!("backup = {autostart_rel}"));
+        }
+    }
+    metadata.extend([
         format!("provides = uniwill-control-center={epoch_prefix}{base_version}"),
         format!("provides = frixit-control-center={epoch_prefix}{base_version}"),
         "conflict = uniwill-control-center".to_string(),
         "conflict = uniwill-control-center-mechrevo".to_string(),
         "conflict = frixit-control-center".to_string(),
         "replaces = frixit-control-center".to_string(),
-    ];
+    ]);
     for dep in [
         "qt6-base",
         "qt6-charts",
@@ -1342,6 +1422,12 @@ pub fn prepare_deployment(
         &(metadata.join("\n") + "\n"),
         0o644,
     )?;
+    let install_script = repo_root.join("ucc.install");
+    if install_script.is_file() {
+        let install_content = fs::read_to_string(&install_script)
+            .map_err(|e| format!("Failed reading {}: {e}", install_script.display()))?;
+        write_private_file(&stage.join(".INSTALL"), &install_content, 0o644)?;
+    }
 
     let package_name = format!("{PACKAGE_NAME}-{version}-x86_64.pkg.tar.zst");
     let package_path = bundle.join(&package_name);
@@ -2152,7 +2238,48 @@ impl<'a> DesktopTransition<'a> {
         )
     }
 
+    fn resolve_safe_home_path(&self, relative: &str, action: &str) -> Result<PathBuf, String> {
+        if relative.starts_with('/') {
+            return Err(format!("Absolute transition path rejected: {relative}"));
+        }
+        let canonical_home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
+        let safe_rel = sanitize_root_relative_path(relative)?;
+        let mut target = canonical_home.clone();
+        for comp in safe_rel.components() {
+            target.push(comp);
+            match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "Refusing to {action} desktop file through symlink: {}",
+                        target.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("Failed inspecting {}: {e}", target.display()));
+                }
+            }
+        }
+        if fs::symlink_metadata(&target).is_ok() {
+            let canonical_target = fs::canonicalize(&target)
+                .map_err(|e| format!("Failed resolving {}: {e}", target.display()))?;
+            if !canonical_target.starts_with(&canonical_home) {
+                return Err(format!(
+                    "Desktop {action} path escapes home {}: {relative}",
+                    canonical_home.display()
+                ));
+            }
+        }
+        Ok(target)
+    }
+
     pub fn quiesce(&self, source: &Path) -> Result<DesktopTransitionState, String> {
+        let mut origins = Vec::with_capacity(DESKTOP_FILES.len());
+        for relative in DESKTOP_FILES {
+            origins.push((relative, self.resolve_safe_home_path(relative, "quiesce")?));
+        }
+
         create_private_dir(&self.directory, "Failed creating state dir")?;
 
         let resolved_source = fs::canonicalize(source)
@@ -2161,9 +2288,22 @@ impl<'a> DesktopTransition<'a> {
             .to_string();
 
         let mut files = BTreeMap::new();
-        for relative in DESKTOP_FILES {
-            let origin = self.home.join(relative);
-            let exists = origin.exists();
+        for (relative, origin) in origins {
+            let exists = match fs::symlink_metadata(&origin) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to quiesce desktop file through symlink: {}",
+                            origin.display()
+                        ));
+                    }
+                    true
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(format!("Failed inspecting {}: {e}", origin.display()));
+                }
+            };
             files.insert(relative.to_string(), exists);
             if exists {
                 let target = self.directory.join("files").join(relative);
@@ -2215,12 +2355,13 @@ impl<'a> DesktopTransition<'a> {
     }
 
     pub fn activate(&self, preferences: &Path) -> Result<DesktopTransitionState, String> {
+        let desktop_override =
+            self.resolve_safe_home_path(".config/autostart/control-center.desktop", "activate")?;
         let mut state = self.load()?;
         if run_unchecked(self.runner, "systemctl", &["is-active", "uccd.service"])?.status != 0 {
             return Err("The system UCC daemon is not active".to_string());
         }
 
-        let desktop_override = self.home.join(".config/autostart/control-center.desktop");
         write_private_file(
             &desktop_override,
             "[Desktop Entry]\nType=Application\nName=Control Center (replaced by UCC)\nHidden=true\n",
@@ -3153,5 +3294,87 @@ mod tests {
         let summary = parse_junit_xml(&xml_path).unwrap();
         assert_eq!(summary.total, 4);
         assert_eq!(summary.failed_names, vec!["real_fail"]);
+    }
+
+    #[test]
+    fn extract_xml_attr_skips_quoted_values_and_handles_spaces_around_equals() {
+        let tag = r#"<testcase classname="suite name='test_gui_audit'" name="test_critical">"#;
+        assert_eq!(
+            extract_xml_attr(tag, "name").as_deref(),
+            Some("test_critical")
+        );
+        assert_eq!(
+            extract_xml_attr(tag, "classname").as_deref(),
+            Some("suite name='test_gui_audit'")
+        );
+
+        let spaced =
+            r#"<testcase classname = "suite name='test_gui_audit'" name = 'test_critical' />"#;
+        assert_eq!(
+            extract_xml_attr(spaced, "name").as_deref(),
+            Some("test_critical")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_transition_quiesce_and_activate_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("old-tcc");
+        let outside = tmp.path().join("outside");
+        let prefs = tmp.path().join("prefs.json");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(&prefs, "{}").unwrap();
+
+        // 1. Dangling symlink at desktop file path must be rejected by quiesce()
+        let home_dangling = tmp.path().join("home-dangling");
+        let autostart_dangling = home_dangling.join(".config/autostart");
+        fs::create_dir_all(&autostart_dangling).unwrap();
+        symlink(
+            outside.join("nonexistent.desktop"),
+            autostart_dangling.join("control-center.desktop"),
+        )
+        .unwrap();
+        let runner = MockRunner::default();
+        let transition_dangling =
+            DesktopTransition::new(&tmp.path().join("state-dangling"), &home_dangling, &runner);
+        let err = transition_dangling.quiesce(&source).unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection for dangling symlink in quiesce, got: {err}"
+        );
+
+        // 2. Symlinked parent directory under home must be rejected by quiesce()
+        let home_dirlink = tmp.path().join("home-dirlink");
+        fs::create_dir_all(home_dirlink.join(".config")).unwrap();
+        symlink(&outside, home_dirlink.join(".config/autostart")).unwrap();
+        let transition_dirlink =
+            DesktopTransition::new(&tmp.path().join("state-dirlink"), &home_dirlink, &runner);
+        let err = transition_dirlink.quiesce(&source).unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection for parent dir in quiesce, got: {err}"
+        );
+
+        // 3. Symlink introduced before activate() must be rejected without writing outside home
+        let home_act = tmp.path().join("home-act");
+        fs::create_dir_all(&home_act).unwrap();
+        let mut transition_act =
+            DesktopTransition::new(&tmp.path().join("state-act"), &home_act, &runner)
+                .without_user_unit_dir();
+        transition_act.poll_interval = Duration::ZERO;
+        transition_act.quiesce(&source).unwrap();
+
+        fs::create_dir_all(home_act.join(".config")).unwrap();
+        symlink(&outside, home_act.join(".config/autostart")).unwrap();
+        let err = transition_act.activate(&prefs).unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection in activate, got: {err}"
+        );
+        assert!(!outside.join("control-center.desktop").exists());
     }
 }

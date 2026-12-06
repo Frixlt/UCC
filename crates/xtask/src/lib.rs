@@ -162,23 +162,98 @@ pub fn sha256_reader<R: io::Read>(mut reader: R) -> io::Result<(u64, String)> {
 /// `Cargo.toml` inherits `rust-version.workspace = true`.
 ///
 /// Returns `((major, minor), discovered_members)` on success.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == '#' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
 pub fn verify_workspace_msrv_and_members(
     workspace_root: &std::path::Path,
     label: &str,
 ) -> Result<((u32, u32), Vec<String>), String> {
     let root_cargo = std::fs::read_to_string(workspace_root.join("Cargo.toml"))
         .map_err(|e| format!("{label} Cargo.toml must exist: {e}"))?;
-    let msrv_line = root_cargo
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("rust-version = \""))
-        .ok_or_else(|| {
-            format!("{label} Cargo.toml [workspace.package] must declare rust-version")
-        })?;
-    let ver_str = msrv_line
-        .strip_prefix("rust-version = \"")
-        .and_then(|s| s.strip_suffix('"'))
-        .ok_or_else(|| format!("{label} rust-version must be a quoted string"))?;
+
+    let mut section = "";
+    let mut ver_str: Option<String> = None;
+    let mut found_members = false;
+    let mut in_members = false;
+    let mut members_closed = false;
+    let mut members_buf = String::new();
+
+    for raw_line in root_cargo.lines() {
+        let code = strip_toml_comment(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if in_members {
+            if let Some(close_idx) = code.find(']') {
+                members_buf.push_str(&code[..close_idx]);
+                in_members = false;
+                members_closed = true;
+            } else {
+                members_buf.push_str(code);
+                members_buf.push('\n');
+            }
+            continue;
+        }
+        if code.starts_with('[') {
+            section = code;
+            continue;
+        }
+        if section == "[workspace.package]" && ver_str.is_none() {
+            if let Some(rest) = code.strip_prefix("rust-version") {
+                let rest = rest.trim_start();
+                if let Some(val_part) = rest.strip_prefix('=') {
+                    let val = val_part.trim();
+                    let unquoted = val
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .ok_or_else(|| format!("{label} rust-version must be a quoted string"))?;
+                    ver_str = Some(unquoted.to_string());
+                }
+            }
+        } else if section == "[workspace]" && !found_members {
+            if let Some(rest) = code.strip_prefix("members") {
+                let rest = rest.trim_start();
+                if let Some(after_eq) = rest.strip_prefix('=') {
+                    let after_eq = after_eq.trim_start();
+                    if let Some(after_bracket) = after_eq.strip_prefix('[') {
+                        found_members = true;
+                        in_members = true;
+                        if let Some(close_idx) = after_bracket.find(']') {
+                            members_buf.push_str(&after_bracket[..close_idx]);
+                            in_members = false;
+                            members_closed = true;
+                        } else {
+                            members_buf.push_str(after_bracket);
+                            members_buf.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ver_str = ver_str.ok_or_else(|| {
+        format!("{label} Cargo.toml [workspace.package] must declare rust-version")
+    })?;
     let mut parts = ver_str.split('.');
     let major: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let minor: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -188,17 +263,23 @@ pub fn verify_workspace_msrv_and_members(
         ));
     }
 
-    let members_start = root_cargo
-        .find("members = [")
-        .ok_or_else(|| format!("{label} Cargo.toml must define [workspace] members = [...]"))?;
-    let after = &root_cargo[members_start + "members = [".len()..];
-    let members_end = after
-        .find(']')
-        .ok_or_else(|| format!("{label} closing bracket for workspace members missing"))?;
-    let members: Vec<String> = after[..members_end]
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim().trim_end_matches(',').trim();
+    if !found_members {
+        return Err(format!(
+            "{label} Cargo.toml must define [workspace] members = [...]"
+        ));
+    }
+    if !members_closed {
+        return Err(format!(
+            "{label} closing bracket for workspace members missing"
+        ));
+    }
+    let members: Vec<String> = members_buf
+        .split(',')
+        .filter_map(|item| {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
             Some(trimmed.strip_prefix('"')?.strip_suffix('"')?.to_string())
         })
         .collect();
@@ -214,7 +295,7 @@ pub fn verify_workspace_msrv_and_members(
             .map_err(|e| format!("Failed to read {}: {e}", manifest.display()))?;
         if !content
             .lines()
-            .map(str::trim)
+            .map(|l| strip_toml_comment(l).trim())
             .any(|l| l == "rust-version.workspace = true")
         {
             return Err(format!(
@@ -225,4 +306,45 @@ pub fn verify_workspace_msrv_and_members(
     }
 
     Ok(((major, minor), members))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_workspace_msrv_tracks_sections_comments_and_single_line_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("crates/a")).unwrap();
+        std::fs::create_dir_all(root.join("crates/b")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "# rust-version = \"1.50\"\n",
+                "[package]\n",
+                "rust-version = \"1.70\"\n",
+                "[workspace]\n",
+                "# members = [\"crates/ignored\"]\n",
+                "members = [\"crates/a\", \"crates/b\"] # inline\n",
+                "[workspace.package]\n",
+                "rust-version = \"1.91\" # msrv\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nrust-version.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/b/Cargo.toml"),
+            "[package]\nname = \"b\"\nrust-version.workspace = true # inherited\n",
+        )
+        .unwrap();
+
+        let (msrv, members) = verify_workspace_msrv_and_members(root, "test").unwrap();
+        assert_eq!(msrv, (1, 91));
+        assert_eq!(members, vec!["crates/a", "crates/b"]);
+    }
 }

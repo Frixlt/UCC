@@ -19,8 +19,10 @@ RUST_SUMMARY_RE = re.compile(
     r"^test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored",
     re.MULTILINE,
 )
-DBUS_SIGNAL_RE = re.compile(r"#\[zbus\(signal\)\]")
-DBUS_METHOD_RE = re.compile(r'#\[zbus\(name\s*=\s*"([^"]+)"\)\]')
+DBUS_ATTR_RE = re.compile(r"#\[zbus\(([^\[\]]*?)\)\]", re.DOTALL)
+DBUS_SIGNAL_WORD_RE = re.compile(r"\bsignal\b")
+DBUS_NAME_ARG_RE = re.compile(r'\bname\s*=\s*"([^"]+)"')
+QUOTED_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 
 SPDX_SOURCE_EXTS = {
     ".rs",
@@ -160,16 +162,66 @@ def parse_ctest_junit(xml_text: str, *, require_passing: bool = True) -> CTestSt
     return CTestStats(passed=passed, failed=failed, skipped=skipped, total=total)
 
 
+def _strip_rust_comments(text: str) -> str:
+    """Remove Rust `//` line comments and (possibly nested) `/* ... */` block comments."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(text[i])
+                    i += 1
+                elif c == '"':
+                    break
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def parse_dbus_interface(text: str) -> DbusApiStats:
     """Count production D-Bus methods and signals from `crates/ucc-dbus/src/interface.rs`."""
-    prod_text = text.split("#[cfg(test)]", 1)[0]
-    non_comment_lines = [
-        line for line in prod_text.splitlines() if not line.lstrip().startswith("//")
-    ]
-    cleaned = "\n".join(non_comment_lines)
+    cleaned = _strip_rust_comments(text).split("#[cfg(test)]", 1)[0]
 
-    signals = len(DBUS_SIGNAL_RE.findall(cleaned))
-    method_names = DBUS_METHOD_RE.findall(cleaned)
+    signals = 0
+    method_names: list[str] = []
+    for attr_body in DBUS_ATTR_RE.findall(cleaned):
+        body_no_strings = QUOTED_STR_RE.sub('""', attr_body)
+        if DBUS_SIGNAL_WORD_RE.search(body_no_strings):
+            signals += 1
+            continue
+        name_match = DBUS_NAME_ARG_RE.search(attr_body)
+        if name_match:
+            method_names.append(name_match.group(1))
+
     unique_methods = set(method_names)
 
     if len(method_names) != len(unique_methods):
@@ -254,6 +306,39 @@ def build_spdx_badge(spdx: SpdxStats) -> dict[str, object]:
     }
 
 
+def _require_int(value: object, field: str, *, min_value: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"Invalid integer for '{field}': expected int, got {type(value).__name__} ({value!r})"
+        )
+    if min_value is not None and value < min_value:
+        raise ValueError(f"Invalid value for '{field}': expected >= {min_value}, got {value}")
+    return value
+
+
+def _coerce_meta_int(value: object, field: str) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid metadata field '{field}': boolean is not a valid integer")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid metadata field '{field}': {value!r}") from exc
+
+
+def _load_json_dict(path: Path, label: str) -> dict[str, object]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {label} ({path}): {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"Invalid {label} ({path}): expected JSON object, got {type(raw).__name__}"
+        )
+    return raw
+
+
 def is_stale_publish(
     existing_meta: dict[str, object] | None,
     *,
@@ -264,12 +349,25 @@ def is_stale_publish(
     candidate_is_descendant: bool = False,
 ) -> tuple[bool, str]:
     """Return `(is_stale, reason)` to prevent older CI runs from overwriting newer badges."""
+    if existing_meta is None:
+        return False, "no existing badge metadata"
+    if not isinstance(existing_meta, dict):
+        raise ValueError(
+            f"Invalid existing badge metadata: expected dict, got {type(existing_meta).__name__}"
+        )
     if not existing_meta:
         return False, "no existing badge metadata"
 
-    prev_sha = str(existing_meta.get("commit_sha") or "")
-    prev_ts = int(existing_meta.get("commit_timestamp") or 0)
-    prev_run = int(existing_meta.get("run_number") or 0)
+    prev_sha_raw = existing_meta.get("commit_sha")
+    if prev_sha_raw is None:
+        prev_sha = ""
+    elif isinstance(prev_sha_raw, str):
+        prev_sha = prev_sha_raw
+    else:
+        raise ValueError(f"Invalid metadata field 'commit_sha': {prev_sha_raw!r}")
+
+    prev_ts = _coerce_meta_int(existing_meta.get("commit_timestamp"), "commit_timestamp")
+    prev_run = _coerce_meta_int(existing_meta.get("run_number"), "run_number")
 
     if prev_sha and prev_sha != commit_sha and existing_is_descendant:
         return True, f"existing commit {prev_sha[:12]} is a descendant of {commit_sha[:12]}"
@@ -346,12 +444,18 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
     meta_path = Path(args.existing_meta)
     existing_meta = None
     if meta_path.is_file():
-        existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        existing_meta = _load_json_dict(meta_path, "existing_meta")
 
     existing_is_descendant = False
     candidate_is_descendant = False
     if existing_meta and args.repo_root:
-        prev_sha = str(existing_meta.get("commit_sha") or "")
+        prev_sha_raw = existing_meta.get("commit_sha")
+        if prev_sha_raw is None:
+            prev_sha = ""
+        elif isinstance(prev_sha_raw, str):
+            prev_sha = prev_sha_raw
+        else:
+            raise ValueError(f"Invalid metadata field 'commit_sha': {prev_sha_raw!r}")
         if (
             prev_sha
             and prev_sha != args.commit_sha
@@ -404,22 +508,42 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
-    rust_raw = json.loads(Path(args.rust_stats).read_text(encoding="utf-8"))
-    ctest_raw = json.loads(Path(args.ctest_stats).read_text(encoding="utf-8"))
-    repo_raw = json.loads(Path(args.repo_stats).read_text(encoding="utf-8"))
+    rust_raw = _load_json_dict(Path(args.rust_stats), "rust_stats")
+    ctest_raw = _load_json_dict(Path(args.ctest_stats), "ctest_stats")
+    repo_raw = _load_json_dict(Path(args.repo_stats), "repo_stats")
 
-    rust = RustTestStats(**rust_raw)
-    ctest = CTestStats(**ctest_raw)
-    dbus = DbusApiStats(**repo_raw["dbus"])
+    dbus_raw = repo_raw.get("dbus")
+    if not isinstance(dbus_raw, dict):
+        raise ValueError("Missing or invalid 'dbus' object in repo_stats.")
+    spdx_raw = repo_raw.get("spdx")
+    if not isinstance(spdx_raw, dict):
+        raise ValueError("Missing or invalid 'spdx' object in repo_stats.")
+
+    rust = RustTestStats(
+        passed=_require_int(rust_raw.get("passed"), "rust.passed", min_value=0),
+        failed=_require_int(rust_raw.get("failed"), "rust.failed", min_value=0),
+        ignored=_require_int(rust_raw.get("ignored"), "rust.ignored", min_value=0),
+        suites=_require_int(rust_raw.get("suites"), "rust.suites", min_value=0),
+    )
+    ctest = CTestStats(
+        passed=_require_int(ctest_raw.get("passed"), "ctest.passed", min_value=0),
+        failed=_require_int(ctest_raw.get("failed"), "ctest.failed", min_value=0),
+        skipped=_require_int(ctest_raw.get("skipped"), "ctest.skipped", min_value=0),
+        total=_require_int(ctest_raw.get("total"), "ctest.total", min_value=0),
+    )
+    dbus = DbusApiStats(
+        methods=_require_int(dbus_raw.get("methods"), "dbus.methods", min_value=0),
+        signals=_require_int(dbus_raw.get("signals"), "dbus.signals", min_value=0),
+    )
     spdx = SpdxStats(
-        covered=int(repo_raw["spdx"]["covered"]),
-        total=int(repo_raw["spdx"]["total"]),
+        covered=_require_int(spdx_raw.get("covered"), "spdx.covered", min_value=0),
+        total=_require_int(spdx_raw.get("total"), "spdx.total", min_value=0),
         missing=(),
     )
 
-    if rust.failed > 0 or rust.passed <= 0:
+    if rust.failed != 0 or rust.passed <= 0 or rust.ignored < 0 or rust.suites <= 0:
         raise ValueError(f"Refusing to publish failing/empty Rust stats: {rust}")
-    if ctest.failed > 0 or ctest.passed <= 0:
+    if ctest.failed != 0 or ctest.passed <= 0 or ctest.skipped < 0 or ctest.total != ctest.passed + ctest.failed + ctest.skipped:
         raise ValueError(f"Refusing to publish failing/empty CTest stats: {ctest}")
     if dbus.methods <= 0 or dbus.signals <= 0:
         raise ValueError(f"Refusing to publish invalid D-Bus stats: {dbus}")

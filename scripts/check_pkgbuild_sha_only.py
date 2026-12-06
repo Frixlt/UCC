@@ -21,7 +21,7 @@ _DIFF_GIT_HEADER_TO_PATH: dict[str, str] = {
 }
 _OLD_SHA_RE = re.compile(r"^-_release_sha256='([0-9a-f]{64}|SKIP)'$")
 _NEW_SHA_RE = re.compile(r"^\+_release_sha256='[0-9a-f]{64}'$")
-_IN_PLACE_HUNK_RE = re.compile(r"^@@ -([0-9]+) \+\1 @@(?: .*)?$")
+_IN_PLACE_HUNK_RE = re.compile(r"^@@ -([1-9][0-9]*) \+\1 @@(?: .*)?$")
 _FORBIDDEN_LINE_SEPS = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 
 
@@ -114,7 +114,7 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
                 return False
             section = sections[current_idx]
             section_path = str(section[0])
-            if line.startswith("index "):
+            if line.startswith("index ") and not section[1]:
                 continue
             if line == f"--- a/{section_path}" and not section[1]:
                 section[1] = True
@@ -144,11 +144,9 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
         assert isinstance(change_lines, list)
         if not (has_minus and has_plus) or hunk_count != 1 or len(change_lines) != 2:
             return False
-        removed = [line for line in change_lines if line.startswith("-")]
-        added = [line for line in change_lines if line.startswith("+")]
-        if len(removed) != 1 or len(added) != 1:
+        if not (change_lines[0].startswith("-") and change_lines[1].startswith("+")):
             return False
-        if not (_OLD_SHA_RE.match(removed[0]) and _NEW_SHA_RE.match(added[0])):
+        if not (_OLD_SHA_RE.match(change_lines[0]) and _NEW_SHA_RE.match(change_lines[1])):
             return False
 
     return True
@@ -156,7 +154,7 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
 
 def _run_git(repo_root: pathlib.Path, args: list[str]) -> str:
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), *args],
+        ["git", "-c", "core.quotePath=true", "-C", str(repo_root), *args],
         check=True,
         capture_output=True,
     )
@@ -174,19 +172,34 @@ def detect_pkgbuild_sha_only(
         return False
 
     try:
-        _run_git(repo_root, ["rev-parse", "--verify", base_ref])
-        _run_git(repo_root, ["rev-parse", "--verify", head_ref])
-        diff_base = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
-        name_status = _run_git(repo_root, [*diff_base, "--name-status", base_ref, head_ref])
+        base_oid = _run_git(
+            repo_root, ["rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"]
+        ).strip()
+        head_oid = _run_git(
+            repo_root, ["rev-parse", "--verify", "--end-of-options", f"{head_ref}^{{commit}}"]
+        ).strip()
+        diff_base = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--ignore-submodules=none",
+        ]
+        name_status = _run_git(
+            repo_root, [*diff_base, "--name-status", base_oid, head_oid, "--"]
+        )
         if _parse_allowed_name_status(name_status) is None:
             return False
         allowed_args = sorted(_ALLOWED_PKGBUILDS)
         raw_diff = _run_git(
-            repo_root, [*diff_base, "--raw", base_ref, head_ref, "--", *allowed_args]
+            repo_root, [*diff_base, "--raw", base_oid, head_oid, "--", *allowed_args]
         )
         unified_diff = _run_git(
             repo_root,
-            [*diff_base, "--unified=0", base_ref, head_ref, "--", *allowed_args],
+            [*diff_base, "--unified=0", base_oid, head_oid, "--", *allowed_args],
         )
     except (subprocess.CalledProcessError, OSError, UnicodeDecodeError):
         return False

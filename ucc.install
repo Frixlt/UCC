@@ -48,6 +48,7 @@ ucc_recover_pacsave_configs() {
 # shellcheck disable=SC2120
 ucc_restore_settings() {
   local package_root="${1:-}"
+  local cleanup_backup=1
   if [ ! -e "$package_root/etc/ucc/settings" ] && [ ! -L "$package_root/etc/ucc/settings" ] &&
       [ -f "$package_root/var/lib/ucc/package-upgrade/settings" ] &&
       [ -f "$package_root/var/lib/ucc/package-upgrade/pending" ]; then
@@ -56,11 +57,16 @@ ucc_restore_settings() {
       if [ -f "$package_root/etc/ucc/settings.pacsave" ] && [ ! -L "$package_root/etc/ucc/settings.pacsave" ]; then
         rm -f "$package_root/etc/ucc/settings.pacsave"
       fi
+    else
+      cleanup_backup=0
+      echo ":: Warning: failed to restore /etc/ucc/settings; keeping backup in /var/lib/ucc/package-upgrade." >&2
     fi
   fi
-  rm -f "$package_root/var/lib/ucc/package-upgrade/pending"
-  rm -f "$package_root/var/lib/ucc/package-upgrade/settings"
-  rmdir "$package_root/var/lib/ucc/package-upgrade" 2>/dev/null || true
+  if [ "$cleanup_backup" -eq 1 ]; then
+    rm -f "$package_root/var/lib/ucc/package-upgrade/pending"
+    rm -f "$package_root/var/lib/ucc/package-upgrade/settings"
+    rmdir "$package_root/var/lib/ucc/package-upgrade" 2>/dev/null || true
+  fi
   ucc_recover_pacsave_configs "$package_root"
 }
 
@@ -117,16 +123,21 @@ ucc_sleep_hook_enabled() {
 
 # shellcheck disable=SC2120
 ucc_migrate_sleep_hook() {
+  local root_prefix="${1:-}"
   local state
-  state=$(ucc_sleep_hook_state "${1:-}")
+  local -a sc=(systemctl)
+  if [ -n "$root_prefix" ]; then
+    sc+=(--root="$root_prefix")
+  fi
+  state=$(ucc_sleep_hook_state "$root_prefix")
   case "$state" in
     enabled)
-      systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
-      systemctl enable --no-reload uccd-sleep.service 2>/dev/null || true
+      "${sc[@]}" disable --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+      "${sc[@]}" enable --no-reload uccd-sleep.service 2>/dev/null || true
       ;;
     enabled-runtime)
-      systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
-      systemctl enable --runtime --no-reload uccd-sleep.service 2>/dev/null || true
+      "${sc[@]}" disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+      "${sc[@]}" enable --runtime --no-reload uccd-sleep.service 2>/dev/null || true
       ;;
   esac
 }
@@ -167,5 +178,6 @@ pre_remove() {
 post_remove() {
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload 2>/dev/null || true
+    systemctl reload dbus.service 2>/dev/null || true
   fi
 }

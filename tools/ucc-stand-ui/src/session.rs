@@ -470,6 +470,7 @@ impl StandSession {
         if count == 0 {
             return Ok(());
         }
+        self.ensure_frame_capacity_for_steps(count)?;
         let (cursor, recorded_len) = {
             let branch = self
                 .branches
@@ -593,9 +594,13 @@ impl StandSession {
             ));
         }
         if let Some(ref res) = target_resource {
-            if res.trim().is_empty() || res.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            if res.trim().is_empty()
+                || res
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || is_bidi_control(c))
+            {
                 return Err(StandUiError::InvalidFaultRule(format!(
-                    "target resource `{res}` must be non-empty without whitespace or control characters"
+                    "target resource `{res}` must be non-empty without whitespace, control, or BiDi characters"
                 )));
             }
             let key =
@@ -605,6 +610,11 @@ impl StandSession {
                     "target resource `{res}` is not in canonical form (expected `{}`)",
                     key.canonical_label()
                 )));
+            }
+            if matches!(key, ResourceKey::Custom(ref name) if name.is_empty()) {
+                return Err(StandUiError::InvalidFaultRule(
+                    "custom target resource name must be non-empty".to_owned(),
+                ));
             }
             if matches!(
                 key,
@@ -644,10 +654,8 @@ impl StandSession {
                 .expect("active branch must exist");
             let frame = &branch.frames[branch.cursor];
             for rule in &frame.pending_fault_rules {
-                if rule.remaining_triggers != Some(0) {
-                    self.runtime.faults.remove_rule(rule.rule_id);
-                    removed_any = true;
-                }
+                self.runtime.faults.remove_rule(rule.rule_id);
+                removed_any = true;
             }
         }
         if removed_any {

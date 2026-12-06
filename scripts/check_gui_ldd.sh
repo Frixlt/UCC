@@ -76,6 +76,10 @@ elif [ -n "${UCC_LDD_OUTPUT_FILE:-}" ]; then
     echo "ERROR: UCC_LDD_OUTPUT_FILE does not exist: $UCC_LDD_OUTPUT_FILE" >&2
     exit 2
   fi
+  if [ ! -r "$UCC_LDD_OUTPUT_FILE" ]; then
+    echo "ERROR: UCC_LDD_OUTPUT_FILE is not readable: $UCC_LDD_OUTPUT_FILE" >&2
+    exit 2
+  fi
   ldd_out="$(<"$UCC_LDD_OUTPUT_FILE")"
 else
   if [ -z "$bin" ]; then

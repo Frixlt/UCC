@@ -98,8 +98,9 @@ jobs:
             tools -> tools/target
       # Intentional Linux-only exclusions (tracked in #46):
       # - ucc-hardware (and downstream ucc-lighting, uccd): contains unconditional Linux sysfs/ioctl
-      #   modules in crates/ucc-hardware/src/lib.rs; Windows hardware/service seams are covered by
-      #   linux-contract-tests until those modules are #[cfg(target_os = "linux")]-gated.
+      #   modules in crates/ucc-hardware/src/lib.rs; Windows hardware/service seam contract tests run
+      #   in build.yml (rust-primary) on push/pull_request (and manually via workflow_dispatch in
+      #   linux-contract-tests) until those modules are #[cfg(target_os = "linux")]-gated.
       # - ucc-desktop, ucc-session-agent: Linux XDG/SNI/systemd user session daemons.
       - name: Cross-check Windows-supported crates (including CLI & Phase 3 tools) for Windows GNU
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'

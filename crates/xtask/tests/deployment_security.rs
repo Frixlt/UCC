@@ -176,9 +176,26 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
             || block.contains("--tag")
             || block.contains("EXPECTED_VERSION")
     };
+    let reads_manifest_version = |block: &str| {
+        block.contains("Cargo.toml")
+            && (block.contains("workspace\\.package")
+                || block.contains("[workspace.package]")
+                || block.contains("ACTUAL_VERSION"))
+    };
+    let fails_on_mismatch = |block: &str| {
+        (block.contains("!=") || block.contains("does not match")) && block.contains("exit 1")
+    };
     assert!(
         checks_tag(verify_block),
-        "R17: release.yml verify job must validate the git tag against Cargo.toml manifest version"
+        "R17: release.yml verify job must read the git tag (GITHUB_REF_NAME)"
+    );
+    assert!(
+        reads_manifest_version(verify_block),
+        "R17: release.yml verify job must read the manifest version from Cargo.toml"
+    );
+    assert!(
+        fails_on_mismatch(verify_block),
+        "R17: release.yml verify job must compare the tag against the manifest version and fail on mismatch"
     );
     assert!(
         dist_only.contains("needs: [verify]") || dist_only.contains("needs: verify"),

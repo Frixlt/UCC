@@ -1,3 +1,6 @@
+# Примечание: автономные stand-доказательства (`STAND.TIER2`, `STAND.DRIVER`) могут переходить
+# в `verified` до закрытия upstream-пререквизитов при сохранении блокировки `release-gate`.
+
 schema_version = 1
 integration_sha = "e46bfb7584cc36dfe7ff68ba95b027bc1222b181"
 owner_scope = "Обязательные требования v1.2.0 GA и v2.0.0 GA. No-Go сохраняет требование и блокирует GA."
@@ -95,7 +98,7 @@ gate = "G-PROCESS"
 
 [[requirement]]
 id = "M16.IPC"
-requirement = "Сохранить текущие 130 методов и 7 сигналов двух Linux имён; добавить четыре M16 метода."
+requirement = "Сохранить 130 legacy-методов + 4 add-only M16-метода + TriggerLightbarNotification (итого 135 методов/7 сигналов) на двух Linux-именах."
 adr = ["ADR-12"]
 component = "ucc-contracts"
 release = "1.2.0"

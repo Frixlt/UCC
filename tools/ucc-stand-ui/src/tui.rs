@@ -193,8 +193,11 @@ fn sanitize_terminal_text_into(out: &mut String, s: &str) {
                         chars.next();
                     }
                 }
-                // Leave a subsequent ESC unconsumed so the next iteration parses its sequence.
-                Some('\x1b') => {}
+                // Leave a subsequent ESC or 8-bit C1 introducer unconsumed so the next iteration parses its sequence.
+                Some(
+                    '\x1b' | '\u{0090}' | '\u{0098}' | '\u{009B}' | '\u{009D}' | '\u{009E}'
+                    | '\u{009F}',
+                ) => {}
                 // Two-byte escape sequence
                 Some(_) => {
                     chars.next();
@@ -589,6 +592,9 @@ mod tests {
         assert_eq!(sanitize_terminal_text("\x1b\x1b\x1b[31mRED\x1b[0m"), "RED");
         assert_eq!(sanitize_terminal_text("\x1b\x1b]0;title\x07OK"), "OK");
         assert_eq!(sanitize_terminal_text("\x1b\x1b"), "");
+        assert_eq!(sanitize_terminal_text("\x1b\u{009B}31mRED"), "RED");
+        assert_eq!(sanitize_terminal_text("\x1b\u{009D}0;title\x07OK"), "OK");
+        assert_eq!(sanitize_terminal_text("\x1b\u{0090}dcs\x1b\\OK"), "OK");
     }
 
     #[test]
@@ -780,5 +786,36 @@ mod tests {
         );
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.contains("ERR: invalid UTF-8 input"));
+    }
+
+    #[test]
+    fn tui_play_is_atomic_when_exceeding_max_frames_per_branch() {
+        let mut session = StandSession::new(8, "tui-play-atomic-limit").with_limits(4, 4);
+        session.run_steps(2).unwrap();
+        assert_eq!(session.current_step(), 2);
+        assert_eq!(session.active_frames().len(), 3);
+
+        // Requesting 3 more steps would require 6 frames (> limit 4); must fail without partial mutation.
+        let err = apply_tui_action(&mut session, TuiAction::Play(3)).unwrap_err();
+        assert_eq!(
+            err,
+            StandUiError::FrameLimitExceeded {
+                branch: "main".to_string(),
+                max_frames: 4,
+            }
+        );
+        assert_eq!(session.current_step(), 2);
+        assert_eq!(session.active_frames().len(), 3);
+
+        // Also verify via interactive TUI loop: `play 3` fails atomically and resets `playing`.
+        let cmds = b"play 3\nq\n";
+        let mut out = Vec::new();
+        let summary = run_interactive_tui(&mut session, &cmds[..], &mut out, 80, false).unwrap();
+        assert_eq!(summary.commands_processed, 2);
+        assert_eq!(summary.final_step, 2);
+        assert!(!summary.playing);
+        assert_eq!(session.active_frames().len(), 3);
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("ERR: frame limit reached"));
     }
 }

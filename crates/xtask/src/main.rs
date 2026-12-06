@@ -167,7 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             if parsed.dry_run {
                 println!(
-                    "Dry-run complete for version {} ({} files checked):",
+                    "Dry-run complete for version {} ({} files would be updated):",
                     parsed.version,
                     changed.len()
                 );
@@ -715,6 +715,14 @@ fn parse_cargo_lock_packages(lock_content: &str) -> Vec<LockPkg<'_>> {
             });
             continue;
         }
+        if line.starts_with('[') {
+            if let Some(pkg) = current.take() {
+                if !pkg.name.is_empty() && !pkg.version.is_empty() {
+                    pkgs.push(pkg);
+                }
+            }
+            continue;
+        }
         if let Some(ref mut pkg) = current {
             if let Some(v) = extract_quoted(line, "name = ") {
                 pkg.name = v;
@@ -1188,34 +1196,69 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             let mut in_project = false;
             let mut numeric = None;
             let mut prerelease = None;
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("project(") {
-                    in_project = true;
+            for raw_line in content.lines() {
+                let code = raw_line.split('#').next().unwrap_or("");
+                let trimmed = code.trim();
+                if trimmed.is_empty() {
                     continue;
                 }
-                if in_project {
-                    if let Some(rest) = trimmed.strip_prefix("VERSION ") {
-                        numeric = Some(rest.trim().to_string());
+                if !in_project && trimmed.starts_with("project(") {
+                    in_project = true;
+                    let inner = &trimmed["project(".len()..];
+                    let closes = inner.contains(')');
+                    let segment = inner.split(')').next().unwrap_or(inner);
+                    if numeric.is_none() {
+                        let mut tokens = segment.split_whitespace();
+                        while let Some(tok) = tokens.next() {
+                            if tok == "VERSION" {
+                                if let Some(ver) = tokens.next() {
+                                    if !ver.is_empty() {
+                                        numeric = Some(ver.to_string());
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if trimmed.contains(')') {
+                    if closes {
                         in_project = false;
                     }
                     continue;
                 }
-                if let Some(rest) = trimmed.strip_prefix("set(") {
-                    let rest = rest.trim();
-                    if let Some(after_key) = rest.strip_prefix("UCC_PRERELEASE") {
-                        if after_key.is_empty()
-                            || after_key.starts_with(char::is_whitespace)
-                            || after_key.starts_with(')')
-                        {
-                            let after_key = after_key.trim();
-                            if let Some(q1) = after_key.find('"') {
-                                if let Some(q2) = after_key[q1 + 1..].find('"') {
-                                    let val = after_key[q1 + 1..q1 + 1 + q2].trim();
-                                    if !val.is_empty() {
-                                        prerelease = Some(val.to_string());
+                if in_project {
+                    let closes = trimmed.contains(')');
+                    let segment = trimmed.split(')').next().unwrap_or(trimmed);
+                    if numeric.is_none() {
+                        let mut tokens = segment.split_whitespace();
+                        while let Some(tok) = tokens.next() {
+                            if tok == "VERSION" {
+                                if let Some(ver) = tokens.next() {
+                                    if !ver.is_empty() {
+                                        numeric = Some(ver.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if closes {
+                        in_project = false;
+                    }
+                    continue;
+                }
+                if prerelease.is_none() {
+                    if let Some(rest) = trimmed.strip_prefix("set(") {
+                        let rest = rest.trim_start();
+                        if let Some(after_key) = rest.strip_prefix("UCC_PRERELEASE") {
+                            if after_key.is_empty()
+                                || after_key.starts_with(char::is_whitespace)
+                                || after_key.starts_with(')')
+                            {
+                                let after_key = after_key.trim();
+                                if let Some(q1) = after_key.find('"') {
+                                    if let Some(q2) = after_key[q1 + 1..].find('"') {
+                                        let val = after_key[q1 + 1..q1 + 1 + q2].trim();
+                                        if !val.is_empty() {
+                                            prerelease = Some(val.to_string());
+                                        }
                                     }
                                 }
                             }
@@ -1390,24 +1433,88 @@ fn rewrite_manifest_version(
             }
         }
         ManifestKind::CMakeLists => {
+            fn replace_cmake_project_version(
+                line: &str,
+                search_start: usize,
+                code_end: usize,
+                new_base: &str,
+            ) -> Option<String> {
+                let seg_end = search_start
+                    + line[search_start..code_end]
+                        .find(')')
+                        .unwrap_or(code_end - search_start);
+                let mut i = search_start;
+                let bytes = line.as_bytes();
+                while i < seg_end {
+                    while i < seg_end && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    let tok_start = i;
+                    while i < seg_end && !bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    let tok_end = i;
+                    if &line[tok_start..tok_end] == "VERSION" {
+                        while i < seg_end && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        let ver_start = i;
+                        while i < seg_end && !bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        let ver_end = i;
+                        if ver_start < ver_end {
+                            return Some(format!(
+                                "{}{}{}",
+                                &line[..ver_start],
+                                new_base,
+                                &line[ver_end..]
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+
             let (base, pre) = split_semver_prerelease(new_version);
             let pre_str = pre.unwrap_or("");
             let mut in_project = false;
             let mut replaced = false;
             let mut updated_pre = false;
             for line in &mut lines {
-                let trimmed = line.trim();
-                if trimmed.starts_with("project(") {
+                let code_end = line.find('#').unwrap_or(line.len());
+                let code = &line[..code_end];
+                let trimmed = code.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !in_project && trimmed.starts_with("project(") {
                     in_project = true;
+                    let leading_ws = code.len() - code.trim_start().len();
+                    let search_start = leading_ws + "project(".len();
+                    let closes_project = line[search_start..code_end].contains(')');
+                    if !replaced {
+                        if let Some(updated) =
+                            replace_cmake_project_version(line, search_start, code_end, base)
+                        {
+                            *line = updated;
+                            replaced = true;
+                        }
+                    }
+                    if closes_project {
+                        in_project = false;
+                    }
                     continue;
                 }
                 if in_project {
-                    let closes_project = trimmed.contains(')');
-                    if trimmed.starts_with("VERSION ") {
-                        let indent: String =
-                            line.chars().take_while(|c| c.is_whitespace()).collect();
-                        *line = format!("{indent}VERSION {base}");
-                        replaced = true;
+                    let closes_project = code.contains(')');
+                    if !replaced {
+                        if let Some(updated) =
+                            replace_cmake_project_version(line, 0, code_end, base)
+                        {
+                            *line = updated;
+                            replaced = true;
+                        }
                     }
                     if closes_project {
                         in_project = false;
@@ -1895,5 +2002,73 @@ mod tests {
         let outside_git = tmp.path();
         fs::write(outside_git.join(".release-commit"), "abc1234\n").unwrap();
         assert_eq!(current_git_short_sha(outside_git), "abc1234");
+    }
+
+    #[test]
+    fn parse_cargo_lock_packages_ignores_patch_unused_section() {
+        let lock = concat!(
+            "version = 4\n\n",
+            "[[package]]\n",
+            "name = \"real-crate\"\n",
+            "version = \"1.2.3\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "checksum = \"deadbeef\"\n\n",
+            "[[patch.unused]]\n",
+            "name = \"unused-patch\"\n",
+            "version = \"9.9.9\"\n",
+            "source = \"registry+https://example.invalid/index\"\n",
+            "checksum = \"badc0ffe\"\n\n",
+            "[[package]]\n",
+            "name = \"second-crate\"\n",
+            "version = \"0.5.0\"\n",
+        );
+        let pkgs = parse_cargo_lock_packages(lock);
+        assert_eq!(pkgs.len(), 2);
+        assert_eq!(pkgs[0].name, "real-crate");
+        assert_eq!(pkgs[0].version, "1.2.3");
+        assert_eq!(pkgs[0].checksum, Some("deadbeef"));
+        assert_eq!(pkgs[1].name, "second-crate");
+        assert_eq!(pkgs[1].version, "0.5.0");
+    }
+
+    #[test]
+    fn cmake_manifest_handles_single_line_closing_paren_and_comments() {
+        let single_line = concat!(
+            "# project(fake VERSION 9.9.9 LANGUAGES CXX)\n",
+            "project(ucc VERSION 1.2.0 LANGUAGES CXX) # inline comment\n",
+            "# set( UCC_PRERELEASE \"ignored\" )\n",
+            "set( UCC_PRERELEASE \"\" )\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CMakeLists, single_line).unwrap(),
+            "1.2.0"
+        );
+        let rewritten_single =
+            rewrite_manifest_version(ManifestKind::CMakeLists, single_line, "2.1.0-rc.1").unwrap();
+        assert!(rewritten_single.contains("# project(fake VERSION 9.9.9 LANGUAGES CXX)"));
+        assert!(
+            rewritten_single.contains("project(ucc VERSION 2.1.0 LANGUAGES CXX) # inline comment")
+        );
+        assert!(rewritten_single.contains("# set( UCC_PRERELEASE \"ignored\" )"));
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CMakeLists, &rewritten_single).unwrap(),
+            "2.1.0-rc.1"
+        );
+
+        let closing_paren = concat!(
+            "project(ucc # comment with )\n",
+            "  VERSION 1.2.0) # trailing\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CMakeLists, closing_paren).unwrap(),
+            "1.2.0"
+        );
+        let rewritten_close =
+            rewrite_manifest_version(ManifestKind::CMakeLists, closing_paren, "1.3.0").unwrap();
+        assert!(rewritten_close.contains("  VERSION 1.3.0) # trailing"));
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CMakeLists, &rewritten_close).unwrap(),
+            "1.3.0"
+        );
     }
 }

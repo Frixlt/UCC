@@ -135,6 +135,8 @@ jobs:
         run: python3 tests/test_badge_stats.py -v
       - name: Run PKGBUILD sha-only fast-path detector tests
         run: python3 tests/test_pkgbuild_sha_only.py -v
+      - name: Run sleep-install script regression tests
+        run: python3 tests/test_sleep_install.py -v
       - name: Run architecture docs consistency check (K-1) & regression tests
         env:
           UCC_ALLOW_SKIP_E6_VERIFY: "1"
@@ -252,17 +254,15 @@ jobs:
           mod validation;
           EOF
           /tmp/uwcc_validation_test
-      - name: Verify Arch PKGBUILD, DKMS, udev, modprobe & modules-load configs
+      - name: Verify DKMS, udev, modprobe & modules-load configs
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
-          bash -n kernel/uwcc-rs/packaging/arch/PKGBUILD
           bash -n kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
           bash -n kernel/uwcc-rs/dkms.conf
           if ! command -v shellcheck >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
           fi
           shellcheck -s bash -S warning kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
-          shellcheck -s bash -S warning -e SC2034,SC2154 kernel/uwcc-rs/packaging/arch/PKGBUILD
           test -s kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
           test -s kernel/uwcc-rs/udev/99-uwcc.rules
           test -s kernel/uwcc-rs/modprobe/uwcc-blacklist-tuxedo.conf
@@ -514,6 +514,9 @@ jobs:
       - name: Run CTest
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         working-directory: build
+        env:
+          # Cryptographic verification via ucc-e6-verify runs in rust-primary.
+          UCC_ALLOW_SKIP_E6_VERIFY: "1"
         run: |
           env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
             UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \

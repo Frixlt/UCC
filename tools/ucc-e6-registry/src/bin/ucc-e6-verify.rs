@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -18,6 +19,7 @@ use ucc_e6_registry::{
 use zeroize::Zeroizing;
 
 const SEED_LEN: usize = 32;
+const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
@@ -30,10 +32,17 @@ struct SignedOutput {
 }
 
 fn read_all<R: Read>(input: &mut R) -> Result<Vec<u8>, String> {
+    let limit = (MAX_PAYLOAD_BYTES as u64).saturating_add(1);
     let mut buf = Vec::new();
     input
+        .take(limit)
         .read_to_end(&mut buf)
         .map_err(|e| format!("failed to read stdin: {e}"))?;
+    if buf.len() > MAX_PAYLOAD_BYTES {
+        return Err(format!(
+            "stdin payload exceeds maximum allowed size of {MAX_PAYLOAD_BYTES} bytes"
+        ));
+    }
     Ok(buf)
 }
 
@@ -157,6 +166,19 @@ fn run_with_io<R: Read, W: Write>(
     }
 }
 
+fn collect_utf8_args<I>(args: I) -> Result<Vec<String>, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    args.into_iter()
+        .enumerate()
+        .map(|(idx, arg)| {
+            arg.into_string()
+                .map_err(|_| format!("argument at index {idx} is not valid UTF-8"))
+        })
+        .collect()
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -164,7 +186,13 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
+    let args = match collect_utf8_args(env::args_os()) {
+        Ok(args) => args,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
@@ -177,10 +205,65 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use std::io::Cursor;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!("{prefix}_{}_{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn new(key: &'static str) -> Self {
+            let prev = env::var_os(key);
+            Self { key, prev }
+        }
+
+        fn set<V: AsRef<OsStr>>(&self, val: V) {
+            env::set_var(self.key, val);
+        }
+
+        fn remove(&self) {
+            env::remove_var(self.key);
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => env::set_var(self.key, v),
+                None => env::remove_var(self.key),
+            }
+        }
+    }
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -223,15 +306,14 @@ mod tests {
     #[test]
     fn read_seed_secret_prioritizes_file_over_env_and_diagnoses_errors() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = env::temp_dir().join(format!("ucc_e6_cli_seed_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TempDirGuard::new("ucc_e6_cli_seed_test");
 
-        let seed_file = dir.join("ed.seed");
+        let seed_file = dir.path().join("ed.seed");
         fs::write(&seed_file, format!("{}\n", "22".repeat(SEED_LEN))).unwrap();
 
         let env_var = "UCC_E6_TEST_SEED_SECRET_HEX";
-        env::set_var(env_var, "11".repeat(SEED_LEN));
+        let env_guard = EnvVarGuard::new(env_var);
+        env_guard.set("11".repeat(SEED_LEN));
 
         // --ed25519-seed-file takes precedence over env var.
         let mut flags = BTreeMap::new();
@@ -259,7 +341,7 @@ mod tests {
         );
 
         // Invalid hex in env reports the env var as source.
-        env::set_var(env_var, "not-valid-hex");
+        env_guard.set("not-valid-hex");
         let err_env_hex = read_seed_secret(&empty_flags, "--ed25519-seed-file", env_var)
             .expect_err("invalid hex in env must fail");
         assert!(
@@ -268,7 +350,7 @@ mod tests {
         );
 
         // VarError::NotPresent produces missing seed error.
-        env::remove_var(env_var);
+        env_guard.remove();
         let err_missing = read_seed_secret(&empty_flags, "--ed25519-seed-file", env_var)
             .expect_err("missing env and file must fail");
         assert!(
@@ -279,29 +361,24 @@ mod tests {
         // VarError::NotUnicode produces distinct UTF-8 diagnostic.
         #[cfg(unix)]
         {
-            use std::ffi::OsString;
             use std::os::unix::ffi::OsStringExt;
-            env::set_var(env_var, OsString::from_vec(vec![0xff, 0xfe]));
+            env_guard.set(OsString::from_vec(vec![0xff, 0xfe]));
             let err_utf8 = read_seed_secret(&empty_flags, "--ed25519-seed-file", env_var)
                 .expect_err("non-UTF-8 env var must fail");
-            env::remove_var(env_var);
+            env_guard.remove();
             assert!(
                 err_utf8.contains("not valid UTF-8"),
                 "expected UTF-8 error, got: {err_utf8}"
             );
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn sign_hybrid_and_verify_hybrid_round_trip() {
-        let dir = env::temp_dir().join(format!("ucc_e6_cli_roundtrip_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TempDirGuard::new("ucc_e6_cli_roundtrip");
 
-        let ed_seed_path = dir.join("ed25519.seed");
-        let ml_seed_path = dir.join("mldsa87.seed");
+        let ed_seed_path = dir.path().join("ed25519.seed");
+        let ml_seed_path = dir.path().join("mldsa87.seed");
         fs::write(&ed_seed_path, "31".repeat(SEED_LEN)).unwrap();
         fs::write(&ml_seed_path, "c1".repeat(SEED_LEN)).unwrap();
 
@@ -365,7 +442,148 @@ mod tests {
             .is_err(),
             "tampered payload must be rejected"
         );
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn run_with_io_covers_help_unknown_subcommand_missing_flags_and_env_signing() {
+        // --help and -h succeed and write usage text.
+        for flag in ["--help", "-h"] {
+            let mut out = Vec::new();
+            run_with_io(
+                &strings(&["ucc-e6-verify", flag]),
+                &mut Cursor::new(b""),
+                &mut out,
+            )
+            .expect("help flag must succeed");
+            let text = String::from_utf8(out).expect("UTF-8 usage");
+            assert!(
+                text.contains("Usage: ucc-e6-verify"),
+                "expected usage output for {flag}, got: {text}"
+            );
+
+            // Extra argument after --help / -h must fail.
+            let err = run_with_io(
+                &strings(&["ucc-e6-verify", flag, "extra"]),
+                &mut Cursor::new(b""),
+                &mut Vec::new(),
+            )
+            .expect_err("extra arg after help must fail");
+            assert!(
+                err.contains("unexpected argument"),
+                "expected unexpected argument error, got: {err}"
+            );
+        }
+
+        // Missing or unknown subcommand returns usage error.
+        for args in [
+            strings(&["ucc-e6-verify"]),
+            strings(&["ucc-e6-verify", "bogus-subcommand"]),
+        ] {
+            let err = run_with_io(&args, &mut Cursor::new(b""), &mut Vec::new())
+                .expect_err("unknown or empty subcommand must fail");
+            assert!(
+                err.contains("usage: ucc-e6-verify"),
+                "expected usage error, got: {err}"
+            );
+        }
+
+        // verify-hybrid missing required flags fails with clear diagnostic.
+        let err_missing_all = run_with_io(
+            &strings(&["ucc-e6-verify", "verify-hybrid"]),
+            &mut Cursor::new(b"data"),
+            &mut Vec::new(),
+        )
+        .expect_err("verify-hybrid without flags must fail");
+        assert!(
+            err_missing_all.contains("missing required flag --ed25519-pk"),
+            "unexpected error: {err_missing_all}"
+        );
+
+        let err_missing_sig = run_with_io(
+            &strings(&[
+                "ucc-e6-verify",
+                "verify-hybrid",
+                "--ed25519-pk",
+                "aa",
+                "--mldsa87-pk",
+                "bb",
+                "--ed25519-sig",
+                "cc",
+            ]),
+            &mut Cursor::new(b"data"),
+            &mut Vec::new(),
+        )
+        .expect_err("verify-hybrid missing --mldsa87-sig must fail");
+        assert!(
+            err_missing_sig.contains("missing required flag --mldsa87-sig"),
+            "unexpected error: {err_missing_sig}"
+        );
+
+        // sign-hybrid via environment variables without --*-seed-file flags.
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ed_env = EnvVarGuard::new("UCC_E6_ED25519_SEED_HEX");
+        let ml_env = EnvVarGuard::new("UCC_E6_MLDSA87_SEED_HEX");
+        ed_env.set("41".repeat(SEED_LEN));
+        ml_env.set("d1".repeat(SEED_LEN));
+
+        let payload = b"UCC env-signed release payload";
+        let mut sign_out = Vec::new();
+        run_with_io(
+            &strings(&["ucc-e6-verify", "sign-hybrid"]),
+            &mut Cursor::new(payload),
+            &mut sign_out,
+        )
+        .expect("sign-hybrid via env must succeed");
+
+        let signed: SignedOutput =
+            serde_json::from_slice(&sign_out).expect("valid JSON SignedOutput");
+        run_with_io(
+            &[
+                "ucc-e6-verify".to_string(),
+                "verify-hybrid".to_string(),
+                "--ed25519-pk".to_string(),
+                signed.ed25519_public_key_hex,
+                "--mldsa87-pk".to_string(),
+                signed.ml_dsa_87_public_key_hex,
+                "--ed25519-sig".to_string(),
+                signed.ed25519_signature_hex,
+                "--mldsa87-sig".to_string(),
+                signed.ml_dsa_87_signature_hex,
+            ],
+            &mut Cursor::new(payload),
+            &mut Vec::new(),
+        )
+        .expect("verify-hybrid must accept env-signed payload");
+    }
+
+    #[test]
+    fn read_all_enforces_max_payload_limit_and_collect_utf8_args_fails_closed() {
+        let small = read_all(&mut Cursor::new(b"ok")).expect("small payload must succeed");
+        assert_eq!(small, b"ok");
+
+        let oversized = vec![0u8; MAX_PAYLOAD_BYTES + 1];
+        let err = read_all(&mut Cursor::new(oversized)).expect_err("oversized payload must fail");
+        assert!(
+            err.contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+
+        let valid = collect_utf8_args([OsString::from("ucc-e6-verify"), OsString::from("--help")])
+            .expect("valid UTF-8 args must succeed");
+        assert_eq!(valid, strings(&["ucc-e6-verify", "--help"]));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let err_utf8 = collect_utf8_args([
+                OsString::from("ucc-e6-verify"),
+                OsString::from_vec(vec![0xff, 0xfe]),
+            ])
+            .expect_err("non-UTF-8 arg must fail");
+            assert!(
+                err_utf8.contains("not valid UTF-8"),
+                "expected UTF-8 error, got: {err_utf8}"
+            );
+        }
     }
 }

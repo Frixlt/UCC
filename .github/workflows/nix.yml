@@ -90,7 +90,7 @@ jobs:
 
       - name: Evaluate NixOS module
         run: |
-          nix eval .#nixosModules.uccd --apply 'm: builtins.isFunction m || builtins.isAttrs m'
+          nix eval .#nixosModules.uccd --apply 'm: let mod = if builtins.isPath m then import m else m; in assert (builtins.isFunction mod || builtins.isAttrs mod); true'
 
       - name: Run flake checks (build, formatting)
         run: nix flake check --print-build-logs

@@ -107,6 +107,9 @@ fi
 %systemd_user_preun ucc-desktop-tray.service ucc-session-agent.service
 
 %postun
+if [ "$1" -eq 0 ] && [ -d /run/systemd/system ]; then
+  systemctl reload dbus.service 2>/dev/null || true
+fi
 %systemd_postun_with_restart uccd.service
 %systemd_postun uccd-sleep.service
 %systemd_user_postun ucc-desktop-tray.service ucc-session-agent.service

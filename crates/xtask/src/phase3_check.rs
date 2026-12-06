@@ -1008,7 +1008,7 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
             }
         } else if section == "workspace.lints.clippy" {
             if let Some(val) = parse_toml_string_field(&stmt, "disallowed_types") {
-                if val == "deny" {
+                if matches!(val.as_str(), "deny" | "forbid") {
                     has_deny = true;
                 }
             } else if let Some(inline_body) = stmt
@@ -1021,7 +1021,8 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
                 if split_toml_top_level_commas(inline_body)
                     .into_iter()
                     .any(|field| {
-                        parse_toml_string_field(field.trim(), "level").as_deref() == Some("deny")
+                        parse_toml_string_field(field.trim(), "level")
+                            .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid"))
                     })
                 {
                     has_deny = true;
@@ -1029,7 +1030,7 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
             }
         } else if section == "workspace.lints.clippy.disallowed_types" {
             if let Some(val) = parse_toml_string_field(&stmt, "level") {
-                if val == "deny" {
+                if matches!(val.as_str(), "deny" | "forbid") {
                     has_deny = true;
                 }
             }
@@ -1118,11 +1119,20 @@ fn parse_toml_string_literal(raw: &str) -> Option<String> {
         while i < bytes.len() {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
                 match bytes[i + 1] {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    other => out.push(other as char),
+                    b'"' => {
+                        out.push('"');
+                        i += 2;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 2;
+                    }
+                    _ => {
+                        let ch = inner[i + 1..].chars().next().unwrap_or(' ');
+                        out.push(ch);
+                        i += 1 + ch.len_utf8();
+                    }
                 }
-                i += 2;
             } else {
                 let ch = inner[i..].chars().next().unwrap_or(' ');
                 out.push(ch);
@@ -1337,6 +1347,8 @@ fn collect_crate_root_targets_with_statements(
                 continue;
             }
             let rel_target = match section.as_str() {
+                "" => parse_toml_string_field(stmt, "lib.path")
+                    .or_else(|| parse_toml_string_field(stmt, "package.build")),
                 "lib" | "bin" => parse_toml_string_field(stmt, "path"),
                 "package" => parse_toml_string_field(stmt, "build"),
                 _ => None,
@@ -1574,11 +1586,20 @@ fn parse_toml_string_array(raw: &str) -> Vec<String> {
                 while i < len {
                     if bytes[i] == b'\\' && i + 1 < len {
                         match bytes[i + 1] {
-                            b'"' => val.push('"'),
-                            b'\\' => val.push('\\'),
-                            other => val.push(other as char),
+                            b'"' => {
+                                val.push('"');
+                                i += 2;
+                            }
+                            b'\\' => {
+                                val.push('\\');
+                                i += 2;
+                            }
+                            _ => {
+                                let ch = inner[i + 1..].chars().next().unwrap_or(' ');
+                                val.push(ch);
+                                i += 1 + ch.len_utf8();
+                            }
                         }
-                        i += 2;
                     } else if bytes[i] == b'"' {
                         i += 1;
                         break;

@@ -740,4 +740,66 @@ mod tests {
         // Also verify a 128-char branch name is accepted (boundary check).
         session.create_branch("b".repeat(128)).unwrap();
     }
+
+    #[test]
+    fn run_steps_is_atomic_when_exceeding_max_frames_per_branch() {
+        let mut session = StandSession::new(71, "run-steps-atomic-limit").with_limits(4, 4);
+        session.run_steps(2).unwrap();
+        assert_eq!(session.current_step(), 2);
+        assert_eq!(session.active_frames().len(), 3);
+
+        // Rewind to step 1 (1 recorded frame ahead); requesting 3 steps needs 2 new frames -> 5 > 4.
+        session.seek_to_step(1).unwrap();
+        let sha_at_1 = session.inspector_view().snapshot_sha256;
+        assert_eq!(
+            session.run_steps(3).unwrap_err(),
+            StandUiError::FrameLimitExceeded {
+                branch: "main".to_string(),
+                max_frames: 4,
+            }
+        );
+        assert_eq!(session.current_step(), 1);
+        assert_eq!(session.active_frames().len(), 3);
+        assert_eq!(session.inspector_view().snapshot_sha256, sha_at_1);
+
+        // At tail (step 2), requesting 2 more steps needs 2 new frames -> 5 > 4; must not advance.
+        session.seek_to_step(2).unwrap();
+        assert_eq!(
+            session.run_steps(2).unwrap_err(),
+            StandUiError::FrameLimitExceeded {
+                branch: "main".to_string(),
+                max_frames: 4,
+            }
+        );
+        assert_eq!(session.current_step(), 2);
+        assert_eq!(session.active_frames().len(), 3);
+    }
+
+    #[test]
+    fn inject_fault_rejects_bidi_controls_and_empty_custom_resource() {
+        let mut session = StandSession::new(73, "fault-bidi-and-empty-custom");
+        for bad in [
+            "custom:",
+            "custom:foo\u{202E}bar",
+            "custom:\u{061C}x",
+            "custom:a\u{200E}b",
+            "custom:a\u{200F}b",
+            "custom:a\u{2066}b",
+            "custom:a\u{2069}b",
+        ] {
+            assert!(
+                matches!(
+                    session.inject_fault(
+                        Some(bad.to_string()),
+                        FaultPoint::BeforeStart,
+                        FaultKind::Timeout,
+                        Some(1),
+                    ),
+                    Err(StandUiError::InvalidFaultRule(_))
+                ),
+                "expected InvalidFaultRule for `{bad:?}`"
+            );
+        }
+        assert_eq!(session.inspector_view().pending_faults, 0);
+    }
 }

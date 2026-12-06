@@ -1532,7 +1532,7 @@ acceptance_tests = ["test_x"]
             )
 
     def test_r6_hardening_icns_jp2_png_webp_and_direct_acpi_checks(self) -> None:
-        # 1. ICNS: duplicate it32 OSType rejected; icnV requires payload_len == 4
+        # 1. ICNS: duplicate it32 OSType rejected; icnV requires payload_len == 4; 8-bit masks require exact size
         it32_elem = b"it32" + struct.pack(">I", 12) + b"\x01\x02\x03\x04"
         dup_it32_icns = b"icns" + struct.pack(">I", 8 + 2 * len(it32_elem)) + it32_elem + it32_elem
         self.assertFalse(check_arch_docs._is_valid_icns_structure(dup_it32_icns))
@@ -1545,7 +1545,15 @@ acceptance_tests = ["test_x"]
         good_icnv_icns = b"icns" + struct.pack(">I", 8 + len(good_icnv_elem)) + good_icnv_elem
         self.assertTrue(check_arch_docs._is_valid_icns_structure(good_icnv_icns))
 
-        # 3. JP2: jp2h subbox allowlist, no duplicate ihdr, jP only at offset==0 & box_len==12, direct check_acpi
+        oversized_t8mk_elem = b"t8mk" + struct.pack(">I", 8 + 16385) + (b"\xff" * 16385)
+        oversized_t8mk_icns = b"icns" + struct.pack(">I", 8 + len(oversized_t8mk_elem)) + oversized_t8mk_elem
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(oversized_t8mk_icns))
+
+        exact_t8mk_elem = b"t8mk" + struct.pack(">I", 8 + 16384) + (b"\xff" * 16384)
+        exact_t8mk_icns = b"icns" + struct.pack(">I", 8 + len(exact_t8mk_elem)) + exact_t8mk_elem
+        self.assertTrue(check_arch_docs._is_valid_icns_structure(exact_t8mk_icns))
+
+        # 2. JP2: jp2h subbox allowlist, no duplicate ihdr, jP only at offset==0 & box_len==12, direct check_acpi
         jp2_sig = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
         ftyp = struct.pack(">I", 20) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + b"jp2 "
         ihdr = struct.pack(">I", 22) + b"ihdr" + struct.pack(">IIHBBBB", 16, 16, 3, 7, 7, 0, 0)
@@ -1573,7 +1581,7 @@ acceptance_tests = ["test_x"]
         self.assertTrue(check_arch_docs._is_valid_jp2_structure(jp2_with_acpi, check_acpi=False))
         self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_with_acpi, check_acpi=True))
 
-        # 4. PNG: duplicate IHDR chunk rejected
+        # 3. PNG: duplicate IHDR chunk rejected
         png_ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
         dup_ihdr_png = (
             b"\x89PNG\r\n\x1a\n"
@@ -1584,7 +1592,7 @@ acceptance_tests = ["test_x"]
         )
         self.assertFalse(check_arch_docs._is_valid_png_structure(dup_ihdr_png))
 
-        # 5. WebP: ANIM chunk requires chunk_size == 6; direct check_acpi works on JPEG and WebP
+        # 4. WebP: ANIM chunk requires chunk_size == 6; animated ANMF (ALPH + odd VP8L / even VP8 ); direct check_acpi
         vp8_payload = b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"
         bad_anim_body = b"WEBP" + b"ANIM" + struct.pack("<I", 8) + b"\x00" * 8 + b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload
         self.assertFalse(
@@ -1594,6 +1602,20 @@ acceptance_tests = ["test_x"]
         self.assertTrue(
             check_arch_docs._is_valid_webp_structure(b"RIFF" + struct.pack("<I", len(good_anim_body)) + good_anim_body)
         )
+
+        vp8x_chunk = b"VP8X" + struct.pack("<I", 10) + b"\x12\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        anim_chunk = b"ANIM" + struct.pack("<I", 6) + b"\x00" * 6
+        alph_sub = b"ALPH" + struct.pack("<I", 2) + b"\x00\xff"
+        odd_vp8l_payload = b"\x2f\x00\x00\x00\x00"  # 5 bytes (odd), last sub-chunk in ANMF without trailing pad
+        odd_vp8l_sub = b"VP8L" + struct.pack("<I", len(odd_vp8l_payload)) + odd_vp8l_payload
+        anmf_odd_payload = (b"\x00" * 16) + alph_sub + odd_vp8l_sub
+        anmf_odd_chunk = b"ANMF" + struct.pack("<I", len(anmf_odd_payload)) + anmf_odd_payload + b"\x00"
+        even_vp8_sub = b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload
+        anmf_even_payload = (b"\x00" * 16) + even_vp8_sub
+        anmf_even_chunk = b"ANMF" + struct.pack("<I", len(anmf_even_payload)) + anmf_even_payload
+        animated_webp_body = b"WEBP" + vp8x_chunk + anim_chunk + anmf_odd_chunk + anmf_even_chunk
+        animated_webp = b"RIFF" + struct.pack("<I", len(animated_webp_body)) + animated_webp_body
+        self.assertTrue(check_arch_docs._is_valid_webp_structure(animated_webp))
 
         webp_acpi_body = b"WEBP" + b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload + b"EXIF" + struct.pack("<I", len(acpi_hdr)) + acpi_hdr
         webp_acpi = b"RIFF" + struct.pack("<I", len(webp_acpi_body)) + webp_acpi_body

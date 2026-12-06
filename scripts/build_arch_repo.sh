@@ -139,6 +139,9 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 require_build_inputs() {
   local req_var
@@ -613,11 +616,11 @@ EOF
 }
 
 verify_pacman_db_contents() {
-  local desc_list_raw files_tar_listing files_desc_raw files_list_raw
+  local db_tar_listing desc_list_raw files_tar_listing files_desc_raw files_list_raw
   local -a desc_entries=()
   local -a files_desc_entries=()
   local -a files_list_entries=()
-  local entry desc_content db_file db_sha expected_sha
+  local entry desc_content db_file db_sha expected_sha db_pgpsig expected_pgpsig
   local files_desc_content files_db_file files_db_sha files_entry files_entry_content
   local -A seen_files=()
 
@@ -635,7 +638,11 @@ verify_pacman_db_contents() {
     exit 1
   fi
 
-  desc_list_raw="$(tar -tzf ucc-rusted.db.tar.gz | grep '/desc$' || true)"
+  if ! db_tar_listing="$(tar -tzf ucc-rusted.db.tar.gz)"; then
+    echo "ERROR: ucc-rusted.db.tar.gz is not a valid gzip tar archive" >&2
+    exit 1
+  fi
+  desc_list_raw="$(grep '/desc$' <<<"$db_tar_listing" || true)"
   if [[ -n "$desc_list_raw" ]]; then
     mapfile -t desc_entries <<<"$desc_list_raw"
   fi
@@ -677,14 +684,26 @@ verify_pacman_db_contents() {
       echo "ERROR: missing %FILENAME% or %SHA256SUM% in db entry '${entry}'" >&2
       exit 1
     fi
-    if [[ -n "${seen_files[$db_file]:-}" ]]; then
-      echo "ERROR: duplicate %FILENAME% '${db_file}' in ucc-rusted.db.tar.gz" >&2
-      exit 1
-    fi
     expected_sha="$(awk -v target="$db_file" '{f=$2; sub(/^\.\//, "", f); if (f==target) {print $1; exit}}' SHA256SUMS)"
     if [[ -z "$expected_sha" || "$db_sha" != "$expected_sha" ]]; then
       echo "ERROR: db entry '${entry}' (${db_file}) SHA256 '${db_sha}' does not match verified SHA256SUMS ('${expected_sha}')" >&2
       exit 1
+    fi
+    if [[ -n "${seen_files["$db_file"]:-}" ]]; then
+      echo "ERROR: duplicate %FILENAME% '${db_file}' in ucc-rusted.db.tar.gz" >&2
+      exit 1
+    fi
+    db_pgpsig="$(awk '$0=="%PGPSIG%"{getline; print; exit}' <<<"$desc_content")"
+    if [[ -n "$db_pgpsig" ]]; then
+      if [[ ! -s "${db_file}.sig" ]]; then
+        echo "ERROR: db entry '${entry}' (${db_file}) contains %PGPSIG% but '${db_file}.sig' is missing" >&2
+        exit 1
+      fi
+      expected_pgpsig="$(base64 -w0 "${db_file}.sig")"
+      if [[ "$db_pgpsig" != "$expected_pgpsig" ]]; then
+        echo "ERROR: db entry '${entry}' (${db_file}) %PGPSIG% does not match '${db_file}.sig'" >&2
+        exit 1
+      fi
     fi
 
     files_desc_content="$(tar -xOzf ucc-rusted.files.tar.gz -- "$entry")"
@@ -741,11 +760,6 @@ run_finalize_signed() {
 
     verify_pacman_db_contents
 
-    gpg_detach_sign "ucc-rusted.db.tar.gz"
-    gpg_detach_sign "ucc-rusted.files.tar.gz"
-    cp "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.sig"
-    cp "ucc-rusted.files.tar.gz.sig" "ucc-rusted.files.sig"
-
     shopt -s nullglob
     local pkgs=(./*.pkg.tar.zst)
     shopt -u nullglob
@@ -762,6 +776,11 @@ run_finalize_signed() {
       fi
       gpg --batch --verify "${pkg}.sig" "$pkg"
     done
+
+    gpg_detach_sign "ucc-rusted.db.tar.gz"
+    gpg_detach_sign "ucc-rusted.files.tar.gz"
+    cp "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.sig"
+    cp "ucc-rusted.files.tar.gz.sig" "ucc-rusted.files.sig"
 
     gpg --batch --verify "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.tar.gz"
     gpg --batch --verify "ucc-rusted.db.sig" "ucc-rusted.db"

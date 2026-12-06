@@ -260,22 +260,56 @@ function stripBidi(s) {
   return String(s).replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '');
 }
 async function refresh() {
-  const res = await fetch('/api/state');
-  render(await res.json());
+  const errEl = document.getElementById('err');
+  errEl.textContent = '';
+  try {
+    const res = await fetch('/api/state');
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+    if (!res.ok) {
+      errEl.textContent = stripBidi((data && data.error) || `Refresh failed (${res.status})`);
+      return;
+    }
+    if (!data) {
+      errEl.textContent = 'Refresh failed: invalid JSON response';
+      return;
+    }
+    render(data);
+  } catch (e) {
+    errEl.textContent = stripBidi((e && e.message) ? `Refresh failed: ${e.message}` : 'Refresh failed');
+  }
 }
 async function act(payload) {
-  document.getElementById('err').textContent = '';
-  const res = await fetch('/api/action', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(payload)
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    document.getElementById('err').textContent = stripBidi(data.error || 'Action failed');
-    return;
+  const errEl = document.getElementById('err');
+  errEl.textContent = '';
+  try {
+    const res = await fetch('/api/action', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = null;
+    }
+    if (!res.ok) {
+      errEl.textContent = stripBidi((data && data.error) || `Action failed (${res.status})`);
+      return;
+    }
+    if (!data) {
+      errEl.textContent = 'Action failed: invalid JSON response';
+      return;
+    }
+    render(data);
+  } catch (e) {
+    errEl.textContent = stripBidi((e && e.message) ? `Action failed: ${e.message}` : 'Action failed');
   }
-  render(data);
 }
 function makeCard(title, value) {
   const card = document.createElement('div');
@@ -484,14 +518,18 @@ fn has_forbidden_header_ctl(s: &str) -> bool {
 fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
     let port = bound_addr.port();
     let host_lc = trim_http_ows(host).to_ascii_lowercase();
-    if host_lc == format!("127.0.0.1:{port}")
+    if (bound_addr.ip().is_loopback() && host_lc == bound_addr.to_string())
+        || host_lc == format!("127.0.0.1:{port}")
         || host_lc == format!("localhost:{port}")
         || host_lc == format!("[::1]:{port}")
     {
         return true;
     }
     if port == 80 {
-        return host_lc == "127.0.0.1" || host_lc == "localhost" || host_lc == "[::1]";
+        return (bound_addr.ip().is_loopback() && host_lc == bound_addr.ip().to_string())
+            || host_lc == "127.0.0.1"
+            || host_lc == "localhost"
+            || host_lc == "[::1]";
     }
     false
 }
@@ -499,14 +537,16 @@ fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
 fn is_allowed_origin(origin: &str, bound_addr: SocketAddr) -> bool {
     let port = bound_addr.port();
     let orig_lc = trim_http_ows(origin).to_ascii_lowercase();
-    if orig_lc == format!("http://127.0.0.1:{port}")
+    if (bound_addr.ip().is_loopback() && orig_lc == format!("http://{bound_addr}"))
+        || orig_lc == format!("http://127.0.0.1:{port}")
         || orig_lc == format!("http://localhost:{port}")
         || orig_lc == format!("http://[::1]:{port}")
     {
         return true;
     }
     if port == 80 {
-        return orig_lc == "http://127.0.0.1"
+        return (bound_addr.ip().is_loopback() && orig_lc == format!("http://{}", bound_addr.ip()))
+            || orig_lc == "http://127.0.0.1"
             || orig_lc == "http://localhost"
             || orig_lc == "http://[::1]";
     }
@@ -1352,6 +1392,9 @@ mod tests {
         assert!(INTERACTIVE_GUI_HTML.contains("Math.max(0, insp.total_steps - 1)"));
         assert!(INTERACTIVE_GUI_HTML.contains("action:'branch'"));
         assert!(INTERACTIVE_GUI_HTML.contains("action:'switch'"));
+        assert!(INTERACTIVE_GUI_HTML.contains("Refresh failed"));
+        assert!(INTERACTIVE_GUI_HTML.contains("Action failed"));
+        assert!(INTERACTIVE_GUI_HTML.contains("catch (e)"));
     }
 
     #[test]
@@ -1443,6 +1486,25 @@ mod tests {
         assert!(is_allowed_host("localhost", port80));
         assert!(is_allowed_host("[::1]", port80));
         assert!(!is_allowed_host("evil.example", port80));
+    }
+
+    #[test]
+    fn is_allowed_host_and_origin_permit_arbitrary_loopback_bound_addr() {
+        let non80: SocketAddr = "127.0.0.2:8787".parse().unwrap();
+        assert!(is_allowed_host("127.0.0.2:8787", non80));
+        assert!(!is_allowed_host("127.0.0.2", non80));
+        assert!(!is_allowed_host("127.0.0.3:8787", non80));
+        assert!(is_allowed_origin("http://127.0.0.2:8787", non80));
+        assert!(!is_allowed_origin("http://127.0.0.2", non80));
+        assert!(!is_allowed_origin("http://127.0.0.3:8787", non80));
+
+        let port80: SocketAddr = "127.0.0.2:80".parse().unwrap();
+        assert!(is_allowed_host("127.0.0.2:80", port80));
+        assert!(is_allowed_host("127.0.0.2", port80));
+        assert!(!is_allowed_host("127.0.0.3", port80));
+        assert!(is_allowed_origin("http://127.0.0.2:80", port80));
+        assert!(is_allowed_origin("http://127.0.0.2", port80));
+        assert!(!is_allowed_origin("http://127.0.0.3", port80));
     }
 
     #[test]

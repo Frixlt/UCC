@@ -795,13 +795,17 @@ impl DurableTrustFloor {
                 if !self
                     .retired_legacy_v2_key_ids
                     .is_superset(&existing.retired_legacy_v2_key_ids)
-                    || !self
-                        .retired_legacy_v2_ed25519_keys
-                        .is_superset(&existing.retired_legacy_v2_ed25519_keys)
                 {
-                    return Err(RegistryError::RollbackDetected {
-                        bundle_epoch: self.last_registry_epoch,
-                        current_epoch: existing.last_registry_epoch,
+                    return Err(RegistryError::TrustFloorRollback {
+                        field: "retired_legacy_v2_key_ids".to_string(),
+                    });
+                }
+                if !self
+                    .retired_legacy_v2_ed25519_keys
+                    .is_superset(&existing.retired_legacy_v2_ed25519_keys)
+                {
+                    return Err(RegistryError::TrustFloorRollback {
+                        field: "retired_legacy_v2_ed25519_keys".to_string(),
                     });
                 }
                 Ok(())
@@ -813,13 +817,13 @@ impl DurableTrustFloor {
         }
     }
 
-    /// Atomically persists the floor to `path` (`create_new` + `write` + `sync_all` + `rename` + parent dir `sync_all`).
+    /// Atomically persists the floor to `path` under both an in-process mutex and an OS-level
+    /// exclusive sidecar file lock (`create_new` + `write` + `sync_all` + `rename` + parent dir `sync_all`).
     pub fn save_atomic(&self, path: &Path) -> Result<(), RegistryError> {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.validate_fields()?;
-        self.ensure_monotonic_over_existing(path)?;
         let json = serde_json::to_string_pretty(self).map_err(|e| RegistryError::IoError {
             reason: e.to_string(),
         })?;
@@ -831,6 +835,20 @@ impl DurableTrustFloor {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("e6_trust_floor.json");
+        let lock_path = parent.join(format!(".{file_name}.lock"));
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| RegistryError::IoError {
+                reason: format!("failed to open lock file {}: {e}", lock_path.display()),
+            })?;
+        lock_file.lock().map_err(|e| RegistryError::IoError {
+            reason: format!("failed to lock {}: {e}", lock_path.display()),
+        })?;
+        self.ensure_monotonic_over_existing(path)?;
         let mut created: Option<(std::path::PathBuf, fs::File)> = None;
         for _ in 0..16 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -877,6 +895,31 @@ impl DurableTrustFloor {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
+        #[cfg(unix)]
+        let dir = {
+            #[cfg(test)]
+            if take_floor_unix_io_fault(FloorUnixIoFault::DirOpenErr) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(RegistryError::IoError {
+                    reason: format!(
+                        "pre-rename parent directory open failed for {}: injected I/O error",
+                        parent.display()
+                    ),
+                });
+            }
+            match fs::File::open(parent) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(RegistryError::IoError {
+                        reason: format!(
+                            "pre-rename parent directory open failed for {}: {e}",
+                            parent.display()
+                        ),
+                    });
+                }
+            }
+        };
         if let Err(e) = fs::rename(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(RegistryError::IoError {
@@ -885,21 +928,6 @@ impl DurableTrustFloor {
         }
         #[cfg(unix)]
         {
-            #[cfg(test)]
-            if take_floor_unix_io_fault(FloorUnixIoFault::DirOpenErr) {
-                return Err(RegistryError::DurabilityUncertain {
-                    reason: format!(
-                        "post-rename parent directory open failed for {}: injected I/O error",
-                        parent.display()
-                    ),
-                });
-            }
-            let dir = fs::File::open(parent).map_err(|e| RegistryError::DurabilityUncertain {
-                reason: format!(
-                    "post-rename parent directory open failed for {}: {e}",
-                    parent.display()
-                ),
-            })?;
             #[cfg(test)]
             if take_floor_unix_io_fault(FloorUnixIoFault::DirSyncEio) {
                 return Err(RegistryError::DurabilityUncertain {
@@ -920,6 +948,7 @@ impl DurableTrustFloor {
                 }
             }
         }
+        drop(lock_file);
         Ok(())
     }
 
@@ -1271,10 +1300,10 @@ impl UpgradeBundleV2ToV3 {
                         });
                     }
                     match (known_rec.status, incoming.status) {
-                        (
-                            KeyStatus::Active,
-                            KeyStatus::RotatedOut { .. } | KeyStatus::Revoked { .. },
-                        ) => {}
+                        (KeyStatus::Active, KeyStatus::RotatedOut { rotated_at_epoch })
+                            if rotated_at_epoch >= current_v2_epoch => {}
+                        (KeyStatus::Active, KeyStatus::Revoked { revoked_at_epoch })
+                            if revoked_at_epoch > current_v2_epoch => {}
                         (
                             KeyStatus::RotatedOut {
                                 rotated_at_epoch: old_r,
@@ -1288,7 +1317,7 @@ impl UpgradeBundleV2ToV3 {
                                 rotated_at_epoch: old_r,
                             },
                             KeyStatus::Revoked { revoked_at_epoch },
-                        ) if revoked_at_epoch >= old_r => {}
+                        ) if revoked_at_epoch >= old_r && revoked_at_epoch > current_v2_epoch => {}
                         (
                             KeyStatus::Revoked {
                                 revoked_at_epoch: old_r,
@@ -1422,6 +1451,9 @@ pub enum RegistryError {
         bundle_epoch: u64,
         current_epoch: u64,
     },
+
+    #[error("anti-rollback violation: trust floor cannot remove entries from `{field}`")]
+    TrustFloorRollback { field: String },
 
     #[error(
         "unsupported bundle schema_version {found} (expected {expected}; legacy v1/HMAC and v2/Ed25519-only bundles are rejected fail-closed)"
@@ -2205,7 +2237,13 @@ fn validate_key_record(key: &SigningKeyRecord, bundle_epoch: u64) -> Result<(), 
     for prefix in &key.allowed_capability_prefixes {
         validate_identifier_field("allowed_capability_prefixes", prefix)?;
     }
-    if key.created_at_epoch == 0 || key.created_at_epoch > bundle_epoch {
+    if key.created_at_epoch == 0 {
+        return Err(RegistryError::IllegalKeyTransition {
+            key_id: key.key_id.clone(),
+            reason: "created_at_epoch must be >= 1".to_string(),
+        });
+    }
+    if key.created_at_epoch > bundle_epoch {
         return Err(RegistryError::IllegalKeyTransition {
             key_id: key.key_id.clone(),
             reason: format!(
@@ -2487,6 +2525,29 @@ pub fn encode_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}_{}_{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn sample_hw() -> HardwareApplicability {
         HardwareApplicability {
             board_id: "MECHREVO-YAOSHI-16".to_string(),
@@ -2729,19 +2790,25 @@ mod tests {
             RegistryBundle::from_json_str(stripped_json),
             Err(RegistryError::MalformedBundleJson { .. })
         ));
+
+        // Unknown top-level field in v3 JSON rejected fail-closed (`#[serde(deny_unknown_fields)]`).
+        let unknown_field_json = r#"{"schema_version":3,"registry_epoch":2,"keys":{},"records":{},"bundle_signer_key_id":"k1","signature_algorithm":"hybrid-ed25519-ml-dsa-87","bundle_signature":{"ed25519_signature_hex":"00","ml_dsa_87_signature_hex":"00"},"unexpected":true}"#;
+        assert!(matches!(
+            RegistryBundle::from_json_str(unknown_field_json),
+            Err(RegistryError::MalformedBundleJson { .. })
+        ));
     }
 
     #[test]
     fn durable_floor_and_v2_to_v3_upgrade_enforce_anti_downgrade() {
-        let dir = std::env::temp_dir().join(format!("ucc_e6_floor_test_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let floor_path = dir.join("trust_floor.json");
+        let dir = TempDirGuard::new("ucc_e6_floor_test");
+        let floor_path = dir.path().join("trust_floor.json");
 
         let floor = DurableTrustFloor::new(3, 5).unwrap();
         floor.save_atomic(&floor_path).unwrap();
         let loaded = DurableTrustFloor::load(&floor_path).unwrap();
         assert_eq!(loaded, floor);
-        let _ = fs::remove_dir_all(&dir);
+        drop(dir);
 
         // Cannot initialize durable floor below v3.
         assert_eq!(
@@ -3232,12 +3299,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn issue_74_save_atomic_propagates_dir_open_failure_as_durability_uncertain() {
+    fn issue_74_save_atomic_propagates_dir_open_failure_as_io_error() {
         let _reset = FloorFaultReset;
-        let dir = std::env::temp_dir().join(format!("ucc_e6_issue74_open_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let floor_path = dir.join("trust_floor.json");
+        let dir = TempDirGuard::new("ucc_e6_issue74_open");
+        let floor_path = dir.path().join("trust_floor.json");
 
         DurableTrustFloor::new(3, 5)
             .unwrap()
@@ -3247,25 +3312,22 @@ mod tests {
         set_floor_unix_io_fault(FloorUnixIoFault::DirOpenErr);
         let err = raised
             .save_atomic(&floor_path)
-            .expect_err("post-rename dir open error must fail save_atomic");
+            .expect_err("pre-rename dir open error must fail save_atomic");
         assert!(
-            matches!(err, RegistryError::DurabilityUncertain { .. }),
-            "expected DurabilityUncertain, got {err:?}"
+            matches!(err, RegistryError::IoError { .. }),
+            "expected IoError before rename, got {err:?}"
         );
-        // Conservative in-memory floor retains raised epoch 7 rather than downgrading.
-        let reg = TrustedE6Registry::with_durable_floor(raised.clone()).unwrap();
-        assert_eq!(reg.registry_epoch(), 7);
-        let _ = fs::remove_dir_all(&dir);
+        // On-disk floor must remain untouched at epoch 5 because open failed before rename.
+        let persisted = DurableTrustFloor::load(&floor_path).unwrap();
+        assert_eq!(persisted.last_registry_epoch, 5);
     }
 
     #[cfg(unix)]
     #[test]
     fn issue_74_save_atomic_propagates_dir_sync_failure_as_durability_uncertain() {
         let _reset = FloorFaultReset;
-        let dir = std::env::temp_dir().join(format!("ucc_e6_issue74_sync_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let floor_path = dir.join("trust_floor.json");
+        let dir = TempDirGuard::new("ucc_e6_issue74_sync");
+        let floor_path = dir.path().join("trust_floor.json");
 
         DurableTrustFloor::new(3, 5)
             .unwrap()
@@ -3282,7 +3344,6 @@ mod tests {
         );
         let reg = TrustedE6Registry::with_durable_floor(raised.clone()).unwrap();
         assert_eq!(reg.registry_epoch(), 9);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3433,10 +3494,8 @@ mod tests {
         );
 
         // Persist DurableTrustFloor and verify cold-boot restoration + verify_bundle enforcement.
-        let dir = std::env::temp_dir().join(format!("ucc_e6_v2_retire_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let floor_path = dir.join("trust_floor.json");
+        let dir = TempDirGuard::new("ucc_e6_v2_retire");
+        let floor_path = dir.path().join("trust_floor.json");
         reg.durable_floor().save_atomic(&floor_path).unwrap();
         let loaded_floor = DurableTrustFloor::load(&floor_path).unwrap();
         let cold_reg =
@@ -3517,7 +3576,6 @@ mod tests {
                 expected: E6_REGISTRY_SCHEMA_VERSION,
             })
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3661,11 +3719,8 @@ mod tests {
 
     #[test]
     fn save_atomic_rejects_floor_rollback_on_epoch_schema_or_retired_sets() {
-        let dir =
-            std::env::temp_dir().join(format!("ucc_e6_floor_rollback_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let floor_path = dir.join("trust_floor.json");
+        let dir = TempDirGuard::new("ucc_e6_floor_rollback");
+        let floor_path = dir.path().join("trust_floor.json");
 
         let v2_sk = Ed25519SigningKey::from_bytes(&[0x66u8; 32]);
         let v2_pk_hex = encode_hex(&v2_sk.verifying_key().to_bytes());
@@ -3700,29 +3755,37 @@ mod tests {
             })
         );
 
-        // 3. Dropping retired_legacy_v2_key_ids entry rejected with RollbackDetected.
+        // 3. Dropping retired_legacy_v2_key_ids entry rejected with TrustFloorRollback.
         let mut dropped_id = initial.clone();
         dropped_id.last_registry_epoch = 11;
         dropped_id.retired_legacy_v2_key_ids.clear();
+        let err_id = dropped_id
+            .save_atomic(&floor_path)
+            .expect_err("shrinking retired_legacy_v2_key_ids must fail");
         assert_eq!(
-            dropped_id.save_atomic(&floor_path),
-            Err(RegistryError::RollbackDetected {
-                bundle_epoch: 11,
-                current_epoch: 10,
-            })
+            err_id,
+            RegistryError::TrustFloorRollback {
+                field: "retired_legacy_v2_key_ids".to_string(),
+            }
         );
+        assert!(err_id.to_string().contains("retired_legacy_v2_key_ids"));
 
-        // 4. Dropping retired_legacy_v2_ed25519_keys entry rejected with RollbackDetected.
+        // 4. Dropping retired_legacy_v2_ed25519_keys entry rejected with TrustFloorRollback.
         let mut dropped_pk = initial.clone();
         dropped_pk.last_registry_epoch = 11;
         dropped_pk.retired_legacy_v2_ed25519_keys.clear();
+        let err_pk = dropped_pk
+            .save_atomic(&floor_path)
+            .expect_err("shrinking retired_legacy_v2_ed25519_keys must fail");
         assert_eq!(
-            dropped_pk.save_atomic(&floor_path),
-            Err(RegistryError::RollbackDetected {
-                bundle_epoch: 11,
-                current_epoch: 10,
-            })
+            err_pk,
+            RegistryError::TrustFloorRollback {
+                field: "retired_legacy_v2_ed25519_keys".to_string(),
+            }
         );
+        assert!(err_pk
+            .to_string()
+            .contains("retired_legacy_v2_ed25519_keys"));
 
         // On-disk floor remains completely unchanged after all rejected rollbacks.
         assert_eq!(DurableTrustFloor::load(&floor_path).unwrap(), initial);
@@ -3735,8 +3798,6 @@ mod tests {
             .insert("v2-older".to_string());
         advanced.save_atomic(&floor_path).unwrap();
         assert_eq!(DurableTrustFloor::load(&floor_path).unwrap(), advanced);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3954,6 +4015,346 @@ mod tests {
             verify_hybrid_detached(&"0".repeat(64), &ml_pk, payload, &sig, "release-evidence"),
             Err(RegistryError::InvalidPublicKey {
                 key_id: "release-evidence".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn upgrade_v2_to_v3_with_known_v2_rejects_backdated_transitions() {
+        let v2_anchor_sk = Ed25519SigningKey::from_bytes(&[0x95u8; 32]);
+        let v2_anchor_pk_hex = encode_hex(&v2_anchor_sk.verifying_key().to_bytes());
+        let v2_aux_sk = Ed25519SigningKey::from_bytes(&[0x96u8; 32]);
+        let v2_aux_pk_hex = encode_hex(&v2_aux_sk.verifying_key().to_bytes());
+        let v3_signer =
+            MaintainerSigner::from_seed_refs("maint-v3-bd", &[0x97u8; 32], &[0x98u8; 32]).unwrap();
+
+        let build_upgrade = |aux_status: KeyStatus, aux_reason: Option<String>| {
+            let mut keys = BTreeMap::new();
+            keys.insert(
+                "maint-v2-root".to_string(),
+                VersionedKeyRecord::V2(LegacySigningKeyRecordV2 {
+                    key_id: "maint-v2-root".to_string(),
+                    ed25519_public_key_hex: v2_anchor_pk_hex.clone(),
+                    status: KeyStatus::RotatedOut {
+                        rotated_at_epoch: 4,
+                    },
+                    created_at_epoch: 1,
+                    revocation_reason: None,
+                }),
+            );
+            keys.insert(
+                "maint-v2-aux".to_string(),
+                VersionedKeyRecord::V2(LegacySigningKeyRecordV2 {
+                    key_id: "maint-v2-aux".to_string(),
+                    ed25519_public_key_hex: v2_aux_pk_hex.clone(),
+                    status: aux_status,
+                    created_at_epoch: 1,
+                    revocation_reason: aux_reason,
+                }),
+            );
+            keys.insert(
+                v3_signer.key_id().to_string(),
+                VersionedKeyRecord::V3(SigningKeyRecord {
+                    key_id: v3_signer.key_id().to_string(),
+                    ed25519_public_key_hex: v3_signer.ed25519_public_key_hex(),
+                    ml_dsa_87_public_key_hex: v3_signer.ml_dsa_87_public_key_hex(),
+                    key_fingerprint_sha256: v3_signer.key_fingerprint_sha256(),
+                    owner_role: "release-maintainer".to_string(),
+                    status: KeyStatus::Active,
+                    created_at_epoch: 5,
+                    expires_at_epoch: None,
+                    allowed_capability_prefixes: vec![],
+                    revocation_reason: None,
+                }),
+            );
+            let mut upgrade = UpgradeBundleV2ToV3 {
+                target_schema_version: E6_REGISTRY_SCHEMA_VERSION,
+                registry_epoch: 5,
+                signature_algorithm: SignatureAlgorithm::HybridEd25519MlDsa87,
+                keys,
+                v2_continuity_signer_key_id: "maint-v2-root".to_string(),
+                v2_continuity_ed25519_signature_hex: String::new(),
+                v3_self_attestation_key_id: v3_signer.key_id().to_string(),
+                v3_self_attestation_signature: HybridSignature {
+                    ed25519_signature_hex: String::new(),
+                    ml_dsa_87_signature_hex: String::new(),
+                },
+            };
+            let payload = upgrade.canonical_signing_payload();
+            upgrade.v2_continuity_ed25519_signature_hex =
+                encode_hex(&v2_anchor_sk.sign(&payload).to_bytes());
+            upgrade.v3_self_attestation_signature =
+                v3_signer.sign_payload_hybrid(&payload).unwrap();
+            upgrade
+        };
+
+        // Known Active v2 key at current_v2_epoch == 4.
+        let mut known_active = BTreeMap::new();
+        known_active.insert(
+            "maint-v2-aux".to_string(),
+            LegacySigningKeyRecordV2 {
+                key_id: "maint-v2-aux".to_string(),
+                ed25519_public_key_hex: v2_aux_pk_hex.clone(),
+                status: KeyStatus::Active,
+                created_at_epoch: 1,
+                revocation_reason: None,
+            },
+        );
+
+        // Active -> RotatedOut with rotated_at_epoch < current_v2_epoch (3 < 4) MUST fail.
+        let backdated_rot = build_upgrade(
+            KeyStatus::RotatedOut {
+                rotated_at_epoch: 3,
+            },
+            None,
+        );
+        assert!(matches!(
+            backdated_rot.verify_and_upgrade_with_known_v2(
+                "maint-v2-root",
+                &v2_anchor_pk_hex,
+                4,
+                &known_active,
+            ),
+            Err(RegistryError::IllegalKeyTransition { key_id, .. }) if key_id == "maint-v2-aux"
+        ));
+
+        // Active -> RotatedOut at rotated_at_epoch == current_v2_epoch (4) MUST succeed.
+        let valid_rot = build_upgrade(
+            KeyStatus::RotatedOut {
+                rotated_at_epoch: 4,
+            },
+            None,
+        );
+        valid_rot
+            .verify_and_upgrade_with_known_v2("maint-v2-root", &v2_anchor_pk_hex, 4, &known_active)
+            .expect("Active -> RotatedOut at current_v2_epoch must succeed");
+
+        // Active -> Revoked with revoked_at_epoch <= current_v2_epoch (4 <= 4) MUST fail.
+        let backdated_rev = build_upgrade(
+            KeyStatus::Revoked {
+                revoked_at_epoch: 4,
+            },
+            Some("backdated revocation".to_string()),
+        );
+        assert!(matches!(
+            backdated_rev.verify_and_upgrade_with_known_v2(
+                "maint-v2-root",
+                &v2_anchor_pk_hex,
+                4,
+                &known_active,
+            ),
+            Err(RegistryError::IllegalKeyTransition { key_id, .. }) if key_id == "maint-v2-aux"
+        ));
+
+        // Active -> Revoked at revoked_at_epoch > current_v2_epoch (5 > 4) MUST succeed.
+        let valid_rev = build_upgrade(
+            KeyStatus::Revoked {
+                revoked_at_epoch: 5,
+            },
+            Some("post-cutoff revocation".to_string()),
+        );
+        valid_rev
+            .verify_and_upgrade_with_known_v2("maint-v2-root", &v2_anchor_pk_hex, 4, &known_active)
+            .expect("Active -> Revoked after current_v2_epoch must succeed");
+
+        // Known RotatedOut(2) v2 key at current_v2_epoch == 4.
+        let mut known_rotated = BTreeMap::new();
+        known_rotated.insert(
+            "maint-v2-aux".to_string(),
+            LegacySigningKeyRecordV2 {
+                key_id: "maint-v2-aux".to_string(),
+                ed25519_public_key_hex: v2_aux_pk_hex,
+                status: KeyStatus::RotatedOut {
+                    rotated_at_epoch: 2,
+                },
+                created_at_epoch: 1,
+                revocation_reason: None,
+            },
+        );
+
+        // RotatedOut(2) -> Revoked(4) (<= current_v2_epoch) MUST fail even though 4 >= 2.
+        assert!(matches!(
+            backdated_rev.verify_and_upgrade_with_known_v2(
+                "maint-v2-root",
+                &v2_anchor_pk_hex,
+                4,
+                &known_rotated,
+            ),
+            Err(RegistryError::IllegalKeyTransition { key_id, .. }) if key_id == "maint-v2-aux"
+        ));
+
+        // RotatedOut(2) -> Revoked(5) (> current_v2_epoch) MUST succeed.
+        valid_rev
+            .verify_and_upgrade_with_known_v2("maint-v2-root", &v2_anchor_pk_hex, 4, &known_rotated)
+            .expect("RotatedOut -> Revoked after current_v2_epoch must succeed");
+    }
+
+    #[test]
+    fn capability_coverage_filters_expired_keys_min_level_applicability_and_picks_highest_level() {
+        let k_exp =
+            MaintainerSigner::from_seed_refs("cov-exp", &[0xa1u8; 32], &[0xb1u8; 32]).unwrap();
+        let k_perm =
+            MaintainerSigner::from_seed_refs("cov-perm", &[0xa2u8; 32], &[0xb2u8; 32]).unwrap();
+
+        let mut reg = TrustedE6Registry::new();
+        reg.register_public_key(
+            k_exp.key_id(),
+            "release-maintainer",
+            k_exp.ed25519_public_key_hex(),
+            k_exp.ml_dsa_87_public_key_hex(),
+            Some(2),
+            vec![],
+        )
+        .unwrap();
+
+        // Insert E6 record signed by k_exp while k_exp is valid (epoch 1 -> advances to 2).
+        let rec_exp = k_exp
+            .sign_record(
+                "rec-cov-exp",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                reg.registry_epoch(),
+                "signed before expiry",
+            )
+            .unwrap();
+        reg.insert_verified_record(rec_exp).unwrap();
+        assert_eq!(
+            reg.capability_coverage("core.fan.set_duty", &sample_hw(), EvidenceLevel::E6)
+                .unwrap()
+                .map(|r| r.record_id.as_str()),
+            Some("rec-cov-exp")
+        );
+
+        // Registering k_perm advances registry_epoch to 3 (> k_exp's expires_at_epoch 2).
+        reg.register_public_key(
+            k_perm.key_id(),
+            "release-maintainer",
+            k_perm.ed25519_public_key_hex(),
+            k_perm.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            reg.capability_coverage("core.fan.set_duty", &sample_hw(), EvidenceLevel::E0)
+                .unwrap(),
+            None,
+            "expired key record must be skipped by capability_coverage"
+        );
+
+        let mut other_hw = sample_hw();
+        other_hw.firmware_revision = "2.00.00".to_string();
+        let mut unmatched_hw = sample_hw();
+        unmatched_hw.board_id = "OTHER-BOARD".to_string();
+
+        let rec_e3 = k_perm
+            .sign_record(
+                "rec-cov-e3",
+                "core.fan.set_duty",
+                EvidenceLevel::E3,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                reg.registry_epoch(),
+                "e3 simulation",
+            )
+            .unwrap();
+        reg.insert_verified_record(rec_e3).unwrap();
+
+        let rec_e5 = k_perm
+            .sign_record(
+                "rec-cov-e5",
+                "core.fan.set_duty",
+                EvidenceLevel::E5,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                reg.registry_epoch(),
+                "e5 soak verified",
+            )
+            .unwrap();
+        reg.insert_verified_record(rec_e5).unwrap();
+
+        let rec_other_hw = k_perm
+            .sign_record(
+                "rec-cov-other-hw",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                other_hw.clone(),
+                sample_sha256(),
+                sample_commit(),
+                reg.registry_epoch(),
+                "e6 on other firmware",
+            )
+            .unwrap();
+        reg.insert_verified_record(rec_other_hw).unwrap();
+
+        let rec_other_cap = k_perm
+            .sign_record(
+                "rec-cov-other-cap",
+                "core.thermal.limit",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                reg.registry_epoch(),
+                "e6 on other capability",
+            )
+            .unwrap();
+        reg.insert_verified_record(rec_other_cap).unwrap();
+
+        // Picks highest non-expired EvidenceLevel (E5 over E3) for matching (capability, applicability).
+        let best = reg
+            .capability_coverage("core.fan.set_duty", &sample_hw(), EvidenceLevel::E2)
+            .unwrap()
+            .expect("expected E5 record");
+        assert_eq!(best.record_id, "rec-cov-e5");
+        assert_eq!(best.evidence_level, EvidenceLevel::E5);
+
+        // min_level filter excludes lower levels (E5 < E6).
+        assert_eq!(
+            reg.capability_coverage("core.fan.set_duty", &sample_hw(), EvidenceLevel::E6)
+                .unwrap(),
+            None
+        );
+
+        // Applicability match selects the other_hw E6 record; mismatch returns None.
+        let other_best = reg
+            .capability_coverage("core.fan.set_duty", &other_hw, EvidenceLevel::E6)
+            .unwrap()
+            .expect("expected other_hw E6 record");
+        assert_eq!(other_best.record_id, "rec-cov-other-hw");
+        assert_eq!(
+            reg.capability_coverage("core.fan.set_duty", &unmatched_hw, EvidenceLevel::E0)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn validate_key_record_rejects_zero_created_at_epoch_with_clear_message() {
+        let signer =
+            MaintainerSigner::from_seed_refs("zero-epoch", &[0xa3u8; 32], &[0xb3u8; 32]).unwrap();
+        let bad_key = SigningKeyRecord {
+            key_id: signer.key_id().to_string(),
+            ed25519_public_key_hex: signer.ed25519_public_key_hex(),
+            ml_dsa_87_public_key_hex: signer.ml_dsa_87_public_key_hex(),
+            key_fingerprint_sha256: signer.key_fingerprint_sha256(),
+            owner_role: "release-maintainer".to_string(),
+            status: KeyStatus::Active,
+            created_at_epoch: 0,
+            expires_at_epoch: None,
+            allowed_capability_prefixes: vec![],
+            revocation_reason: None,
+        };
+        assert_eq!(
+            validate_key_record(&bad_key, 5),
+            Err(RegistryError::IllegalKeyTransition {
+                key_id: "zero-epoch".to_string(),
+                reason: "created_at_epoch must be >= 1".to_string(),
             })
         );
     }

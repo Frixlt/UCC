@@ -10,9 +10,18 @@ import unittest
 SOURCE = Path(__file__).resolve().parents[1]
 
 
-@unittest.skipUnless(shutil.which('systemctl') and shutil.which('bash'), 'systemd tools required')
+def _require_tools(test_case: unittest.TestCase, *tools: str, reason: str) -> None:
+    missing = [tool for tool in tools if not shutil.which(tool)]
+    if missing:
+        message = f'{reason} (missing: {", ".join(missing)})'
+        if os.environ.get('CI'):
+            test_case.fail(message)
+        test_case.skipTest(message)
+
+
 class SleepInstallTest(unittest.TestCase):
     def setUp(self):
+        _require_tools(self, 'systemctl', 'bash', reason='systemd tools required')
         self.temporary = tempfile.TemporaryDirectory(prefix='ucc-sleep-units-')
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -95,6 +104,7 @@ class SleepInstallTest(unittest.TestCase):
         self.assertEqual(res['ENABLED'], '1')
         self.assertEqual(res['BEFORE'], 'masked')
         self.assertEqual(res['AFTER'], 'masked')
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
 
     def test_runtime_enabled_hook_stays_runtime_without_persistent_enable(self):
         self.unit_link('run/systemd/system/sleep.target.requires/uccd-sleep.service',
@@ -118,8 +128,10 @@ class SleepInstallTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.root / 'run/systemd/system/suspend.target.wants/uccd-pre-sleep.service'))
 
 
-@unittest.skipUnless(shutil.which('bash'), 'bash required')
 class PackageSettingsUpgradeTest(unittest.TestCase):
+    def setUp(self):
+        _require_tools(self, 'bash', reason='bash required')
+
     def test_upgrade_from_private_package_retains_live_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -186,9 +198,86 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
             self.assertFalse(os.path.lexists(pending))
 
+    def test_recover_pacsave_configs_without_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc_dir = root / 'etc/ucc'
+            etc_dir.mkdir(parents=True)
+            settings = etc_dir / 'settings'
+            settings_pacsave = etc_dir / 'settings.pacsave'
+            profiles = etc_dir / 'profiles.json'
+            profiles_pacsave = etc_dir / 'profiles.json.pacsave'
+            settings_pacsave.write_text('{"state":"recovered"}\n')
+            settings_pacsave.chmod(0o644)
+            profiles_pacsave.write_text('[{"name":"custom"}]\n')
+            profiles_pacsave.chmod(0o644)
 
-@unittest.skipUnless(shutil.which('bash'), 'bash required')
+            subprocess.run(
+                ['bash', '-c', 'set -e; source "$1"; ucc_recover_pacsave_configs "$2"',
+                 'test', str(SOURCE / 'ucc.install'), str(root)],
+                check=True,
+            )
+
+            self.assertEqual(settings.read_text(), '{"state":"recovered"}\n')
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(os.path.lexists(settings_pacsave))
+            self.assertEqual(profiles.read_text(), '[{"name":"custom"}]\n')
+            self.assertEqual(profiles.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(os.path.lexists(profiles_pacsave))
+
+    def test_recover_pacsave_configs_preserves_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc_dir = root / 'etc/ucc'
+            etc_dir.mkdir(parents=True)
+            settings = etc_dir / 'settings'
+            pacsave = etc_dir / 'settings.pacsave'
+            settings.write_text('{"live":true}\n')
+            pacsave.write_text('{"stale":true}\n')
+
+            subprocess.run(
+                ['bash', '-c', 'set -e; source "$1"; ucc_recover_pacsave_configs "$2"',
+                 'test', str(SOURCE / 'ucc.install'), str(root)],
+                check=True,
+            )
+
+            self.assertEqual(settings.read_text(), '{"live":true}\n')
+            self.assertTrue(pacsave.is_file())
+            self.assertEqual(pacsave.read_text(), '{"stale":true}\n')
+
+    def test_recover_pacsave_configs_ignores_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc_dir = root / 'etc/ucc'
+            etc_dir.mkdir(parents=True)
+            external = root / 'external-secret'
+            external.write_text('do-not-copy\n')
+
+            symlink_pacsave = etc_dir / 'settings.pacsave'
+            symlink_pacsave.symlink_to(external)
+            symlink_target = etc_dir / 'linked'
+            symlink_target.symlink_to(root / 'nonexistent-target')
+            regular_pacsave = etc_dir / 'linked.pacsave'
+            regular_pacsave.write_text('should-not-replace-symlink\n')
+
+            subprocess.run(
+                ['bash', '-c', 'set -e; source "$1"; ucc_recover_pacsave_configs "$2"',
+                 'test', str(SOURCE / 'ucc.install'), str(root)],
+                check=True,
+            )
+
+            self.assertFalse(os.path.lexists(etc_dir / 'settings'))
+            self.assertTrue(symlink_pacsave.is_symlink())
+            self.assertTrue(symlink_target.is_symlink())
+            self.assertEqual(os.readlink(symlink_target), str(root / 'nonexistent-target'))
+            self.assertTrue(regular_pacsave.is_file())
+            self.assertEqual(regular_pacsave.read_text(), 'should-not-replace-symlink\n')
+
+
 class PkgbuildParallelismTest(unittest.TestCase):
+    def setUp(self):
+        _require_tools(self, 'bash', reason='bash required')
+
     def _resolve_jobs_batch(self, cases: list[dict[str, str]]) -> list[tuple[str, str]]:
         import shlex
 
