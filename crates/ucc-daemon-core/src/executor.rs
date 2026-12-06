@@ -24,7 +24,7 @@ use crate::executor_dispatch::{
     hardware_unavailable_error, is_profile_mutation, is_state_blocked,
     journal_recovery_blocked_error, lease_temp_profile_id,
 };
-use crate::idempotency::{canonical_request_bytes, IdempotencyCache, IdempotencyEntry};
+use crate::idempotency::{canonical_request_digest, IdempotencyCache, IdempotencyEntry};
 pub use crate::idempotency::{MAX_IDEMPOTENCY_GLOBAL, MAX_IDEMPOTENCY_PER_PRINCIPAL};
 use crate::lease::LeaseManager;
 pub use crate::ports::{ActionHardwarePort, UnboundHardwarePort};
@@ -518,19 +518,18 @@ impl ActionExecutor {
         let idem_guard: Option<IdemGuard<'_>> = if let Some(idem_key) =
             env.request.idempotency_key.take()
         {
-            let canonical = match canonical_request_bytes(&env.request.payload, &env.request.lease)
-            {
-                Ok(b) => b,
+            let digest = match canonical_request_digest(&env.request.payload, &env.request.lease) {
+                Ok(d) => d,
                 Err(err) => return ActionOutcome::Rejected(err),
             };
             let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match cache.get(env.auth.principal.quota_key.as_str(), idem_key.as_str()) {
                     Some(IdempotencyEntry::Completed {
-                        canonical_request,
+                        request_digest,
                         outcome,
                     }) => {
-                        if canonical_request == &canonical {
+                        if *request_digest == digest {
                             if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
                                 return ActionOutcome::Rejected(err);
                             }
@@ -541,8 +540,8 @@ impl ActionExecutor {
                             format!("idempotency_key '{idem_key}' reused with different payload"),
                         ));
                     }
-                    Some(IdempotencyEntry::InFlight { canonical_request }) => {
-                        if canonical_request != &canonical {
+                    Some(IdempotencyEntry::InFlight { request_digest }) => {
+                        if *request_digest != digest {
                             return ActionOutcome::Rejected(ActionError::non_retryable(
                                 ActionErrorCode::IdempotencyConflict,
                                 format!(
@@ -589,7 +588,7 @@ impl ActionExecutor {
                         let (principal_arc, key_arc) = match cache.reserve_in_flight(
                             env.auth.principal.quota_key.as_str(),
                             idem_key,
-                            canonical,
+                            digest,
                         ) {
                             Ok(pair) => pair,
                             Err(err) => return ActionOutcome::Rejected(err),

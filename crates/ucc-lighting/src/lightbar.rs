@@ -971,6 +971,14 @@ impl LightbarController {
 
     /// Resolves the active lid logo `(enabled, rgb, brightness)` for the current power mode & lid state.
     fn resolve_lid_logo_idle(&self, logo: &LidLogoSettings) -> (bool, RgbColor, u8) {
+        self.resolve_lid_logo_idle_with_kbd(logo, None)
+    }
+
+    fn resolve_lid_logo_idle_with_kbd(
+        &self,
+        logo: &LidLogoSettings,
+        kbd_majority: Option<RgbColor>,
+    ) -> (bool, RgbColor, u8) {
         if self.lid_closed {
             return (false, RgbColor::BLACK, 0);
         }
@@ -984,7 +992,9 @@ impl LightbarController {
         }
         let rgb = match prof.color_mode {
             LightbarColorMode::Fixed(c) => c,
-            LightbarColorMode::Auto => self.resolve_keyboard_majority_color(),
+            LightbarColorMode::Auto => {
+                kbd_majority.unwrap_or_else(|| self.resolve_keyboard_majority_color())
+            }
         };
         (true, rgb, prof.brightness_val)
     }
@@ -1111,6 +1121,7 @@ impl LightbarController {
 
     pub fn keyboard_changed(&mut self) {
         let mut front_applied = false;
+        let mut kbd_majority = None;
         if self.config.managed
             && !self.animating
             && self.current_profile().enabled
@@ -1118,6 +1129,7 @@ impl LightbarController {
             && !self.flash_off
         {
             let resolved = self.resolve_color();
+            kbd_majority = Some(resolved);
             if self.last_written_color != Some(resolved) {
                 front_applied = self.apply_idle_result_with_color(Some(resolved)).is_ok();
             }
@@ -1125,7 +1137,7 @@ impl LightbarController {
         if !front_applied && !self.lid_logo_animating && !self.lid_closed && self.has_lid_logo {
             if let Some(logo) = self.config.lid_logo {
                 if logo.effective_profile(self.power_mode).color_mode == LightbarColorMode::Auto {
-                    let (on, rgb, br) = self.resolve_lid_logo_idle(&logo);
+                    let (on, rgb, br) = self.resolve_lid_logo_idle_with_kbd(&logo, kbd_majority);
                     if on
                         && self.lid_logo_last_written_color != Some(rgb)
                         && self.transport.write_lid_logo(true, rgb, br).is_ok()
@@ -1457,25 +1469,30 @@ impl LightbarController {
                 let logo_rgb = self
                     .lid_logo_active_anim
                     .frame(elapsed_ms, self.lid_logo_base_color);
-                match self
-                    .transport
-                    .write_lid_logo(true, logo_rgb, self.lid_logo_anim_brightness)
-                {
-                    Ok(()) => {
-                        self.lid_logo_consecutive_anim_errors = 0;
-                        self.lid_logo_last_written_color = Some(logo_rgb);
-                    }
-                    Err(err) => {
-                        self.last_ok = false;
-                        self.last_error = err.to_string();
-                        self.lid_logo_consecutive_anim_errors =
-                            self.lid_logo_consecutive_anim_errors.saturating_add(1);
-                        if self.lid_logo_consecutive_anim_errors >= MAX_CONSECUTIVE_ANIM_ERRORS {
-                            self.lid_logo_animating = false;
-                            self.lid_logo_anim_started = None;
+                if self.lid_logo_last_written_color != Some(logo_rgb) {
+                    match self.transport.write_lid_logo(
+                        true,
+                        logo_rgb,
+                        self.lid_logo_anim_brightness,
+                    ) {
+                        Ok(()) => {
+                            self.lid_logo_consecutive_anim_errors = 0;
+                            self.lid_logo_last_written_color = Some(logo_rgb);
                         }
-                        if first_err.is_none() {
-                            first_err = Some(err);
+                        Err(err) => {
+                            self.lid_logo_last_written_color = None;
+                            self.last_ok = false;
+                            self.last_error = err.to_string();
+                            self.lid_logo_consecutive_anim_errors =
+                                self.lid_logo_consecutive_anim_errors.saturating_add(1);
+                            if self.lid_logo_consecutive_anim_errors >= MAX_CONSECUTIVE_ANIM_ERRORS
+                            {
+                                self.lid_logo_animating = false;
+                                self.lid_logo_anim_started = None;
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
                         }
                     }
                 }
@@ -1594,26 +1611,34 @@ impl LightbarController {
         } else {
             RgbColor::BLACK
         };
+        let kbd_majority = pre_resolved.or_else(|| {
+            (prof.enabled && !self.flash_off && prof.color_mode == LightbarColorMode::Auto)
+                .then_some(idle_color)
+        });
         let has_logo = self.has_lid_logo;
         let shared_zone_logo = self
             .caps
             .as_ref()
             .is_some_and(|c| c.zones > LIGHTBAR_FRONT_ZONES);
+        let lid_logo_idle = if !self.lid_logo_animating && has_logo {
+            self.config
+                .lid_logo
+                .map(|logo| self.resolve_lid_logo_idle_with_kbd(&logo, kbd_majority))
+        } else {
+            None
+        };
         // Disable non-shared lid logo BEFORE enabling front lightbar so 048D:7001 stop_fx (0x08 0x05)
         // never extinguishes the front bar.
-        if !self.lid_logo_animating {
-            if let Some(logo) = self.config.lid_logo {
-                let (logo_on, _, _) = self.resolve_lid_logo_idle(&logo);
-                if has_logo && !shared_zone_logo && !logo_on {
-                    if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
-                        self.last_ok = false;
-                        self.last_error = e.to_string();
-                        return Err(e);
-                    }
-                    // 048D:7001 stop_fx extinguishes the front bar until brightness is re-sent.
-                    self.last_written_brightness = None;
-                    self.last_written_color = None;
+        if let Some((false, _, _)) = lid_logo_idle {
+            if !shared_zone_logo {
+                if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                    self.last_ok = false;
+                    self.last_error = e.to_string();
+                    return Err(e);
                 }
+                // 048D:7001 stop_fx extinguishes the front bar until brightness is re-sent.
+                self.last_written_brightness = None;
+                self.last_written_color = None;
             }
         }
         if prof.brightness_val == 0 {
@@ -1629,30 +1654,25 @@ impl LightbarController {
         }
         // Apply enabled lid logo (or disabled shared-zone 048D:7000 zone 5) AFTER front lightbar
         // so 048D:7000 zone 5 is not overwritten by write_lightbar_color.
-        if !self.lid_logo_animating {
-            if let Some(logo) = self.config.lid_logo {
-                if has_logo {
-                    let (logo_on, logo_rgb, logo_br) = self.resolve_lid_logo_idle(&logo);
-                    if logo_on {
-                        if let Err(e) = self.transport.write_lid_logo(true, logo_rgb, logo_br) {
-                            self.last_ok = false;
-                            self.last_error = e.to_string();
-                            return Err(e);
-                        }
-                        self.lid_logo_last_written_color = Some(logo_rgb);
-                    } else if shared_zone_logo {
-                        if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
-                            self.last_ok = false;
-                            self.last_error = e.to_string();
-                            return Err(e);
-                        }
-                        self.lid_logo_last_written_color = None;
-                    } else {
-                        self.lid_logo_last_written_color = None;
-                    }
-                    self.pending_lid_logo_off = false;
+        if let Some((logo_on, logo_rgb, logo_br)) = lid_logo_idle {
+            if logo_on {
+                if let Err(e) = self.transport.write_lid_logo(true, logo_rgb, logo_br) {
+                    self.last_ok = false;
+                    self.last_error = e.to_string();
+                    return Err(e);
                 }
+                self.lid_logo_last_written_color = Some(logo_rgb);
+            } else if shared_zone_logo {
+                if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                    self.last_ok = false;
+                    self.last_error = e.to_string();
+                    return Err(e);
+                }
+                self.lid_logo_last_written_color = None;
+            } else {
+                self.lid_logo_last_written_color = None;
             }
+            self.pending_lid_logo_off = false;
         }
         Ok(())
     }

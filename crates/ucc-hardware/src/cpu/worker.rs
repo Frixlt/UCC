@@ -115,11 +115,17 @@ impl CpuWorker {
         }
 
         // 3. Reset frequency bounds on selected cores to avoid clamp conflicts
+        let mut freq_snapshots =
+            std::collections::HashMap::with_capacity(self.cpu_ctrl.cores.len());
         if cpu.min_freq_khz.is_some() {
-            let _ = self.cpu_ctrl.set_governor_scaling_min_frequency(None);
+            let _ = self
+                .cpu_ctrl
+                .set_governor_scaling_min_frequency_cached(None, &mut freq_snapshots);
         }
         if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
-            let _ = self.cpu_ctrl.set_governor_scaling_max_frequency(None);
+            let _ = self
+                .cpu_ctrl
+                .set_governor_scaling_max_frequency_cached(None, &mut freq_snapshots);
         }
 
         // 4. Resolve and apply governor
@@ -212,10 +218,16 @@ impl CpuWorker {
 
         // 6. Write requested scaling frequencies
         self.cpu_ctrl
-            .set_governor_scaling_min_frequency(cpu.min_freq_khz.map(|f| f as i64))
+            .set_governor_scaling_min_frequency_cached(
+                cpu.min_freq_khz.map(|f| f as i64),
+                &mut freq_snapshots,
+            )
             .map_err(|e| format!("Failed to set scaling min frequency: {e}"))?;
         self.cpu_ctrl
-            .set_governor_scaling_max_frequency(cpu.max_freq_khz.map(|f| f as i64))
+            .set_governor_scaling_max_frequency_cached(
+                cpu.max_freq_khz.map(|f| f as i64),
+                &mut freq_snapshots,
+            )
             .map_err(|e| format!("Failed to set scaling max frequency: {e}"))?;
 
         // 7. Ensure turbo settings remain applied after frequency bounds writes
@@ -249,8 +261,14 @@ impl CpuWorker {
         let _ = self.cpu_ctrl.use_cores(None);
 
         // Reset frequency limits to full hardware boundaries
-        let _ = self.cpu_ctrl.set_governor_scaling_min_frequency(None);
-        let _ = self.cpu_ctrl.set_governor_scaling_max_frequency(None);
+        let mut freq_snapshots =
+            std::collections::HashMap::with_capacity(self.cpu_ctrl.cores.len());
+        let _ = self
+            .cpu_ctrl
+            .set_governor_scaling_min_frequency_cached(None, &mut freq_snapshots);
+        let _ = self
+            .cpu_ctrl
+            .set_governor_scaling_max_frequency_cached(None, &mut freq_snapshots);
 
         // Restore default governor before EPP so intel_pstate does not reject EPP with EBUSY
         if let Some(ref default_gov) = self.system_default_governor {

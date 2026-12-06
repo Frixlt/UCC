@@ -14,10 +14,10 @@ use std::time::Duration;
 
 use ucc_contracts::OwnershipState;
 
+use crate::arbiter_queue::{AbortFlag, BoxedTask, DomainQueue, QueuedTask};
 pub use crate::arbiter_queue::{
     ArbiterError, ArbiterLimits, ArbiterPriority, DomainMask, HardwareDomain,
 };
-use crate::arbiter_queue::{BoxedTask, DomainQueue, QueuedTask};
 use crate::state::HardwareHealth;
 
 thread_local! {
@@ -37,7 +37,7 @@ const HEALTH_POISONED: u8 = 2;
 
 const TASK_PENDING: u8 = 0;
 const TASK_STARTED: u8 = 1;
-pub(crate) const TASK_ABORTED: u8 = 2;
+const TASK_ABORTED: u8 = 2;
 
 #[inline]
 const fn pack_ownership_epoch(ownership: OwnershipState, epoch: u64) -> u64 {
@@ -134,15 +134,21 @@ impl FencingToken {
 }
 
 struct TaskSlot<T> {
-    state: Arc<AtomicU8>,
+    state: AtomicU8,
     result: Mutex<Option<Result<T, ArbiterError>>>,
     cvar: Condvar,
+}
+
+impl<T: Send> AbortFlag for TaskSlot<T> {
+    fn is_aborted(&self) -> bool {
+        self.state.load(Ordering::Acquire) == TASK_ABORTED
+    }
 }
 
 impl<T> TaskSlot<T> {
     fn new() -> Self {
         Self {
-            state: Arc::new(AtomicU8::new(TASK_PENDING)),
+            state: AtomicU8::new(TASK_PENDING),
             result: Mutex::new(None),
             cvar: Condvar::new(),
         }
@@ -162,6 +168,7 @@ impl<T> TaskSlot<T> {
 struct DomainExecutor {
     queue: Arc<(Mutex<DomainQueue>, Condvar)>,
     exited: Arc<AtomicBool>,
+    aborted_hint: AtomicBool,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -228,6 +235,7 @@ impl HardwareArbiter {
                 Ok(handle) => built.push(DomainExecutor {
                     queue,
                     exited,
+                    aborted_hint: AtomicBool::new(false),
                     handle: Mutex::new(Some(handle)),
                 }),
                 Err(err) => {
@@ -503,7 +511,7 @@ impl HardwareArbiter {
         let exec = &self.executors[dom_idx];
         let slot = Arc::new(TaskSlot::<T>::new());
         let slot_for_worker = Arc::clone(&slot);
-        let slot_state_for_queue = Arc::clone(&slot.state);
+        let slot_state_for_queue: Arc<dyn AbortFlag> = Arc::clone(&slot) as _;
 
         let boxed: BoxedTask = Box::new(
             move |fence: &FenceState, arg: Result<FencingToken, ArbiterError>| {
@@ -566,10 +574,22 @@ impl HardwareArbiter {
                     None,
                 )
             } else {
-                let (pruned_p0, aborted) = q.prune_aborted();
-                if pruned_p0 > 0 {
-                    self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
-                }
+                let lane_at_limit = match priority {
+                    ArbiterPriority::P0Safety => false,
+                    ArbiterPriority::P1ProfileTx => q.p1.len() >= self.limits.p1_limit,
+                    ArbiterPriority::P2Interactive => q.p2.len() >= self.limits.p2_limit,
+                    ArbiterPriority::P3Periodic => q.p3.len() >= self.limits.p3_limit,
+                    ArbiterPriority::P4Telemetry => q.p4.len() >= self.limits.p4_limit,
+                };
+                let aborted = if lane_at_limit || exec.aborted_hint.swap(false, Ordering::AcqRel) {
+                    let (pruned_p0, aborted) = q.prune_aborted();
+                    if pruned_p0 > 0 {
+                        self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
+                    }
+                    aborted
+                } else {
+                    Vec::new()
+                };
 
                 let mut evicted: Option<(QueuedTask, ArbiterError)> = None;
                 let stored_key = if priority == ArbiterPriority::P2Interactive {
@@ -666,9 +686,11 @@ impl HardwareArbiter {
                 )
                 .unwrap_or_else(|actual| actual);
             if prev == TASK_PENDING {
+                exec.aborted_hint.store(true, Ordering::Release);
                 let aborted_to_drop = {
                     let (lock, _) = &*exec.queue;
                     let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    exec.aborted_hint.store(false, Ordering::Release);
                     let (pruned_p0, aborted) = q.prune_aborted();
                     if pruned_p0 > 0 {
                         self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);

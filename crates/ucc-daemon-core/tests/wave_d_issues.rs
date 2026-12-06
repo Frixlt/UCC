@@ -770,10 +770,14 @@ fn round2_p1_arbiter_p2_queue_timeout_does_not_poison_state_store() {
     });
     entered.wait();
 
-    let ptc = PowerThermalController::new(Arc::clone(&arbiter), Arc::clone(&store));
+    let ptc = PowerThermalController::with_timeout(
+        Arc::clone(&arbiter),
+        Arc::clone(&store),
+        Duration::from_millis(30),
+    );
     let err = ptc
         .set_charge_thresholds(40, 80, 1_000_000_000, |_, _| Ok(()))
-        .expect_err("P2 queued behind active P1 > 500ms must time out");
+        .expect_err("P2 queued behind active P1 > timeout must time out");
     assert!(err.contains("timed out"), "unexpected error: {err}");
 
     // Arbiter did NOT poison EC (task timed out while TASK_PENDING), so StateStore must be Degraded, NOT Poisoned.

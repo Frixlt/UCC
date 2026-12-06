@@ -2,7 +2,7 @@
 use super::topology::parse_cpu_range_list;
 use crate::sysfs::{SysfsError, SysfsRoot};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -678,10 +678,19 @@ impl CpuController {
         &self,
         set_max_frequency: Option<i64>,
     ) -> Result<(), std::io::Error> {
+        let mut snapshots = HashMap::with_capacity(self.cores.len());
+        self.set_governor_scaling_max_frequency_cached(set_max_frequency, &mut snapshots)
+    }
+
+    pub(crate) fn set_governor_scaling_max_frequency_cached(
+        &self,
+        set_max_frequency: Option<i64>,
+        snapshots: &mut HashMap<(u32, bool), CoreFreqSnapshot>,
+    ) -> Result<(), std::io::Error> {
         let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
         let mut driver_probed = false;
         let mut acpi_fallback = false;
-        let mut first_online: Option<&LogicalCpu> = None;
+        let mut first_online_index: Option<u32> = None;
         let mut eligible_cores = 0usize;
         let mut applied: Vec<(&LogicalCpu, Option<u32>)> = Vec::new();
 
@@ -690,8 +699,8 @@ impl CpuController {
                 continue;
             }
 
-            if first_online.is_none() {
-                first_online = Some(core);
+            if first_online_index.is_none() {
+                first_online_index = Some(core.core_index);
             }
 
             if !driver_probed {
@@ -703,9 +712,11 @@ impl CpuController {
 
             let prev = core.read_scaling_max_freq();
             let scaling_min = core.read_scaling_min_freq();
-            let snapshot = CoreFreqSnapshot::read(core, no_turbo);
+            let snapshot = snapshots
+                .entry((core.core_index, no_turbo))
+                .or_insert_with(|| CoreFreqSnapshot::read(core, no_turbo));
             if let Some(effective) = self.compute_effective_max_freq_cached(
-                &snapshot,
+                snapshot,
                 set_max_frequency,
                 acpi_fallback,
                 scaling_min,
@@ -734,21 +745,23 @@ impl CpuController {
             ));
         }
 
-        // Handle boost for acpi-cpufreq
+        // Handle boost for acpi-cpufreq reusing the already-read first online core snapshot
         if acpi_fallback {
-            if let Some(first_core) = first_online {
-                let max_frequency = first_core.read_cpuinfo_max_freq().unwrap_or(0);
-                let available_frequencies = first_core.read_scaling_available_frequencies();
-                let maximum_available = available_frequencies
-                    .as_ref()
-                    .and_then(|v| v.iter().copied().max())
-                    .unwrap_or(max_frequency);
+            if let Some(first_idx) = first_online_index {
+                if let Some(snap) = snapshots.get(&(first_idx, no_turbo)) {
+                    let max_frequency = snap.cpuinfo_max.unwrap_or(0);
+                    let maximum_available = snap
+                        .available_freqs
+                        .as_ref()
+                        .and_then(|v| v.iter().copied().max())
+                        .unwrap_or(max_frequency);
 
-                let enable_boost = match set_max_frequency {
-                    None => true,
-                    Some(req) => req > maximum_available as i64,
-                };
-                let _ = self.write_boost(enable_boost);
+                    let enable_boost = match set_max_frequency {
+                        None => true,
+                        Some(req) => req > maximum_available as i64,
+                    };
+                    let _ = self.write_boost(enable_boost);
+                }
             }
         }
         Ok(())
@@ -758,6 +771,15 @@ impl CpuController {
     pub fn set_governor_scaling_min_frequency(
         &self,
         set_min_frequency: Option<i64>,
+    ) -> Result<(), std::io::Error> {
+        let mut snapshots = HashMap::with_capacity(self.cores.len());
+        self.set_governor_scaling_min_frequency_cached(set_min_frequency, &mut snapshots)
+    }
+
+    pub(crate) fn set_governor_scaling_min_frequency_cached(
+        &self,
+        set_min_frequency: Option<i64>,
+        snapshots: &mut HashMap<(u32, bool), CoreFreqSnapshot>,
     ) -> Result<(), std::io::Error> {
         let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
         let mut eligible_cores = 0usize;
@@ -769,9 +791,11 @@ impl CpuController {
 
             let prev = core.read_scaling_min_freq();
             let scaling_max = core.read_scaling_max_freq();
-            let snapshot = CoreFreqSnapshot::read(core, no_turbo);
+            let snapshot = snapshots
+                .entry((core.core_index, no_turbo))
+                .or_insert_with(|| CoreFreqSnapshot::read(core, no_turbo));
             if let Some(effective) = self.compute_effective_min_freq_cached(
-                &snapshot,
+                snapshot,
                 set_min_frequency,
                 prev,
                 scaling_max,

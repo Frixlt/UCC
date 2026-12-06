@@ -492,17 +492,29 @@ pub struct PowerThermalController {
     state_store: Arc<StateStore>,
     hw_seq: Arc<AtomicU64>,
     committed_seq: AtomicU64,
+    arbiter_timeout: Duration,
 }
 
 impl PowerThermalController {
-    /// Creates a new `PowerThermalController`.
+    /// Creates a new `PowerThermalController` with the default 500 ms arbiter timeout.
     #[must_use]
     pub fn new(arbiter: Arc<HardwareArbiter>, state_store: Arc<StateStore>) -> Self {
+        Self::with_timeout(arbiter, state_store, Duration::from_millis(500))
+    }
+
+    /// Creates a new `PowerThermalController` with a custom arbiter timeout.
+    #[must_use]
+    pub fn with_timeout(
+        arbiter: Arc<HardwareArbiter>,
+        state_store: Arc<StateStore>,
+        arbiter_timeout: Duration,
+    ) -> Self {
         Self {
             arbiter,
             state_store,
             hw_seq: Arc::new(AtomicU64::new(0)),
             committed_seq: AtomicU64::new(0),
+            arbiter_timeout,
         }
     }
 
@@ -531,7 +543,7 @@ impl PowerThermalController {
             HardwareDomain::Ec,
             ArbiterPriority::P2Interactive,
             Some("charge_thresholds".to_string()),
-            Duration::from_millis(500),
+            self.arbiter_timeout,
             move |_| {
                 let out = hw_write(start_percent, end_percent);
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;

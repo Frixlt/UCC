@@ -3,13 +3,12 @@
 //! [`crate::HardwareArbiter`].
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use thiserror::Error;
 use ucc_contracts::OwnershipState;
 
-use crate::arbiter::{FenceState, FencingToken, TASK_ABORTED};
+use crate::arbiter::{FenceState, FencingToken};
 
 /// Physical hardware domain owning an exclusive Single-Writer OS worker thread (`M16 §1.4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -154,17 +153,21 @@ pub enum ArbiterError {
 pub(crate) type BoxedTask =
     Box<dyn FnOnce(&FenceState, Result<FencingToken, ArbiterError>) + Send + 'static>;
 
+pub(crate) trait AbortFlag: Send + Sync {
+    fn is_aborted(&self) -> bool;
+}
+
 pub(crate) struct QueuedTask {
     pub(crate) issued_epoch: u64,
     pub(crate) is_p0: bool,
     pub(crate) coalesce_key: Option<String>,
-    pub(crate) slot_state: Arc<AtomicU8>,
+    pub(crate) slot_state: Arc<dyn AbortFlag>,
     pub(crate) task: BoxedTask,
 }
 
 impl QueuedTask {
     pub(crate) fn is_aborted(&self) -> bool {
-        self.slot_state.load(Ordering::Acquire) == TASK_ABORTED
+        self.slot_state.is_aborted()
     }
 
     pub(crate) fn cancel(self, fence: &FenceState, err: ArbiterError) {
@@ -202,6 +205,9 @@ impl DomainQueue {
     }
 
     fn drain_aborted_lane(q: &mut VecDeque<QueuedTask>, aborted: &mut Vec<QueuedTask>) -> usize {
+        if !q.iter().any(QueuedTask::is_aborted) {
+            return 0;
+        }
         let mut removed = 0usize;
         let len = q.len();
         for _ in 0..len {
