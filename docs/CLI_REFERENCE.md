@@ -374,7 +374,18 @@ ucc-cli hotkey set mode_button cycle_profiles
 ucc-cli hotkeys set fn_f4 emit_key_f13
 ```
 
-### 2.19. `completions`, `man`, `version`
+### 2.19. `run`, `export`, `import`, `reset`
+
+Команды запуска приложений с временным профилем, переноса конфигурации между Linux и Windows 11 и безопасного сброса:
+
+| Подкоманда | Аргументы и флаги | Описание |
+|---|---|---|
+| `run` | `[-p/--profile <PROFILE_ID>] -- <COMMAND...>` | Запускает дочернюю команду (например, Steam `%command%`) с опциональным временным профилем на время её выполнения. |
+| `export` | `[-o/--output <PATH>] [--platform auto\|linux\|windows] [--config <PATH>] [--schema <1.2\|1.0>]` | Экспортирует конфигурацию UCC в переносимый JSON-пакет Linux/Windows 11 (в `stdout`, если `--output` не задан). |
+| `import` | `<INPUT> [--config <PATH>] [--downgrade-to-v1-0] [--dry-run]` | Импортирует переносимый пакет конфигурации или `settings.json` с валидацией (поддерживает `--dry-run` и явный даунгрейд до `v1.0`). |
+| `reset` | `[--safe]` | Сбрасывает ручные переопределения вентиляторов и переводит систему в безопасный сбалансированный профиль (`--safe` подтверждает действие). |
+
+### 2.20. `completions`, `man`, `version`
 
 Локальные подкоманды (не требуют запущенного `uccd` и подключения к D-Bus):
 
@@ -426,7 +437,7 @@ ucc-sleep prepare|resume
 
 ### 3.3. `ucc-hardware` (`crates/uccd/src/bin/ucc-hardware.rs`)
 
-Привилегированный инструмент прямой диагностики `/dev/tuxedo_io` и аварийного восстановления автоматического управления вентиляторами (используется в `ExecStopPost` systemd-юнита).
+Привилегированный инструмент прямой диагностики аппаратного бэкенда (`select_platform_backend`: `UCC_PLATFORM_BACKEND` → `settings.platformBackend` → `auto`: `/dev/uwcc` → `/dev/tuxedo_io`) и аварийного восстановления автоматического управления вентиляторами (используется в `ExecStopPost` systemd-юнита).
 
 ```text
 ucc-hardware --audit | --fan-auto
@@ -435,9 +446,9 @@ ucc-hardware --audit | --fan-auto
 | Флаг | Действие |
 |---|---|
 | `--audit` | Считывает температуру и EC duty cycle для всех вентиляторов (`fan=<i> EC-duty=<val> temp=<val>`). |
-| `--fan-auto` | Возвращает управление вентиляторами прошивке (`set_fans_auto()`), выводит `Firmware fan control restore: OK|FAILED`. |
+| `--fan-auto` | Отключает `PWUP` и `0x0741 BIT(0)` (`set_mode_enable(false)`), возвращает управление вентиляторами прошивке (`set_fans_auto()`), выводит `Firmware fan control restore: OK|FAILED` (пропускается при `UCC_READ_ONLY_PREVIEW`). |
 
-Коды возврата: `0` — успех, `1` — аппаратная ошибка чтения/записи, `2` — неверные аргументы, `4` — устройство `/dev/tuxedo_io` недоступно.
+Коды возврата: `0` — успех, `1` — аппаратная ошибка чтения/записи, `2` — неверные аргументы, `4` — поддерживаемый аппаратный бэкенд (`/dev/uwcc` или `/dev/tuxedo_io`) недоступен.
 
 ### 3.4. `ucc-import-check` (`crates/uccd/src/bin/ucc-import-check.rs`)
 

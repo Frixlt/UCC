@@ -26,7 +26,7 @@
 - **Устройство:** `/dev/uwcc` (`misc` device, имя `"uwcc"`).
 - **Magic:** `'U'` (`0x55`).
 - **Версия API:** `UWCC_API_VERSION = 1`.
-- **Ключевые константы:** `UWCC_SMRW_MAX_LEN = 64`, `UWCC_SMRW_TABLE_LIMIT = 0x0100`, `UWCC_WMI_RING_CAPACITY = 64`, `UWCC_PWUP_MAX_LEVEL = 7`, `UWCC_PWBT_MAX_WATTS = 300`, `UWCC_PWDB_MAX_WATTS = 100`.
+- **Ключевые константы:** `UWCC_SMRW_MAX_LEN = 64`, `UWCC_SMRW_TABLE_LIMIT = 0x0100`, `UWCC_WMI_RING_CAPACITY = 64`, `UWCC_PWUP_MAX_LEVEL = 7`, `UWCC_PWBT_MAX_WATTS = 2400` (`300` Вт в единицах `1/8` Вт), `UWCC_PWDB_MAX_WATTS = 800` (`100` Вт в единицах `1/8` Вт), `UWCC_DEADMAN_MIN_MS = 5000`, `UWCC_DEADMAN_MAX_MS = 30000`, `UWCC_DEADMAN_DEFAULT_MS = 15000`, `UWCC_HB_CLAIM = 1 << 0`.
 
 ### 2.1. Структуры ABI
 
@@ -37,8 +37,9 @@
 | `struct uwcc_pwup` | `8` | `__u32 enable; __u32 level;` — управление режимом повышенной мощности для СЖО (`enable == 0` требует `level == 0`; `enable == 1` требует `level in 1..=7`) |
 | `struct uwcc_info` | `16` | `__u32 api_version; __u32 project_id; __u32 ec_version; __u32 flags;` — версия ABI, идентификатор шасси (например, `0x1A`), версия EC (`0`, если недоступна), битовая маска возможностей (`UWCC_FLAG_*`) |
 | `struct uwcc_wmi_event` | `16` | `__u64 timestamp_ns; __u32 code; __u32 payload;` — запись события WMI для `read()` (монотонное время `ktime_get_ns()`) |
-| `struct uwcc_gpu_power` | `8` | `__u32 op; __u32 value;` — лимиты мощности NVIDIA NPCF (`op = 1` `UWCC_GPU_POWER_OP_BASE_TGP` / `PWBT` `0..=300` Вт; `op = 2` `UWCC_GPU_POWER_OP_DYNAMIC_BOOST` / `PWDB` `0..=100` Вт, `0` сбрасывает `DBAC=1`) |
+| `struct uwcc_gpu_power` | `8` | `__u32 op; __u32 value;` — лимиты мощности NVIDIA NPCF в единицах `1/8` Вт (`op = 1` `UWCC_GPU_POWER_OP_BASE_TGP` / `PWBT` `0..=2400` [0..=300 Вт]; `op = 2` `UWCC_GPU_POWER_OP_DYNAMIC_BOOST` / `PWDB` `0..=800` [0..=100 Вт], `0` сбрасывает `DBAC=1`) |
 | `struct uwcc_mux_state` | `8` | `__u32 active_gpu; __u32 boot_mode;` — состояние и BIOS-режим Display MUX (`MXDS`/`MXDM`: `active_gpu` `0=unknown/1=iGPU/2=dGPU`, `boot_mode` `0=unknown/1=iGPU-only/2=dGPU-only/3=MSHybrid/4=Dynamic`; для `UWCC_IOC_MUX_SET` требуется `active_gpu == 0`, `boot_mode in 1..=4`) |
+| `struct uwcc_heartbeat` | `24` | `__u64 seq; __u64 owner_generation; __u32 timeout_ms; __u32 flags;` — dead-man switch (`seq` строго возрастает; при `UWCC_HB_CLAIM` передаётся `owner_generation = 0`, ядро выдаёт монотонный токен `>= 1` через `_IOWR`; `timeout_ms`: `0` = `15000` мс или `5000..=30000` мс) |
 
 Биты `uwcc_info.flags`:
 - `UWCC_FLAG_HAS_EC` (`1 << 0`) — доступен ACPI `INOU0000` (`ECRR`);
@@ -48,7 +49,10 @@
 - `UWCC_FLAG_HAS_HWMON` (`1 << 4`) — зарегистрировано устройство `/sys/class/hwmon/hwmonX`;
 - `UWCC_FLAG_HAS_PWBT` (`1 << 5`) — доступен метод `PWBT` (NVIDIA Base TGP);
 - `UWCC_FLAG_HAS_PWDB` (`1 << 6`) — доступен метод `PWDB` (NVIDIA Dynamic Boost);
-- `UWCC_FLAG_HAS_MUX` (`1 << 7`) — обнаружено устройство Display MUX (`MXDS` и `MXDM`).
+- `UWCC_FLAG_HAS_MUX` (`1 << 7`) — обнаружено устройство Display MUX (`MXDS` и `MXDM`);
+- `UWCC_FLAG_GPU_POWER_EIGHTH_WATTS` (`1 << 8`) — `UWCC_IOC_GPU_POWER` принимает значения `PWBT`/`PWDB` в единицах `1/8` Вт;
+- `UWCC_FLAG_HAS_DEADMAN` (`1 << 9`) — унаследованный write-only (`_IOW`) флаг dead-man switch (заменён C03);
+- `UWCC_FLAG_HAS_DEADMAN_TOKEN` (`1 << 10`) — C03 read/write (`_IOWR`) dead-man switch с монотонным токеном аренды, выдаваемым ядром.
 
 ### 2.2. Команды `ioctl`
 
@@ -62,6 +66,7 @@
 | `UWCC_IOC_GPU_POWER` | `_IOW('U', 0x06, struct uwcc_gpu_power)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Вызов `PWBT` (`0..=2400`) или `PWDB` (`0..=800`) в единицах `1/8` Вт (флаг `UWCC_FLAG_GPU_POWER_EIGHTH_WATTS = 1 << 8`) |
 | `UWCC_IOC_MUX_GET` | `_IOR('U', 0x07, struct uwcc_mux_state)` | Чтение `/dev/uwcc` | Чтение активного GPU (`MXDS(0)`) и BIOS-режима MUX (`MXDM(0)`) |
 | `UWCC_IOC_MUX_SET` | `_IOW('U', 0x08, struct uwcc_mux_state)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Запись BIOS-режима MUX на следующую загрузку (`MXDM(1..=4)`, `active_gpu == 0`) |
+| `UWCC_IOC_HEARTBEAT` | `_IOWR('U', 0x09, struct uwcc_heartbeat)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Захват (`UWCC_HB_CLAIM`, выдача `owner_generation`) и продление таймера ядерного dead-man switch (`5000..=30000` мс) |
 
 ### 2.3. Белый список записи EC и обработка ошибок
 
