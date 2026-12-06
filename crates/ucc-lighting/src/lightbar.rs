@@ -1046,6 +1046,30 @@ impl LightbarController {
         Ok(true)
     }
 
+    fn restore_front_idle_hardware(&mut self) {
+        let prof = *self.current_profile();
+        let idle_color = if prof.enabled && !self.flash_off {
+            self.resolve_color()
+        } else {
+            RgbColor::BLACK
+        };
+        let saved_ok = self.last_ok;
+        let saved_err = std::mem::take(&mut self.last_error);
+        self.last_written_color = None;
+        self.last_written_brightness = None;
+        if prof.brightness_val == 0 {
+            let _ = self.write_brightness_result(0);
+        } else if idle_color == RgbColor::BLACK {
+            let _ = self.write_color_result(RgbColor::BLACK);
+            let _ = self.write_brightness_result(prof.brightness_val);
+        } else {
+            let _ = self.write_brightness_result(prof.brightness_val);
+            let _ = self.write_color_result(idle_color);
+        }
+        self.last_ok = saved_ok;
+        self.last_error = saved_err;
+    }
+
     /// Triggers a desktop notification animation on the lightbar and/or lid logo, respecting
     /// `silent_mode`, `respect_dnd` + `dnd_active`, and `lid_closed` (issue #32).
     pub fn trigger_notification(&mut self) -> Result<bool, LightingError> {
@@ -1071,6 +1095,7 @@ impl LightbarController {
                             self.anim_started = None;
                             self.consecutive_anim_errors = 0;
                             self.flash_off = prev_flash_off;
+                            self.restore_front_idle_hardware();
                         }
                         return Err(err);
                     }
@@ -2181,5 +2206,82 @@ mod tests {
             .merge_lid_logo_from_json(&front_only_snapshot)
             .unwrap();
         assert_eq!(settings.lid_logo.unwrap().brightness, 120);
+    }
+
+    #[test]
+    fn issue_69_lid_logo_write_failure_restores_front_lightbar_idle_color() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl =
+            LightbarController::new_with_clock(Arc::clone(&transport) as _, clock.clone());
+
+        let green_idle = RgbColor::new(0, 255, 0);
+        let red_frame0 = RgbColor::new(255, 0, 0);
+        let cfg = json!({
+            "managed": true,
+            "power_settings": {
+                "ac": {
+                    "enabled": true,
+                    "brightness_val": 200,
+                    "mode": "Police Strobe",
+                    "color_mode": [0, 255, 0]
+                }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "brightness": 180,
+                "color": [0, 128, 255],
+                "silent_mode": false,
+                "respect_dnd": false,
+                "notify_enabled": true,
+                "power_settings": {
+                    "ac": {
+                        "enabled": true,
+                        "brightness_val": 200,
+                        "mode": "Police Strobe",
+                        "color_mode": [0, 128, 255]
+                    }
+                }
+            }
+        });
+        ctrl.configure(&cfg).unwrap();
+        assert_eq!(
+            transport.color_writes.lock().unwrap().last().copied(),
+            Some(green_idle)
+        );
+
+        transport.clear();
+        transport
+            .fail_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let res = ctrl.trigger_notification();
+        assert!(
+            res.is_err(),
+            "lid-logo write failure must stay visible to caller"
+        );
+        assert!(!ctrl.is_animating());
+        assert_eq!(ctrl.status_json()["ok"], json!(false));
+        assert!(
+            !ctrl.status_json()["error"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "original lid-logo error must stay visible in status_json"
+        );
+
+        let front_writes = transport.color_writes.lock().unwrap().clone();
+        assert_eq!(
+            front_writes,
+            vec![red_frame0, green_idle],
+            "front lightbar must restore green idle color immediately after lid-logo failure"
+        );
+
+        clock.advance(std::time::Duration::from_secs(5));
+        ctrl.tick_now();
+        assert_eq!(
+            transport.color_writes.lock().unwrap().last().copied(),
+            Some(green_idle)
+        );
     }
 }
