@@ -670,7 +670,11 @@ impl FanSafetyController {
                 slot.thermal_override_active = false;
             }
         }
-        controller.state.thermal_state = ThermalSafetyState::AutoVerified;
+        controller.state.thermal_state = if controller.state.health == ControllerHealth::Poisoned {
+            ThermalSafetyState::Unknown
+        } else {
+            ThermalSafetyState::AutoVerified
+        };
 
         ports.execution.ownership = OwnershipState::Fenced(gen);
         ports.execution.lifecycle = LifecycleState::Suspended;
@@ -731,7 +735,13 @@ impl FanSafetyController {
         }
 
         // Previous ManualArmed never carries over across suspend (C02).
-        controller.state.thermal_state = ThermalSafetyState::AutoVerified;
+        controller.state.thermal_state = if controller.state.health == ControllerHealth::Poisoned {
+            ThermalSafetyState::Unknown
+        } else if ports.hardware.deadman_tripped {
+            ThermalSafetyState::FailsafeVerified
+        } else {
+            ThermalSafetyState::AutoVerified
+        };
         if let ControllerHealth::Degraded { .. } = controller.state.health {
             let _ = controller.exit_degraded_resume_verify(ports);
         }

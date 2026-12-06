@@ -70,7 +70,7 @@
 | Крейт | Тип | Назначение |
 | --- | --- | --- |
 | `ucc-core` | Библиотека (`#![forbid(unsafe_code)]`) | Доменные типы, профили, кривые вентиляторов, структуры телеметрии, типы ошибок |
-| `ucc-contracts` | Библиотека (`#![forbid(unsafe_code)]`) | Версионируемые контракты M16 (`ActionRequest`, `CapabilityDescriptor`, `Lease`, `PrivilegeLevel`, `WriteState`) |
+| `ucc-contracts` | Библиотека (`#![forbid(unsafe_code)]`) | Версионируемые контракты M16 (`ActionRequest`, `CapabilityDescriptor`, `LeaseHandle`, `PrivilegeLevel`, `WriteState`) |
 | `ucc-daemon-core` | Библиотека (`#![forbid(unsafe_code)]`) | Арбитр оборудования, `ProfileTxEngine`, durable-журнал (`C05`), `LeaseManager`, `StateStore`, `ActionExecutor` |
 | `ucc-config` | Библиотека (`#![forbid(unsafe_code)]`) | Хранение `/etc/ucc/settings` (с резервным чтением `/etc/ucc/settings.json`) и `~/.config/ucc/settings.json`, dirfd-pinned `O_NOFOLLOW` атомарная запись с восстановлением из `.bak`, автономный импортёр |
 | `ucc-hardware` | Библиотека | Определение DMI/платформы, ioctl `/dev/uwcc` (`uwcc-rs`) и `tuxedo-drivers`, `O_NOFOLLOW` sysfs/procfs (CPU/PCI/USB/ASPM/зарядка), NVML (`libloading`, fail-closed защита `D3cold` для NVIDIA/AMD), BlueZ GATT, абстракции Windows WMI/WinRT |

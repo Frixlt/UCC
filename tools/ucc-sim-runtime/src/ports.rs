@@ -503,7 +503,7 @@ impl SimExecutionPorts {
 
         let actual_gen = self.current_generation();
         match self.execution.ownership {
-            OwnershipState::Claimed(g) if g == auth.owner_generation => {}
+            OwnershipState::Claimed(g) if g > 0 && g == auth.owner_generation => {}
             _ => {
                 return Err(DispatchReject::StaleGeneration {
                     expected: auth.owner_generation,

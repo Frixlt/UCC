@@ -31,7 +31,6 @@ ucc-contracts = { path = "../crates/ucc-contracts" }
 ucc-daemon-core = { path = "../crates/ucc-daemon-core" }
 ucc-sim-runtime = { path = "ucc-sim-runtime" }
 ucc-safety-contract = { path = "ucc-safety-contract" }
-ucc-spec-gen = { path = "ucc-spec-gen" }
 
 [profile.sim-mode-a]
 inherits = "dev"

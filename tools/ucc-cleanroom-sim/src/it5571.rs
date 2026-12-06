@@ -726,11 +726,16 @@ pub fn assemble_8051(source: &str) -> Result<Vec<u8>, It5571Error> {
 
 fn instruction_size(mnemonic: &str, operands: &[String], line: usize) -> Result<u16, It5571Error> {
     match mnemonic {
-        "NOP" => Ok(1),
-        "LJMP" => Ok(3),
-        "SJMP" | "JZ" | "JNZ" | "JC" | "JNC" => Ok(2),
-        "CLR" | "DEC" => Ok(1),
-        "INC" => Ok(1),
+        "NOP" if operands.is_empty() => Ok(1),
+        "LJMP" if operands.len() == 1 => Ok(3),
+        "SJMP" | "JZ" | "JNZ" | "JC" | "JNC" if operands.len() == 1 => Ok(2),
+        "CLR" | "DEC" | "INC" if operands.len() == 1 => Ok(1),
+        "NOP" | "LJMP" | "SJMP" | "JZ" | "JNZ" | "JC" | "JNC" | "CLR" | "DEC" | "INC" => {
+            Err(It5571Error::AssemblyError {
+                line,
+                message: format!("invalid operand count for {mnemonic}: {operands:?}"),
+            })
+        }
         "ANL" | "ORL" => Ok(2),
         "CJNE" => Ok(3),
         "MOVX" => Ok(1),

@@ -2396,17 +2396,15 @@ impl UccdBackend for LiveUccdBackend {
         // concurrent `NameOwnerChanged` disconnect of `caller` during dispatch (even across FIFO
         // eviction) yields `after_seq > before_seq` and immediately revokes the lease.
         // Note: on live D-Bus, `ucc-dbus` also verifies `NameHasOwner` before and after dispatch.
-        let sender_disconnect_seq_before = if acquires_session_bound && caller.starts_with(':') {
-            Some(
-                self.lock_mutex(&self.disconnected_senders)
-                    .0
-                    .get(caller)
-                    .copied()
-                    .unwrap_or(0),
-            )
-        } else {
-            None
-        };
+        let sender_disconnect_seq_before =
+            if acquires_session_bound && caller.starts_with(':') {
+                let guard = self.lock_mutex(&self.disconnected_senders);
+                Some(guard.0.get(caller).copied().unwrap_or_else(|| {
+                    self.disconnected_senders_evicted_seq.load(Ordering::SeqCst)
+                }))
+            } else {
+                None
+            };
 
         // R7 P3: When both a transport deadline/budget and a payload deadline_ms are provided,
         // enforce the tighter (.min) of the two for both monotonic and awake deadlines while
@@ -2565,14 +2563,12 @@ impl UccdBackend for LiveUccdBackend {
         let mut revoked_disconnected_caller = false;
         if let Some(before_seq) = sender_disconnect_seq_before {
             if outcome_committed {
-                let sender_disconnect_seq_after = self
-                    .lock_mutex(&self.disconnected_senders)
-                    .0
-                    .get(caller)
-                    .copied()
-                    .unwrap_or_else(|| {
+                let sender_disconnect_seq_after = {
+                    let guard = self.lock_mutex(&self.disconnected_senders);
+                    guard.0.get(caller).copied().unwrap_or_else(|| {
                         self.disconnected_senders_evicted_seq.load(Ordering::SeqCst)
-                    });
+                    })
+                };
                 if sender_disconnect_seq_after > before_seq {
                     let _ = self.facade.revoke_session_leases(caller);
                     self.reconcile_expired_temp_profile_leases();
