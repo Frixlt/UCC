@@ -27,6 +27,7 @@ struct RecordingPort {
     domain_calls: AtomicUsize,
     fail_clear: AtomicBool,
     fail_apply_temp: AtomicBool,
+    apply_temp_calls: AtomicUsize,
 }
 
 impl RecordingPort {
@@ -38,6 +39,7 @@ impl RecordingPort {
             domain_calls: AtomicUsize::new(0),
             fail_clear: AtomicBool::new(false),
             fail_apply_temp: AtomicBool::new(false),
+            apply_temp_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -49,6 +51,7 @@ impl ActionHardwarePort for RecordingPort {
     }
 
     fn apply_temp_profile(&self, profile_id: &str) -> Result<(), ActionError> {
+        self.apply_temp_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_apply_temp.load(Ordering::SeqCst) {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
@@ -267,7 +270,10 @@ fn issue_55_temp_profile_restores_base_or_next_lease_on_all_end_conditions() {
     ));
     assert!(matches!(resp.outcome, ActionOutcome::Applied { .. }));
     assert_eq!(store.load().desired.active_profile_id, "turbo");
-    let _ = rx.try_recv();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(SystemEvent::ProfileApplied { ref profile_id, .. }) if profile_id == "turbo"
+    ));
 
     let clear_resp = exec.execute(env_for(
         ActionPayload::Core(CoreCommand::ClearTempProfile),
@@ -732,10 +738,18 @@ fn round2_p1_temp_profile_rollback_multi_scope_and_acquire_lease_upsert() {
         }),
         TrustZone::Zone3UserSession,
     );
+    let calls_before_sess = port.apply_temp_calls.load(Ordering::SeqCst);
     assert!(matches!(
         exec.execute(env_sess).outcome,
-        ActionOutcome::Rejected(_)
+        ActionOutcome::Rejected(ref e)
+            if e.code == ActionErrorCode::HardwareUnavailable
+                && e.message.contains("injected apply_temp_profile failure")
     ));
+    assert_eq!(
+        port.apply_temp_calls.load(Ordering::SeqCst),
+        calls_before_sess + 1,
+        "rejection must come from hardware apply_temp_profile, not ingress validation"
+    );
     let (_, active) = leases.active_leases(clock.awake_now().as_nanos());
     assert_eq!(
         active.len(),
@@ -747,6 +761,7 @@ fn round2_p1_temp_profile_rollback_multi_scope_and_acquire_lease_upsert() {
 
     // 3. Inject hardware failure on AcquireLease(TempProfile) upserting lease #1 ("quiet" -> "perf").
     // Must restore lease #1 ("quiet") rather than deleting it!
+    let calls_before_acq = port.apply_temp_calls.load(Ordering::SeqCst);
     let out_acq = exec.execute(env_for(
         ActionPayload::Core(CoreCommand::AcquireLease {
             resource: ucc_contracts::LeaseResource::TempProfile,
@@ -759,7 +774,17 @@ fn round2_p1_temp_profile_rollback_multi_scope_and_acquire_lease_upsert() {
         None,
         TrustZone::Zone3UserSession,
     ));
-    assert!(matches!(out_acq.outcome, ActionOutcome::Rejected(_)));
+    assert!(matches!(
+        out_acq.outcome,
+        ActionOutcome::Rejected(ref e)
+            if e.code == ActionErrorCode::HardwareUnavailable
+                && e.message.contains("injected apply_temp_profile failure")
+    ));
+    assert_eq!(
+        port.apply_temp_calls.load(Ordering::SeqCst),
+        calls_before_acq + 1,
+        "AcquireLease rejection must come from hardware apply_temp_profile"
+    );
     let (_, active_after) = leases.active_leases(clock.awake_now().as_nanos());
     assert_eq!(
         active_after.len(),

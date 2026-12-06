@@ -31,7 +31,7 @@ fn uapi_structs_and_ioctl_abi_match_contract() {
     assert_eq!(size_of::<UwccInfo>(), 16);
     assert_eq!(align_of::<UwccInfo>(), 4);
     assert_eq!(size_of::<UwccWmiEvent>(), 16);
-    assert_eq!(align_of::<UwccWmiEvent>(), 8);
+    assert_eq!(align_of::<UwccWmiEvent>(), align_of::<u64>());
 
     // Verify Linux ioctl encoding bitfields: (dir << 30) | (size << 16) | (type << 8) | nr
     let decode = |ioc: u64| -> (u64, u64, u64, u64) {

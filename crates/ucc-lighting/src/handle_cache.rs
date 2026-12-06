@@ -39,10 +39,6 @@ impl<H> Clone for HandleSlotCache<H> {
 }
 
 impl<H> HandleSlotCache<H> {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
     pub(crate) fn clear(&self) {
         self.slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }

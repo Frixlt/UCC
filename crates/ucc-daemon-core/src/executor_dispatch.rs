@@ -8,7 +8,7 @@
 use serde_json::json;
 use ucc_contracts::{
     ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload,
-    CoreCommand, LeaseRequest, LeaseResource, LeaseScope,
+    CoreCommand, LeasePriority, LeaseRequest, LeaseResource, LeaseScope, TrustZone,
 };
 
 use crate::executor::ActionExecutor;
@@ -19,7 +19,7 @@ use crate::executor_helpers::{
     journal_recovery_blocked_error, lease_temp_profile_id, map_lease_error, stale_rev_outcome,
     unbound_hw_error,
 };
-use crate::lease::LeaseManager;
+use crate::lease::{LeaseError, LeaseManager};
 use crate::state::{Observation, TransitionStatus};
 
 impl ActionExecutor {
@@ -571,10 +571,22 @@ impl ActionExecutor {
             ActionPayload::Core(CoreCommand::ReleaseLease { lease_id }) => {
                 if durability_unknown {
                     let (_, active) = self.lease_manager.active_leases(now_ns);
-                    if active
-                        .iter()
-                        .any(|h| h.lease_id == lease_id && h.resource == LeaseResource::TempProfile)
-                    {
+                    if let Some(h) = active.iter().find(|h| {
+                        h.lease_id == lease_id && h.resource == LeaseResource::TempProfile
+                    }) {
+                        let safety_denied = h.priority == LeasePriority::Safety
+                            && env.auth.trust_zone != TrustZone::Zone1Core;
+                        let is_owner = h.principal == env.auth.principal.quota_key;
+                        let is_admin = env.auth.trust_zone == TrustZone::Zone1Core
+                            || env.auth.principal.is_privileged_admin();
+                        if safety_denied || (!is_owner && !is_admin) {
+                            return ActionOutcome::Rejected(map_lease_error(
+                                LeaseError::NotOwner {
+                                    caller: env.auth.principal.quota_key.clone(),
+                                    lease_id,
+                                },
+                            ));
+                        }
                         return ActionOutcome::Rejected(journal_recovery_blocked_error());
                     }
                 }

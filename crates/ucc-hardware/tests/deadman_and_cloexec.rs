@@ -20,7 +20,10 @@ use ucc_hardware::{PlatformBackend, PlatformError};
 #[test]
 fn uwcc_heartbeat_abi_layout_and_ioctl_number() {
     assert_eq!(std::mem::size_of::<UwccHeartbeat>(), 24);
-    assert_eq!(std::mem::align_of::<UwccHeartbeat>(), 8);
+    assert_eq!(
+        std::mem::align_of::<UwccHeartbeat>(),
+        std::mem::align_of::<u64>()
+    );
 
     assert_eq!(UWCC_FLAG_HAS_DEADMAN, 1 << 9);
     assert_eq!(UWCC_FLAG_HAS_DEADMAN_TOKEN, 1 << 10);

@@ -334,7 +334,7 @@ struct PrivateDbusSession {
 
 #[cfg(all(target_os = "linux", feature = "bluez"))]
 impl PrivateDbusSession {
-    fn start() -> Self {
+    fn start() -> Option<Self> {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
@@ -348,13 +348,20 @@ impl PrivateDbusSession {
             }
         }
 
-        let child = Command::new("dbus-daemon")
+        let child = match Command::new("dbus-daemon")
             .args(["--session", "--print-address=1", "--nofork"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .expect("failed to spawn private dbus-daemon --session");
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping private D-Bus test: dbus-daemon not installed");
+                return None;
+            }
+            Err(e) => panic!("failed to spawn private dbus-daemon --session: {e}"),
+        };
         let mut guard = ChildGuard(Some(child));
 
         let stdout = guard
@@ -373,7 +380,7 @@ impl PrivateDbusSession {
             "dbus-daemon --session --print-address returned empty address"
         );
         let child = guard.0.take().expect("child present");
-        Self { child, address }
+        Some(Self { child, address })
     }
 
     fn address(&self) -> &str {
@@ -395,7 +402,9 @@ async fn t_hw_13_bluez_cooler_does_not_match_generic_nus_device_without_lct_name
     assert_eq!(detect_lct_model("Flipper-Zero"), None);
     assert_eq!(detect_lct_model("PineTime-NUS"), None);
 
-    let _dbus = PrivateDbusSession::start();
+    let Some(_dbus) = PrivateDbusSession::start() else {
+        return;
+    };
     let bus_name = "org.test.bluez.generic_nus_filter";
     let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()

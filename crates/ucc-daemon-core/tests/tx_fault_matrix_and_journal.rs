@@ -141,6 +141,7 @@ struct FaultyTxStep {
     mode: FaultMode,
     writes: Arc<AtomicUsize>,
     compensated: Arc<AtomicUsize>,
+    compensate_attempts: Arc<AtomicUsize>,
     reconciled: Arc<AtomicUsize>,
     on_apply_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -152,6 +153,7 @@ impl FaultyTxStep {
             mode,
             writes: Arc::new(AtomicUsize::new(0)),
             compensated: Arc::new(AtomicUsize::new(0)),
+            compensate_attempts: Arc::new(AtomicUsize::new(0)),
             reconciled: Arc::new(AtomicUsize::new(0)),
             on_apply_hook: None,
         }
@@ -202,6 +204,7 @@ impl TxStep for FaultyTxStep {
         _target: &ResourceValue,
         _expected_resource_rev: u64,
     ) -> CasOutcome {
+        self.compensate_attempts.fetch_add(1, Ordering::SeqCst);
         match self.mode {
             FaultMode::RollbackErr => CasOutcome::Failed("rollback io error".to_string()),
             FaultMode::ThermalOverrideConflict => CasOutcome::Conflict {
@@ -326,6 +329,7 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
     // 5b. EC thermal override conflict -> PartiallyApplied without overwriting override.
     let s_ov = FaultyTxStep::new("ec.fan", FaultMode::ThermalOverrideConflict);
     let s_ov_comp = Arc::clone(&s_ov.compensated);
+    let s_ov_attempts = Arc::clone(&s_ov.compensate_attempts);
     let s_fail = FaultyTxStep::new("ec.fail", FaultMode::ApplyErr);
     let r = engine.execute(
         TxRequest {
@@ -341,6 +345,7 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
     );
     assert_eq!(r.outcome, TxOutcome::PartiallyApplied);
     assert!(r.mode_reapply_pending);
+    assert_eq!(s_ov_attempts.load(Ordering::SeqCst), 1);
     assert_eq!(s_ov_comp.load(Ordering::SeqCst), 0);
 
     // 6. Superseded mid-transaction -> reconcile_with_winner, NOT blind rollback.

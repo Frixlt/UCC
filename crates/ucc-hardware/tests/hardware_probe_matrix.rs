@@ -100,7 +100,11 @@ fn sysfs_root_rejects_symlink_escape() {
     symlink(&outside, root_path.join("node")).unwrap();
     let root = SysfsRoot::custom(root_path);
     let result = root.write_string("/node", "changed");
-    assert_eq!(fs::read_to_string(outside).unwrap(), "before", "{result:?}");
+    assert!(
+        result.is_err(),
+        "symlink escape write must fail: {result:?}"
+    );
+    assert_eq!(fs::read_to_string(outside).unwrap(), "before");
 }
 
 fn cpu_fixture() -> tempfile::TempDir {

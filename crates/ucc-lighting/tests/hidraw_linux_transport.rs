@@ -471,7 +471,7 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
         Err(LightingError::InvalidConfig(_))
     ));
 
-    // 2. 5-zone Lightbar + lid logo (048D:7000) with EC power hook (0x767/0x768)
+    // 2. 5-zone Lightbar + lid logo (048D:7000) with EC power hook (0x0748)
     let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
     let ec_events_cb = Arc::clone(&ec_events);
     let hook: EcLightbarPowerHook = Arc::new(move |enabled| {
@@ -1314,7 +1314,7 @@ fn ite7000_five_zone_disabled_lid_logo_stays_off_after_configure_and_animation()
     .expect("configure 5-zone with disabled lid logo");
 
     // On 048D:7000, front lightbar writes only target hinge (flag=1) and base (flag=2), never logo (flag=3),
-    // and lid_logo disabled emits 0x08 0x05 + 0x08 0x01 0x03.
+    // and lid_logo disabled while front lightbar is active emits 0x08 0x01 0x03 (0x08 0x05 only when front is off).
     let cfg_reports = mock_hid.recorded_reports();
     assert!(
         cfg_reports

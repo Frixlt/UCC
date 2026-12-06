@@ -324,7 +324,7 @@ impl Default for HidrawDeviceTransport {
             sysfs_hidraw_root: PathBuf::from(DEFAULT_SYSFS_HIDRAW_ROOT),
             dev_root: PathBuf::from(DEFAULT_DEV_ROOT),
             #[cfg(target_os = "linux")]
-            open_files: HandleSlotCache::new(),
+            open_files: HandleSlotCache::default(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -343,7 +343,7 @@ impl HidrawDeviceTransport {
             sysfs_hidraw_root: sysfs_hidraw_root.into(),
             dev_root: PathBuf::from(DEFAULT_DEV_ROOT),
             #[cfg(target_os = "linux")]
-            open_files: HandleSlotCache::new(),
+            open_files: HandleSlotCache::default(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -355,7 +355,7 @@ impl HidrawDeviceTransport {
             sysfs_hidraw_root: sysfs_hidraw_root.into(),
             dev_root: dev_root.into(),
             #[cfg(target_os = "linux")]
-            open_files: HandleSlotCache::new(),
+            open_files: HandleSlotCache::default(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }

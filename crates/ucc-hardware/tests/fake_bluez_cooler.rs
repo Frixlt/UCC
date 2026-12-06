@@ -17,7 +17,7 @@ struct PrivateDbusSession {
 }
 
 impl PrivateDbusSession {
-    fn start() -> Self {
+    fn start() -> Option<Self> {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
@@ -31,13 +31,20 @@ impl PrivateDbusSession {
             }
         }
 
-        let child = Command::new("dbus-daemon")
+        let child = match Command::new("dbus-daemon")
             .args(["--session", "--print-address=1", "--nofork"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .expect("failed to spawn private dbus-daemon --session");
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping private D-Bus test: dbus-daemon not installed");
+                return None;
+            }
+            Err(e) => panic!("failed to spawn private dbus-daemon --session: {e}"),
+        };
         let mut guard = ChildGuard(Some(child));
 
         let stdout = guard
@@ -56,7 +63,7 @@ impl PrivateDbusSession {
             "dbus-daemon --session --print-address returned empty address"
         );
         let child = guard.0.take().expect("child present");
-        Self { child, address }
+        Some(Self { child, address })
     }
 
     fn address(&self) -> &str {
@@ -181,7 +188,9 @@ async fn test_fake_bluez_gatt_service_and_characteristics() {
     };
 
     // Connect to a private D-Bus session daemon with a test service name
-    let _dbus = PrivateDbusSession::start();
+    let Some(_dbus) = PrivateDbusSession::start() else {
+        return;
+    };
     let bus_name = "org.test.bluez.watercooler";
     let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
@@ -372,7 +381,9 @@ async fn production_bluez_client_discovers_connects_and_drives_cooler_controller
     let written_packets = Arc::new(Mutex::new(Vec::new()));
     let notifying = Arc::new(AtomicBool::new(false));
 
-    let _dbus = PrivateDbusSession::start();
+    let Some(_dbus) = PrivateDbusSession::start() else {
+        return;
+    };
     let bus_name = "org.test.bluez.production.stand";
     let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
@@ -503,7 +514,9 @@ async fn connects_to_a_cooler_whose_gatt_appears_after_connect() {
     let written_packets = Arc::new(Mutex::new(Vec::new()));
     let notifying = Arc::new(AtomicBool::new(false));
 
-    let _dbus = PrivateDbusSession::start();
+    let Some(_dbus) = PrivateDbusSession::start() else {
+        return;
+    };
     let bus_name = "org.test.bluez.postconnect.stand";
     let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
@@ -599,7 +612,9 @@ async fn connects_to_a_cooler_whose_gatt_appears_after_connect() {
 async fn gatt_resolution_timeout_includes_the_dbus_rpc() {
     let connected = Arc::new(AtomicBool::new(false));
     let connect_calls = Arc::new(AtomicU32::new(0));
-    let _dbus = PrivateDbusSession::start();
+    let Some(_dbus) = PrivateDbusSession::start() else {
+        return;
+    };
     let bus_name = "org.test.bluez.timeout.stand";
 
     let server_conn = connection::Builder::address(_dbus.address())
@@ -663,7 +678,9 @@ async fn start_notify_timeout_obeys_gatt_deadline() {
     let connect_calls = Arc::new(AtomicU32::new(0));
     let written_packets = Arc::new(Mutex::new(Vec::new()));
     let notifying = Arc::new(AtomicBool::new(false));
-    let _dbus = PrivateDbusSession::start();
+    let Some(_dbus) = PrivateDbusSession::start() else {
+        return;
+    };
     let bus_name = "org.test.bluez.notify_timeout.stand";
 
     let server_conn = connection::Builder::address(_dbus.address())

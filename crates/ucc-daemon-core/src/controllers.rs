@@ -85,18 +85,22 @@ impl LightingController {
         Ok(())
     }
 
-    /// Executes a split lightbar update: EC power gate on `EcExecutor`, then HID write on
-    /// `HidExecutor` (never holding `EcExecutor` during HID I/O; `M16 §1.4`).
-    pub fn apply_lightbar<FE, FH>(
+    /// Split lightbar update: EC power gate on `Ec`, then HID write on `HidLighting` (`M16 §1.4`).
+    pub fn apply_lightbar<
+        FE: FnOnce() -> Result<(), String> + Send + 'static,
+        FH: FnOnce() -> Result<(), String> + Send + 'static,
+    >(
         &self,
         now_awake_ns: u64,
         ec_power_on: FE,
         hid_write: FH,
-    ) -> Result<u64, String>
-    where
-        FE: FnOnce() -> Result<(), String> + Send + 'static,
-        FH: FnOnce() -> Result<(), String> + Send + 'static,
-    {
+    ) -> Result<u64, String> {
+        if self.arbiter.domain_health(HardwareDomain::HidLighting) == HardwareHealth::Poisoned {
+            return Err(ArbiterError::DomainPoisoned {
+                domain: HardwareDomain::HidLighting.as_str(),
+            }
+            .to_string());
+        }
         let pre_seq = self.hw_seq.load(Ordering::Acquire);
         let ec_seq_counter = Arc::clone(&self.hw_seq);
         let ec_phase_counter = Arc::clone(&self.ec_phase_seq);
