@@ -1125,6 +1125,12 @@ impl LiveUccdBackend {
             return false;
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
+            return false;
+        }
         self.persist_and_apply_wc_manual_locked(Some(pct), None, |ctrl| {
             ctrl.set_manual_fan_speed(pct).is_ok()
         })
@@ -1145,6 +1151,12 @@ impl LiveUccdBackend {
             ucc_core::PumpVoltage::Off => PumpVoltage::Off,
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
+            return false;
+        }
         self.persist_and_apply_wc_manual_locked(None, Some(voltage), |ctrl| {
             ctrl.set_manual_pump_voltage(hw_v).is_ok()
         })
@@ -1184,6 +1196,13 @@ impl LiveUccdBackend {
             },
             || {
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.facade.allows_mutation()
+                {
+                    ok = false;
+                    return;
+                }
                 ok = if self.is_lid_closed() && blank_wc {
                     let res = cooler.turn_off_led().is_ok();
                     if res {
@@ -1230,6 +1249,13 @@ impl LiveUccdBackend {
             },
             || {
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.facade.allows_mutation()
+                {
+                    ok = false;
+                    return;
+                }
                 let res = cooler.turn_off_led().is_ok();
                 if res {
                     *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
@@ -1254,6 +1280,12 @@ impl LiveUccdBackend {
             return false;
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
+            return false;
+        }
         self.persist_and_apply_wc_manual_locked(Some(0), None, |ctrl| {
             ctrl.turn_off_manual_fan().is_ok()
         })
@@ -1264,6 +1296,12 @@ impl LiveUccdBackend {
             return false;
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
+            return false;
+        }
         self.persist_and_apply_wc_manual_locked(None, Some(4), |ctrl| {
             ctrl.turn_off_manual_pump().is_ok()
         })
@@ -1274,6 +1312,12 @@ impl LiveUccdBackend {
             return false;
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
+            return false;
+        }
         if !self.persist_active_profile_and_settings(
             |_| {},
             |prof| {
@@ -1323,6 +1367,12 @@ impl LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
+            return false;
+        }
         let active = self.read_rw(&self.active_profile).clone();
         let fallback = self.fan_profile_from_ucc_profile(&active);
         let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
@@ -1358,6 +1408,12 @@ impl LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
+            return false;
+        }
         let active = self.read_rw(&self.active_profile).clone();
         let fallback = self.fan_profile_from_ucc_profile(&active);
         let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
@@ -1491,6 +1547,12 @@ impl LiveUccdBackend {
 
         {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.facade.allows_mutation()
+            {
+                return false;
+            }
             let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
             *temp_guard = Some(curves.clone());
             self.lock_mutex(&self.fan_controller)
@@ -1527,6 +1589,12 @@ impl LiveUccdBackend {
         };
         {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.facade.allows_mutation()
+            {
+                return false;
+            }
             {
                 let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
                 *temp_guard = None;
@@ -1633,58 +1701,65 @@ impl LiveUccdBackend {
 
         let should_tick = {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            let has_temporary_override = self
-                .lock_mutex(&self.temporary_saved_fan_profile_id)
-                .is_some();
-            if has_temporary_override {
-                let matches_active = {
-                    let active = self.read_rw(&self.active_profile);
-                    let key = active.fan.fan_profile.trim();
-                    key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name)
-                };
-                if matches_active {
-                    let curves = TemporaryFanCurves {
-                        cpu: fp.table_cpu.clone(),
-                        gpu: fp.table_gpu.clone(),
-                        water_cooler_fan: fp.table_water_cooler_fan.clone(),
-                        pump: fp.table_pump.clone(),
-                    };
-                    let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
-                    *temp_guard = Some(curves.clone());
-                    self.lock_mutex(&self.fan_controller)
-                        .apply_temporary_curves(curves);
-                    true
-                } else {
-                    false
-                }
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.facade.allows_mutation()
+            {
+                false
             } else {
-                let updated_active = {
-                    let mut active = self.write_rw(&self.active_profile);
-                    let key = active.fan.fan_profile.trim();
-                    if key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name) {
-                        Self::apply_fan_tables_to_profile(&mut active, &fp, true);
-                        Some(active.clone())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(updated) = updated_active {
-                    self.sync_latest_committed_profile(&updated);
-                    {
+                let has_temporary_override = self
+                    .lock_mutex(&self.temporary_saved_fan_profile_id)
+                    .is_some();
+                if has_temporary_override {
+                    let matches_active = {
+                        let active = self.read_rw(&self.active_profile);
+                        let key = active.fan.fan_profile.trim();
+                        key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name)
+                    };
+                    if matches_active {
+                        let curves = TemporaryFanCurves {
+                            cpu: fp.table_cpu.clone(),
+                            gpu: fp.table_gpu.clone(),
+                            water_cooler_fan: fp.table_water_cooler_fan.clone(),
+                            pump: fp.table_pump.clone(),
+                        };
                         let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
-                        *temp_guard = None;
+                        *temp_guard = Some(curves.clone());
                         self.lock_mutex(&self.fan_controller)
-                            .clear_temporary_curves();
+                            .apply_temporary_curves(curves);
+                        true
+                    } else {
+                        false
                     }
-                    let resolved = self.fan_profile_from_ucc_profile(&updated);
-                    self.lock_mutex(&self.fan_controller).set_profile(resolved);
-                    if self.water_cooler_enabled.load(Ordering::SeqCst) {
-                        self.replay_active_cooler_profile();
-                    }
-                    self.emit_profile_changed(&updated);
-                    true
                 } else {
-                    false
+                    let updated_active = {
+                        let mut active = self.write_rw(&self.active_profile);
+                        let key = active.fan.fan_profile.trim();
+                        if key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name) {
+                            Self::apply_fan_tables_to_profile(&mut active, &fp, true);
+                            Some(active.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(updated) = updated_active {
+                        self.sync_latest_committed_profile(&updated);
+                        {
+                            let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
+                            *temp_guard = None;
+                            self.lock_mutex(&self.fan_controller)
+                                .clear_temporary_curves();
+                        }
+                        let resolved = self.fan_profile_from_ucc_profile(&updated);
+                        self.lock_mutex(&self.fan_controller).set_profile(resolved);
+                        if self.water_cooler_enabled.load(Ordering::SeqCst) {
+                            self.replay_active_cooler_profile();
+                        }
+                        self.emit_profile_changed(&updated);
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
         };

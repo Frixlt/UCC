@@ -446,6 +446,20 @@ impl LiveUccdBackend {
         res
     }
 
+    fn rollback_aborted(&self) -> bool {
+        self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+    }
+
+    fn mark_rollback_dirty_if_live_abort(&self) {
+        if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+            *self.lock_mutex(&self.last_applied_profile_state) = None;
+            *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+            self.set_mode_reapply_pending(true);
+        }
+    }
+
     pub(super) fn restore_device_writes(
         &self,
         prev_brightness: Option<i32>,
@@ -458,7 +472,7 @@ impl LiveUccdBackend {
             || start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
         let mut ok = true;
         if wrote_webcam {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded() {
+            if self.rollback_aborted() || superseded() {
                 return false;
             }
             if let Some(prev) = prev_webcam {
@@ -471,7 +485,7 @@ impl LiveUccdBackend {
             }
         }
         if wrote_brightness {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded() {
+            if self.rollback_aborted() || superseded() {
                 return false;
             }
             if let Some(prev) = prev_brightness {
@@ -516,7 +530,8 @@ impl LiveUccdBackend {
 
         // 1. Keyboard
         if undo.wrote_kb {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.rollback_aborted() {
+                self.mark_rollback_dirty_if_live_abort();
                 return false;
             }
             let direct_kb_committed =
@@ -541,7 +556,8 @@ impl LiveUccdBackend {
 
         // 2. NVIDIA Dynamic Boost
         if undo.wrote_dynamic_boost {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.rollback_aborted() {
+                self.mark_rollback_dirty_if_live_abort();
                 return false;
             }
             if let Some(prev_db) = undo.prev_dynamic_boost_w {
@@ -563,7 +579,8 @@ impl LiveUccdBackend {
 
         // 3. cTGP
         if undo.wrote_ctgp {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.rollback_aborted() {
+                self.mark_rollback_dirty_if_live_abort();
                 return false;
             }
             let target_ctgp =
@@ -584,7 +601,8 @@ impl LiveUccdBackend {
 
         // 4. Charging
         if let Some(ref rb) = undo.charging_rb {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.rollback_aborted() {
+                self.mark_rollback_dirty_if_live_abort();
                 return false;
             }
             if !self.restore_charging_rollback(rb, start_epoch) {
@@ -606,7 +624,8 @@ impl LiveUccdBackend {
 
         // 6. CPU TCC offset
         if undo.wrote_tcc {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.rollback_aborted() {
+                self.mark_rollback_dirty_if_live_abort();
                 return false;
             }
             if let Some(prev_tcc) = undo.prev_tcc_offset {
@@ -633,7 +652,8 @@ impl LiveUccdBackend {
             undo.tdps_written.min(undo.prev_tdps.len())
         };
         if undo.wrote_odm {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.rollback_aborted() {
+                self.mark_rollback_dirty_if_live_abort();
                 return false;
             }
             if let Some(code) = undo.hw_odm_prev {
@@ -656,7 +676,8 @@ impl LiveUccdBackend {
 
         // 8. TDPs (reverse channel order)
         for rb_idx in (0..tdp_count).rev() {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.rollback_aborted() {
+                self.mark_rollback_dirty_if_live_abort();
                 return false;
             }
             let Some(prev_w) = undo.prev_tdps.get(rb_idx).copied().flatten() else {
@@ -677,14 +698,16 @@ impl LiveUccdBackend {
         }
 
         // 9. CPU sysfs writes
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if self.rollback_aborted() {
+            self.mark_rollback_dirty_if_live_abort();
             return false;
         }
         let cpu_rb = std::mem::take(&mut undo.cpu_rollback);
         if !self.rollback_cpu_writes(cpu_rb) {
             ok = false;
         }
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if self.rollback_aborted() {
+            self.mark_rollback_dirty_if_live_abort();
             return false;
         }
         if !ok {
@@ -698,7 +721,8 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn abort_apply_on_shutdown(&self, mut undo: TxUndo) -> ApplyOutcome {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if self.rollback_aborted() {
+            self.mark_rollback_dirty_if_live_abort();
             return ApplyOutcome::Failed;
         }
         let guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -710,7 +734,8 @@ impl LiveUccdBackend {
         undo: &mut TxUndo,
         guard: &std::sync::MutexGuard<'_, ()>,
     ) -> ApplyOutcome {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if self.rollback_aborted() {
+            self.mark_rollback_dirty_if_live_abort();
             return ApplyOutcome::Failed;
         }
         if !self.rollback_tx_locked(undo, None, guard) {
@@ -725,9 +750,18 @@ impl LiveUccdBackend {
             || self.is_ec_poisoned()
     }
 
+    fn abort_reconcile(&self) -> ApplyOutcome {
+        if !self.write_aborted_by_shutdown() {
+            *self.lock_mutex(&self.last_applied_profile_state) = None;
+            *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+            self.set_mode_reapply_pending(true);
+        }
+        ApplyOutcome::Failed
+    }
+
     pub(super) fn reconcile_to_latest_committed(&self, mut undo: TxUndo) -> ApplyOutcome {
         if self.reconcile_aborted() {
-            return ApplyOutcome::Failed;
+            return self.abort_reconcile();
         }
         let guard = self.lock_mutex(&self.hw_reconcile_lock);
         self.reconcile_to_latest_committed_locked(&mut undo, &guard)
@@ -739,7 +773,7 @@ impl LiveUccdBackend {
         _guard: &std::sync::MutexGuard<'_, ()>,
     ) -> ApplyOutcome {
         if self.reconcile_aborted() {
-            return ApplyOutcome::Failed;
+            return self.abort_reconcile();
         }
         let latest = self.lock_mutex(&self.latest_committed_profile).clone();
         let Some(latest) = latest else {
@@ -753,13 +787,13 @@ impl LiveUccdBackend {
             repair_ok = false;
         }
         if self.reconcile_aborted() {
-            return ApplyOutcome::Failed;
+            return self.abort_reconcile();
         }
         if self.apply_cpu_settings(&latest.profile).is_err() {
             repair_ok = false;
         }
         if self.reconcile_aborted() {
-            return ApplyOutcome::Failed;
+            return self.abort_reconcile();
         }
 
         // Reconcile ODM profile BEFORE restoring/applying TDP channels, because EC
@@ -805,7 +839,7 @@ impl LiveUccdBackend {
             }
         }
         if self.reconcile_aborted() {
-            return ApplyOutcome::Failed;
+            return self.abort_reconcile();
         }
 
         let undo_tdp_count = if undo.wrote_odm {
@@ -816,7 +850,7 @@ impl LiveUccdBackend {
         if self.platform.is_available() && self.capabilities.tdp_channels > 0 {
             for (idx, &watts) in latest.profile.odm_power_limits.iter().enumerate() {
                 if self.reconcile_aborted() {
-                    return ApplyOutcome::Failed;
+                    return self.abort_reconcile();
                 }
                 let Ok(w_i32) = i32::try_from(watts) else {
                     repair_ok = false;
@@ -834,7 +868,7 @@ impl LiveUccdBackend {
             };
             for idx in latest.profile.odm_power_limits.len()..unmanaged_tdp_count {
                 if self.reconcile_aborted() {
-                    return ApplyOutcome::Failed;
+                    return self.abort_reconcile();
                 }
                 let expected = latest
                     .hw_tdps
@@ -855,7 +889,7 @@ impl LiveUccdBackend {
         }
 
         if self.reconcile_aborted() {
-            return ApplyOutcome::Failed;
+            return self.abort_reconcile();
         }
 
         // Reconcile TCC offset
@@ -909,7 +943,7 @@ impl LiveUccdBackend {
         }
 
         if self.reconcile_aborted() {
-            return ApplyOutcome::Failed;
+            return self.abort_reconcile();
         }
 
         // Reconcile charging: always restore any charging fields dirtied by the aborted tx
@@ -964,7 +998,7 @@ impl LiveUccdBackend {
         }
 
         if self.reconcile_aborted() {
-            return ApplyOutcome::Failed;
+            return self.abort_reconcile();
         }
 
         // Reconcile NVIDIA Dynamic Boost
@@ -991,7 +1025,7 @@ impl LiveUccdBackend {
         }
 
         if self.reconcile_aborted() {
-            return ApplyOutcome::Failed;
+            return self.abort_reconcile();
         }
 
         // Reconcile Keyboard (no swallowed errors)
@@ -1022,17 +1056,20 @@ impl LiveUccdBackend {
         }
 
         if self.reconcile_aborted() {
-            return ApplyOutcome::Failed;
+            return self.abort_reconcile();
         }
 
         if !self.apply_fan_and_device_state_locked(&latest.profile, true) {
             repair_ok = false;
         }
+        if self.reconcile_aborted() {
+            return self.abort_reconcile();
+        }
 
         if repair_ok {
             ApplyOutcome::SupersededReconciled
         } else {
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if !self.reconcile_aborted() {
                 self.sync_active_profile_from_hw_readback();
             }
             *self.lock_mutex(&self.last_applied_profile_state) = None;

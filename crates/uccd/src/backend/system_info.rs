@@ -490,7 +490,7 @@ impl LiveUccdBackend {
                 );
             }
             let cached_rpms = self.read_rw(&self.latest_fan_rpms).clone();
-            let rpms = if cached_rpms.is_empty() {
+            let rpms = if cached_rpms.is_empty() && !self.is_ec_poisoned() {
                 self.sample_fan_rpms(self.capabilities.device.number_of_fans)
             } else {
                 cached_rpms

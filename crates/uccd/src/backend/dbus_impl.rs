@@ -124,6 +124,8 @@ impl LiveUccdBackend {
             if !self.is_vendor_unsupported()
                 && self.platform.is_available()
                 && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
             {
                 if let Err(err) = self.platform.set_mode_enable(prev_enable) {
                     if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
@@ -230,6 +232,8 @@ impl LiveUccdBackend {
                 if !self.is_vendor_unsupported()
                     && self.platform.is_available()
                     && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
                 {
                     if let Err(err) = self.platform.set_mode_enable(prev_enable) {
                         if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
@@ -459,7 +463,10 @@ impl UccdBackend for LiveUccdBackend {
             },
         );
         if !persisted {
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+            {
                 if let Some(prev_enabled) = prev_hw {
                     self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
                     let rb_res = self.platform.set_webcam(prev_enabled);
@@ -1636,7 +1643,9 @@ impl UccdBackend for LiveUccdBackend {
             })
             .is_some();
         if !persisted {
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 if let Some(prev) = prev_val {
                     if let Err(err) = self.sysfs.write(&path, &prev) {
                         tracing::warn!(
@@ -2457,12 +2466,28 @@ impl LiveUccdBackend {
                 self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
                 return true;
             }
-            let (start_epoch, prev_temp, prev_applied_state) = {
+            let Some((start_epoch, prev_temp, prev_applied_state)) = ({
                 let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
-                let prev_temp = self.write_rw(&self.temp_profile_name).take();
-                let prev_applied_state = self.lock_mutex(&self.last_applied_profile_state).take();
-                (start_epoch, prev_temp, prev_applied_state)
+                let still_allowed = if allow_during_resume {
+                    self.facade.allows_resume_reconcile()
+                } else {
+                    self.facade.allows_mutation()
+                };
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !still_allowed
+                {
+                    None
+                } else {
+                    let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                    let prev_temp = self.write_rw(&self.temp_profile_name).take();
+                    let prev_applied_state =
+                        self.lock_mutex(&self.last_applied_profile_state).take();
+                    Some((start_epoch, prev_temp, prev_applied_state))
+                }
+            }) else {
+                return false;
             };
             if !self.reconcile_power_state_checked(true) {
                 let _guard = self.lock_mutex(&self.hw_reconcile_lock);

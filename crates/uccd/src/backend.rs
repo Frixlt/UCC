@@ -1338,7 +1338,10 @@ impl LiveUccdBackend {
             "sync_fn_lock_from_ec" => {
                 if !self.is_vendor_unsupported() {
                     let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-                    if self.write_aborted_by_shutdown() {
+                    if self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || self.is_ec_poisoned()
+                    {
                         return;
                     }
                     let live_fn_lock = self
@@ -1679,8 +1682,18 @@ impl LiveUccdBackend {
                         wmi_code::WEBCAM_TOGGLE => true,
                         _ => self.get_webcam_sw_status(),
                     };
-                    if !ucc_config::is_read_only_preview() && !self.write_aborted_by_shutdown() {
+                    if !ucc_config::is_read_only_preview()
+                        && !self.write_aborted_by_shutdown()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && self.facade.allows_mutation()
+                    {
                         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                        if self.write_aborted_by_shutdown()
+                            || self.cooler_suspending.load(Ordering::SeqCst)
+                            || !self.facade.allows_mutation()
+                        {
+                            return;
+                        }
                         if self.persist_active_profile_and_settings(
                             |_| {},
                             |prof| {
@@ -1796,6 +1809,9 @@ impl LiveUccdBackend {
 
     /// Reads real tachometer RPMs for all configured fans (entries are `None` when unsupported).
     pub(super) fn sample_fan_rpms(&self, num_fans: usize) -> Vec<Option<u32>> {
+        if self.is_ec_poisoned() {
+            return vec![None; num_fans];
+        }
         (0..num_fans)
             .map(|i| self.platform.read_fan_rpm(i).ok())
             .collect()
@@ -2060,7 +2076,10 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn capture_initial_tdp_defaults(&self) {
-        if !self.platform.is_available() || self.capabilities.tdp_channels == 0 {
+        if !self.platform.is_available()
+            || self.capabilities.tdp_channels == 0
+            || self.is_ec_poisoned()
+        {
             return;
         }
         let mut slot = self.lock_mutex(&self.initial_tdp_defaults);

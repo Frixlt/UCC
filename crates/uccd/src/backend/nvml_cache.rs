@@ -419,6 +419,9 @@ impl LiveUccdBackend {
         }
 
         if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
+            if self.is_ec_poisoned() {
+                return None;
+            }
             if min_w > max_w {
                 tracing::warn!(min_w, max_w, "Invalid platform cTGP limits (min_w > max_w)");
                 return None;
@@ -555,7 +558,7 @@ impl LiveUccdBackend {
                 .and_then(|raw| raw.trim().parse::<i32>().ok());
         }
         if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
-            if min_w <= max_w {
+            if !self.is_ec_poisoned() && min_w <= max_w {
                 if let Ok(cur_w) = self.platform.read_ctgp_watts() {
                     return Some(
                         cur_w

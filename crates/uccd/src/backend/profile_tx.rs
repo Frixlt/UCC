@@ -114,7 +114,10 @@ impl LiveUccdBackend {
             fc.set_same_speed(profile.fan.same_speed);
             fc.set_profile(self.fan_profile_from_ucc_profile(profile));
             if !fan_enabled {
-                if let Err(e) = fc.restore_auto(self.platform.as_ref()) {
+                if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+                    device_ok = false;
+                    self.set_mode_reapply_pending(true);
+                } else if let Err(e) = fc.restore_auto(self.platform.as_ref()) {
                     warn!("Failed restoring auto fan control for non-controlled profile: {e}");
                 }
             }
@@ -145,7 +148,12 @@ impl LiveUccdBackend {
             } else {
                 ucc_hardware::CoolerMode::Manual
             });
-            self.apply_active_cooler_targets_locked(&mut cooler, profile);
+            if self.cooler_suspending.load(Ordering::SeqCst) {
+                device_ok = false;
+                self.set_mode_reapply_pending(true);
+            } else {
+                self.apply_active_cooler_targets_locked(&mut cooler, profile);
+            }
         }
         device_ok
     }
@@ -1048,6 +1056,15 @@ impl LiveUccdBackend {
                     brightness = profile.display.brightness,
                     "Profile apply failed: display brightness write failed"
                 );
+                if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
+                    if matches!(
+                        self.reconcile_latest_recording(undo, rollback_failed),
+                        ApplyOutcome::Failed
+                    ) {
+                        warn!(profile_id = %profile.id, "Profile reconciliation after display brightness failure reported incomplete restoration");
+                    }
+                    return ApplyOutcome::Failed;
+                }
                 if !self.rollback_tx(undo, Some(start_epoch)) {
                     *rollback_failed = true;
                     warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
@@ -1073,6 +1090,15 @@ impl LiveUccdBackend {
                     status = profile.webcam.status,
                     "Profile apply failed: webcam switch write failed"
                 );
+                if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
+                    if matches!(
+                        self.reconcile_latest_recording(undo, rollback_failed),
+                        ApplyOutcome::Failed
+                    ) {
+                        warn!(profile_id = %profile.id, "Profile reconciliation after webcam failure reported incomplete restoration");
+                    }
+                    return ApplyOutcome::Failed;
+                }
                 if !self.rollback_tx(undo, Some(start_epoch)) {
                     *rollback_failed = true;
                     warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
@@ -1304,6 +1330,15 @@ impl LiveUccdBackend {
                         profile_id = %profile.id,
                         "Profile apply failed: keyboard backlight hardware write error"
                     );
+                    if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
+                        if matches!(
+                            self.reconcile_latest_recording(undo, rollback_failed),
+                            ApplyOutcome::Failed
+                        ) {
+                            warn!(profile_id = %profile.id, "Profile reconciliation after keyboard failure reported incomplete restoration");
+                        }
+                        return ApplyOutcome::Failed;
+                    }
                     if !self.rollback_tx(undo, Some(start_epoch)) {
                         *rollback_failed = true;
                         warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
