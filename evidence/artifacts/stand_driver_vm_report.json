@@ -1,0 +1,205 @@
+{
+  "schema_version": 1,
+  "requirement_id": "STAND.DRIVER",
+  "isolation_layer": "L4:Driver-in-VM",
+  "host_device_passthrough": false,
+  "git_revision": "695998f4ac05b85f6d54389097fa7fc47c6980af",
+  "guest_kernel_release": "7.3.7-2-cachyos",
+  "qemu_version": "QEMU emulator version 11.1.3",
+  "qemu_accel": "kvm",
+  "uwcc_rs_ko_sha256": "c9a9a99afcde8104dfcbc9f082761f2d7b8a895266ca0136b0717db37794b12e",
+  "ssdt_aml_sha256": "50fa01d7e85b7fa9845a5639d0add09a718addf52984ee6d5a73d1839fe747f6",
+  "unload_verified": true,
+  "dmesg_clean": true,
+  "guest_report": {
+    "info": {
+      "api_version": 1,
+      "project_id": 26,
+      "ec_version": 34304,
+      "flags": 1535
+    },
+    "tests": [
+      {
+        "name": "probe_and_info",
+        "passed": true,
+        "detail": "api=1 project_id=0x1a ec_version=0x8600 flags=0x5ff legacy_deadman=0"
+      },
+      {
+        "name": "hwmon_telemetry",
+        "passed": true,
+        "detail": "t1=52000 t2=46000 f1=3000 f2=2800 p1=128 p2=102"
+      },
+      {
+        "name": "ioctl_ec_smrw_pwup_wmi_gpu_mux",
+        "passed": true,
+        "detail": "ec_read,smrw,pwup,wmi(0xC3,0xC0),gpu_power(920,200),mux(3->2)"
+      },
+      {
+        "name": "deadman_c03_timeout",
+        "passed": true,
+        "detail": "tok1=1 tok2=2 timeout_auto_restored=1"
+      },
+      {
+        "name": "deadman_sigkill_restore",
+        "passed": true,
+        "detail": "tok3=3 sigkill_auto_restored=1"
+      },
+      {
+        "name": "pm_suspend_resume_restore",
+        "passed": true,
+        "detail": "tok4=4 tok5=5 acpi_s3_wake_restored=1"
+      }
+    ],
+    "all_passed": true
+  },
+  "independent_host_observer": {
+    "total_events": 28,
+    "auto_fan_restore_pairs": 6,
+    "final_ec_07c6": "0x00",
+    "final_ec_0751": "0x00",
+    "events": [
+      {
+        "tag": "P",
+        "addr": "0000",
+        "val": "0003"
+      },
+      {
+        "tag": "Q",
+        "addr": "0000",
+        "val": "00C3"
+      },
+      {
+        "tag": "P",
+        "addr": "0000",
+        "val": "0000"
+      },
+      {
+        "tag": "Q",
+        "addr": "0000",
+        "val": "00C0"
+      },
+      {
+        "tag": "B",
+        "addr": "0000",
+        "val": "0398"
+      },
+      {
+        "tag": "D",
+        "addr": "0000",
+        "val": "00C8"
+      },
+      {
+        "tag": "M",
+        "addr": "0000",
+        "val": "0002"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0004"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0040"
+      },
+      {
+        "tag": "W",
+        "addr": "1804",
+        "val": "0096"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0004"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0080"
+      },
+      {
+        "tag": "W",
+        "addr": "1804",
+        "val": "00A0"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0004"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0040"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "07C6",
+        "val": "0000"
+      },
+      {
+        "tag": "W",
+        "addr": "0751",
+        "val": "0000"
+      }
+    ],
+    "qmp_acpi_s3_suspend_observed": true,
+    "qmp_acpi_s3_wakeup_observed": true
+  }
+}

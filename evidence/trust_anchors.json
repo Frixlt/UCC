@@ -9,7 +9,8 @@
       "key_fingerprint_sha256": "86f71dc4f8d27e624d23ce9d5447e37db7d5d9dd9e71241906c736f2c0f370e4",
       "status": "active",
       "allowed_workflows": [
-        "local-hil-tier2-attestation"
+        "local-hil-tier2-attestation",
+        "local-driver-in-vm-attestation"
       ]
     }
   ]

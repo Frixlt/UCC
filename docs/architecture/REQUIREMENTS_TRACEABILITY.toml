@@ -553,9 +553,9 @@ dependencies = ["M16.LINUX-DEADMAN"]
 invariants = ["C01","C03","C07","C11"]
 acceptance_tests = ["STAND.DRIVER-AC01 · Guest module реально probes, handles ioctl, WMI and PM with independent observations."]
 verification_method = "actual driver-in-VM"
-evidence = ["FINAL_ROADMAP.md#g-linux-vm","docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md"]
-evidence_status = "required"
-status = "open"
+evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]
+evidence_status = "verified"
+status = "verified"
 gate = "G-LINUX-VM"
 
 [[requirement]]
