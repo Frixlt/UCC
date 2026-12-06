@@ -359,3 +359,52 @@ impl DeterministicScheduler {
         (sched, clock)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reschedule_next_tick_rejects_u64_max_overflow_without_mutating_queue() {
+        let mut clock = SimClock::new([0x11; 16], 0, 0, 0);
+        let mut sched =
+            DeterministicScheduler::new(16, RetroPolicy::RescheduleNextTick { tick_ns: 10 });
+
+        // Advance causal frontier to u64::MAX - 5 so frontier.t_ns + 10 overflows u64.
+        let frontier_t = u64::MAX - 5;
+        sched
+            .schedule(
+                frontier_t,
+                SimPhase::PlantStep,
+                0,
+                1,
+                SimEventPayload::SensorSample,
+            )
+            .expect("initial schedule at frontier_t");
+        let popped = sched
+            .pop_next(&mut clock)
+            .expect("pop_next succeeds")
+            .expect("event present");
+        assert_eq!(popped.key.t_ns, frontier_t);
+
+        let err = sched
+            .schedule(
+                frontier_t - 1,
+                SimPhase::PlantStep,
+                0,
+                1,
+                SimEventPayload::SensorSample,
+            )
+            .expect_err("rescheduling past u64::MAX must fail closed");
+        assert_eq!(
+            err,
+            SchedulerError::RetroEvent {
+                attempted_t_ns: frontier_t - 1,
+                attempted_phase: SimPhase::PlantStep,
+                frontier_t_ns: frontier_t,
+                frontier_phase: SimPhase::PlantStep,
+            }
+        );
+        assert!(sched.is_empty(), "failed reschedule must not mutate queue");
+    }
+}

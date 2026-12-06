@@ -203,3 +203,36 @@ impl SimClock {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_deadline_fails_closed_on_zero_boot_id() {
+        let valid_id = [0xAB; 16];
+        let zero_id = [0u8; 16];
+
+        // Non-zero clock vs zero deadline boot_id (even when deadline boot_ns is in the future).
+        let clock_valid = SimClock::new(valid_id, 1_000, 1_000, 1_000);
+        let zero_deadline = OpDeadline::Boot(BootTimestamp {
+            boot_id: zero_id,
+            boot_ns: 10_000,
+        });
+        assert!(clock_valid.is_expired(&zero_deadline));
+
+        // Zero clock boot_id vs non-zero deadline boot_id.
+        let clock_zero = SimClock::new(zero_id, 1_000, 1_000, 1_000);
+        let valid_deadline = OpDeadline::Boot(BootTimestamp {
+            boot_id: valid_id,
+            boot_ns: 10_000,
+        });
+        assert!(clock_zero.is_expired(&valid_deadline));
+
+        // Both clock and deadline have all-zero boot_id with boot_ns in the future: must still fail closed.
+        assert!(clock_zero.is_expired(&zero_deadline));
+
+        // Sanity: matching non-zero boot_id with future boot_ns is not expired.
+        assert!(!clock_valid.is_expired(&valid_deadline));
+    }
+}
