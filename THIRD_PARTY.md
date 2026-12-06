@@ -21,14 +21,13 @@ These projects are dependencies or system services, rather than code authored by
 
 | Component | Use | Open-source licensing |
 | --- | --- | --- |
-| [Qt 6](https://www.qt.io/licensing/open-source-lgpl-obligations) | Native widgets, D-Bus, Bluetooth, SVG and other Qt infrastructure | LGPL-3.0 / GPL options depending on module |
+| [Qt 6](https://www.qt.io/licensing/open-source-lgpl-obligations) | Native widgets, D-Bus, SVG and other Qt infrastructure | LGPL-3.0 / GPL options depending on module |
 | [Qt Charts](https://doc.qt.io/qt-6/qtcharts-index.html#licenses) | Monitoring and cooling charts | GPL-3.0 |
 | [BlueZ](https://github.com/bluez/bluez) | System Bluetooth service used for the water cooler | GPL-2.0-or-later; library portions LGPL-2.1-or-later |
 | [systemd / libudev](https://github.com/systemd/systemd) | Service lifecycle and device discovery | libudev LGPL-2.1-or-later; other components retain their own notices |
 | [Polkit](https://gitlab.freedesktop.org/polkit/polkit) | Authorization for daemon operations | LGPL-2.0-or-later; individual files may have additional notices |
-| [nlohmann/json](https://github.com/nlohmann/json) | C++ JSON handling | MIT |
 | [XCB](https://xcb.freedesktop.org/) | Optional X11 window integration and blur request | MIT/X11 |
-| [KDE Frameworks / Plasma](https://kde.org/) | Optional separately built desktop applet | Licenses vary by component; upstream notices apply |
+| [ksni](https://github.com/iovxw/ksni) | Rust StatusNotifierItem system tray (`ucc-desktop-tray`) | Apache-2.0 |
 
 The Fluent-inspired visual design is implemented in Qt. No Microsoft Fluent UI library is bundled. This community project is not affiliated with Microsoft, TUXEDO Computers, or the upstream UCC maintainer.
 
@@ -47,6 +46,6 @@ The integration commits ported that behavior under this project's GPL terms befo
 the separate archive was published. Keep upstream copyright/license headers and
 Frixit's attribution when redistributing this combined source.
 
-The optional native tray and GUI activation also link KDE KStatusNotifierItem and
-KWindowSystem. Their source/package copyright and license notices apply alongside
-the other KDE Frameworks dependencies; these libraries are not authored by Frixit.
+The system tray (`ucc-desktop-tray`) is implemented in Rust using `ksni`, and
+`ucc-gui` links only Qt 6 (`Core`, `Gui`, `Widgets`, `DBus`, `Charts`) plus
+optional `XCB` with zero KDE Frameworks / Plasma (`KF6`) dependencies.

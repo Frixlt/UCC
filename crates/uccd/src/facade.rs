@@ -544,6 +544,16 @@ impl UccdFacade {
                 outcome: ActionOutcome::Rejected(err),
             });
         }
+        if self.is_profile_journal_blocked() {
+            return Err(ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(ucc_contracts::ActionError::retryable(
+                    ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                    "profile journal recovery blocks mutations until reconciled",
+                )),
+            });
+        }
 
         let principal = build_caller_principal(caller, uid);
         let origin = if is_named_pipe {

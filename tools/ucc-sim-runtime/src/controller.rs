@@ -207,9 +207,11 @@ impl ProfileTxController {
         self.state.next_tx_id = self.state.next_tx_id.saturating_add(1);
 
         if steps.is_empty() {
+            self.state.last_tx_entries.clear();
+            self.state.last_tx_outcome = Some(TxOutcome::Committed);
             return ProfileTxReport {
                 tx_id,
-                outcome: TxOutcome::RolledBack,
+                outcome: TxOutcome::Committed,
                 entries: Vec::new(),
                 diagnostics: Vec::new(),
             };
@@ -375,6 +377,17 @@ impl ProfileTxController {
 
         for idx in comp_indices {
             let entry = &mut entries[idx];
+            if let Some(actual_rev) =
+                ports.superseded_rev(tx_id, &entry.resource, entry.expected_resource_rev)
+            {
+                entry.state = WriteState::Superseded;
+                all_compensated = false;
+                diagnostics.push(TxDiagnostic::Superseded {
+                    resource: entry.resource.clone(),
+                    actual_rev,
+                });
+                continue;
+            }
             entry.state = WriteState::CompensationPending;
 
             let cas = ports.compare_and_compensate(

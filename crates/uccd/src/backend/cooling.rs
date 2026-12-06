@@ -1426,6 +1426,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_fan_profile_cpu_impl(&self, points_json: &str) -> bool {
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1442,6 +1445,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -1467,6 +1471,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_fan_profile_dgpu_impl(&self, points_json: &str) -> bool {
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1483,6 +1490,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -1508,6 +1516,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn apply_fan_profiles_impl(&self, fan_profiles_json: &str) -> bool {
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1622,6 +1633,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.facade.allows_mutation()
+                || self.facade.is_profile_journal_blocked()
             {
                 return false;
             }
@@ -1656,6 +1668,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn revert_fan_profiles_impl(&self) -> bool {
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1664,6 +1679,7 @@ impl LiveUccdBackend {
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.facade.allows_mutation()
+                || self.facade.is_profile_journal_blocked()
             {
                 return false;
             }

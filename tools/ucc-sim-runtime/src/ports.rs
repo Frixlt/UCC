@@ -818,6 +818,30 @@ impl SimExecutionPorts {
         )
     }
 
+    /// Returns `Some(actual_rev)` if another host transaction (or safe reset) has
+    /// superseded `resource` since `expected_resource_rev`, so callers can transition
+    /// directly from `ConfirmedApplied | OutcomeUnknown -> Superseded` without
+    /// entering `CompensationPending`.
+    pub fn superseded_rev(
+        &self,
+        tx_id: u64,
+        resource: &ResourceKey,
+        expected_resource_rev: u64,
+    ) -> Option<u64> {
+        let slot = self.hardware.resources.get(resource)?;
+        if slot.rev != expected_resource_rev
+            && slot.last_origin != WriteOrigin::EcAutonomous
+            && (matches!(
+                slot.last_origin,
+                WriteOrigin::Normal(other_tx) | WriteOrigin::Compensation(other_tx)
+                    if other_tx != tx_id
+            ) || slot.last_origin == WriteOrigin::SafeReset)
+        {
+            return Some(slot.rev);
+        }
+        None
+    }
+
     /// Performs a CAS compensation write for `resource` (Contract C04 / §2.1):
     /// - Checks `expected_resource_rev` first (unless `last_origin == EcAutonomous`, which is
     ///   an external firmware override and must yield `Conflict`, not `StaleRev`).

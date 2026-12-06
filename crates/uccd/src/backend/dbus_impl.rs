@@ -579,7 +579,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_display_brightness(&self, brightness: i32) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+            || ucc_config::is_read_only_preview()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -592,6 +595,7 @@ impl UccdBackend for LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -756,7 +760,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn trigger_lightbar_animation(&self, force: bool) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+            || ucc_config::is_read_only_preview()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -770,6 +777,7 @@ impl UccdBackend for LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             return false;
@@ -794,7 +802,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn trigger_lightbar_notification(&self, dnd_active: bool) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+            || ucc_config::is_read_only_preview()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -808,6 +819,7 @@ impl UccdBackend for LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             return false;
@@ -836,7 +848,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_manual_power_mode(&self, mode_val: &str) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+            || ucc_config::is_read_only_preview()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -868,7 +883,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn unregister_power_request_with_sender(&self, sender: &str, name: &str) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+            || ucc_config::is_read_only_preview()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -2849,7 +2867,10 @@ impl LiveUccdBackend {
         mode_val: &str,
         ttl_ms: Option<u64>,
     ) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
+            || ucc_config::is_read_only_preview()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -2921,6 +2942,13 @@ impl LiveUccdBackend {
         caller: &str,
     ) -> Result<serde_json::Value, ucc_contracts::ActionError> {
         use ucc_contracts::{ActionError, ActionErrorCode, CoreCommand};
+
+        if self.facade.is_profile_journal_blocked() {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "profile journal recovery blocks mutations until reconciled",
+            ));
+        }
 
         let result = match cmd {
             CoreCommand::SetChargeThresholds {
