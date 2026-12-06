@@ -30,6 +30,7 @@
 #include <linux/minmax.h>
 #include <linux/fs.h>
 #include <linux/hwmon.h>
+#include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/limits.h>
@@ -92,6 +93,27 @@
 #define UWCC_EC_MAX_RETRIES     3U
 #define UWCC_HWMON_CACHE_TTL_MS 350U
 #define UWCC_FAN_SEQ_MAX_MS     50U
+
+/*
+ * DSDT TPNV OperationRegion layout (AMI BIOS / Uniwill X6AR55xY) used as a
+ * verified fallback when BIOS omits the NvDDSN20 SSDT (MXDS/MXDM) in dGPU-only.
+ */
+#define UWCC_TPNV_OFF_VEND       0x31U
+#define UWCC_TPNV_OFF_DPMF       0x35U
+#define UWCC_TPNV_OFF_SDMF       0x36U
+#define UWCC_TPNV_MIN_LEN        0x37U
+#define UWCC_TPNV_MAX_LEN        0x1000U
+#define UWCC_AMI_SWSMI_PORT      0xB2U
+#define UWCC_AMI_SWSMI_MUX_CMD   0xB8U
+#define UWCC_CF9_RESET_PORT      0x0CF9ULL
+#define UWCC_CF9_RESET_HARD      0x06U
+#define UWCC_CF9_RESET_FULL      0x0EU
+
+enum uwcc_mux_backend_kind {
+	UWCC_MUX_BACKEND_NONE = 0,
+	UWCC_MUX_BACKEND_ACPI_METHODS = 1,
+	UWCC_MUX_BACKEND_DSDT_TPNV = 2,
+};
 
 enum uwcc_hwmon_cache_slot {
 	UWCC_CACHE_TEMP0 = 0,
@@ -166,6 +188,15 @@ static acpi_handle uwcc_pwdb_handle;
 static acpi_handle uwcc_mux_handle;
 static acpi_handle uwcc_mxds_handle;
 static acpi_handle uwcc_mxdm_handle;
+static enum uwcc_mux_backend_kind uwcc_mux_backend;
+static acpi_handle uwcc_vend_handle;
+static acpi_handle uwcc_dpmf_handle;
+static acpi_handle uwcc_sdmf_handle;
+static acpi_handle uwcc_blsc_handle;
+static phys_addr_t uwcc_tpnv_phys;
+static size_t uwcc_tpnv_len;
+static atomic_t uwcc_mux_cold_reboot_pending = ATOMIC_INIT(0);
+static u32 uwcc_mux_staged_mode; /* Protected by uwcc_ec_lock */
 
 static acpi_handle uwcc_resolve_method_handle(acpi_handle parent, const char *name)
 {
@@ -1331,13 +1362,65 @@ int uwcc_acpi_gpu_power(u32 op, u32 value)
 	return ret;
 }
 
-int uwcc_acpi_mux_get(u32 *out_active_gpu, u32 *out_boot_mode)
+static int uwcc_acpi_mux_get_locked(u32 *out_active_gpu, u32 *out_boot_mode)
 {
 	union acpi_object arg;
 	struct acpi_object_list params;
 	unsigned long long active_val = 0;
 	unsigned long long mode_val = 0;
+	unsigned long long blsc_val = 0;
 	acpi_status status;
+
+	if (uwcc_mux_backend == UWCC_MUX_BACKEND_ACPI_METHODS) {
+		if (!uwcc_mux_handle || !uwcc_mxds_handle || !uwcc_mxdm_handle)
+			return -ENODEV;
+
+		arg.type = ACPI_TYPE_INTEGER;
+		arg.integer.value = 0ULL;
+		params.count = 1;
+		params.pointer = &arg;
+
+		status = acpi_evaluate_integer(uwcc_mxds_handle, NULL, &params, &active_val);
+		if (ACPI_FAILURE(status))
+			return -EIO;
+
+		status = acpi_evaluate_integer(uwcc_mxdm_handle, NULL, &params, &mode_val);
+		if (ACPI_FAILURE(status))
+			return -EIO;
+
+		*out_active_gpu = (u32)(active_val & 0x0FU);
+		*out_boot_mode = (u32)(mode_val & 0x07U);
+		return 0;
+	}
+
+	if (uwcc_mux_backend == UWCC_MUX_BACKEND_DSDT_TPNV) {
+		if (!uwcc_dpmf_handle)
+			return -ENODEV;
+
+		status = acpi_evaluate_integer(uwcc_dpmf_handle, NULL, NULL, &mode_val);
+		if (ACPI_FAILURE(status))
+			return -EIO;
+
+		*out_boot_mode = (u32)(mode_val & 0x07U);
+		if (*out_boot_mode == UWCC_MUX_MODE_DGPU_ONLY) {
+			*out_active_gpu = UWCC_MUX_ACTIVE_DGPU;
+		} else if (*out_boot_mode == UWCC_MUX_MODE_IGPU_ONLY) {
+			*out_active_gpu = UWCC_MUX_ACTIVE_IGPU;
+		} else if (uwcc_blsc_handle &&
+			   ACPI_SUCCESS(acpi_evaluate_integer(uwcc_blsc_handle, NULL, NULL, &blsc_val))) {
+			*out_active_gpu = blsc_val ? UWCC_MUX_ACTIVE_DGPU : UWCC_MUX_ACTIVE_IGPU;
+		} else {
+			*out_active_gpu = UWCC_MUX_ACTIVE_UNKNOWN;
+		}
+		return 0;
+	}
+
+	return -ENODEV;
+}
+
+int uwcc_acpi_mux_get(u32 *out_active_gpu, u32 *out_boot_mode)
+{
+	int ret;
 
 	if (!out_active_gpu || !out_boot_mode)
 		return -EINVAL;
@@ -1345,33 +1428,9 @@ int uwcc_acpi_mux_get(u32 *out_active_gpu, u32 *out_boot_mode)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_mux_handle || !uwcc_mxds_handle || !uwcc_mxdm_handle) {
-		mutex_unlock(&uwcc_ec_lock);
-		return -ENODEV;
-	}
-
-	arg.type = ACPI_TYPE_INTEGER;
-	arg.integer.value = 0ULL;
-	params.count = 1;
-	params.pointer = &arg;
-
-	status = acpi_evaluate_integer(uwcc_mxds_handle, NULL, &params, &active_val);
-	if (ACPI_FAILURE(status)) {
-		mutex_unlock(&uwcc_ec_lock);
-		return -EIO;
-	}
-
-	status = acpi_evaluate_integer(uwcc_mxdm_handle, NULL, &params, &mode_val);
-	if (ACPI_FAILURE(status)) {
-		mutex_unlock(&uwcc_ec_lock);
-		return -EIO;
-	}
-
-	*out_active_gpu = (u32)(active_val & 0x0FU);
-	*out_boot_mode = (u32)(mode_val & 0x07U);
-
+	ret = uwcc_acpi_mux_get_locked(out_active_gpu, out_boot_mode);
 	mutex_unlock(&uwcc_ec_lock);
-	return 0;
+	return ret;
 }
 
 int uwcc_acpi_mux_set(u32 boot_mode)
@@ -1379,6 +1438,8 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 	union acpi_object arg;
 	struct acpi_object_list params;
 	unsigned long long result = 0;
+	u32 prev_active = UWCC_MUX_ACTIVE_UNKNOWN;
+	u32 prev_mode = UWCC_MUX_MODE_UNKNOWN;
 	acpi_status status;
 
 	if (boot_mode < UWCC_MUX_MODE_IGPU_ONLY || boot_mode > UWCC_MUX_MODE_DYNAMIC)
@@ -1387,32 +1448,124 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_mux_handle || !uwcc_mxds_handle || !uwcc_mxdm_handle) {
+	if (uwcc_mux_backend == UWCC_MUX_BACKEND_NONE) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
 
-	/*
-	 * Call MXDM(boot_mode) to persist the BIOS MUX mode via SMI 0xB8 for next reboot.
-	 * Never invokes live MXDS GPIO switching to avoid blank-screen/display-link races.
-	 */
-	arg.type = ACPI_TYPE_INTEGER;
-	arg.integer.value = (u64)(boot_mode & 0x07U);
-	params.count = 1;
-	params.pointer = &arg;
+	(void)uwcc_acpi_mux_get_locked(&prev_active, &prev_mode);
 
-	status = acpi_evaluate_integer(uwcc_mxdm_handle, NULL, &params, &result);
-	if (ACPI_FAILURE(status)) {
+	/*
+	 * AMI SW SMI 0xB8 (both via SSDT MXDM and direct DSDT TPNV fallback) toggles
+	 * TpvSetup[0] (pending-change flag) back to 0 if invoked a second time with the
+	 * already-staged mode in the same boot, cancelling the pending MUX switch.
+	 * Guard both backends idempotently so repeated calls with the same target are
+	 * safe no-ops and preserve the armed transition and cold-reboot flag.
+	 */
+	if (uwcc_mux_staged_mode == boot_mode) {
 		mutex_unlock(&uwcc_ec_lock);
-		return -EIO;
+		return 0;
 	}
-	if (result == 0ULL) {
+	if (uwcc_mux_staged_mode == UWCC_MUX_MODE_UNKNOWN && prev_mode == boot_mode) {
+		mutex_unlock(&uwcc_ec_lock);
+		return 0;
+	}
+
+	if (uwcc_mux_backend == UWCC_MUX_BACKEND_ACPI_METHODS) {
+		if (!uwcc_mux_handle || !uwcc_mxds_handle || !uwcc_mxdm_handle) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -ENODEV;
+		}
+
+		/*
+		 * Call MXDM(boot_mode) to persist the BIOS MUX mode via SMI 0xB8 for next reboot.
+		 * Never invokes live MXDS GPIO switching to avoid blank-screen/display-link races.
+		 */
+		arg.type = ACPI_TYPE_INTEGER;
+		arg.integer.value = (u64)(boot_mode & 0x07U);
+		params.count = 1;
+		params.pointer = &arg;
+
+		status = acpi_evaluate_integer(uwcc_mxdm_handle, NULL, &params, &result);
+		if (ACPI_FAILURE(status)) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -EIO;
+		}
+		if (result == 0ULL) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -EOPNOTSUPP;
+		}
+
+		uwcc_mux_staged_mode = boot_mode;
+		atomic_set(&uwcc_mux_cold_reboot_pending, (prev_mode != boot_mode) ? 1 : 0);
+
+		mutex_unlock(&uwcc_ec_lock);
+		return 0;
+	}
+
+	if (uwcc_mux_backend == UWCC_MUX_BACKEND_DSDT_TPNV) {
+#ifdef CONFIG_X86
+		unsigned long long vend_val = 0;
+		unsigned long long dpmf_val = 0;
+		unsigned long long sdmf_after = 0;
+		void __iomem *tpnv;
+		u16 mem_vend;
+		u8 mem_dpmf;
+
+		if (!uwcc_vend_handle || !uwcc_dpmf_handle || !uwcc_sdmf_handle ||
+		    !uwcc_tpnv_phys || uwcc_tpnv_len < UWCC_TPNV_MIN_LEN) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -ENODEV;
+		}
+
+		if (ACPI_FAILURE(acpi_evaluate_integer(uwcc_vend_handle, NULL, NULL, &vend_val)) ||
+		    ACPI_FAILURE(acpi_evaluate_integer(uwcc_dpmf_handle, NULL, NULL, &dpmf_val))) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -EIO;
+		}
+
+		tpnv = acpi_os_map_iomem(uwcc_tpnv_phys, uwcc_tpnv_len);
+		if (!tpnv) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -ENOMEM;
+		}
+
+		mem_vend = readw(tpnv + UWCC_TPNV_OFF_VEND);
+		mem_dpmf = readb(tpnv + UWCC_TPNV_OFF_DPMF);
+		if (mem_vend != (u16)(vend_val & 0xFFFFU) ||
+		    mem_dpmf != (u8)(dpmf_val & 0xFFU)) {
+			acpi_os_unmap_iomem(tpnv, uwcc_tpnv_len);
+			mutex_unlock(&uwcc_ec_lock);
+			pr_warn("uwcc_rs: DSDT TPNV layout mismatch before SDMF write\n");
+			return -EIO;
+		}
+
+		writeb((u8)(boot_mode & 0x07U), tpnv + UWCC_TPNV_OFF_SDMF);
+		wmb();
+		acpi_os_unmap_iomem(tpnv, uwcc_tpnv_len);
+
+		/* Mirror vendor SSDT25 MXDM(): persist SDMF via AMI SW SMI 0xB8 on port 0xB2. */
+		outb((u8)UWCC_AMI_SWSMI_MUX_CMD, UWCC_AMI_SWSMI_PORT);
+
+		if (ACPI_FAILURE(acpi_evaluate_integer(uwcc_sdmf_handle, NULL, NULL, &sdmf_after)) ||
+		    (u32)(sdmf_after & 0x07U) != (boot_mode & 0x07U)) {
+			mutex_unlock(&uwcc_ec_lock);
+			return -EIO;
+		}
+
+		uwcc_mux_staged_mode = boot_mode;
+		atomic_set(&uwcc_mux_cold_reboot_pending, (prev_mode != boot_mode) ? 1 : 0);
+
+		mutex_unlock(&uwcc_ec_lock);
+		return 0;
+#else
 		mutex_unlock(&uwcc_ec_lock);
 		return -EOPNOTSUPP;
+#endif
 	}
 
 	mutex_unlock(&uwcc_ec_lock);
-	return 0;
+	return -ENODEV;
 }
 
 /* --------------------------------------------------------------------------
@@ -2242,6 +2395,21 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 
 		cancel_delayed_work(&uwcc_deadman_work);
 		uwcc_deadman_trigger_restore_bounded(5);
+
+		if (action == SYS_RESTART && atomic_read(&uwcc_mux_cold_reboot_pending)) {
+			reboot_mode = REBOOT_COLD;
+#ifdef CONFIG_X86
+			if (acpi_gbl_FADT.reset_register.space_id == ACPI_ADR_SPACE_SYSTEM_IO &&
+			    acpi_gbl_FADT.reset_register.address == UWCC_CF9_RESET_PORT &&
+			    acpi_gbl_FADT.reset_value == UWCC_CF9_RESET_HARD) {
+				acpi_gbl_FADT.reset_value = UWCC_CF9_RESET_FULL;
+				pr_info("uwcc_rs: upgraded ACPI FADT CF9 reset_value 0x06 -> 0x0e (FULL_RST) for pending Display MUX change\n");
+			} else
+#endif
+			{
+				pr_info("uwcc_rs: forcing REBOOT_COLD for pending Display MUX boot mode transition\n");
+			}
+		}
 		break;
 	default:
 		break;
@@ -2318,6 +2486,15 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 	uwcc_mux_handle = NULL;
 	uwcc_mxds_handle = NULL;
 	uwcc_mxdm_handle = NULL;
+	uwcc_mux_backend = UWCC_MUX_BACKEND_NONE;
+	uwcc_vend_handle = NULL;
+	uwcc_dpmf_handle = NULL;
+	uwcc_sdmf_handle = NULL;
+	uwcc_blsc_handle = NULL;
+	uwcc_tpnv_phys = 0;
+	uwcc_tpnv_len = 0;
+	atomic_set(&uwcc_mux_cold_reboot_pending, 0);
+	uwcc_mux_staged_mode = UWCC_MUX_MODE_UNKNOWN;
 	if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\_SB.PC00.RP09.PXSX.LCD0", &uwcc_mux_handle))) {
 		uwcc_mxds_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDS");
 		uwcc_mxdm_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDM");
@@ -2338,8 +2515,58 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 			}
 		}
 	}
-	if (uwcc_mux_handle && uwcc_mxds_handle && uwcc_mxdm_handle)
+	if (uwcc_mux_handle && uwcc_mxds_handle && uwcc_mxdm_handle) {
+		uwcc_mux_backend = UWCC_MUX_BACKEND_ACPI_METHODS;
 		flags |= UWCC_FLAG_HAS_MUX;
+	} else {
+		/*
+		 * Fallback when AMI BIOS omits the NvDDSN20 SSDT (MXDS/MXDM) in dGPU-only:
+		 * validate root DSDT TPNV (\TPNB, \TPNL, \VEND, \DPMF, \SDMF, \SSMP).
+		 */
+		acpi_handle h_tpnb = NULL, h_tpnl = NULL, h_ssmp = NULL;
+		acpi_handle h_vend = NULL, h_dpmf = NULL, h_sdmf = NULL, h_blsc = NULL;
+		unsigned long long tpnb = 0, tpnl = 0, vend = 0, dpmf = 0, sdmf = 0;
+
+		if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNB", &h_tpnb)) &&
+		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNL", &h_tpnl)) &&
+		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\VEND", &h_vend)) &&
+		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\DPMF", &h_dpmf)) &&
+		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\SDMF", &h_sdmf)) &&
+		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\SSMP", &h_ssmp)) &&
+		    ACPI_SUCCESS(acpi_evaluate_integer(h_tpnb, NULL, NULL, &tpnb)) &&
+		    ACPI_SUCCESS(acpi_evaluate_integer(h_tpnl, NULL, NULL, &tpnl)) &&
+		    ACPI_SUCCESS(acpi_evaluate_integer(h_vend, NULL, NULL, &vend)) &&
+		    ACPI_SUCCESS(acpi_evaluate_integer(h_dpmf, NULL, NULL, &dpmf)) &&
+		    ACPI_SUCCESS(acpi_evaluate_integer(h_sdmf, NULL, NULL, &sdmf)) &&
+		    tpnb != 0ULL && tpnl >= UWCC_TPNV_MIN_LEN && tpnl <= UWCC_TPNV_MAX_LEN &&
+		    dpmf >= UWCC_MUX_MODE_IGPU_ONLY && dpmf <= UWCC_MUX_MODE_DYNAMIC &&
+		    sdmf <= 0xFFULL) {
+			void __iomem *tpnv = acpi_os_map_iomem((phys_addr_t)tpnb, (size_t)tpnl);
+
+			if (tpnv) {
+				u16 mem_vend = readw(tpnv + UWCC_TPNV_OFF_VEND);
+				u8 mem_dpmf = readb(tpnv + UWCC_TPNV_OFF_DPMF);
+				u8 mem_sdmf = readb(tpnv + UWCC_TPNV_OFF_SDMF);
+
+				acpi_os_unmap_iomem(tpnv, (size_t)tpnl);
+				if (mem_vend == (u16)(vend & 0xFFFFU) &&
+				    mem_dpmf == (u8)(dpmf & 0xFFU) &&
+				    mem_sdmf == (u8)(sdmf & 0xFFU)) {
+					(void)acpi_get_handle(NULL, "\\_SB.PC00.LPCB.EC0.BLSC", &h_blsc);
+					uwcc_mux_backend = UWCC_MUX_BACKEND_DSDT_TPNV;
+					uwcc_vend_handle = h_vend;
+					uwcc_dpmf_handle = h_dpmf;
+					uwcc_sdmf_handle = h_sdmf;
+					uwcc_blsc_handle = h_blsc;
+					uwcc_tpnv_phys = (phys_addr_t)tpnb;
+					uwcc_tpnv_len = (size_t)tpnl;
+					flags |= UWCC_FLAG_HAS_MUX;
+					pr_info("uwcc_rs: using DSDT TPNV fallback for Display MUX (dpmf=%llu)\n",
+						dpmf);
+				}
+			}
+		}
+	}
 
 	if (uwcc_ec_read_locked(UWCC_EC_REG_PROJECT_ID, &proj) == 0)
 		out_caps->project_id = proj;
@@ -2408,6 +2635,15 @@ err_unwind:
 	uwcc_mux_handle = NULL;
 	uwcc_mxds_handle = NULL;
 	uwcc_mxdm_handle = NULL;
+	uwcc_mux_backend = UWCC_MUX_BACKEND_NONE;
+	uwcc_vend_handle = NULL;
+	uwcc_dpmf_handle = NULL;
+	uwcc_sdmf_handle = NULL;
+	uwcc_blsc_handle = NULL;
+	uwcc_tpnv_phys = 0;
+	uwcc_tpnv_len = 0;
+	atomic_set(&uwcc_mux_cold_reboot_pending, 0);
+	uwcc_mux_staged_mode = UWCC_MUX_MODE_UNKNOWN;
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
 }
@@ -2469,6 +2705,15 @@ void uwcc_acpi_exit(void)
 	uwcc_mux_handle = NULL;
 	uwcc_mxds_handle = NULL;
 	uwcc_mxdm_handle = NULL;
+	uwcc_mux_backend = UWCC_MUX_BACKEND_NONE;
+	uwcc_vend_handle = NULL;
+	uwcc_dpmf_handle = NULL;
+	uwcc_sdmf_handle = NULL;
+	uwcc_blsc_handle = NULL;
+	uwcc_tpnv_phys = 0;
+	uwcc_tpnv_len = 0;
+	atomic_set(&uwcc_mux_cold_reboot_pending, 0);
+	uwcc_mux_staged_mode = UWCC_MUX_MODE_UNKNOWN;
 	mutex_unlock(&uwcc_ec_lock);
 
 	atomic_set(&uwcc_fan_writers, 0);
