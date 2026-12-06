@@ -23,6 +23,9 @@ const MAX_STATE_MAP_JSON_BYTES: usize = 64 * 1024;
 impl LiveUccdBackend {
     /// Maps platform performance profile to CONTRACT.md §2.3 `pmscMode` label.
     pub(super) fn read_pmsc_mode_label(&self) -> Option<&'static str> {
+        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return None;
+        }
         if let Ok(mode) = self.platform.read_pmsc_mode() {
             return Some(mode);
         }
@@ -335,17 +338,23 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
+        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
                 if !rpms.is_empty() {
                     rpms[0]
+                } else if ec_blocked {
+                    None
                 } else {
                     drop(rpms);
                     self.platform.read_fan_rpm(0).ok()
                 }
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
+        }
+        if ec_blocked {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
         let temp = self.platform.read_fan_temp(0).unwrap_or(-1);
         let speed = self
@@ -369,17 +378,23 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
+        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
                 if rpms.len() > 1 {
                     rpms[1]
+                } else if ec_blocked {
+                    None
                 } else {
                     drop(rpms);
                     self.platform.read_fan_rpm(1).ok()
                 }
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
+        }
+        if ec_blocked {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
         let temp = self.platform.read_fan_temp(1).unwrap_or(-1);
         let speed = self
@@ -403,17 +418,23 @@ impl UccdBackend for LiveUccdBackend {
                 .unwrap_or(-1);
             (tick.timestamp_ms, temp, speed)
         });
+        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
         if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
                 if rpms.len() > 2 {
                     rpms[2]
+                } else if ec_blocked {
+                    None
                 } else {
                     drop(rpms);
                     self.platform.read_fan_rpm(2).ok()
                 }
             };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
+        }
+        if ec_blocked {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
         let temp = self.platform.read_fan_temp(2).unwrap_or(-1);
         let speed = self
@@ -430,7 +451,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_webcam_sw_status(&self) -> bool {
-        self.webcam_sw_available_impl() && self.platform.read_webcam().unwrap_or(false)
+        self.webcam_sw_available_impl()
+            && !self.is_ec_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && self.platform.read_webcam().unwrap_or(false)
     }
 
     fn set_webcam(&self, enabled: bool) -> bool {
@@ -581,7 +605,10 @@ impl UccdBackend for LiveUccdBackend {
         } else {
             obj.insert("powerDraw".to_string(), json!(-1.0));
         }
-        if self.platform.is_available() {
+        if self.platform.is_available()
+            && !self.is_ec_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
             if let Ok(pl1) = self.platform.read_tdp(0) {
                 obj.insert("pl1W".to_string(), json!(pl1));
             }
@@ -1235,9 +1262,14 @@ impl UccdBackend for LiveUccdBackend {
 
     fn odm_power_limits_json(&self) -> String {
         let mut entries = Vec::new();
+        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
         for idx in 0..self.capabilities.tdp_channels {
             if let Ok((min_w, max_w)) = self.platform.read_tdp_limits(idx) {
-                let cur = self.platform.read_tdp(idx).unwrap_or(-1);
+                let cur = if ec_blocked {
+                    -1
+                } else {
+                    self.platform.read_tdp(idx).unwrap_or(-1)
+                };
                 entries.push(json!({
                     "index": idx,
                     "min": min_w,
@@ -1352,6 +1384,9 @@ impl UccdBackend for LiveUccdBackend {
                 .read(&current_path)
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
+        }
+        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return String::new();
         }
         self.platform.read_charging_profile().unwrap_or_default()
     }

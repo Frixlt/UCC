@@ -193,7 +193,10 @@ impl LiveUccdBackend {
             &self.sys_root,
             &self.capabilities,
             true,
-            self.is_ec_poisoned(),
+            self.is_ec_poisoned()
+                || self
+                    .cooler_suspending
+                    .load(std::sync::atomic::Ordering::SeqCst),
         );
         // Update only readback-owned fields in place so concurrent orthogonal mutations
         // (e.g., webcam, water cooler, or cTGP direct setters) are never clobbered.

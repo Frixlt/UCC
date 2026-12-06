@@ -1006,7 +1006,10 @@ impl LiveUccdBackend {
         if let Some(temp) = tick_temp {
             return temp;
         }
-        if self.capabilities.device.number_of_fans > 0 && !self.is_ec_poisoned() {
+        if self.capabilities.device.number_of_fans > 0
+            && !self.is_ec_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
             let cpu_live = self.platform.read_fan_temp(0).ok().filter(|t| *t >= 1);
             if cpu_live.is_none() {
                 return if has_tick { 0 } else { 50 };
