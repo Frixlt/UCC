@@ -68,6 +68,7 @@ impl StandFixturePreset {
 pub struct InteractiveGuiState {
     pub fixture: StandFixturePreset,
     pub seed: u64,
+    pub seed_str: String,
     pub custom_session: bool,
     pub playing: bool,
     pub model: GuiFrameModel,
@@ -135,9 +136,11 @@ impl InteractiveGuiController {
     }
 
     pub fn snapshot(&self) -> InteractiveGuiState {
+        let seed = self.session.seed();
         InteractiveGuiState {
             fixture: self.fixture,
-            seed: self.session.seed(),
+            seed,
+            seed_str: seed.to_string(),
             custom_session: self.custom_session,
             playing: self.playing,
             model: build_gui_frame_model(&self.session),
@@ -267,17 +270,21 @@ pub const INTERACTIVE_GUI_HTML: &str = r#"<!DOCTYPE html>
 function stripBidi(s) {
   return String(s).replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '');
 }
+let reqSeq = 0;
 async function refresh() {
+  const seq = ++reqSeq;
   const errEl = document.getElementById('err');
   errEl.textContent = '';
   try {
     const res = await fetch('/api/state');
+    if (seq !== reqSeq) return;
     let data = null;
     try {
       data = await res.json();
     } catch (_) {
       data = null;
     }
+    if (seq !== reqSeq) return;
     if (!res.ok) {
       errEl.textContent = stripBidi((data && data.error) || `Refresh failed (${res.status})`);
       return;
@@ -288,10 +295,12 @@ async function refresh() {
     }
     render(data);
   } catch (e) {
+    if (seq !== reqSeq) return;
     errEl.textContent = stripBidi((e && e.message) ? `Refresh failed: ${e.message}` : 'Refresh failed');
   }
 }
 async function act(payload) {
+  const seq = ++reqSeq;
   const errEl = document.getElementById('err');
   errEl.textContent = '';
   try {
@@ -300,12 +309,14 @@ async function act(payload) {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload)
     });
+    if (seq !== reqSeq) return;
     let data = null;
     try {
       data = await res.json();
     } catch (_) {
       data = null;
     }
+    if (seq !== reqSeq) return;
     if (!res.ok) {
       errEl.textContent = stripBidi((data && data.error) || `Action failed (${res.status})`);
       return;
@@ -316,6 +327,7 @@ async function act(payload) {
     }
     render(data);
   } catch (e) {
+    if (seq !== reqSeq) return;
     errEl.textContent = stripBidi((e && e.message) ? `Action failed: ${e.message}` : 'Action failed');
   }
 }
@@ -331,6 +343,7 @@ function makeCard(title, value) {
   return card;
 }
 function render(state) {
+  const seedLabel = state.seed_str ?? state.seed;
   const fixtureSel = document.getElementById('fixture');
   let customOpt = document.getElementById('customFixtureOpt');
   if (state.custom_session) {
@@ -341,7 +354,7 @@ function render(state) {
       customOpt.disabled = true;
       fixtureSel.insertBefore(customOpt, fixtureSel.firstChild);
     }
-    customOpt.textContent = stripBidi(`Custom (seed ${state.seed})`);
+    customOpt.textContent = stripBidi(`Custom (seed ${seedLabel})`);
     fixtureSel.value = 'custom';
   } else {
     if (customOpt) customOpt.remove();
@@ -359,7 +372,7 @@ function render(state) {
   branchSelect.value = insp.active_branch;
   const kpis = document.getElementById('kpis');
   kpis.replaceChildren(
-    makeCard('Fixture / Seed', state.custom_session ? `custom (seed ${state.seed})` : `${state.fixture} (seed ${state.seed})`),
+    makeCard('Fixture / Seed', state.custom_session ? `custom (seed ${seedLabel})` : `${state.fixture} (seed ${seedLabel})`),
     makeCard('Branch', insp.active_branch),
     makeCard('Step / Total', `${insp.current_step} / ${Math.max(0, insp.total_steps - 1)}`),
     makeCard('Playing', state.playing ? 'RUNNING' : 'PAUSED'),
@@ -2075,5 +2088,39 @@ mod tests {
         assert!(h_post.starts_with("HTTP/1.1 200 OK"), "got: {h_post}");
         let st_post: InteractiveGuiState = serde_json::from_str(&b_post).unwrap();
         assert_eq!(st_post.model.inspector.current_step, 1);
+    }
+
+    #[test]
+    fn gui_state_preserves_u64_max_seed_as_exact_string_and_guards_fetch_race() {
+        let session = StandSession::new(u64::MAX, "u64-max-seed");
+        let ctrl = InteractiveGuiController::from_session(session);
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.seed, u64::MAX);
+        assert_eq!(snap.seed_str, u64::MAX.to_string());
+        assert!(snap.custom_session);
+
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        let (head, body) = http_request(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "got: {head}");
+        let expected_seed_str = u64::MAX.to_string();
+        assert!(
+            body.contains(&format!(r#""seed_str":"{expected_seed_str}""#)),
+            "expected exact seed_str in JSON body: {body}"
+        );
+        let decoded: InteractiveGuiState = serde_json::from_str(&body).unwrap();
+        assert_eq!(decoded.seed, u64::MAX);
+        assert_eq!(decoded.seed_str, expected_seed_str);
+
+        assert!(INTERACTIVE_GUI_HTML.contains("state.seed_str ?? state.seed"));
+        assert!(INTERACTIVE_GUI_HTML.contains("let reqSeq = 0;"));
+        assert!(INTERACTIVE_GUI_HTML.contains("const seq = ++reqSeq;"));
+        assert!(INTERACTIVE_GUI_HTML.contains("if (seq !== reqSeq) return;"));
     }
 }

@@ -574,11 +574,14 @@ pub fn strip_toml_comment(line: &str) -> &str {
 /// discovers every member listed in `[workspace] members = [...]`, and confirms each member's
 /// `Cargo.toml` inherits `rust-version.workspace = true` inside `[package]`.
 ///
-/// Returns `((major, minor), discovered_members)` on success.
+/// Returns `((major, minor, patch), discovered_members)` on success (defaulting `patch` to `0`
+/// when omitted).
+pub type MsrvVersion = (u32, u32, u32);
+
 pub fn verify_workspace_msrv_and_members(
     workspace_root: &std::path::Path,
     label: &str,
-) -> Result<((u32, u32), Vec<String>), String> {
+) -> Result<(MsrvVersion, Vec<String>), String> {
     let root_cargo = std::fs::read_to_string(workspace_root.join("Cargo.toml"))
         .map_err(|e| format!("{label} Cargo.toml must exist: {e}"))?;
 
@@ -666,12 +669,13 @@ pub fn verify_workspace_msrv_and_members(
     let minor: u32 = parts[1].parse().map_err(|_| {
         format!("{label} workspace rust-version ({ver_str}) has invalid minor version")
     })?;
-    if let Some(patch) = parts.get(2) {
-        let _: u32 = patch.parse().map_err(|_| {
+    let patch: u32 = match parts.get(2) {
+        Some(p) => p.parse().map_err(|_| {
             format!("{label} workspace rust-version ({ver_str}) has invalid patch version")
-        })?;
-    }
-    if (major, minor) < (1, 89) {
+        })?,
+        None => 0,
+    };
+    if (major, minor, patch) < (1, 89, 0) {
         return Err(format!(
             "{label} workspace rust-version ({ver_str}) must be at least 1.89 for dependencies"
         ));
@@ -751,7 +755,7 @@ pub fn verify_workspace_msrv_and_members(
         }
     }
 
-    Ok(((major, minor), members))
+    Ok(((major, minor, patch), members))
 }
 
 #[cfg(test)]
@@ -790,7 +794,7 @@ mod tests {
         .unwrap();
 
         let (msrv, members) = verify_workspace_msrv_and_members(root, "test").unwrap();
-        assert_eq!(msrv, (1, 91));
+        assert_eq!(msrv, (1, 91, 0));
         assert_eq!(members, vec!["crates/a", "crates/b"]);
     }
 
@@ -817,12 +821,12 @@ mod tests {
                 "[workspace]\n",
                 "members = [\"crates/a\", 'crates/b',]\n",
                 "[workspace.package]\n",
-                "rust-version = '1.91.0'\n",
+                "rust-version = '1.91.2'\n",
             ),
         )
         .unwrap();
         let (msrv, members) = verify_workspace_msrv_and_members(root, "single-quote").unwrap();
-        assert_eq!(msrv, (1, 91));
+        assert_eq!(msrv, (1, 91, 2));
         assert_eq!(members, vec!["crates/a", "crates/b"]);
 
         std::fs::write(

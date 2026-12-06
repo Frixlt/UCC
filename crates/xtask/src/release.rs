@@ -291,16 +291,15 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             let indent = code[..indent_len].to_string();
             let ws_before_comment = code[code_trimmed_end.len()..].to_string();
             let comment_suffix = lines[i][code.len()..].to_string();
-            let mut tokens = inner_trimmed.split_whitespace();
-            let _first = tokens.next();
-            let remaining: Vec<String> = tokens.map(ToString::to_string).collect();
-            let rebuilt = if remaining.is_empty() {
+            let Some((_, first_end)) = first_shell_token_span(inner_trimmed) else {
+                i += 1;
+                continue;
+            };
+            let trailing = inner_trimmed[first_end..].trim_start();
+            let rebuilt = if trailing.is_empty() {
                 format!("{indent}sha256sums=('{normalized}')")
             } else {
-                format!(
-                    "{indent}sha256sums=('{normalized}' {})",
-                    remaining.join(" ")
-                )
+                format!("{indent}sha256sums=('{normalized}' {trailing})")
             };
             lines[i] = if comment_suffix.is_empty() {
                 rebuilt
@@ -611,6 +610,24 @@ prepare() {
             "not-a-hash".to_string(),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn rewrite_pkgbuild_single_line_handles_quoted_tokens_with_spaces() {
+        let single_quoted = "pkgname=ucc-rusted\nsha256sums=('placeholder with spaces')\n";
+        assert_eq!(
+            rewrite_pkgbuild_sha256(single_quoted, SAMPLE_HASH_A).unwrap(),
+            format!("pkgname=ucc-rusted\nsha256sums=('{SAMPLE_HASH_A}')\n")
+        );
+
+        let extra = "c".repeat(64);
+        let with_extra = format!(
+            "pkgname=ucc-rusted\nsha256sums=(\"REPLACE WITH SHA256\" '{extra}' 'keep spaces')\n"
+        );
+        assert_eq!(
+            rewrite_pkgbuild_sha256(&with_extra, SAMPLE_HASH_A).unwrap(),
+            format!("pkgname=ucc-rusted\nsha256sums=('{SAMPLE_HASH_A}' '{extra}' 'keep spaces')\n")
+        );
     }
 
     #[test]

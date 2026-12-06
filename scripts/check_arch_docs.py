@@ -268,9 +268,6 @@ PNG_STANDARD_CHUNK_TYPES: frozenset[bytes] = frozenset(
         b"sPLT",
         b"tIME",
         b"eXIf",
-        b"acTL",
-        b"fcTL",
-        b"fdAT",
         b"cICP",
         b"mDCv",
         b"cLLi",
@@ -282,8 +279,6 @@ PNG_FIXED_CHUNK_SIZES: dict[bytes, int] = {
     b"sRGB": 1,
     b"pHYs": 9,
     b"tIME": 7,
-    b"acTL": 8,
-    b"fcTL": 26,
     b"cICP": 4,
     b"mDCv": 24,
     b"cLLi": 8,
@@ -416,7 +411,7 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
 
 def check_dod_arithmetic(plan_text: str) -> list[str]:
     errors: list[str] = []
-    heading = re.search(r"### 5\.1\..*?\((\d+) пунктов", plan_text)
+    heading = re.search(r"^### 5\.1\..*?\((\d+) пунктов", plan_text, flags=re.MULTILINE)
     declared_total: int | None = None
     if not heading:
         errors.append("Missing §5.1 DoD total count in heading.")
@@ -424,9 +419,9 @@ def check_dod_arithmetic(plan_text: str) -> list[str]:
         declared_total = int(heading.group(1))
 
     s51_match = re.search(
-        r"### 5\.1\..*?\n(.*?)\n#### 5\.1\.1\.",
+        r"^### 5\.1\..*?\n(.*?)\n#### 5\.1\.1\.",
         plan_text,
-        flags=re.DOTALL,
+        flags=re.DOTALL | re.MULTILINE,
     )
     if not s51_match:
         errors.append("Missing §5.1 body before §5.1.1.")
@@ -654,20 +649,16 @@ def _resolve_pqc_verifier_cmd(repo_root: Path | None, pqc_verifier_bin: Path | N
                 return [str(rel_cand)]
         return None
     if repo_root is not None:
+        ext = ".exe" if os.name == "nt" else ""
         for rel in (
-            "tools/target/sim-mode-a/ucc-e6-verify",
-            "tools/target/sim-mode-a/ucc-e6-verify.exe",
-            "tools/target/release/ucc-e6-verify",
-            "tools/target/release/ucc-e6-verify.exe",
-            "tools/target/debug/ucc-e6-verify",
-            "tools/target/debug/ucc-e6-verify.exe",
-            "target/release/ucc-e6-verify",
-            "target/release/ucc-e6-verify.exe",
-            "target/debug/ucc-e6-verify",
-            "target/debug/ucc-e6-verify.exe",
+            f"tools/target/sim-mode-a/ucc-e6-verify{ext}",
+            f"tools/target/release/ucc-e6-verify{ext}",
+            f"tools/target/debug/ucc-e6-verify{ext}",
+            f"target/release/ucc-e6-verify{ext}",
+            f"target/debug/ucc-e6-verify{ext}",
         ):
             cand = repo_root / rel
-            if cand.is_file():
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
                 return [str(cand)]
         tools_manifest = repo_root / "tools" / "Cargo.toml"
         if tools_manifest.is_file():
@@ -1194,6 +1185,7 @@ def _is_valid_png_structure(data: bytes, check_acpi: bool = True) -> bool:
     total = len(data)
     width = height = bit_depth = color_type = interlace = 0
     metadata_bytes = 0
+    seen_unique_chunks: set[bytes] = set()
     idat_chunks: list[memoryview] = []
 
     while offset + 12 <= total:
@@ -1230,8 +1222,29 @@ def _is_valid_png_structure(data: bytes, check_acpi: bool = True) -> bool:
         elif chunk_type == b"IHDR":
             return False
         elif chunk_type in PNG_FIXED_CHUNK_SIZES:
-            if length != PNG_FIXED_CHUNK_SIZES[chunk_type]:
+            if chunk_type in seen_unique_chunks or length != PNG_FIXED_CHUNK_SIZES[chunk_type]:
                 return False
+            seen_unique_chunks.add(chunk_type)
+        elif chunk_type == b"PLTE":
+            if chunk_type in seen_unique_chunks or not (3 <= length <= 768) or (length % 3) != 0:
+                return False
+            seen_unique_chunks.add(chunk_type)
+        elif chunk_type == b"tRNS":
+            if chunk_type in seen_unique_chunks or not (1 <= length <= 256):
+                return False
+            seen_unique_chunks.add(chunk_type)
+        elif chunk_type == b"sBIT":
+            if chunk_type in seen_unique_chunks or not (1 <= length <= 4):
+                return False
+            seen_unique_chunks.add(chunk_type)
+        elif chunk_type == b"bKGD":
+            if chunk_type in seen_unique_chunks or length not in (1, 2, 6):
+                return False
+            seen_unique_chunks.add(chunk_type)
+        elif chunk_type == b"hIST":
+            if chunk_type in seen_unique_chunks or not (2 <= length <= 512) or (length % 2) != 0:
+                return False
+            seen_unique_chunks.add(chunk_type)
         elif chunk_type in PNG_METADATA_CHUNK_TYPES:
             metadata_bytes += length
             if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
@@ -1318,6 +1331,7 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
     saw_sof = False
     saw_sos = False
     metadata_bytes = 0
+    table_bytes = 0
     while offset < total:
         if data[offset] != 0xFF:
             return False
@@ -1344,11 +1358,19 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
             metadata_bytes += seg_len
             if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
                 return False
+        elif marker in (0xC4, 0xDB):  # DHT, DQT
+            table_bytes += seg_len
+            if table_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+                return False
+        elif marker in (0xDC, 0xDD):  # DNL, DRI
+            if seg_len != 4:
+                return False
         elif marker in JPEG_SOF_MARKERS:
-            if seg_len < 8:
+            if saw_sof or seg_len < 11:
                 return False
             height, width = struct.unpack_from(">HH", data, offset + 3)
-            if height == 0 or width == 0:
+            nf = data[offset + 7]
+            if height == 0 or width == 0 or nf < 1 or seg_len != 8 + 3 * nf:
                 return False
             saw_sof = True
         offset += seg_len
@@ -1464,6 +1486,8 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
     offset = 12
     saw_bitstream = False
     metadata_bytes = 0
+    alph_bytes = 0
+    seen_unique_chunks: set[bytes] = set()
     while offset < total:
         if offset + 8 > total:
             return False
@@ -1477,17 +1501,23 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
         if chunk_end > total:
             return False
         if fourcc == b"VP8X":
-            if chunk_size != 10:
+            if fourcc in seen_unique_chunks or chunk_size != 10:
                 return False
+            seen_unique_chunks.add(fourcc)
         elif fourcc == b"ANIM":
-            if chunk_size != 6:
+            if fourcc in seen_unique_chunks or chunk_size != 6:
                 return False
+            seen_unique_chunks.add(fourcc)
         elif fourcc in WEBP_METADATA_CHUNKS:
             metadata_bytes += chunk_size
             if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
                 return False
         elif fourcc == b"ALPH":
-            if chunk_size < 1 or chunk_size >= LEAK_GUARD_MAX_BINARY_BYTES:
+            if fourcc in seen_unique_chunks or chunk_size < 1:
+                return False
+            seen_unique_chunks.add(fourcc)
+            alph_bytes += chunk_size
+            if alph_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
                 return False
         elif fourcc == b"VP8 ":
             # RFC 6386 keyframe start code 0x9d 0x01 0x2a at bytes 3..6 and non-zero 14-bit width/height at 6..10.
@@ -1510,6 +1540,7 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
             sub_off = payload_start + 16
             sub_end = payload_start + chunk_size
             saw_frame_bitstream = False
+            saw_frame_alph = False
             while sub_off < sub_end:
                 if sub_off + 8 > sub_end:
                     return False
@@ -1534,7 +1565,11 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
                         return False
                     saw_frame_bitstream = True
                 elif sub_fourcc == b"ALPH":
-                    if sub_size < 1 or sub_size >= LEAK_GUARD_MAX_BINARY_BYTES:
+                    if saw_frame_alph or sub_size < 1:
+                        return False
+                    saw_frame_alph = True
+                    alph_bytes += sub_size
+                    if alph_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
                         return False
                 else:
                     return False
@@ -1647,6 +1682,8 @@ def _is_valid_jp2_structure(data: bytes, check_acpi: bool = True) -> bool:
             valid_jp2h = True
         elif box_type == b"jp2c":
             # JPEG 2000 codestream must start with SOC (0xFF4F) + SIZ (0xFF51), valid SIZ header, and end with EOC (0xFFD9).
+            if valid_jp2c:
+                return False
             if (
                 payload_len < 47
                 or data[payload_start : payload_start + 4] != b"\xff\x4f\xff\x51"
@@ -1658,6 +1695,9 @@ def _is_valid_jp2_structure(data: bytes, check_acpi: bool = True) -> bool:
                 return False
             xsiz, ysiz = struct.unpack_from(">II", data, payload_start + 8)
             if xsiz == 0 or ysiz == 0:
+                return False
+            csiz = struct.unpack_from(">H", data, payload_start + 40)[0]
+            if csiz < 1 or l_siz != 38 + 3 * csiz:
                 return False
             valid_jp2c = True
         seen.add(box_type)
@@ -1837,18 +1877,26 @@ def check_firmware_leak_guard(
                 f"Leak-Guard (B5): invalid path outside repository root: `{rel}`."
             )
             continue
-        suffix = os.path.splitext(rel_posix)[1].lower()
-        if suffix in LEAK_GUARD_FORBIDDEN_EXTENSIONS:
+        base_name = posixpath.basename(rel_posix)
+        suffix = os.path.splitext(base_name)[1].lower()
+        forbidden_ext = suffix or (base_name.lower() if base_name.startswith(".") else "")
+        if forbidden_ext in LEAK_GUARD_FORBIDDEN_EXTENSIONS:
             errors.append(
-                f"Leak-Guard (B5): forbidden firmware/AML extension `{suffix}` in tracked file `{rel_posix}`."
+                f"Leak-Guard (B5): forbidden firmware/AML extension `{forbidden_ext}` in tracked file `{rel_posix}`."
             )
 
         full_path = os.path.join(root_str, rel_posix)
         if os.path.islink(full_path) or not os.path.isfile(full_path):
             continue
 
-        with open(full_path, "rb") as fh:
-            data = fh.read()
+        try:
+            with open(full_path, "rb") as fh:
+                data = fh.read()
+        except OSError as exc:
+            errors.append(
+                f"Leak-Guard (B5): unable to read tracked file `{rel_posix}` ({exc})."
+            )
+            continue
         has_nul = b"\x00" in data
         if has_nul:
             is_binary = True
@@ -2187,6 +2235,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.mode == "release-gate":
         if args.release_version is not None:
             parser.error("--release-version is only valid with --mode auto")
+        if not args.target_release:
+            parser.error("--target-release is required with --mode release-gate")
         effective_mode = "release-gate"
         effective_target = args.target_release
         is_prerelease = False

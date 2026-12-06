@@ -45,9 +45,9 @@ def _make_valid_png(width: int = 1, height: int = 1, *, compress_level: int = 9)
     )
 
 
-def _jpeg_sof0(height: int = 1, width: int = 1) -> bytes:
-    """Build a valid JPEG SOF0 marker segment (seg_len=8, precision=8, non-zero dims, Nf=1)."""
-    return b"\xff\xc0" + struct.pack(">HBHHB", 8, 8, height, width, 1)
+def _jpeg_sof0(height: int = 1, width: int = 1, nf: int = 1) -> bytes:
+    """Build a valid JPEG SOF0 marker segment (seg_len=8+3*Nf, precision=8, non-zero dims)."""
+    return b"\xff\xc0" + struct.pack(">HBHHB", 8 + 3 * nf, 8, height, width, nf) + (b"\x01\x11\x00" * nf)
 
 
 def _jp2_codestream(extra: bytes = b"", *, xsiz: int = 16, ysiz: int = 16, l_siz: int = 41) -> bytes:
@@ -151,6 +151,13 @@ class ArchDocsConsistencyTests(unittest.TestCase):
             if req.get("evidence_status") == "verified"
         ]
         if verified_reqs:
+            verifier_bin = self._resolve_ucc_e6_verify_bin()
+            if (
+                verifier_bin is None
+                and not os.environ.get("UCC_E6_VERIFY_BIN", "").strip()
+                and os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") == "1"
+            ):
+                return
             errors_by_release: dict[str, list[str]] = {"1.2.0": errors}
             for req in verified_reqs:
                 rel = req["release"]
@@ -381,20 +388,16 @@ BLOCKED
                 if rel_cand.is_file():
                     return rel_cand
             return None
+        ext = ".exe" if os.name == "nt" else ""
         for rel in (
-            "tools/target/sim-mode-a/ucc-e6-verify",
-            "tools/target/sim-mode-a/ucc-e6-verify.exe",
-            "tools/target/release/ucc-e6-verify",
-            "tools/target/release/ucc-e6-verify.exe",
-            "tools/target/debug/ucc-e6-verify",
-            "tools/target/debug/ucc-e6-verify.exe",
-            "target/release/ucc-e6-verify",
-            "target/release/ucc-e6-verify.exe",
-            "target/debug/ucc-e6-verify",
-            "target/debug/ucc-e6-verify.exe",
+            f"tools/target/sim-mode-a/ucc-e6-verify{ext}",
+            f"tools/target/release/ucc-e6-verify{ext}",
+            f"tools/target/debug/ucc-e6-verify{ext}",
+            f"target/release/ucc-e6-verify{ext}",
+            f"target/debug/ucc-e6-verify{ext}",
         ):
             cand = REPO_ROOT / rel
-            if cand.is_file():
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
                 return cand
         return None
 
@@ -1518,9 +1521,11 @@ acceptance_tests = ["test_x"]
             sim_bin = fake_repo / "tools/target/sim-mode-a/ucc-e6-verify"
             sim_bin.parent.mkdir(parents=True, exist_ok=True)
             sim_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+            sim_bin.chmod(0o755)
             custom_bin = fake_repo / "bin/custom-verify"
             custom_bin.parent.mkdir(parents=True, exist_ok=True)
             custom_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+            custom_bin.chmod(0o755)
 
             prev = os.environ.get("UCC_E6_VERIFY_BIN")
             try:
@@ -2123,6 +2128,281 @@ acceptance_tests = ["test_x"]
             with mock.patch.dict(os.environ, {"GIT_DIR": "/nonexistent/hijacked.git"}, clear=False):
                 self.assertTrue(check_arch_docs._verify_git_commit_ancestor(repo, head_sha, {}))
                 self.assertEqual(check_arch_docs._list_tracked_files(repo), ["src/ok.rs"])
+
+
+    def test_r6_round5_png_webp_jpeg_jp2_dotfile_cli_and_dod_hardening(self) -> None:
+        ihdr_1x1 = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat_1x1 = zlib.compress(b"\x00\x10\x20\x30")
+
+        def make_png_with(*chunks: tuple[bytes, bytes]) -> bytes:
+            body = b"".join(_png_chunk(ct, pl) for ct, pl in chunks)
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", ihdr_1x1)
+                + body
+                + _png_chunk(b"IDAT", idat_1x1)
+                + _png_chunk(b"IEND", b"")
+            )
+
+        # 1. PNG: APNG chunks (acTL/fcTL/fdAT) rejected
+        for apng_chunk in (
+            (b"acTL", b"\x00" * 8),
+            (b"fcTL", b"\x00" * 26),
+            (b"fdAT", b"\x00" * 16),
+        ):
+            self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with(apng_chunk)))
+
+        # PNG: PLTE, tRNS, sBIT, bKGD, hIST bounds and uniqueness
+        self.assertTrue(check_arch_docs._is_valid_png_structure(make_png_with((b"PLTE", b"\x01\x02\x03"))))
+        self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with((b"PLTE", b""))))
+        self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with((b"PLTE", b"\x01\x02\x03\x04"))))
+        self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with((b"PLTE", b"\x00" * 771))))
+        self.assertFalse(
+            check_arch_docs._is_valid_png_structure(
+                make_png_with((b"PLTE", b"\x01\x02\x03"), (b"PLTE", b"\x04\x05\x06"))
+            )
+        )
+
+        self.assertTrue(check_arch_docs._is_valid_png_structure(make_png_with((b"tRNS", b"\x80"))))
+        self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with((b"tRNS", b""))))
+        self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with((b"tRNS", b"\x00" * 257))))
+        self.assertFalse(
+            check_arch_docs._is_valid_png_structure(make_png_with((b"tRNS", b"\x80"), (b"tRNS", b"\x80")))
+        )
+
+        self.assertTrue(check_arch_docs._is_valid_png_structure(make_png_with((b"sBIT", b"\x08\x08\x08"))))
+        self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with((b"sBIT", b""))))
+        self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with((b"sBIT", b"\x08" * 5))))
+        self.assertFalse(
+            check_arch_docs._is_valid_png_structure(make_png_with((b"sBIT", b"\x08"), (b"sBIT", b"\x08")))
+        )
+
+        self.assertTrue(check_arch_docs._is_valid_png_structure(make_png_with((b"bKGD", b"\x00" * 6))))
+        self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with((b"bKGD", b"\x00" * 3))))
+        self.assertFalse(
+            check_arch_docs._is_valid_png_structure(make_png_with((b"bKGD", b"\x00"), (b"bKGD", b"\x00")))
+        )
+
+        self.assertTrue(check_arch_docs._is_valid_png_structure(make_png_with((b"hIST", b"\x00\x01"))))
+        self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with((b"hIST", b""))))
+        self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with((b"hIST", b"\x00\x01\x02"))))
+        self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with((b"hIST", b"\x00" * 514))))
+        self.assertFalse(
+            check_arch_docs._is_valid_png_structure(make_png_with((b"hIST", b"\x00\x01"), (b"hIST", b"\x00\x02")))
+        )
+
+        # PNG: duplicate fixed single-occurrence chunks rejected
+        for fixed_ct, fixed_len in check_arch_docs.PNG_FIXED_CHUNK_SIZES.items():
+            dup_png = make_png_with((fixed_ct, b"\x00" * fixed_len), (fixed_ct, b"\x00" * fixed_len))
+            self.assertFalse(check_arch_docs._is_valid_png_structure(dup_png), f"Duplicate {fixed_ct!r} must fail")
+
+        # 2. WebP: cumulative ALPH >= 64 KiB across ANMF frames, duplicate VP8X/ANIM/ALPH, 2 ALPH in one ANMF
+        vp8_ok = b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"
+        vp8_chunk = b"VP8 " + struct.pack("<I", len(vp8_ok)) + vp8_ok
+        vp8x_chunk = b"VP8X" + struct.pack("<I", 10) + (b"\x00" * 10)
+        anim_chunk = b"ANIM" + struct.pack("<I", 6) + (b"\x00" * 6)
+
+        def wrap_webp(body: bytes) -> bytes:
+            return b"RIFF" + struct.pack("<I", len(body)) + body
+
+        alph_32k = b"ALPH" + struct.pack("<I", 32 * 1024) + (b"\x00" * (32 * 1024))
+        anmf_32k_payload = (b"\x00" * 16) + alph_32k + vp8_chunk
+        anmf_32k = b"ANMF" + struct.pack("<I", len(anmf_32k_payload)) + anmf_32k_payload
+        self.assertFalse(
+            check_arch_docs._is_valid_webp_structure(
+                wrap_webp(b"WEBP" + vp8x_chunk + anim_chunk + anmf_32k + anmf_32k)
+            )
+        )
+        # Duplicate top-level VP8X, ANIM, ALPH
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8x_chunk + vp8x_chunk + vp8_chunk)))
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + anim_chunk + anim_chunk + vp8_chunk)))
+        small_alph = b"ALPH" + struct.pack("<I", 4) + b"\x00\x01\x02\x03"
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + small_alph + small_alph + vp8_chunk)))
+        # Two ALPH inside a single ANMF
+        anmf_dup_alph_payload = (b"\x00" * 16) + small_alph + small_alph + vp8_chunk
+        anmf_dup_alph = b"ANMF" + struct.pack("<I", len(anmf_dup_alph_payload)) + anmf_dup_alph_payload
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8x_chunk + anim_chunk + anmf_dup_alph)))
+
+        # 3. JPEG: cumulative DQT/DHT >= 64 KiB, DRI/DNL seg_len != 4, duplicate SOF, bad SOF Nf/len
+        sos_eoi = b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01\x11\x22\xff\xd9"
+        # Valid DRI (seg_len == 4) and DNL (seg_len == 4) pass
+        jpg_good_dri_dnl = (
+            b"\xff\xd8"
+            + b"\xff\xdd" + struct.pack(">HH", 4, 16)
+            + b"\xff\xdc" + struct.pack(">HH", 4, 1)
+            + _jpeg_sof0()
+            + sos_eoi
+        )
+        self.assertTrue(check_arch_docs._is_valid_jpeg_structure(jpg_good_dri_dnl))
+        # Bad DRI / DNL seg_len != 4 rejected
+        for bad_marker in (b"\xff\xdd", b"\xff\xdc"):
+            bad_jpg = b"\xff\xd8" + bad_marker + struct.pack(">H", 6) + b"\x00\x01\x02\x03" + _jpeg_sof0() + sos_eoi
+            self.assertFalse(check_arch_docs._is_valid_jpeg_structure(bad_jpg))
+        # Cumulative DQT + DHT >= 64 KiB rejected
+        jpg_dqt_dht_smuggle = (
+            b"\xff\xd8"
+            + b"\xff\xdb" + struct.pack(">H", 32770) + (b"\x01" * 32768)
+            + b"\xff\xc4" + struct.pack(">H", 32770) + (b"\x02" * 32768)
+            + _jpeg_sof0()
+            + sos_eoi
+        )
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_dqt_dht_smuggle))
+        # Duplicate SOF rejected
+        jpg_dup_sof = b"\xff\xd8" + _jpeg_sof0() + _jpeg_sof0() + sos_eoi
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_dup_sof))
+        # SOF with Nf == 0 or mismatched seg_len != 8 + 3 * Nf rejected
+        bad_sof_nf0 = b"\xff\xc0" + struct.pack(">HBHHB", 8, 8, 1, 1, 0)
+        bad_sof_len = b"\xff\xc0" + struct.pack(">HBHHB", 14, 8, 1, 1, 1) + (b"\x00" * 6)
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(b"\xff\xd8" + bad_sof_nf0 + sos_eoi))
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(b"\xff\xd8" + bad_sof_len + sos_eoi))
+
+        # 4. JP2: duplicate jp2c, 64-bit box_len == 1, SIZ csiz == 0 / l_siz != 38 + 3 * csiz
+        jp2_sig = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
+        ftyp = struct.pack(">I", 20) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + b"jp2 "
+        ihdr = struct.pack(">I", 22) + b"ihdr" + struct.pack(">IIHBBBB", 16, 16, 3, 7, 7, 0, 0)
+        jp2h = struct.pack(">I", 8 + len(ihdr)) + b"jp2h" + ihdr
+        cs = _jp2_codestream()
+        jp2c = struct.pack(">I", 8 + len(cs)) + b"jp2c" + cs
+        # Duplicate jp2c rejected
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h + jp2c + jp2c))
+        # 64-bit box_len == 1: valid extended jp2c passes; ext_len < 16 fails
+        jp2c_ext = struct.pack(">I", 1) + b"jp2c" + struct.pack(">Q", 16 + len(cs)) + cs
+        self.assertTrue(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h + jp2c_ext))
+        jp2c_ext_bad = struct.pack(">I", 1) + b"jp2c" + struct.pack(">Q", 12) + cs
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h + jp2c_ext_bad))
+        # SIZ with csiz == 0 or l_siz != 38 + 3 * csiz rejected
+        bad_cs_mismatch = _jp2_codestream(l_siz=44)  # csiz=1 expects 41, not 44
+        bad_jp2c_mismatch = struct.pack(">I", 8 + len(bad_cs_mismatch)) + b"jp2c" + bad_cs_mismatch
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h + bad_jp2c_mismatch))
+        siz_csiz0 = struct.pack(">HHIIIIIIIIH", 41, 0, 16, 16, 0, 0, 16, 16, 0, 0, 0) + b"\x07\x01\x01"
+        bad_cs_csiz0 = b"\xff\x4f\xff\x51" + siz_csiz0 + b"\xff\xd9"
+        bad_jp2c_csiz0 = struct.pack(">I", 8 + len(bad_cs_csiz0)) + b"jp2c" + bad_cs_csiz0
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h + bad_jp2c_csiz0))
+
+        # 5. Leak-Guard: dotfile .rom/.aml/.zip rejected & OSError handled cleanly
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / ".rom").write_bytes(b"ok")
+            (repo / "sub").mkdir()
+            (repo / "sub" / ".zip").write_bytes(b"PK")
+            (repo / "unreadable.txt").write_bytes(b"data")
+            errs_dot = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=[".rom", "sub/.zip"])
+            self.assertTrue(any("`.rom`" in e for e in errs_dot), errs_dot)
+            self.assertTrue(any("`.zip`" in e for e in errs_dot), errs_dot)
+
+            with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+                errs_os = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["unreadable.txt"])
+            self.assertTrue(any("unable to read tracked file" in e and "denied" in e for e in errs_os), errs_os)
+
+        # 6. check_dod_arithmetic anchors to ^### 5.1. and CLI release-gate requires --target-release
+        inline_mention = "See ### 5.1. DoD (39 пунктов) in prose\nBLOCKED\n"
+        dod_inline_errs = check_arch_docs.check_dod_arithmetic(inline_mention)
+        self.assertTrue(any("Missing §5.1 DoD total count" in e for e in dod_inline_errs), dod_inline_errs)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                check_arch_docs.main(["--mode", "release-gate"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--target-release is required with --mode release-gate", stderr.getvalue())
+
+    def test_r6_round5_release_gate_negative_cases(self) -> None:
+        ed_pk = "11" * 32
+        ml_pk = "22" * 2592
+        fp = check_arch_docs.compute_hybrid_key_fingerprint(ed_pk, ml_pk)
+        rev_actual = "a" * 40
+        rev_expected = "b" * 40
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            ev_dir = repo / "evidence"
+            ev_dir.mkdir(parents=True)
+            art_bytes = b"sample evidence log\n"
+            (ev_dir / "art.log").write_bytes(art_bytes)
+            art_sha = hashlib.sha256(art_bytes).hexdigest()
+
+            (ev_dir / "trust_anchors.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 3,
+                        "signers": [
+                            {
+                                "key_id": "signer-v3",
+                                "algorithm": "hybrid-ed25519-ml-dsa-87",
+                                "ed25519_public_key_hex": ed_pk,
+                                "ml_dsa_87_public_key_hex": ml_pk,
+                                "key_fingerprint_sha256": fp,
+                                "status": "active",
+                                "allowed_workflows": [".github/workflows/build.yml"],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def base_rec(**overrides) -> dict:
+                rec = {
+                    "schema_version": 3,
+                    "requirement_id": "V2.REQ",
+                    "target_release": "2.0.0",
+                    "workflow": ".github/workflows/build.yml",
+                    "status": "passed",
+                    "release_revision": rev_actual,
+                    "artifact_path": "evidence/art.log",
+                    "artifact_sha256": art_sha,
+                    "signer_key_id": "signer-v3",
+                    "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
+                    "ed25519_signature_hex": "33" * 64,
+                    "ml_dsa_87_signature_hex": "44" * 4627,
+                }
+                rec.update(overrides)
+                return rec
+
+            def run_case(rec: dict, *, req_release: str = "2.0.0", target_release: str = "2.0.0", expected_rev: str = rev_actual, evidence_list: list[str] | None = None) -> list[str]:
+                (ev_dir / "V2.REQ.evidence.json").write_text(json.dumps(rec), encoding="utf-8")
+                toml_data = {
+                    "requirement": [
+                        {
+                            "id": "V2.REQ",
+                            "release": req_release,
+                            "status": "verified",
+                            "evidence_status": "verified",
+                            "evidence": evidence_list
+                            if evidence_list is not None
+                            else ["evidence:evidence/V2.REQ.evidence.json"],
+                        }
+                    ]
+                }
+                return check_arch_docs.check_release_evidence_gate(
+                    toml_data, target_release, repo_root=repo, expected_revision=expected_rev
+                )
+
+            # 1. Cross-release downgrade (2.0.0 req satisfied by 1.2.0 evidence record)
+            errs_down = run_case(base_rec(target_release="1.2.0"))
+            self.assertTrue(any("does not satisfy `2.0.0`" in e for e in errs_down), errs_down)
+
+            # 2. status != "passed"
+            errs_status = run_case(base_rec(status="failed"))
+            self.assertTrue(any("status is `failed` (must be `passed`)" in e for e in errs_status), errs_status)
+
+            # 3. schema_version: true (JSON bool must not pass int check)
+            errs_bool = run_case(base_rec(schema_version=True))
+            self.assertTrue(any("unsupported schema_version `True`" in e for e in errs_bool), errs_bool)
+
+            # 4. --expected-revision mismatch
+            errs_rev = run_case(base_rec(), expected_rev=rev_expected)
+            self.assertTrue(any(f"`{rev_actual}` != expected `{rev_expected}`" in e for e in errs_rev), errs_rev)
+
+            # 5. Mixed evidence list: valid signed record + .md doc entry must still reject the .md entry
+            with mock.patch.object(
+                check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, None)
+            ):
+                errs_mixed = run_case(
+                    base_rec(),
+                    evidence_list=["evidence:evidence/V2.REQ.evidence.json", "docs/README.md"],
+                )
+            self.assertTrue(any("fake or doc-only evidence rejected" in e and "docs/README.md" in e for e in errs_mixed), errs_mixed)
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 /// Production source targets scanned by `CLOCK_HYGIENE`.
 pub const CLOCK_HYGIENE_TARGETS: &[&str] = &[
     "crates/ucc-core/src",
+    "crates/ucc-contracts/src",
     "crates/ucc-daemon-core/src",
     "crates/ucc-hardware/src",
     "crates/uccd/src",
@@ -129,16 +130,29 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     let mut io_errors = Vec::new();
     for rel in CLOCK_HYGIENE_TARGETS {
         let target = repo_root.join(rel);
-        if target.is_file() {
-            if target.extension().and_then(|e| e.to_str()) == Some("rs") {
-                rs_files.push(target);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                io_errors.push(format!("{rel}: symlink is forbidden: {}", target.display()));
             }
-        } else if target.is_dir() {
-            if let Err(err) = collect_prod_rs_files(&target, &mut rs_files) {
-                io_errors.push(format!("{rel}: {err}"));
+            Ok(meta) if meta.is_file() => {
+                if target.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    rs_files.push(target);
+                }
             }
-        } else {
-            io_errors.push(format!("{rel}: target path missing"));
+            Ok(meta) if meta.is_dir() => {
+                if let Err(err) = collect_prod_rs_files(&target, &mut rs_files) {
+                    io_errors.push(format!("{rel}: {err}"));
+                }
+            }
+            Ok(_) => {
+                io_errors.push(format!("{rel}: target path missing"));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                io_errors.push(format!("{rel}: target path missing"));
+            }
+            Err(err) => {
+                io_errors.push(format!("{rel}: symlink_metadata failed: {err}"));
+            }
         }
     }
     rs_files.sort();
@@ -199,6 +213,9 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
 }
 
 fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !check_dir_not_symlink(dir)? {
+        return Err(format!("not a directory: {}", dir.display()));
+    }
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
@@ -550,6 +567,122 @@ fn read_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
         .map(|s| (s, end))
 }
 
+fn impl_header_targets_instant(
+    bytes: &[u8],
+    after_impl: usize,
+    instant_aliases: &std::collections::BTreeSet<String>,
+) -> bool {
+    let len = bytes.len();
+    let mut j = after_impl;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut for_end: Option<usize> = None;
+    let mut target_end = None;
+
+    while j < len {
+        if bytes[j] == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
+            j += 2;
+            continue;
+        }
+        match bytes[j] {
+            b'<' => {
+                angle += 1;
+                j += 1;
+            }
+            b'>' => {
+                angle = angle.saturating_sub(1);
+                j += 1;
+            }
+            b'(' => {
+                paren += 1;
+                j += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                j += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                j += 1;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                j += 1;
+            }
+            b'{' if angle == 0 && paren == 0 && bracket == 0 => {
+                target_end = Some(j);
+                break;
+            }
+            b';' if angle == 0 && paren == 0 && bracket == 0 => {
+                return false;
+            }
+            b if is_ident_start(b) => {
+                let is_raw = j + 2 < len
+                    && bytes[j] == b'r'
+                    && bytes[j + 1] == b'#'
+                    && is_ident_start(bytes[j + 2]);
+                if let Some((tok, end)) = read_rust_ident(bytes, j) {
+                    if angle == 0 && paren == 0 && bracket == 0 && !is_raw {
+                        if tok == "for" {
+                            for_end = Some(end);
+                        } else if tok == "where" {
+                            target_end = Some(j);
+                            break;
+                        }
+                    }
+                    j = end;
+                } else {
+                    j += 1;
+                }
+            }
+            _ => {
+                j += 1;
+            }
+        }
+    }
+
+    let (Some(start), Some(end)) = (for_end, target_end) else {
+        return false;
+    };
+    let Ok(raw_target) = std::str::from_utf8(&bytes[start..end]) else {
+        return false;
+    };
+    let mut target = raw_target.trim();
+    while let Some(inner) = target.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let mut depth = 0usize;
+        let mut wraps_whole = true;
+        let mut has_comma = false;
+        for b in inner.bytes() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        wraps_whole = false;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b',' if depth == 0 => has_comma = true,
+                _ => {}
+            }
+        }
+        if wraps_whole && depth == 0 && !has_comma {
+            target = inner.trim();
+        } else {
+            break;
+        }
+    }
+    if target.contains('<') || target.contains('(') || target.contains('[') {
+        return false;
+    }
+    let last_seg = target.rsplit("::").next().unwrap_or("").trim();
+    let ident = last_seg.strip_prefix("r#").unwrap_or(last_seg);
+    !ident.is_empty()
+        && ident.bytes().all(is_ident_continue)
+        && (ident == "Instant" || instant_aliases.contains(ident))
+}
+
 /// Scans a single Rust source file for forbidden `Instant::now` calls.
 fn scan_rust_source_for_instant_now(
     rel_path: &str,
@@ -592,6 +725,9 @@ fn scan_rust_source_for_instant_now(
     let mut pending_monotonic_now = false;
     let mut in_monotonic_now_until_depth: Option<usize> = None;
 
+    let mut pending_instant_impl = false;
+    let mut in_instant_impl_until_depth: Option<usize> = None;
+
     while i < len {
         match bytes[i] {
             b'\n' => {
@@ -627,6 +763,12 @@ fn scan_rust_source_for_instant_now(
                     in_monotonic_now_until_depth = Some(brace_depth);
                     pending_monotonic_now = false;
                 }
+                if pending_instant_impl {
+                    if in_instant_impl_until_depth.is_none() {
+                        in_instant_impl_until_depth = Some(brace_depth);
+                    }
+                    pending_instant_impl = false;
+                }
                 brace_depth += 1;
                 i += 1;
             }
@@ -641,6 +783,9 @@ fn scan_rust_source_for_instant_now(
                 if in_monotonic_now_until_depth == Some(brace_depth) {
                     in_monotonic_now_until_depth = None;
                 }
+                if in_instant_impl_until_depth == Some(brace_depth) {
+                    in_instant_impl_until_depth = None;
+                }
                 i += 1;
             }
             b';' => {
@@ -648,6 +793,7 @@ fn scan_rust_source_for_instant_now(
                     pending_monotonic_now = false;
                     pending_real_clock_impl = false;
                     pending_real_clock_inherent = false;
+                    pending_instant_impl = false;
                 }
                 i += 1;
             }
@@ -683,7 +829,14 @@ fn scan_rust_source_for_instant_now(
                     }
                 }
 
-                if ident == "Instant" || instant_aliases.contains(ident) {
+                if ident == "impl" && impl_header_targets_instant(bytes, end, instant_aliases) {
+                    pending_instant_impl = true;
+                }
+
+                if ident == "Instant"
+                    || instant_aliases.contains(ident)
+                    || (ident == "Self" && in_instant_impl_until_depth.is_some())
+                {
                     let mut p1 = skip_ws(bytes, end);
                     while p1 < len && (bytes[p1] == b')' || bytes[p1] == b'>') {
                         p1 = skip_ws(bytes, p1 + 1);
@@ -819,27 +972,51 @@ fn extract_toml_array_strings(segment: &str, out: &mut Vec<String>) -> bool {
 }
 
 fn parse_workspace_members_from_toml(content: &str) -> Vec<String> {
-    let mut in_workspace = false;
+    let mut section: Vec<String> = Vec::new();
     let mut in_members = false;
     let mut members = Vec::new();
     for (_, stmt) in decode_toml_statements(content) {
         if !in_members && stmt.starts_with('[') && stmt.ends_with(']') {
-            in_workspace = stmt[1..stmt.len() - 1].trim() == "workspace";
+            if stmt.starts_with("[[") && stmt.ends_with("]]") {
+                section = vec!["[[".to_string()];
+            } else {
+                section = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+            }
             continue;
         }
         if !in_members {
-            let member_rhs = if in_workspace {
-                stmt.strip_prefix("members")
-                    .or_else(|| stmt.strip_prefix("\"members\""))
-                    .or_else(|| stmt.strip_prefix("'members'"))
-            } else {
-                stmt.strip_prefix("workspace.members")
+            let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') else {
+                continue;
             };
-            if let Some(rest) = member_rhs {
-                if let Some(after_eq) = rest.trim_start().strip_prefix('=') {
-                    if let Some(after_bracket) = after_eq.trim_start().strip_prefix('[') {
-                        if !extract_toml_array_strings(after_bracket, &mut members) {
-                            in_members = true;
+            let lhs_segs = split_toml_key_segments(lhs);
+            let is_members_key = (section.len() == 1
+                && section[0] == "workspace"
+                && lhs_segs.len() == 1
+                && lhs_segs[0] == "members")
+                || (section.is_empty()
+                    && lhs_segs.len() == 2
+                    && lhs_segs[0] == "workspace"
+                    && lhs_segs[1] == "members");
+            if is_members_key {
+                if let Some(after_bracket) = rhs.trim_start().strip_prefix('[') {
+                    if !extract_toml_array_strings(after_bracket, &mut members) {
+                        in_members = true;
+                    }
+                }
+            } else if section.is_empty() && lhs_segs.len() == 1 && lhs_segs[0] == "workspace" {
+                if let Some(body) = rhs
+                    .trim()
+                    .strip_prefix('{')
+                    .and_then(|s| s.strip_suffix('}'))
+                {
+                    for entry in split_toml_inline_commas(body) {
+                        if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
+                            let e_segs = split_toml_key_segments(ek);
+                            if e_segs.len() == 1 && e_segs[0] == "members" {
+                                if let Some(after_bracket) = ev.trim_start().strip_prefix('[') {
+                                    extract_toml_array_strings(after_bracket, &mut members);
+                                }
+                            }
                         }
                     }
                 }
@@ -879,7 +1056,7 @@ fn glob_segment_matches(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn check_dir_not_symlink(p: &Path) -> Result<bool, String> {
+pub(crate) fn check_dir_not_symlink(p: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(p) {
         Ok(m) if m.file_type().is_symlink() => {
             Err(format!("symlink is forbidden: {}", p.display()))
@@ -1066,19 +1243,35 @@ fn split_toml_inline_commas(s: &str) -> Vec<&str> {
 /// paths and globs) as well as all recursively walked `tools/**/Cargo.toml` directories.
 pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<String>, String> {
     let tools_dir = repo_root.join("tools");
-    if !tools_dir.is_dir() {
+    if !check_dir_not_symlink(&tools_dir)? {
         return Ok(Vec::new());
     }
     let mut dirs = Vec::new();
     collect_tools_manifest_dirs(&tools_dir, &mut dirs)?;
     let tools_manifest = tools_dir.join("Cargo.toml");
-    if tools_manifest.is_file() {
-        let ws_content = fs::read_to_string(&tools_manifest)
-            .map_err(|e| format!("Failed to read {}: {e}", tools_manifest.display()))?;
-        for member in parse_workspace_members_from_toml(&ws_content) {
-            let normalized = member.replace('\\', "/");
-            let segments: Vec<&str> = normalized.split('/').collect();
-            expand_workspace_member_pattern(&tools_dir, &segments, &mut dirs)?;
+    match fs::symlink_metadata(&tools_manifest) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!(
+                "symlink is forbidden: {}",
+                tools_manifest.display()
+            ));
+        }
+        Ok(m) if m.is_file() => {
+            let ws_content = fs::read_to_string(&tools_manifest)
+                .map_err(|e| format!("Failed to read {}: {e}", tools_manifest.display()))?;
+            for member in parse_workspace_members_from_toml(&ws_content) {
+                let normalized = member.replace('\\', "/");
+                let segments: Vec<&str> = normalized.split('/').collect();
+                expand_workspace_member_pattern(&tools_dir, &segments, &mut dirs)?;
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "symlink_metadata failed for {}: {e}",
+                tools_manifest.display()
+            ));
         }
     }
     dirs.sort();
@@ -1389,14 +1582,9 @@ fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
     let mut dirs = Vec::new();
     for member in parse_workspace_members_from_toml(&raw) {
         let normalized = member.replace('\\', "/");
-        if normalized.contains('*') || normalized.contains('?') {
-            let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        if !segments.is_empty() {
             expand_workspace_member_pattern(ws_root, &segments, &mut dirs)?;
-        } else {
-            let trimmed = normalized.trim_matches('/');
-            if !trimmed.is_empty() {
-                dirs.push(ws_root.join(trimmed));
-            }
         }
     }
     dirs.sort();
@@ -1656,6 +1844,9 @@ pub(crate) fn collect_all_rs_files(
     skip_dir: Option<&Path>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    if !check_dir_not_symlink(dir)? {
+        return Err(format!("not a directory: {}", dir.display()));
+    }
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
@@ -2778,14 +2969,18 @@ fn preprocess_rust_source_impl(
             }
             b'<' if !is_cmp_or_shift_lt
                 && (!pending_cfg_test || {
-                    let in_expr_context = paren_depth > 0 || bracket_depth_code > 0;
+                    let in_call_or_array_expr = paren_depth > 0 || bracket_depth_code > 0;
+                    let in_expr_context = in_call_or_array_expr || brace_depth > 0;
                     let is_turbofish = prev_two_code_bytes == (b':', b':');
                     let prev = prev_two_code_bytes.1;
                     let prev_is_expr_value = prev.is_ascii_alphanumeric()
                         || prev == b'_'
                         || prev >= 0x80
                         || matches!(prev, b')' | b']' | b'"' | b'\'');
-                    (!in_expr_context || angle_depth > 0 || is_turbofish || !prev_is_expr_value)
+                    (!in_call_or_array_expr
+                        || angle_depth > 0
+                        || is_turbofish
+                        || !prev_is_expr_value)
                         && has_matching_generic_close(i + 1, in_expr_context, is_turbofish)
                 }) =>
             {
@@ -2998,7 +3193,7 @@ fn check_safety_contract_isolation_with_preloaded(
         };
         match src_res {
             Ok(src) => {
-                if rel.ends_with("/build.rs") {
+                if rel == "tools/ucc-safety-contract/build.rs" {
                     violations.push(format!(
                         "{rel}: `build.rs` is forbidden inside `tools/ucc-safety-contract`"
                     ));
@@ -5969,6 +6164,13 @@ version = "0.1.0"
     fn baseline_check_positive_and_negative_fixtures() {
         let dir = TempDir::new().expect("tempdir");
         write_file(dir.path(), "Cargo.toml", &minimal_workspace_toml(10));
+        for i in 0..10 {
+            write_file(
+                dir.path(),
+                &format!("crates/c{i}/Cargo.toml"),
+                &format!("[package]\nname = \"c{i}\"\nversion = \"0.1.0\"\n"),
+            );
+        }
         fs::create_dir_all(dir.path().join("kernel/uwcc-rs")).expect("create kernel dir");
         write_file(
             dir.path(),
@@ -5985,6 +6187,13 @@ version = "0.1.0"
         // Negative: missing required metric + fewer than 10 crates + missing kernel dir
         let bad_dir = TempDir::new().expect("tempdir");
         write_file(bad_dir.path(), "Cargo.toml", &minimal_workspace_toml(5));
+        for i in 0..5 {
+            write_file(
+                bad_dir.path(),
+                &format!("crates/c{i}/Cargo.toml"),
+                &format!("[package]\nname = \"c{i}\"\nversion = \"0.1.0\"\n"),
+            );
+        }
         write_file(
             bad_dir.path(),
             PERF_BASELINE_SPEC_REL_PATH,
@@ -7810,6 +8019,245 @@ version = "0.1.0"
                 .as_deref()
                 .is_some_and(|e| e.contains("Failed reading tools/Cargo.toml")),
             "expected fail-closed error for unreadable tools/Cargo.toml, got: {report:?}"
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_catches_struct_literal_cfg_test_lt_gt_block_and_colon() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("mkdir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/struct_lit_bypass.rs",
+            concat!(
+                "pub fn f(x: i32, y: i32) {
+",
+                "    let _ = S { #[cfg(test)] a: x < y, b: std::time::Instant::now(), c: y > { 0 } };
+",
+                "    let _ = S { #[cfg(test)] a: x < y, b: std::time::Instant::now(), c: y > ::core::primitive::i32::MIN };
+",
+                "}
+",
+            ),
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let lines: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![2, 3],
+            "expected struct-literal Instant::now() violations on lines 2 and 3, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_catches_self_now_in_impl_for_instant_and_alias() {
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("mkdir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/impl_instant_self.rs",
+            concat!(
+                "use std::time::Instant as MyClock;
+",
+                "trait ClockExt { fn sneak() -> Self; }
+",
+                "impl ClockExt for std::time::Instant {
+",
+                "    fn sneak() -> Self { Self::now() }
+",
+                "}
+",
+                "impl ClockExt for MyClock {
+",
+                "    fn sneak() -> Self { Self::now() }
+",
+                "}
+",
+                "struct Other;
+",
+                "impl Other {
+",
+                "    fn now() -> Self { Other }
+",
+                "    fn ok() -> Self { Self::now() }
+",
+                "}
+",
+            ),
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let lines: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![4, 7],
+            "expected Self::now() violations only inside impl for Instant/alias, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn parse_workspace_members_and_count_workspace_crates_respect_section_and_existence() {
+        let toml_wrong_section = r#"[package]
+name = "demo"
+workspace.members = ["crates/fake"]
+"#;
+        assert!(
+            parse_workspace_members_from_toml(toml_wrong_section).is_empty(),
+            "workspace.members under [package] must not be parsed"
+        );
+        let toml_quoted = r#"["workspace"]
+"members" = ["crates/a"]
+"#;
+        assert_eq!(
+            parse_workspace_members_from_toml(toml_quoted),
+            vec!["crates/a"]
+        );
+        let toml_dotted_root = r#""workspace"."members" = ["crates/b"]
+"#;
+        assert_eq!(
+            parse_workspace_members_from_toml(toml_dotted_root),
+            vec!["crates/b"]
+        );
+        let toml_inline_root = r#"workspace = { members = ["crates/c"] }
+"#;
+        assert_eq!(
+            parse_workspace_members_from_toml(toml_inline_root),
+            vec!["crates/c"]
+        );
+
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "Cargo.toml",
+            r#"[workspace]
+members = ["crates/real", "crates/missing"]
+"#,
+        );
+        write_file(
+            dir.path(),
+            "crates/real/Cargo.toml",
+            r#"[package]
+name = "real"
+version = "0.1.0"
+"#,
+        );
+        let count = count_workspace_crates(&dir.path().join("Cargo.toml")).expect("count");
+        assert_eq!(
+            count, 1,
+            "non-existent non-glob workspace member must not be counted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_dir_symlinks_rejected_in_collectors_and_discover_tools() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().expect("tempdir");
+        let real_dir = dir.path().join("real");
+        fs::create_dir_all(&real_dir).expect("mkdir real");
+        write_file(
+            dir.path(),
+            "real/lib.rs",
+            "pub fn x() {}
+",
+        );
+
+        let sym_root = dir.path().join("sym_root");
+        symlink(&real_dir, &sym_root).expect("symlink root");
+
+        let mut out = Vec::new();
+        assert!(collect_prod_rs_files(&sym_root, &mut out)
+            .expect_err("collect_prod_rs_files must reject symlink root")
+            .contains("symlink"));
+        assert!(collect_all_rs_files(&sym_root, None, &mut out)
+            .expect_err("collect_all_rs_files must reject symlink root")
+            .contains("symlink"));
+
+        let repo = TempDir::new().expect("tempdir repo");
+        symlink(&real_dir, repo.path().join("tools")).expect("symlink tools");
+        assert!(discover_tools_package_names(repo.path())
+            .expect_err("discover_tools_package_names must reject symlink tools dir")
+            .contains("symlink"));
+    }
+
+    #[test]
+    fn clock_hygiene_includes_ucc_contracts_target() {
+        assert!(CLOCK_HYGIENE_TARGETS.contains(&"crates/ucc-contracts/src"));
+        let dir = TempDir::new().expect("tempdir");
+        for rel in CLOCK_HYGIENE_TARGETS {
+            fs::create_dir_all(dir.path().join(rel)).expect("mkdir");
+        }
+        write_file(
+            dir.path(),
+            "crates/ucc-contracts/src/lib.rs",
+            "pub fn bad() { let _ = std::time::Instant::now(); }
+",
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.file == "crates/ucc-contracts/src/lib.rs" && v.line == 1),
+            "expected violation in crates/ucc-contracts/src/lib.rs, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn gate1_build_rs_check_flags_only_crate_root_build_rs() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            SAFETY_CONTRACT_MANIFEST_REL_PATH,
+            r#"[package]
+name = "ucc-safety-contract"
+version = "0.1.0"
+"#,
+        );
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub mod build;
+",
+        );
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/src/build.rs",
+            "pub const OK: u8 = 1;
+",
+        );
+        let ok_report = check_safety_contract_isolation(dir.path());
+        assert!(
+            ok_report.passed,
+            "nested src/build.rs must not trigger root build.rs violation: {:?}",
+            ok_report.violations
+        );
+
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/build.rs",
+            "fn main() {}
+",
+        );
+        let bad_report = check_safety_contract_isolation(dir.path());
+        assert!(!bad_report.passed);
+        assert!(
+            bad_report
+                .violations
+                .iter()
+                .any(|v| v.contains("tools/ucc-safety-contract/build.rs")),
+            "root build.rs must be flagged: {:?}",
+            bad_report.violations
         );
     }
 }

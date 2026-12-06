@@ -7,13 +7,14 @@ fn test_build_01_workspace_rust_version_is_harmonized() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().unwrap().parent().unwrap();
 
-    let (root_msrv, _) =
+    let (root_msrv, _): ((u32, u32, u32), _) =
         xtask::verify_workspace_msrv_and_members(root, "Root").unwrap_or_else(|e| panic!("{e}"));
-    let (tools_msrv, _) = xtask::verify_workspace_msrv_and_members(&root.join("tools"), "Tools")
-        .unwrap_or_else(|e| panic!("{e}"));
+    let (tools_msrv, _): ((u32, u32, u32), _) =
+        xtask::verify_workspace_msrv_and_members(&root.join("tools"), "Tools")
+            .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         root_msrv, tools_msrv,
-        "Root and tools workspaces must declare the same rust-version"
+        "Root and tools workspaces must declare the same rust-version (major, minor, patch)"
     );
 }
 

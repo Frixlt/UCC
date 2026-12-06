@@ -46,6 +46,8 @@ class SleepInstallTest(unittest.TestCase):
             'if [[ "$arg" == "--root=$UCC_SLEEP_TEST_ROOT" ]]; then has_root=1; break; fi; '
             'done; '
             'if [[ "$has_root" -ne 1 ]]; then '
+            'printf "systemctl invoked without --root=%s: %s\\n" "$UCC_SLEEP_TEST_ROOT" "$*" '
+            '>> "$UCC_SLEEP_TEST_ROOT/.systemctl-guard-violation"; '
             'printf "systemctl invoked without --root=%s: %s\\n" "$UCC_SLEEP_TEST_ROOT" "$*" >&2; '
             'return 1; '
             'fi; '
@@ -68,6 +70,11 @@ class SleepInstallTest(unittest.TestCase):
             capture_output=True,
             text=True,
             check=True,
+        )
+        violation = self.root / '.systemctl-guard-violation'
+        self.assertFalse(
+            violation.exists(),
+            f'systemctl guard violated: {violation.read_text() if violation.exists() else ""}',
         )
         out = {}
         for line in result.stdout.splitlines():

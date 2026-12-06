@@ -322,6 +322,24 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
             with self.subTest(ev=ev):
                 self.assertFalse(detect_pkgbuild_sha_only(ev, REPO_ROOT))
 
+    def test_subprocess_timeout_returns_false(self) -> None:
+        with mock.patch(
+            "check_pkgbuild_sha_only.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=30),
+        ) as mock_run:
+            self.assertFalse(detect_pkgbuild_sha_only("pull_request", REPO_ROOT))
+        mock_run.assert_called_once()
+
+    def test_subprocess_oserror_returns_false(self) -> None:
+        for exc in (OSError("git failed"), FileNotFoundError("git")):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch(
+                    "check_pkgbuild_sha_only.subprocess.run",
+                    side_effect=exc,
+                ) as mock_run:
+                    self.assertFalse(detect_pkgbuild_sha_only("pull_request", REPO_ROOT))
+                mock_run.assert_called_once()
+
 
 class TestGitMergeCommitIntegration(unittest.TestCase):
     def setUp(self) -> None:
@@ -582,6 +600,45 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
             self._git(repo, "merge", "--no-ff", "pr-symlink-modify", "-m", "merge pr-symlink-modify")
             raw_modify = self._git(repo, "diff", "--raw", "HEAD^1", "HEAD", "--", "PKGBUILD")
             self.assertIn(":120000 120000 ", raw_modify)
+            self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
+
+    def test_git_mv_pkgbuild_returns_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.com")
+
+            header = (
+                "pkgname=ucc-rusted\n"
+                "pkgver=1.1.3\n"
+                "pkgrel=1\n"
+                "pkgdesc='Uniwill Control Center'\n"
+                "arch=('x86_64')\n"
+                "license=('GPL-3.0-or-later')\n"
+            )
+            pkgbuild = repo / "PKGBUILD"
+            pkgbuild.write_text(f"{header}_release_sha256='{SHA_A}'\n", encoding="utf-8")
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "commit", "-m", "init")
+
+            # Rename PKGBUILD into the other allowlisted path while updating _release_sha256.
+            self._git(repo, "checkout", "-b", "pr-git-mv")
+            dest = repo / "kernel/uwcc-rs/packaging/arch/PKGBUILD"
+            dest.parent.mkdir(parents=True)
+            self._git(repo, "mv", "PKGBUILD", "kernel/uwcc-rs/packaging/arch/PKGBUILD")
+            dest.write_text(f"{header}_release_sha256='{SHA_B}'\n", encoding="utf-8")
+            self._git(repo, "add", "kernel/uwcc-rs/packaging/arch/PKGBUILD")
+            self._git(repo, "commit", "-m", "move PKGBUILD and update sha")
+
+            self._git(repo, "checkout", "main")
+            self._git(repo, "merge", "--no-ff", "pr-git-mv", "-m", "merge pr-git-mv")
+
+            rename_status = self._git(repo, "diff", "--name-status", "-M", "HEAD^1", "HEAD")
+            self.assertTrue(
+                any(line.startswith("R") for line in rename_status.splitlines()),
+                f"expected rename in git diff -M output, got: {rename_status!r}",
+            )
             self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
 
 

@@ -246,7 +246,7 @@ fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
         src_meta.permissions().mode() & 0o777
     };
 
-    if let Some(parent) = dst.parent() {
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir restore failed: {e}"))?;
     }
     let tmp = unique_temp_path(dst);
@@ -284,7 +284,7 @@ fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
 fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
     use std::io::Write as _;
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
     }
@@ -2362,14 +2362,25 @@ impl<'a> DesktopTransition<'a> {
         for attempt in 0..self.poll_attempts {
             let mut all_active = true;
             for unit in DESKTOP_ACTIVATE_UNITS {
-                if run_unchecked(self.runner, "systemctl", &["--user", "is-active", unit])?.status
-                    != 0
-                {
+                let is_active =
+                    match run_unchecked(self.runner, "systemctl", &["--user", "is-active", unit]) {
+                        Ok(out) => out,
+                        Err(err) => {
+                            rollback_started(&started_units);
+                            return Err(err);
+                        }
+                    };
+                if is_active.status != 0 {
                     all_active = false;
                     break;
                 }
             }
             if all_active {
+                let prev_override_existed = state
+                    .files
+                    .get(".config/autostart/control-center.desktop")
+                    .copied()
+                    .unwrap_or(false);
                 if let Err(err) = write_private_file(
                     &desktop_override,
                     "[Desktop Entry]\nType=Application\nName=Control Center (replaced by UCC)\nHidden=true\n",
@@ -2379,7 +2390,31 @@ impl<'a> DesktopTransition<'a> {
                     return Err(err);
                 }
                 state.phase = "activated".to_string();
-                self.save(&state)?;
+                if let Err(err) = self.save(&state) {
+                    if prev_override_existed {
+                        let backup = self
+                            .directory
+                            .join("files")
+                            .join(".config/autostart/control-center.desktop");
+                        if let Err(restore_err) =
+                            copy_regular_file_atomic(&backup, &desktop_override)
+                        {
+                            eprintln!(
+                                "warning: rollback restore {} failed: {restore_err}",
+                                desktop_override.display()
+                            );
+                        }
+                    } else if let Err(rm_err) = fs::remove_file(&desktop_override) {
+                        if rm_err.kind() != io::ErrorKind::NotFound {
+                            eprintln!(
+                                "warning: rollback remove {} failed: {rm_err}",
+                                desktop_override.display()
+                            );
+                        }
+                    }
+                    rollback_started(&started_units);
+                    return Err(err);
+                }
                 return Ok(state);
             }
             if attempt + 1 < self.poll_attempts && !self.poll_interval.is_zero() {

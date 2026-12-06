@@ -363,8 +363,76 @@ fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
         Some(&after_quote[..end_quote])
     }
 
+    fn strip_cpp_comments(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        let mut seg_start = 0;
+        let mut in_string = false;
+        let mut in_char = false;
+        let mut escaped = false;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_char {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'\'' {
+                    in_char = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                i += 1;
+            } else if b == b'\'' && !(i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
+                in_char = true;
+                i += 1;
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                out.push_str(&src[seg_start..i]);
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                seg_start = i;
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                out.push_str(&src[seg_start..i]);
+                out.push(' ');
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < bytes.len() {
+                    i + 2
+                } else {
+                    bytes.len()
+                };
+                seg_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        out.push_str(&src[seg_start..]);
+        out
+    }
+
     let root = repo_root();
-    let cpp = std::fs::read_to_string(root.join("libucc-dbus/UccdClient.cpp")).unwrap();
+    let raw_cpp = std::fs::read_to_string(root.join("libucc-dbus/UccdClient.cpp")).unwrap();
+    let cpp = strip_cpp_comments(&raw_cpp);
 
     const BOOL_METHODS: [&str; 14] = [
         "SetStateMap",

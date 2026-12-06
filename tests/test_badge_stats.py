@@ -172,6 +172,40 @@ class DbusAndSpdxTests(unittest.TestCase):
         self.assertEqual(stats.methods, 1)
         self.assertEqual(stats.signals, 1)
 
+    def test_dbus_parser_ignores_string_literals_and_properties(self) -> None:
+        sample = r"""
+            #[zbus(signal)]
+            async fn active_signal();
+
+            #[zbus(property)]
+            async fn read_only_prop(&self) -> u32 { 0 }
+
+            #[zbus(property, name = "CustomPropName")]
+            async fn named_prop(&self) -> u32 { 0 }
+
+            #[zbus(name = "GetProperty")]
+            async fn get_property(&self) -> String {
+                let fake_attr = "#[zbus(name = \"FakeMethodInString\")]";
+                let fake_sig = r#"#[zbus(signal)]"#;
+                let fake_cfg = "#[cfg(test)]";
+                let fake_raw_cfg = br#"#[cfg(test)] #[zbus(name = "FakeRawMethod")]"#;
+                let _ = (fake_attr, fake_sig, fake_cfg, fake_raw_cfg);
+                String::new()
+            }
+
+            #[zbus(name = "MethodAfterCfgString")]
+            async fn method_after_cfg_string(&self) -> bool { true }
+
+            #[cfg(test)]
+            mod tests {
+                #[zbus(name = "RealTestMethodIgnored")]
+                fn ignored() {}
+            }
+        """
+        stats = badge_stats.parse_dbus_interface(sample)
+        self.assertEqual(stats.methods, 2)
+        self.assertEqual(stats.signals, 1)
+
     def test_live_repo_dbus_and_spdx(self) -> None:
         if (REPO_ROOT / ".git").exists():
             rc, _raw, data = _cached_live_scan_repo()
@@ -315,6 +349,40 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             run_number=50,
         )
         self.assertFalse(fresh_equal_run)
+
+    def test_staleness_guard_equal_timestamp_uses_run_number_tiebreaker(self) -> None:
+        existing = {
+            "commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "commit_timestamp": 1700000200,
+            "run_number": 50,
+        }
+
+        # Different commit with equal timestamp and lower run_number -> stale
+        stale_lower_run, reason = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000200,
+            commit_sha="cccccccccccccccccccccccccccccccccccccccc",
+            run_number=49,
+        )
+        self.assertTrue(stale_lower_run)
+        self.assertIn("49", reason)
+
+        # Different commit with equal timestamp and equal/higher run_number -> fresh
+        fresh_equal_run, _ = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000200,
+            commit_sha="cccccccccccccccccccccccccccccccccccccccc",
+            run_number=50,
+        )
+        self.assertFalse(fresh_equal_run)
+
+        fresh_higher_run, _ = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000200,
+            commit_sha="cccccccccccccccccccccccccccccccccccccccc",
+            run_number=51,
+        )
+        self.assertFalse(fresh_higher_run)
 
     def test_freshness_normalizes_sha_case_and_short_commits(self) -> None:
         existing = {

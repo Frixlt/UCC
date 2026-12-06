@@ -41,6 +41,9 @@ jobs:
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           languages: ${{ matrix.language }}
+          # Intentionally use buildless extraction (`build-mode: none`) for c-cpp and rust to avoid
+          # heavy Qt6/CMake/Cargo build dependencies on the CodeQL runner; full compiled checks
+          # (`-Werror`, `clippy -D warnings`, and test suites) are enforced in build.yml.
           build-mode: ${{ (matrix.language == 'c-cpp' || matrix.language == 'rust') && 'none' || '' }}
 
       - name: Perform CodeQL Analysis

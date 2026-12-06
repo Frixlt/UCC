@@ -189,8 +189,10 @@ fn r16_maintenance_prepare_deployment_uses_ucc_rusted_and_install_runtime() {
 #[test]
 fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
     let workflow_path = workspace_root().join(".github/workflows/release.yml");
-    let workflow = fs::read_to_string(&workflow_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
+    let workflow = filter_hash_comment_lines(
+        &fs::read_to_string(&workflow_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display())),
+    );
 
     let verify_pos = workflow
         .find("\n  verify:\n")
@@ -421,8 +423,10 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
 #[test]
 fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
     let workflow_path = workspace_root().join(".github/workflows/release.yml");
-    let workflow = fs::read_to_string(&workflow_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
+    let workflow = filter_hash_comment_lines(
+        &fs::read_to_string(&workflow_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display())),
+    );
 
     let header_end = workflow
         .find("\njobs:\n")
@@ -479,8 +483,10 @@ fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
 fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
     let root = workspace_root();
     let script_path = root.join("scripts/build_arch_repo.sh");
-    let script = fs::read_to_string(&script_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", script_path.display()));
+    let script = filter_hash_comment_lines(
+        &fs::read_to_string(&script_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", script_path.display())),
+    );
     assert!(
         script.contains("repo-add")
             && script.contains("ucc-rusted.db")
@@ -495,8 +501,9 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
     );
 
     let workflow_path = root.join(".github/workflows/release.yml");
-    let workflow = fs::read_to_string(&workflow_path)
+    let raw_workflow = fs::read_to_string(&workflow_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
+    let workflow = filter_hash_comment_lines(&raw_workflow);
 
     let verify_pos = workflow
         .find("\n  verify:\n")
@@ -573,7 +580,7 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
     );
 
     let mut run_indent: Option<usize> = None;
-    for (idx, line) in workflow.lines().enumerate() {
+    for (idx, line) in raw_workflow.lines().enumerate() {
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
         if let Some(ri) = run_indent {
@@ -605,8 +612,10 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
 #[test]
 fn issue53_release_workflow_routes_rc_staging_and_protects_ga_and_pages_channels() {
     let workflow_path = workspace_root().join(".github/workflows/release.yml");
-    let workflow = fs::read_to_string(&workflow_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
+    let workflow = filter_hash_comment_lines(
+        &fs::read_to_string(&workflow_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display())),
+    );
 
     let verify_pos = workflow
         .find(

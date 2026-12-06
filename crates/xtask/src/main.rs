@@ -424,24 +424,28 @@ fn stage_dist_assets(
         ),
     ] {
         let dst = dest.join(dst_rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(root.join(src_rel), dst)?;
+        let _ = copy_and_hash_file(&root.join(src_rel), &dst)?;
     }
     let sleep_alias = dest.join("lib/systemd/system/uccd-pre-sleep.service");
-    match fs::remove_file(&sleep_alias) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
     #[cfg(unix)]
-    std::os::unix::fs::symlink("uccd-sleep.service", &sleep_alias)?;
+    {
+        if let Some(parent) = sleep_alias.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_alias = xtask::unique_temp_path(&sleep_alias);
+        std::os::unix::fs::symlink("uccd-sleep.service", &tmp_alias)?;
+        if let Err(err) = fs::rename(&tmp_alias, &sleep_alias) {
+            let _ = fs::remove_file(&tmp_alias);
+            return Err(err.into());
+        }
+    }
     #[cfg(not(unix))]
-    fs::copy(
-        dest.join("lib/systemd/system/uccd-sleep.service"),
-        &sleep_alias,
-    )?;
+    {
+        let _ = copy_and_hash_file(
+            &dest.join("lib/systemd/system/uccd-sleep.service"),
+            &sleep_alias,
+        )?;
+    }
     maintenance::install_user_systemd_units(&root, dest).map_err(io::Error::other)?;
     stage_release_metadata(&root, dest, precomputed_hashes)?;
     Ok(())
@@ -1046,9 +1050,11 @@ fn generate_all_completions(out_dir: &Path) -> Result<(), Box<dyn std::error::Er
 
     for (shell, filename) in shells {
         let path = out_dir.join(filename);
-        let mut writer = io::BufWriter::new(fs::File::create(&path)?);
-        ucc_cli::cli::generate_completions(shell, &mut writer);
-        writer.flush()?;
+        xtask::atomic_write_with(&path, None, |f| {
+            let mut writer = io::BufWriter::new(f);
+            ucc_cli::cli::generate_completions(shell, &mut writer);
+            writer.flush()
+        })?;
         println!("Generated completion: {}", path.display());
     }
 
@@ -1059,13 +1065,15 @@ fn generate_all_manpages(out_dir: &Path) -> Result<(), Box<dyn std::error::Error
     fs::create_dir_all(out_dir)?;
 
     let path = out_dir.join("ucc-cli.1");
-    let mut writer = io::BufWriter::new(fs::File::create(&path)?);
-    ucc_cli::cli::generate_manpage(&mut writer)?;
-    writer.flush()?;
+    xtask::atomic_write_with(&path, None, |f| {
+        let mut writer = io::BufWriter::new(f);
+        ucc_cli::cli::generate_manpage(&mut writer)?;
+        writer.flush()
+    })?;
     println!("Generated man page: {}", path.display());
 
     let daemon_man = out_dir.join("uccd.8");
-    fs::copy(repo_root().join("uccd/uccd.8"), &daemon_man)?;
+    let _ = copy_and_hash_file(&repo_root().join("uccd/uccd.8"), &daemon_man)?;
     println!("Staged man page: {}", daemon_man.display());
 
     Ok(())
@@ -1523,6 +1531,9 @@ fn rewrite_manifest_version(
         }
         ManifestKind::CMakeLists => unreachable!(),
         ManifestKind::Pkgbuild => {
+            let version_changed = parse_manifest_version(ManifestKind::Pkgbuild, content)
+                .map(|cur| cur != new_version)
+                .unwrap_or(true);
             let arch_ver = format_arch_pkgver(new_version);
             let mut found_ver_idx = None;
             let mut found_distver = false;
@@ -1544,7 +1555,7 @@ fn rewrite_manifest_version(
                     );
                     *line = updated;
                     found_distver = true;
-                } else if trimmed.starts_with("pkgrel=") {
+                } else if trimmed.starts_with("pkgrel=") && version_changed {
                     let updated = format_with_preserved_comment(line, code, "pkgrel=1".to_string());
                     *line = updated;
                 }
@@ -1557,6 +1568,9 @@ fn rewrite_manifest_version(
             }
         }
         ManifestKind::RpmSpec => {
+            let version_changed = parse_manifest_version(ManifestKind::RpmSpec, content)
+                .map(|cur| cur != new_version)
+                .unwrap_or(true);
             let rpm_ver = format_tilde_version(new_version);
             let mut found_ver = false;
             for line in &mut lines {
@@ -1565,7 +1579,7 @@ fn rewrite_manifest_version(
                     found_ver = true;
                 } else if line.starts_with("%global dist_version ") {
                     *line = format!("%global dist_version {new_version}");
-                } else if line.starts_with("Release:") {
+                } else if line.starts_with("Release:") && version_changed {
                     *line = "Release:        1%{?dist}".to_string();
                 }
             }
@@ -1652,6 +1666,9 @@ fn rewrite_manifest_version(
             }
         }
         ManifestKind::KernelPkgbuild => {
+            let version_changed = parse_manifest_version(ManifestKind::KernelPkgbuild, content)
+                .map(|cur| cur != new_version)
+                .unwrap_or(true);
             let arch_ver = format_arch_pkgver(new_version);
             let mut found_ver_idx = None;
             let mut found_dkms_ver = false;
@@ -1673,7 +1690,7 @@ fn rewrite_manifest_version(
                     );
                     *line = updated;
                     found_dkms_ver = true;
-                } else if trimmed.starts_with("pkgrel=") {
+                } else if trimmed.starts_with("pkgrel=") && version_changed {
                     let updated = format_with_preserved_comment(line, code, "pkgrel=1".to_string());
                     *line = updated;
                 }
@@ -2280,5 +2297,40 @@ mod tests {
 
         let cargo_unclosed = "[workspace.package]\nversion = \"1.2.0\n";
         assert!(parse_manifest_version(ManifestKind::CargoToml, cargo_unclosed).is_err());
+    }
+
+    #[test]
+    fn rewrite_manifest_version_preserves_pkgrel_and_release_when_version_unchanged() {
+        let pkgbuild = "pkgname=ucc-rusted\npkgver=1.2.0\npkgrel=2\n";
+        assert_eq!(
+            rewrite_manifest_version(ManifestKind::Pkgbuild, pkgbuild, "1.2.0").unwrap(),
+            pkgbuild
+        );
+        assert_eq!(
+            rewrite_manifest_version(ManifestKind::Pkgbuild, pkgbuild, "1.2.1").unwrap(),
+            "pkgname=ucc-rusted\npkgver=1.2.1\npkgrel=1\n"
+        );
+
+        let kernel_pkgbuild = "pkgname=uwcc-dkms\npkgver=1.2.0\n_dkms_ver=1.2.0\npkgrel=2\n";
+        assert_eq!(
+            rewrite_manifest_version(ManifestKind::KernelPkgbuild, kernel_pkgbuild, "1.2.0")
+                .unwrap(),
+            kernel_pkgbuild
+        );
+        assert_eq!(
+            rewrite_manifest_version(ManifestKind::KernelPkgbuild, kernel_pkgbuild, "1.2.1")
+                .unwrap(),
+            "pkgname=uwcc-dkms\npkgver=1.2.1\n_dkms_ver=1.2.1\npkgrel=1\n"
+        );
+
+        let rpm_spec = "%global dist_version 1.2.0\nName:           ucc\nVersion:        1.2.0\nRelease:        2%{?dist}\n";
+        assert_eq!(
+            rewrite_manifest_version(ManifestKind::RpmSpec, rpm_spec, "1.2.0").unwrap(),
+            rpm_spec
+        );
+        assert_eq!(
+            rewrite_manifest_version(ManifestKind::RpmSpec, rpm_spec, "1.2.1").unwrap(),
+            "%global dist_version 1.2.1\nName:           ucc\nVersion:        1.2.1\nRelease:        1%{?dist}\n"
+        );
     }
 }

@@ -129,10 +129,11 @@ fn is_bidi_control(c: char) -> bool {
 }
 
 fn consume_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    for next in chars.by_ref() {
-        if ('@'..='~').contains(&next) {
-            break;
-        }
+    while matches!(chars.peek().copied(), Some(' '..='?')) {
+        chars.next();
+    }
+    if matches!(chars.peek().copied(), Some('@'..='~')) {
+        chars.next();
     }
 }
 
@@ -824,6 +825,16 @@ mod tests {
         assert_eq!(
             sanitize_terminal_text("line1\u{2028}line2\u{2029}line3"),
             "line1line2line3"
+        );
+    }
+
+    #[test]
+    fn sanitize_terminal_text_handles_truncated_csi_before_next_escape() {
+        assert_eq!(sanitize_terminal_text("\x1b[31\x1b[32mSAFE\x1b[0m"), "SAFE");
+        assert_eq!(sanitize_terminal_text("\x1b[\x1b[32mSAFE"), "SAFE");
+        assert_eq!(
+            sanitize_terminal_text("\u{009B}31\x1b[32mSAFE\x1b[0m"),
+            "SAFE"
         );
     }
 }

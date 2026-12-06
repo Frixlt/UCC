@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::arch_check::{
-    self, collect_all_rs_files, decode_toml_statements, expand_workspace_member_pattern,
-    parse_toml_string_field, preprocess_rust_source, split_once_outside_quotes,
-    split_toml_key_segments,
+    self, check_dir_not_symlink, collect_all_rs_files, decode_toml_statements,
+    expand_workspace_member_pattern, parse_toml_string_field, preprocess_rust_source,
+    split_once_outside_quotes, split_toml_key_segments,
 };
 
 const MAX_DAEMON_CORE_NON_TEST_LOC: usize = 800;
@@ -53,6 +53,9 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn collect_tools_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !check_dir_not_symlink(dir)? {
+        return Err(format!("not a directory: {}", dir.display()));
+    }
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
@@ -677,12 +680,20 @@ fn check_daemon_core_loc(repo_root: &Path) -> Phase3GateReport {
     let core_src = repo_root.join("crates/ucc-daemon-core/src");
     let mut files = Vec::new();
     let mut violations = Vec::new();
-    if !core_src.is_dir() {
-        violations.push("crates/ucc-daemon-core/src: directory missing".to_string());
-    } else if let Err(err) = collect_rs_files(&core_src, &mut files) {
-        violations.push(format!("crates/ucc-daemon-core/src: {err}"));
-    } else if files.is_empty() {
-        violations.push("crates/ucc-daemon-core/src: no .rs files found".to_string());
+    match check_dir_not_symlink(&core_src) {
+        Ok(false) => {
+            violations.push("crates/ucc-daemon-core/src: directory missing".to_string());
+        }
+        Err(err) => {
+            violations.push(format!("crates/ucc-daemon-core/src: {err}"));
+        }
+        Ok(true) => {
+            if let Err(err) = collect_rs_files(&core_src, &mut files) {
+                violations.push(format!("crates/ucc-daemon-core/src: {err}"));
+            } else if files.is_empty() {
+                violations.push("crates/ucc-daemon-core/src: no .rs files found".to_string());
+            }
+        }
     }
 
     for file in &files {
@@ -717,10 +728,18 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
     let mut violations = Vec::new();
     let mut checked = 0usize;
 
-    if !uccd_src.is_dir() {
-        violations.push("crates/uccd/src: directory missing".to_string());
-    } else if let Err(err) = collect_rs_files(&uccd_src, &mut files) {
-        violations.push(format!("crates/uccd/src: {err}"));
+    match check_dir_not_symlink(&uccd_src) {
+        Ok(false) => {
+            violations.push("crates/uccd/src: directory missing".to_string());
+        }
+        Err(err) => {
+            violations.push(format!("crates/uccd/src: {err}"));
+        }
+        Ok(true) => {
+            if let Err(err) = collect_rs_files(&uccd_src, &mut files) {
+                violations.push(format!("crates/uccd/src: {err}"));
+            }
+        }
     }
 
     let mut cleaned_files: Vec<(String, String)> = Vec::new();
@@ -1254,13 +1273,13 @@ fn check_tools_clippy_toml(tools_dir: &Path, violations: &mut Vec<String>) {
         if !section.is_empty() {
             continue;
         }
-        let Some(val) = stmt
-            .strip_prefix("disallowed-types")
-            .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace() || c == '='))
-            .and_then(|r| r.trim_start().strip_prefix('='))
-        else {
+        let Some((lhs, val)) = split_once_outside_quotes(&stmt, '=') else {
             continue;
         };
+        let lhs_segs = split_toml_key_segments(lhs);
+        if lhs_segs.len() != 1 || lhs_segs[0] != "disallowed-types" {
+            continue;
+        }
         for item in parse_disallowed_type_paths(val) {
             if item == "std::collections::HashMap" {
                 has_hashmap = true;
@@ -1385,19 +1404,44 @@ fn crate_inherits_workspace_lints(stmts: &[(usize, String)]) -> bool {
     false
 }
 
+fn check_file_not_symlink(p: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(format!("symlink is forbidden: {}", p.display()))
+        }
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("symlink_metadata failed for {}: {e}", p.display())),
+    }
+}
+
+fn extract_inline_table_string_field(inline_table: &str, key: &str) -> Option<String> {
+    let body = inline_table.trim().strip_prefix('{')?.strip_suffix('}')?;
+    for entry in split_toml_top_level_commas(body) {
+        if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
+            let segs = split_toml_key_segments(ek);
+            if segs.len() == 1 && segs[0] == key {
+                return parse_toml_string_literal(ev.trim());
+            }
+        }
+    }
+    None
+}
+
 fn collect_crate_root_targets_with_statements(
     cdir: &Path,
     manifest_stmts: Option<&[(usize, String)]>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    let _ = check_dir_not_symlink(&cdir.join("src"))?;
     for rel in ["src/lib.rs", "src/main.rs", "build.rs"] {
         let candidate = cdir.join(rel);
-        if candidate.is_file() {
+        if check_file_not_symlink(&candidate)? {
             out.push(candidate);
         }
     }
     let bin_dir = cdir.join("src/bin");
-    if bin_dir.is_dir() {
+    if check_dir_not_symlink(&bin_dir)? {
         let entries = fs::read_dir(&bin_dir)
             .map_err(|e| format!("read_dir {} failed: {e}", bin_dir.display()))?;
         let mut bins = Vec::new();
@@ -1405,11 +1449,16 @@ fn collect_crate_root_targets_with_statements(
             let entry =
                 entry.map_err(|e| format!("dir entry error in {}: {e}", bin_dir.display()))?;
             let path = entry.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("symlink_metadata failed for {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("symlink is forbidden: {}", path.display()));
+            }
+            if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
                 bins.push(path);
-            } else if path.is_dir() {
+            } else if meta.is_dir() {
                 let main_rs = path.join("main.rs");
-                if main_rs.is_file() {
+                if check_file_not_symlink(&main_rs)? {
                     bins.push(main_rs);
                 }
             }
@@ -1422,39 +1471,68 @@ fn collect_crate_root_targets_with_statements(
         Some(stmts)
     } else {
         let manifest_path = cdir.join("Cargo.toml");
-        if manifest_path.is_file() {
+        if check_file_not_symlink(&manifest_path)? {
             let manifest = fs::read_to_string(&manifest_path)
                 .map_err(|e| format!("read {} failed: {e}", manifest_path.display()))?;
-            decoded_owned = decode_toml_statements(&manifest);
+            decoded_owned = combine_multiline_toml_statements(&manifest);
             Some(decoded_owned.as_slice())
         } else {
             None
         }
     };
     if let Some(stmts) = stmts_opt {
-        let mut section = String::new();
+        let mut section_segs: Vec<String> = Vec::new();
         let mut explicit_targets = Vec::new();
         for (_, stmt) in stmts {
             if stmt.starts_with('[') && stmt.ends_with(']') {
-                section = stmt
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .trim()
-                    .to_string();
+                if let Some(inner) = stmt.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+                    section_segs = split_toml_key_segments(inner);
+                } else {
+                    section_segs = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+                }
                 continue;
             }
-            let rel_target = match section.as_str() {
-                "" => parse_toml_string_field(stmt, "lib.path")
-                    .or_else(|| parse_toml_string_field(stmt, "package.build")),
-                "lib" | "bin" => parse_toml_string_field(stmt, "path"),
-                "package" => parse_toml_string_field(stmt, "build"),
-                _ => None,
+            let Some((lhs, rhs)) = split_once_outside_quotes(stmt, '=') else {
+                continue;
             };
-            if let Some(rel) = rel_target {
+            let mut full_segs = section_segs.clone();
+            full_segs.extend(split_toml_key_segments(lhs));
+            let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
+            let rhs = rhs.trim();
+
+            let mut rel_targets: Vec<String> = Vec::new();
+            match seg_refs.as_slice() {
+                ["lib", "path"] | ["bin", "path"] | ["package", "build"] => {
+                    if let Some(rel) = parse_toml_string_literal(rhs) {
+                        rel_targets.push(rel);
+                    }
+                }
+                ["lib"] => {
+                    if let Some(rel) = extract_inline_table_string_field(rhs, "path") {
+                        rel_targets.push(rel);
+                    }
+                }
+                ["package"] => {
+                    if let Some(rel) = extract_inline_table_string_field(rhs, "build") {
+                        rel_targets.push(rel);
+                    }
+                }
+                ["bin"] => {
+                    if let Some(arr_body) = extract_toml_array_body(rhs) {
+                        for elem in split_toml_top_level_commas(arr_body) {
+                            if let Some(rel) = extract_inline_table_string_field(elem, "path") {
+                                rel_targets.push(rel);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for rel in rel_targets {
                 let rel = rel.trim();
                 if !rel.is_empty() {
                     let candidate = cdir.join(rel);
-                    if candidate.is_file() {
+                    if check_file_not_symlink(&candidate)? {
                         explicit_targets.push(candidate);
                     }
                 }
@@ -1577,13 +1655,24 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
     let mut violations = Vec::new();
     let mut checked = 0usize;
 
-    if !tools_dir.is_dir() {
-        return Phase3GateReport {
-            rule: "TOOLS_WORKSPACE_HYGIENE",
-            passed: false,
-            items_checked: 0,
-            violations: vec!["tools/: directory missing".to_string()],
-        };
+    match check_dir_not_symlink(&tools_dir) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Phase3GateReport {
+                rule: "TOOLS_WORKSPACE_HYGIENE",
+                passed: false,
+                items_checked: 0,
+                violations: vec!["tools/: directory missing".to_string()],
+            };
+        }
+        Err(err) => {
+            return Phase3GateReport {
+                rule: "TOOLS_WORKSPACE_HYGIENE",
+                passed: false,
+                items_checked: 0,
+                violations: vec![format!("tools/: {err}")],
+            };
+        }
     }
 
     let members = check_tools_workspace_cargo_toml(&tools_dir, &mut violations);
@@ -1607,7 +1696,7 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
             .replace('\\', "/");
         let manifest_stmts = match fs::read_to_string(&manifest_path) {
             Ok(cargo_toml) => {
-                let stmts = decode_toml_statements(&cargo_toml);
+                let stmts = combine_multiline_toml_statements(&cargo_toml);
                 if !crate_inherits_workspace_lints(&stmts) {
                     violations.push(format!(
                         "{manifest_rel}: missing `[lints]` `workspace = true`"
@@ -1881,13 +1970,18 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
             entry.component = Some(v);
         } else if let Some(v) = parse_toml_string_field(&stmt, "release") {
             entry.release = Some(v);
-        } else if let Some(rest) = stmt.strip_prefix("acceptance_tests") {
-            if let Some(val) = rest.trim_start().strip_prefix('=') {
-                entry.acceptance_tests = Some(parse_toml_string_array(val));
-            }
-        } else if let Some(rest) = stmt.strip_prefix("evidence") {
-            if let Some(val) = rest.trim_start().strip_prefix('=') {
-                entry.evidence = Some(parse_toml_string_array(val));
+        } else if let Some((lhs, val)) = split_once_outside_quotes(&stmt, '=') {
+            let lhs_segs = split_toml_key_segments(lhs);
+            if lhs_segs.len() == 1 {
+                match lhs_segs[0].as_str() {
+                    "acceptance_tests" => {
+                        entry.acceptance_tests = Some(parse_toml_string_array(val));
+                    }
+                    "evidence" => {
+                        entry.evidence = Some(parse_toml_string_array(val));
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -2671,5 +2765,144 @@ disallowed_types = { level = "allow", note = "level='deny'" }
             crate_inherits_workspace_lints(&root_inline_lints),
             "root `lints = {{ workspace = true }}` must be accepted"
         );
+    }
+
+    #[test]
+    fn collect_crate_root_targets_supports_quoted_headers_inline_tables_and_bin_array() {
+        let tmp = TempDir::new().unwrap();
+        let c1 = tmp.path().join("crate_quoted");
+        fs::create_dir_all(c1.join("custom")).unwrap();
+        fs::write(c1.join("custom/lib_entry.rs"), "").unwrap();
+        fs::write(c1.join("custom/bin_entry.rs"), "").unwrap();
+        fs::write(c1.join("custom/build_entry.rs"), "").unwrap();
+        fs::write(
+            c1.join("Cargo.toml"),
+            r#"["package"]
+name = "c1"
+"build" = "custom/build_entry.rs"
+["lib"]
+"path" = "custom/lib_entry.rs"
+[["bin"]]
+name = "b1"
+"path" = "custom/bin_entry.rs"
+"#,
+        )
+        .unwrap();
+        let mut out1 = Vec::new();
+        collect_crate_root_targets(&c1, &mut out1).unwrap();
+        assert!(out1.contains(&c1.join("custom/lib_entry.rs")));
+        assert!(out1.contains(&c1.join("custom/bin_entry.rs")));
+        assert!(out1.contains(&c1.join("custom/build_entry.rs")));
+
+        let c2 = tmp.path().join("crate_inline");
+        fs::create_dir_all(c2.join("custom")).unwrap();
+        fs::write(c2.join("custom/inline_lib.rs"), "").unwrap();
+        fs::write(c2.join("custom/inline_build.rs"), "").unwrap();
+        fs::write(c2.join("custom/inline_bin_a.rs"), "").unwrap();
+        fs::write(c2.join("custom/inline_bin_b.rs"), "").unwrap();
+        fs::write(
+            c2.join("Cargo.toml"),
+            r#"package = { name = "c2", build = "custom/inline_build.rs" }
+lib = { path = "custom/inline_lib.rs" }
+bin = [
+  { name = "a", path = "custom/inline_bin_a.rs" },
+  { name = "b", path = "custom/inline_bin_b.rs" },
+]
+"#,
+        )
+        .unwrap();
+        let mut out2 = Vec::new();
+        collect_crate_root_targets(&c2, &mut out2).unwrap();
+        assert!(out2.contains(&c2.join("custom/inline_lib.rs")));
+        assert!(out2.contains(&c2.join("custom/inline_build.rs")));
+        assert!(out2.contains(&c2.join("custom/inline_bin_a.rs")));
+        assert!(out2.contains(&c2.join("custom/inline_bin_b.rs")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_tools_rs_files_and_crate_root_targets_reject_root_and_candidate_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let real_tools = tmp.path().join("real_tools");
+        fs::create_dir_all(&real_tools).unwrap();
+        let sym_tools = tmp.path().join("sym_tools");
+        symlink(&real_tools, &sym_tools).unwrap();
+
+        let mut out = Vec::new();
+        let err = collect_tools_rs_files(&sym_tools, &mut out)
+            .expect_err("collect_tools_rs_files must reject symlink root dir");
+        assert!(err.contains("symlink"), "unexpected err: {err}");
+
+        let outside = tmp.path().join("outside.rs");
+        fs::write(
+            &outside,
+            "// SPDX-License-Identifier: GPL-3.0-or-later
+",
+        )
+        .unwrap();
+
+        let crate_dir = tmp.path().join("crate_sym");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        symlink(&outside, crate_dir.join("src/lib.rs")).unwrap();
+        let mut targets = Vec::new();
+        let err_lib = collect_crate_root_targets(&crate_dir, &mut targets)
+            .expect_err("symlinked src/lib.rs must fail closed");
+        assert!(err_lib.contains("symlink"), "unexpected err: {err_lib}");
+
+        let crate_custom = tmp.path().join("crate_sym_custom");
+        fs::create_dir_all(&crate_custom).unwrap();
+        symlink(&outside, crate_custom.join("custom.rs")).unwrap();
+        fs::write(
+            crate_custom.join("Cargo.toml"),
+            r#"lib = { path = "custom.rs" }
+"#,
+        )
+        .unwrap();
+        let mut targets2 = Vec::new();
+        let err_custom = collect_crate_root_targets(&crate_custom, &mut targets2)
+            .expect_err("symlinked explicit lib.path must fail closed");
+        assert!(
+            err_custom.contains("symlink"),
+            "unexpected err: {err_custom}"
+        );
+    }
+
+    #[test]
+    fn clippy_toml_and_traceability_support_quoted_lhs_keys() {
+        let tmp = TempDir::new().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        fs::write(
+            tools_dir.join("clippy.toml"),
+            r#""disallowed-types" = ["std::collections::HashMap", "std::collections::HashSet"]
+"#,
+        )
+        .unwrap();
+        let mut v = Vec::new();
+        check_tools_clippy_toml(&tools_dir, &mut v);
+        assert!(v.is_empty(), "quoted disallowed-types must pass: {v:?}");
+
+        let mut toml = String::new();
+        for i in 0..47 {
+            toml.push_str(&format!(
+                r#"[[requirement]]
+"id" = "REQ-{i}"
+"component" = "uccd"
+"release" = "1.2.0"
+"acceptance_tests" = ["t{i}"]
+'evidence' = ["e{i}"]
+
+"#
+            ));
+        }
+        let report = check_requirements_traceability_content(&toml);
+        assert!(
+            report.passed,
+            "quoted acceptance_tests/evidence keys must pass, got: {:?}",
+            report.violations
+        );
+        assert_eq!(report.items_checked, 47);
     }
 }

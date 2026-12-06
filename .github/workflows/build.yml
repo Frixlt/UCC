@@ -16,13 +16,13 @@ concurrency:
 jobs:
   changes:
     name: Detect changed paths
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       pkgbuild_sha_only: ${{ steps.detect.outputs.pkgbuild_sha_only }}
     steps:
       - name: Checkout PR merge commit for diff inspection
-        if: github.event_name == 'pull_request'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 2
@@ -30,10 +30,6 @@ jobs:
       - name: Detect PKGBUILD _release_sha256-only PR
         id: detect
         run: |
-          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
-            echo "pkgbuild_sha_only=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           if git cat-file -e HEAD^1:scripts/check_pkgbuild_sha_only.py 2>/dev/null; then
             git show HEAD^1:scripts/check_pkgbuild_sha_only.py | python3 - \
               --event-name "$GITHUB_EVENT_NAME" \
@@ -157,6 +153,7 @@ jobs:
   security-audit:
     name: Security & dependency audit (cargo-audit & cargo-deny)
     needs: [changes]
+    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -191,6 +188,7 @@ jobs:
   uwcc-kernel-uapi:
     name: uwcc-rs UAPI ABI (C11/C++20), no_std tests & packaging
     needs: [changes]
+    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -273,6 +271,7 @@ jobs:
   rust-primary:
     name: rust fmt, clippy & tests (1.99.1)
     needs: [changes]
+    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -282,6 +281,8 @@ jobs:
       - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          # Full history is required for live evidence git-ancestry checks on verified requirements.
+          fetch-depth: 0
           persist-credentials: false
       - name: Install D-Bus runtime
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
@@ -346,6 +347,7 @@ jobs:
   rust-interop-fixtures:
     name: rust interop test fixtures (1.99.1)
     needs: [changes]
+    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -384,6 +386,7 @@ jobs:
   rust-msrv:
     name: rust MSRV tests (1.89.0)
     needs: [changes]
+    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -430,6 +433,7 @@ jobs:
   build:
     name: cmake (${{ matrix.build_type }})
     needs: [changes, rust-interop-fixtures]
+    if: ${{ !cancelled() && needs.changes.result != 'failure' && needs.rust-interop-fixtures.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:

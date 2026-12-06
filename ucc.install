@@ -4,6 +4,7 @@
 post_install() {
   ucc_restore_settings
   if [ -d /run/systemd/system ]; then
+    ucc_migrate_sleep_hook
     systemctl daemon-reload 2>/dev/null || true
     systemctl reload dbus.service 2>/dev/null || true
   fi

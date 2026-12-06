@@ -861,6 +861,14 @@ impl DurableTrustFloor {
         let json = serde_json::to_string_pretty(self).map_err(|e| RegistryError::IoError {
             reason: e.to_string(),
         })?;
+        if json.len() > MAX_TRUST_FLOOR_BYTES {
+            return Err(RegistryError::IoError {
+                reason: format!(
+                    "serialized trust floor ({} bytes) exceeds maximum allowed size of {MAX_TRUST_FLOOR_BYTES} bytes",
+                    json.len()
+                ),
+            });
+        }
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1756,10 +1764,19 @@ impl TrustedE6Registry {
             .ok_or_else(|| RegistryError::UnknownKeyId {
                 key_id: old_key_id.to_string(),
             })?;
-        if old_key.status != KeyStatus::Active {
-            return Err(RegistryError::KeyNotActive {
-                key_id: old_key_id.to_string(),
-            });
+        match old_key.status {
+            KeyStatus::Active => {}
+            KeyStatus::Revoked { revoked_at_epoch } => {
+                return Err(RegistryError::KeyRevoked {
+                    key_id: old_key_id.to_string(),
+                    revoked_at_epoch,
+                });
+            }
+            KeyStatus::RotatedOut { .. } => {
+                return Err(RegistryError::KeyNotActive {
+                    key_id: old_key_id.to_string(),
+                });
+            }
         }
         if let Some(exp) = old_key.expires_at_epoch {
             if self.registry_epoch > exp {
@@ -1878,10 +1895,19 @@ impl TrustedE6Registry {
             .ok_or_else(|| RegistryError::UnknownKeyId {
                 key_id: signer.key_id().to_string(),
             })?;
-        if key.status != KeyStatus::Active {
-            return Err(RegistryError::KeyNotActive {
-                key_id: signer.key_id().to_string(),
-            });
+        match key.status {
+            KeyStatus::Active => {}
+            KeyStatus::Revoked { revoked_at_epoch } => {
+                return Err(RegistryError::KeyRevoked {
+                    key_id: signer.key_id().to_string(),
+                    revoked_at_epoch,
+                });
+            }
+            KeyStatus::RotatedOut { .. } => {
+                return Err(RegistryError::KeyNotActive {
+                    key_id: signer.key_id().to_string(),
+                });
+            }
         }
         if !key.can_sign_bundles() {
             return Err(RegistryError::KeyScopeViolation {
@@ -1988,10 +2014,19 @@ impl TrustedE6Registry {
                 key_id: bundle.bundle_signer_key_id.clone(),
             }
         })?;
-        if trusted_signer.status != KeyStatus::Active {
-            return Err(RegistryError::KeyNotActive {
-                key_id: bundle.bundle_signer_key_id.clone(),
-            });
+        match trusted_signer.status {
+            KeyStatus::Active => {}
+            KeyStatus::Revoked { revoked_at_epoch } => {
+                return Err(RegistryError::KeyRevoked {
+                    key_id: bundle.bundle_signer_key_id.clone(),
+                    revoked_at_epoch,
+                });
+            }
+            KeyStatus::RotatedOut { .. } => {
+                return Err(RegistryError::KeyNotActive {
+                    key_id: bundle.bundle_signer_key_id.clone(),
+                });
+            }
         }
         if !trusted_signer.can_sign_bundles() {
             return Err(RegistryError::KeyScopeViolation {
@@ -2135,7 +2170,7 @@ impl TrustedE6Registry {
         applicability: &HardwareApplicability,
         min_level: EvidenceLevel,
     ) -> Result<Option<&SignedEvidenceRecord>, RegistryError> {
-        validate_identifier_field("capability_id", capability_id)?;
+        validate_capability_prefix("capability_id", capability_id)?;
         applicability.validate()?;
 
         let mut best: Option<&SignedEvidenceRecord> = None;
@@ -2438,7 +2473,7 @@ fn validate_key_transition(
 
 fn validate_record_fields(record: &SignedEvidenceRecord) -> Result<(), RegistryError> {
     validate_identifier_field("record_id", &record.record_id)?;
-    validate_identifier_field("capability_id", &record.capability_id)?;
+    validate_capability_prefix("capability_id", &record.capability_id)?;
     validate_identifier_field("signer_key_id", &record.signer_key_id)?;
     validate_text_field("summary", &record.summary)?;
     record.applicability.validate()?;
@@ -5274,6 +5309,424 @@ mod tests {
                 key_id: k_old.key_id().to_string(),
                 expires_at_epoch: 1,
                 target_epoch: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn durable_trust_floor_save_atomic_rejects_oversized_serialized_floor() {
+        let dir = TempDirGuard::new("ucc_e6_floor_save_oversized");
+        let floor_path = dir.path().join("trust_floor.json");
+
+        let mut floor = DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, 1).unwrap();
+        let filler = "a".repeat(6000);
+        for i in 0..200u32 {
+            floor
+                .retired_legacy_v2_key_ids
+                .insert(format!("legacy-v2-{i:04}-{filler}"));
+        }
+
+        assert!(matches!(
+            floor.save_atomic(&floor_path),
+            Err(RegistryError::IoError { reason }) if reason.contains("exceeds maximum allowed size")
+        ));
+        assert!(
+            !floor_path.exists(),
+            "oversized trust floor must not be written to disk"
+        );
+        assert!(
+            fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "oversized trust floor must fail before creating lock or temporary files"
+        );
+    }
+
+    #[test]
+    fn capability_id_rejects_leading_trailing_and_double_dots() {
+        let k_root =
+            MaintainerSigner::from_seed_refs("capid-root", &[0xbcu8; 32], &[0xccu8; 32]).unwrap();
+        let mut reg = TrustedE6Registry::new();
+        reg.register_public_key(
+            k_root.key_id(),
+            "release-maintainer",
+            k_root.ed25519_public_key_hex(),
+            k_root.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+
+        let valid_rec = k_root
+            .sign_record(
+                "rec-valid-cap",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                1,
+                "valid capability id",
+            )
+            .unwrap();
+
+        for invalid in [".core", "core.fan.", "core..fan", "."] {
+            assert!(
+                matches!(
+                    k_root.sign_record(
+                        "rec-bad-cap",
+                        invalid,
+                        EvidenceLevel::E6,
+                        sample_hw(),
+                        sample_sha256(),
+                        sample_commit(),
+                        1,
+                        "invalid capability id",
+                    ),
+                    Err(RegistryError::InvalidField { ref field, .. })
+                        if field == "capability_id"
+                ),
+                "sign_record must reject invalid capability_id `{invalid}`"
+            );
+
+            let mut tampered = valid_rec.clone();
+            tampered.capability_id = invalid.to_string();
+            assert!(
+                matches!(
+                    reg.verify_record(&tampered),
+                    Err(RegistryError::InvalidField { ref field, .. })
+                        if field == "capability_id"
+                ),
+                "verify_record must reject invalid capability_id `{invalid}`"
+            );
+
+            assert!(
+                matches!(
+                    reg.capability_coverage(invalid, &sample_hw(), EvidenceLevel::E6),
+                    Err(RegistryError::InvalidField { ref field, .. })
+                        if field == "capability_id"
+                ),
+                "capability_coverage must reject invalid capability_id `{invalid}`"
+            );
+        }
+    }
+
+    #[test]
+    fn upgrade_v2_to_v3_with_known_v2_rejects_corrupted_signatures_and_invalid_v3_attestor() {
+        let v2_anchor_sk = Ed25519SigningKey::from_bytes(&[0xd1u8; 32]);
+        let v2_anchor_pk_hex = encode_hex(&v2_anchor_sk.verifying_key().to_bytes());
+        let v3_signer =
+            MaintainerSigner::from_seed_refs("upg-neg-v3", &[0xd2u8; 32], &[0xe2u8; 32]).unwrap();
+
+        let mut known_v2_keys = BTreeMap::new();
+        known_v2_keys.insert(
+            "upg-neg-v2-root".to_string(),
+            LegacySigningKeyRecordV2 {
+                key_id: "upg-neg-v2-root".to_string(),
+                ed25519_public_key_hex: v2_anchor_pk_hex.clone(),
+                status: KeyStatus::Active,
+                created_at_epoch: 1,
+                revocation_reason: None,
+            },
+        );
+
+        let build_upgrade = |registry_epoch: u64,
+                             v3_status: KeyStatus,
+                             v3_expires_at: Option<u64>,
+                             v3_prefixes: Vec<String>| {
+            let mut keys = BTreeMap::new();
+            keys.insert(
+                "upg-neg-v2-root".to_string(),
+                VersionedKeyRecord::V2(LegacySigningKeyRecordV2 {
+                    key_id: "upg-neg-v2-root".to_string(),
+                    ed25519_public_key_hex: v2_anchor_pk_hex.clone(),
+                    status: KeyStatus::RotatedOut {
+                        rotated_at_epoch: 4,
+                    },
+                    created_at_epoch: 1,
+                    revocation_reason: None,
+                }),
+            );
+            keys.insert(
+                v3_signer.key_id().to_string(),
+                VersionedKeyRecord::V3(SigningKeyRecord {
+                    key_id: v3_signer.key_id().to_string(),
+                    ed25519_public_key_hex: v3_signer.ed25519_public_key_hex(),
+                    ml_dsa_87_public_key_hex: v3_signer.ml_dsa_87_public_key_hex(),
+                    key_fingerprint_sha256: v3_signer.key_fingerprint_sha256(),
+                    owner_role: "release-maintainer".to_string(),
+                    status: v3_status,
+                    created_at_epoch: 5,
+                    expires_at_epoch: v3_expires_at,
+                    allowed_capability_prefixes: v3_prefixes,
+                    revocation_reason: None,
+                }),
+            );
+            let mut upgrade = UpgradeBundleV2ToV3 {
+                target_schema_version: E6_REGISTRY_SCHEMA_VERSION,
+                registry_epoch,
+                signature_algorithm: SignatureAlgorithm::HybridEd25519MlDsa87,
+                keys,
+                v2_continuity_signer_key_id: "upg-neg-v2-root".to_string(),
+                v2_continuity_ed25519_signature_hex: String::new(),
+                v3_self_attestation_key_id: v3_signer.key_id().to_string(),
+                v3_self_attestation_signature: HybridSignature {
+                    ed25519_signature_hex: String::new(),
+                    ml_dsa_87_signature_hex: String::new(),
+                },
+            };
+            let payload = upgrade.canonical_signing_payload();
+            upgrade.v2_continuity_ed25519_signature_hex =
+                encode_hex(&v2_anchor_sk.sign(&payload).to_bytes());
+            upgrade.v3_self_attestation_signature =
+                v3_signer.sign_payload_hybrid(&payload).unwrap();
+            upgrade
+        };
+
+        // 1. Corrupted v2_continuity_ed25519_signature_hex.
+        let mut bad_v2_sig = build_upgrade(5, KeyStatus::Active, None, vec![]);
+        bad_v2_sig.v2_continuity_ed25519_signature_hex =
+            flip_first_hex_char(&bad_v2_sig.v2_continuity_ed25519_signature_hex);
+        assert_eq!(
+            bad_v2_sig
+                .verify_and_upgrade_with_known_v2(
+                    "upg-neg-v2-root",
+                    &v2_anchor_pk_hex,
+                    4,
+                    &known_v2_keys,
+                )
+                .unwrap_err(),
+            RegistryError::InvalidSignature {
+                target: "v2_to_v3_upgrade_continuity".to_string(),
+            }
+        );
+
+        // 2. Corrupted v3_self_attestation_signature.ed25519_signature_hex.
+        let mut bad_v3_ed_sig = build_upgrade(5, KeyStatus::Active, None, vec![]);
+        bad_v3_ed_sig
+            .v3_self_attestation_signature
+            .ed25519_signature_hex = flip_first_hex_char(
+            &bad_v3_ed_sig
+                .v3_self_attestation_signature
+                .ed25519_signature_hex,
+        );
+        assert_eq!(
+            bad_v3_ed_sig
+                .verify_and_upgrade_with_known_v2(
+                    "upg-neg-v2-root",
+                    &v2_anchor_pk_hex,
+                    4,
+                    &known_v2_keys,
+                )
+                .unwrap_err(),
+            RegistryError::InvalidSignature {
+                target: "v2_to_v3_upgrade_self_attestation".to_string(),
+            }
+        );
+
+        // 3. Scoped v3_self_attestation_key_id.
+        let scoped_v3 = build_upgrade(5, KeyStatus::Active, None, vec!["core.thermal".to_string()]);
+        assert_eq!(
+            scoped_v3
+                .verify_and_upgrade_with_known_v2(
+                    "upg-neg-v2-root",
+                    &v2_anchor_pk_hex,
+                    4,
+                    &known_v2_keys,
+                )
+                .unwrap_err(),
+            RegistryError::KeyScopeViolation {
+                key_id: v3_signer.key_id().to_string(),
+                capability_id: "<upgrade-v2-to-v3>".to_string(),
+            }
+        );
+
+        // 4. Expired v3_self_attestation_key_id (created=5, expires=5, bundle_epoch=6).
+        let expired_v3 = build_upgrade(6, KeyStatus::Active, Some(5), vec![]);
+        assert_eq!(
+            expired_v3
+                .verify_and_upgrade_with_known_v2(
+                    "upg-neg-v2-root",
+                    &v2_anchor_pk_hex,
+                    4,
+                    &known_v2_keys,
+                )
+                .unwrap_err(),
+            RegistryError::KeyExpired {
+                key_id: v3_signer.key_id().to_string(),
+                expires_at_epoch: 5,
+                target_epoch: 6,
+            }
+        );
+
+        // 5. Non-active (RotatedOut) v3_self_attestation_key_id.
+        let rotated_v3 = build_upgrade(
+            6,
+            KeyStatus::RotatedOut {
+                rotated_at_epoch: 5,
+            },
+            None,
+            vec![],
+        );
+        assert_eq!(
+            rotated_v3
+                .verify_and_upgrade_with_known_v2(
+                    "upg-neg-v2-root",
+                    &v2_anchor_pk_hex,
+                    4,
+                    &known_v2_keys,
+                )
+                .unwrap_err(),
+            RegistryError::KeyNotActive {
+                key_id: v3_signer.key_id().to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn verify_bundle_and_key_ops_reject_rotated_revoked_or_scoped_bundle_signer() {
+        let k_root =
+            MaintainerSigner::from_seed_refs("bsig-root", &[0xd3u8; 32], &[0xe3u8; 32]).unwrap();
+        let k_rot =
+            MaintainerSigner::from_seed_refs("bsig-rot", &[0xd4u8; 32], &[0xe4u8; 32]).unwrap();
+        let k_rot_new =
+            MaintainerSigner::from_seed_refs("bsig-rot-new", &[0xd5u8; 32], &[0xe5u8; 32]).unwrap();
+        let k_rev =
+            MaintainerSigner::from_seed_refs("bsig-rev", &[0xd6u8; 32], &[0xe6u8; 32]).unwrap();
+        let k_scoped =
+            MaintainerSigner::from_seed_refs("bsig-scoped", &[0xd7u8; 32], &[0xe7u8; 32]).unwrap();
+        let k_extra =
+            MaintainerSigner::from_seed_refs("bsig-extra", &[0xd8u8; 32], &[0xe8u8; 32]).unwrap();
+
+        let mut reg = TrustedE6Registry::new();
+        // Epoch 1: active unrestricted root.
+        reg.register_public_key(
+            k_root.key_id(),
+            "release-maintainer",
+            k_root.ed25519_public_key_hex(),
+            k_root.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        // Epoch 2 -> 3: register k_rot, then rotate to k_rot_new.
+        reg.register_public_key(
+            k_rot.key_id(),
+            "release-maintainer",
+            k_rot.ed25519_public_key_hex(),
+            k_rot.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        reg.rotate_key(
+            k_rot.key_id(),
+            k_rot_new.key_id(),
+            "release-maintainer",
+            k_rot_new.ed25519_public_key_hex(),
+            k_rot_new.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        // Epoch 4 -> 5: register k_rev, then revoke at epoch 5.
+        reg.register_public_key(
+            k_rev.key_id(),
+            "release-maintainer",
+            k_rev.ed25519_public_key_hex(),
+            k_rev.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        reg.revoke_key(k_rev.key_id(), "compromised bundle signer")
+            .unwrap();
+        // Epoch 6: register scoped key.
+        reg.register_public_key(
+            k_scoped.key_id(),
+            "thermal-maintainer",
+            k_scoped.ed25519_public_key_hex(),
+            k_scoped.ml_dsa_87_public_key_hex(),
+            None,
+            vec!["core.thermal".to_string()],
+        )
+        .unwrap();
+        assert_eq!(reg.registry_epoch(), 6);
+
+        // 1. verify_bundle rejects RotatedOut signer with KeyNotActive.
+        let bundle_rot = k_rot
+            .sign_bundle(7, reg.keys().clone(), BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            reg.verify_bundle(&bundle_rot),
+            Err(RegistryError::KeyNotActive {
+                key_id: k_rot.key_id().to_string(),
+            })
+        );
+
+        // 2. verify_bundle rejects Revoked signer with KeyRevoked.
+        let bundle_rev = k_rev
+            .sign_bundle(7, reg.keys().clone(), BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            reg.verify_bundle(&bundle_rev),
+            Err(RegistryError::KeyRevoked {
+                key_id: k_rev.key_id().to_string(),
+                revoked_at_epoch: 5,
+            })
+        );
+
+        // 3. verify_bundle rejects scoped signer with KeyScopeViolation.
+        let bundle_scoped = k_scoped
+            .sign_bundle(7, reg.keys().clone(), BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            reg.verify_bundle(&bundle_scoped),
+            Err(RegistryError::KeyScopeViolation {
+                key_id: k_scoped.key_id().to_string(),
+                capability_id: "<bundle>".to_string(),
+            })
+        );
+
+        // 4. export_signed_bundle and rotate_key distinguish KeyRevoked vs KeyNotActive.
+        assert_eq!(
+            reg.export_signed_bundle(&k_rot),
+            Err(RegistryError::KeyNotActive {
+                key_id: k_rot.key_id().to_string(),
+            })
+        );
+        assert_eq!(
+            reg.export_signed_bundle(&k_rev),
+            Err(RegistryError::KeyRevoked {
+                key_id: k_rev.key_id().to_string(),
+                revoked_at_epoch: 5,
+            })
+        );
+        assert_eq!(
+            reg.rotate_key(
+                k_rot.key_id(),
+                k_extra.key_id(),
+                "release-maintainer",
+                k_extra.ed25519_public_key_hex(),
+                k_extra.ml_dsa_87_public_key_hex(),
+                None,
+                vec![],
+            ),
+            Err(RegistryError::KeyNotActive {
+                key_id: k_rot.key_id().to_string(),
+            })
+        );
+        assert_eq!(
+            reg.rotate_key(
+                k_rev.key_id(),
+                k_extra.key_id(),
+                "release-maintainer",
+                k_extra.ed25519_public_key_hex(),
+                k_extra.ml_dsa_87_public_key_hex(),
+                None,
+                vec![],
+            ),
+            Err(RegistryError::KeyRevoked {
+                key_id: k_rev.key_id().to_string(),
+                revoked_at_epoch: 5,
             })
         );
     }
