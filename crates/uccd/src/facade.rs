@@ -644,8 +644,11 @@ impl UccdFacade {
         profile_id: &str,
         profile_name: Option<&str>,
     ) -> usize {
-        let target_id = profile_id.trim();
+        let target_id = Some(profile_id.trim()).filter(|s| !s.is_empty());
         let target_name = profile_name.map(str::trim).filter(|s| !s.is_empty());
+        if target_id.is_none() && target_name.is_none() {
+            return 0;
+        }
         let now_ns = self.clock.awake_now().as_nanos();
         let service_auth = AuthContext {
             principal: CallerPrincipal::unix_uid(0, None),
@@ -666,7 +669,7 @@ impl UccdFacade {
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .is_some_and(|raw| {
-                    raw.eq_ignore_ascii_case(target_id)
+                    target_id.is_some_and(|id| raw.eq_ignore_ascii_case(id))
                         || target_name.is_some_and(|n| raw.eq_ignore_ascii_case(n))
                 });
             if matches_profile
@@ -933,18 +936,21 @@ impl UccdFacade {
                         .filter(|s| !s.trim().is_empty())
                         .map(ToOwned::to_owned)
                 });
+            let expected_committed = (!profile_id.is_empty()).then_some(profile_id);
             let base_changed = st.desired.base_profile_id != profile_id;
             let active_changed =
                 active_lease_target.is_none() && st.desired.active_profile_id != profile_id;
             let pending_changed = active_lease_target.is_none()
                 && st.applied.mode_reapply_pending != mode_reapply_pending;
-            if !base_changed && !active_changed && !pending_changed {
+            let committed_changed = active_lease_target.is_none()
+                && st.applied.committed_profile_id.as_deref() != expected_committed;
+            if !base_changed && !active_changed && !pending_changed && !committed_changed {
                 return Err(());
             }
             st.desired.base_profile_id = profile_id.to_string();
             if active_lease_target.is_none() {
                 st.desired.active_profile_id = profile_id.to_string();
-                st.applied.committed_profile_id = Some(profile_id.to_string());
+                st.applied.committed_profile_id = expected_committed.map(str::to_owned);
                 st.applied.mode_reapply_pending = mode_reapply_pending;
                 if mode_reapply_pending {
                     if *st.transition_status != TransitionStatus::Unknown {

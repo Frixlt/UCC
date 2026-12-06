@@ -151,6 +151,7 @@ private:
   QString m_activeProfileSnapshotId;
   QString m_activeKeyboardProfileId;
   QString m_activeFanProfileId;
+  QString m_pendingUnknownProfileId;
   std::optional< bool > m_activeAutoControlWC;
   QString m_powerState;
   QString m_keyboardLayout;

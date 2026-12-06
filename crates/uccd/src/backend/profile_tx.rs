@@ -244,6 +244,34 @@ impl LiveUccdBackend {
         temp_profile_op: TempProfileOp,
         allow_during_resume: bool,
     ) -> ApplyOutcome {
+        self.apply_profile_txn_with_deleted_name(
+            profile,
+            emit_signal,
+            persist_state_updates,
+            target_state_key,
+            persist_profile_update,
+            expected_stored_profile,
+            delete_profile_id,
+            temp_profile_op,
+            allow_during_resume,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_profile_txn_with_deleted_name(
+        &self,
+        profile: &UccProfile,
+        emit_signal: bool,
+        persist_state_updates: Option<&[(String, String)]>,
+        target_state_key: Option<&str>,
+        persist_profile_update: Option<(&UccProfile, bool)>,
+        expected_stored_profile: Option<&UccProfile>,
+        delete_profile_id: Option<&str>,
+        temp_profile_op: TempProfileOp,
+        allow_during_resume: bool,
+        deleted_profile_name_out: Option<&mut Option<String>>,
+    ) -> ApplyOutcome {
         let lifecycle_ok = if allow_during_resume {
             self.facade.allows_resume_reconcile()
         } else {
@@ -327,6 +355,7 @@ impl LiveUccdBackend {
             &temp_profile_op,
             journal_tx_guard.as_mut(),
             &mut rollback_failed,
+            deleted_profile_name_out,
         );
         if let Some(ref mut guard) = journal_tx_guard {
             let final_state = match outcome {
@@ -428,6 +457,7 @@ impl LiveUccdBackend {
         temp_profile_op: &TempProfileOp,
         mut journal_tx_guard: Option<&mut DurableProfileJournalGuard<'_>>,
         rollback_failed: &mut bool,
+        mut deleted_profile_name_out: Option<&mut Option<String>>,
     ) -> ApplyOutcome {
         let profile = committed_profile;
 
@@ -1944,7 +1974,10 @@ impl LiveUccdBackend {
                             {
                                 return None;
                             }
-                            candidate.profiles.remove(del_id)?;
+                            let removed = candidate.profiles.remove(del_id)?;
+                            if let Some(slot) = deleted_profile_name_out.as_deref_mut() {
+                                *slot = Some(removed.name);
+                            }
                             let fallback_id = default_office_profile().id;
                             for target in candidate.state_map.values_mut() {
                                 if target == del_id {
@@ -2847,7 +2880,8 @@ impl LiveUccdBackend {
                     }
                 };
                 let expected_fallback = fallback_from_settings.then_some(&fallback_profile);
-                match self.apply_profile_txn(
+                let mut deleted_name: Option<String> = None;
+                match self.apply_profile_txn_with_deleted_name(
                     &fallback_profile,
                     true,
                     None,
@@ -2856,12 +2890,24 @@ impl LiveUccdBackend {
                     expected_fallback,
                     Some(profile_id),
                     TempProfileOp::Clear,
+                    false,
+                    Some(&mut deleted_name),
                 ) {
                     ApplyOutcome::Committed => {
-                        let revoked_leases = self.facade.revoke_temp_profile_leases_for_profile(
-                            profile_id,
-                            Some(prev_active.name.as_str()),
-                        );
+                        let mut revoked_leases =
+                            self.facade.revoke_temp_profile_leases_for_profile(
+                                profile_id,
+                                deleted_name.as_deref().or(Some(prev_active.name.as_str())),
+                            );
+                        if deleted_name
+                            .as_deref()
+                            .is_some_and(|n| !n.eq_ignore_ascii_case(&prev_active.name))
+                        {
+                            revoked_leases += self.facade.revoke_temp_profile_leases_for_profile(
+                                profile_id,
+                                Some(prev_active.name.as_str()),
+                            );
+                        }
                         'tdp_restore: {
                             if !prev_active.odm_power_limits.is_empty()
                                 && fallback_profile.odm_power_limits.is_empty()
