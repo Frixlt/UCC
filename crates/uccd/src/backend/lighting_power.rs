@@ -791,7 +791,6 @@ impl LiveUccdBackend {
                     self.set_lightbar_animating(lb.is_animating());
                 }
             }
-            self.restore_lid_lighting_inner(true);
             if self.keyboard_resume_pending.load(Ordering::SeqCst)
                 && !ucc_config::is_read_only_preview()
                 && !self.is_vendor_unsupported()
@@ -814,6 +813,7 @@ impl LiveUccdBackend {
                     self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                 }
             }
+            self.restore_lid_lighting_inner(true);
             return true;
         }
 

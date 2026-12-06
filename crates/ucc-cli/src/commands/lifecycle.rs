@@ -361,8 +361,11 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
                 );
             ops.insert(rec.entry.op_id.0, (rec.entry, had_hw_mutation));
         }
-        let mut has_unresolved = false;
-        for latest_ops in by_tx.values() {
+        let mut unresolved_resources: std::collections::BTreeMap<
+            u64,
+            std::collections::BTreeSet<String>,
+        > = std::collections::BTreeMap::new();
+        for (&tx_id, latest_ops) in &by_tx {
             let latest_entries: Vec<ucc_contracts::JournalEntry> = latest_ops
                 .values()
                 .map(|(e, mutated)| {
@@ -377,15 +380,40 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
                 .values()
                 .any(|(e, m)| *m && e.state == ucc_contracts::WriteState::Superseded);
             let outcome = ucc_contracts::compute_tx_outcome(&latest_entries);
-            if has_uncompensated_superseded {
-                has_unresolved = true;
+            if has_uncompensated_superseded
+                || matches!(
+                    outcome,
+                    ucc_contracts::TxOutcome::Unknown | ucc_contracts::TxOutcome::PartiallyApplied
+                )
+            {
+                let res_set: std::collections::BTreeSet<String> = latest_entries
+                    .iter()
+                    .filter(|e| {
+                        e.resource.0 != "__tx_persisted__"
+                            && !matches!(
+                                e.state,
+                                ucc_contracts::WriteState::ConfirmedNotApplied
+                                    | ucc_contracts::WriteState::Compensated
+                            )
+                    })
+                    .map(|e| e.resource.0.clone())
+                    .collect();
+                unresolved_resources.insert(tx_id, res_set);
             } else if matches!(outcome, ucc_contracts::TxOutcome::Committed) {
-                has_unresolved = false;
-            } else if !matches!(outcome, ucc_contracts::TxOutcome::RolledBack) {
-                has_unresolved = true;
+                let covered: std::collections::BTreeSet<&str> = latest_entries
+                    .iter()
+                    .filter(|e| {
+                        e.state == ucc_contracts::WriteState::ConfirmedApplied
+                            && e.resource.0 != "__tx_persisted__"
+                    })
+                    .map(|e| e.resource.0.as_str())
+                    .collect();
+                unresolved_resources.retain(|_, res_set| {
+                    !res_set.is_empty() && !res_set.iter().all(|r| covered.contains(r.as_str()))
+                });
             }
         }
-        if has_unresolved {
+        if !unresolved_resources.is_empty() {
             return JournalCheckOutcome::Torn(format!(
                 "'{}' contains an unresolved transaction",
                 path.display()

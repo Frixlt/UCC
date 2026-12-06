@@ -2794,7 +2794,6 @@ impl LiveUccdBackend {
         }
         if self.sleep_epoch.load(Ordering::SeqCst) == epoch {
             if !self.is_lid_closed() {
-                self.restore_lid_lighting();
                 if !ucc_config::is_read_only_preview()
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
@@ -2816,6 +2815,9 @@ impl LiveUccdBackend {
                             self.keyboard_resume_pending.store(true, Ordering::SeqCst);
                         }
                     }
+                }
+                if !self.is_lid_closed() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+                    self.restore_lid_lighting();
                 }
             } else if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
                 self.keyboard_resume_pending.store(true, Ordering::SeqCst);
@@ -2887,7 +2889,6 @@ impl LiveUccdBackend {
                         self.set_lightbar_animating(lb.is_animating());
                     }
                 }
-                self.restore_lid_lighting();
                 if self.keyboard_resume_pending.load(Ordering::SeqCst)
                     && !ucc_config::is_read_only_preview()
                     && !self.is_vendor_unsupported()
@@ -2908,6 +2909,9 @@ impl LiveUccdBackend {
                         let _ = kb.on_resume();
                         self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                     }
+                }
+                if !self.is_lid_closed() {
+                    self.restore_lid_lighting();
                 }
             }
             // After mark_running() re-claims Fenced ownership under sleep_op_lock, complete
