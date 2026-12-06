@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(target_os = "linux")]
 use std::fs;
 use std::path::Path;
 use std::process::Command;

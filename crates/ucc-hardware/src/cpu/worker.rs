@@ -89,6 +89,21 @@ impl CpuWorker {
         self.clear_core_freq_cache();
         let cpu = &profile.cpu;
 
+        let prev_online_cores: Vec<u32> = self
+            .cpu_ctrl
+            .cores
+            .iter()
+            .filter(|c| c.read_online().unwrap_or(false))
+            .map(|c| c.core_index)
+            .collect();
+        let rollback_online_cores = |ctrl: &CpuController| {
+            if !prev_online_cores.is_empty() {
+                let _ = ctrl.set_enabled_cores(&prev_online_cores, |core, val| {
+                    core.write_online(val).is_ok()
+                });
+            }
+        };
+
         // 1. Validate and configure online cores
         if let Some(ref enabled) = cpu.enabled_cores {
             self.cpu_ctrl
@@ -111,6 +126,7 @@ impl CpuWorker {
         // 2. Set intel_pstate flags before frequency bounds
         if let Err(e) = self.cpu_ctrl.write_intel_pstate_no_turbo(cpu.no_turbo) {
             if e.kind() != std::io::ErrorKind::NotFound {
+                rollback_online_cores(&self.cpu_ctrl);
                 return Err(format!("Failed to write intel_pstate/no_turbo: {e}"));
             }
         }
@@ -122,6 +138,7 @@ impl CpuWorker {
                 if let Some(prev) = prev_no_turbo {
                     let _ = self.cpu_ctrl.write_intel_pstate_no_turbo(prev);
                 }
+                rollback_online_cores(&self.cpu_ctrl);
                 return Err(format!(
                     "Failed to write intel_pstate/hwp_dynamic_boost: {e}"
                 ));
@@ -137,15 +154,26 @@ impl CpuWorker {
             }
         };
 
-        // 3. Reset frequency bounds on selected cores to avoid clamp conflicts
+        // 3. Snapshot and reset frequency bounds on selected cores to avoid clamp conflicts
+        let prev_min_freqs: Vec<(usize, u32)> = self
+            .cpu_ctrl
+            .cores
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.read_online().unwrap_or(false))
+            .filter_map(|(i, c)| c.read_scaling_min_freq().map(|v| (i, v)))
+            .collect();
+        let rollback_min_freqs = |ctrl: &CpuController| {
+            for &(idx, freq) in &prev_min_freqs {
+                let _ = ctrl.cores[idx].write_scaling_min_freq(freq);
+            }
+        };
         let mut freq_snapshots =
             std::collections::HashMap::with_capacity(self.cpu_ctrl.cores.len());
-        if cpu.min_freq_khz.is_some() {
+        if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
             let _ = self
                 .cpu_ctrl
                 .set_governor_scaling_min_frequency_cached(None, &mut freq_snapshots);
-        }
-        if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
             let _ = self
                 .cpu_ctrl
                 .set_governor_scaling_max_frequency_cached(None, &mut freq_snapshots);
@@ -161,7 +189,9 @@ impl CpuWorker {
         if let Some(gov) = desired_governor {
             if self.is_governor_available(gov) {
                 if let Err(e) = self.cpu_ctrl.set_governor(Some(gov)) {
+                    rollback_min_freqs(&self.cpu_ctrl);
                     rollback_pstate(&self.cpu_ctrl);
+                    rollback_online_cores(&self.cpu_ctrl);
                     return Err(format!("Failed to apply CPU governor '{gov}': {e}"));
                 }
             } else if self.warned_governors.insert(gov.to_string()) {
@@ -249,6 +279,7 @@ impl CpuWorker {
             cpu.min_freq_khz.map(|f| f as i64),
             &mut freq_snapshots,
         ) {
+            rollback_min_freqs(&self.cpu_ctrl);
             if let Some(ref g) = prev_gov {
                 let _ = self.cpu_ctrl.set_governor(Some(g));
             }
@@ -256,12 +287,14 @@ impl CpuWorker {
                 let _ = self.cpu_ctrl.set_energy_performance_preference(Some(epp));
             }
             rollback_pstate(&self.cpu_ctrl);
+            rollback_online_cores(&self.cpu_ctrl);
             return Err(format!("Failed to set scaling min frequency: {e}"));
         }
         if let Err(e) = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(
             cpu.max_freq_khz.map(|f| f as i64),
             &mut freq_snapshots,
         ) {
+            rollback_min_freqs(&self.cpu_ctrl);
             if let Some(ref g) = prev_gov {
                 let _ = self.cpu_ctrl.set_governor(Some(g));
             }
@@ -269,6 +302,7 @@ impl CpuWorker {
                 let _ = self.cpu_ctrl.set_energy_performance_preference(Some(epp));
             }
             rollback_pstate(&self.cpu_ctrl);
+            rollback_online_cores(&self.cpu_ctrl);
             return Err(format!("Failed to set scaling max frequency: {e}"));
         }
 

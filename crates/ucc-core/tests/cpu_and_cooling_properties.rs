@@ -487,10 +487,10 @@ fn prop_fan_curve_interpolation_rounding_and_clamping() {
                     .windows(2)
                     .find(|w| (w[0].temp..=w[1].temp).contains(&t))
                     .expect("segment covers t");
-                let frac = f64::from(t - seg[0].temp) / f64::from(seg[1].temp - seg[0].temp);
-                let expected = (f64::from(seg[0].speed)
-                    + frac * f64::from(seg[1].speed - seg[0].speed))
-                .round() as i32;
+                let dx = i64::from(seg[1].temp) - i64::from(seg[0].temp);
+                let dy = i64::from(seg[1].speed) - i64::from(seg[0].speed);
+                let num = i64::from(seg[0].speed) * dx + i64::from(t - seg[0].temp) * dy;
+                let expected = ((num * 2 + dx) / (2 * dx)) as i32;
                 assert_eq!(out, expected);
             }
         }
