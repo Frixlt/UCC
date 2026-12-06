@@ -260,9 +260,14 @@ impl TxJournal {
         self.replay_and_recover_locked()
     }
 
+    #[allow(clippy::type_complexity)]
     fn replay_and_recover_with_unresolved_locked(
         &self,
-    ) -> io::Result<(JournalReplayReport, BTreeMap<u64, BTreeSet<String>>)> {
+    ) -> io::Result<(
+        JournalReplayReport,
+        BTreeMap<u64, BTreeSet<String>>,
+        BTreeMap<u64, Vec<u64>>,
+    )> {
         let file = match File::open(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -273,6 +278,7 @@ impl TxJournal {
                         max_tx_id: 0,
                         truncated_torn_tail: false,
                     },
+                    BTreeMap::new(),
                     BTreeMap::new(),
                 ));
             }
@@ -411,48 +417,58 @@ impl TxJournal {
                 .or_insert((entry.state, is_mut, entry.resource.0.as_str()));
         }
         let mut unresolved_resources: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+        let mut covering_txs: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         let mut cur_tx: Option<u64> = None;
         let mut cur_has_uncompensated_superseded = false;
         let mut scratch: Vec<JournalEntry> = Vec::new();
-        let flush_tx =
-            |prev_tx: u64,
-             scratch: &[JournalEntry],
-             has_uncomp_superseded: bool,
-             unresolved_resources: &mut BTreeMap<u64, BTreeSet<String>>| {
-                let outcome = compute_tx_outcome(scratch);
-                if has_uncomp_superseded
-                    || matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied)
-                {
-                    let res_set: BTreeSet<String> = scratch
-                        .iter()
-                        .filter(|e| {
-                            e.resource.0 != "__tx_persisted__"
-                                && !matches!(
-                                    e.state,
-                                    WriteState::ConfirmedNotApplied | WriteState::Compensated
-                                )
-                        })
-                        .map(|e| e.resource.0.clone())
-                        .collect();
-                    unresolved_resources.insert(prev_tx, res_set);
-                } else if outcome == TxOutcome::Committed && !unresolved_resources.is_empty() {
-                    let covered: BTreeSet<&str> = scratch
-                        .iter()
-                        .filter(|e| {
-                            e.state == WriteState::ConfirmedApplied
-                                && e.resource.0 != "__tx_persisted__"
-                        })
-                        .map(|e| e.resource.0.as_str())
-                        .collect();
-                    unresolved_resources.retain(|_, res_set| {
-                        if res_set.is_empty() {
-                            return true;
+        let flush_tx = |prev_tx: u64,
+                        scratch: &[JournalEntry],
+                        has_uncomp_superseded: bool,
+                        unresolved_resources: &mut BTreeMap<u64, BTreeSet<String>>,
+                        covering_txs: &mut BTreeMap<u64, Vec<u64>>| {
+            let outcome = compute_tx_outcome(scratch);
+            if has_uncomp_superseded
+                || matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied)
+            {
+                let res_set: BTreeSet<String> = scratch
+                    .iter()
+                    .filter(|e| {
+                        e.resource.0 != "__tx_persisted__"
+                            && !matches!(
+                                e.state,
+                                WriteState::ConfirmedNotApplied | WriteState::Compensated
+                            )
+                    })
+                    .map(|e| e.resource.0.clone())
+                    .collect();
+                unresolved_resources.insert(prev_tx, res_set);
+            } else if outcome == TxOutcome::Committed && !unresolved_resources.is_empty() {
+                let covered: BTreeSet<&str> = scratch
+                    .iter()
+                    .filter(|e| {
+                        e.state == WriteState::ConfirmedApplied
+                            && e.resource.0 != "__tx_persisted__"
+                    })
+                    .map(|e| e.resource.0.as_str())
+                    .collect();
+                unresolved_resources.retain(|unres_tx, res_set| {
+                    if res_set.is_empty() {
+                        return true;
+                    }
+                    let before_len = res_set.len();
+                    res_set.retain(|r| !covered.contains(r.as_str()));
+                    if res_set.is_empty() {
+                        covering_txs.remove(unres_tx);
+                        false
+                    } else {
+                        if res_set.len() < before_len {
+                            covering_txs.entry(*unres_tx).or_default().push(prev_tx);
                         }
-                        res_set.retain(|r| !covered.contains(r.as_str()));
-                        !res_set.is_empty()
-                    });
-                }
-            };
+                        true
+                    }
+                });
+            }
+        };
         for ((tx_id, op_id), (state, had_hw_mutation, resource)) in latest {
             if cur_tx != Some(tx_id) {
                 if let Some(prev_tx) = cur_tx {
@@ -461,6 +477,7 @@ impl TxJournal {
                         &scratch,
                         cur_has_uncompensated_superseded,
                         &mut unresolved_resources,
+                        &mut covering_txs,
                     );
                     scratch.clear();
                     cur_has_uncompensated_superseded = false;
@@ -492,6 +509,7 @@ impl TxJournal {
                 &scratch,
                 cur_has_uncompensated_superseded,
                 &mut unresolved_resources,
+                &mut covering_txs,
             );
         }
         let unresolved_tx_ids: Vec<u64> = unresolved_resources.keys().copied().collect();
@@ -504,12 +522,13 @@ impl TxJournal {
                 truncated_torn_tail,
             },
             unresolved_resources,
+            covering_txs,
         ))
     }
 
     fn replay_and_recover_locked(&self) -> io::Result<JournalReplayReport> {
         self.replay_and_recover_with_unresolved_locked()
-            .map(|(report, _)| report)
+            .map(|(report, _, _)| report)
     }
 
     /// Atomically compacts the journal to retain only `retain_tx_ids` (temp 0600 + `sync_all` + `rename` + dir `fsync`).
@@ -517,13 +536,14 @@ impl TxJournal {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let report = self.replay_and_recover_locked()?;
         let retain: BTreeSet<u64> = retain_tx_ids.iter().copied().collect();
-        self.compact_locked(&report, &retain)
+        self.compact_locked(&report, &retain, None)
     }
 
     /// Atomically compacts `exclude_tx_id` (along with any earlier unresolved transactions
     /// whose resources were all cleanly `ConfirmedApplied` by `exclude_tx_id`) when `entries`
     /// contains dynamically skipped (`ConfirmedNotApplied`) steps, retaining all remaining
-    /// unresolved transactions under one journal lock acquisition.
+    /// unresolved transactions (and any intermediate `Committed` transactions providing
+    /// incremental resource coverage) under one journal lock acquisition.
     pub fn compact_skipped(&self, exclude_tx_id: u64, entries: &[JournalEntry]) -> io::Result<()> {
         if !entries
             .iter()
@@ -532,7 +552,8 @@ impl TxJournal {
             return Ok(());
         }
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (report, unresolved_by_tx) = self.replay_and_recover_with_unresolved_locked()?;
+        let (report, unresolved_by_tx, covering_txs) =
+            self.replay_and_recover_with_unresolved_locked()?;
         let applied_by_exclude: BTreeSet<&str> = entries
             .iter()
             .filter(|e| {
@@ -541,7 +562,7 @@ impl TxJournal {
             })
             .map(|e| e.resource.0.as_str())
             .collect();
-        let retain: BTreeSet<u64> = report
+        let retained_unresolved: Vec<u64> = report
             .unresolved_tx_ids
             .iter()
             .copied()
@@ -560,13 +581,34 @@ impl TxJournal {
                 true
             })
             .collect();
-        self.compact_locked(&report, &retain)
+        let mut retain: BTreeSet<u64> = BTreeSet::new();
+        let mut exclude_partially_covered = false;
+        for id in retained_unresolved {
+            retain.insert(id);
+            if let Some(cov) = covering_txs.get(&id) {
+                retain.extend(cov.iter().copied());
+            }
+            if id < exclude_tx_id
+                && !applied_by_exclude.is_empty()
+                && unresolved_by_tx
+                    .get(&id)
+                    .is_some_and(|s| s.iter().any(|k| applied_by_exclude.contains(k.as_str())))
+            {
+                exclude_partially_covered = true;
+            }
+        }
+        self.compact_locked(
+            &report,
+            &retain,
+            exclude_partially_covered.then_some(exclude_tx_id),
+        )
     }
 
     fn compact_locked(
         &self,
         report: &JournalReplayReport,
         retain: &BTreeSet<u64>,
+        retain_applied_only_tx: Option<u64>,
     ) -> io::Result<()> {
         if self.inject_enospc.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -601,7 +643,11 @@ impl TxJournal {
             let mut entry_buf = Vec::with_capacity(256);
             let mut line_buf = Vec::with_capacity(320);
             for (tx_id, entry) in &report.valid_entries {
-                if retain.contains(tx_id) {
+                let keep = retain.contains(tx_id)
+                    || (retain_applied_only_tx == Some(*tx_id)
+                        && entry.state == WriteState::ConfirmedApplied
+                        && entry.resource.0.as_str() != "__tx_persisted__");
+                if keep {
                     line_buf.clear();
                     encode_record_line(*tx_id, entry, &mut entry_buf, &mut line_buf)?;
                     writer.write_all(&line_buf)?;
