@@ -1244,6 +1244,12 @@ fn desktop_transition_activate_rolls_back_on_restart_failure_and_poll_timeout() 
             .any(|(p, a, _)| p == "systemctl" && a == &["--user", "disable", first_unit]),
         "failed restart must roll back with disable {first_unit}: {c1:?}"
     );
+    assert!(
+        !home
+            .join(".config/autostart/control-center.desktop")
+            .exists(),
+        "failed restart rollback must not leave ~/.config/autostart/control-center.desktop behind"
+    );
 
     let state_timeout = tmp.path().join("state-timeout");
     let r2 = RecordingRunner::default();
@@ -1280,6 +1286,12 @@ fn desktop_transition_activate_rolls_back_on_restart_failure_and_poll_timeout() 
             "poll timeout must disable {unit}: {c2:?}"
         );
     }
+    assert!(
+        !home
+            .join(".config/autostart/control-center.desktop")
+            .exists(),
+        "poll timeout rollback must not leave ~/.config/autostart/control-center.desktop behind"
+    );
 }
 
 #[test]
@@ -1487,5 +1499,37 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
     assert!(
         restore_err.contains("non-regular"),
         "expected non-regular file rejection from restore(), got: {restore_err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn release_compute_file_sha256_rejects_fifo_without_blocking() {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let fifo_path = tmp.path().join("tarball.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo should be available on unix");
+    assert!(status.success(), "mkfifo failed");
+
+    let (tx, rx) = mpsc::channel();
+    let fifo_clone = fifo_path.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(xtask::release::compute_file_sha256(&fifo_clone));
+    });
+
+    let err = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("compute_file_sha256 blocked on FIFO (O_NONBLOCK regression)")
+        .expect_err("FIFO tarball path must be rejected");
+    handle.join().unwrap();
+    assert!(
+        err.contains("not a regular file"),
+        "expected non-regular file rejection for FIFO tarball, got: {err}"
     );
 }

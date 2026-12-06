@@ -65,6 +65,7 @@ jobs:
           files = (
               list(pathlib.Path("docs/rust").rglob("*.json"))
               + list(pathlib.Path("specs").rglob("*.json"))
+              + list(pathlib.Path("evidence").rglob("*.json"))
               + [
                   pathlib.Path("ucc-gnome/metadata.json"),
                   pathlib.Path("ucc-gui/resources/keyboard-layout.json"),

@@ -19,6 +19,43 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn filter_hash_comment_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn filter_slash_comment_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_no_secrets_in_run_expressions(line: &str, line_no: usize) {
+    let mut rest = line;
+    while let Some(start) = rest.find("${{") {
+        let after_open = &rest[start + 3..];
+        let (expr, next) = match after_open.find("}}") {
+            Some(end) => (&after_open[..end], &after_open[end + 2..]),
+            None => (after_open, ""),
+        };
+        let compact: String = expr
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        assert!(
+            !compact.contains("secrets.")
+                && !compact.contains("secrets[")
+                && !compact.contains("tojson(secrets)"),
+            "release.yml:{line_no} must pass secrets via env:, not inside run: expression '${{{{ {expr} }}}}'"
+        );
+        rest = next;
+    }
+}
+
 fn parse_semver_triple(raw: &str) -> (u64, u64, u64) {
     let base = raw
         .split(|c| ['-', '+', '~'].contains(&c))
@@ -137,8 +174,10 @@ fn r16_maintenance_prepare_deployment_uses_ucc_rusted_and_install_runtime() {
     );
 
     let maint_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/maintenance.rs");
-    let source = fs::read_to_string(&maint_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", maint_path.display()));
+    let source = filter_slash_comment_lines(
+        &fs::read_to_string(&maint_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", maint_path.display())),
+    );
     assert!(
         source.contains("install-runtime") || source.contains("install_runtime"),
         "R16: maintenance.rs deployment staging must invoke install-runtime for Rust binaries"
@@ -211,9 +250,10 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
         !dist_block.contains("fetch-depth: 0"),
         "release.yml downstream jobs (dist/publish/arch-packages) should stay shallow"
     );
-    let win_check =
-        fs::read_to_string(workspace_root().join(".github/workflows/windows-check.yml"))
-            .expect("read windows-check.yml");
+    let win_check = filter_hash_comment_lines(
+        &fs::read_to_string(workspace_root().join(".github/workflows/windows-check.yml"))
+            .expect("read windows-check.yml"),
+    );
     assert!(
         !win_check.contains("gcc-mingw-w64"),
         "windows-check.yml should not install unused gcc-mingw-w64 for cargo check"
@@ -251,8 +291,10 @@ fn r23_build_verification_checks_all_workspace_members_including_session_agent()
     );
 
     let bv_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/build_verification.rs");
-    let bv_src = fs::read_to_string(&bv_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", bv_path.display()));
+    let bv_src = filter_slash_comment_lines(
+        &fs::read_to_string(&bv_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", bv_path.display())),
+    );
     assert!(
         bv_src.contains("verify_workspace_msrv_and_members"),
         "R23: build_verification.rs must invoke the shared verify_workspace_msrv_and_members helper"
@@ -309,8 +351,10 @@ fn r23_build_verification_checks_all_workspace_members_including_session_agent()
 #[test]
 fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
     let workflows_dir = workspace_root().join(".github/workflows");
-    let build_yml = fs::read_to_string(workflows_dir.join("build.yml"))
-        .expect("read .github/workflows/build.yml");
+    let build_yml = filter_hash_comment_lines(
+        &fs::read_to_string(workflows_dir.join("build.yml"))
+            .expect("read .github/workflows/build.yml"),
+    );
     assert!(
         build_yml.contains("RUSTUP_TOOLCHAIN: \"1.89.0\""),
         ".github/workflows/build.yml rust-msrv job must set RUSTUP_TOOLCHAIN to override rust-toolchain.toml"
@@ -336,6 +380,9 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         for (idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
             let without_dash = trimmed
                 .strip_prefix('-')
                 .map(str::trim_start)
@@ -343,7 +390,17 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
             let Some(rest) = without_dash.strip_prefix("uses:") else {
                 continue;
             };
-            let spec = rest.split_whitespace().next().unwrap_or("");
+            let rest_no_comment = xtask::strip_toml_comment(rest).trim();
+            let raw_spec = rest_no_comment.split_whitespace().next().unwrap_or("");
+            let spec = raw_spec
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    raw_spec
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
+                .unwrap_or(raw_spec);
             let Some((_, rev)) = spec.split_once('@') else {
                 panic!(
                     "{}:{} uses entry missing '@<sha>': {trimmed}",
@@ -523,13 +580,12 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
             if !trimmed.is_empty() && indent <= ri {
                 run_indent = None;
             } else {
-                assert!(
-                    !line.contains("${{ secrets."),
-                    "release.yml:{} must pass secrets via env:, not inside run: script",
-                    idx + 1
-                );
+                assert_no_secrets_in_run_expressions(line, idx + 1);
                 continue;
             }
+        }
+        if trimmed.starts_with('#') {
+            continue;
         }
         let without_dash = trimmed
             .strip_prefix('-')
@@ -538,11 +594,7 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         if without_dash.starts_with("run:") {
             let run_col = line.len() - without_dash.len();
             run_indent = Some(run_col);
-            assert!(
-                !line.contains("${{ secrets."),
-                "release.yml:{} must pass secrets via env:, not run:",
-                idx + 1
-            );
+            assert_no_secrets_in_run_expressions(line, idx + 1);
         }
     }
 }

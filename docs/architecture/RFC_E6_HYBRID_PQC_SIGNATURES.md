@@ -13,7 +13,7 @@
 ### 2.1. Идентификатор алгоритма и защита от downgrade
 
 - `E6_REGISTRY_SCHEMA_VERSION = 3`
-- Доменные разделители: `UCC-E6-RECORD-V3`, `UCC-E6-BUNDLE-V3`, `UCC-E6-UPGRADE-V2-TO-V3` и `UCC-RELEASE-EVIDENCE-V3`
+- Доменные разделители: `UCC-E6-RECORD-V3`, `UCC-E6-BUNDLE-V3`, `UCC-E6-UPGRADE-V2-TO-V3` и `UCC-RELEASE-EVIDENCE-V3` (используется `scripts/check_arch_docs.py` + `ucc-e6-verify`)
 - Поле `signature_algorithm` фиксируется значением `"hybrid-ed25519-ml-dsa-87"` и включается в начало length-prefixed канонического байтового payload **обеих** подписей (algorithm binding). Это исключает подмену алгоритма (algorithm substitution) и отбрасывание одной из подписей (stripping attack).
 
 ### 2.2. Формат публичного ключа и подписей
@@ -69,7 +69,7 @@
 1. **Обязательное требование `v1.2.0 GA` (не переносится на `v1.3`/`v2.0`):** стандарт **`schema_version = 3`** (`hybrid-ed25519-ml-dsa-87`, `ctx = b""`) утверждён и внедрён как обязательное требование `v1.2.0 GA` для `tools/ucc-e6-registry` и release-gate проверки в `scripts/check_arch_docs.py` (через CLI-верификатор `ucc-e6-verify`).
 2. **Выбранный стек зависимостей (изолирован в `tools/Cargo.lock`, корневой `Cargo.lock` не затронут):**
    - **`ml-dsa 0.1.2`** (RustCrypto, `Apache-2.0 OR MIT`, MSRV `1.87 <= 1.89`, 100% чистый Rust без нативных C/ASM/Go/NASM зависимостей — одинаково собирается на Linux, Windows MSVC/GNU и Nix offline) — реализация NIST FIPS 204 ML-DSA-87.
-   - **`ed25519-dalek 3.0.0`** + явно закреплённый **`curve25519-dalek >= 5.1.0`** (`BSD-3-Clause`, MSRV `1.85 <= 1.89`, закрывает `RUSTSEC-2026-0620` #62) + `zeroize 1.9` — строгая проверка RFC 8032 (`verify_strict`, отказ от слабых и неканонических точек).
+   - **`ed25519-dalek 3.0.0`** + явно закреплённый **`curve25519-dalek >= 5.1.0`** (`BSD-3-Clause`, MSRV `1.85 <= 1.89`, закрывает `RUSTSEC-2026-0620` #62) + `zeroize 1.9.2` — строгая проверка RFC 8032 (`verify_strict`, отказ от слабых и неканонических точек).
    - Использование `aws-lc-fips-sys` (`AND OpenSSL`) в `GPL-3.0-or-later` бинарниках по-прежнему запрещено политикой `deny.toml`.
 3. **Fail-closed anti-downgrade:**
    - Легаси-бандлы и записи `schema_version = 1` (HMAC) и `schema_version = 2` (Ed25519-only), а также попытки algorithm substitution (`"ed25519"`) или удаления одной из подписей отклоняются fail-closed.

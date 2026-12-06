@@ -7,6 +7,9 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +21,7 @@ const MAX_HTTP_HEAD_BYTES: usize = 8 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
 const MAX_PLAY_BURST_STEPS: usize = 64;
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Named simulation fixture presets selectable from the interactive GUI.
@@ -195,7 +199,12 @@ impl InteractiveGuiController {
                 Ok(())
             }
             GuiActionRequest::SelectFixture { fixture } => {
-                self.session = StandSession::new(fixture.seed(), fixture.label());
+                let max_frames = self.session.max_frames_per_branch();
+                let max_branches = self.session.max_branches();
+                let step_dt_ns = self.session.step_dt_ns();
+                self.session = StandSession::new(fixture.seed(), fixture.label())
+                    .with_limits(max_frames, max_branches)
+                    .with_step_dt_ns(step_dt_ns);
                 self.fixture = fixture;
                 self.custom_session = false;
                 self.playing = false;
@@ -236,20 +245,20 @@ pub const INTERACTIVE_GUI_HTML: &str = r#"<!DOCTYPE html>
     <option value="mode-a-thermal-stress">Mode A — Thermal Stress (seed 7)</option>
     <option value="mode-b-contention">Mode B — Multi-Actor Contention (seed 42)</option>
   </select>
-  <button onclick="const f=document.getElementById('fixture').value;if(f!=='custom')act({action:'select_fixture',fixture:f})">Load Fixture</button>
-  <button onclick="act({action:'play',steps:5})">Play (+5)</button>
-  <button onclick="act({action:'pause'})">Pause</button>
-  <button onclick="act({action:'step'})">Step</button>
-  <button onclick="act({action:'back'})">Back</button>
-  <button onclick="act({action:'replay'})">Replay (0)</button>
+  <button id="btnLoadFixture" type="button">Load Fixture</button>
+  <button id="btnPlay" type="button">Play (+5)</button>
+  <button id="btnPause" type="button">Pause</button>
+  <button id="btnStep" type="button">Step</button>
+  <button id="btnBack" type="button">Back</button>
+  <button id="btnReplay" type="button">Replay (0)</button>
   <input id="seekStep" type="number" min="0" value="0" style="width:4.5rem"/>
-  <button onclick="act({action:'seek',step:Number(document.getElementById('seekStep').value)||0})">Seek</button>
+  <button id="btnSeek" type="button">Seek</button>
   <input id="branchName" type="text" placeholder="branch name" maxlength="128" style="width:8.5rem"/>
-  <button onclick="act({action:'branch',name:document.getElementById('branchName').value})">Branch</button>
+  <button id="btnBranch" type="button">Branch</button>
   <select id="branchSelect" aria-label="Branch"></select>
-  <button onclick="act({action:'switch',name:document.getElementById('branchSelect').value})">Switch</button>
-  <button onclick="act({action:'fault_clear'})">Clear Faults</button>
-  <button onclick="act({action:'profile_reset'})">Reset Profiles</button>
+  <button id="btnSwitch" type="button">Switch</button>
+  <button id="btnFaultClear" type="button">Clear Faults</button>
+  <button id="btnProfileReset" type="button">Reset Profiles</button>
 </div>
 <div id="err"></div>
 <div class="grid" id="kpis"></div>
@@ -358,17 +367,72 @@ function render(state) {
   );
   document.getElementById('inspector').textContent = stripBidi(JSON.stringify(state.model, null, 2));
 }
+document.getElementById('btnLoadFixture').addEventListener('click', () => {
+  const f = document.getElementById('fixture').value;
+  if (f !== 'custom') act({action:'select_fixture',fixture:f});
+});
+document.getElementById('btnPlay').addEventListener('click', () => act({action:'play',steps:5}));
+document.getElementById('btnPause').addEventListener('click', () => act({action:'pause'}));
+document.getElementById('btnStep').addEventListener('click', () => act({action:'step'}));
+document.getElementById('btnBack').addEventListener('click', () => act({action:'back'}));
+document.getElementById('btnReplay').addEventListener('click', () => act({action:'replay'}));
+document.getElementById('btnSeek').addEventListener('click', () => act({action:'seek',step:Number(document.getElementById('seekStep').value)||0}));
+document.getElementById('btnBranch').addEventListener('click', () => act({action:'branch',name:document.getElementById('branchName').value}));
+document.getElementById('btnSwitch').addEventListener('click', () => act({action:'switch',name:document.getElementById('branchSelect').value}));
+document.getElementById('btnFaultClear').addEventListener('click', () => act({action:'fault_clear'}));
+document.getElementById('btnProfileReset').addEventListener('click', () => act({action:'profile_reset'}));
 refresh();
 </script>
 </body>
 </html>
 "#;
 
+struct ConnectionLimiter {
+    state: Arc<(Mutex<usize>, Condvar)>,
+    max_concurrent: usize,
+}
+
+struct ConnectionSlot {
+    state: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl ConnectionLimiter {
+    fn new(max_concurrent: usize) -> Self {
+        Self {
+            state: Arc::new((Mutex::new(0), Condvar::new())),
+            max_concurrent: max_concurrent.max(1),
+        }
+    }
+
+    fn acquire(&self) -> ConnectionSlot {
+        let (lock, cvar) = &*self.state;
+        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active >= self.max_concurrent {
+            active = cvar
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *active += 1;
+        ConnectionSlot {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
+
 /// Bound localhost HTTP server handle for `ucc-stand-ui --mode gui-serve`.
 pub struct InteractiveGuiServer {
     listener: TcpListener,
     bound_addr: SocketAddr,
-    controller: InteractiveGuiController,
+    controller: Arc<Mutex<InteractiveGuiController>>,
 }
 
 impl InteractiveGuiServer {
@@ -385,7 +449,7 @@ impl InteractiveGuiServer {
         Ok(Self {
             listener,
             bound_addr,
-            controller,
+            controller: Arc::new(Mutex::new(controller)),
         })
     }
 
@@ -396,13 +460,23 @@ impl InteractiveGuiServer {
     /// Serves a single HTTP request (useful for deterministic testing).
     pub fn serve_one(&mut self) -> io::Result<()> {
         let (stream, _) = self.listener.accept()?;
-        handle_http_connection(stream, self.bound_addr, &mut self.controller)
+        handle_http_connection(stream, self.bound_addr, &self.controller)
     }
 
-    /// Runs the interactive HTTP server loop, isolating per-connection I/O errors so a single
-    /// malformed or aborted client connection never crashes the server.
+    /// Runs the interactive HTTP server loop with bounded per-connection concurrency,
+    /// isolating per-connection I/O errors so a single stalled or malformed client never
+    /// blocks or crashes the server.
     pub fn serve_forever(&mut self) -> io::Result<()> {
+        self.serve_loop(None, SOCKET_IO_TIMEOUT)
+    }
+
+    fn serve_loop(&self, stop: Option<&AtomicBool>, timeout: Duration) -> io::Result<()> {
+        let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
         loop {
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Ok(());
+            }
+            let slot = limiter.acquire();
             let stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(err)
@@ -414,14 +488,32 @@ impl InteractiveGuiServer {
                             | io::ErrorKind::WouldBlock
                     ) =>
                 {
+                    drop(slot);
                     let _ = writeln!(io::stderr(), "GUI accept transient error (ignored): {err}");
                     continue;
                 }
                 Err(err) => return Err(err),
             };
-            if let Err(err) = handle_http_connection(stream, self.bound_addr, &mut self.controller)
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Ok(());
+            }
+            let controller = Arc::clone(&self.controller);
+            let bound_addr = self.bound_addr;
+            if let Err(err) = thread::Builder::new()
+                .name("ucc-gui-conn".to_owned())
+                .spawn(move || {
+                    let _slot = slot;
+                    if let Err(err) = handle_http_connection_with_timeout(
+                        stream,
+                        bound_addr,
+                        &controller,
+                        timeout,
+                    ) {
+                        let _ = writeln!(io::stderr(), "GUI connection error (ignored): {err}");
+                    }
+                })
             {
-                let _ = writeln!(io::stderr(), "GUI connection error (ignored): {err}");
+                let _ = writeln!(io::stderr(), "GUI worker spawn error (ignored): {err}");
             }
         }
     }
@@ -584,7 +676,7 @@ fn update_read_deadline(stream: &TcpStream, deadline: Instant) -> bool {
 fn handle_http_connection(
     stream: TcpStream,
     bound_addr: SocketAddr,
-    controller: &mut InteractiveGuiController,
+    controller: &Mutex<InteractiveGuiController>,
 ) -> io::Result<()> {
     handle_http_connection_with_timeout(stream, bound_addr, controller, SOCKET_IO_TIMEOUT)
 }
@@ -592,7 +684,7 @@ fn handle_http_connection(
 fn handle_http_connection_with_timeout(
     stream: TcpStream,
     bound_addr: SocketAddr,
-    controller: &mut InteractiveGuiController,
+    controller: &Mutex<InteractiveGuiController>,
     timeout: Duration,
 ) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
@@ -881,8 +973,13 @@ fn handle_http_connection_with_timeout(
             INTERACTIVE_GUI_HTML.as_bytes(),
         ),
         ("GET", "/api/state") => {
-            let body = serde_json::to_vec(&controller.snapshot())
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            let state = {
+                let guard = controller
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.snapshot()
+            };
+            let body = serde_json::to_vec(&state).map_err(|e| io::Error::other(e.to_string()))?;
             write_resp("200 OK", "application/json", &body)
         }
         ("POST", "/api/action") => {
@@ -925,20 +1022,28 @@ fn handle_http_connection_with_timeout(
                 );
             }
             match serde_json::from_slice::<GuiActionRequest>(&body) {
-                Ok(req) => match controller.apply(req) {
-                    Ok(state) => {
-                        let out = serde_json::to_vec(&state)
+                Ok(req) => {
+                    let apply_res = {
+                        let mut guard = controller
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.apply(req)
+                    };
+                    match apply_res {
+                        Ok(state) => {
+                            let out = serde_json::to_vec(&state)
+                                .map_err(|e| io::Error::other(e.to_string()))?;
+                            write_resp("200 OK", "application/json", &out)
+                        }
+                        Err(err) => {
+                            let out = serde_json::to_vec(&serde_json::json!({
+                                "error": err.to_string()
+                            }))
                             .map_err(|e| io::Error::other(e.to_string()))?;
-                        write_resp("200 OK", "application/json", &out)
+                            write_resp("400 Bad Request", "application/json", &out)
+                        }
                     }
-                    Err(err) => {
-                        let out = serde_json::to_vec(&serde_json::json!({
-                            "error": err.to_string()
-                        }))
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                        write_resp("400 Bad Request", "application/json", &out)
-                    }
-                },
+                }
                 Err(err) => {
                     let out = serde_json::to_vec(&serde_json::json!({
                         "error": format!("invalid action payload: {err}")
@@ -1042,11 +1147,11 @@ fn write_http_response_with_deadline(
     body: &[u8],
     deadline: Instant,
 ) -> io::Result<()> {
-    let mut head_buf = [0u8; 512];
+    let mut head_buf = [0u8; 1024];
     let mut cur = io::Cursor::new(&mut head_buf[..]);
     write!(
         cur,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self' 'unsafe-inline'; frame-ancestors 'none'\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'\r\n\r\n",
         body.len()
     )?;
     let head_len = cur.position() as usize;
@@ -1063,9 +1168,6 @@ fn write_http_response_with_deadline(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use std::thread;
 
     struct TestServerGuard {
         addr: SocketAddr,
@@ -1074,14 +1176,12 @@ mod tests {
     }
 
     impl TestServerGuard {
-        fn spawn(mut server: InteractiveGuiServer) -> Self {
+        fn spawn(server: InteractiveGuiServer) -> Self {
             let addr = server.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
             let handle = thread::spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) {
-                    let _ = server.serve_one();
-                }
+                let _ = server.serve_loop(Some(&stop_bg), SOCKET_IO_TIMEOUT);
             });
             Self {
                 addr,
@@ -1092,22 +1192,19 @@ mod tests {
 
         fn spawn_with_timeout(
             listener: TcpListener,
-            mut ctrl: InteractiveGuiController,
+            ctrl: InteractiveGuiController,
             timeout: Duration,
         ) -> Self {
             let addr = listener.local_addr().unwrap();
+            let server = InteractiveGuiServer {
+                listener,
+                bound_addr: addr,
+                controller: Arc::new(Mutex::new(ctrl)),
+            };
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
             let handle = thread::spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) {
-                    let Ok((stream, _)) = listener.accept() else {
-                        break;
-                    };
-                    if stop_bg.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let _ = handle_http_connection_with_timeout(stream, addr, &mut ctrl, timeout);
-                }
+                let _ = server.serve_loop(Some(&stop_bg), timeout);
             });
             Self {
                 addr,
@@ -1156,8 +1253,12 @@ mod tests {
         );
         assert!(h1.starts_with("HTTP/1.1 200 OK"));
         assert!(h1.contains("X-Frame-Options: DENY"));
+        assert!(h1.contains(
+            "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'"
+        ));
         assert!(b1.contains("UCC Simulation Stand — Interactive Console"));
         assert!(!b1.contains("innerHTML"));
+        assert!(!b1.contains("onclick="));
 
         // 2. Select Mode B fixture
         let payload = r#"{"action":"select_fixture","fixture":"mode-b-contention"}"#;
@@ -1346,8 +1447,6 @@ mod tests {
 
     #[test]
     fn write_http_response_enforces_cumulative_write_deadline() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1391,6 +1490,8 @@ mod tests {
     #[test]
     fn interactive_gui_html_strips_bidi_exposes_branch_switch_and_uses_max_step_index() {
         assert!(!INTERACTIVE_GUI_HTML.contains("innerHTML"));
+        assert!(!INTERACTIVE_GUI_HTML.contains("onclick="));
+        assert!(INTERACTIVE_GUI_HTML.contains("addEventListener('click'"));
         assert!(INTERACTIVE_GUI_HTML.contains("function stripBidi"));
         assert!(
             INTERACTIVE_GUI_HTML.contains("\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069")
@@ -1722,5 +1823,176 @@ mod tests {
             h_dup_ct.starts_with("HTTP/1.1 400 Bad Request"),
             "expected 400 for duplicate Content-Type, got: {h_dup_ct}"
         );
+    }
+
+    #[test]
+    fn gui_server_stalled_client_does_not_block_parallel_state_requests() {
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        // Hold an incomplete HTTP request open so the worker blocks on socket I/O.
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.write_all(b"GET /api/state HTTP/1.1\r\n").unwrap();
+        slow.flush().unwrap();
+
+        // A parallel GET /api/state on a separate connection must complete immediately without
+        // waiting for the stalled client's 5-second socket timeout.
+        let started = Instant::now();
+        let (head, body) = http_request(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        let elapsed = started.elapsed();
+
+        let _ = slow.shutdown(std::net::Shutdown::Both);
+        drop(slow);
+
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "got: {head}");
+        let state: InteractiveGuiState = serde_json::from_str(&body).unwrap();
+        assert_eq!(state.model.inspector.current_step, 0);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "parallel GET /api/state was blocked by stalled client: elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn controller_select_fixture_preserves_session_limits_and_step_dt_ns() {
+        let session = StandSession::new(999, "custom-limits")
+            .with_limits(3, 2)
+            .with_step_dt_ns(123_456_789);
+        assert_eq!(session.max_frames_per_branch(), 3);
+        assert_eq!(session.max_branches(), 2);
+        assert_eq!(session.step_dt_ns(), 123_456_789);
+
+        let mut ctrl = InteractiveGuiController::from_session(session);
+        let st = ctrl
+            .apply(GuiActionRequest::SelectFixture {
+                fixture: StandFixturePreset::ModeBContention,
+            })
+            .unwrap();
+        assert_eq!(st.fixture, StandFixturePreset::ModeBContention);
+        assert!(!st.custom_session);
+
+        // Step duration must remain 123_456_789 ns after SelectFixture.
+        let st_step = ctrl.apply(GuiActionRequest::Step).unwrap();
+        assert_eq!(st_step.model.inspector.awake_ns, 123_456_789);
+
+        // Frame limit (3) must remain enforced: 1 recorded + 1 step = 2 frames, +2 more would be 4 > 3.
+        assert!(matches!(
+            ctrl.apply(GuiActionRequest::Play { steps: 2 }),
+            Err(StandUiError::FrameLimitExceeded { max_frames: 3, .. })
+        ));
+
+        // Branch limit (2) must remain enforced: main + b1 = 2, creating b2 fails.
+        ctrl.apply(GuiActionRequest::Branch {
+            name: "b1".to_owned(),
+        })
+        .unwrap();
+        assert!(matches!(
+            ctrl.apply(GuiActionRequest::Branch {
+                name: "b2".to_owned(),
+            }),
+            Err(StandUiError::BranchLimitExceeded { max_branches: 2 })
+        ));
+    }
+
+    #[test]
+    fn gui_server_handles_charset_json_null_origin_missing_cl_and_options() {
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        // 1. POST /api/action with Content-Type: application/json; charset=utf-8 succeeds.
+        let payload = r#"{"action":"step"}"#;
+        let (h_ct, b_ct) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert!(h_ct.starts_with("HTTP/1.1 200 OK"), "got: {h_ct}");
+        let st: InteractiveGuiState = serde_json::from_str(&b_ct).unwrap();
+        assert_eq!(st.model.inspector.current_step, 1);
+
+        // 2. POST /api/action with Origin: null rejected with 403 Forbidden.
+        let (h_null, _) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert!(
+            h_null.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403 for Origin: null, got: {h_null}"
+        );
+
+        // 3. POST /api/action without Content-Length returns 400 Bad Request (empty JSON body).
+        let (h_no_cl, _) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\r\n"
+            ),
+        );
+        assert!(
+            h_no_cl.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 for missing Content-Length, got: {h_no_cl}"
+        );
+
+        // 4. OPTIONS /api/action returns 404 Not Found without Access-Control-Allow-Origin.
+        let (h_opt, _) = http_request(
+            addr,
+            &format!("OPTIONS /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(
+            h_opt.starts_with("HTTP/1.1 404 Not Found"),
+            "expected 404 for OPTIONS /api/action, got: {h_opt}"
+        );
+        assert!(
+            !h_opt
+                .to_ascii_lowercase()
+                .contains("access-control-allow-origin"),
+            "OPTIONS response must not emit Access-Control-Allow-Origin: {h_opt}"
+        );
+    }
+
+    #[test]
+    fn gui_server_supports_ipv6_loopback_e2e() {
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = match InteractiveGuiServer::bind("[::1]:0".parse().unwrap(), ctrl) {
+            Ok(server) => server,
+            Err(err) if err.kind() == io::ErrorKind::AddrNotAvailable => return,
+            Err(err) => panic!("unexpected IPv6 loopback bind error: {err}"),
+        };
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        let (h_get, b_get) = http_request(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n"),
+        );
+        assert!(h_get.starts_with("HTTP/1.1 200 OK"), "got: {h_get}");
+        let st_get: InteractiveGuiState = serde_json::from_str(&b_get).unwrap();
+        assert_eq!(st_get.model.inspector.current_step, 0);
+
+        let payload = r#"{"action":"step"}"#;
+        let (h_post, b_post) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: [::1]:{port}\r\nOrigin: http://[::1]:{port}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert!(h_post.starts_with("HTTP/1.1 200 OK"), "got: {h_post}");
+        let st_post: InteractiveGuiState = serde_json::from_str(&b_post).unwrap();
+        assert_eq!(st_post.model.inspector.current_step, 1);
     }
 }

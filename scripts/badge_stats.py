@@ -80,7 +80,7 @@ class SpdxStats:
     def formatted_percent(self) -> str:
         if self.total > 0 and self.covered == self.total:
             return "100%"
-        return f"{self.percent:.1f}%"
+        return f"{min(self.percent, 99.9):.1f}%"
 
 
 def strip_ansi(text: str) -> str:
@@ -419,16 +419,18 @@ def is_stale_publish(
     if prev_sha and prev_sha != norm_commit_sha and candidate_is_descendant:
         return False, f"candidate commit {norm_commit_sha[:12]} is a descendant of {prev_sha[:12]}"
 
+    if prev_sha and prev_sha == norm_commit_sha:
+        if run_number < prev_run:
+            return (
+                True,
+                f"run_number {run_number} is older than published {prev_run} for {norm_commit_sha[:12]}",
+            )
+        return False, f"candidate run {run_number} is current for {norm_commit_sha[:12]}"
+
     if commit_timestamp < prev_ts:
         return (
             True,
             f"commit timestamp {commit_timestamp} is older than published {prev_ts}",
-        )
-
-    if commit_timestamp == prev_ts and prev_sha == norm_commit_sha and run_number < prev_run:
-        return (
-            True,
-            f"run_number {run_number} is older than published {prev_run} for {norm_commit_sha[:12]}",
         )
 
     return False, "candidate run is current"

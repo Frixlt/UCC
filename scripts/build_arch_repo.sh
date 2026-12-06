@@ -87,7 +87,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -n "$VERSION" ]] && ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+([.-][0-9A-Za-z.]+)?$ ]]; then
+if [[ -n "$VERSION" ]] && ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+([.-][0-9A-Za-z.-]+)?$ ]]; then
   echo "ERROR: invalid --version '$VERSION'" >&2
   usage >&2
   exit 2
@@ -261,7 +261,7 @@ run_build_only() {
     exit 1
   fi
 
-  chown -R builder:builder "$WORK_DIR"
+  chown -R builder: "$WORK_DIR"
 
   echo "==> Building ucc-rusted ${VERSION} inside clean Arch builder environment"
   local makepkg_flags=(--noconfirm)
@@ -272,7 +272,7 @@ run_build_only() {
   printf -v q_ucc_dir '%q' "${WORK_DIR}/ucc-rusted"
   printf -v q_ucc_pkgdest '%q' "${WORK_DIR}/pkgs/ucc-rusted"
   su -s /bin/bash builder -c \
-    "cd ${q_ucc_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_ucc_pkgdest} makepkg ${makepkg_flags[*]}"
+    "cd ${q_ucc_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_ucc_pkgdest} PKGEXT='.pkg.tar.zst' makepkg ${makepkg_flags[*]}"
 
   if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
     local built_gui="${WORK_DIR}/ucc-rusted/src/build/bin/ucc-gui"
@@ -298,7 +298,7 @@ run_build_only() {
   printf -v q_dkms_dir '%q' "$dkms_dir"
   printf -v q_dkms_pkgdest '%q' "${WORK_DIR}/pkgs/uwcc-dkms"
   su -s /bin/bash builder -c \
-    "cd ${q_dkms_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_dkms_pkgdest} makepkg --noconfirm --nodeps"
+    "cd ${q_dkms_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_dkms_pkgdest} PKGEXT='.pkg.tar.zst' makepkg --noconfirm --nodeps"
 
   mkdir -p "$ARCH_OUT_DIR"
   rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig \

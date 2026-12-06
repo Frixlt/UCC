@@ -15,12 +15,33 @@ use std::process::ExitCode;
 use serde::Serialize;
 use ucc_e6_registry::{
     decode_hex_fixed_zeroizing, verify_hybrid_detached, HybridSignature, MaintainerSigner,
+    BUNDLE_SIGNING_DOMAIN, RECORD_SIGNING_DOMAIN, UPGRADE_SIGNING_DOMAIN,
 };
 use zeroize::Zeroizing;
 
 const SEED_LEN: usize = 32;
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SEED_FILE_BYTES: usize = 4096;
+
+const RESERVED_REGISTRY_DOMAINS: [&str; 3] = [
+    RECORD_SIGNING_DOMAIN,
+    BUNDLE_SIGNING_DOMAIN,
+    UPGRADE_SIGNING_DOMAIN,
+];
+
+fn reject_reserved_registry_domain(payload: &[u8]) -> Result<(), String> {
+    for domain in RESERVED_REGISTRY_DOMAINS {
+        let mut prefix = Vec::with_capacity(8 + domain.len());
+        prefix.extend_from_slice(&(domain.len() as u64).to_be_bytes());
+        prefix.extend_from_slice(domain.as_bytes());
+        if payload.starts_with(&prefix) {
+            return Err(format!(
+                "refusing to sign payload with reserved registry domain `{domain}`"
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
@@ -81,7 +102,7 @@ fn read_seed_secret(
     if let Some(path) = flags.get(file_flag) {
         let file = fs::File::open(path)
             .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?;
-        let mut buf = Zeroizing::new(Vec::new());
+        let mut buf = Zeroizing::new(Vec::with_capacity(MAX_SEED_FILE_BYTES + 1));
         file.take(MAX_SEED_FILE_BYTES as u64 + 1)
             .read_to_end(&mut buf)
             .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?;
@@ -148,6 +169,7 @@ fn run_with_io<R: Read, W: Write>(
             let ml_seed =
                 read_seed_secret(&flags, "--mldsa87-seed-file", "UCC_E6_MLDSA87_SEED_HEX")?;
             let payload = read_all(input)?;
+            reject_reserved_registry_domain(&payload)?;
             let signer = MaintainerSigner::from_seed_refs("cli-signer", &ed_seed, &ml_seed)
                 .map_err(|e| e.to_string())?;
             let sig = signer
@@ -574,6 +596,10 @@ mod tests {
         let small = read_all(&mut Cursor::new(b"ok")).expect("small payload must succeed");
         assert_eq!(small, b"ok");
 
+        let exact = read_all(&mut Cursor::new(vec![0x5au8; MAX_PAYLOAD_BYTES]))
+            .expect("payload at exact MAX_PAYLOAD_BYTES must succeed");
+        assert_eq!(exact.len(), MAX_PAYLOAD_BYTES);
+
         let oversized = vec![0u8; MAX_PAYLOAD_BYTES + 1];
         let err = read_all(&mut Cursor::new(oversized)).expect_err("oversized payload must fail");
         assert!(
@@ -636,5 +662,75 @@ mod tests {
             err_utf8.contains("not valid UTF-8") && err_utf8.contains("--ed25519-seed-file"),
             "unexpected non-UTF-8 seed error: {err_utf8}"
         );
+    }
+
+    #[test]
+    fn sign_hybrid_rejects_reserved_registry_domains_and_allows_release_evidence() {
+        let dir = TempDirGuard::new("ucc_e6_cli_domain_guard");
+        let ed_seed_path = dir.path().join("ed25519.seed");
+        let ml_seed_path = dir.path().join("mldsa87.seed");
+        fs::write(&ed_seed_path, "61".repeat(SEED_LEN)).unwrap();
+        fs::write(&ml_seed_path, "e1".repeat(SEED_LEN)).unwrap();
+
+        let sign_args = vec![
+            "ucc-e6-verify".to_string(),
+            "sign-hybrid".to_string(),
+            "--ed25519-seed-file".to_string(),
+            ed_seed_path.to_string_lossy().into_owned(),
+            "--mldsa87-seed-file".to_string(),
+            ml_seed_path.to_string_lossy().into_owned(),
+        ];
+
+        for domain in [
+            RECORD_SIGNING_DOMAIN,
+            BUNDLE_SIGNING_DOMAIN,
+            UPGRADE_SIGNING_DOMAIN,
+        ] {
+            let mut lp_payload = Vec::with_capacity(8 + domain.len() + 16);
+            lp_payload.extend_from_slice(&(domain.len() as u64).to_be_bytes());
+            lp_payload.extend_from_slice(domain.as_bytes());
+            lp_payload.extend_from_slice(b"forged-tail-data");
+
+            let err = run_with_io(&sign_args, &mut Cursor::new(lp_payload), &mut Vec::new())
+                .expect_err("reserved registry domain must be rejected by sign-hybrid");
+            assert!(
+                err.contains("reserved registry domain") && err.contains(domain),
+                "unexpected error for {domain}: {err}"
+            );
+        }
+
+        // Release-evidence domain used by scripts/check_arch_docs.py remains fully accepted.
+        let release_domain = "UCC-RELEASE-EVIDENCE-V3";
+        let mut release_payload = Vec::with_capacity(8 + release_domain.len() + 16);
+        release_payload.extend_from_slice(&(release_domain.len() as u64).to_be_bytes());
+        release_payload.extend_from_slice(release_domain.as_bytes());
+        release_payload.extend_from_slice(b"release-evidence-body");
+
+        let mut sign_out = Vec::new();
+        run_with_io(
+            &sign_args,
+            &mut Cursor::new(&release_payload),
+            &mut sign_out,
+        )
+        .expect("UCC-RELEASE-EVIDENCE-V3 payload must be accepted by sign-hybrid");
+        let signed: SignedOutput =
+            serde_json::from_slice(&sign_out).expect("valid JSON SignedOutput");
+        run_with_io(
+            &[
+                "ucc-e6-verify".to_string(),
+                "verify-hybrid".to_string(),
+                "--ed25519-pk".to_string(),
+                signed.ed25519_public_key_hex,
+                "--mldsa87-pk".to_string(),
+                signed.ml_dsa_87_public_key_hex,
+                "--ed25519-sig".to_string(),
+                signed.ed25519_signature_hex,
+                "--mldsa87-sig".to_string(),
+                signed.ml_dsa_87_signature_hex,
+            ],
+            &mut Cursor::new(&release_payload),
+            &mut Vec::new(),
+        )
+        .expect("verify-hybrid must accept UCC-RELEASE-EVIDENCE-V3 signature");
     }
 }

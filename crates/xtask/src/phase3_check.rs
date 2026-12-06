@@ -20,7 +20,8 @@ use serde::Serialize;
 
 use crate::arch_check::{
     self, collect_all_rs_files, decode_toml_statements, expand_workspace_member_pattern,
-    parse_toml_string_field, preprocess_rust_source,
+    parse_toml_string_field, preprocess_rust_source, split_once_outside_quotes,
+    split_toml_key_segments,
 };
 
 const MAX_DAEMON_CORE_NON_TEST_LOC: usize = 800;
@@ -63,7 +64,7 @@ fn collect_tools_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Stri
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| format!("symlink_metadata failed for {}: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
-            continue;
+            return Err(format!("symlink is forbidden: {}", path.display()));
         }
         if meta.is_dir() {
             if matches!(
@@ -984,54 +985,67 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
             return Vec::new();
         }
     };
-    let mut section = String::new();
+    let mut section_segs: Vec<String> = Vec::new();
     let mut has_deny = false;
     let mut members = Vec::new();
     for (_, stmt) in combine_multiline_toml_statements(&content) {
         if stmt.starts_with('[') && stmt.ends_with(']') {
-            section = stmt
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim()
-                .to_string();
+            if stmt.starts_with("[[") && stmt.ends_with("]]") {
+                section_segs = vec!["[[".to_string()];
+            } else {
+                section_segs = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+            }
             continue;
         }
-        if section == "workspace" {
-            if let Some(val) = stmt
-                .strip_prefix("members")
-                .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace() || c == '='))
-                .and_then(|r| r.trim_start().strip_prefix('='))
-            {
-                members = parse_toml_string_array(val);
+        let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') else {
+            continue;
+        };
+        let mut full_segs = section_segs.clone();
+        full_segs.extend(split_toml_key_segments(lhs));
+        let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
+        let rhs = rhs.trim();
+        match seg_refs.as_slice() {
+            ["workspace", "members"] => {
+                members = parse_toml_string_array(rhs);
             }
-        } else if section == "workspace.lints.clippy" {
-            if let Some(val) = parse_toml_string_field(&stmt, "disallowed_types") {
-                if matches!(val.as_str(), "deny" | "forbid") {
-                    has_deny = true;
+            ["workspace"] => {
+                if let Some(body) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    for entry in split_toml_top_level_commas(body) {
+                        if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
+                            let e_segs = split_toml_key_segments(ek);
+                            if e_segs.len() == 1 && e_segs[0] == "members" {
+                                members = parse_toml_string_array(ev);
+                            }
+                        }
+                    }
                 }
-            } else if let Some(inline_body) = stmt
-                .strip_prefix("disallowed_types")
-                .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace() || c == '='))
-                .and_then(|r| r.trim_start().strip_prefix('='))
-                .map(str::trim)
-                .and_then(|v| v.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
-            {
-                if split_toml_top_level_commas(inline_body)
-                    .into_iter()
-                    .any(|field| {
-                        parse_toml_string_field(field.trim(), "level")
-                            .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid"))
-                    })
+            }
+            ["workspace", "lints", "clippy", "disallowed_types"] => {
+                if parse_toml_string_literal(rhs)
+                    .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid"))
                 {
                     has_deny = true;
+                } else if let Some(inline_body) =
+                    rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+                {
+                    if split_toml_top_level_commas(inline_body)
+                        .into_iter()
+                        .any(|field| {
+                            parse_toml_string_field(field.trim(), "level")
+                                .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid"))
+                        })
+                    {
+                        has_deny = true;
+                    }
                 }
             }
-        } else if section == "workspace.lints.clippy.disallowed_types" {
-            if let Some(val) = parse_toml_string_field(&stmt, "level") {
-                if matches!(val.as_str(), "deny" | "forbid") {
-                    has_deny = true;
-                }
+            ["workspace", "lints", "clippy", "disallowed_types", "level"]
+                if parse_toml_string_literal(rhs)
+                    .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid")) =>
+            {
+                has_deny = true;
             }
+            _ => {}
         }
     }
     if !has_deny {
@@ -1264,23 +1278,108 @@ fn check_tools_clippy_toml(tools_dir: &Path, violations: &mut Vec<String>) {
     }
 }
 
-fn crate_inherits_workspace_lints(stmts: &[(usize, String)]) -> bool {
-    let mut section = String::new();
-    for (_, stmt) in stmts {
-        if stmt.starts_with('[') && stmt.ends_with(']') {
-            section = stmt
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim()
-                .to_string();
+fn check_no_shadowing_clippy_configs(
+    repo_root: &Path,
+    tools_dir: &Path,
+    dir: &Path,
+    violations: &mut Vec<String>,
+) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) => {
+            let rel = dir
+                .strip_prefix(repo_root)
+                .unwrap_or(dir)
+                .to_string_lossy()
+                .replace('\\', "/");
+            violations.push(format!(
+                "{rel}: failed reading directory for clippy config check: {err}"
+            ));
+            return;
+        }
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => paths.push(e.path()),
+            Err(err) => violations.push(format!(
+                "tools/: dir entry error during clippy config check: {err}"
+            )),
+        }
+    }
+    paths.sort();
+    let allowed_root_clippy = tools_dir.join("clippy.toml");
+    for path in paths {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) => {
+                violations.push(format!(
+                    "tools/: symlink_metadata failed for {}: {err}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let name = path.file_name().and_then(|n| n.to_str());
+        if matches!(name, Some("clippy.toml" | ".clippy.toml")) {
+            let rel = path
+                .strip_prefix(repo_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path != allowed_root_clippy {
+                violations.push(format!(
+                    "{rel}: shadowing clippy config is forbidden (only `tools/clippy.toml` is permitted)"
+                ));
+            } else if meta.file_type().is_symlink() {
+                violations.push(format!("{rel}: symlinked clippy config is forbidden"));
+            }
             continue;
         }
-        let compact: String = stmt.chars().filter(|c| !c.is_whitespace()).collect();
-        if section == "lints" && compact == "workspace=true" {
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if matches!(name, Some("target" | ".git")) {
+                continue;
+            }
+            check_no_shadowing_clippy_configs(repo_root, tools_dir, &path, violations);
+        }
+    }
+}
+
+fn crate_inherits_workspace_lints(stmts: &[(usize, String)]) -> bool {
+    let mut section_segs: Vec<String> = Vec::new();
+    for (_, stmt) in stmts {
+        if stmt.starts_with('[') && stmt.ends_with(']') {
+            if stmt.starts_with("[[") && stmt.ends_with("]]") {
+                section_segs = vec!["[[".to_string()];
+            } else {
+                section_segs = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+            }
+            continue;
+        }
+        let Some((lhs, rhs)) = split_once_outside_quotes(stmt, '=') else {
+            continue;
+        };
+        let mut full_segs = section_segs.clone();
+        full_segs.extend(split_toml_key_segments(lhs));
+        let seg_refs: Vec<&str> = full_segs.iter().map(String::as_str).collect();
+        let rhs = rhs.trim();
+        if seg_refs.as_slice() == ["lints", "workspace"] && rhs == "true" {
             return true;
         }
-        if section.is_empty() && compact == "lints.workspace=true" {
-            return true;
+        if seg_refs.as_slice() == ["lints"] {
+            if let Some(body) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                for entry in split_toml_top_level_commas(body) {
+                    if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
+                        let e_segs = split_toml_key_segments(ek);
+                        if e_segs.len() == 1 && e_segs[0] == "workspace" && ev.trim() == "true" {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
     }
     false
@@ -1400,7 +1499,10 @@ fn resolve_workspace_member_dirs(
         }
         let segments: Vec<&str> = rel_member.split('/').filter(|s| !s.is_empty()).collect();
         let mut matched = Vec::new();
-        expand_workspace_member_pattern(tools_dir, &segments, &mut matched);
+        if let Err(err) = expand_workspace_member_pattern(tools_dir, &segments, &mut matched) {
+            violations.push(format!("tools/Cargo.toml: {err}"));
+            continue;
+        }
         if matched.is_empty() {
             if rel_member.contains('*') || rel_member.contains('?') {
                 violations.push(format!(
@@ -1486,6 +1588,7 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
 
     let members = check_tools_workspace_cargo_toml(&tools_dir, &mut violations);
     check_tools_clippy_toml(&tools_dir, &mut violations);
+    check_no_shadowing_clippy_configs(repo_root, &tools_dir, &tools_dir, &mut violations);
 
     let crate_dirs = resolve_workspace_member_dirs(&tools_dir, &members, &mut violations);
     if crate_dirs.is_empty() {
@@ -1754,12 +1857,15 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
     };
 
     for (line_no, stmt) in stmts {
-        if stmt == "[[requirement]]" {
+        if let Some(inner) = stmt.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+            let segs = split_toml_key_segments(inner);
             flush_entry(&mut current);
-            current = Some(TraceabilityEntry {
-                line: line_no,
-                ..TraceabilityEntry::default()
-            });
+            if segs.len() == 1 && segs[0] == "requirement" {
+                current = Some(TraceabilityEntry {
+                    line: line_no,
+                    ..TraceabilityEntry::default()
+                });
+            }
             continue;
         }
         if stmt.starts_with('[') && stmt.ends_with(']') {
@@ -2432,6 +2538,138 @@ disallowed_types = { level = "allow", note = "level='deny'" }
         assert!(
             !v2.is_empty(),
             "note decoy must not satisfy disallowed_types level = deny"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn collect_tools_rs_files_fails_closed_on_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("outside.rs");
+        fs::write(&outside, "pub fn x() {}\n").unwrap();
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        symlink(&outside, tools_dir.join("sym.rs")).unwrap();
+
+        let mut out = Vec::new();
+        let err = collect_tools_rs_files(&tools_dir, &mut out).expect_err("must fail on symlink");
+        assert!(err.contains("symlink"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn check_tools_workspace_hygiene_rejects_shadowing_clippy_configs_outside_target() {
+        let tmp = TempDir::new().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        let crate_dir = tools_dir.join("demo-tool");
+        let target_dir = tools_dir.join("target");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"demo-tool\"]\n[workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tools_dir.join("clippy.toml"),
+            "disallowed-types = [\"std::collections::HashMap\", \"std::collections::HashSet\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo-tool\"\nversion = \"0.1.0\"\n[lints]\nworkspace = true\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("src/lib.rs"),
+            "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\n",
+        )
+        .unwrap();
+        // Shadowing clippy configs in tools/ and subdir must fail, while tools/target/clippy.toml is ignored.
+        fs::write(tools_dir.join(".clippy.toml"), "disallowed-types = []\n").unwrap();
+        fs::write(crate_dir.join("clippy.toml"), "disallowed-types = []\n").unwrap();
+        fs::write(target_dir.join("clippy.toml"), "disallowed-types = []\n").unwrap();
+
+        let report = check_tools_workspace_hygiene(tmp.path());
+        assert!(!report.passed);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("tools/.clippy.toml")),
+            "expected tools/.clippy.toml violation, got: {:?}",
+            report.violations
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("tools/demo-tool/clippy.toml")),
+            "expected tools/demo-tool/clippy.toml violation, got: {:?}",
+            report.violations
+        );
+        assert!(
+            !report
+                .violations
+                .iter()
+                .any(|v| v.contains("tools/target/clippy.toml")),
+            "tools/target/clippy.toml must be ignored, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn requirements_traceability_normalizes_spaced_and_quoted_array_headers() {
+        let mut toml = String::new();
+        for i in 0..47 {
+            let header = if i % 2 == 0 {
+                "[[ requirement ]]"
+            } else {
+                "[[\"requirement\"]]"
+            };
+            toml.push_str(&format!(
+                "{header}\nid = \"REQ-{i}\"\ncomponent = \"uccd\"\nrelease = \"1.2.0\"\nacceptance_tests = [\"t{i}\"]\nevidence = [\"e{i}\"]\n\n"
+            ));
+        }
+        let report = check_requirements_traceability_content(&toml);
+        assert!(
+            report.passed,
+            "expected spaced/quoted [[requirement]] headers to pass, got: {:?}",
+            report.violations
+        );
+        assert_eq!(report.items_checked, 47);
+    }
+
+    #[test]
+    fn tools_cargo_toml_and_lints_support_dotted_keys_and_inline_tables() {
+        let tmp = TempDir::new().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            "workspace.members = [\"a\", \"b\"]\nworkspace.lints.clippy.disallowed_types = \"deny\"\n",
+        )
+        .unwrap();
+        let mut violations = Vec::new();
+        let members = check_tools_workspace_cargo_toml(&tools_dir, &mut violations);
+        assert!(
+            violations.is_empty(),
+            "expected dotted workspace keys to pass, got: {violations:?}"
+        );
+        assert_eq!(members, vec!["a", "b"]);
+
+        let inline_lints =
+            decode_toml_statements("[package]\nname = \"a\"\nlints = { workspace = true }\n");
+        assert!(
+            !crate_inherits_workspace_lints(&inline_lints),
+            "lints inside [package] must not count as root lints"
+        );
+        let root_inline_lints =
+            decode_toml_statements("lints = { workspace = true }\n[package]\nname = \"a\"\n");
+        assert!(
+            crate_inherits_workspace_lints(&root_inline_lints),
+            "root `lints = {{ workspace = true }}` must be accepted"
         );
     }
 }

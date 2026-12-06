@@ -478,6 +478,112 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
             self.assertEqual(stdout2.getvalue(), "pkgbuild_sha_only=false\n")
             self.assertEqual(out_file2.read_text(encoding="utf-8"), "pkgbuild_sha_only=false\n")
 
+    def test_polluted_git_env_vars_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.com")
+
+            pkgbuild = repo / "PKGBUILD"
+            pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_A}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "commit", "-m", "init")
+
+            self._git(repo, "checkout", "-b", "pr-sha")
+            pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_B}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "commit", "-m", "update sha")
+
+            self._git(repo, "checkout", "main")
+            self._git(repo, "merge", "--no-ff", "pr-sha", "-m", "merge pr-sha")
+
+            polluted_env = {
+                "GIT_DIR": str(repo / "nonexistent.git"),
+                "GIT_WORK_TREE": str(repo / "nonexistent-worktree"),
+                "GIT_CONFIG_PARAMETERS": "'core.bare=true' 'diff.noprefix=true'",
+            }
+            with mock.patch.dict(os.environ, polluted_env):
+                self.assertTrue(detect_pkgbuild_sha_only("pull_request", repo))
+
+    def test_mode_change_commit_returns_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.com")
+
+            pkgbuild = repo / "PKGBUILD"
+            pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_A}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "commit", "-m", "init")
+
+            self._git(repo, "checkout", "-b", "pr-chmod")
+            pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_B}'\n",
+                encoding="utf-8",
+            )
+            pkgbuild.chmod(0o755)
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "update-index", "--chmod=+x", "PKGBUILD")
+            self._git(repo, "commit", "-m", "update sha and chmod +x")
+
+            self._git(repo, "checkout", "main")
+            self._git(repo, "merge", "--no-ff", "pr-chmod", "-m", "merge pr-chmod")
+            raw = self._git(repo, "diff", "--raw", "HEAD^1", "HEAD", "--", "PKGBUILD")
+            self.assertIn(":100644 100755 ", raw)
+            self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
+
+    def test_symlink_commit_returns_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.com")
+
+            pkgbuild = repo / "PKGBUILD"
+            pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_A}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "commit", "-m", "init")
+
+            # Regular file replaced with symlink (100644 -> 120000)
+            self._git(repo, "checkout", "-b", "pr-symlink-replace")
+            pkgbuild.unlink()
+            pkgbuild.symlink_to(f"_release_sha256='{SHA_B}'")
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "commit", "-m", "replace PKGBUILD with symlink")
+
+            self._git(repo, "checkout", "main")
+            self._git(repo, "merge", "--no-ff", "pr-symlink-replace", "-m", "merge pr-symlink-replace")
+            raw_replace = self._git(repo, "diff", "--raw", "HEAD^1", "HEAD", "--", "PKGBUILD")
+            self.assertIn(":100644 120000 ", raw_replace)
+            self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
+
+            # Symlink target modified (120000 -> 120000)
+            self._git(repo, "checkout", "-b", "pr-symlink-modify")
+            pkgbuild.unlink()
+            pkgbuild.symlink_to(f"_release_sha256='{SHA_A}'")
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "commit", "-m", "modify PKGBUILD symlink target")
+
+            self._git(repo, "checkout", "main")
+            self._git(repo, "merge", "--no-ff", "pr-symlink-modify", "-m", "merge pr-symlink-modify")
+            raw_modify = self._git(repo, "diff", "--raw", "HEAD^1", "HEAD", "--", "PKGBUILD")
+            self.assertIn(":120000 120000 ", raw_modify)
+            self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
+
 
 if __name__ == "__main__":
     unittest.main()

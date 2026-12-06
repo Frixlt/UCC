@@ -24,6 +24,7 @@ _OLD_SHA_RE = re.compile(r"^-_release_sha256='([0-9a-f]{64}|SKIP)'$")
 _NEW_SHA_RE = re.compile(r"^\+_release_sha256='[0-9a-f]{64}'$")
 _IN_PLACE_HUNK_RE = re.compile(r"^@@ -([1-9][0-9]*) \+\1 @@(?: .*)?$")
 _FORBIDDEN_LINE_SEPS = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+_GIT_TIMEOUT_SEC = 30
 
 
 def _split_lf_strict(text: str) -> list[str] | None:
@@ -154,11 +155,21 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
 
 
 def _run_git(repo_root: pathlib.Path, args: list[str]) -> str:
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+        }
+    )
     proc = subprocess.run(
         ["git", "-c", "core.quotePath=true", "-C", str(repo_root), *args],
         check=True,
         capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=_GIT_TIMEOUT_SEC,
         env=env,
     )
     return proc.stdout.decode("utf-8", errors="strict")
@@ -205,7 +216,7 @@ def detect_pkgbuild_sha_only(
             repo_root,
             [*diff_base, "--unified=0", base_oid, head_oid, "--", *allowed_args],
         )
-    except (subprocess.CalledProcessError, OSError, UnicodeDecodeError):
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
         return False
 
     return is_pkgbuild_sha_only_diff(name_status, raw_diff, unified_diff)

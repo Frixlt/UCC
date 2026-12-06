@@ -230,7 +230,7 @@ jobs:
   publish:
     name: Publish GitHub Release assets & sync PKGBUILD
     needs: [dist]
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -315,7 +315,7 @@ jobs:
             exit 1
           fi
 
-          MAIN_DISTVER="$(sed -n 's/^_distver=//p' PKGBUILD | head -n 1)"
+          MAIN_DISTVER="$(sed -nE "s/^[[:space:]]*_distver=['\"]?([^'\"[:space:]#]+)['\"]?[[:space:]]*(#.*)?$/\1/p" PKGBUILD | head -n 1)"
           if [ "$MAIN_DISTVER" != "$VERSION" ]; then
             echo "Skipping main PKGBUILD sync: main _distver=${MAIN_DISTVER} != release ${VERSION}"
             exit 0

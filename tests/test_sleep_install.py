@@ -14,7 +14,7 @@ def _require_tools(test_case: unittest.TestCase, *tools: str, reason: str) -> No
     missing = [tool for tool in tools if not shutil.which(tool)]
     if missing:
         message = f'{reason} (missing: {", ".join(missing)})'
-        if os.environ.get('CI'):
+        if os.environ.get('CI', '').strip().lower() not in {'', '0', 'false', 'no'}:
             test_case.fail(message)
         test_case.skipTest(message)
 
@@ -40,7 +40,17 @@ class SleepInstallTest(unittest.TestCase):
         lines = [
             'set -e',
             'source "$1"',
-            'systemctl() { command systemctl --root "$UCC_SLEEP_TEST_ROOT" "$@"; }',
+            'systemctl() { '
+            'local arg has_root=0; '
+            'for arg in "$@"; do '
+            'if [[ "$arg" == "--root=$UCC_SLEEP_TEST_ROOT" ]]; then has_root=1; break; fi; '
+            'done; '
+            'if [[ "$has_root" -ne 1 ]]; then '
+            'printf "systemctl invoked without --root=%s: %s\\n" "$UCC_SLEEP_TEST_ROOT" "$*" >&2; '
+            'return 1; '
+            'fi; '
+            'command systemctl "$@"; '
+            '}',
         ]
         if check_enabled:
             lines.append(

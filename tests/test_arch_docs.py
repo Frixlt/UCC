@@ -45,6 +45,32 @@ def _make_valid_png(width: int = 1, height: int = 1, *, compress_level: int = 9)
     )
 
 
+def _jpeg_sof0(height: int = 1, width: int = 1) -> bytes:
+    """Build a valid JPEG SOF0 marker segment (seg_len=8, precision=8, non-zero dims, Nf=1)."""
+    return b"\xff\xc0" + struct.pack(">HBHHB", 8, 8, height, width, 1)
+
+
+def _jp2_codestream(extra: bytes = b"", *, xsiz: int = 16, ysiz: int = 16, l_siz: int = 41) -> bytes:
+    """Build a minimal JPEG 2000 codestream with SOC + SIZ (L_siz >= 41) + optional payload + EOC."""
+    siz_body = struct.pack(
+        ">HHIIIIIIIIH",
+        l_siz,
+        0,      # Rsiz
+        xsiz,   # Xsiz
+        ysiz,   # Ysiz
+        0,      # XOsiz
+        0,      # YOsiz
+        xsiz,   # XTsiz
+        ysiz,   # YTsiz
+        0,      # XTOsiz
+        0,      # YTOsiz
+        1,      # Csiz
+    ) + b"\x07\x01\x01"
+    if len(siz_body) < l_siz:
+        siz_body += b"\x00" * (l_siz - len(siz_body))
+    return b"\xff\x4f\xff\x51" + siz_body + extra + b"\xff\xd9"
+
+
 def _copy_minimal_repo_fixture(dst_root: Path) -> None:
     """Copy the files needed by check_repo_consistency into a temporary repo root."""
     rel_files = (
@@ -106,12 +132,40 @@ class ArchDocsConsistencyTests(unittest.TestCase):
         self.assertEqual(errors, [], f"Unexpected K-1 design errors: {errors}")
 
     def test_live_repo_release_gate_is_blocked_until_evidence_verified(self) -> None:
+        anchors_path = REPO_ROOT / check_arch_docs.TRUST_ANCHORS_REL
+        self.assertTrue(anchors_path.is_file(), f"Missing live trust anchors: {anchors_path}")
+        anchors, anchor_errs = check_arch_docs._load_trust_anchors(anchors_path)
+        self.assertEqual(anchor_errs, [], f"Live trust_anchors.json validation errors: {anchor_errs}")
+        self.assertTrue(anchors, "Live trust_anchors.json must define at least one signer.")
+
         with self._cached_live_leak_guard():
             errors = check_arch_docs.check_repo_consistency(
                 REPO_ROOT, mode="release-gate", target_release="1.2.0"
             )
         self.assertTrue(errors, "Live repo must be BLOCKED on release-gate before evidence is verified.")
         self.assertTrue(any("BLOCKED [1.2.0]" in e for e in errors), errors[:5])
+
+        verified_reqs = [
+            req
+            for req in self._LIVE_TOML.get("requirement", [])
+            if req.get("evidence_status") == "verified"
+        ]
+        if verified_reqs:
+            errors_by_release: dict[str, list[str]] = {"1.2.0": errors}
+            for req in verified_reqs:
+                rel = req["release"]
+                if rel not in errors_by_release:
+                    with self._cached_live_leak_guard():
+                        errors_by_release[rel] = check_arch_docs.check_repo_consistency(
+                            REPO_ROOT, mode="release-gate", target_release=rel
+                        )
+                req_id = req["id"]
+                req_errs = [e for e in errors_by_release[rel] if f"`{req_id}`" in e]
+                self.assertEqual(
+                    req_errs,
+                    [],
+                    f"Live verified requirement `{req_id}` must have zero release-gate errors: {req_errs}",
+                )
 
     def test_cli_design_mode_rejects_target_release(self) -> None:
         stderr = io.StringIO()
@@ -618,14 +672,14 @@ BLOCKED
 
             # Existing commit on an unrelated orphan branch (not an ancestor of HEAD) must also FAIL
             orig_branch = subprocess.check_output(
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=tmp_root, text=True
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=tmp_root, env=clean_git_env, text=True
             ).strip()
-            subprocess.run(["git", "checkout", "-q", "--orphan", "side-orphan"], cwd=tmp_root, check=True)
+            subprocess.run(["git", "checkout", "-q", "--orphan", "side-orphan"], cwd=tmp_root, env=clean_git_env, check=True)
             (tmp_root / "orphan.txt").write_text("orphan commit\n", encoding="utf-8")
-            subprocess.run(["git", "add", "orphan.txt"], cwd=tmp_root, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "orphan"], cwd=tmp_root, check=True)
-            orphan_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_root, text=True).strip()
-            subprocess.run(["git", "checkout", "-q", orig_branch], cwd=tmp_root, check=True)
+            subprocess.run(["git", "add", "orphan.txt"], cwd=tmp_root, env=clean_git_env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "orphan"], cwd=tmp_root, env=clean_git_env, check=True)
+            orphan_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_root, env=clean_git_env, text=True).strip()
+            subprocess.run(["git", "checkout", "-q", orig_branch], cwd=tmp_root, env=clean_git_env, check=True)
             orphan_rev_rec = make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, override_rev=orphan_sha)
             ev_first.write_text(json.dumps(orphan_rev_rec), encoding="utf-8")
             errs_orphan_git = check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root, pqc_verifier_bin=verifier_bin)
@@ -1029,7 +1083,7 @@ BLOCKED
         valid_jpeg = (
             b"\xff\xd8"
             + b"\xff\xe0" + struct.pack(">H", 4) + b"\x00\x01"
-            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
+            + _jpeg_sof0()
             + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
             + b"\x11\x22\xff\x00\x33\xff\xd0\x44"
             + b"\xff\xd9"
@@ -1052,7 +1106,7 @@ BLOCKED
         # Missing SOS rejected
         jpeg_no_sos = (
             b"\xff\xd8"
-            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
+            + _jpeg_sof0()
             + b"\xff\xd9"
         )
         self.assertFalse(check_arch_docs._has_valid_image_magic(".jpg", jpeg_no_sos))
@@ -1134,7 +1188,7 @@ BLOCKED
         jpg_with_acpi = (
             b"\xff\xd8"
             + b"\xff\xfe" + struct.pack(">H", 2 + len(acpi_hdr)) + acpi_hdr
-            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
+            + _jpeg_sof0()
             + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
             + b"\x11\x22"
             + b"\xff\xd9"
@@ -1506,7 +1560,7 @@ acceptance_tests = ["test_x"]
         ftyp = struct.pack(">I", 20) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + b"jp2 "
         ihdr = struct.pack(">I", 22) + b"ihdr" + struct.pack(">IIHBBBB", 16, 16, 3, 7, 7, 0, 0)
         jp2h = struct.pack(">I", 8 + len(ihdr)) + b"jp2h" + ihdr
-        codestream = b"\xff\x4f\xff\x51" + b"\x00" * 8 + b"\xff\xd9"
+        codestream = _jp2_codestream()
         jp2c = struct.pack(">I", 8 + len(codestream)) + b"jp2c" + codestream
         valid_jp2 = jp2_sig + ftyp + jp2h + jp2c
         self.assertTrue(check_arch_docs._is_valid_jp2_structure(valid_jp2))
@@ -1531,7 +1585,7 @@ acceptance_tests = ["test_x"]
         self.assertFalse(check_arch_docs._is_valid_ico_structure(ico, check_acpi=True))
 
         # Direct _is_valid_icns_structure(..., check_acpi=True) catches ACPI table inside JP2 entry
-        codestream_acpi = b"\xff\x4f\xff\x51" + bytes(acpi_hdr) + b"\xff\xd9"
+        codestream_acpi = _jp2_codestream(bytes(acpi_hdr))
         jp2c_acpi = struct.pack(">I", 8 + len(codestream_acpi)) + b"jp2c" + codestream_acpi
         jp2_acpi = jp2_sig + ftyp + jp2h + jp2c_acpi
         ic08 = b"ic08" + struct.pack(">I", 8 + len(jp2_acpi)) + jp2_acpi
@@ -1592,7 +1646,7 @@ acceptance_tests = ["test_x"]
         ftyp = struct.pack(">I", 20) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + b"jp2 "
         ihdr = struct.pack(">I", 22) + b"ihdr" + struct.pack(">IIHBBBB", 16, 16, 3, 7, 7, 0, 0)
         colr = struct.pack(">I", 15) + b"colr" + b"\x01\x00\x00\x00\x00\x00\x10"
-        codestream = b"\xff\x4f\xff\x51" + b"\x00" * 8 + b"\xff\xd9"
+        codestream = _jp2_codestream()
         jp2c = struct.pack(">I", 8 + len(codestream)) + b"jp2c" + codestream
 
         jp2h_with_colr = struct.pack(">I", 8 + len(ihdr) + len(colr)) + b"jp2h" + ihdr + colr
@@ -1610,7 +1664,8 @@ acceptance_tests = ["test_x"]
         self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_ok + second_jp_sig + jp2c))
 
         acpi_hdr = b"DSDT" + struct.pack("<I", 36) + b"\x00" * 28
-        jp2c_acpi = struct.pack(">I", 8 + len(b"\xff\x4f\xff\x51" + acpi_hdr + b"\xff\xd9")) + b"jp2c" + b"\xff\x4f\xff\x51" + acpi_hdr + b"\xff\xd9"
+        cs_acpi = _jp2_codestream(acpi_hdr)
+        jp2c_acpi = struct.pack(">I", 8 + len(cs_acpi)) + b"jp2c" + cs_acpi
         jp2_with_acpi = jp2_sig + ftyp + jp2h_ok + jp2c_acpi
         self.assertTrue(check_arch_docs._is_valid_jp2_structure(jp2_with_acpi, check_acpi=False))
         self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_with_acpi, check_acpi=True))
@@ -1659,7 +1714,7 @@ acceptance_tests = ["test_x"]
         jpg_acpi = (
             b"\xff\xd8"
             + b"\xff\xfe" + struct.pack(">H", 2 + len(acpi_hdr)) + acpi_hdr
-            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
+            + _jpeg_sof0()
             + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
             + b"\x11\x22"
             + b"\xff\xd9"
@@ -1730,7 +1785,7 @@ acceptance_tests = ["test_x"]
         ftyp = struct.pack(">I", 20) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + b"jp2 "
         ihdr = struct.pack(">I", 22) + b"ihdr" + struct.pack(">IIHBBBB", 16, 16, 3, 7, 7, 0, 0)
         jp2h = struct.pack(">I", 8 + len(ihdr)) + b"jp2h" + ihdr
-        codestream = b"\xff\x4f\xff\x51" + b"\x00" * 8 + b"\xff\xd9"
+        codestream = _jp2_codestream()
         jp2c = struct.pack(">I", 8 + len(codestream)) + b"jp2c" + codestream
         free_box = struct.pack(">I", 8 + 16) + b"free" + (b"A" * 16)
         jp2_with_free = jp2_sig + ftyp + jp2h + free_box + jp2c
@@ -1818,13 +1873,13 @@ acceptance_tests = ["test_x"]
         sos_before_sof_jpg = (
             b"\xff\xd8"
             + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01" + b"\x11\x22"
-            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
+            + _jpeg_sof0()
             + b"\xff\xd9"
         )
         self.assertFalse(check_arch_docs._is_valid_jpeg_structure(sos_before_sof_jpg))
         bad_stuffing_jpg = (
             b"\xff\xd8"
-            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
+            + _jpeg_sof0()
             + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
             + b"\x11\xff\xff\x00\x22"
             + b"\xff\xd9"
@@ -1847,6 +1902,227 @@ acceptance_tests = ["test_x"]
             )
             self.assertEqual(len(errs_paths), 2, errs_paths)
             self.assertTrue(all("outside repository root" in e for e in errs_paths), errs_paths)
+
+
+    def test_r6_round4_image_smuggling_and_structure_hardening(self) -> None:
+        # 1. PNG: fixed chunk sizes, >=64 KiB metadata smuggling, IHDR[8:13], IDAT zlib/size check
+        ihdr_1x1 = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat_1x1 = zlib.compress(b"\x00\x10\x20\x30")
+
+        # Valid gAMA (4 bytes) passes; wrong gAMA size (5 bytes) fails
+        png_good_gama = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_1x1)
+            + _png_chunk(b"gAMA", struct.pack(">I", 45455))
+            + _png_chunk(b"IDAT", idat_1x1)
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertTrue(check_arch_docs._is_valid_png_structure(png_good_gama))
+
+        png_bad_gama = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_1x1)
+            + _png_chunk(b"gAMA", b"\x00" * 5)
+            + _png_chunk(b"IDAT", idat_1x1)
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertFalse(check_arch_docs._is_valid_png_structure(png_bad_gama))
+
+        # >= 64 KiB smuggled across tEXt chunks rejected
+        png_meta_smuggle = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_1x1)
+            + _png_chunk(b"tEXt", b"k\x00" + b"A" * (32 * 1024))
+            + _png_chunk(b"tEXt", b"k\x00" + b"B" * (32 * 1024))
+            + _png_chunk(b"IDAT", idat_1x1)
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertFalse(check_arch_docs._is_valid_png_structure(png_meta_smuggle))
+
+        # Invalid IHDR[8:13] (e.g. bad bit_depth=4 for RGB color_type=2, bad compression=1, bad interlace=2)
+        for bad_ihdr in (
+            struct.pack(">IIBBBBB", 1, 1, 4, 2, 0, 0, 0),
+            struct.pack(">IIBBBBB", 1, 1, 8, 2, 1, 0, 0),
+            struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 1, 0),
+            struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 2),
+        ):
+            bad_png = (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", bad_ihdr)
+                + _png_chunk(b"IDAT", idat_1x1)
+                + _png_chunk(b"IEND", b"")
+            )
+            self.assertFalse(check_arch_docs._is_valid_png_structure(bad_png))
+
+        # Corrupted IDAT, mismatched decompressed size, and trailing bytes after zlib stream rejected
+        for bad_idat in (
+            b"not-valid-zlib-data",
+            zlib.compress(b"\x00\x10\x20\x30\x40"),  # 5 bytes != expected 4
+            idat_1x1 + b"smuggled-trailing-bytes",
+        ):
+            bad_png = (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", ihdr_1x1)
+                + _png_chunk(b"IDAT", bad_idat)
+                + _png_chunk(b"IEND", b"")
+            )
+            self.assertFalse(check_arch_docs._is_valid_png_structure(bad_png))
+
+        # 2. WebP: >=64 KiB metadata smuggling, ALPH size bounds, VP8 zero width/height
+        vp8_ok = b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"
+        webp_meta_body = (
+            b"WEBP"
+            + b"VP8 " + struct.pack("<I", len(vp8_ok)) + vp8_ok
+            + b"EXIF" + struct.pack("<I", 32 * 1024) + (b"E" * (32 * 1024))
+            + b"XMP " + struct.pack("<I", 32 * 1024) + (b"X" * (32 * 1024))
+        )
+        self.assertFalse(
+            check_arch_docs._is_valid_webp_structure(
+                b"RIFF" + struct.pack("<I", len(webp_meta_body)) + webp_meta_body
+            )
+        )
+        for bad_alph_len in (0, 64 * 1024):
+            alph_body = (
+                b"WEBP"
+                + b"ALPH" + struct.pack("<I", bad_alph_len) + (b"\x00" * bad_alph_len)
+                + b"VP8 " + struct.pack("<I", len(vp8_ok)) + vp8_ok
+            )
+            self.assertFalse(
+                check_arch_docs._is_valid_webp_structure(
+                    b"RIFF" + struct.pack("<I", len(alph_body)) + alph_body
+                )
+            )
+        for bad_vp8 in (
+            b"\x10\x00\x00\x9d\x01\x2a\x00\x00\x01\x00",  # width=0
+            b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x00\x00",  # height=0
+        ):
+            bad_vp8_body = b"WEBP" + b"VP8 " + struct.pack("<I", len(bad_vp8)) + bad_vp8
+            self.assertFalse(
+                check_arch_docs._is_valid_webp_structure(
+                    b"RIFF" + struct.pack("<I", len(bad_vp8_body)) + bad_vp8_body
+                )
+            )
+
+        # 3. JPEG: marker allowlist, >=64 KiB APPn/COM smuggling, SOF0 length & non-zero dimensions
+        jpg_bad_marker = (
+            b"\xff\xd8"
+            + b"\xff\xc8" + struct.pack(">H", 4) + b"\x00\x01"  # JPG reserved marker not in allowlist
+            + _jpeg_sof0()
+            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01" + b"\x11\x22"
+            + b"\xff\xd9"
+        )
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_bad_marker))
+
+        jpg_meta_smuggle = (
+            b"\xff\xd8"
+            + b"\xff\xe1" + struct.pack(">H", 32770) + (b"A" * 32768)
+            + b"\xff\xfe" + struct.pack(">H", 32770) + (b"B" * 32768)
+            + _jpeg_sof0()
+            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01" + b"\x11\x22"
+            + b"\xff\xd9"
+        )
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_meta_smuggle))
+
+        for bad_sof in (
+            b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01",  # seg_len < 8
+            _jpeg_sof0(height=0, width=1),
+            _jpeg_sof0(height=1, width=0),
+        ):
+            bad_jpg = (
+                b"\xff\xd8"
+                + bad_sof
+                + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01" + b"\x11\x22"
+                + b"\xff\xd9"
+            )
+            self.assertFalse(check_arch_docs._is_valid_jpeg_structure(bad_jpg))
+
+        # 4. JP2: no duplicate ftyp/jp2h, ftyp at offset==12 & <=256, jp2h non-ihdr < 64 KiB & unique colr/cdef/bpcc, SIZ check
+        jp2_sig = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
+        ftyp = struct.pack(">I", 20) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + b"jp2 "
+        ihdr = struct.pack(">I", 22) + b"ihdr" + struct.pack(">IIHBBBB", 16, 16, 3, 7, 7, 0, 0)
+        jp2h = struct.pack(">I", 8 + len(ihdr)) + b"jp2h" + ihdr
+        cs = _jp2_codestream()
+        jp2c = struct.pack(">I", 8 + len(cs)) + b"jp2c" + cs
+
+        # Duplicate ftyp / duplicate jp2h / ftyp not at offset 12 / oversized ftyp (>256)
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + ftyp + jp2h + jp2c))
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h + jp2h + jp2c))
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + jp2h + ftyp + jp2c))
+        big_ftyp = struct.pack(">I", 8 + 260) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + (b"jp2 " * 63)
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + big_ftyp + jp2h + jp2c))
+
+        # Duplicate colr inside jp2h & >= 64 KiB non-ihdr subbox smuggling inside jp2h
+        colr = struct.pack(">I", 15) + b"colr" + b"\x01\x00\x00\x00\x00\x00\x10"
+        jp2h_dup_colr = struct.pack(">I", 8 + len(ihdr) + 2 * len(colr)) + b"jp2h" + ihdr + colr + colr
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_dup_colr + jp2c))
+
+        big_res = struct.pack(">I", 8 + 64 * 1024) + b"res " + (b"\x00" * (64 * 1024))
+        jp2h_smuggle = struct.pack(">I", 8 + len(ihdr) + len(big_res)) + b"jp2h" + ihdr + big_res
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_smuggle + jp2c))
+
+        # Invalid SIZ header (L_siz < 41 or Xsiz == 0 or Ysiz == 0)
+        for bad_cs in (
+            b"\xff\x4f\xff\x51" + struct.pack(">H", 30) + (b"\x00" * 38) + b"\xff\xd9",
+            _jp2_codestream(xsiz=0, ysiz=16),
+            _jp2_codestream(xsiz=16, ysiz=0),
+        ):
+            bad_jp2c = struct.pack(">I", 8 + len(bad_cs)) + b"jp2c" + bad_cs
+            self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h + bad_jp2c))
+
+    def test_r6_round4_git_env_isolation_dbus_error_digit_boundary_and_v2_gate(self) -> None:
+        # 1. target_release="2.0.0" enforces both 1.2.0 and 2.0.0 requirements
+        data = self._load_live_toml()
+        errs_v2 = check_arch_docs.check_release_evidence_gate(data, "2.0.0", repo_root=REPO_ROOT)
+        self.assertTrue(any("BLOCKED [2.0.0]" in e and "V2.THERMAL.PID" in e for e in errs_v2), errs_v2[:5])
+        self.assertTrue(any("BLOCKED [2.0.0]" in e and "M16.CORE" in e for e in errs_v2), errs_v2[:5])
+
+        # 2. ValueError from badge_stats.parse_dbus_interface produces diagnostic error, not exception
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            _copy_minimal_repo_fixture(copy_root)
+            (copy_root / "crates/ucc-dbus/src/interface.rs").write_text("// malformed dbus\n", encoding="utf-8")
+            errors = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("Failed to parse crates/ucc-dbus/src/interface.rs" in e for e in errors),
+                f"Expected parse_dbus_interface error, got: {errors}",
+            )
+
+        # 3. Digit boundary (?<!\d) rejects "19 манифестов" when live count is 9
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            _copy_minimal_repo_fixture(copy_root)
+            plan_path = copy_root / check_arch_docs.PLAN_REL
+            plan_text = plan_path.read_text(encoding="utf-8")
+            plan_text = plan_text.replace("9 версионируемых манифестов", "19 версионируемых манифестов")
+            plan_text = plan_text.replace("9 манифестов", "19 манифестов")
+            plan_path.write_text(plan_text, encoding="utf-8")
+            errors = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("Master Plan missing `9 манифестов` reference" in e for e in errors),
+                f"Expected digit-boundary manifest parity error, got: {errors}",
+            )
+
+        # 4. Parenthetical before RHS state in transition line is stripped before TRANSITION_RHS_CHECK_RE
+        variants = {"NotStarted", "Dispatched", "ConfirmedApplied"}
+        paren_bad = "- NotStarted → (after ACK) UndeclaredAfterParen\n"
+        errs_paren = check_arch_docs.check_transition_closure(paren_bad, variants)
+        self.assertTrue(any("UndeclaredAfterParen" in e for e in errs_paren), errs_paren)
+
+        # 5. GIT_DIR override in environment does not hijack _verify_git_commit_ancestor or _list_tracked_files
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "git_iso"
+            self._init_git_fixture(repo, {"src/ok.rs": b"fn main() {}\n"})
+            clean_env = check_arch_docs._clean_git_env()
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], env=clean_env, check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], env=clean_env, check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], env=clean_env, check=True)
+            head_sha = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], env=clean_env, text=True
+            ).strip()
+
+            with mock.patch.dict(os.environ, {"GIT_DIR": "/nonexistent/hijacked.git"}, clear=False):
+                self.assertTrue(check_arch_docs._verify_git_commit_ancestor(repo, head_sha, {}))
+                self.assertEqual(check_arch_docs._list_tracked_files(repo), ["src/ok.rs"])
 
 if __name__ == "__main__":
     unittest.main()

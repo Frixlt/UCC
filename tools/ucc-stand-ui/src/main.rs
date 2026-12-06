@@ -276,6 +276,29 @@ mod tests {
     #[test]
     fn cli_arg_validation_accepts_valid_modes_and_help() {
         assert_eq!(parse_cli_args(["--help"]).unwrap(), CliAction::Help);
+        assert_eq!(parse_cli_args(["-h"]).unwrap(), CliAction::Help);
+        assert_eq!(
+            parse_cli_args(["--mode", "invalid", "--help"]).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_args(["--steps", "0"]).unwrap(),
+            CliAction::Run {
+                mode: CliMode::Tui,
+                steps: 0,
+                seed: 1,
+                bind: "127.0.0.1:8787".parse().unwrap(),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["--mode", "gui-serve", "--bind", "127.0.0.1:0"]).unwrap(),
+            CliAction::Run {
+                mode: CliMode::GuiServe,
+                steps: 5,
+                seed: 1,
+                bind: "127.0.0.1:0".parse().unwrap(),
+            }
+        );
         assert_eq!(
             parse_cli_args(["--mode", "gui-html", "--steps", "10", "--seed", "42"]).unwrap(),
             CliAction::Run {

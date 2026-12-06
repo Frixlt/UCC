@@ -111,7 +111,7 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::maintenance::o_nonblock_flag());
+        opts.custom_flags(crate::o_nonblock_flag());
     }
     let file = opts
         .open(path)
@@ -150,11 +150,83 @@ pub fn resolve_release_sha256(source: &ReleaseChecksumSource) -> Result<String, 
     }
 }
 
+fn find_unquoted_close_paren(s: &str) -> Option<usize> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else if ch == '"' {
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
+        } else if ch == ')' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn first_shell_token_span(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= len {
+        return None;
+    }
+    let start = i;
+    if bytes[i] == b'\'' {
+        i += 1;
+        while i < len && bytes[i] != b'\'' {
+            i += 1;
+        }
+        if i < len {
+            i += 1;
+        }
+        return Some((start, i));
+    }
+    if bytes[i] == b'"' {
+        i += 1;
+        let mut escaped = false;
+        while i < len {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        return Some((start, i));
+    }
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b')' {
+        i += 1;
+    }
+    (start < i).then_some((start, i))
+}
+
 /// Rewrites the release tarball SHA-256 checksum in a `PKGBUILD` with `sha256`.
 ///
 /// Supports both:
 /// - `_release_sha256='...'` (preserving `sha256sums=("${UCC_TARBALL_SHA256:-$_release_sha256}")`),
-/// - direct non-empty `sha256sums=('...')` declarations (e.g. `'SKIP'`, placeholders, or old hashes).
+/// - direct non-empty single-line or multi-line `sha256sums=('...')` declarations (e.g. `'SKIP'`,
+///   placeholders, or old hashes), preserving trailing `#` comments outside quotes.
 ///
 /// Empty `sha256sums=()` declarations (used for local `UCC_SOURCE_DIR` builds) and all other
 /// lines, comments, indentation, and trailing newline conventions are preserved verbatim.
@@ -166,11 +238,19 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     // First, check for the `_release_sha256=...` variable pattern used with `UCC_TARBALL_SHA256`.
     let mut release_var_count = 0usize;
     for line in &mut lines {
-        let indent_len = line.len() - line.trim_start().len();
-        let indent = &line[..indent_len];
-        let trimmed = line[indent_len..].trim_end();
+        let code = crate::strip_toml_comment(line);
+        let indent_len = code.len() - code.trim_start().len();
+        let indent = &code[..indent_len];
+        let code_trimmed_end = code.trim_end();
+        let ws_before_comment = &code[code_trimmed_end.len()..];
+        let comment_suffix = &line[code.len()..];
+        let trimmed = &code_trimmed_end[indent_len..];
         if trimmed.starts_with("_release_sha256=") {
-            *line = format!("{indent}_release_sha256='{normalized}'");
+            *line = if comment_suffix.is_empty() {
+                format!("{indent}_release_sha256='{normalized}'")
+            } else {
+                format!("{indent}_release_sha256='{normalized}'{ws_before_comment}{comment_suffix}")
+            };
             release_var_count += 1;
         }
     }
@@ -189,36 +269,94 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
 
     // Fallback: update the single non-empty `sha256sums=(...)` entry directly.
     let mut replaced_count = 0usize;
-    for line in &mut lines {
-        let indent_len = line.len() - line.trim_start().len();
-        let indent = &line[..indent_len];
-        let trimmed = line[indent_len..].trim_end();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let code = crate::strip_toml_comment(&lines[i]);
+        let indent_len = code.len() - code.trim_start().len();
+        let code_trimmed_end = code.trim_end();
+        let trimmed = &code_trimmed_end[indent_len..];
 
         let Some(rest) = trimmed.strip_prefix("sha256sums=(") else {
-            continue;
-        };
-        let Some(inner) = rest.strip_suffix(')') else {
+            i += 1;
             continue;
         };
 
-        let inner_trimmed = inner.trim();
-        if inner_trimmed.is_empty() {
-            // Preserve local-source `sha256sums=()` branch untouched.
+        if let Some(inner) = rest.strip_suffix(')') {
+            let inner_trimmed = inner.trim();
+            if inner_trimmed.is_empty() {
+                // Preserve local-source `sha256sums=()` branch untouched.
+                i += 1;
+                continue;
+            }
+            let indent = code[..indent_len].to_string();
+            let ws_before_comment = code[code_trimmed_end.len()..].to_string();
+            let comment_suffix = lines[i][code.len()..].to_string();
+            let mut tokens = inner_trimmed.split_whitespace();
+            let _first = tokens.next();
+            let remaining: Vec<String> = tokens.map(ToString::to_string).collect();
+            let rebuilt = if remaining.is_empty() {
+                format!("{indent}sha256sums=('{normalized}')")
+            } else {
+                format!(
+                    "{indent}sha256sums=('{normalized}' {})",
+                    remaining.join(" ")
+                )
+            };
+            lines[i] = if comment_suffix.is_empty() {
+                rebuilt
+            } else {
+                format!("{rebuilt}{ws_before_comment}{comment_suffix}")
+            };
+            replaced_count += 1;
+            i += 1;
             continue;
         }
 
-        let mut tokens = inner_trimmed.split_whitespace();
-        let _first = tokens.next();
-        let remaining: Vec<&str> = tokens.collect();
-        if remaining.is_empty() {
-            *line = format!("{indent}sha256sums=('{normalized}')");
-        } else {
-            *line = format!(
-                "{indent}sha256sums=('{normalized}' {})",
-                remaining.join(" ")
-            );
+        // Multiline `sha256sums=( ... )`: scan forward for the closing `)` outside quotes/comments.
+        let mut first_token_loc: Option<(usize, usize, usize)> = None;
+        let mut closed_line: Option<usize> = None;
+        let start_col = indent_len + "sha256sums=(".len();
+        if let Some((rel_s, rel_e)) = first_shell_token_span(&code[start_col..]) {
+            first_token_loc = Some((i, start_col + rel_s, start_col + rel_e));
         }
-        replaced_count += 1;
+
+        let mut j = i + 1;
+        while j < lines.len() {
+            let line_code = crate::strip_toml_comment(&lines[j]);
+            if let Some(close_pos) = find_unquoted_close_paren(line_code) {
+                if first_token_loc.is_none() {
+                    if let Some((rel_s, rel_e)) = first_shell_token_span(&line_code[..close_pos]) {
+                        first_token_loc = Some((j, rel_s, rel_e));
+                    }
+                }
+                closed_line = Some(j);
+                break;
+            }
+            if first_token_loc.is_none() {
+                if let Some((rel_s, rel_e)) = first_shell_token_span(line_code) {
+                    first_token_loc = Some((j, rel_s, rel_e));
+                }
+            }
+            j += 1;
+        }
+
+        let Some(end_idx) = closed_line else {
+            return Err("Unterminated multiline sha256sums=(...) entry in PKGBUILD".to_string());
+        };
+
+        if let Some((tok_line, tok_start, tok_end)) = first_token_loc {
+            let updated = {
+                let target = &lines[tok_line];
+                format!(
+                    "{}'{normalized}'{}",
+                    &target[..tok_start],
+                    &target[tok_end..]
+                )
+            };
+            lines[tok_line] = updated;
+            replaced_count += 1;
+        }
+        i = end_idx + 1;
     }
 
     match replaced_count {
@@ -253,7 +391,7 @@ pub fn update_pkgbuild_sha256(
     let rewritten = rewrite_pkgbuild_sha256(&original, sha256)?;
     let changed = rewritten != original;
     if !dry_run && changed {
-        fs::write(pkgbuild_path, rewritten)
+        crate::atomic_write_bytes(pkgbuild_path, rewritten.as_bytes(), None)
             .map_err(|e| format!("Cannot write '{}': {e}", pkgbuild_path.display()))?;
     }
     Ok(changed)
@@ -346,6 +484,34 @@ prepare() {
         assert_eq!(
             updated,
             format!("pkgname=ucc-rusted\nsha256sums=('{SAMPLE_HASH_A}' '{extra}')\n")
+        );
+    }
+
+    #[test]
+    fn rewrite_pkgbuild_preserves_inline_comment_and_handles_multiline_sha256sums() {
+        let with_comment = "pkgname=ucc-rusted\n  sha256sums=('SKIP') # release tarball\n";
+        let updated = rewrite_pkgbuild_sha256(with_comment, SAMPLE_HASH_A).unwrap();
+        assert_eq!(
+            updated,
+            format!("pkgname=ucc-rusted\n  sha256sums=('{SAMPLE_HASH_A}') # release tarball\n")
+        );
+
+        let extra = "b".repeat(64);
+        let multiline =
+            format!("pkgname=ucc-rusted\nsha256sums=(\n  'SKIP' # main tarball\n  '{extra}'\n)\n");
+        let updated_ml = rewrite_pkgbuild_sha256(&multiline, SAMPLE_HASH_A).unwrap();
+        assert_eq!(
+            updated_ml,
+            format!(
+                "pkgname=ucc-rusted\nsha256sums=(\n  '{SAMPLE_HASH_A}' # main tarball\n  '{extra}'\n)\n"
+            )
+        );
+
+        let unterminated = "pkgname=ucc-rusted\nsha256sums=(\n  'SKIP'\n";
+        let err = rewrite_pkgbuild_sha256(unterminated, SAMPLE_HASH_A).unwrap_err();
+        assert!(
+            err.contains("Unterminated multiline"),
+            "expected diagnostic error for unterminated multiline sha256sums, got: {err}"
         );
     }
 

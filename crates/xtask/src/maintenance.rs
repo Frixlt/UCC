@@ -412,6 +412,8 @@ fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_dir_meta =
+        fs::metadata(src).map_err(|e| format!("Stat failed on {}: {e}", src.display()))?;
     fs::create_dir_all(dst).map_err(|e| format!("Failed to create {}: {e}", dst.display()))?;
     for entry in fs::read_dir(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| format!("Dir entry error in {}: {e}", src.display()))?;
@@ -441,6 +443,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             copy_regular_file_atomic(&src_path, &dst_path)?;
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        set_path_mode(dst, src_dir_meta.permissions().mode() & 0o777)?;
+    }
+    #[cfg(not(unix))]
+    let _ = src_dir_meta;
     Ok(())
 }
 
@@ -1079,95 +1088,21 @@ fn dir_files_total_size(root: &Path) -> Result<u64, String> {
 }
 
 fn parse_cmake_version(cmake_lists: &str) -> Result<String, String> {
-    let mut in_project = false;
-    let mut base: Option<String> = None;
-    let mut prerelease: Option<String> = None;
-
-    for raw_line in cmake_lists.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if !in_project && line.starts_with("project(") {
-            in_project = true;
-            let inner = &line["project(".len()..];
-            let closes = inner.contains(')');
-            let segment = inner.split(')').next().unwrap_or(inner);
-            if base.is_none() {
-                let mut tokens = segment.split_whitespace();
-                while let Some(tok) = tokens.next() {
-                    if tok == "VERSION" {
-                        if let Some(ver) = tokens.next() {
-                            if !ver.is_empty()
-                                && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
-                            {
-                                base = Some(ver.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            if closes {
-                in_project = false;
-            }
-            continue;
-        }
-        if in_project {
-            let closes = line.contains(')');
-            let segment = line.split(')').next().unwrap_or(line);
-            if base.is_none() {
-                let mut tokens = segment.split_whitespace();
-                while let Some(tok) = tokens.next() {
-                    if tok == "VERSION" {
-                        if let Some(ver) = tokens.next() {
-                            if !ver.is_empty()
-                                && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
-                            {
-                                base = Some(ver.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            if closes {
-                in_project = false;
-            }
-            continue;
-        }
-        if prerelease.is_none() {
-            if let Some(rest) = line.strip_prefix("set(") {
-                let rest = rest.trim_start();
-                if let Some(after_key) = rest.strip_prefix("UCC_PRERELEASE") {
-                    if after_key.is_empty()
-                        || after_key.starts_with(char::is_whitespace)
-                        || after_key.starts_with(')')
-                    {
-                        let after_key = after_key.trim();
-                        if let Some(q1) = after_key.find('"') {
-                            if let Some(q2) = after_key[q1 + 1..].find('"') {
-                                let val = after_key[q1 + 1..q1 + 1 + q2].trim();
-                                if !val.is_empty() {
-                                    prerelease = Some(val.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let info = crate::scan_cmake_version(cmake_lists)
+        .map_err(|_| "Could not determine VERSION in CMakeLists.txt".to_string())?;
+    if info.base.is_empty() || !info.base.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err(format!("Invalid VERSION '{}' in CMakeLists.txt", info.base));
     }
-
-    let base = base.ok_or_else(|| "Could not determine VERSION in CMakeLists.txt".to_string())?;
-    Ok(match prerelease {
+    Ok(match info.prerelease {
         Some(pre) => {
             let pre_sanitized: String = pre.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
             if pre_sanitized.is_empty() {
-                base
+                info.base
             } else {
-                format!("{base}{pre_sanitized}")
+                format!("{}{pre_sanitized}", info.base)
             }
         }
-        None => base,
+        None => info.base,
     })
 }
 
@@ -2362,12 +2297,6 @@ impl<'a> DesktopTransition<'a> {
             return Err("The system UCC daemon is not active".to_string());
         }
 
-        write_private_file(
-            &desktop_override,
-            "[Desktop Entry]\nType=Application\nName=Control Center (replaced by UCC)\nHidden=true\n",
-            0o644,
-        )?;
-
         let pref_str = preferences.display().to_string();
         run_checked(
             self.runner,
@@ -2441,6 +2370,14 @@ impl<'a> DesktopTransition<'a> {
                 }
             }
             if all_active {
+                if let Err(err) = write_private_file(
+                    &desktop_override,
+                    "[Desktop Entry]\nType=Application\nName=Control Center (replaced by UCC)\nHidden=true\n",
+                    0o644,
+                ) {
+                    rollback_started(&started_units);
+                    return Err(err);
+                }
                 state.phase = "activated".to_string();
                 self.save(&state)?;
                 return Ok(state);
@@ -3242,6 +3179,20 @@ mod tests {
 
         let missing = "find_package(Qt6\n  VERSION 6.7.0\n)\nproject(ucc LANGUAGES CXX)\n";
         assert!(parse_cmake_version(missing).is_err());
+
+        let with_desc_parens_and_unquoted = concat!(
+            "project(ucc\n",
+            "  DESCRIPTION \"Uniwill Control Center (UCC)\"\n",
+            "  VERSION\n",
+            "    1.2.0\n",
+            "  LANGUAGES CXX\n",
+            ")\n",
+            "set(UCC_PRERELEASE rc-1)\n",
+        );
+        assert_eq!(
+            parse_cmake_version(with_desc_parens_and_unquoted).unwrap(),
+            "1.2.0rc1"
+        );
     }
 
     #[test]

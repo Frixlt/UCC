@@ -229,6 +229,19 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             },
         )
 
+    def test_spdx_formatted_percent_caps_incomplete_coverage_at_99_9(self) -> None:
+        near_full = badge_stats.SpdxStats(covered=9999, total=10000, missing=("foo.rs",))
+        self.assertEqual(near_full.formatted_percent, "99.9%")
+        badge = badge_stats.build_spdx_badge(near_full)
+        self.assertEqual(badge["message"], "99.9%")
+        self.assertEqual(badge["color"], "yellow")
+
+        full = badge_stats.SpdxStats(covered=10000, total=10000, missing=())
+        self.assertEqual(full.formatted_percent, "100%")
+
+        empty = badge_stats.SpdxStats(covered=0, total=0, missing=())
+        self.assertEqual(empty.formatted_percent, "0.0%")
+
     def test_staleness_guard_blocks_older_runs_and_commits(self) -> None:
         existing = {
             "commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -268,6 +281,39 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             run_number=51,
         )
         self.assertFalse(fresh)
+
+    def test_staleness_guard_same_sha_ignores_timestamp_and_uses_run_number(self) -> None:
+        existing = {
+            "commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "commit_timestamp": 1700000200,
+            "run_number": 50,
+        }
+
+        # Same SHA with newer timestamp but older run_number must still be stale.
+        stale_older_run, _ = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000999,
+            commit_sha="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            run_number=49,
+        )
+        self.assertTrue(stale_older_run)
+
+        # Same SHA with older timestamp but newer/equal run_number must be fresh.
+        fresh_newer_run, _ = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000001,
+            commit_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            run_number=51,
+        )
+        self.assertFalse(fresh_newer_run)
+
+        fresh_equal_run, _ = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000001,
+            commit_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            run_number=50,
+        )
+        self.assertFalse(fresh_equal_run)
 
     def test_freshness_normalizes_sha_case_and_short_commits(self) -> None:
         existing = {

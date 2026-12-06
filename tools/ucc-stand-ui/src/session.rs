@@ -175,6 +175,21 @@ impl StandSession {
         &self.scenario_name
     }
 
+    /// Maximum number of recorded frames permitted per branch.
+    pub fn max_frames_per_branch(&self) -> usize {
+        self.max_frames_per_branch
+    }
+
+    /// Maximum number of concurrent Time-Travel branches permitted.
+    pub fn max_branches(&self) -> usize {
+        self.max_branches
+    }
+
+    /// Deterministic step duration in nanoseconds.
+    pub fn step_dt_ns(&self) -> u64 {
+        self.step_dt_ns
+    }
+
     /// Read-only access to the live `SimRuntime` for inspection and verification.
     pub fn runtime(&self) -> &SimRuntime {
         &self.runtime
@@ -456,7 +471,7 @@ impl StandSession {
         let recorded_len = branch.frames.len();
         let remaining_recorded = recorded_len.saturating_sub(1).saturating_sub(branch.cursor);
         let new_frames_needed = steps.saturating_sub(remaining_recorded);
-        if recorded_len.saturating_add(new_frames_needed) > self.max_frames_per_branch {
+        if new_frames_needed > self.max_frames_per_branch.saturating_sub(recorded_len) {
             return Err(StandUiError::FrameLimitExceeded {
                 branch: self.active_branch.clone(),
                 max_frames: self.max_frames_per_branch,
@@ -491,10 +506,11 @@ impl StandSession {
                     .branches
                     .get_mut(&self.active_branch)
                     .expect("active branch must exist");
+                let restored = SimRuntime::try_restore(&branch.frames[orig_cursor].snapshot)
+                    .map_err(StandUiError::RestoreFailed)?;
+                self.runtime = restored;
                 branch.frames.truncate(orig_frames_len);
                 branch.cursor = orig_cursor;
-                self.runtime = SimRuntime::try_restore(&branch.frames[orig_cursor].snapshot)
-                    .map_err(StandUiError::RestoreFailed)?;
                 return Err(err);
             }
         }

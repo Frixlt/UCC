@@ -212,7 +212,7 @@ fn sanitize_terminal_text_into(out: &mut String, s: &str) {
             '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => {
                 consume_control_string(&mut chars);
             }
-            _ if c.is_control() || is_bidi_control(c) => {}
+            _ if c.is_control() || is_bidi_control(c) || matches!(c, '\u{2028}' | '\u{2029}') => {}
             _ => out.push(c),
         }
     }
@@ -817,5 +817,13 @@ mod tests {
         assert_eq!(session.active_frames().len(), 3);
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.contains("ERR: frame limit reached"));
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_unicode_line_and_paragraph_separators() {
+        assert_eq!(
+            sanitize_terminal_text("line1\u{2028}line2\u{2029}line3"),
+            "line1line2line3"
+        );
     }
 }
