@@ -57,12 +57,17 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
     # or full git diff), or treat as a single file section when unified_diff is a raw hunk.
     sections: list[list[str]] = []
     current: list[str] | None = None
+    in_hunk = False
     for line in unified_diff.splitlines():
         if line.startswith("diff --git "):
             current = []
             sections.append(current)
+            in_hunk = False
             continue
-        if line.startswith("+++ ") or line.startswith("--- "):
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk and (line.startswith("+++ ") or line.startswith("--- ")):
             continue
         if line.startswith("\\"):
             return False

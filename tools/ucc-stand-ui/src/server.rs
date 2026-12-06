@@ -465,7 +465,15 @@ fn handle_http_connection_with_timeout(
     timeout: Duration,
 ) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
-    let _ = stream.set_write_timeout(Some(timeout));
+    let write_resp = |status: &str, content_type: &str, body: &[u8]| {
+        write_http_response_with_deadline(
+            &stream,
+            status,
+            content_type,
+            body,
+            Instant::now() + timeout,
+        )
+    };
 
     let mut reader = BufReader::new(&stream);
     let mut total_head_bytes = 0usize;
@@ -477,8 +485,7 @@ fn handle_http_connection_with_timeout(
             }
             Ok(None) => return Ok(()),
             Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "431 Request Header Fields Too Large",
                     "application/json",
                     br#"{"error":"request line too large"}"#,
@@ -490,16 +497,14 @@ fn handle_http_connection_with_timeout(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "408 Request Timeout",
                     "application/json",
                     br#"{"error":"request timeout"}"#,
                 );
             }
             Err(_) => {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"malformed request line"}"#,
@@ -507,8 +512,7 @@ fn handle_http_connection_with_timeout(
             }
         };
     if !request_line.ends_with('\n') {
-        return write_http_response(
-            &stream,
+        return write_resp(
             "400 Bad Request",
             "application/json",
             br#"{"error":"incomplete request line"}"#,
@@ -522,16 +526,14 @@ fn handle_http_connection_with_timeout(
     let (Some(method), Some(path), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return write_http_response(
-            &stream,
+        return write_resp(
             "400 Bad Request",
             "application/json",
             br#"{"error":"malformed request line"}"#,
         );
     };
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return write_http_response(
-            &stream,
+        return write_resp(
             "400 Bad Request",
             "application/json",
             br#"{"error":"unsupported HTTP version"}"#,
@@ -548,8 +550,7 @@ fn handle_http_connection_with_timeout(
     loop {
         let remaining = MAX_HTTP_HEAD_BYTES.saturating_sub(total_head_bytes);
         if remaining == 0 {
-            return write_http_response(
-                &stream,
+            return write_resp(
                 "431 Request Header Fields Too Large",
                 "application/json",
                 br#"{"error":"request headers exceed limit"}"#,
@@ -561,16 +562,14 @@ fn handle_http_connection_with_timeout(
                 h
             }
             Ok(None) => {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"premature EOF in HTTP headers"}"#,
                 );
             }
             Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "431 Request Header Fields Too Large",
                     "application/json",
                     br#"{"error":"request headers exceed limit"}"#,
@@ -582,16 +581,14 @@ fn handle_http_connection_with_timeout(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "408 Request Timeout",
                     "application/json",
                     br#"{"error":"request header timeout"}"#,
                 );
             }
             Err(_) => {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"malformed HTTP header"}"#,
@@ -599,8 +596,7 @@ fn handle_http_connection_with_timeout(
             }
         };
         if !header.ends_with('\n') {
-            return write_http_response(
-                &stream,
+            return write_resp(
                 "400 Bad Request",
                 "application/json",
                 br#"{"error":"premature EOF in HTTP headers"}"#,
@@ -614,8 +610,7 @@ fn handle_http_connection_with_timeout(
             break;
         }
         if header_count >= MAX_HTTP_HEADERS {
-            return write_http_response(
-                &stream,
+            return write_resp(
                 "431 Request Header Fields Too Large",
                 "application/json",
                 br#"{"error":"request headers exceed limit"}"#,
@@ -623,16 +618,14 @@ fn handle_http_connection_with_timeout(
         }
         header_count += 1;
         let Some((name, val)) = line.split_once(':') else {
-            return write_http_response(
-                &stream,
+            return write_resp(
                 "400 Bad Request",
                 "application/json",
                 br#"{"error":"malformed header syntax"}"#,
             );
         };
         if !is_valid_http_token(name) {
-            return write_http_response(
-                &stream,
+            return write_resp(
                 "400 Bad Request",
                 "application/json",
                 br#"{"error":"invalid header name"}"#,
@@ -640,16 +633,14 @@ fn handle_http_connection_with_timeout(
         }
         let val_trimmed = val.trim();
         if name.eq_ignore_ascii_case("transfer-encoding") {
-            return write_http_response(
-                &stream,
+            return write_resp(
                 "501 Not Implemented",
                 "application/json",
                 br#"{"error":"Transfer-Encoding is not supported"}"#,
             );
         } else if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"duplicate Content-Length header"}"#,
@@ -658,8 +649,7 @@ fn handle_http_connection_with_timeout(
             match val_trimmed.parse::<usize>() {
                 Ok(len) => content_length = Some(len),
                 Err(_) => {
-                    return write_http_response(
-                        &stream,
+                    return write_resp(
                         "400 Bad Request",
                         "application/json",
                         br#"{"error":"invalid Content-Length header"}"#,
@@ -668,8 +658,7 @@ fn handle_http_connection_with_timeout(
             }
         } else if name.eq_ignore_ascii_case("host") {
             if host_header.is_some() {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"duplicate Host header"}"#,
@@ -678,8 +667,7 @@ fn handle_http_connection_with_timeout(
             host_header = Some(val_trimmed.to_string());
         } else if name.eq_ignore_ascii_case("origin") {
             if origin_header.is_some() {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"duplicate Origin header"}"#,
@@ -688,8 +676,7 @@ fn handle_http_connection_with_timeout(
             origin_header = Some(val_trimmed.to_string());
         } else if name.eq_ignore_ascii_case("sec-fetch-site") {
             if sec_fetch_site.is_some() {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"duplicate Sec-Fetch-Site header"}"#,
@@ -698,8 +685,7 @@ fn handle_http_connection_with_timeout(
             sec_fetch_site = Some(val_trimmed.to_ascii_lowercase());
         } else if name.eq_ignore_ascii_case("content-type") {
             if content_type.is_some() {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"duplicate Content-Type header"}"#,
@@ -711,16 +697,14 @@ fn handle_http_connection_with_timeout(
 
     // DNS rebinding & CSRF guards (fail-closed: Host header is mandatory)
     let Some(ref host) = host_header else {
-        return write_http_response(
-            &stream,
+        return write_resp(
             "400 Bad Request",
             "application/json",
             br#"{"error":"missing Host header"}"#,
         );
     };
     if !is_allowed_host(host, bound_addr) {
-        return write_http_response(
-            &stream,
+        return write_resp(
             "403 Forbidden",
             "application/json",
             br#"{"error":"forbidden Host header"}"#,
@@ -728,8 +712,7 @@ fn handle_http_connection_with_timeout(
     }
     if let Some(ref origin) = origin_header {
         if !is_allowed_origin(origin, bound_addr) {
-            return write_http_response(
-                &stream,
+            return write_resp(
                 "403 Forbidden",
                 "application/json",
                 br#"{"error":"forbidden cross-origin request"}"#,
@@ -738,8 +721,7 @@ fn handle_http_connection_with_timeout(
     }
     if let Some(ref sfs) = sec_fetch_site {
         if sfs != "same-origin" && sfs != "none" {
-            return write_http_response(
-                &stream,
+            return write_resp(
                 "403 Forbidden",
                 "application/json",
                 br#"{"error":"forbidden cross-site fetch"}"#,
@@ -748,8 +730,7 @@ fn handle_http_connection_with_timeout(
     }
 
     match (method, path) {
-        ("GET", "/") => write_http_response(
-            &stream,
+        ("GET", "/") => write_resp(
             "200 OK",
             "text/html; charset=utf-8",
             INTERACTIVE_GUI_HTML.as_bytes(),
@@ -757,7 +738,7 @@ fn handle_http_connection_with_timeout(
         ("GET", "/api/state") => {
             let body = serde_json::to_vec(&controller.snapshot())
                 .map_err(|e| io::Error::other(e.to_string()))?;
-            write_http_response(&stream, "200 OK", "application/json", &body)
+            write_resp("200 OK", "application/json", &body)
         }
         ("POST", "/api/action") => {
             let ct_ok = content_type
@@ -766,8 +747,7 @@ fn handle_http_connection_with_timeout(
                 .map(str::trim)
                 == Some("application/json");
             if !ct_ok {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "415 Unsupported Media Type",
                     "application/json",
                     br#"{"error":"Content-Type must be application/json"}"#,
@@ -775,8 +755,7 @@ fn handle_http_connection_with_timeout(
             }
             let len = content_length.unwrap_or(0);
             if len > MAX_HTTP_BODY_BYTES {
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "413 Payload Too Large",
                     "application/json",
                     br#"{"error":"request body exceeds 16 KiB limit"}"#,
@@ -788,15 +767,13 @@ fn handle_http_connection_with_timeout(
                     err.kind(),
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) {
-                    return write_http_response(
-                        &stream,
+                    return write_resp(
                         "408 Request Timeout",
                         "application/json",
                         br#"{"error":"request body timeout"}"#,
                     );
                 }
-                return write_http_response(
-                    &stream,
+                return write_resp(
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"incomplete request body"}"#,
@@ -807,14 +784,14 @@ fn handle_http_connection_with_timeout(
                     Ok(state) => {
                         let out = serde_json::to_vec(&state)
                             .map_err(|e| io::Error::other(e.to_string()))?;
-                        write_http_response(&stream, "200 OK", "application/json", &out)
+                        write_resp("200 OK", "application/json", &out)
                     }
                     Err(err) => {
                         let out = serde_json::to_vec(&serde_json::json!({
                             "error": err.to_string()
                         }))
                         .map_err(|e| io::Error::other(e.to_string()))?;
-                        write_http_response(&stream, "400 Bad Request", "application/json", &out)
+                        write_resp("400 Bad Request", "application/json", &out)
                     }
                 },
                 Err(err) => {
@@ -822,12 +799,11 @@ fn handle_http_connection_with_timeout(
                         "error": format!("invalid action payload: {err}")
                     }))
                     .map_err(|e| io::Error::other(e.to_string()))?;
-                    write_http_response(&stream, "400 Bad Request", "application/json", &out)
+                    write_resp("400 Bad Request", "application/json", &out)
                 }
             }
         }
-        _ => write_http_response(
-            &stream,
+        _ => write_resp(
             "404 Not Found",
             "application/json",
             br#"{"error":"not found"}"#,
@@ -835,11 +811,40 @@ fn handle_http_connection_with_timeout(
     }
 }
 
-fn write_http_response(
+fn write_all_with_deadline(
+    mut stream: &TcpStream,
+    mut buf: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "overall response write deadline exceeded",
+            ));
+        };
+        let _ = stream.set_write_timeout(Some(rem.max(Duration::from_millis(1))));
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write response bytes to stream",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn write_http_response_with_deadline(
     mut stream: &TcpStream,
     status: &str,
     content_type: &str,
     body: &[u8],
+    deadline: Instant,
 ) -> io::Result<()> {
     let mut head_buf = [0u8; 512];
     let mut cur = io::Cursor::new(&mut head_buf[..]);
@@ -851,11 +856,18 @@ fn write_http_response(
     let head_len = cur.position() as usize;
     if head_len + body.len() <= head_buf.len() {
         head_buf[head_len..head_len + body.len()].copy_from_slice(body);
-        stream.write_all(&head_buf[..head_len + body.len()])?;
+        write_all_with_deadline(stream, &head_buf[..head_len + body.len()], deadline)?;
     } else {
-        stream.write_all(&head_buf[..head_len])?;
-        stream.write_all(body)?;
+        write_all_with_deadline(stream, &head_buf[..head_len], deadline)?;
+        write_all_with_deadline(stream, body, deadline)?;
     }
+    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "overall response write deadline exceeded before flush",
+        ));
+    };
+    let _ = stream.set_write_timeout(Some(rem.max(Duration::from_millis(1))));
     stream.flush()
 }
 
@@ -1099,5 +1111,27 @@ mod tests {
         );
 
         srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn write_http_response_enforces_cumulative_write_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_handle = thread::spawn(move || {
+            let _client = TcpStream::connect(addr).unwrap();
+            thread::sleep(Duration::from_millis(80));
+        });
+        let (server_stream, _) = listener.accept().unwrap();
+        let expired = Instant::now() - Duration::from_millis(1);
+        let err = write_http_response_with_deadline(
+            &server_stream,
+            "200 OK",
+            "application/json",
+            b"{}",
+            expired,
+        )
+        .expect_err("expired write deadline must fail closed with TimedOut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        client_handle.join().unwrap();
     }
 }

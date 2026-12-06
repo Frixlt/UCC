@@ -963,6 +963,8 @@ impl UpgradeBundleV2ToV3 {
         let mut seen_ed_pks = BTreeSet::new();
         let mut seen_ml_pks = BTreeSet::new();
         let mut saw_v2_anchor = false;
+        let mut revoked_legacy_v2_key_ids = BTreeSet::new();
+        let mut revoked_legacy_v2_ed25519_keys = BTreeSet::new();
         for (map_key, rec) in &self.keys {
             match rec {
                 VersionedKeyRecord::V2(v2) => {
@@ -1040,6 +1042,9 @@ impl UpgradeBundleV2ToV3 {
                                     });
                                 }
                             }
+                            revoked_legacy_v2_key_ids.insert(v2.key_id.clone());
+                            revoked_legacy_v2_ed25519_keys
+                                .insert(v2.ed25519_public_key_hex.clone());
                         }
                     }
                     if v2.key_id == trusted_v2_key_id {
@@ -1150,6 +1155,8 @@ impl UpgradeBundleV2ToV3 {
             min_schema_version: E6_REGISTRY_SCHEMA_VERSION,
             keys: v3_keys,
             records: BTreeMap::new(),
+            revoked_legacy_v2_key_ids,
+            revoked_legacy_v2_ed25519_keys,
         })
     }
 }
@@ -1256,6 +1263,8 @@ pub struct TrustedE6Registry {
     min_schema_version: u32,
     keys: BTreeMap<String, SigningKeyRecord>,
     records: BTreeMap<String, SignedEvidenceRecord>,
+    revoked_legacy_v2_key_ids: BTreeSet<String>,
+    revoked_legacy_v2_ed25519_keys: BTreeSet<String>,
 }
 
 impl Default for TrustedE6Registry {
@@ -1265,6 +1274,8 @@ impl Default for TrustedE6Registry {
             min_schema_version: E6_REGISTRY_SCHEMA_VERSION,
             keys: BTreeMap::new(),
             records: BTreeMap::new(),
+            revoked_legacy_v2_key_ids: BTreeSet::new(),
+            revoked_legacy_v2_ed25519_keys: BTreeSet::new(),
         }
     }
 }
@@ -1318,6 +1329,8 @@ impl TrustedE6Registry {
             min_schema_version: floor.min_schema_version,
             keys: anchors,
             records: BTreeMap::new(),
+            revoked_legacy_v2_key_ids: BTreeSet::new(),
+            revoked_legacy_v2_ed25519_keys: BTreeSet::new(),
         })
     }
 
@@ -1357,9 +1370,12 @@ impl TrustedE6Registry {
         ml_dsa_87_public_key_hex: &str,
     ) -> Result<(), RegistryError> {
         if self
-            .keys
-            .values()
-            .any(|existing| existing.ed25519_public_key_hex == ed25519_public_key_hex)
+            .revoked_legacy_v2_ed25519_keys
+            .contains(ed25519_public_key_hex)
+            || self
+                .keys
+                .values()
+                .any(|existing| existing.ed25519_public_key_hex == ed25519_public_key_hex)
         {
             return Err(RegistryError::DuplicatePublicKey {
                 public_key_hex: ed25519_public_key_hex.to_string(),
@@ -1399,7 +1415,7 @@ impl TrustedE6Registry {
         for prefix in &allowed_capability_prefixes {
             validate_identifier_field("allowed_capability_prefixes", prefix)?;
         }
-        if self.keys.contains_key(&key_id) {
+        if self.keys.contains_key(&key_id) || self.revoked_legacy_v2_key_ids.contains(&key_id) {
             return Err(RegistryError::DuplicateKeyId { key_id });
         }
         self.ensure_unique_public_keys(&ed25519_public_key_hex, &ml_dsa_87_public_key_hex)?;
@@ -1460,7 +1476,9 @@ impl TrustedE6Registry {
         for prefix in &new_allowed_capability_prefixes {
             validate_identifier_field("new_allowed_capability_prefixes", prefix)?;
         }
-        if self.keys.contains_key(&new_key_id) {
+        if self.keys.contains_key(&new_key_id)
+            || self.revoked_legacy_v2_key_ids.contains(&new_key_id)
+        {
             return Err(RegistryError::DuplicateKeyId { key_id: new_key_id });
         }
         self.ensure_unique_public_keys(&new_ed25519_public_key_hex, &new_ml_dsa_87_public_key_hex)?;
@@ -1734,7 +1752,16 @@ impl TrustedE6Registry {
                     inner_id: key_rec.key_id.clone(),
                 });
             }
-            if !seen_ed_pks.insert(key_rec.ed25519_public_key_hex.as_str()) {
+            if self.revoked_legacy_v2_key_ids.contains(&key_rec.key_id) {
+                return Err(RegistryError::DuplicateKeyId {
+                    key_id: key_rec.key_id.clone(),
+                });
+            }
+            if self
+                .revoked_legacy_v2_ed25519_keys
+                .contains(&key_rec.ed25519_public_key_hex)
+                || !seen_ed_pks.insert(key_rec.ed25519_public_key_hex.as_str())
+            {
                 return Err(RegistryError::DuplicatePublicKey {
                     public_key_hex: key_rec.ed25519_public_key_hex.clone(),
                 });
@@ -2971,5 +2998,125 @@ mod tests {
         let reg = TrustedE6Registry::with_durable_floor(raised).unwrap();
         assert_eq!(reg.registry_epoch(), 9);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_v2_to_v3_blocks_reuse_of_revoked_legacy_v2_key_id_and_ed25519_key() {
+        let v2_anchor_sk = Ed25519SigningKey::from_bytes(&[0x31u8; 32]);
+        let v2_anchor_pk_hex = encode_hex(&v2_anchor_sk.verifying_key().to_bytes());
+        let v2_revoked_sk = Ed25519SigningKey::from_bytes(&[0x32u8; 32]);
+        let v2_revoked_pk_hex = encode_hex(&v2_revoked_sk.verifying_key().to_bytes());
+
+        let v3_signer =
+            MaintainerSigner::from_seed_bytes("maint-v3-1", [0x41u8; 32], [0x42u8; 32]).unwrap();
+        let fresh_signer =
+            MaintainerSigner::from_seed_bytes("maint-v3-2", [0x43u8; 32], [0x44u8; 32]).unwrap();
+
+        let mut keys = BTreeMap::new();
+        keys.insert(
+            "maint-v2-root".to_string(),
+            VersionedKeyRecord::V2(LegacySigningKeyRecordV2 {
+                key_id: "maint-v2-root".to_string(),
+                ed25519_public_key_hex: v2_anchor_pk_hex.clone(),
+                status: KeyStatus::RotatedOut {
+                    rotated_at_epoch: 4,
+                },
+                created_at_epoch: 1,
+                revocation_reason: None,
+            }),
+        );
+        keys.insert(
+            "maint-v2-revoked".to_string(),
+            VersionedKeyRecord::V2(LegacySigningKeyRecordV2 {
+                key_id: "maint-v2-revoked".to_string(),
+                ed25519_public_key_hex: v2_revoked_pk_hex.clone(),
+                status: KeyStatus::Revoked {
+                    revoked_at_epoch: 3,
+                },
+                created_at_epoch: 1,
+                revocation_reason: Some("compromised legacy v2 key".to_string()),
+            }),
+        );
+        keys.insert(
+            v3_signer.key_id().to_string(),
+            VersionedKeyRecord::V3(SigningKeyRecord {
+                key_id: v3_signer.key_id().to_string(),
+                ed25519_public_key_hex: v3_signer.ed25519_public_key_hex(),
+                ml_dsa_87_public_key_hex: v3_signer.ml_dsa_87_public_key_hex(),
+                key_fingerprint_sha256: v3_signer.key_fingerprint_sha256(),
+                owner_role: "release-maintainer".to_string(),
+                status: KeyStatus::Active,
+                created_at_epoch: 5,
+                expires_at_epoch: None,
+                allowed_capability_prefixes: vec![],
+                revocation_reason: None,
+            }),
+        );
+
+        let mut upgrade = UpgradeBundleV2ToV3 {
+            target_schema_version: E6_REGISTRY_SCHEMA_VERSION,
+            registry_epoch: 5,
+            signature_algorithm: SignatureAlgorithm::HybridEd25519MlDsa87,
+            keys,
+            v2_continuity_signer_key_id: "maint-v2-root".to_string(),
+            v2_continuity_ed25519_signature_hex: String::new(),
+            v3_self_attestation_key_id: v3_signer.key_id().to_string(),
+            v3_self_attestation_signature: HybridSignature {
+                ed25519_signature_hex: String::new(),
+                ml_dsa_87_signature_hex: String::new(),
+            },
+        };
+        let payload = upgrade.canonical_signing_payload();
+        upgrade.v2_continuity_ed25519_signature_hex =
+            encode_hex(&v2_anchor_sk.sign(&payload).to_bytes());
+        upgrade.v3_self_attestation_signature = v3_signer.sign_payload_hybrid(&payload).unwrap();
+
+        let mut reg = upgrade
+            .verify_and_upgrade("maint-v2-root", &v2_anchor_pk_hex, 4)
+            .expect("valid v2->v3 upgrade");
+
+        // Reusing revoked legacy v2 key_id must fail in register_public_key and rotate_key.
+        assert_eq!(
+            reg.register_public_key(
+                "maint-v2-revoked",
+                "release-maintainer",
+                fresh_signer.ed25519_public_key_hex(),
+                fresh_signer.ml_dsa_87_public_key_hex(),
+                None,
+                vec![],
+            ),
+            Err(RegistryError::DuplicateKeyId {
+                key_id: "maint-v2-revoked".to_string(),
+            })
+        );
+        assert_eq!(
+            reg.rotate_key(
+                v3_signer.key_id(),
+                "maint-v2-revoked",
+                "release-maintainer",
+                fresh_signer.ed25519_public_key_hex(),
+                fresh_signer.ml_dsa_87_public_key_hex(),
+                None,
+                vec![],
+            ),
+            Err(RegistryError::DuplicateKeyId {
+                key_id: "maint-v2-revoked".to_string(),
+            })
+        );
+
+        // Reusing revoked legacy v2 Ed25519 public key under a new key_id must also fail.
+        assert_eq!(
+            reg.register_public_key(
+                "maint-v3-reused-ed",
+                "release-maintainer",
+                v2_revoked_pk_hex.clone(),
+                fresh_signer.ml_dsa_87_public_key_hex(),
+                None,
+                vec![],
+            ),
+            Err(RegistryError::DuplicatePublicKey {
+                public_key_hex: v2_revoked_pk_hex,
+            })
+        );
     }
 }

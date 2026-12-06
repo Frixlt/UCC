@@ -249,6 +249,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: main
+          persist-credentials: false
           token: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
 
       - name: Download staged release artifacts
@@ -287,7 +288,12 @@ jobs:
             fi
             NOTES_TMP="$(mktemp)"
             trap 'rm -f "$NOTES_TMP"' EXIT
-            git fetch --no-tags --depth=1 origin "refs/tags/${GITHUB_REF_NAME}"
+                        AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            echo "::add-mask::${AUTH_B64}"
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git fetch --no-tags --depth=1 origin "refs/tags/${GITHUB_REF_NAME}"
             if git show "FETCH_HEAD:docs/releases/${VERSION}.md" > "$NOTES_TMP" 2>/dev/null \
               && grep -q '[^[:space:]]' "$NOTES_TMP"; then
               gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
@@ -340,11 +346,19 @@ jobs:
           BRANCH="chore/pkgbuild-sha256-v${VERSION}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
+                    AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
           git checkout -b "$BRANCH"
           git add PKGBUILD "$DKMS_PKGBUILD"
           git commit -m "chore(pkgbuild): update _release_sha256 for v${VERSION}"
-          git push --force-with-lease origin "HEAD:refs/heads/$BRANCH"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git push --force-with-lease origin "HEAD:refs/heads/$BRANCH"
 
           PR_NUM="$(gh pr list --base main --head "$BRANCH" --state open --json number --jq '.[0].number')"
           if [ -n "$PR_NUM" ]; then
