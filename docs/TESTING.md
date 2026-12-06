@@ -345,7 +345,7 @@ CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/` plu
 
 ## 5. CI Workflow Structure
 
-The repository ships **7** GitHub Actions workflows (pinning all **17** unique actions across **71** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, and `fix/**`, on `pull_request`, and via `workflow_dispatch`), plus `codeql.yml` (CodeQL static analysis), `coverage.yml` (Codecov via `cargo-llvm-cov`), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`), and `scorecard.yml` (OpenSSF Scorecard).
+The repository ships **7** GitHub Actions workflows (pinning all **17** unique actions across **71** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, `phase2/**`, and `phase3/**`, on `pull_request`, and via `workflow_dispatch`), plus `codeql.yml` (CodeQL static analysis), `coverage.yml` (Codecov via `cargo-llvm-cov`), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`), and `scorecard.yml` (OpenSSF Scorecard).
 
 ### `.github/workflows/build.yml` (`Build & Test`)
 
