@@ -2351,47 +2351,60 @@ impl UccdBackend for LiveUccdBackend {
                 | ucc_hardware::PlatformBackendKind::WindowsWmi
         ) && !self.is_vendor_unsupported()
             && self.platform.is_available();
-        // #52: Driver capability alone is not EC ownership — Uwcc also requires an active
-        // claimed dead-man lease, and TuxedoIo/Mock require completed hardware activation.
-        let driver_ec_verified = if !hw_available {
+        let lifecycle_active = !self.is_shutting_down()
+            && !matches!(
+                dto.lifecycle,
+                ucc_contracts::LifecycleState::Suspending
+                    | ucc_contracts::LifecycleState::Suspended
+                    | ucc_contracts::LifecycleState::ShuttingDown
+                    | ucc_contracts::LifecycleState::Stopped
+            );
+        // #52: Separate read-only EC driver/sensor availability from protected lease ownership.
+        // In auto-fan mode on a compatible Uwcc driver without a claimed dead-man lease, EC
+        // availability can be healthy while ownership remains `Free`.
+        let ec_driver_available = if !hw_available || !lifecycle_active {
             false
         } else {
             match kind {
                 ucc_hardware::PlatformBackendKind::Uwcc => {
                     super::system_info::classify_uwcc_deadman_health(self.uwcc_info).0
-                        && self.platform.is_deadman_lease_claimed()
                 }
+                ucc_hardware::PlatformBackendKind::TuxedoIo
+                | ucc_hardware::PlatformBackendKind::Mock => true,
+                ucc_hardware::PlatformBackendKind::WindowsWmi
+                | ucc_hardware::PlatformBackendKind::Unsupported => false,
+            }
+        };
+        let ec_lease_owned = ec_driver_available
+            && !ucc_config::is_read_only_preview()
+            && matches!(dto.ownership, ucc_contracts::OwnershipState::Claimed(_))
+            && match kind {
+                ucc_hardware::PlatformBackendKind::Uwcc => self.platform.is_deadman_lease_claimed(),
                 ucc_hardware::PlatformBackendKind::TuxedoIo
                 | ucc_hardware::PlatformBackendKind::Mock => {
                     self.hardware_activated.load(Ordering::Acquire)
                 }
                 ucc_hardware::PlatformBackendKind::WindowsWmi
                 | ucc_hardware::PlatformBackendKind::Unsupported => false,
-            }
-        };
-        let ec_live_owned = hw_available
-            && driver_ec_verified
-            && !self.is_shutting_down()
-            && matches!(dto.ownership, ucc_contracts::OwnershipState::Claimed(_))
-            && !ucc_config::is_read_only_preview();
+            };
         // #52: Keep process lifecycle (`Running`) distinct from physical EC ownership and EC
         // domain availability without clobbering unrelated non-EC domains (sysfs/NVML/HID/BLE).
-        if !ec_live_owned {
+        if !ec_lease_owned {
             if matches!(dto.ownership, ucc_contracts::OwnershipState::Claimed(_)) {
                 dto.ownership = ucc_contracts::OwnershipState::Free;
             }
-            if dto.transition_status == "converged" {
+            if !ec_driver_available && dto.transition_status == "converged" {
                 dto.transition_status = "unknown".to_string();
             }
-            if dto.domain_health.get("ec").map(String::as_str) != Some("poisoned") {
-                dto.domain_health.insert(
-                    "ec".to_string(),
-                    if !hw_available || !driver_ec_verified {
-                        "unavailable".to_string()
-                    } else {
-                        "degraded".to_string()
-                    },
-                );
+            let current_ec = dto.domain_health.get("ec").map(String::as_str);
+            if current_ec != Some("poisoned") {
+                if !ec_driver_available {
+                    dto.domain_health
+                        .insert("ec".to_string(), "unavailable".to_string());
+                } else if !matches!(current_ec, Some("healthy" | "degraded" | "recovering")) {
+                    dto.domain_health
+                        .insert("ec".to_string(), "healthy".to_string());
+                }
             }
         }
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())

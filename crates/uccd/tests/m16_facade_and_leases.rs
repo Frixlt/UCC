@@ -1926,8 +1926,9 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
     assert_ne!(diag_win.transition_status, "converged");
 
     // 3. Uwcc with verified C03 EC + dead-man token:
-    //    - BEFORE lease is claimed (no activate_hardware/heartbeat): must report Free + ec="unavailable"!
-    //    - AFTER activate_hardware claims the dead-man lease: reports Claimed + ec="healthy".
+    //    - BEFORE lease is claimed (readable EC in auto-fan mode): reports Free + ec="healthy" with 0 HW writes.
+    //    - AFTER dead-man lease is claimed: reports Claimed + ec="healthy" with 0 HW writes.
+    //    - AFTER driver/device becomes unavailable: reports Free + ec="unavailable" + transition_status!="converged".
     //    - AFTER on_system_suspend resets the lease: reports Free + ec="unavailable".
     let tmp_ok = tempfile::tempdir().unwrap();
     let verified_info = ucc_hardware::uwcc::UwccInfo {
@@ -1937,6 +1938,7 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
         ..Default::default()
     };
     let ok_mock = Arc::new(MockPlatformBackend::new(uwcc_caps));
+    ok_mock.set_fan_temp(0, 48);
     let ok_backend = make_test_backend_with_sysfs(
         tmp_ok.path(),
         Arc::clone(&ok_mock),
@@ -1944,11 +1946,19 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
         Arc::new(MockClock::new()),
     )
     .with_uwcc_info(verified_info);
-    // Even after activate_hardware() in auto-fan mode, if the kernel dead-man lease is NOT
-    // claimed (is_deadman_lease_claimed() == false), diagnostics must report Free + unavailable.
+    // Readable EC without a protected dead-man lease (auto-fan mode): ownership is Free while
+    // domain_health["ec"] reflects readable EC availability ("healthy"), and GetDiagnosticsJSON
+    // performs zero hardware writes.
     ok_backend.activate_hardware();
+    assert_eq!(ok_mock.read_fan_temp(0).ok(), Some(48));
+    let writes_before_diag = ok_mock.journal().len();
     let diag_unclaimed: GetDiagnosticsResponseDto =
         serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(
+        ok_mock.journal().len(),
+        writes_before_diag,
+        "GetDiagnosticsJSON must remain strictly read-only"
+    );
     assert_eq!(
         diag_unclaimed.ownership,
         OwnershipState::Free,
@@ -1957,15 +1967,20 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
     );
     assert_eq!(
         diag_unclaimed.domain_health.get("ec").map(String::as_str),
-        Some("unavailable"),
-        "C03 driver without a claimed kernel dead-man lease must not report healthy EC"
+        Some("healthy"),
+        "readable C03 EC in auto-fan mode without a dead-man lease must report ec=healthy"
     );
-    assert_ne!(diag_unclaimed.transition_status, "converged");
 
-    // Once the kernel dead-man lease is claimed, diagnostics report Claimed + healthy.
+    // Once the kernel dead-man lease is claimed, diagnostics report Claimed + healthy (still read-only).
     ok_mock.set_mock_deadman_lease_claimed(true);
+    let writes_before_claimed_diag = ok_mock.journal().len();
     let diag_ok: GetDiagnosticsResponseDto =
         serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(
+        ok_mock.journal().len(),
+        writes_before_claimed_diag,
+        "GetDiagnosticsJSON must remain strictly read-only"
+    );
     assert!(
         matches!(diag_ok.ownership, OwnershipState::Claimed(_)),
         "verified live Uwcc EC with claimed lease must report Claimed ownership, got {:?}",
@@ -1975,6 +1990,18 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
         diag_ok.domain_health.get("ec").map(String::as_str),
         Some("healthy")
     );
+
+    // If the underlying driver/device becomes unavailable, ownership drops to Free and ec="unavailable".
+    ok_mock.set_available(false);
+    let diag_dev_unavail: GetDiagnosticsResponseDto =
+        serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_dev_unavail.ownership, OwnershipState::Free);
+    assert_eq!(
+        diag_dev_unavail.domain_health.get("ec").map(String::as_str),
+        Some("unavailable")
+    );
+    assert_ne!(diag_dev_unavail.transition_status, "converged");
+    ok_mock.set_available(true);
 
     // Suspend resets the dead-man lease and drops Claimed / healthy.
     ok_backend.on_system_suspend();
@@ -1994,7 +2021,7 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
         Some("unavailable")
     );
 
-    // Resume before re-claim must stay Free/unavailable until lease is actually re-claimed.
+    // Resume with readable EC before lease re-claim reports Free + ec="healthy" until claimed.
     ok_backend.on_system_resume();
     let diag_resumed_unclaimed: GetDiagnosticsResponseDto =
         serde_json::from_str(&ok_backend.get_diagnostics_json()).unwrap();
@@ -2004,7 +2031,7 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
             .domain_health
             .get("ec")
             .map(String::as_str),
-        Some("unavailable")
+        Some("healthy")
     );
     ok_mock.set_mock_deadman_lease_claimed(true);
     let diag_resumed: GetDiagnosticsResponseDto =
@@ -2027,16 +2054,18 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
         Some("unavailable")
     );
 
-    // 4. TuxedoIo reports Free before activate_hardware() and Claimed after activate_hardware().
+    // 4. TuxedoIo reports Free (healthy when driver available, unavailable when absent) before
+    //    activate_hardware(), and Claimed + healthy after activate_hardware().
     let tmp_tux = tempfile::tempdir().unwrap();
     let mut tux_caps = PlatformCapabilities {
         backend: ucc_hardware::PlatformBackendKind::TuxedoIo,
         ..Default::default()
     };
     tux_caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    let tux_mock = Arc::new(MockPlatformBackend::new(tux_caps));
     let tux_backend = make_test_backend_with_sysfs(
         tmp_tux.path(),
-        Arc::new(MockPlatformBackend::new(tux_caps)),
+        Arc::clone(&tux_mock),
         Arc::new(MockSysfs::new()),
         Arc::new(MockClock::new()),
     );
@@ -2046,8 +2075,17 @@ fn issue_52_diagnostics_ec_ownership_matches_driver_and_deadman_health() {
     assert_eq!(diag_tux_pre.ownership, OwnershipState::Free);
     assert_eq!(
         diag_tux_pre.domain_health.get("ec").map(String::as_str),
+        Some("healthy")
+    );
+    tux_mock.set_available(false);
+    let diag_tux_unavail: GetDiagnosticsResponseDto =
+        serde_json::from_str(&tux_backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_tux_unavail.ownership, OwnershipState::Free);
+    assert_eq!(
+        diag_tux_unavail.domain_health.get("ec").map(String::as_str),
         Some("unavailable")
     );
+    tux_mock.set_available(true);
     tux_backend.activate_hardware();
     let diag_tux_post: GetDiagnosticsResponseDto =
         serde_json::from_str(&tux_backend.get_diagnostics_json()).unwrap();
