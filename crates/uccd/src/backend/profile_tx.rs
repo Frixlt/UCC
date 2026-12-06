@@ -396,7 +396,7 @@ impl LiveUccdBackend {
                 reapply_pending,
                 Some((&self.profile_commit_epoch, commit_epoch)),
             );
-        } else if is_ad_hoc_apply_profile || matches!(temp_profile_op, TempProfileOp::Set { .. }) {
+        } else {
             self.facade.state_store().commit_transition(|st| {
                 st.applied.mode_reapply_pending = reapply_pending;
                 if reapply_pending {
@@ -2848,7 +2848,10 @@ impl LiveUccdBackend {
                     TempProfileOp::Clear,
                 ) {
                     ApplyOutcome::Committed => {
-                        let revoked_leases = self.facade.revoke_temp_profile_leases_for(profile_id);
+                        let revoked_leases = self.facade.revoke_temp_profile_leases_for_profile(
+                            profile_id,
+                            Some(&prev_active.name),
+                        );
                         if !prev_active.odm_power_limits.is_empty()
                             && fallback_profile.odm_power_limits.is_empty()
                             && self.platform.is_available()
@@ -2951,6 +2954,11 @@ impl LiveUccdBackend {
             if self.read_rw(&self.active_profile).id == profile_id {
                 continue;
             }
+            let deleted_name = self
+                .read_rw(&self.settings)
+                .profiles
+                .get(profile_id)
+                .map(|p| p.name.clone());
             let deleted = self
                 .update_settings(|s| {
                     s.profiles.remove(profile_id)?;
@@ -2974,7 +2982,9 @@ impl LiveUccdBackend {
                 {
                     *self.lock_mutex(&self.last_applied_profile_state) = None;
                 }
-                let revoked_leases = self.facade.revoke_temp_profile_leases_for(profile_id);
+                let revoked_leases = self
+                    .facade
+                    .revoke_temp_profile_leases_for_profile(profile_id, deleted_name.as_deref());
                 drop(_guard);
                 if revoked_leases > 0 {
                     self.reconcile_expired_temp_profile_leases();

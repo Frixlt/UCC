@@ -599,6 +599,17 @@ impl LeaseManager {
             if st.leases.contains_key(&lease_id) {
                 continue;
             }
+            if snap.handle.scope == LeaseScope::SessionBound {
+                if let Some(ref sess) = snap.handle.session {
+                    if let Some(&(revoked_gen, _)) =
+                        st.revoked_sessions.get(sess.connection_id.as_str())
+                    {
+                        if sess.generation <= revoked_gen {
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some(exp) = snap.handle.expires_at_awake_ns {
                 st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
             }

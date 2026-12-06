@@ -2782,12 +2782,14 @@ impl LiveUccdBackend {
 
     pub(super) fn resolve_temp_profile_alias(&self, profile_id: &str) -> String {
         let s = self.read_rw(&self.settings);
-        if s.get_profile(profile_id).is_some()
-            || s.profiles
-                .values()
-                .any(|p| p.name.eq_ignore_ascii_case(profile_id))
+        if let Some(p) = s.get_profile(profile_id) {
+            p.id.clone()
+        } else if let Some(p) = s
+            .profiles
+            .values()
+            .find(|p| p.name.eq_ignore_ascii_case(profile_id))
         {
-            profile_id.to_string()
+            p.id.clone()
         } else {
             match profile_id.to_ascii_lowercase().as_str() {
                 "performance" | "high_performance" => {

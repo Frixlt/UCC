@@ -719,7 +719,7 @@ impl UwccBackend {
             ));
         }
         let offset_raw = offset as u8;
-        let _ec_guard = self.lock_ec_rmw();
+        let ec_guard = self.lock_ec_rmw();
         let prev_offset = self.transport.ec_read(uwcc_ec_reg::CTGP_WATTS)?;
         let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CTGP_DB_CTRL)?;
         let next_ctrl = prev_ctrl | uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT;
@@ -728,9 +728,14 @@ impl UwccBackend {
         let mut mutated_ctrl = false;
         let rollback = |mutated_offset: bool, mutated_ctrl: bool| {
             if mutated_ctrl {
-                let _ = self
-                    .transport
-                    .ec_write(uwcc_ec_reg::CTGP_DB_CTRL, prev_ctrl);
+                let mask = uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT;
+                let set_bits = prev_ctrl & mask;
+                let _ = self.rmw_ec_bits_locked(
+                    &ec_guard,
+                    uwcc_ec_reg::CTGP_DB_CTRL,
+                    set_bits,
+                    mask & !set_bits,
+                );
             }
             if mutated_offset {
                 let _ = self
@@ -798,7 +803,7 @@ impl UwccBackend {
             .map_err(|_| PlatformError::InvalidArgument("Power limit out of byte range"))?;
         let tpp_target: u8 = if raw > 0 { 0xFF } else { 0x00 };
 
-        let _ec_guard = self.lock_ec_rmw();
+        let ec_guard = self.lock_ec_rmw();
         let prev_tpp = self.transport.ec_read(uwcc_ec_reg::DB_TPP_TARGET)?;
         let prev_db = self.transport.ec_read(uwcc_ec_reg::DYNAMIC_BOOST_WATTS)?;
         let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CTGP_DB_CTRL)?;
@@ -814,9 +819,15 @@ impl UwccBackend {
         let mut mutated_ctrl = false;
         let rollback = |mutated_tpp: bool, mutated_db: bool, mutated_ctrl: bool| {
             if mutated_ctrl {
-                let _ = self
-                    .transport
-                    .ec_write(uwcc_ec_reg::CTGP_DB_CTRL, prev_ctrl);
+                let mask =
+                    uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT;
+                let set_bits = prev_ctrl & mask;
+                let _ = self.rmw_ec_bits_locked(
+                    &ec_guard,
+                    uwcc_ec_reg::CTGP_DB_CTRL,
+                    set_bits,
+                    mask & !set_bits,
+                );
             }
             if mutated_db {
                 let _ = self

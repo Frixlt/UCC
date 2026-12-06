@@ -25,9 +25,6 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 ASL_PATH = pathlib.Path(__file__).resolve().parent / "uwcc_vm_ssdt.asl"
 PROBE_C_PATH = pathlib.Path(__file__).resolve().parent / "guest_probe.c"
 UWCC_MOD_SRC = REPO_ROOT / "kernel" / "uwcc-rs"
-FALLBACK_QEMU = pathlib.Path(
-    "/home/frixit/Projects/yaoshi-coreboot-port/host-tools/usr/bin/qemu-system-x86_64"
-)
 
 OBS_LINE_RE = re.compile(r"^UWCC_OBS:([A-Z]) ([0-9A-F]{4}) ([0-9A-F]{4})$")
 DMESG_BAD_PATTERNS = [
@@ -61,8 +58,6 @@ def resolve_qemu(explicit: str | None) -> tuple[pathlib.Path, dict[str, str], li
     on_path = shutil.which("qemu-system-x86_64")
     if on_path:
         candidates.append(pathlib.Path(on_path))
-    if FALLBACK_QEMU.is_file():
-        candidates.append(FALLBACK_QEMU)
 
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
@@ -150,8 +145,9 @@ def create_cpio_newc(staging: pathlib.Path, out_gz: pathlib.Path) -> None:
         cwd=staging,
         input=cpio_input.encode("utf-8"),
     )
-    with gzip.GzipFile(filename="", mode="wb", fileobj=out_gz.open("wb"), mtime=0) as gz:
-        gz.write(cpio_bytes)
+    with out_gz.open("wb") as raw_f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz:
+            gz.write(cpio_bytes)
 
 
 def build_guest_initramfs(
@@ -330,13 +326,14 @@ def qmp_suspend_wakeup_watcher(
     sock: socket.socket | None = None
     while not stop_ev.is_set() and time.monotonic() < deadline:
         if qmp_sock.exists():
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 s.settimeout(0.5)
                 s.connect(str(qmp_sock))
                 sock = s
                 break
             except OSError:
+                s.close()
                 time.sleep(0.05)
         else:
             time.sleep(0.05)
@@ -529,6 +526,7 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            errors="replace",
         )
         serial_lines: list[str] = []
         done_seen_at: list[float] = []
@@ -546,26 +544,33 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         serial_thread = threading.Thread(target=_drain_serial, daemon=True)
         serial_thread.start()
 
-        deadline = time.monotonic() + float(args.timeout)
-        while proc.poll() is None:
-            now = time.monotonic()
-            if done_seen_at and (now - done_seen_at[0]) >= 1.5 and not qmp_state["request_quit"]:
-                qmp_state["request_quit"] = True
-            if now >= deadline:
+        try:
+            deadline = time.monotonic() + float(args.timeout)
+            while proc.poll() is None:
+                now = time.monotonic()
+                if done_seen_at and (now - done_seen_at[0]) >= 1.5 and not qmp_state["request_quit"]:
+                    qmp_state["request_quit"] = True
+                if now >= deadline:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    serial_thread.join(timeout=2.0)
+                    qmp_stop.set()
+                    qmp_thread.join(timeout=2.0)
+                    tail = "\n".join("".join(serial_lines).splitlines()[-80:])
+                    raise RuntimeError(
+                        f"QEMU timed out after {args.timeout}s (qmp={qmp_state}). Tail:\n{tail}"
+                    )
+                time.sleep(0.1)
+        finally:
+            if proc.poll() is None:
                 proc.kill()
-                proc.wait(timeout=5)
-                serial_thread.join(timeout=2.0)
-                qmp_stop.set()
-                qmp_thread.join(timeout=2.0)
-                tail = "\n".join("".join(serial_lines).splitlines()[-80:])
-                raise RuntimeError(
-                    f"QEMU timed out after {args.timeout}s (qmp={qmp_state}). Tail:\n{tail}"
-                )
-            time.sleep(0.1)
-
-        serial_thread.join(timeout=2.0)
-        qmp_stop.set()
-        qmp_thread.join(timeout=2.0)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            serial_thread.join(timeout=2.0)
+            qmp_stop.set()
+            qmp_thread.join(timeout=2.0)
         serial_out = "".join(serial_lines)
         if proc.returncode != 0:
             tail = "\n".join(serial_out.splitlines()[-80:])

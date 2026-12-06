@@ -22,7 +22,7 @@ inline QJsonObject inspectDriverHealth(const QString &root="/",std::optional<boo
   else if(backendReady && !*backendReady) issues << "Служба запущена без рабочего аппаратного интерфейса. После загрузки драйвера перезапустите uccd.service.";
   QFile board(path("sys/class/dmi/id/board_name"));
   const QString model=board.open(QIODevice::ReadOnly) ? QString::fromUtf8(board.readAll()).trimmed() : QString{};
-  if(QStringList{"YAOSHI Series-X6AR55xY","X6AR55xY","X6AR5xxY"}.contains(model)) {
+  if(!uwccLoaded && QStringList{"YAOSHI Series-X6AR55xY","X6AR55xY","X6AR5xxY"}.contains(model)) {
     const QDir leds(path("sys/class/leds"));
     if(leds.entryList({"rgb:kbd_backlight*"},QDir::Dirs|QDir::NoDotAndDotDot).isEmpty()) issues << "Не обнаружен драйвер RGB-клавиатуры ITE 8291.";
     if(!QFileInfo::exists(leds.filePath("rgb:lightbar/multi_intensity")) && !QFileInfo::exists(leds.filePath("lightbar/multi_intensity"))) issues << "Не обнаружен аппаратный интерфейс Lightbar.";

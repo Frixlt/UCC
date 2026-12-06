@@ -35,7 +35,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 dbus-run-session -- cargo test --workspace --locked --no-fail-fast
 ```
 
-Targeted run for the core daemon, client, and tooling crates (add `-p ucc-hardware -p ucc-lighting` to cover all 12 workspace crates):
+Targeted run for the core daemon, client, and tooling crates (add `-p ucc-contracts -p ucc-daemon-core -p ucc-hardware -p ucc-lighting` to cover all 12 workspace crates):
 
 ```bash
 dbus-run-session -- cargo test --locked \
@@ -45,23 +45,25 @@ dbus-run-session -- cargo test --locked \
 
 In CI (`.github/workflows/build.yml`), workspace tests run on both the pinned toolchain (`1.99.1`) and MSRV (`1.89.0`) with `--locked --no-fail-fast`.
 
-### Rust Workspace Inventory (10 Crates, 121 Integration Targets)
+### Rust Workspace Inventory (12 Crates, 130 Integration Targets)
 
 All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-session -- cargo test --workspace --locked`:
 
 | Crate | Integration Targets | Integration Suites (`crates/<crate>/tests/`) |
 | --- | ---: | --- |
 | `ucc-core` | 12 | `core_charging_and_fans`, `core_display_and_thresholds`, `core_edge_cases`, `core_profile_invariants`, `core_serialization`, `core_validation_rules`, `cpu_and_cooling_properties`, `domain_validation`, `dto_mapping`, `power_policy_properties`, `property_invariants`, `release_v1_regressions` |
-| `ucc-config` | 17 | `config_and_import_fuzz_corpus`, `config_atomic_writes`, `config_backup_and_defaults`, `config_edge_cases`, `config_file_permissions`, `config_hardening_regression`, `config_persistence`, `config_policy_parsing`, `config_schema_migration`, `config_security`, `config_thresholds_and_restore`, `config_validation`, `corruption_recovery`, `offline_import`, `platform_backend_settings`, `settings_manager_tests`, `windows_platform_paths` |
+| `ucc-contracts` | 0 | Unit tests only (canonical DTO & command wire contracts) |
+| `ucc-daemon-core` | 6 | `executor_eventbus_and_controllers`, `hardware_port_dispatch`, `p0_barrier_and_lifecycle`, `tx_fault_matrix_and_journal`, `wave_c_round1_regressions`, `wave_d_issues` |
+| `ucc-config` | 18 | `config_and_import_fuzz_corpus`, `config_atomic_writes`, `config_backup_and_defaults`, `config_edge_cases`, `config_file_permissions`, `config_hardening_regression`, `config_persistence`, `config_policy_parsing`, `config_schema_migration`, `config_security`, `config_thresholds_and_restore`, `config_validation`, `corruption_recovery`, `offline_import`, `platform_backend_settings`, `settings_manager_tests`, `windows_platform_paths` |
 | `ucc-hardware` | 36 | `cooler_protocol`, `cooler_stress_tests`, `cooling_engine`, `cpu_topology_and_control`, `fake_bluez_cooler`, `fan_ewma_and_cpu_properties`, `hardware_backends`, `hardware_device_discovery`, `hardware_driver_contracts`, `hardware_fan_and_cooler`, `hardware_ioctl_bounds`, `hardware_platform_profile`, `hardware_probe_matrix`, `hardware_safety`, `hardware_sysfs_guards`, `hardware_traits`, `ioctl_abi`, `ioctl_preconditions`, `metrics_and_ble_fuzz_corpus`, `metrics_codec_and_ble_properties`, `nvml_device_lifecycle`, `nvml_edge_cases`, `nvml_error_handling`, `nvml_guard`, `nvml_memory_and_bdf`, `nvml_telemetry_abi`, `platform_backend`, `power_devices_and_tunables`, `sysfs_failure_matrix`, `sysfs_path_containment`, `telemetry_suite`, `uwcc_backend`, `vendor_detection`, `windows_power_display_lid`, `windows_wmi_backend`, `winrt_ble_cooler` |
 | `ucc-dbus` | 10 | `auth_tests`, `contract_tests`, `dbus_auth_and_payloads`, `dbus_introspection_parity`, `dbus_method_dispatch`, `dbus_security_limits`, `dbus_skeleton`, `ipc_framing`, `named_pipe_ipc`, `v1_security_regressions` |
-| `uccd` | 11 | `a2_backend_regressions`, `a2_lifecycle_regressions`, `daemon_concurrency_and_faults`, `daemon_integration`, `daemon_lid_and_reconcile`, `daemon_policies`, `daemon_security`, `fault_matrix`, `import_check_corpus`, `uwcc_backend_integration`, `windows_service_lifecycle` |
-| `ucc-cli` | 10 | `cli_daemon_integration`, `cli_error_handling`, `cli_fan_and_dbus`, `cli_fan_payload_validation`, `cli_hotkeys_json_readonly`, `cli_options_and_flags`, `cli_phase_a_regressions`, `cli_security`, `cli_tests`, `cli_v1_regressions` |
+| `uccd` | 13 | `a2_backend_regressions`, `a2_lifecycle_regressions`, `daemon_concurrency_and_faults`, `daemon_integration`, `daemon_lid_and_reconcile`, `daemon_policies`, `daemon_security`, `fault_matrix`, `import_check_corpus`, `uwcc_backend_integration`, `windows_service_lifecycle` |
+| `ucc-cli` | 11 | `cli_daemon_integration`, `cli_error_handling`, `cli_fan_and_dbus`, `cli_fan_payload_validation`, `cli_hotkeys_json_readonly`, `cli_options_and_flags`, `cli_phase_a_regressions`, `cli_security`, `cli_tests`, `cli_v1_regressions` |
 | `ucc-desktop` | 8 | `pidfd_terminator`, `tray_actions`, `tray_lifecycle_and_timeouts`, `tray_menu`, `tray_reconnect`, `tray_security`, `tray_state_sync`, `window_activation` |
-| `ucc-session-agent` | 4 | `session_agent_integration`, `session_alerts_state`, `session_lid_and_display`, `session_refresh_and_timeouts` |
+| `ucc-session-agent` | 3 | `session_agent_integration`, `session_alerts_state`, `session_lid_and_display`, `session_refresh_and_timeouts` |
 | `ucc-lighting` | 9 | `hid_transport`, `hidraw_linux_transport`, `lighting_device_controls`, `lighting_hidraw_interface`, `lighting_protocol`, `lighting_safety`, `lighting_tests`, `phase1_lighting_fixes`, `windows_hid_transport` |
 | `xtask` | 4 | `build_verification`, `deployment_security`, `maintenance_workflows`, `packaging_contracts` |
-| **Total** | **121** | **12 workspace crates (unit + integration suites)** |
+| **Total** | **130** | **12 workspace crates (unit + integration suites)** |
 
 ---
 
@@ -86,13 +88,18 @@ rustfmt --edition 2021 --check \
 rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o "$OUT_DIR/uwcc_ring_buffer_test"
 "$OUT_DIR/uwcc_ring_buffer_test"
 
-rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o "$OUT_DIR/uwcc_validation_test"
+rustc --edition 2021 --test -o "$OUT_DIR/uwcc_validation_test" - << 'EOF'
+#[path = "kernel/uwcc-rs/src/validation_gen.rs"]
+mod validation_gen;
+#[path = "kernel/uwcc-rs/src/validation.rs"]
+mod validation;
+EOF
 "$OUT_DIR/uwcc_validation_test"
 ```
 
 ### C11 and C++20 UAPI ABI Layout Checks
 
-Verify `kernel/uwcc-rs/include/uapi/uwcc.h` compiles cleanly under strict C11 and C++20 and preserves exact ioctl struct sizes (`uwcc_ec_reg` = 4, `uwcc_smrw` = 68, `uwcc_pwup` = 8, `uwcc_info` = 16, `uwcc_wmi_event` = 16, `uwcc_gpu_power` = 8, `uwcc_mux_state` = 8):
+Verify `kernel/uwcc-rs/include/uapi/uwcc.h` compiles cleanly under strict C11 and C++20 and preserves exact ioctl struct sizes (`uwcc_ec_reg` = 4, `uwcc_smrw` = 68, `uwcc_pwup` = 8, `uwcc_info` = 16, `uwcc_wmi_event` = 16, `uwcc_gpu_power` = 8, `uwcc_mux_state` = 8, `uwcc_heartbeat` = 24):
 
 ```bash
 OUT_DIR="${TMPDIR:-/tmp}"
@@ -109,6 +116,7 @@ _Static_assert(sizeof(struct uwcc_info) == 16, "uwcc_info");
 _Static_assert(sizeof(struct uwcc_wmi_event) == 16, "uwcc_wmi_event");
 _Static_assert(sizeof(struct uwcc_gpu_power) == 8, "uwcc_gpu_power");
 _Static_assert(sizeof(struct uwcc_mux_state) == 8, "uwcc_mux_state");
+_Static_assert(sizeof(struct uwcc_heartbeat) == 24, "uwcc_heartbeat");
 int main(void) { return 0; }
 EOF
 "$OUT_DIR/uwcc_uapi_abi"

@@ -620,6 +620,16 @@ impl UccdFacade {
     /// `payload["profile_id"]` matches `profile_id` when that custom profile is deleted.
     #[must_use]
     pub fn revoke_temp_profile_leases_for(&self, profile_id: &str) -> usize {
+        self.revoke_temp_profile_leases_for_profile(profile_id, None)
+    }
+
+    /// Revokes active `TempProfile` leases targeting `profile_id` (case-insensitive) or its
+    /// display `profile_name` when a custom profile is deleted.
+    pub fn revoke_temp_profile_leases_for_profile(
+        &self,
+        profile_id: &str,
+        profile_name: Option<&str>,
+    ) -> usize {
         let now_ns = self.clock.awake_now().as_nanos();
         let core_auth = AuthContext {
             principal: CallerPrincipal::unix_uid(0, None),
@@ -629,11 +639,16 @@ impl UccdFacade {
         let (_, active) = self.lease_manager.active_leases(now_ns);
         let mut revoked = 0usize;
         for h in active {
+            let matches_target = h
+                .payload
+                .get("profile_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|t| {
+                    t.eq_ignore_ascii_case(profile_id)
+                        || profile_name.is_some_and(|n| !n.is_empty() && t.eq_ignore_ascii_case(n))
+                });
             if h.resource == LeaseResource::TempProfile
-                && h.payload
-                    .get("profile_id")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(profile_id)
+                && matches_target
                 && self
                     .lease_manager
                     .release_authorized(h.lease_id, &core_auth, now_ns)

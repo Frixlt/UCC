@@ -57,9 +57,12 @@ static int read_sysfs_str(const char *path, char *buf, size_t len)
 	if (fd < 0)
 		return -errno;
 	n = read(fd, buf, len - 1);
+	if (n < 0) {
+		int saved_errno = errno;
+		close(fd);
+		return -saved_errno;
+	}
 	close(fd);
-	if (n < 0)
-		return -errno;
 	buf[n] = '\0';
 	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
 		buf[n - 1] = '\0';
@@ -76,9 +79,10 @@ static int read_sysfs_long(const char *path, long *out)
 	if (rc < 0)
 		return rc;
 	errno = 0;
-	*out = strtol(buf, &end, 10);
+	long val = strtol(buf, &end, 10);
 	if (errno != 0 || end == buf || *end != '\0')
 		return -EINVAL;
+	*out = val;
 	return 0;
 }
 
@@ -245,17 +249,35 @@ static void test_hwmon_telemetry(void)
 	}
 
 	snprintf(path, sizeof(path), "%s/temp1_input", base);
-	read_sysfs_long(path, &t1);
+	if (read_sysfs_long(path, &t1) != 0) {
+		record_result("hwmon_telemetry", 0, "temp1_input read failed");
+		return;
+	}
 	snprintf(path, sizeof(path), "%s/temp2_input", base);
-	read_sysfs_long(path, &t2);
+	if (read_sysfs_long(path, &t2) != 0) {
+		record_result("hwmon_telemetry", 0, "temp2_input read failed");
+		return;
+	}
 	snprintf(path, sizeof(path), "%s/fan1_input", base);
-	read_sysfs_long(path, &f1);
+	if (read_sysfs_long(path, &f1) != 0) {
+		record_result("hwmon_telemetry", 0, "fan1_input read failed");
+		return;
+	}
 	snprintf(path, sizeof(path), "%s/fan2_input", base);
-	read_sysfs_long(path, &f2);
+	if (read_sysfs_long(path, &f2) != 0) {
+		record_result("hwmon_telemetry", 0, "fan2_input read failed");
+		return;
+	}
 	snprintf(path, sizeof(path), "%s/pwm1", base);
-	read_sysfs_long(path, &p1);
+	if (read_sysfs_long(path, &p1) != 0) {
+		record_result("hwmon_telemetry", 0, "pwm1 read failed");
+		return;
+	}
 	snprintf(path, sizeof(path), "%s/pwm2", base);
-	read_sysfs_long(path, &p2);
+	if (read_sysfs_long(path, &p2) != 0) {
+		record_result("hwmon_telemetry", 0, "pwm2 read failed");
+		return;
+	}
 
 	if (t1 != 52000 || t2 != 46000 || f1 != 3000 || f2 != 2800 || p1 != 128 || p2 != 102) {
 		snprintf(detail, sizeof(detail),
@@ -281,7 +303,7 @@ static void test_ioctl_ec_smrw_pwup_wmi_gpu_mux(void)
 	struct uwcc_pwup pwup;
 	struct uwcc_gpu_power gp;
 	struct uwcc_mux_state mux;
-	struct uwcc_wmi_event ev1, ev2;
+	struct uwcc_wmi_event ev1 = {0}, ev2 = {0};
 	struct pollfd pfd;
 	const uint8_t expected_smrw[12] = {
 		0x2D, 0x41, 0x5A, 0x1E, 0x19, 0x14,
