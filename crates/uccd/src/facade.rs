@@ -652,6 +652,7 @@ impl UccdFacade {
     #[must_use]
     pub fn pending_expired_temp_profile_target_lazy(
         &self,
+        has_active_temp_profile: bool,
         base_profile_id_fn: impl FnOnce() -> String,
     ) -> Option<(String, String)> {
         let now_ns = self.clock.awake_now().as_nanos();
@@ -681,6 +682,7 @@ impl UccdFacade {
             return Some((lease_target, base_id));
         }
         if converged_without_reapply
+            && !has_active_temp_profile
             && !snap.desired.base_profile_id.is_empty()
             && *cur == snap.desired.base_profile_id
         {
@@ -747,17 +749,22 @@ impl UccdFacade {
         mode_reapply_pending: bool,
     ) -> bool {
         let snap = self.state_store.load();
+        let base_stale =
+            !base_profile_id.is_empty() && snap.desired.base_profile_id != base_profile_id;
         if snap.desired.active_profile_id == target_id
             && snap.applied.mode_reapply_pending == mode_reapply_pending
+            && !base_stale
         {
             return false;
         }
         drop(snap);
         let now_ns = self.clock.awake_now().as_nanos();
         let commit_res = self.state_store.try_commit_transition_result(None, |st| {
-            if st.desired.active_profile_id == target_id
-                && st.applied.mode_reapply_pending == mode_reapply_pending
-            {
+            let active_changed = st.desired.active_profile_id != target_id
+                || st.applied.mode_reapply_pending != mode_reapply_pending;
+            let base_changed =
+                !base_profile_id.is_empty() && st.desired.base_profile_id != base_profile_id;
+            if !active_changed && !base_changed {
                 return Err(());
             }
             let active_lease_target = self
@@ -774,6 +781,12 @@ impl UccdFacade {
             if expected != target_id {
                 return Err(());
             }
+            if base_changed {
+                st.desired.base_profile_id = base_profile_id.to_string();
+            }
+            if !active_changed {
+                return Ok(None);
+            }
             st.desired.active_profile_id = target_id.to_string();
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
@@ -786,9 +799,9 @@ impl UccdFacade {
             } else if *st.transition_status == TransitionStatus::PartialDegraded {
                 *st.transition_status = TransitionStatus::Converged;
             }
-            Ok(target_id.to_string())
+            Ok(Some(target_id.to_string()))
         });
-        if let Ok((rev, _, profile_id)) = commit_res {
+        if let Ok((rev, _, Some(profile_id))) = commit_res {
             self.event_bus.emit_state(SystemEvent::ProfileApplied {
                 profile_id,
                 keyboard_profile_id: String::new(),

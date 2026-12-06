@@ -2420,8 +2420,10 @@ impl LiveUccdBackend {
         if self.expire_due_power_requests() && self.facade.allows_mutation() {
             self.reconcile_power_state(false);
         }
-        if let Some((target_id, base_id)) =
-            self.facade.pending_expired_temp_profile_target_lazy(|| {
+        let has_active_temp_profile = self.read_rw(&self.temp_profile_name).is_some();
+        if let Some((target_id, base_id)) = self
+            .facade
+            .pending_expired_temp_profile_target_lazy(has_active_temp_profile, || {
                 self.base_profile_id_for_current_power_state()
             })
         {

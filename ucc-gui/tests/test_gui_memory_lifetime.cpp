@@ -251,12 +251,19 @@ private slots:
     enableCheck->setChecked( true );
     QVERIFY( !pollTimer->isActive() );
 
-    // Showing the tab starts polling; hiding stops it.
+    // Showing the tab on sub-tab 0 ("System (CPU / GPU)") keeps water-cooler polling paused;
+    // switching to sub-tab 1 ("Water Cooler") starts polling, and hiding or switching back stops it.
     tab.show();
+    QVERIFY( !pollTimer->isActive() );
+    subTabs->setCurrentIndex( 1 );
     QVERIFY( pollTimer->isActive() );
     tab.hide();
     QVERIFY( !pollTimer->isActive() );
     tab.show();
+    QVERIFY( pollTimer->isActive() );
+    subTabs->setCurrentIndex( 0 );
+    QVERIFY( !pollTimer->isActive() );
+    subTabs->setCurrentIndex( 1 );
     QVERIFY( pollTimer->isActive() );
 
     // Disable support while checkbox is still checked -> tab hidden AND timer stopped.
