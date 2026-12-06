@@ -122,7 +122,6 @@ fn odm_tdp_step_double_writes_and_rolls_back_both_odm_and_tdp_on_stale_revision(
     assert_eq!(stale_rep.outcome, TxOutcome::RolledBack);
     assert_eq!(port.read_tdp().unwrap(), vec![45, 55, 65]);
     assert_eq!(port.read_odm_mode().unwrap(), Some(2));
-    let _ = std::fs::remove_file(&journal_path);
 }
 
 #[derive(Clone, Copy)]
@@ -309,6 +308,8 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
     assert_eq!(s_to_comp.load(Ordering::SeqCst), 0);
 
     // 5a. RollbackErr -> PartiallyApplied + mode_reapply_pending = true.
+    store.commit_transition(|st| st.applied.mode_reapply_pending = false);
+    assert!(!store.snapshot().applied.mode_reapply_pending);
     let s_rbe = FaultyTxStep::new("ec.rbe", FaultMode::RollbackErr);
     let s_fail0 = FaultyTxStep::new("ec.fail0", FaultMode::ApplyErr);
     let r_rbe = engine.execute(
@@ -327,6 +328,8 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
     assert!(r_rbe.mode_reapply_pending);
 
     // 5b. EC thermal override conflict -> PartiallyApplied without overwriting override.
+    store.commit_transition(|st| st.applied.mode_reapply_pending = false);
+    assert!(!store.snapshot().applied.mode_reapply_pending);
     let s_ov = FaultyTxStep::new("ec.fan", FaultMode::ThermalOverrideConflict);
     let s_ov_comp = Arc::clone(&s_ov.compensated);
     let s_ov_attempts = Arc::clone(&s_ov.compensate_attempts);
@@ -420,8 +423,6 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
     assert_eq!(r_rec.outcome, TxOutcome::Unknown);
     assert!(r_rec.durability_unknown);
     assert!(store.snapshot().applied.durability_unknown);
-
-    let _ = std::fs::remove_file(&journal_path);
 }
 
 #[test]
@@ -508,6 +509,4 @@ fn tx_journal_enospc_torn_tail_downgrade_fail_closed_and_tx_id_resume() {
         f.sync_all().unwrap();
     }
     assert!(journal.replay_and_recover().is_err());
-
-    let _ = std::fs::remove_file(&journal_path);
 }

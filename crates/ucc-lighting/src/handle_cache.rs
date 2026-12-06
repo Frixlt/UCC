@@ -45,10 +45,11 @@ impl<H> HandleSlotCache<H> {
 
     fn evict_slot(&self, key: &str, slot: &HandleSlot<H>) {
         let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if map
-            .get(key)
-            .is_some_and(|cur| Arc::ptr_eq(cur, slot) && cur.try_lock().is_ok_and(|g| g.is_none()))
-        {
+        if map.get(key).is_some_and(|cur| {
+            Arc::ptr_eq(cur, slot)
+                && Arc::strong_count(cur) == 2
+                && cur.try_lock().is_ok_and(|g| g.is_none())
+        }) {
             map.remove(key);
         }
     }

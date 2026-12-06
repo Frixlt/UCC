@@ -219,7 +219,6 @@ fn cpp_header_ioctl_abi_matches_rust_byte_for_byte() {
             parsed.insert(k.to_string(), v.to_string());
         }
     }
-    #[cfg(target_pointer_width = "64")]
     assert_eq!(
         parsed.get("PTR_SIZE").map(String::as_str),
         Some("8"),

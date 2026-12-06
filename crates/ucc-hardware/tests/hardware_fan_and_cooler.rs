@@ -495,10 +495,10 @@ fn p1_cpu_controller_rolls_back_on_partial_core_failure() {
 
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
-    fs::write(root.join("present"), "0-1").unwrap();
-    fs::write(root.join("possible"), "0-1").unwrap();
+    fs::write(root.join("present"), "0-2").unwrap();
+    fs::write(root.join("possible"), "0-2").unwrap();
 
-    for idx in 0..2 {
+    for idx in 0..3 {
         let cpu = root.join(format!("cpu{idx}"));
         let cpufreq = cpu.join("cpufreq");
         fs::create_dir_all(&cpufreq).unwrap();
@@ -553,13 +553,21 @@ fn p1_cpu_controller_rolls_back_on_partial_core_failure() {
 
     // Verify set_enabled_cores rolls back earlier core mutations in reverse order.
     fs::write(root.join("cpu1/online"), "0").unwrap();
+    fs::write(root.join("cpu2/online"), "0").unwrap();
     let mut ops: Vec<(u32, bool)> = Vec::new();
-    let err = ctrl.set_enabled_cores(&[0, 1], |core, enable| {
+    let err = ctrl.set_enabled_cores(&[0, 1, 2], |core, enable| {
         ops.push((core.core_index, enable));
-        false
+        if core.core_index == 2 && enable {
+            return false;
+        }
+        core.write_online(enable).is_ok()
     });
     assert!(err.is_err());
-    assert_eq!(ops, vec![(1, true)]);
+    assert_eq!(ops, vec![(1, true), (2, true), (1, false)]);
+    assert_eq!(
+        fs::read_to_string(root.join("cpu1/online")).unwrap().trim(),
+        "0"
+    );
 }
 
 #[test]

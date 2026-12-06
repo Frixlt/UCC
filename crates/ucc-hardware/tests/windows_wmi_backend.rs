@@ -230,11 +230,10 @@ fn windows_wmi_backend_reads_and_writes_ec_within_bounds() {
 }
 
 #[test]
-fn fan_duty_write_failure_rolls_back_manual_mode_only_when_previously_auto() {
+fn manual_fan_write_fails_closed_preserving_existing_fan_mode_bits() {
     // C03 / M16.WIN-PREVIEW-SAFETY: manual fan control fails closed before touching EC registers.
     let transport = Arc::new(MockWmiEcTransport::new(true));
     transport.set_reg(ec_reg::FAN_MANUAL_MODE, 0);
-    transport.set_fail_write_reg(Some(ec_reg::CPU_FAN_DUTY));
 
     let backend =
         WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());

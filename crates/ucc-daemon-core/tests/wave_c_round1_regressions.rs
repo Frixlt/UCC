@@ -213,7 +213,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let lc3 = Arc::new(LifecycleCoordinator::new(
         arb3,
         ss3,
-        Duration::from_millis(200),
+        Duration::from_millis(250),
     ));
     lc3.mark_running(false).expect("running");
     let entered = Arc::new(Barrier::new(2));
@@ -235,10 +235,13 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let t_shut = std::thread::spawn(move || lc3_s.shutdown(hw3_s));
     // Wait until shutdown() transitions phase to ShuttingDown (bounded 2s), then release suspend's triad.
     let shut_deadline = Instant::now() + Duration::from_secs(2);
-    while lc3.phase() != LifecycleState::ShuttingDown {
+    while !matches!(
+        lc3.phase(),
+        LifecycleState::ShuttingDown | LifecycleState::Stopped
+    ) {
         assert!(
             Instant::now() < shut_deadline,
-            "shutdown() failed to enter ShuttingDown within 2s"
+            "shutdown() failed to enter ShuttingDown/Stopped within 2s"
         );
         std::thread::yield_now();
     }

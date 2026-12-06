@@ -548,10 +548,11 @@ fn uwcc_backend_toggles_only_usb_uvc_rgb_ir_webcam_over_mock_sysfs() {
             .as_deref(),
         Some("1")
     );
+    let expected_suffix = std::path::Path::new("1-6").join("authorized");
     assert!(sysfs
         .journal()
         .iter()
-        .all(|w| w.path.to_string_lossy().contains("1-6/authorized")));
+        .all(|w| w.path.ends_with(&expected_suffix)));
 
     backend.set_webcam(true).unwrap();
     assert!(backend.read_webcam().unwrap());
