@@ -561,3 +561,121 @@ fn uwcc_system_info_handles_mux_active_dgpu_and_discrete_boot_mode() {
         "system info must omit `mux` when MUX is unsupported, got: {no_mux_info}"
     );
 }
+
+#[test]
+fn uwcc_mux_state_tracks_pending_boot_mode_and_cold_reboot_required() {
+    use ucc_hardware::{
+        UwccMuxState, UwccTransport, UWCC_MUX_ACTIVE_DGPU, UWCC_MUX_MODE_DGPU_ONLY,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sysfs = Arc::new(MockSysfs::new());
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    transport.set_mux_state(UwccMuxState {
+        active_gpu: UWCC_MUX_ACTIVE_DGPU,
+        boot_mode: UWCC_MUX_MODE_DGPU_ONLY,
+    });
+    let uwcc_platform: Arc<dyn PlatformBackend> = Arc::new(UwccBackend::new(
+        Arc::clone(&transport) as Arc<dyn UwccTransport>,
+        None,
+        Some(Arc::clone(&sysfs) as Arc<dyn Sysfs>),
+    ));
+    let backend = build_backend_with_platform(tmp.path(), uwcc_platform, sysfs);
+
+    let initial: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(initial["bootMode"], "dgpu_only");
+    assert_eq!(initial["pendingBootMode"], Value::Null);
+    assert_eq!(initial["coldRebootRequired"], false);
+
+    assert!(backend.set_mux_boot_mode("mshybrid"));
+    // Keep active DPMF/boot_mode as dgpu_only until cold reboot while tracking SDMF/pendingBootMode.
+    transport.set_mux_state(UwccMuxState {
+        active_gpu: UWCC_MUX_ACTIVE_DGPU,
+        boot_mode: UWCC_MUX_MODE_DGPU_ONLY,
+    });
+
+    let pending: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(pending["bootMode"], "dgpu_only");
+    assert_eq!(pending["pendingBootMode"], "mshybrid");
+    assert_eq!(pending["coldRebootRequired"], true);
+
+    assert!(backend.set_mux_boot_mode("dgpu_only"));
+    let cleared: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(cleared["pendingBootMode"], Value::Null);
+    assert_eq!(cleared["coldRebootRequired"], false);
+}
+
+#[test]
+fn uwcc_mux_prefers_uniwill_oem_magic_efivar_and_falls_back_on_mismatch() {
+    use ucc_hardware::{
+        efi_mux::{
+            UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET, UNIWILL_OEM_MAGIC_EFIVAR_ATTRS,
+            UNIWILL_OEM_MAGIC_EFIVAR_LEN, UNIWILL_OEM_MAGIC_EFIVAR_REL_PATH,
+        },
+        UwccMuxState, UwccTransport, UWCC_MUX_ACTIVE_IGPU, UWCC_MUX_MODE_MSHYBRID,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let efivar_path = tmp.path().join(UNIWILL_OEM_MAGIC_EFIVAR_REL_PATH);
+    std::fs::create_dir_all(efivar_path.parent().expect("efivar parent")).expect("mkdir");
+    let mut initial_bytes = [0x55u8; UNIWILL_OEM_MAGIC_EFIVAR_LEN];
+    initial_bytes[..4].copy_from_slice(&UNIWILL_OEM_MAGIC_EFIVAR_ATTRS);
+    initial_bytes[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET] = 3; // mshybrid
+    std::fs::write(&efivar_path, initial_bytes).expect("write OemMagicVariable");
+
+    let sysfs = Arc::new(MockSysfs::new());
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    transport.set_mux_state(UwccMuxState {
+        active_gpu: UWCC_MUX_ACTIVE_IGPU,
+        boot_mode: UWCC_MUX_MODE_MSHYBRID,
+    });
+    let uwcc_platform: Arc<dyn PlatformBackend> = Arc::new(UwccBackend::new(
+        Arc::clone(&transport) as Arc<dyn UwccTransport>,
+        None,
+        Some(Arc::clone(&sysfs) as Arc<dyn Sysfs>),
+    ));
+    let backend = build_backend_with_platform(tmp.path(), uwcc_platform, sysfs);
+
+    assert!(backend.set_mux_boot_mode("dgpu_only"));
+    let updated_bytes = std::fs::read(&efivar_path).expect("read updated OemMagicVariable");
+    assert_eq!(updated_bytes[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET], 2);
+    // MockUwccTransport::mux_set updates its internal state; verify it was NOT invoked.
+    assert_eq!(
+        transport.mux_get().expect("mux_get").boot_mode,
+        UWCC_MUX_MODE_MSHYBRID
+    );
+
+    let pending: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(pending["bootMode"], "mshybrid");
+    assert_eq!(pending["pendingBootMode"], "dgpu_only");
+    assert_eq!(pending["coldRebootRequired"], false);
+
+    // Reverting restores OemMagicVariable offset 0x66 to 3 and clears pendingBootMode.
+    assert!(backend.set_mux_boot_mode("mshybrid"));
+    let reverted_bytes = std::fs::read(&efivar_path).expect("read reverted OemMagicVariable");
+    assert_eq!(reverted_bytes[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET], 3);
+    let reverted: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(reverted["pendingBootMode"], Value::Null);
+    assert_eq!(reverted["coldRebootRequired"], false);
+
+    // Mismatched OemMagicVariable falls back to UWCC_IOC_MUX_SET and sets coldRebootRequired=true.
+    let mut mismatch_bytes = initial_bytes;
+    mismatch_bytes[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET] = 1; // igpu_only != mshybrid
+    std::fs::write(&efivar_path, mismatch_bytes).expect("write mismatched OemMagicVariable");
+    assert!(backend.set_mux_boot_mode("dgpu_only"));
+    assert_eq!(transport.mux_get().expect("mux_get").boot_mode, 2);
+    // Keep active DPMF/boot_mode as mshybrid until cold reboot while tracking pendingBootMode.
+    transport.set_mux_state(UwccMuxState {
+        active_gpu: UWCC_MUX_ACTIVE_IGPU,
+        boot_mode: UWCC_MUX_MODE_MSHYBRID,
+    });
+    let fallback: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(fallback["pendingBootMode"], "dgpu_only");
+    assert_eq!(fallback["coldRebootRequired"], true);
+}

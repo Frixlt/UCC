@@ -5,6 +5,7 @@ pub mod cpu;
 pub mod detection;
 pub mod devices;
 pub mod drm_kms;
+pub mod efi_mux;
 pub mod fan_controller;
 pub mod ioctl;
 pub mod nvml;
@@ -54,6 +55,10 @@ pub use detection::{
     ChassisFamily, ChassisProfile, CpuVendor, DeviceCapabilities, DeviceVendor, DmiInfo, DmiQuirks,
     DmiTuple, LaptopManufacturer, UniwillDeviceID, CTGP_HIDDEN_DEVICES, SUPPORTED_DEVICE_SKUS,
     WATER_COOLER_DEVICES,
+};
+pub use efi_mux::{
+    oem_mux_mode_matches_boot_mode, read_uniwill_oem_mux_mode, try_write_uniwill_oem_mux_mode,
+    UniwillOemMuxWriteOutcome,
 };
 pub use fan_controller::{
     spawn_fan_worker, FanController, FanTickSnapshot, FanWorkerConfig, FanWorkerHandle,

@@ -14,7 +14,8 @@
    - Модули `ring_buffer.rs` и `validation.rs` не зависят от `std` (`no_std`) и тестируются на хосте отдельно от дерева ядра (`rustc --edition 2021 --test`).
 2. **Минимальный C FFI-шим (`kernel/uwcc-rs/src/acpi_shim.c`, `acpi_shim.h`)**:
    - регистрирует символьное устройство `/dev/uwcc` (`struct miscdevice`) с полным набором `struct file_operations` (`.open`, `.unlocked_ioctl`, `.compat_ioctl`, `.read`, `.poll`), делегируя валидацию, диспетчеризацию и работу с очередью событий в Rust;
-   - оборачивает вызовы Linux 7.3+, не имеющие стабильных безопасных Rust-обёрток в ядре: `acpi_evaluate_integer` / `acpi_evaluate_object` для устройства ACPI `INOU0000` (`ECRR`, `ECRW`, `SMRW`, `PWUP`, `PWBT`, `PWDB`) и Display MUX (`MXDS`, `MXDM`), современный `struct wmi_driver` (`wmi_driver_register` / `wmi_driver_unregister`) и `hwmon_device_register_with_info`;
+   - оборачивает вызовы Linux 7.3+, не имеющие стабильных безопасных Rust-обёрток в ядре: `acpi_evaluate_integer` / `acpi_evaluate_object` для устройства ACPI `INOU0000` (`ECRR`, `ECRW`, `SMRW`, `PWUP`, `PWBT`, `PWDB`), Display MUX (`MXDS`/`MXDM` с верифицированным DSDT `TPNV` fallback `DPMF`/`SDMF`/`SSMP` `0xB8` при загрузке в `dGPU-only`), современный `struct wmi_driver` (`wmi_driver_register` / `wmi_driver_unregister`) и `hwmon_device_register_with_info`;
+   - при наличии отложенной смены загрузочного режима MUX выставляет `reboot_mode = REBOOT_COLD` и (на x86 при `FADT.reset_register == SystemIO 0xCF9` с `reset_value == 0x06`) повышает `acpi_gbl_FADT.reset_value` до `0x0E` (`FULL_RST`) в `uwcc_reboot_notify` (`SYS_RESTART`) для чистого перезапуска ОС в UEFI POST. Для штатного переключения `uccd` в первую очередь использует проверенную EFI-переменную Uniwill `OemMagicVariable` (`9f33f85c-13ca-4fd1-9c4a-96217722c593`, смещение payload `0x62` -> UEFI-модуль `OemDisplayModeDxe`, который синхронно обновляет `Setup`, `SaSetup` и `PchSetup` и выполняет `outb(0x0E, 0xCF9)` при обычной перезагрузке без активации `TpvSetup`/`TpvDxe`), откатываясь на `UWCC_IOC_MUX_SET` (`MXDM` / DSDT `TPNV` `SMI 0xB8` -> `TpvDxe`) только при отсутствии или несовпадении схемы `OemMagicVariable`. Особенность прошивки AMI `N.1.33MRO62` для пути `TpvDxe`: при `TpvSetup[0] == 1` UEFI-модуль `TpvDxe` не обновляет `PchSetup` и сам инициирует вторичный сброс через жёстко зашитый `outb(0x06, 0xCF9)`; если этот внутренний сброс прошивки зависает с чёрным экраном, однократное выключение и включение кнопкой питания загружает систему напрямую в уже применённый режим GPU без повторного двойного рестарта;
    - сериализует обращения к EC через `mutex` (`uwcc_ec_lock`), защищает состояние драйвера через `spinlock_t` (`uwcc_state_lock`) и ускоряет чтение `hwmon` за счёт кэша (`uwcc_cache_lock`, иерархия `uwcc_ec_lock -> uwcc_cache_lock`) с оппортунистическим tear-free обновлением `FAN0`/`FAN1` (`uwcc_fan_rpm_seq`, окно `50 мс`) и сбросом на записях вентиляторов, восстановлении авто-режима и PM resume.
 
 **Лицензия и clean-room:** все файлы в `kernel/uwcc-rs/` распространяются под лицензией `GPL-2.0-only` (UAPI-заголовок с `WITH Linux-syscall-note`). Реализация выполнена по открытой спецификации ACPI `INOU0000` и HID-протоколов ITE без проприетарных или OEM-компонентов.
@@ -49,7 +50,7 @@
 - `UWCC_FLAG_HAS_HWMON` (`1 << 4`) — зарегистрировано устройство `/sys/class/hwmon/hwmonX`;
 - `UWCC_FLAG_HAS_PWBT` (`1 << 5`) — доступен метод `PWBT` (NVIDIA Base TGP);
 - `UWCC_FLAG_HAS_PWDB` (`1 << 6`) — доступен метод `PWDB` (NVIDIA Dynamic Boost);
-- `UWCC_FLAG_HAS_MUX` (`1 << 7`) — обнаружено устройство Display MUX (`MXDS` и `MXDM`);
+- `UWCC_FLAG_HAS_MUX` (`1 << 7`) — обнаружено устройство Display MUX: первично через ACPI `MXDS` + `MXDM` (`NvDDSN20` / `LCD0`), либо через верифицированный fallback на корневую область DSDT `TPNV` (`\TPNB`, `\TPNL`, `\VEND`, `\DPMF`, `\SDMF`, `\SSMP`) при загрузке в `dGPU-only`, когда AMI BIOS не загружает `NvDDSN20`;
 - `UWCC_FLAG_GPU_POWER_EIGHTH_WATTS` (`1 << 8`) — `UWCC_IOC_GPU_POWER` принимает значения `PWBT`/`PWDB` в единицах `1/8` Вт;
 - `UWCC_FLAG_HAS_DEADMAN` (`1 << 9`) — унаследованный write-only (`_IOW`) флаг dead-man switch (заменён C03);
 - `UWCC_FLAG_HAS_DEADMAN_TOKEN` (`1 << 10`) — C03 read/write (`_IOWR`) dead-man switch с монотонным токеном аренды, выдаваемым ядром.
@@ -64,8 +65,8 @@
 | `UWCC_IOC_SMRW` | `_IOWR('U', 0x04, struct uwcc_smrw)` | Чтение `/dev/uwcc` | Чтение до 64 байт таблицы заводских пределов `SMRW` |
 | `UWCC_IOC_PWUP` | `_IOW('U', 0x05, struct uwcc_pwup)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Вызов метода `PWUP(enable, level)` (`0/0` или `1/1..=7`) |
 | `UWCC_IOC_GPU_POWER` | `_IOW('U', 0x06, struct uwcc_gpu_power)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Вызов `PWBT` (`0..=2400`) или `PWDB` (`0..=800`) в единицах `1/8` Вт (флаг `UWCC_FLAG_GPU_POWER_EIGHTH_WATTS = 1 << 8`) |
-| `UWCC_IOC_MUX_GET` | `_IOR('U', 0x07, struct uwcc_mux_state)` | Чтение `/dev/uwcc` | Чтение активного GPU (`MXDS(0)`) и BIOS-режима MUX (`MXDM(0)`) |
-| `UWCC_IOC_MUX_SET` | `_IOW('U', 0x08, struct uwcc_mux_state)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Запись BIOS-режима MUX на следующую загрузку (`MXDM(1..=4)`, `active_gpu == 0`) |
+| `UWCC_IOC_MUX_GET` | `_IOR('U', 0x07, struct uwcc_mux_state)` | Чтение `/dev/uwcc` | Чтение активного GPU (`MXDS(0)` или DSDT `DPMF`/EC `BLSC`) и BIOS-режима MUX (`MXDM(0)` или `\DPMF`) |
+| `UWCC_IOC_MUX_SET` | `_IOW('U', 0x08, struct uwcc_mux_state)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Запись BIOS-режима MUX на следующую загрузку (`MXDM(1..=4)` или запись в верифицированную `TPNV + 0x36` (`SDMF`) с триггером AMI SW SMI `0xB8` на порту `0xB2`, `active_gpu == 0`). Повторные вызовы с уже подготовленным режимом обрабатываются идемпотентно без повторного триггера AMI SW SMI `0xB8` (который иначе сбрасывает `TpvSetup[0]` и отменяет отложенное переключение). При изменении режима активирует `REBOOT_COLD` и `FADT CF9 0x0E` (`FULL_RST`) на `SYS_RESTART`. |
 | `UWCC_IOC_HEARTBEAT` | `_IOWR('U', 0x09, struct uwcc_heartbeat)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Захват (`UWCC_HB_CLAIM`, выдача `owner_generation`) и продление таймера ядерного dead-man switch (`5000..=30000` мс) |
 
 ### 2.3. Белый список записи EC и обработка ошибок
@@ -84,6 +85,35 @@
 - Уведомления WMI (GUID `ABBC0F72-8EA1-11D1-00A0-C90629100000`) помещаются в кольцевой буфер на `64` записи; при переполнении вытесняется самая старая запись с инкрементом счётчика `dropped`.
 - `read()` возвращает кратные `sizeof(struct uwcc_wmi_event)` (`16` байт) записи; при пустом буфере блокируется (`wait_event_interruptible`, `-ERESTARTSYS` при сигнале) либо возвращает `-EAGAIN` при `O_NONBLOCK`.
 - `poll()` регистрирует очередь ожидания и возвращает `EPOLLIN | EPOLLRDNORM` при наличии непрочитанных событий.
+
+### 2.5. Механизм переключения Display MUX (`OemMagicVariable` / `MXDM` / DSDT `TPNV` и `coreboot`)
+
+#### Чтение состояния (`UWCC_IOC_MUX_GET`)
+
+- **Primary (`MSHybrid` / `iGPU-only` / `coreboot`):** ACPI-методы `MXDS(0)` и `MXDM(0)` на узле `\_SB.PC00.RP09.PXSX.LCD0` (`SSDT NvDDSN20`).
+- **Fallback (`dGPU-only` на AMI BIOS):** в режиме `dGPU-only` прошивка AMI `N.1.33MRO62` не загружает таблицу `NvDDSN20` (`MXDS`/`MXDM` отсутствуют в ACPI). При инициализации `uwcc_rs` проверяет наличие и кросс-согласованность корневой DSDT-области `TPNV` (`\TPNB`, `\TPNL`, `\VEND`, `\DPMF`, `\SDMF`, `\SSMP`) через `acpi_os_map_iomem` (`VEND@0x31`, `DPMF@0x35`, `SDMF@0x36`), читает `boot_mode = \DPMF` и определяет `active_gpu` по `DPMF` или `\_SB.PC00.LPCB.EC0.BLSC`.
+
+#### Приоритет записи режима на следующую загрузку
+
+1. **Приоритет 1 — Uniwill OEM EFI `OemMagicVariable` (`crates/ucc-hardware/src/efi_mux.rs`, `uccd`):**
+   - Целевой объект: `/sys/firmware/efi/efivars/OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593` (`184` байта: `4`-байтовый заголовок атрибутов `07 00 00 00` (`NV | BS | RT`) + `0xB4` payload без контрольной суммы; целевой режим на смещении `0x62` в payload / `0x66` в файле `efivarfs`: `1 = iGPU-only`, `2 = dGPU-only`, `3 = MSHybrid`, `4 = Dynamic`).
+   - Перед записью выполняются fail-closed проверки: `O_NOFOLLOW`, `is_file()`, точная длина `184` байта, атрибуты `07 00 00 00`, кросс-чек текущего байта с `bootMode` из `/dev/uwcc` (или `pendingBootMode`, включая эквивалентность `3`/`4` в AMI `OemDisplayModeDxe`/`TpvDxe`), RAII-снятие и восстановление флага `FS_IMMUTABLE_FL` (`FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS`), одиночный `write(184)` без `O_TRUNC` и проверка чтением.
+   - Поведение прошивки AMI `N.1.33MRO62`: при следующей загрузке UEFI-модуль `OemDisplayModeDxe` обнаруживает `OemMagicVariable[0x62] != Setup[0xcd7]`, синхронно обновляет `OemMagicVariable`, `Setup[0xcd7]`, `SaSetup[0xb0..0xb1]` и `PchSetup[0x11b, 0x277]`, выполняет полный сброс `outb(0x0E, 0xCF9)` (`FULL_RST`) и на последующем старте синхронизирует EC `0x072A`. Флаг `TpvSetup[0]` остаётся `0x00`, поэтому `TpvDxe` не запускает `outb(0x06, 0xCF9)`. В D-Bus выставляется `pendingBootMode = <target>` и `coldRebootRequired = false` (достаточна штатная перезагрузка; `pendingBootMode` восстанавливается из `OemMagicVariable` после перезапуска `uccd`).
+   - Права systemd/NixOS: `uccd.service` и `nix/nixos-module.nix` открывают точечное исключение `ReadWritePaths=-/sys/firmware/efi/efivars/OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593` (при сохранении `ReadOnlyPaths=-/sys/firmware`) и `CAP_LINUX_IMMUTABLE`.
+2. **Приоритет 2 — Fallback через `/dev/uwcc` (`UWCC_IOC_MUX_SET`: `MXDM` / DSDT `TPNV` `SMI 0xB8`):**
+   - Используется только при отсутствии `OemMagicVariable`, несовпадении схемы/кросс-чека или ошибке записи в `efivarfs` (`coldRebootRequired = true`).
+   - Идемпотентный guard `uwcc_mux_staged_mode` в `acpi_shim.c` блокирует повторный вызов `AMI SW SMI 0xB8` с тем же `boot_mode` в пределах одной загрузки: в AMI-модуле `TpvSmm` повторный вызов с уже записанным режимом сбрасывает `TpvSetup[0]` из `0x01` в `0x00` и отменяет отложенное переключение.
+   - При наличии отложенной смены в `uwcc_reboot_notify` (`SYS_RESTART`) выставляются `reboot_mode = REBOOT_COLD` и `acpi_gbl_FADT.reset_value = 0x0E` (если `reset_register == SystemIO 0xCF9` и `reset_value == 0x06`).
+   - Ограничение AMI `N.1.33MRO62` на пути `TpvDxe`: `TpvDxe` не обновляет `PchSetup` и сам инициирует жёстко зашитый `outb(0x06, 0xCF9)`, что на данной прошивке может приводить к зависанию на чёрном экране до однократного выключения и включения кнопкой питания.
+
+#### Совместимость с `coreboot`
+
+- При загрузке под `coreboot` AMI-переменная `OemMagicVariable` отсутствует: `try_write_uniwill_oem_mux_mode()` возвращает `NotApplicable` без создания новых переменных NVRAM, префикс `-` в `ReadWritePaths` не препятствует старту `uccd.service`, а `uwcc_rs` выбирает нативный ACPI-бэкенд `MXDS`/`MXDM` (`UWCC_MUX_BACKEND_ACPI_METHODS`), не затрагивая DSDT `TPNV` и SMI `0xB8`.
+
+#### Верификация на оборудовании (`MECHREVO YAOSHI X6AR55xY`, `BIOS N.1.33MRO62`)
+
+- **`dGPU-only -> MSHybrid` (через `OemMagicVariable`):** штатный `sudo reboot` за `38 с` без чёрного экрана, панель `eDP-2` на Intel iGPU (`240/60 Hz`, `modeSource: "drm"`), `TpvSetup` обновлён в `00 03`, загружены все 26 `SSDT` (`MXDS`/`MXDM`).
+- **`MSHybrid -> dGPU-only` (из `ucc-gui` через `OemMagicVariable`):** штатная перезагрузка за `36 с` без чёрного экрана, панель `eDP-2` на NVIDIA RTX (`300/240/60 Hz`, `modeSource: "drm"`), `TpvSetup` обновлён в `00 02`, `uwcc_rs` автоматически активировал DSDT `TPNV` fallback (`dpmf=2`, `flags=0x5ff`) с `GetMuxStateJSON.available = true` и `writable = true`.
 
 ## 3. Карта нативного `hwmon` и изоляция `D3cold`
 

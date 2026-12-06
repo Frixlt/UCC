@@ -2064,7 +2064,16 @@ void MainWindow::applyMuxStateJson( const QJsonObject &obj )
   }
 
   const int idx = m_muxBootModeCombo->findData( bootMode );
-  if ( idx >= 0 )
+  const QString pendingBootMode = obj[QStringLiteral( "pendingBootMode" )].toString().trimmed().toLower();
+  const bool hasPending = !pendingBootMode.isEmpty() && pendingBootMode != bootMode;
+  const bool coldRebootRequired = obj[QStringLiteral( "coldRebootRequired" )].toBool( false );
+  const int pendingIdx = !pendingBootMode.isEmpty() ? m_muxBootModeCombo->findData( pendingBootMode ) : -1;
+  if ( pendingIdx >= 0 && pendingBootMode != bootMode )
+  {
+    m_muxBootModeCombo->setCurrentIndex( pendingIdx );
+    m_lastMuxBootMode = pendingBootMode;
+  }
+  else if ( idx >= 0 )
   {
     m_muxBootModeCombo->setCurrentIndex( idx );
     m_lastMuxBootMode = bootMode;
@@ -2074,9 +2083,31 @@ void MainWindow::applyMuxStateJson( const QJsonObject &obj )
     m_lastMuxBootMode.clear();
   }
   const QString modeText = idx >= 0 ? m_muxBootModeCombo->itemText( idx ) : bootMode;
-  m_muxStatusLabel->setText( m_muxWritable
-      ? QStringLiteral( "Current BIOS boot mode: %1" ).arg( modeText )
-      : QStringLiteral( "Current BIOS boot mode: %1 (read-only: firmware-managed)" ).arg( modeText ) );
+  const QString pendingText = pendingIdx >= 0 ? m_muxBootModeCombo->itemText( pendingIdx ) : pendingBootMode;
+  if ( hasPending && !pendingText.isEmpty() )
+  {
+    if ( !m_muxWritable )
+    {
+      m_muxStatusLabel->setText( QStringLiteral( "Current BIOS boot mode: %1 — pending: %2 (read-only: firmware-managed)" )
+                                     .arg( modeText, pendingText ) );
+    }
+    else if ( coldRebootRequired )
+    {
+      m_muxStatusLabel->setText( QStringLiteral( "Current BIOS boot mode: %1 — pending: %2 (full power-off / cold reboot required)" )
+                                     .arg( modeText, pendingText ) );
+    }
+    else
+    {
+      m_muxStatusLabel->setText( QStringLiteral( "Current BIOS boot mode: %1 — pending: %2 (reboot required)" )
+                                     .arg( modeText, pendingText ) );
+    }
+  }
+  else
+  {
+    m_muxStatusLabel->setText( m_muxWritable
+        ? QStringLiteral( "Current BIOS boot mode: %1" ).arg( modeText )
+        : QStringLiteral( "Current BIOS boot mode: %1 (read-only: firmware-managed)" ).arg( modeText ) );
+  }
   updateExperimentalLockState();
 }
 
@@ -2128,9 +2159,10 @@ void MainWindow::applyMuxBootMode()
       if ( ok )
       {
         m_lastMuxBootMode = mode;
-        statusBar()->showMessage( QStringLiteral( "Display MUX boot mode updated — reboot to apply" ), 5000 );
+        statusBar()->showMessage( QStringLiteral( "Display MUX boot mode updated — reboot required to apply" ), 5000 );
         if ( m_muxStatusLabel )
           m_muxStatusLabel->setText( QStringLiteral( "Saved BIOS boot mode: %1 (reboot required)" ).arg( labelText ) );
+        refreshMuxState();
       }
       else
       {

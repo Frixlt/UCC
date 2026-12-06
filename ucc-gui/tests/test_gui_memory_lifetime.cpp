@@ -473,6 +473,37 @@ private slots:
     QVERIFY( win.m_muxBootModeCombo->findData( QStringLiteral( "dgpu_only" ) ) >= 0 );
     QVERIFY( win.m_muxBootModeCombo->findData( QStringLiteral( "mshybrid" ) ) >= 0 );
     QVERIFY( win.m_lastMuxBootMode.isEmpty() );
+
+    // 5. Pending boot mode selects the staged target and surfaces cold reboot guidance.
+    QJsonObject pendingMux;
+    pendingMux.insert( QStringLiteral( "available" ), true );
+    pendingMux.insert( QStringLiteral( "activeGpu" ), QStringLiteral( "dgpu" ) );
+    pendingMux.insert( QStringLiteral( "bootMode" ), QStringLiteral( "dgpu_only" ) );
+    pendingMux.insert( QStringLiteral( "pendingBootMode" ), QStringLiteral( "mshybrid" ) );
+    pendingMux.insert( QStringLiteral( "coldRebootRequired" ), true );
+    pendingMux.insert( QStringLiteral( "supportsDds" ), false );
+    pendingMux.insert( QStringLiteral( "writable" ), true );
+    win.applyMuxStateJson( pendingMux );
+
+    QCOMPARE( win.m_muxBootModeCombo->currentData().toString(), QStringLiteral( "mshybrid" ) );
+    QCOMPARE( win.m_lastMuxBootMode, QStringLiteral( "mshybrid" ) );
+    QVERIFY( win.m_muxStatusLabel->text().contains( QStringLiteral( "cold reboot" ), Qt::CaseInsensitive ) );
+
+    // 6. Pending boot mode staged via OemMagicVariable requires normal reboot (coldRebootRequired=false).
+    QJsonObject oemPendingMux;
+    oemPendingMux.insert( QStringLiteral( "available" ), true );
+    oemPendingMux.insert( QStringLiteral( "activeGpu" ), QStringLiteral( "igpu" ) );
+    oemPendingMux.insert( QStringLiteral( "bootMode" ), QStringLiteral( "mshybrid" ) );
+    oemPendingMux.insert( QStringLiteral( "pendingBootMode" ), QStringLiteral( "dgpu_only" ) );
+    oemPendingMux.insert( QStringLiteral( "coldRebootRequired" ), false );
+    oemPendingMux.insert( QStringLiteral( "supportsDds" ), false );
+    oemPendingMux.insert( QStringLiteral( "writable" ), true );
+    win.applyMuxStateJson( oemPendingMux );
+
+    QCOMPARE( win.m_muxBootModeCombo->currentData().toString(), QStringLiteral( "dgpu_only" ) );
+    QCOMPARE( win.m_lastMuxBootMode, QStringLiteral( "dgpu_only" ) );
+    QVERIFY( win.m_muxStatusLabel->text().contains( QStringLiteral( "(reboot required)" ), Qt::CaseInsensitive ) );
+    QVERIFY( !win.m_muxStatusLabel->text().contains( QStringLiteral( "cold reboot" ), Qt::CaseInsensitive ) );
   }
 };
 

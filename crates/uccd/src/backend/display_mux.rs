@@ -925,16 +925,42 @@ impl LiveUccdBackend {
             self.platform.read_mux_state()
         };
         match mux_res {
-            Ok(mux) => serde_json::json!({
-                "available": true,
-                "activeGpu": mux.active_gpu.as_str(),
-                "bootMode": mux.boot_mode.as_str(),
-                "supportsDds": supports_dds,
-                "writable": writable,
-                "firmwareManaged": false,
-                "supportedModes": supported_modes,
-            })
-            .to_string(),
+            Ok(mux) => {
+                let pending = {
+                    let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
+                    if guard.is_some_and(|p| p.mode == mux.boot_mode) {
+                        *guard = None;
+                    }
+                    if guard.is_none() {
+                        if let Some(oem_mode) =
+                            ucc_hardware::read_uniwill_oem_mux_mode(&self.sys_root)
+                        {
+                            if !ucc_hardware::oem_mux_mode_matches_boot_mode(
+                                oem_mode,
+                                mux.boot_mode,
+                            ) {
+                                *guard = Some(super::PendingMuxChange {
+                                    mode: oem_mode,
+                                    cold_reboot_required: false,
+                                });
+                            }
+                        }
+                    }
+                    *guard
+                };
+                serde_json::json!({
+                    "available": true,
+                    "activeGpu": mux.active_gpu.as_str(),
+                    "bootMode": mux.boot_mode.as_str(),
+                    "pendingBootMode": pending.map(|p| p.mode.as_str()),
+                    "coldRebootRequired": pending.is_some_and(|p| p.cold_reboot_required),
+                    "supportsDds": supports_dds,
+                    "writable": writable,
+                    "firmwareManaged": false,
+                    "supportedModes": supported_modes,
+                })
+                .to_string()
+            }
             Err(_) => serde_json::json!({
                 "available": false,
                 "supportsDds": supports_dds,
@@ -977,8 +1003,58 @@ impl LiveUccdBackend {
         {
             return false;
         }
+        let prev_boot_mode = self.platform.read_mux_state().ok().map(|m| m.boot_mode);
+        let prev_pending = self.lock_mutex(&self.pending_mux_boot_mode).map(|p| p.mode);
+
+        match ucc_hardware::try_write_uniwill_oem_mux_mode(
+            &self.sys_root,
+            parsed,
+            prev_boot_mode,
+            prev_pending,
+        ) {
+            Ok(
+                ucc_hardware::UniwillOemMuxWriteOutcome::Written
+                | ucc_hardware::UniwillOemMuxWriteOutcome::Unchanged,
+            ) => {
+                tracing::info!(
+                    mode = %parsed.as_str(),
+                    "Display MUX boot mode staged via Uniwill OemMagicVariable EFI path"
+                );
+                {
+                    let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
+                    *guard = match prev_boot_mode {
+                        Some(prev) if prev == parsed => None,
+                        _ => Some(super::PendingMuxChange {
+                            mode: parsed,
+                            cold_reboot_required: false,
+                        }),
+                    };
+                }
+                *self.lock_mutex(&self.prime_state_cache) = None;
+                return true;
+            }
+            Ok(ucc_hardware::UniwillOemMuxWriteOutcome::NotApplicable) => {}
+            Err(err) => {
+                tracing::warn!(
+                    mode = %parsed.as_str(),
+                    error = %err,
+                    "Uniwill OemMagicVariable MUX write failed; falling back to platform backend"
+                );
+            }
+        }
+
         match self.platform.set_mux_boot_mode(parsed) {
             Ok(()) => {
+                {
+                    let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
+                    *guard = match prev_boot_mode {
+                        Some(prev) if prev == parsed => None,
+                        _ => Some(super::PendingMuxChange {
+                            mode: parsed,
+                            cold_reboot_required: true,
+                        }),
+                    };
+                }
                 *self.lock_mutex(&self.prime_state_cache) = None;
                 true
             }

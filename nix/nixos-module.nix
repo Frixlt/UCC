@@ -148,6 +148,7 @@ in
           "-/sys/module/snd_hda_intel/parameters/power_save"
           "-/sys/module/pcie_aspm/parameters/policy"
           "-/sys/firmware/acpi/platform_profile"
+          "-/sys/firmware/efi/efivars/OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593"
         ];
         # Hardware controls use writable device sysfs (CPU, LEDs and charging).
         ProtectKernelTunables = false;
@@ -171,6 +172,7 @@ in
           "CAP_SYS_RAWIO"
           "CAP_NET_ADMIN"
           "CAP_SYS_ADMIN"
+          "CAP_LINUX_IMMUTABLE"
         ];
         RestrictAddressFamilies = [
           "AF_UNIX"
@@ -233,6 +235,7 @@ in
         CapabilityBoundingSet = [
           "CAP_SYS_RAWIO"
           "CAP_SYS_ADMIN"
+          "CAP_LINUX_IMMUTABLE"
         ];
         RestrictAddressFamilies = [ "AF_UNIX" ];
       };

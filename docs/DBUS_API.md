@@ -129,8 +129,8 @@
 | 26 | `GetIGpuInfoValuesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON телеметрии встроенного GPU (температура, частоты, мощность). |
 | 27 | `GetCpuPowerValuesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON энергопотребления CPU (`powerDraw`, опционально `maxPowerLimit`, `pl1W`, `pl2W`, `pl4W`, `tccLimitC`, `pmscMode`). |
 | 28 | `GetPrimeState` | `() -> (s)` | `() -> String` | `Read` | `Read` | Текущий режим NVIDIA PRIME / гибридной графики. |
-| 29 | `GetMuxStateJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON состояния GPU MUX switch (`available` и текущий/загрузочный режим). |
-| 30 | `SetMuxBootMode` | `(s) -> (b)` | `(mode: &str) -> bool` | `ManageHardware` | `PowerGpu` `[256KB]` | Задаёт режим GPU MUX на следующую загрузку. Требует `manage-hardware`. |
+| 29 | `GetMuxStateJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON состояния GPU MUX switch (`available`, `activeGpu`, `bootMode`, `pendingBootMode`, `coldRebootRequired`, `supportedModes`, `supportsDds`, `writable`); восстанавливает `pendingBootMode` из `OemMagicVariable` после перезапуска `uccd`. |
+| 30 | `SetMuxBootMode` | `(s) -> (b)` | `(mode: &str) -> bool` | `ManageHardware` | `PowerGpu` `[256KB]` | Задаёт режим GPU MUX на следующую загрузку: в приоритете через Uniwill `OemMagicVariable` (`9f33f85c-13ca-4fd1-9c4a-96217722c593`, смещение payload `0x62` -> `OemDisplayModeDxe`, `outb(0x0E, 0xCF9)` при обычной перезагрузке, `coldRebootRequired: false`, требует `CAP_LINUX_IMMUTABLE`), с fail-closed fallback на `UWCC_IOC_MUX_SET` (`MXDM` / DSDT `TPNV` `SMI 0xB8` -> `TpvDxe`, `coldRebootRequired: true`) при отсутствии или несовпадении схемы `OemMagicVariable` (включая `coreboot`). Требует `manage-hardware`. |
 | 31 | `GetCpuFrequencyLimitsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON пределов частоты CPU (`min`, `max` в кГц). |
 | 32 | `GetAvailableGovernors` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив доступных scaling governors ядра. |
 | 33 | `GetAvailableEPPs` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив доступных значений Energy Performance Preference (EPP). |

@@ -498,6 +498,12 @@ pub struct UccdDependencies {
 /// cooling fail-safe control, lighting, and lid/wakeup policy (`M8.1`, `M8.3`, `M8.9`).
 pub(super) type PowerSupplyDirCache = (u64, Option<(Instant, Vec<PathBuf>)>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PendingMuxChange {
+    pub mode: ucc_hardware::MuxBootMode,
+    pub cold_reboot_required: bool,
+}
+
 pub struct LiveUccdBackend {
     pub(super) device_name: String,
     pub(super) platform: Arc<dyn PlatformBackend>,
@@ -515,6 +521,7 @@ pub struct LiveUccdBackend {
     pub(super) sys_root: PathBuf,
     pub(super) capabilities: PlatformCapabilities,
     pub(super) mux_supports_dds: bool,
+    pub(super) pending_mux_boot_mode: Mutex<Option<PendingMuxChange>>,
     pub(super) config_manager: Mutex<ConfigManager>,
     pub(super) settings: RwLock<UccSettings>,
     pub(super) config_recovered: AtomicBool,
@@ -875,6 +882,7 @@ impl LiveUccdBackend {
             sys_root: deps.sys_root,
             capabilities,
             mux_supports_dds,
+            pending_mux_boot_mode: Mutex::new(None),
             config_manager: Mutex::new(deps.config_manager),
             settings: RwLock::new(settings),
             config_recovered: AtomicBool::new(recovered),

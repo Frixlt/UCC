@@ -39,6 +39,7 @@ NoNewPrivileges=true
 ReadWritePaths=/etc/ucc /run/ucc /var/lib/ucc /sys/devices
 ReadWritePaths=-/proc/sys/kernel/nmi_watchdog -/proc/sys/vm/dirty_writeback_centisecs
 ReadWritePaths=-/sys/module/snd_hda_intel/parameters/power_save -/sys/module/pcie_aspm/parameters/policy -/sys/firmware/acpi/platform_profile
+ReadWritePaths=-/sys/firmware/efi/efivars/OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593
 # Hardware controls use writable device sysfs (CPU, LEDs and charging).
 ProtectKernelTunables=no
 ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware
@@ -53,7 +54,7 @@ RestrictRealtime=yes
 SystemCallArchitectures=native
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-CapabilityBoundingSet=CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN CAP_LINUX_IMMUTABLE
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 
 [Install]
