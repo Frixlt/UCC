@@ -670,13 +670,18 @@ impl LiveUccdBackend {
 
     pub fn seed_initial_lid_state(&self, closed: bool) {
         self.lid_closed.store(closed, Ordering::SeqCst);
+        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+        if let Err(err) = lb.set_lid_closed(closed) {
+            tracing::warn!("Failed to sync initial lid state ({closed}) to lightbar: {err}");
+        }
+        self.set_lightbar_animating(lb.is_animating());
     }
 
     pub fn is_lid_closed(&self) -> bool {
         self.lid_closed.load(Ordering::SeqCst)
     }
 
-    /// Blanks keyboard backlight and optional water cooler LED in RAM on lid close (`M8.10`),
+    /// Blanks keyboard backlight, lid logo, and optional water cooler LED in RAM on lid close (`M8.10`),
     /// restoring previous live states when reopened without mutating `settings.json`.
     /// Returns `true` when the lid state actually transitioned.
     pub fn on_lid_state_changed(&self, closed: bool) -> bool {
@@ -701,8 +706,23 @@ impl LiveUccdBackend {
                 ac_online,
                 false,
             );
+            {
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if let Err(err) = lb.set_lid_closed(false) {
+                    tracing::warn!("Failed to restore lid-logo lighting on lid open: {err}");
+                }
+                self.set_lightbar_animating(lb.is_animating());
+            }
             self.restore_lid_lighting();
             return true;
+        }
+
+        {
+            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if let Err(err) = lb.set_lid_closed(true) {
+                tracing::warn!("Failed to blank lid-logo lighting on lid close: {err}");
+            }
+            self.set_lightbar_animating(lb.is_animating());
         }
 
         let (blank_kbd_on_lid_close, blank_wc_led_on_lid_close) =

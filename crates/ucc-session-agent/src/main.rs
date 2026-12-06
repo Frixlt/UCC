@@ -332,6 +332,11 @@ struct LightbarNotifyConfig {
     ac_enabled: bool,
     bat_enabled: bool,
     type_c_enabled: bool,
+    lid_logo_notify_enabled: bool,
+    lid_logo_silent_mode: bool,
+    lid_logo_ac_enabled: bool,
+    lid_logo_bat_enabled: bool,
+    lid_logo_type_c_enabled: bool,
 }
 
 impl LightbarNotifyConfig {
@@ -351,25 +356,59 @@ impl LightbarNotifyConfig {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
         };
+        let logo = settings.get("lid_logo");
+        let lid_logo_notify_enabled = logo
+            .and_then(|l| l.get("notify_enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let lid_logo_silent_mode = logo
+            .and_then(|l| l.get("silent_mode"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let logo_base_enabled = logo
+            .and_then(|l| l.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let logo_ps = logo.and_then(|l| l.get("power_settings"));
+        let logo_mode_enabled = |mode: &str| {
+            logo_ps
+                .and_then(|p| p.get(mode))
+                .and_then(|m| m.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(logo_base_enabled)
+        };
         Self {
             managed,
             silent_mode,
             ac_enabled: mode_enabled("ac"),
             bat_enabled: mode_enabled("bat"),
             type_c_enabled: mode_enabled("type_c"),
+            lid_logo_notify_enabled,
+            lid_logo_silent_mode,
+            lid_logo_ac_enabled: logo_mode_enabled("ac"),
+            lid_logo_bat_enabled: logo_mode_enabled("bat"),
+            lid_logo_type_c_enabled: logo_mode_enabled("type_c"),
         }
     }
 
     fn enabled_for_mode(&self, mode: &str) -> bool {
-        if !self.managed || self.silent_mode {
-            return false;
-        }
-        match mode {
-            "ac" => self.ac_enabled,
-            "bat" => self.bat_enabled,
-            "type_c" => self.type_c_enabled,
-            _ => false,
-        }
+        let front_ok = self.managed
+            && !self.silent_mode
+            && match mode {
+                "ac" => self.ac_enabled,
+                "bat" => self.bat_enabled,
+                "type_c" => self.type_c_enabled,
+                _ => false,
+            };
+        let logo_ok = self.lid_logo_notify_enabled
+            && !self.lid_logo_silent_mode
+            && match mode {
+                "ac" => self.lid_logo_ac_enabled,
+                "bat" => self.lid_logo_bat_enabled,
+                "type_c" => self.lid_logo_type_c_enabled,
+                _ => false,
+            };
+        front_ok || logo_ok
     }
 }
 
@@ -2902,6 +2941,75 @@ mod tests {
             &json!({ "current_mode": "ac" })
         ));
         assert!(!lightbar_notify_enabled(&settings, &json!({})));
+    }
+
+    #[test]
+    fn issue_75_lightbar_notify_config_routes_logo_only_front_only_and_both() {
+        let logo_only = json!({
+            "managed": false,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": false },
+                "bat": { "enabled": false },
+                "type_c": { "enabled": false }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "silent_mode": false
+            }
+        });
+        assert!(lightbar_notify_enabled(
+            &logo_only,
+            &json!({ "current_mode": "ac" })
+        ));
+        assert!(lightbar_notify_enabled(
+            &logo_only,
+            &json!({ "current_mode": "bat" })
+        ));
+        assert!(!lightbar_notify_enabled(&logo_only, &json!({})));
+
+        let logo_silent = json!({
+            "managed": false,
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "silent_mode": true
+            }
+        });
+        assert!(!lightbar_notify_enabled(
+            &logo_silent,
+            &json!({ "current_mode": "ac" })
+        ));
+
+        let both = json!({
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true },
+                "bat": { "enabled": false },
+                "type_c": { "enabled": false }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "silent_mode": false,
+                "power_settings": {
+                    "ac": { "enabled": false },
+                    "bat": { "enabled": true }
+                }
+            }
+        });
+        // On AC: front enabled even though logo ac override is false.
+        assert!(lightbar_notify_enabled(
+            &both,
+            &json!({ "current_mode": "ac" })
+        ));
+        // On BAT: logo enabled even though front bat is false.
+        assert!(lightbar_notify_enabled(
+            &both,
+            &json!({ "current_mode": "bat" })
+        ));
     }
 
     #[test]

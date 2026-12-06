@@ -3560,3 +3560,267 @@ fn issue_70_delayed_profile_publication_cannot_overwrite_newer_committed_profile
         ucc_config::PROFILE_ID_HIGH_PERFORMANCE
     );
 }
+
+#[test]
+fn issue_75_notification_rpc_triggers_independent_lid_logo_animation() {
+    use std::sync::Mutex;
+    use ucc_lighting::{
+        KeyboardCapabilities, LightbarCapabilities, LightingError, LightingTransport, RgbColor,
+    };
+
+    #[derive(Default)]
+    struct RecordingLightingTransport {
+        front_colors: Mutex<Vec<RgbColor>>,
+        front_brightness: Mutex<Vec<u32>>,
+        lid_logo_writes: Mutex<Vec<(bool, RgbColor, u8)>>,
+    }
+
+    impl RecordingLightingTransport {
+        fn clear(&self) {
+            self.front_colors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.front_brightness
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.lid_logo_writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+    }
+
+    impl LightingTransport for RecordingLightingTransport {
+        fn detect_keyboard(&self) -> Result<Option<KeyboardCapabilities>, LightingError> {
+            Ok(None)
+        }
+        fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_keyboard_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_keyboard_zones(&self, _colors: &[RgbColor]) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+            Ok(Vec::new())
+        }
+        fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+            Ok(Some(LightbarCapabilities {
+                zones: 5,
+                max_brightness: 255,
+            }))
+        }
+        fn write_lightbar_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+            self.front_brightness
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(brightness);
+            Ok(())
+        }
+        fn write_lightbar_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
+            self.front_colors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(rgb);
+            Ok(())
+        }
+        fn has_lid_logo(&self) -> Result<bool, LightingError> {
+            Ok(true)
+        }
+        fn write_lid_logo(
+            &self,
+            enabled: bool,
+            rgb: RgbColor,
+            brightness: u8,
+        ) -> Result<(), LightingError> {
+            self.lid_logo_writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((enabled, rgb, brightness));
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let transport = Arc::new(RecordingLightingTransport::default());
+    let sysfs = Arc::new(MockSysfs::new());
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "issue-75-lid-logo-notify".into(),
+            platform: Arc::new(MockPlatformBackend::uniwill_default()),
+            sysfs,
+            lighting_transport: transport.clone(),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new())),
+    );
+    backend.facade().mark_running(false);
+
+    // 1. Logo-only notification: front bar unmanaged/disabled, lid_logo enabled with notify_enabled=true.
+    assert!(backend.set_lightbar_settings_json(
+        r#"{
+            "managed": false,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": false, "brightness_val": 255, "mode": "Pulse (stays on)", "color_mode": [255, 0, 0] },
+                "type_c": { "enabled": false, "brightness_val": 255, "mode": "Pulse (stays on)", "color_mode": [255, 0, 0] },
+                "bat": { "enabled": false, "brightness_val": 255, "mode": "Pulse (stays on)", "color_mode": [255, 0, 0] }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "brightness": 180,
+                "color": [10, 20, 30],
+                "notify_enabled": true,
+                "silent_mode": false
+            }
+        }"#
+    ));
+    transport.clear();
+    assert!(
+        backend.trigger_lightbar_animation(false),
+        "notification RPC must trigger independent lid-logo animation even when front lightbar is disabled"
+    );
+    assert!(
+        transport
+            .front_colors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "logo-only notification must not write front lightbar colors"
+    );
+    assert_eq!(
+        transport
+            .lid_logo_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        1,
+        "logo-only notification must record one lid-logo frame write"
+    );
+
+    // 2. Front-only notification: front managed + enabled, lid_logo notify_enabled=false.
+    assert!(backend.set_lightbar_settings_json(
+        r#"{
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [0, 255, 0] },
+                "type_c": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [0, 255, 0] },
+                "bat": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [0, 255, 0] }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "brightness": 180,
+                "color": [10, 20, 30],
+                "notify_enabled": false,
+                "silent_mode": false
+            }
+        }"#
+    ));
+    transport.clear();
+    assert!(backend.trigger_lightbar_animation(false));
+    assert!(!transport
+        .front_colors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty());
+    assert!(
+        transport
+            .lid_logo_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "front-only notification must not animate lid logo when notify_enabled=false"
+    );
+
+    // 3. Both enabled -> writes both front and lid-logo frames.
+    assert!(backend.set_lightbar_settings_json(
+        r#"{
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [0, 255, 0] },
+                "type_c": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [0, 255, 0] },
+                "bat": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [0, 255, 0] }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "brightness": 180,
+                "color": [10, 20, 30],
+                "notify_enabled": true,
+                "silent_mode": false
+            }
+        }"#
+    ));
+    transport.clear();
+    assert!(backend.trigger_lightbar_animation(false));
+    assert!(!transport
+        .front_colors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty());
+    assert_eq!(
+        transport
+            .lid_logo_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(),
+        1
+    );
+
+    // 4. Explicit manual preview (force=true) with silent_mode=true still previews front lightbar.
+    assert!(backend.set_lightbar_settings_json(
+        r#"{
+            "managed": true,
+            "silent_mode": true,
+            "power_settings": {
+                "ac": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [0, 0, 255] },
+                "type_c": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [0, 0, 255] },
+                "bat": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [0, 0, 255] }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "brightness": 180,
+                "color": [10, 20, 30],
+                "notify_enabled": true,
+                "silent_mode": false
+            }
+        }"#
+    ));
+    transport.clear();
+    assert!(backend.trigger_lightbar_animation(true));
+    assert!(
+        !transport
+            .front_colors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "explicit manual preview (force=true) must still preview front lightbar even in silent_mode"
+    );
+
+    // 5. Lid-closed suppression blocks logo notification when lid is closed.
+    let _ = backend.on_lid_state_changed(true);
+    transport.clear();
+    assert!(!backend.trigger_lightbar_animation(false));
+    assert!(transport
+        .lid_logo_writes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty());
+}

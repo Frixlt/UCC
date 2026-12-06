@@ -741,7 +741,20 @@ impl UccdBackend for LiveUccdBackend {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             return false;
         }
-        let started = lb.trigger(force);
+        let started = if force {
+            lb.trigger(true)
+        } else {
+            match lb.trigger_notification() {
+                Ok(started) => started,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Desktop notification lightbar trigger failed"
+                    );
+                    false
+                }
+            }
+        };
         self.set_lightbar_animating(lb.is_animating());
         started
     }
