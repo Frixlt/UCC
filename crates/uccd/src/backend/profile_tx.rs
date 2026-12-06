@@ -318,6 +318,7 @@ impl LiveUccdBackend {
         let mut rollback_failed = false;
         let outcome = self.apply_profile_txn_inner(
             &committed_profile,
+            emit_signal,
             persist_state_updates,
             target_state_key,
             persist_profile_update,
@@ -327,7 +328,7 @@ impl LiveUccdBackend {
             journal_tx_guard.as_mut(),
             &mut rollback_failed,
         );
-        let final_outcome = if let Some(ref mut guard) = journal_tx_guard {
+        if let Some(ref mut guard) = journal_tx_guard {
             let final_state = match outcome {
                 ApplyOutcome::Committed => ucc_contracts::WriteState::ConfirmedApplied,
                 ApplyOutcome::OutcomeUnknown => ucc_contracts::WriteState::OutcomeUnknown,
@@ -348,57 +349,71 @@ impl LiveUccdBackend {
                     }
                 }
             };
-            if guard.finish(final_state) {
-                outcome
-            } else {
+            if !guard.finish(final_state) {
                 // C05: Hardware operation ran, but terminal outcome persistence failed.
                 // Never publish commit confirmation or ProfileChanged; surface OutcomeUnknown
                 // and preserve the durability_unknown fence until recovery.
-                ApplyOutcome::OutcomeUnknown
-            }
-        } else {
-            outcome
-        };
-        if final_outcome == ApplyOutcome::Committed {
-            let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.is_ec_poisoned();
-            let is_ad_hoc_apply_profile = persist_state_updates.is_none()
-                && delete_profile_id.is_none()
-                && target_state_key.is_some();
-            if matches!(temp_profile_op, TempProfileOp::Clear) && !is_ad_hoc_apply_profile {
-                self.facade.sync_committed_base_profile(
-                    &committed_profile.id,
-                    persist_state_updates.is_some() || delete_profile_id.is_some(),
-                    reapply_pending,
-                );
-            } else if matches!(temp_profile_op, TempProfileOp::Keep)
-                && self.read_rw(&self.temp_profile_name).is_none()
-            {
-                self.facade.sync_committed_base_profile(
-                    &committed_profile.id,
-                    false,
-                    reapply_pending,
-                );
-            } else if is_ad_hoc_apply_profile && reapply_pending {
-                self.facade.state_store().commit_transition(|st| {
-                    st.applied.mode_reapply_pending = true;
-                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
-                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
-                    }
-                });
-            }
-            if emit_signal {
-                self.emit_profile_changed(&committed_profile);
+                return ApplyOutcome::OutcomeUnknown;
             }
         }
-        final_outcome
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_committed_profile_locked(
+        &self,
+        committed_profile: &UccProfile,
+        temp_profile_op: &TempProfileOp,
+        persist_state_updates: Option<&[(String, String)]>,
+        delete_profile_id: Option<&str>,
+        target_state_key: Option<&str>,
+        emit_signal: bool,
+        commit_epoch: u64,
+        _guard: &std::sync::MutexGuard<'_, ()>,
+    ) {
+        if self.profile_commit_epoch.load(Ordering::SeqCst) != commit_epoch {
+            return;
+        }
+        let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned();
+        let is_ad_hoc_apply_profile = persist_state_updates.is_none()
+            && delete_profile_id.is_none()
+            && target_state_key.is_some();
+        if matches!(temp_profile_op, TempProfileOp::Clear) && !is_ad_hoc_apply_profile {
+            let _ = self.facade.sync_committed_base_profile_at_epoch(
+                &committed_profile.id,
+                persist_state_updates.is_some() || delete_profile_id.is_some(),
+                reapply_pending,
+                Some((&self.profile_commit_epoch, commit_epoch)),
+            );
+        } else if matches!(temp_profile_op, TempProfileOp::Keep)
+            && self.read_rw(&self.temp_profile_name).is_none()
+        {
+            let _ = self.facade.sync_committed_base_profile_at_epoch(
+                &committed_profile.id,
+                false,
+                reapply_pending,
+                Some((&self.profile_commit_epoch, commit_epoch)),
+            );
+        } else if is_ad_hoc_apply_profile && reapply_pending {
+            self.facade.state_store().commit_transition(|st| {
+                st.applied.mode_reapply_pending = true;
+                if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                    *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                }
+            });
+        }
+        if emit_signal {
+            self.emit_profile_changed(committed_profile);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn apply_profile_txn_inner(
         &self,
         committed_profile: &UccProfile,
+        emit_signal: bool,
         persist_state_updates: Option<&[(String, String)]>,
         target_state_key: Option<&str>,
         persist_profile_update: Option<(&UccProfile, bool)>,
@@ -498,7 +513,20 @@ impl LiveUccdBackend {
                         *self.write_rw(&self.temp_profile_name) = Some(id.clone());
                     }
                 }
-                self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
+                let new_epoch = self
+                    .profile_commit_epoch
+                    .fetch_add(1, Ordering::SeqCst)
+                    .saturating_add(1);
+                self.publish_committed_profile_locked(
+                    committed_profile,
+                    temp_profile_op,
+                    persist_state_updates,
+                    delete_profile_id,
+                    target_state_key,
+                    emit_signal,
+                    new_epoch,
+                    &_guard,
+                );
             }
             return ApplyOutcome::Committed;
         }
@@ -2117,7 +2145,7 @@ impl LiveUccdBackend {
             } else {
                 self.snapshot_unmanaged_dynamic_boost_baseline(tx_id)
             };
-            let _new_epoch = self
+            let new_epoch = self
                 .profile_commit_epoch
                 .fetch_add(1, Ordering::SeqCst)
                 .saturating_add(1);
@@ -2172,6 +2200,16 @@ impl LiveUccdBackend {
             } else {
                 self.set_mode_reapply_pending(true);
             }
+            self.publish_committed_profile_locked(
+                committed_profile,
+                temp_profile_op,
+                persist_state_updates,
+                delete_profile_id,
+                target_state_key,
+                emit_signal,
+                new_epoch,
+                &guard,
+            );
             drop(_tx_guard);
         }
         let _ = self.tick_fans_once();
@@ -2397,14 +2435,20 @@ impl LiveUccdBackend {
                         if decision_matches && stored_matches {
                             *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
                             applied_profile_now = true;
-                            let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
-                                || self.cooler_suspending.load(Ordering::SeqCst)
-                                || self.is_ec_poisoned();
-                            let _ = self.facade.commit_reconciled_temp_profile_with_pending(
-                                &target_profile.id,
-                                &target_profile.id,
-                                reapply_pending,
-                            );
+                            let _pub_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                            if self.read_rw(&self.active_profile).id == target_profile.id
+                                && self.read_rw(&self.temp_profile_name).is_none()
+                            {
+                                let reapply_pending =
+                                    self.mode_reapply_pending.load(Ordering::SeqCst)
+                                        || self.cooler_suspending.load(Ordering::SeqCst)
+                                        || self.is_ec_poisoned();
+                                let _ = self.facade.commit_reconciled_temp_profile_with_pending(
+                                    &target_profile.id,
+                                    &target_profile.id,
+                                    reapply_pending,
+                                );
+                            }
                             break;
                         }
                         *self.lock_mutex(&self.last_applied_profile_state) = None;

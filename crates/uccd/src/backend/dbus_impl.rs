@@ -2502,7 +2502,7 @@ impl LiveUccdBackend {
             }
             if self.is_vendor_unsupported() {
                 let phys_src = self.detect_physical_power_source();
-                let committed_profile = {
+                let committed = {
                     let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                     let still_allowed = if allow_during_resume {
                         self.facade.allows_resume_reconcile()
@@ -2543,18 +2543,25 @@ impl LiveUccdBackend {
                     *self.write_rw(&self.temp_profile_name) = None;
                     self.temp_profile_from_lease.store(false, Ordering::Release);
                     *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
-                    self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
-                    committed
+                    let commit_epoch = self
+                        .profile_commit_epoch
+                        .fetch_add(1, Ordering::SeqCst)
+                        .saturating_add(1);
+                    let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || self.is_ec_poisoned();
+                    let _ = self.facade.sync_committed_base_profile_at_epoch(
+                        &committed.id,
+                        false,
+                        reapply_pending,
+                        Some((&self.profile_commit_epoch, commit_epoch)),
+                    );
+                    self.emit_profile_changed(&committed);
+                    true
                 };
-                let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
-                    || self.cooler_suspending.load(Ordering::SeqCst)
-                    || self.is_ec_poisoned();
-                self.facade.sync_committed_base_profile(
-                    &committed_profile.id,
-                    false,
-                    reapply_pending,
-                );
-                self.emit_profile_changed(&committed_profile);
+                if !committed {
+                    return false;
+                }
                 let policy_json = self.current_decision_for(phys_src).status.to_string();
                 *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
                 self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });

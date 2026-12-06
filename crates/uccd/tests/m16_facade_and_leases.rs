@@ -3338,3 +3338,225 @@ fn issue_73_failed_set_fans_auto_reports_partial_pending_and_retries_until_confi
         TransitionStatus::Converged
     );
 }
+
+#[test]
+fn issue_70_delayed_profile_publication_cannot_overwrite_newer_committed_profile() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use ucc_hardware::{PlatformBackend, PlatformCapabilities, PlatformError};
+    use uccd::backend::DbusSignalEvent;
+
+    struct BarrierPlatform {
+        inner: Arc<MockPlatformBackend>,
+        arm_heartbeat_pause: AtomicBool,
+        state: Mutex<(bool, bool)>, // (entered, release)
+        cv: Condvar,
+    }
+
+    impl BarrierPlatform {
+        fn wait_until_paused(&self) {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !g.0 {
+                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        fn release(&self) {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    impl PlatformBackend for BarrierPlatform {
+        fn kind(&self) -> ucc_hardware::PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn read_fan_rpm(&self, fan_idx: usize) -> Result<u32, PlatformError> {
+            self.inner.read_fan_rpm(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn read_perf_profile(&self) -> Result<i32, PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn read_pmsc_mode(&self) -> Result<&'static str, PlatformError> {
+            self.inner.read_pmsc_mode()
+        }
+        fn read_tcc_offset(&self) -> Result<u8, PlatformError> {
+            self.inner.read_tcc_offset()
+        }
+        fn set_tcc_offset(&self, offset_c: u8) -> Result<(), PlatformError> {
+            self.inner.set_tcc_offset(offset_c)
+        }
+        fn read_webcam(&self) -> Result<bool, PlatformError> {
+            self.inner.read_webcam()
+        }
+        fn set_webcam(&self, enabled: bool) -> Result<(), PlatformError> {
+            self.inner.set_webcam(enabled)
+        }
+        fn set_pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.inner.set_pwup(enable, level)
+        }
+        fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
+            self.inner.heartbeat_deadman()?;
+            if self.arm_heartbeat_pause.swap(false, Ordering::AcqRel) {
+                let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.0 = true;
+                self.cv.notify_all();
+                while !g.1 {
+                    g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    let platform = Arc::new(BarrierPlatform {
+        inner: Arc::clone(&mock),
+        arm_heartbeat_pause: AtomicBool::new(false),
+        state: Mutex::new((false, false)),
+        cv: Condvar::new(),
+    });
+    let sysfs = Arc::new(MockSysfs::new());
+    let ac_dir = tmp.path().join("sys/class/power_supply/AC0");
+    sysfs.set_file(ac_dir.join("type"), "Mains\n");
+    sysfs.set_file(ac_dir.join("online"), "1\n");
+
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "issue-70-race".into(),
+            platform: platform.clone(),
+            sysfs: Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new())),
+    );
+    backend.facade().mark_running(false);
+    assert!(backend.set_active_profile(ucc_config::PROFILE_ID_QUIET));
+
+    let mut sig_rx = backend.subscribe_signals();
+    while sig_rx.try_recv().is_ok() {}
+
+    // Caller 1 applies Office and pauses inside post-commit `tick_fans_once()`.
+    platform.arm_heartbeat_pause.store(true, Ordering::Release);
+    let backend_c1 = Arc::clone(&backend);
+    let t1 =
+        std::thread::spawn(move || backend_c1.set_active_profile(ucc_config::PROFILE_ID_OFFICE));
+    platform.wait_until_paused();
+
+    // Caller 2 applies High Performance cleanly while Caller 1 is still in flight.
+    assert!(backend.set_active_profile(ucc_config::PROFILE_ID_HIGH_PERFORMANCE));
+
+    platform.release();
+    assert!(t1.join().expect("caller 1 thread"));
+
+    let active_json: serde_json::Value =
+        serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    assert_eq!(active_json["id"], ucc_config::PROFILE_ID_HIGH_PERFORMANCE);
+
+    let disk = ConfigManager::load_from_path(&tmp.path().join("settings.json")).unwrap();
+    assert_eq!(
+        disk.state_map.get("power_ac").map(String::as_str),
+        Some(ucc_config::PROFILE_ID_HIGH_PERFORMANCE)
+    );
+
+    let snap = backend.facade().state_store().load();
+    assert_eq!(
+        snap.desired.active_profile_id,
+        ucc_config::PROFILE_ID_HIGH_PERFORMANCE
+    );
+    assert_eq!(
+        snap.desired.base_profile_id,
+        ucc_config::PROFILE_ID_HIGH_PERFORMANCE
+    );
+    assert_eq!(
+        snap.applied.committed_profile_id.as_deref(),
+        Some(ucc_config::PROFILE_ID_HIGH_PERFORMANCE)
+    );
+
+    let mut changed_order = Vec::new();
+    while let Ok(ev) = sig_rx.try_recv() {
+        if let DbusSignalEvent::ProfileChanged { profile_id, .. } = ev {
+            changed_order.push(profile_id);
+        }
+    }
+    assert_eq!(
+        changed_order,
+        vec![
+            ucc_config::PROFILE_ID_OFFICE.to_string(),
+            ucc_config::PROFILE_ID_HIGH_PERFORMANCE.to_string(),
+        ],
+        "ProfileChanged must arrive in exact hardware commit order"
+    );
+
+    // Direct epoch guard check: a delayed stale publication cannot overwrite High Performance.
+    let newer_epoch = AtomicU64::new(5);
+    assert!(
+        !backend.facade().sync_committed_base_profile_at_epoch(
+            ucc_config::PROFILE_ID_OFFICE,
+            false,
+            false,
+            Some((&newer_epoch, 4)),
+        ),
+        "stale epoch must reject delayed facade publication"
+    );
+    assert_eq!(
+        backend
+            .facade()
+            .state_store()
+            .load()
+            .desired
+            .active_profile_id,
+        ucc_config::PROFILE_ID_HIGH_PERFORMANCE
+    );
+}

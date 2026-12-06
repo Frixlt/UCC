@@ -820,13 +820,42 @@ impl UccdFacade {
         revoke_profile_bound_leases: bool,
         mode_reapply_pending: bool,
     ) {
+        let _ = self.sync_committed_base_profile_at_epoch(
+            profile_id,
+            revoke_profile_bound_leases,
+            mode_reapply_pending,
+            None,
+        );
+    }
+
+    /// Epoch-guarded variant of `sync_committed_base_profile` (`#70`): rejects stale delayed
+    /// publications whose originating hardware `profile_commit_epoch` has already been superseded.
+    pub fn sync_committed_base_profile_at_epoch(
+        &self,
+        profile_id: &str,
+        revoke_profile_bound_leases: bool,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+    ) -> bool {
+        if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
+            if epoch_src.load(Ordering::SeqCst) != expected_epoch {
+                return false;
+            }
+        }
         if revoke_profile_bound_leases {
             let _ = self
                 .lease_manager
                 .revoke_profile_bound(&LeaseResource::TempProfile);
         }
         let now_ns = self.clock.awake_now().as_nanos();
+        let mut rejected_stale_epoch = false;
         let commit_res = self.state_store.try_commit_transition_result(None, |st| {
+            if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
+                if epoch_src.load(Ordering::SeqCst) != expected_epoch {
+                    rejected_stale_epoch = true;
+                    return Err(());
+                }
+            }
             let active_lease_target = self
                 .lease_manager
                 .effective_lease(&LeaseResource::TempProfile, now_ns)
@@ -871,6 +900,7 @@ impl UccdFacade {
                 generation: rev,
             });
         }
+        !rejected_stale_epoch
     }
 
     /// Commits a state revision bump after a production hardware controller confirms execution.
