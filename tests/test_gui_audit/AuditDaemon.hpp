@@ -54,9 +54,17 @@ class AuditDaemon : public QDBusVirtualObject {
   bool ctgpTest=false,ctgpSupported=false,ctgpAvailable=false;
   int ctgpDefault=0,ctgpMax=0;
   int chargeStart=40,chargeEnd=80;
-  int applyDelayMs=0,readDelayMs=0;
+  int applyDelayMs=0,readDelayMs=0,profileReadDelayMs=0;
   int inFlight=0,maxInFlight=0;
   quint64 resetGen=0;
+  static bool isProfileReadMethod(const QString &m) {
+    return m=="GetActiveProfileJSON" || m=="GetDefaultProfilesJSON" || m=="GetCustomProfilesJSON"
+      || m=="GetSettingsJSON" || m=="GetPowerState" || m=="GetFanProfileNames" || m=="GetFanProfile"
+      || m=="GetCustomFanProfilesJSON" || m=="GetCustomKeyboardProfilesJSON" || m=="ODMPowerLimitsJSON";
+  }
+  int effectiveReadDelay(const QString &m) const {
+    return isProfileReadMethod(m) ? std::max(readDelayMs, profileReadDelayMs) : readDelayMs;
+  }
   void sendReadReply(const QDBusMessage &msg,const QDBusConnection &bus,const QVariant &replyVal,int delayMs,bool isError=false,bool recordCompleted=false) {
     const QString method=msg.member();
     ++inFlight;
@@ -90,11 +98,11 @@ public:
     }
     if(method=="TestCustomProfile") {customProfile=msg.arguments().value(0).toString();bus.send(msg.createReply(true));return true;}
     if(method=="TestCustomFanProfiles") {customFanProfiles=msg.arguments().value(0).toString();bus.send(msg.createReply(true));return true;}
-    if(method=="GetCustomFanProfilesJSON" && !customFanProfiles.isEmpty()) {bus.send(msg.createReply(customFanProfiles));return true;}
-    if(method=="GetFanProfileNames" && !builtinFanProfiles.isEmpty()) {bus.send(msg.createReply(builtinFanProfiles));return true;}
+    if(method=="GetCustomFanProfilesJSON" && !customFanProfiles.isEmpty()) {reads[method]=reads.value(method).toInt()+1;sendReadReply(msg,bus,customFanProfiles,effectiveReadDelay(method),false,true);return true;}
+    if(method=="GetFanProfileNames" && !builtinFanProfiles.isEmpty()) {reads[method]=reads.value(method).toInt()+1;sendReadReply(msg,bus,builtinFanProfiles,effectiveReadDelay(method),false,true);return true;}
     if(method=="TestBuiltinFanProfiles") {builtinFanProfiles=msg.arguments().value(0).toString();bus.send(msg.createReply(true));return true;}
     if(method=="TestLastSavedProfile") {bus.send(msg.createReply(lastSavedProfile));return true;}
-    if(method=="GetCustomProfilesJSON" && !customProfile.isEmpty()) {bus.send(msg.createReply("["+customProfile+"]"));return true;}
+    if(method=="GetCustomProfilesJSON" && !customProfile.isEmpty()) {reads[method]=reads.value(method).toInt()+1;sendReadReply(msg,bus,QString("["+customProfile+"]"),effectiveReadDelay(method),false,true);return true;}
     if(method=="GetChargingProfilesAvailable") {bus.send(msg.createReply(QString("[\"stationary\",\"high_capacity\"]")));return true;}
     if(method=="GetCurrentChargingProfile") {bus.send(msg.createReply(chargingMode));return true;}
     if(method=="TestDriverHealth") {driverHealth=msg.arguments().value(0).toString();bus.send(msg.createReply(true));return true;}
@@ -104,8 +112,8 @@ public:
     if(method=="TestLastLightbar") {bus.send(msg.createReply(lastLightbar));return true;}
     if(method=="TestLastPowerDevices") {bus.send(msg.createReply(lastDeviceSettings));return true;}
     if(method=="TestLastAppliedProfile") {bus.send(msg.createReply(lastAppliedProfile));return true;}
-    if(method=="GetActiveProfileJSON" && !runtimeProfile.isEmpty()) {bus.send(msg.createReply(runtimeProfile));return true;}
-    if(visualFixture) if(auto reply=visualFixtureReply(method)){sendReadReply(msg,bus,*reply,readDelayMs);return true;}
+    if(method=="GetActiveProfileJSON" && !runtimeProfile.isEmpty()) {reads[method]=reads.value(method).toInt()+1;sendReadReply(msg,bus,runtimeProfile,effectiveReadDelay(method),false,true);return true;}
+    if(visualFixture) if(auto reply=visualFixtureReply(method)){if(isProfileReadMethod(method)) reads[method]=reads.value(method).toInt()+1;sendReadReply(msg,bus,*reply,effectiveReadDelay(method),false,isProfileReadMethod(method));return true;}
     if (method=="TestEmitPowerPolicy") {
       auto signal=QDBusMessage::createSignal("/com/uniwill/uccd","com.uniwill.uccd","PowerPolicyChanged");
       signal.setArguments({msg.arguments().value(0)});bus.send(signal);result=true;
@@ -127,9 +135,10 @@ public:
     else if (chargeWindowTest && method=="GetChargeStartThreshold") {result=chargeStart;}
     else if (chargeWindowTest && method=="GetChargeEndThreshold") {result=chargeEnd;}
     else if (method=="TestStats") result=QString::fromUtf8(QJsonDocument(QJsonObject{{"writes",writes},{"reads",reads},{"completedReads",completedReads},{"inFlight",inFlight},{"maxInFlight",maxInFlight}}).toJson());
-    else if (method=="TestReset") { customProfile.clear();customFanProfiles.clear();builtinFanProfiles.clear();lastSavedProfile.clear();chargingMode="stationary";writes={};reads={};completedReads={};runtimeProfile.clear();driverHealth.clear();lastAppliedProfile.clear();lastDeviceSettings.clear();lastLightbar.clear();failReads=false;failControl=false;visualFixture=false;coolerAuto=false;coolerEnabled=false;chargeWindowTest=false;ctgpTest=false;ctgpSupported=false;ctgpAvailable=false;ctgpDefault=0;ctgpMax=0;chargeStart=40;chargeEnd=80;applyDelayMs=0;readDelayMs=0;inFlight=0;maxInFlight=0;++resetGen;deviceSupported=false;chargeType="Custom";result=true; }
+    else if (method=="TestReset") { customProfile.clear();customFanProfiles.clear();builtinFanProfiles.clear();lastSavedProfile.clear();chargingMode="stationary";writes={};reads={};completedReads={};runtimeProfile.clear();driverHealth.clear();lastAppliedProfile.clear();lastDeviceSettings.clear();lastLightbar.clear();failReads=false;failControl=false;visualFixture=false;coolerAuto=false;coolerEnabled=false;chargeWindowTest=false;ctgpTest=false;ctgpSupported=false;ctgpAvailable=false;ctgpDefault=0;ctgpMax=0;chargeStart=40;chargeEnd=80;applyDelayMs=0;readDelayMs=0;profileReadDelayMs=0;inFlight=0;maxInFlight=0;++resetGen;deviceSupported=false;chargeType="Custom";result=true; }
     else if (method=="TestDelayApply") { applyDelayMs=msg.arguments().value(0).toInt();result=true; }
     else if (method=="TestDelayReads") { readDelayMs=msg.arguments().value(0).toInt();result=true; }
+    else if (method=="TestDelayProfileReads") { profileReadDelayMs=msg.arguments().value(0).toInt();result=true; }
     else if (method=="TestDeviceSupported") { deviceSupported=msg.arguments().value(0).toBool();result=true; }
     else if (method=="TestFailReads") { failReads=msg.arguments().value(0).toBool();result=true; }
     else if ((method=="ApplyProfile" || method=="SetActiveProfile") && applyDelayMs>0) {
@@ -165,7 +174,7 @@ public:
       result=QString(method=="GetSettingsJSON" || method=="GetActiveProfileJSON" ? "{}" : "[]");
     } else if (method.startsWith("GetCurrent") || method=="GetPowerState") result=QString();
     else result=0;
-    if(!method.startsWith("Test")) {sendReadReply(msg,bus,result,readDelayMs);return true;}
+    if(!method.startsWith("Test")) {sendReadReply(msg,bus,result,effectiveReadDelay(method));return true;}
     bus.send(msg.createReply(result));return true;
   }
 };

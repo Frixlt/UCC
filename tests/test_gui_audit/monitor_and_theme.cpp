@@ -282,6 +282,7 @@ void GuiAudit::entranceCanBeDisabledAndPreservesEditorFocus() {
     QVERIFY(!overlay->isVisible());
     qputenv("UCC_REDUCED_MOTION","0");
     auto *combo=window.findChild<QComboBox*>("profileName");QVERIFY(combo);
+    QTRY_VERIFY_WITH_TIMEOUT(combo->count()>0,3000);
     combo->setFocus();auto *focused=QApplication::focusWidget();QVERIFY(focused);
     auto *animation=overlay->findChild<QVariantAnimation*>("pageEntranceAnimation");QVERIFY(animation);
     bool startedVisible=false;

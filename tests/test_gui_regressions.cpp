@@ -563,12 +563,15 @@ private slots:
     auto *lightingTabs = window.findChild<QTabWidget *>(QStringLiteral("lightingTabs"));
     QVERIFY(lightingTabs != nullptr);
     QComboBox *kbCombo = nullptr;
-    for (auto *combo : lightingTabs->findChildren<QComboBox *>()) {
-      if (combo->findData(QStringLiteral("kb-legacy")) >= 0) {
-        kbCombo = combo;
-        break;
+    QTRY_VERIFY_WITH_TIMEOUT([&]() {
+      for (auto *combo : lightingTabs->findChildren<QComboBox *>()) {
+        if (combo->findData(QStringLiteral("kb-legacy")) >= 0) {
+          kbCombo = combo;
+          return true;
+        }
       }
-    }
+      return false;
+    }(), 3000);
     QVERIFY2(kbCombo != nullptr, "Expected keyboard profile QComboBox containing kb-legacy");
 
     const int legacyIdx = kbCombo->findData(QStringLiteral("kb-legacy"));
@@ -617,6 +620,7 @@ private slots:
 
     auto *profileCombo = window.findChild<QComboBox *>(QStringLiteral("profileName"));
     QVERIFY(profileCombo != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(profileCombo->findData(QStringLiteral("custom-bat")) >= 0, 3000);
     const int idx = profileCombo->findData(QStringLiteral("custom-bat"));
     QVERIFY(idx >= 0);
     profileCombo->setCurrentIndex(idx);
@@ -656,6 +660,7 @@ private slots:
 
     auto *profileCombo = window.findChild<QComboBox *>(QStringLiteral("profileName"));
     QVERIFY(profileCombo != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(profileCombo->findData(QStringLiteral("custom-err")) >= 0, 3000);
     const int idx = profileCombo->findData(QStringLiteral("custom-err"));
     QVERIFY(idx >= 0);
     profileCombo->setCurrentIndex(idx);

@@ -46,7 +46,7 @@ class ProfileManager : public QObject
   friend class ::TestV1GuiFeatures;
 
 public:
-  explicit ProfileManager( UccdClient *client = nullptr, QObject *parent = nullptr );
+  explicit ProfileManager( UccdClient *client = nullptr, QObject *parent = nullptr, bool deferInitialLoad = false );
   ~ProfileManager() override = default;
 
   // Name list for display (parallel to ID list)
@@ -74,6 +74,9 @@ public:
 
   const QJsonObject &stateMap() const { return m_stateMap; }
   std::optional< QJsonObject > profileObjectById( const QString &profileId ) const;
+  std::optional< QJsonObject > activeProfileSnapshot( const QString &profileId = QString() ) const;
+  std::optional< QString > cachedFanProfile( const QString &fanProfileId ) const;
+  void fetchBuiltinFanProfileAsync( const QString &fanProfileId, QObject *context, std::function< void( const QString & ) > callback );
 
   void saveProfileAsync( const QString &profileJSON, QObject *context, std::function< void( bool, const QString & ) > callback );
   void deleteProfileAsync( const QString &profileId, QObject *context, std::function< void( bool, const QString & ) > callback );
@@ -128,6 +131,7 @@ private:
   void loadBuiltinFanProfiles();
   void loadCustomFanProfilesFromSettings();
   void loadCustomKeyboardProfilesFromSettings();
+  void prefetchBuiltinFanProfilesAsync( quint64 refreshGen, std::function< void() > done = {} );
   void reloadCustomProfilesAsync( std::function< void() > done = {} );
   void reloadCustomFanProfilesAsync( std::function< void() > done = {} );
   void reloadCustomKeyboardProfilesAsync( std::function< void() > done = {} );
@@ -143,6 +147,8 @@ private:
   QStringList m_customKeyboardProfiles;
 
   QString m_activeProfileId;
+  QJsonObject m_activeProfileSnapshot;
+  QString m_activeProfileSnapshotId;
   QString m_activeKeyboardProfileId;
   QString m_activeFanProfileId;
   std::optional< bool > m_activeAutoControlWC;

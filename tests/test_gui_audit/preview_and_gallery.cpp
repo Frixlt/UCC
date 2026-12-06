@@ -137,7 +137,7 @@ void GuiAudit::renderReferencePages() {
     }
     auto *navigation=window.findChild<QListWidget*>("navigation");QVERIFY(navigation);
     auto *aboutBtn=window.findChild<QPushButton*>("aboutNavigation");QVERIFY(aboutBtn);
-    auto *profilesCombo=window.findChild<QComboBox*>("profileName");QVERIFY(profilesCombo);QCOMPARE(profilesCombo->count(),3);
+    auto *profilesCombo=window.findChild<QComboBox*>("profileName");QVERIFY(profilesCombo);QTRY_COMPARE_WITH_TIMEOUT(profilesCombo->count(),3,3000);
     auto *keyboard=window.findChild<ucc::KeyboardVisualizerWidget*>();QVERIFY(keyboard);
     QVERIFY(window.findChild<ucc::FanControlTab*>()->isWaterCoolerEnabled());
     auto settle = [capturing](int ms) {

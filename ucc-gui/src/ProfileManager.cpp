@@ -79,7 +79,7 @@ QString extractSubProfileJson( const QJsonArray &entries, const QString &id, boo
 
 // Construction
 
-ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
+ProfileManager::ProfileManager( UccdClient *client, QObject *parent, bool deferInitialLoad )
   : QObject( parent )
   , m_ownedClient( client ? nullptr : std::make_unique< UccdClient >( nullptr ) )
   , m_client( client ? client : m_ownedClient.get() )
@@ -112,6 +112,8 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
     ++m_customKeyboardProfilesGen;
     ++m_refreshGen;
     m_builtinFanProfileCache.clear();
+    m_activeProfileSnapshot = QJsonObject();
+    m_activeProfileSnapshotId.clear();
     m_activeAutoControlWC.reset();
     m_connected = connected;
     if ( connected )
@@ -121,7 +123,7 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
     }
   } );
 
-  if ( m_connected )
+  if ( !deferInitialLoad && m_connected )
   {
     // Fetch hardware power limits immediately
     m_hardwarePowerLimits = m_client->getODMPowerLimits().value_or( std::vector< int >() );
@@ -265,7 +267,11 @@ void ProfileManager::refreshAsync( bool reloadSettings )
           m_defaultProfilesData );
       }
 
-      updateAllProfiles();
+      bool emitActiveChanged = false;
+      bool emitKbChanged = false;
+      bool emitFpChanged = false;
+      QString kbIdToEmit;
+      QString fpIdToEmit;
 
       if ( activeSeq == m_activeProfileRequestSeq )
       {
@@ -285,7 +291,7 @@ void ProfileManager::refreshAsync( bool reloadSettings )
             if ( m_activeProfileId != mapped )
             {
               m_activeProfileId = mapped;
-              emit activeProfileChanged();
+              emitActiveChanged = true;
             }
           }
         }
@@ -299,21 +305,24 @@ void ProfileManager::refreshAsync( bool reloadSettings )
           if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
           {
             const QJsonObject obj = doc.object();
+            const QString id = obj[QStringLiteral( "id" )].toString();
             if ( !activeProfileResolved )
             {
-              const QString id = obj[QStringLiteral( "id" )].toString();
               if ( !id.isEmpty() && m_activeProfileId != id )
               {
                 m_activeProfileId = id;
-                emit activeProfileChanged();
+                emitActiveChanged = true;
               }
             }
+            m_activeProfileSnapshot = obj;
+            m_activeProfileSnapshotId = !id.isEmpty() ? id : m_activeProfileId;
 
             const QString kbId = obj[QStringLiteral( "selectedKeyboardProfile" )].toString();
             if ( kbId != m_activeKeyboardProfileId )
             {
               m_activeKeyboardProfileId = kbId;
-              emit activeKeyboardProfileChanged( kbId );
+              kbIdToEmit = kbId;
+              emitKbChanged = true;
             }
 
             const auto fanObj = obj[QStringLiteral( "fan" )].toObject();
@@ -326,14 +335,31 @@ void ProfileManager::refreshAsync( bool reloadSettings )
             if ( fpId != m_activeFanProfileId )
             {
               m_activeFanProfileId = fpId;
-              emit activeFanProfileChanged( fpId );
+              fpIdToEmit = fpId;
+              emitFpChanged = true;
             }
           }
         }
       }
 
-      updateActiveProfileIndex();
-      emit refreshCompleted();
+      auto finishRefresh = [this, self, gen, emitActiveChanged, emitKbChanged, kbIdToEmit, emitFpChanged, fpIdToEmit]() {
+        if ( !self || gen != m_refreshGen || !m_connected || !m_client || !m_client->isConnected() )
+          return;
+        updateAllProfiles();
+        if ( emitActiveChanged )
+          emit activeProfileChanged();
+        if ( emitKbChanged )
+          emit activeKeyboardProfileChanged( kbIdToEmit );
+        if ( emitFpChanged )
+          emit activeFanProfileChanged( fpIdToEmit );
+        updateActiveProfileIndex();
+        emit refreshCompleted();
+      };
+
+      if ( reloadSettings )
+        prefetchBuiltinFanProfilesAsync( gen, std::move( finishRefresh ) );
+      else
+        finishRefresh();
     } );
 }
 
@@ -406,16 +432,18 @@ void ProfileManager::updateProfiles( bool forceRefresh )
       if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
       {
         const QJsonObject obj = doc.object();
+        const QString id = obj["id"].toString();
 
         if ( !activeProfileResolved )
         {
-          const QString id = obj["id"].toString();
           if ( !id.isEmpty() && m_activeProfileId != id )
           {
             m_activeProfileId = id;
             emit activeProfileChanged();
           }
         }
+        m_activeProfileSnapshot = obj;
+        m_activeProfileSnapshotId = !id.isEmpty() ? id : m_activeProfileId;
 
         // Keyboard profile ID (update even when cleared to "")
         const QString kbId = obj[ "selectedKeyboardProfile" ].toString();
@@ -508,6 +536,8 @@ void ProfileManager::setActiveProfile( const QString &profileId )
       if ( m_activeProfileId != profileId )
       {
         m_activeProfileId = profileId;
+        m_activeProfileSnapshot = QJsonObject();
+        m_activeProfileSnapshotId.clear();
         m_activeAutoControlWC.reset();
         emit activeProfileChanged();
       }
@@ -692,25 +722,36 @@ std::optional< QJsonObject > ProfileManager::profileObjectById( const QString &p
   return std::nullopt;
 }
 
+std::optional< QJsonObject > ProfileManager::activeProfileSnapshot( const QString &profileId ) const
+{
+  if ( m_activeProfileSnapshot.isEmpty() )
+    return std::nullopt;
+  if ( !profileId.isEmpty() && m_activeProfileSnapshotId != profileId )
+    return std::nullopt;
+  return m_activeProfileSnapshot;
+}
+
 // Profile changed signal (from daemon)
 
 void ProfileManager::onProfileChanged( const std::string &profileId,
                                        const std::string &keyboardProfileId,
                                        const std::string &fanProfileId )
 {
-  ++m_activeProfileRequestSeq;
+  const quint64 seq = ++m_activeProfileRequestSeq;
   const QString qId = QString::fromStdString( profileId );
 
   const bool activeIdChanged = !qId.isEmpty() && m_activeProfileId != qId;
   if ( activeIdChanged )
   {
     m_activeProfileId = qId;
+    m_activeProfileSnapshot = QJsonObject();
+    m_activeProfileSnapshotId.clear();
     m_activeAutoControlWC.reset();
     qDebug() << "Active profile updated from signal:" << qId;
   }
 
   if ( m_defaultProfilesData.isEmpty() )
-    updateProfiles( false );
+    refreshAsync( false );
   else
     updateActiveProfileIndex();
 
@@ -745,6 +786,28 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
     m_activeFanProfileId = fpId;
     emit activeFanProfileChanged( fpId );
     qDebug() << "Active fan profile updated from signal:" << fpId;
+  }
+
+  if ( m_client && m_client->isConnected() )
+  {
+    QPointer< ProfileManager > self( this );
+    readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
+      [this, self, seq]( std::optional< QVariant > val ) {
+        if ( !self || seq != m_activeProfileRequestSeq || !m_connected || !m_client || !m_client->isConnected() || !val )
+          return;
+        QJsonParseError parseErr;
+        const QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8(), &parseErr );
+        if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
+        {
+          const QJsonObject obj = doc.object();
+          const QString id = obj[QStringLiteral( "id" )].toString();
+          m_activeProfileSnapshot = obj;
+          m_activeProfileSnapshotId = !id.isEmpty() ? id : m_activeProfileId;
+          const auto fanObj = obj[QStringLiteral( "fan" )].toObject();
+          if ( fanObj.contains( QStringLiteral( "autoControlWC" ) ) )
+            m_activeAutoControlWC = fanObj[QStringLiteral( "autoControlWC" )].toBool( true );
+        }
+      } );
   }
 }
 
@@ -992,7 +1055,7 @@ void ProfileManager::loadCustomFanProfilesFromSettings()
     m_customFanProfilesData );
 }
 
-QString ProfileManager::getFanProfile( const QString &fanProfileId )
+std::optional< QString > ProfileManager::cachedFanProfile( const QString &fanProfileId ) const
 {
   if ( fanProfileId.isEmpty() )
     return QStringLiteral( "{}" );
@@ -1002,10 +1065,96 @@ QString ProfileManager::getFanProfile( const QString &fanProfileId )
        !customJson.isEmpty() )
     return customJson;
 
-  // Check built-in fan profile cache before querying daemon
+  // Check built-in fan profile cache
   if ( const auto it = m_builtinFanProfileCache.constFind( fanProfileId );
        it != m_builtinFanProfileCache.constEnd() )
     return *it;
+
+  return std::nullopt;
+}
+
+void ProfileManager::fetchBuiltinFanProfileAsync( const QString &fanProfileId,
+                                                  QObject *context,
+                                                  std::function< void( const QString & ) > callback )
+{
+  if ( const auto cached = cachedFanProfile( fanProfileId ) )
+  {
+    if ( callback )
+      callback( *cached );
+    return;
+  }
+  if ( !m_client || !m_client->isConnected() )
+  {
+    if ( callback )
+      callback( QStringLiteral( "{}" ) );
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  readUccdAsync( this, QStringLiteral( "GetFanProfile" ), { fanProfileId },
+    [this, self, ctxGuard, hasCtx, fanProfileId, cb = std::move( callback )]( std::optional< QVariant > val ) {
+      if ( !self )
+        return;
+      QString result = QStringLiteral( "{}" );
+      if ( val )
+      {
+        const QString s = val->toString();
+        if ( !s.isEmpty() && s != QLatin1String( "{}" ) )
+        {
+          m_builtinFanProfileCache.insert( fanProfileId, s );
+          result = s;
+        }
+      }
+      if ( ( !hasCtx || ctxGuard ) && cb )
+        cb( result );
+    } );
+}
+
+void ProfileManager::prefetchBuiltinFanProfilesAsync( quint64 refreshGen, std::function< void() > done )
+{
+  QStringList pendingIds;
+  for ( const auto &entry : m_builtinFanProfilesData )
+  {
+    if ( !entry.isObject() )
+      continue;
+    const QString id = entry.toObject().value( QStringLiteral( "id" ) ).toString();
+    if ( id.isEmpty() || cachedFanProfile( id ).has_value() || pendingIds.contains( id ) )
+      continue;
+    pendingIds.append( id );
+  }
+  if ( pendingIds.isEmpty() || !m_connected || !m_client || !m_client->isConnected() )
+  {
+    if ( done )
+      done();
+    return;
+  }
+
+  auto remaining = std::make_shared< int >( static_cast< int >( pendingIds.size() ) );
+  auto finish = std::make_shared< std::function< void() > >( std::move( done ) );
+  QPointer< ProfileManager > self( this );
+  for ( const QString &id : pendingIds )
+  {
+    readUccdAsync( this, QStringLiteral( "GetFanProfile" ), { id },
+      [this, self, refreshGen, id, remaining, finish]( std::optional< QVariant > val ) {
+        if ( !self || refreshGen != m_refreshGen )
+          return;
+        if ( val )
+        {
+          const QString s = val->toString();
+          if ( !s.isEmpty() && s != QLatin1String( "{}" ) )
+            m_builtinFanProfileCache.insert( id, s );
+        }
+        if ( --(*remaining) == 0 && *finish )
+          (*finish)();
+      } );
+  }
+}
+
+QString ProfileManager::getFanProfile( const QString &fanProfileId )
+{
+  if ( const auto cached = cachedFanProfile( fanProfileId ) )
+    return *cached;
 
   // Fall back to daemon-provided built-in profiles
   if ( auto json = m_client->getFanProfile( fanProfileId.toStdString() ) )

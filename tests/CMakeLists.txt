@@ -144,6 +144,7 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
       asyncApplyAllowsImmediateWindowCloseWithoutLateWaterCooler
       rejectedProfileSelectionKeepsPreviousActiveProfile
       slowSetActiveProfileDoesNotBlockEventLoop
+      issue71ProfileStartupAndSaveDoNotBlockUiEventLoop
       prepareForSleepResumeSetsSidebarStatus
       watercoolCrosshairsStayVisibleAcrossTabsAndPartialReads
       deviceSupportStatusDistinguishesOfflineFromUnsupported)

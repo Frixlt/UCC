@@ -127,7 +127,7 @@ namespace ucc
 MainWindow::MainWindow( QWidget *parent )
   : QMainWindow( parent )
   , m_UccdClient( std::make_unique< UccdClient >( nullptr ) )
-  , m_profileManager( std::make_unique< ProfileManager >( m_UccdClient.get(), nullptr ) )
+  , m_profileManager( std::make_unique< ProfileManager >( m_UccdClient.get(), nullptr, true ) )
   , m_systemMonitor( std::make_unique< SystemMonitor >( m_UccdClient.get(), nullptr ) )
 {
 
@@ -178,21 +178,12 @@ MainWindow::MainWindow( QWidget *parent )
     this,
     SLOT( onPrepareForSleep(bool) ) );
 
-  // Load initial data - refresh() emits signals that populate the UI.
-  // Block the profile combo to avoid cascading loadProfileDetails calls.
-  m_profileCombo->blockSignals( true );
-  m_profileManager->refresh( false );
-  m_profileCombo->blockSignals( false );
-
-  // Now populate the combo and load the active profile exactly once.
-  onAllProfilesChanged();
-
-  // Initialize current fan profile ID to first available fan profile (if any)
-  m_currentFanProfile = ( m_fanControlTab && m_fanControlTab->fanProfileCombo() && m_fanControlTab->fanProfileCombo()->count() > 0 )
-    ? m_fanControlTab->fanProfileCombo()->currentData().toString() : QString();
-
-  // Startup complete - allow hardware interaction from now on
+  // Startup complete - allow hardware interaction and kick off initial async profile load
+  // without blocking the UI thread on synchronous D-Bus reads (#71).
   m_initializing = false;
+
+  if ( m_UccdClient && m_UccdClient->isConnected() )
+    m_profileManager->refreshAsync( true );
 
   // Start monitoring since dashboard is the first tab
   updateMonitoringActivity();
@@ -1438,6 +1429,11 @@ void MainWindow::connectSignals()
     reloadFanProfiles( !willReloadProfile );
     if ( willReloadProfile )
       loadProfileDetails( m_currentLoadedProfile );
+    if ( m_currentFanProfile.isEmpty()
+         && m_fanControlTab
+         && m_fanControlTab->fanProfileCombo()
+         && m_fanControlTab->fanProfileCombo()->count() > 0 )
+      m_currentFanProfile = m_fanControlTab->fanProfileCombo()->currentData().toString();
     updateButtonStates();
   } );
 
@@ -3653,34 +3649,53 @@ QString MainWindow::buildProfileJSON() const
   }
   profileObj["display"] = displayObj;
 
-  // Fan - embed complete fan profile tables
+  // Fan - embed cached fan profile tables without blocking the UI thread on synchronous D-Bus reads (#71)
   QJsonObject fanObj;
+  const QJsonObject existingFanObj = existingObj.value( "fan" ).toObject();
   QString fanProfileId  = m_profileFanProfileCombo->currentData().toString();
-  QString fanProfileJSON = m_profileManager->getFanProfile( fanProfileId );
+  QString fanProfileJSON = m_profileManager
+    ? m_profileManager->cachedFanProfile( fanProfileId ).value_or( QString() )
+    : QString();
+  bool copiedTablesFromProfile = false;
   if ( !fanProfileJSON.isEmpty() && fanProfileJSON != "{}" )
   {
     QJsonDocument fanDoc = QJsonDocument::fromJson( fanProfileJSON.toUtf8() );
     if ( fanDoc.isObject() )
     {
       QJsonObject fp = fanDoc.object();
-      if ( fp.contains( "tableCPU" ) )           fanObj["tableCPU"]           = fp["tableCPU"];
-      if ( fp.contains( "tableGPU" ) )           fanObj["tableGPU"]           = fp["tableGPU"];
-      if ( fp.contains( "tablePump" ) )          fanObj["tablePump"]          = fp["tablePump"];
+      if ( fp.contains( "tableCPU" ) )            fanObj["tableCPU"]            = fp["tableCPU"];
+      if ( fp.contains( "tableGPU" ) )            fanObj["tableGPU"]            = fp["tableGPU"];
+      if ( fp.contains( "tablePump" ) )           fanObj["tablePump"]           = fp["tablePump"];
       if ( fp.contains( "tableWaterCoolerFan" ) ) fanObj["tableWaterCoolerFan"] = fp["tableWaterCoolerFan"];
+      copiedTablesFromProfile = true;
     }
   }
-  // Carry manual settings from the running profile, or the selected saved profile.
+  if ( !copiedTablesFromProfile && existingFanObj.value( "fanProfile" ).toString() == fanProfileId )
+  {
+    for ( const char *key : { "tableCPU", "tableGPU", "tablePump", "tableWaterCoolerFan" } )
+    {
+      const QString k = QString::fromLatin1( key );
+      if ( existingFanObj.contains( k ) )
+        fanObj[k] = existingFanObj.value( k );
+    }
+  }
+  // Carry manual settings from the cached running profile snapshot, or the selected saved profile (#71).
   QJsonObject sourceFan;
-  if (m_currentLoadedProfile == m_profileManager->activeProfileId()) {
-    if (auto runtime = m_UccdClient->getActiveProfileJSON())
-      sourceFan = QJsonDocument::fromJson(QByteArray::fromRawData(runtime->data(), static_cast<qsizetype>(runtime->size()))).object()["fan"].toObject();
-  } else if (m_currentLoadedProfile == profileId) {
-    sourceFan = existingObj.value("fan").toObject();
-  } else {
+  if ( m_profileManager && m_currentLoadedProfile == m_profileManager->activeProfileId() )
+  {
+    if ( auto runtime = m_profileManager->activeProfileSnapshot( m_currentLoadedProfile ) )
+      sourceFan = runtime->value( QStringLiteral( "fan" ) ).toObject();
+  }
+  else if ( m_currentLoadedProfile == profileId )
+  {
+    sourceFan = existingFanObj;
+  }
+  else if ( m_profileManager )
+  {
     sourceFan = m_profileManager->profileObjectById( m_currentLoadedProfile ).value_or( QJsonObject() )["fan"].toObject();
   }
-  if ( sourceFan.isEmpty() && existingObj.value( "fan" ).isObject() )
-    sourceFan = existingObj.value( "fan" ).toObject();
+  if ( sourceFan.isEmpty() && !existingFanObj.isEmpty() )
+    sourceFan = existingFanObj;
   fanObj["manualFanSpeed"] = sourceFan.value("manualFanSpeed").toInt(-1);
   fanObj["manualPumpVoltage"] = sourceFan.value("manualPumpVoltage").toInt(-1);
   fanObj["fanProfile"]       = fanProfileId;
@@ -4180,89 +4195,112 @@ void MainWindow::onRemoveFanProfileClicked()
 
 void MainWindow::onFanProfileChanged(const QString& fanProfileId)
 {
-  QString json = m_profileManager->getFanProfile(fanProfileId);
-  QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
-  bool hasWcFan = false;
-  bool hasPump = false;
-  if (doc.isObject()) {
-    QJsonObject obj = doc.object();
+  auto applyJson = [this, fanProfileId](const QString &json) {
+    if (m_closing || !m_fanControlTab)
+      return;
+    QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
+    bool hasWcFan = false;
+    bool hasPump = false;
+    if (doc.isObject()) {
+      QJsonObject obj = doc.object();
 
-    // Load CPU points
-    if (obj.contains("tableCPU")) {
-      const auto cpuPoints = parseFanCurvePoints(obj["tableCPU"].toArray());
-      if (m_fanControlTab->cpuEditor() && !cpuPoints.isEmpty())
-        m_fanControlTab->cpuEditor()->setPoints(cpuPoints);
-    }
-
-    // Load GPU points
-    if (obj.contains("tableGPU")) {
-      const auto gpuPoints = parseFanCurvePoints(obj["tableGPU"].toArray());
-      if (m_fanControlTab->gpuEditor() && !gpuPoints.isEmpty())
-        m_fanControlTab->gpuEditor()->setPoints(gpuPoints);
-    }
-
-    // Load water cooler fan points
-    if (obj.contains("tableWaterCoolerFan")) {
-      const auto wcFanPoints = parseFanCurvePoints(obj["tableWaterCoolerFan"].toArray());
-      if (!wcFanPoints.isEmpty()) {
-        hasWcFan = true;
-        if (m_fanControlTab->wcFanEditor())
-          m_fanControlTab->wcFanEditor()->setPoints(wcFanPoints);
+      // Load CPU points
+      if (obj.contains("tableCPU")) {
+        const auto cpuPoints = parseFanCurvePoints(obj["tableCPU"].toArray());
+        if (m_fanControlTab->cpuEditor() && !cpuPoints.isEmpty())
+          m_fanControlTab->cpuEditor()->setPoints(cpuPoints);
       }
-    }
 
-    // Load pump threshold points
-    if (obj.contains("tablePump")) {
-      QJsonArray arr = obj["tablePump"].toArray();
-      QVector<PumpCurveEditorWidget::Point> pumpPoints;
-      for (const QJsonValue &v : arr) {
-        QJsonObject o = v.toObject();
-        double temp = o["temp"].toDouble();
-        int speed = o["speed"].toInt();
-        pumpPoints.append({temp, speed});
+      // Load GPU points
+      if (obj.contains("tableGPU")) {
+        const auto gpuPoints = parseFanCurvePoints(obj["tableGPU"].toArray());
+        if (m_fanControlTab->gpuEditor() && !gpuPoints.isEmpty())
+          m_fanControlTab->gpuEditor()->setPoints(gpuPoints);
       }
-      if (!pumpPoints.isEmpty()) {
-        hasPump = true;
-        if (m_fanControlTab->pumpEditor()) {
-          m_fanControlTab->pumpEditor()->setPoints(pumpPoints);
+
+      // Load water cooler fan points
+      if (obj.contains("tableWaterCoolerFan")) {
+        const auto wcFanPoints = parseFanCurvePoints(obj["tableWaterCoolerFan"].toArray());
+        if (!wcFanPoints.isEmpty()) {
+          hasWcFan = true;
+          if (m_fanControlTab->wcFanEditor())
+            m_fanControlTab->wcFanEditor()->setPoints(wcFanPoints);
+        }
+      }
+
+      // Load pump threshold points
+      if (obj.contains("tablePump")) {
+        QJsonArray arr = obj["tablePump"].toArray();
+        QVector<PumpCurveEditorWidget::Point> pumpPoints;
+        for (const QJsonValue &v : arr) {
+          QJsonObject o = v.toObject();
+          double temp = o["temp"].toDouble();
+          int speed = o["speed"].toInt();
+          pumpPoints.append({temp, speed});
+        }
+        if (!pumpPoints.isEmpty()) {
+          hasPump = true;
+          if (m_fanControlTab->pumpEditor()) {
+            m_fanControlTab->pumpEditor()->setPoints(pumpPoints);
+          }
         }
       }
     }
 
-  }
-
-  m_loadedFanProfileHasWaterCooler = hasWcFan || hasPump;
-  if (!hasWcFan && m_fanControlTab->wcFanEditor()) {
-    QVector<FanCurveEditorWidget::Point> defaultWcFanPoints;
-    constexpr int count = 17;
-    defaultWcFanPoints.reserve(count);
-    for (int i = 0; i < count; ++i) {
-      const double t = static_cast<double>(qRound(20.0 + (80.0 * i) / (count - 1)));
-      const double d = static_cast<double>(qRound((100.0 * i) / (count - 1)));
-      defaultWcFanPoints.append({t, d});
+    m_loadedFanProfileHasWaterCooler = hasWcFan || hasPump;
+    if (!hasWcFan && m_fanControlTab->wcFanEditor()) {
+      QVector<FanCurveEditorWidget::Point> defaultWcFanPoints;
+      constexpr int count = 17;
+      defaultWcFanPoints.reserve(count);
+      for (int i = 0; i < count; ++i) {
+        const double t = static_cast<double>(qRound(20.0 + (80.0 * i) / (count - 1)));
+        const double d = static_cast<double>(qRound((100.0 * i) / (count - 1)));
+        defaultWcFanPoints.append({t, d});
+      }
+      const QSignalBlocker blocker(m_fanControlTab->wcFanEditor());
+      m_fanControlTab->wcFanEditor()->setPoints(defaultWcFanPoints);
     }
-    const QSignalBlocker blocker(m_fanControlTab->wcFanEditor());
-    m_fanControlTab->wcFanEditor()->setPoints(defaultWcFanPoints);
+    if (!hasPump && m_fanControlTab->pumpEditor()) {
+      const QVector<PumpCurveEditorWidget::Point> defaultPumpPoints = {
+        {40.0, 1},
+        {55.0, 2},
+        {70.0, 3},
+      };
+      const QSignalBlocker blocker(m_fanControlTab->pumpEditor());
+      m_fanControlTab->pumpEditor()->setPoints(defaultPumpPoints);
+    }
+
+    // Update the current fan profile ID
+    m_currentFanProfile = fanProfileId;
+
+    // Set editors editable only for custom profiles (those not in built-ins)
+    bool isEditable = !m_fanControlTab->builtinFanProfiles().contains( fanProfileId );
+    m_fanControlTab->setEditorsEditable( isEditable );
+
+    // Update button states
+    updateButtonStates();
+  };
+
+  if ( m_profileManager )
+  {
+    if ( const auto cached = m_profileManager->cachedFanProfile( fanProfileId ) )
+    {
+      applyJson( *cached );
+      return;
+    }
+    m_profileManager->fetchBuiltinFanProfileAsync( fanProfileId, this,
+      [this, fanProfileId, applyJson]( const QString &json ) {
+        if ( m_closing || !m_fanControlTab )
+          return;
+        if ( m_fanControlTab->fanProfileCombo()
+             && m_fanControlTab->fanProfileCombo()->currentData().toString() != fanProfileId )
+          return;
+        applyJson( json );
+      } );
+    return;
   }
-  if (!hasPump && m_fanControlTab->pumpEditor()) {
-    const QVector<PumpCurveEditorWidget::Point> defaultPumpPoints = {
-      {40.0, 1},
-      {55.0, 2},
-      {70.0, 3},
-    };
-    const QSignalBlocker blocker(m_fanControlTab->pumpEditor());
-    m_fanControlTab->pumpEditor()->setPoints(defaultPumpPoints);
-  }
 
-  // Update the current fan profile ID
-  m_currentFanProfile = fanProfileId;
-
-  // Set editors editable only for custom profiles (those not in built-ins)
-  bool isEditable = !m_fanControlTab->builtinFanProfiles().contains( fanProfileId );
-  m_fanControlTab->setEditorsEditable( isEditable );
-
-  // Update button states
-  updateButtonStates();
+  applyJson( QStringLiteral( "{}" ) );
 }
 
 void MainWindow::reloadFanProfiles( bool notifyCurrent )
