@@ -680,6 +680,37 @@ fn write_key_status_canonical(out: &mut Vec<u8>, status: KeyStatus) {
     }
 }
 
+#[cfg(all(unix, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FloorUnixIoFault {
+    None,
+    DirOpenErr,
+    DirSyncEio,
+}
+
+#[cfg(all(unix, test))]
+std::thread_local! {
+    static FLOOR_UNIX_IO_FAULT: std::cell::Cell<FloorUnixIoFault> =
+        const { std::cell::Cell::new(FloorUnixIoFault::None) };
+}
+
+#[cfg(all(unix, test))]
+fn set_floor_unix_io_fault(fault: FloorUnixIoFault) {
+    FLOOR_UNIX_IO_FAULT.with(|c| c.set(fault));
+}
+
+#[cfg(all(unix, test))]
+fn take_floor_unix_io_fault(expected: FloorUnixIoFault) -> bool {
+    FLOOR_UNIX_IO_FAULT.with(|c| {
+        if c.get() == expected {
+            c.set(FloorUnixIoFault::None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// Durable anti-downgrade floor persisted atomically across cold boots (RFC §2.3, `C05`/`C10`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -748,8 +779,41 @@ impl DurableTrustFloor {
             });
         }
         #[cfg(unix)]
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
+        {
+            #[cfg(test)]
+            if take_floor_unix_io_fault(FloorUnixIoFault::DirOpenErr) {
+                return Err(RegistryError::DurabilityUncertain {
+                    reason: format!(
+                        "post-rename parent directory open failed for {}: injected I/O error",
+                        parent.display()
+                    ),
+                });
+            }
+            let dir = fs::File::open(parent).map_err(|e| RegistryError::DurabilityUncertain {
+                reason: format!(
+                    "post-rename parent directory open failed for {}: {e}",
+                    parent.display()
+                ),
+            })?;
+            #[cfg(test)]
+            if take_floor_unix_io_fault(FloorUnixIoFault::DirSyncEio) {
+                return Err(RegistryError::DurabilityUncertain {
+                    reason: format!(
+                        "post-rename parent directory fsync failed for {}: injected EIO",
+                        parent.display()
+                    ),
+                });
+            }
+            if let Err(e) = dir.sync_all() {
+                if e.kind() != std::io::ErrorKind::Unsupported && e.raw_os_error() != Some(22) {
+                    return Err(RegistryError::DurabilityUncertain {
+                        reason: format!(
+                            "post-rename parent directory fsync failed for {}: {e}",
+                            parent.display()
+                        ),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -1177,6 +1241,9 @@ pub enum RegistryError {
 
     #[error("trust floor I/O error: {reason}")]
     IoError { reason: String },
+
+    #[error("trust floor durability uncertain after atomic replace: {reason}")]
+    DurabilityUncertain { reason: String },
 }
 
 /// Runtime public-key verifier and monotonic state store for E0–E6 provenance records.
@@ -2839,5 +2906,70 @@ mod tests {
         ));
         assert_eq!(client.registry_epoch(), before_epoch);
         assert_eq!(client.keys().len(), 1);
+    }
+
+    #[cfg(unix)]
+    struct FloorFaultReset;
+
+    #[cfg(unix)]
+    impl Drop for FloorFaultReset {
+        fn drop(&mut self) {
+            set_floor_unix_io_fault(FloorUnixIoFault::None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_74_save_atomic_propagates_dir_open_failure_as_durability_uncertain() {
+        let _reset = FloorFaultReset;
+        let dir = std::env::temp_dir().join(format!("ucc_e6_issue74_open_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let floor_path = dir.join("trust_floor.json");
+
+        DurableTrustFloor::new(3, 5)
+            .unwrap()
+            .save_atomic(&floor_path)
+            .unwrap();
+        let raised = DurableTrustFloor::new(3, 7).unwrap();
+        set_floor_unix_io_fault(FloorUnixIoFault::DirOpenErr);
+        let err = raised
+            .save_atomic(&floor_path)
+            .expect_err("post-rename dir open error must fail save_atomic");
+        assert!(
+            matches!(err, RegistryError::DurabilityUncertain { .. }),
+            "expected DurabilityUncertain, got {err:?}"
+        );
+        // Conservative in-memory floor retains raised epoch 7 rather than downgrading.
+        let reg = TrustedE6Registry::with_durable_floor(raised).unwrap();
+        assert_eq!(reg.registry_epoch(), 7);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_74_save_atomic_propagates_dir_sync_failure_as_durability_uncertain() {
+        let _reset = FloorFaultReset;
+        let dir = std::env::temp_dir().join(format!("ucc_e6_issue74_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let floor_path = dir.join("trust_floor.json");
+
+        DurableTrustFloor::new(3, 5)
+            .unwrap()
+            .save_atomic(&floor_path)
+            .unwrap();
+        let raised = DurableTrustFloor::new(3, 9).unwrap();
+        set_floor_unix_io_fault(FloorUnixIoFault::DirSyncEio);
+        let err = raised
+            .save_atomic(&floor_path)
+            .expect_err("post-rename dir fsync EIO must fail save_atomic");
+        assert!(
+            matches!(err, RegistryError::DurabilityUncertain { .. }),
+            "expected DurabilityUncertain, got {err:?}"
+        );
+        let reg = TrustedE6Registry::with_durable_floor(raised).unwrap();
+        assert_eq!(reg.registry_epoch(), 9);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
