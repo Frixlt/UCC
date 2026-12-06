@@ -2690,6 +2690,13 @@ impl LiveUccdBackend {
         // #55: Prune expired power requests and TempProfile leases BEFORE power reconciliation
         // and BEFORE opening external mutations via mark_running().
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+            if !self.hardware_activated.load(Ordering::SeqCst) {
+                if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
+                    self.capture_initial_cpu_defaults();
+                    self.capture_initial_tdp_defaults();
+                }
+                self.hardware_activated.store(true, Ordering::SeqCst);
+            }
             let _ = self.expire_due_power_requests();
             let base_id = self.base_profile_id_for_current_power_state();
             let expired_target = self.facade.pending_expired_temp_profile_target(&base_id);
@@ -2717,13 +2724,6 @@ impl LiveUccdBackend {
             false
         };
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
-            if !self.hardware_activated.load(Ordering::SeqCst) {
-                if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
-                    self.capture_initial_cpu_defaults();
-                    self.capture_initial_tdp_defaults();
-                }
-                self.hardware_activated.store(true, Ordering::SeqCst);
-            }
             self.set_activation_pending(false);
             self.facade.mark_running(self.is_vendor_unsupported());
             // After mark_running() re-claims Fenced ownership under sleep_op_lock, complete

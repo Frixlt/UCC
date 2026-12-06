@@ -239,6 +239,7 @@ impl LiveUccdBackend {
         };
         if self.shutting_down.load(Ordering::SeqCst)
             || self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || !lifecycle_ok
         {
@@ -2300,7 +2301,10 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.shutting_down.load(Ordering::SeqCst) {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+        {
             return applied_profile_now;
         }
 
@@ -2369,13 +2373,17 @@ impl LiveUccdBackend {
                 }
             }
             if !applied_profile_now || cpu_overlay_pending {
-                if self.shutting_down.load(Ordering::SeqCst)
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
                     || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
                 {
                     return applied_profile_now;
                 }
                 let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-                if self.shutting_down.load(Ordering::SeqCst)
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
                     || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
                 {
                     return applied_profile_now;
@@ -2618,7 +2626,13 @@ impl LiveUccdBackend {
                             && self.platform.is_available()
                         {
                             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                            if self.write_aborted_by_shutdown() {
+                            if self.write_aborted_by_shutdown()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                                || self.is_ec_poisoned()
+                            {
+                                if !self.write_aborted_by_shutdown() {
+                                    self.set_mode_reapply_pending(true);
+                                }
                                 return true;
                             }
                             let active_now = self.read_rw(&self.active_profile).clone();
@@ -2632,7 +2646,13 @@ impl LiveUccdBackend {
                                     .min(self.capabilities.tdp_channels);
                                 let mut updated_any = false;
                                 for idx in 0..channels {
-                                    if self.write_aborted_by_shutdown() {
+                                    if self.write_aborted_by_shutdown()
+                                        || self.cooler_suspending.load(Ordering::SeqCst)
+                                        || self.is_ec_poisoned()
+                                    {
+                                        if !self.write_aborted_by_shutdown() {
+                                            self.set_mode_reapply_pending(true);
+                                        }
                                         return true;
                                     }
                                     // If fallback applied an ODM profile and the EC already reset

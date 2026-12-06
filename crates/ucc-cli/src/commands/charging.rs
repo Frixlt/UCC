@@ -226,6 +226,22 @@ pub async fn run_charging(
                 ));
             }
 
+            let mut partial_errs: Vec<&zbus::Error> = Vec::new();
+            for res in [&priorities_res, &end_avail_res] {
+                if let Err(e) = res {
+                    if is_access_denied(e) || is_transport_error(e) {
+                        partial_errs.push(e);
+                    }
+                }
+            }
+            if let Some(primary) = pick_primary_rpc_error(&partial_errs) {
+                return Err(emit_rpc_error(
+                    primary,
+                    "Could not retrieve charging capabilities",
+                    json_mode,
+                ));
+            }
+
             let priorities_val = match priorities_res {
                 Ok(raw) => {
                     let val = parse_daemon_json_mode(&raw, "charging priorities", json_mode)?;
@@ -237,13 +253,6 @@ pub async fn run_charging(
                         ));
                     }
                     val
-                }
-                Err(err) if is_access_denied(&err) || is_transport_error(&err) => {
-                    return Err(emit_rpc_error(
-                        &err,
-                        "Could not retrieve charging priorities",
-                        json_mode,
-                    ));
                 }
                 Err(_) => Value::Array(Vec::new()),
             };
@@ -259,13 +268,6 @@ pub async fn run_charging(
                         ));
                     }
                     val
-                }
-                Err(err) if is_access_denied(&err) || is_transport_error(&err) => {
-                    return Err(emit_rpc_error(
-                        &err,
-                        "Could not retrieve charging thresholds",
-                        json_mode,
-                    ));
                 }
                 Err(_) => Value::Array(Vec::new()),
             };

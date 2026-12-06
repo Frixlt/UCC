@@ -440,7 +440,11 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
+        {
             return false;
         }
         let prev_hw = self.platform.read_webcam().ok();
@@ -522,7 +526,10 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
             return false;
         }
         if !self.set_display_brightness_internal(brightness) {
@@ -1606,6 +1613,9 @@ impl UccdBackend for LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown() {
             return Err("Daemon shutting down".to_string());
+        }
+        if self.cooler_suspending.load(Ordering::SeqCst) || !self.facade.allows_mutation() {
+            return Err("daemon lifecycle does not permit mutations".to_string());
         }
         let prev_val = self
             .sysfs
