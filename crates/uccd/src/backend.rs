@@ -2423,10 +2423,15 @@ impl LiveUccdBackend {
         if self.expire_due_power_requests() && self.facade.allows_mutation() {
             self.reconcile_power_state(false);
         }
-        let lease_expired_cleanup = self
-            .read_rw(&self.temp_profile_name)
-            .as_ref()
-            .is_some_and(|(_, from_lease)| *from_lease);
+        let (has_legacy_temp, lease_expired_cleanup) =
+            match self.read_rw(&self.temp_profile_name).as_ref() {
+                Some((_, true)) => (false, true),
+                Some((_, false)) => (true, false),
+                None => (false, false),
+            };
+        if has_legacy_temp && self.facade.active_temp_profile_lease_target().is_none() {
+            return;
+        }
         if let Some((target_id, base_id)) = self
             .facade
             .pending_expired_temp_profile_target_lazy(lease_expired_cleanup, || {

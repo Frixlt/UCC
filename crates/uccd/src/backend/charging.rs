@@ -544,6 +544,15 @@ impl LiveUccdBackend {
                 if (explicit_end && !has_end) || (explicit_start && !has_start) {
                     return Err(Box::new(rb));
                 }
+                if !has_start {
+                    rb.start_op_seq = None;
+                }
+                if !has_end {
+                    rb.end_op_seq = None;
+                }
+                if !has_ct {
+                    rb.type_op_seq = None;
+                }
 
                 rb.bat_dir = Some(bat.clone());
                 let (inflight_start, live_start_raw) = if has_start {
@@ -618,7 +627,9 @@ impl LiveUccdBackend {
                 };
                 let write_start_step = |rb: &mut ChargingRollback| -> Result<(), ()> {
                     if let Some(s) = start {
-                        if has_start
+                        if has_start && end.is_some_and(|e| s >= e) {
+                            rb.start_op_seq = None;
+                        } else if has_start
                             && end.is_none_or(|e| s < e)
                             && (has_inflight_start || prev_start_u8 != Some(s))
                         {
@@ -677,6 +688,10 @@ impl LiveUccdBackend {
                 }
             } else if explicit_start || explicit_end {
                 return Err(Box::new(rb));
+            } else {
+                rb.start_op_seq = None;
+                rb.end_op_seq = None;
+                rb.type_op_seq = None;
             }
         }
 

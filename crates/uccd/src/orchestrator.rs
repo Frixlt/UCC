@@ -1986,6 +1986,28 @@ async fn sync_lid_inhibitor(
     false
 }
 
+async fn seed_lid_state_blocking(
+    backend: &Arc<LiveUccdBackend>,
+    closed: bool,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let b = Arc::clone(backend);
+    let hw_fut = tokio::time::timeout(
+        Duration::from_secs(4),
+        run_detached_blocking_value("uccd-lid-seed", move || {
+            let Some(_g) = b.enter_worker_hw_op() else {
+                return;
+            };
+            b.seed_initial_lid_state(closed);
+        }),
+    );
+    tokio::select! {
+        biased;
+        _ = stop_rx.changed() => true,
+        _ = hw_fut => false,
+    }
+}
+
 async fn handle_lid_change(
     login_proxy: &zbus::Proxy<'_>,
     backend: &Arc<LiveUccdBackend>,
@@ -2115,7 +2137,11 @@ async fn run_logind_monitor_session(
 
     match await_dbus_or_stop(stop_rx, login_proxy.get_property::<bool>("LidClosed")).await {
         DbusCallOutcome::Stopped => return true,
-        DbusCallOutcome::Done(Ok(closed)) => backend.seed_initial_lid_state(closed),
+        DbusCallOutcome::Done(Ok(closed)) => {
+            if seed_lid_state_blocking(backend, closed, stop_rx).await {
+                return true;
+            }
+        }
         DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => {}
     }
 
@@ -2292,7 +2318,10 @@ async fn run_logind_monitor_session(
                                 break;
                             }
                             DbusCallOutcome::Done(Ok(closed)) => {
-                                backend.seed_initial_lid_state(closed);
+                                if seed_lid_state_blocking(backend, closed, stop_rx).await {
+                                    exited_on_stop = true;
+                                    break;
+                                }
                             }
                             DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => {}
                         }

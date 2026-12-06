@@ -670,6 +670,14 @@ impl LiveUccdBackend {
 
     pub fn seed_initial_lid_state(&self, closed: bool) {
         self.lid_closed.store(closed, Ordering::SeqCst);
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.is_ec_poisoned()
+        {
+            return;
+        }
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
         if let Err(err) = lb.set_lid_closed(closed) {
             tracing::warn!("Failed to sync initial lid state ({closed}) to lightbar: {err}");
