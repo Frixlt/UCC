@@ -1961,12 +1961,18 @@ impl PlatformBackend for UwccBackend {
         };
         let raw = u8::try_from(encoded)
             .map_err(|_| PlatformError::InvalidArgument("Power limit out of byte range"))?;
+        let deadman_gen = self.current_deadman_gen();
         let ec_guard = self.lock_ec_rmw();
         if self.is_chassis_0x1a() {
             // On Uniwill 0x1A, custom PL1/PL2/PL4 only take effect in Custom mode (CUME + 0x0726
             // BIT(7) + AP_OEM BIT(0) + UFME); otherwise EC caps CPU at 45 W or zeroes 0x0783..=0x0785.
             let (entries, len) = self.enable_custom_mode_0x1a_locked_with_rollback(&ec_guard)?;
             if let Err(err) = self.transport.ec_write(reg, raw) {
+                if Self::is_deadman_lease_lost(&err) {
+                    if let Some(gen) = deadman_gen {
+                        self.invalidate_deadman_lease_if_gen(gen);
+                    }
+                }
                 let _ = self.rollback_ec_rmw_entries(&ec_guard, &entries[..len]);
                 return Err(err);
             }
@@ -2491,7 +2497,7 @@ impl PlatformBackend for UwccBackend {
         brightness: u8,
     ) -> Result<(), PlatformError> {
         self.require_ec()?;
-        let _ec_guard = self.lock_ec_rmw();
+        let ec_guard = self.lock_ec_rmw();
         let prev_ab = self.transport.ec_read(uwcc_ec_reg::LOGO_BRIGHTNESS)?;
         if (prev_ab & uwcc_ec_reg::LOGO_EXISTS_BIT) == 0 {
             return Err(PlatformError::Unsupported(
@@ -2502,6 +2508,7 @@ impl PlatformBackend for UwccBackend {
         let enable_logo = enabled && brightness > 0 && (r != 0 || g != 0 || b != 0);
         // Guard 0x07C5 BIT(5) so we never clobber Whisper Mode BIT(6) or other flags.
         let oem5 = self.transport.ec_read(uwcc_ec_reg::OEM_BYTE5)?;
+        let mut mutated_oem5 = false;
         if (oem5 & uwcc_ec_reg::OEM_BYTE5_WHISPER_REQ_BIT) == 0 {
             let next_oem5 = if enable_logo {
                 oem5 | uwcc_ec_reg::OEM_BYTE5_LOGO_BIT
@@ -2510,9 +2517,10 @@ impl PlatformBackend for UwccBackend {
             };
             if next_oem5 != oem5 {
                 self.transport.ec_write(uwcc_ec_reg::OEM_BYTE5, next_oem5)?;
+                mutated_oem5 = true;
             }
         }
-        if enable_logo {
+        let write_res = if enable_logo {
             let scale = |v: u8| -> u8 { ((u16::from(v) * 50 + 127) / 255) as u8 };
             let (mut sr, mut sg, mut sb) = (scale(r), scale(g), scale(b));
             // EC treats (0, 0, 0) in 0x0769..=0x076B as "reload default from 0x076C..=0x076E";
@@ -2533,25 +2541,42 @@ impl PlatformBackend for UwccBackend {
                 128..=191 => 0x60,
                 _ => 0x80,
             };
-            self.transport.ec_write(uwcc_ec_reg::LOGO_R, sr)?;
-            self.transport.ec_write(uwcc_ec_reg::LOGO_G, sg)?;
-            self.transport.ec_write(uwcc_ec_reg::LOGO_B, sb)?;
-            self.transport
-                .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low | br_bits)?;
-            let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
-            self.transport.ec_write(
-                uwcc_ec_reg::LOGO_COMMIT,
-                prev_commit | uwcc_ec_reg::LOGO_COMMIT_VAL,
-            )
+            (|| -> Result<(), PlatformError> {
+                self.transport.ec_write(uwcc_ec_reg::LOGO_R, sr)?;
+                self.transport.ec_write(uwcc_ec_reg::LOGO_G, sg)?;
+                self.transport.ec_write(uwcc_ec_reg::LOGO_B, sb)?;
+                self.transport
+                    .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low | br_bits)?;
+                let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
+                self.transport.ec_write(
+                    uwcc_ec_reg::LOGO_COMMIT,
+                    prev_commit | uwcc_ec_reg::LOGO_COMMIT_VAL,
+                )
+            })()
         } else {
-            self.transport
-                .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low)?;
-            let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
-            self.transport.ec_write(
-                uwcc_ec_reg::LOGO_COMMIT,
-                prev_commit | uwcc_ec_reg::LOGO_COMMIT_VAL,
-            )
+            (|| -> Result<(), PlatformError> {
+                self.transport
+                    .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low)?;
+                let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
+                self.transport.ec_write(
+                    uwcc_ec_reg::LOGO_COMMIT,
+                    prev_commit | uwcc_ec_reg::LOGO_COMMIT_VAL,
+                )
+            })()
+        };
+        if let Err(err) = write_res {
+            if mutated_oem5 {
+                let desired = oem5 & uwcc_ec_reg::OEM_BYTE5_LOGO_BIT;
+                let _ = self.rmw_ec_bits_locked(
+                    &ec_guard,
+                    uwcc_ec_reg::OEM_BYTE5,
+                    desired,
+                    uwcc_ec_reg::OEM_BYTE5_LOGO_BIT & !desired,
+                );
+            }
+            return Err(err);
         }
+        Ok(())
     }
 
     fn set_lightbar_power(&self, enabled: bool) -> Result<(), PlatformError> {

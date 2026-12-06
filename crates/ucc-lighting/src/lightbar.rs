@@ -702,8 +702,24 @@ impl LightbarController {
     pub fn discover(&mut self) {
         match self.transport.detect_lightbar() {
             Ok(caps) => {
-                self.has_lid_logo =
-                    caps.is_some() && self.transport.has_lid_logo().unwrap_or(false);
+                if caps.is_some() {
+                    match self.transport.has_lid_logo() {
+                        Ok(has) => {
+                            self.has_lid_logo = has;
+                            self.last_ok = true;
+                            self.last_error.clear();
+                        }
+                        Err(e) => {
+                            self.has_lid_logo = false;
+                            self.last_ok = false;
+                            self.last_error = e.to_string();
+                        }
+                    }
+                } else {
+                    self.has_lid_logo = false;
+                    self.last_ok = true;
+                    self.last_error.clear();
+                }
                 self.caps = caps;
             }
             Err(e) => {
@@ -1665,7 +1681,7 @@ impl LightbarController {
             None
         };
         let front_off = !prof.enabled || prof.brightness_val == 0;
-        if front_off {
+        if front_off && shared_zone_logo {
             self.write_brightness_result(0)?;
         }
         // Disable non-shared lid logo BEFORE enabling front lightbar so 048D:7001 stop_fx (0x08 0x05)
@@ -1682,9 +1698,9 @@ impl LightbarController {
                 self.last_written_color = None;
             }
         }
-        if front_off {
+        if front_off && (!shared_zone_logo || !matches!(lid_logo_idle, Some((false, _, _)))) {
             self.write_brightness_result(0)?;
-        } else if idle_color == RgbColor::BLACK {
+        } else if !front_off && idle_color == RgbColor::BLACK {
             // Clear Flash/PulseOff or disabled idle color before restoring front lightbar brightness.
             self.write_color_result(RgbColor::BLACK)?;
             self.write_brightness_result(prof.brightness_val)?;

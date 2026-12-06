@@ -517,6 +517,7 @@ struct LightbarHidState {
     cached_dev: Option<Option<HidDeviceInfo>>,
     cached_brightness: Option<u32>,
     lightbar_7001_powered: bool,
+    lightbar_7000_active: bool,
     cached_7001_zone2_colors: Option<[RgbColor; LIGHTBAR_FRONT_ZONES]>,
     lid_logo_active: bool,
     cached_ite7000_zones: Option<Ite7000ZoneMask>,
@@ -563,6 +564,7 @@ impl HidDeviceCacheState for LightbarHidState {
         self.cached_dev = None;
         self.last_ec_lightbar_power = None;
         self.lightbar_7001_powered = false;
+        self.lightbar_7000_active = false;
         self.cached_7001_zone2_colors = None;
         self.cached_ite7000_zones = None;
     }
@@ -925,10 +927,12 @@ impl UniwillHidTransport {
             0x00,
             0x00,
         ];
-        if let Err(err) = self.hid.send_feature_report(&dev.path, &packet) {
+        let io_res = self.hid.send_feature_report(&dev.path, &packet);
+        if let Err(err) = io_res {
             if turned_on_ec
                 && !state.lid_logo_active
                 && !state.lightbar_7001_powered
+                && !state.lightbar_7000_active
                 && state.cached_brightness.unwrap_or(0) == 0
             {
                 let _ = self.set_lightbar_ec_power_locked(state, false);
@@ -936,7 +940,10 @@ impl UniwillHidTransport {
             return Err(err);
         }
         state.lid_logo_active = rgb != RgbColor::BLACK;
-        if !state.lid_logo_active && state.cached_brightness.unwrap_or(0) == 0 {
+        if !state.lid_logo_active
+            && !state.lightbar_7000_active
+            && state.cached_brightness.unwrap_or(0) == 0
+        {
             self.set_lightbar_ec_power_locked(state, false)?;
         }
         Ok(())
@@ -1030,13 +1037,15 @@ impl UniwillHidTransport {
                         0x00,
                         0x00,
                     ];
-                    if state.cached_brightness.unwrap_or(0) == 0 {
+                    let front_off =
+                        !state.lightbar_7000_active && state.cached_brightness.unwrap_or(0) == 0;
+                    if front_off {
                         let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &stop_fx)?;
                     }
                     self.hid.send_feature_report(&dev.path, &off_logo)?;
                     state.lid_logo_active = false;
-                    if state.cached_brightness.unwrap_or(0) == 0 {
+                    if front_off {
                         self.set_lightbar_ec_power_locked(state, false)?;
                     }
                 }
@@ -1202,9 +1211,11 @@ impl UniwillHidTransport {
                     0x00,
                     0x00,
                 ];
-                if let Err(err) = self.hid.send_feature_report(&dev.path, &packet) {
+                let res = self.hid.send_feature_report(&dev.path, &packet);
+                if let Err(err) = res {
                     if turned_on_ec
                         && !state.lid_logo_active
+                        && !state.lightbar_7000_active
                         && state.cached_brightness.unwrap_or(0) == 0
                     {
                         let _ = self.set_lightbar_ec_power_locked(state, false);
@@ -1212,6 +1223,7 @@ impl UniwillHidTransport {
                     return Err(err);
                 }
             }
+            state.lightbar_7000_active = any_non_black;
             Ok(())
         })
     }
@@ -1479,6 +1491,7 @@ impl LightingTransport for UniwillHidTransport {
                         if let Err(err) = self.hid.send_feature_report(&dev.path, &pkt) {
                             if turned_on_ec
                                 && !state.lid_logo_active
+                                && !state.lightbar_7000_active
                                 && state.cached_brightness.unwrap_or(0) == 0
                             {
                                 let _ = self.set_lightbar_ec_power_locked(state, false);
@@ -1486,11 +1499,13 @@ impl LightingTransport for UniwillHidTransport {
                             return Err(err);
                         }
                     }
+                    state.lightbar_7000_active = true;
                 } else {
                     for &zone in &front_zones[..front_len] {
                         let pkt = [0x08, 0x01, zone.color_flag(), 0x00, 0x00, 0x00, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &pkt)?;
                     }
+                    state.lightbar_7000_active = false;
                     if !state.lid_logo_active {
                         self.set_lightbar_ec_power_locked(state, false)?;
                     }
@@ -1540,6 +1555,7 @@ impl LightingTransport for UniwillHidTransport {
                         ];
                         self.hid.send_feature_report(&dev.path, &packet)?;
                     }
+                    state.lightbar_7000_active = rgb != RgbColor::BLACK;
                 }
                 Ok(())
             })();
@@ -1583,14 +1599,6 @@ impl LightingTransport for UniwillHidTransport {
 /// (where `ite_8291` and `ite_8291_lb` kernel modules are blacklisted).
 pub fn create_hidraw_lighting_transport() -> UniwillHidTransport {
     UniwillHidTransport::new(Arc::new(HidrawDeviceTransport::new()))
-}
-
-/// Creates a direct Linux `/dev/hidraw*` [`UniwillHidTransport`] with an EC Lightbar
-/// power-rail callback (`0x0748`).
-pub fn create_hidraw_lighting_transport_with_ec_power(
-    hook: EcLightbarPowerHook,
-) -> UniwillHidTransport {
-    create_hidraw_lighting_transport().with_ec_lightbar_power_hook(hook)
 }
 
 fn transport_detects_any_hardware(transport: &dyn LightingTransport) -> bool {

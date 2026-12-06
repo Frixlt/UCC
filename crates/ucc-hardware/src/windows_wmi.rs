@@ -432,9 +432,9 @@ impl WindowsWmiEcBackend {
                 vendor: DeviceVendor::Uniwill,
                 number_of_fans: 2,
                 fans_min_speed: limits.fans_min_speed,
-                fans_off_available: false,
                 // C03 / M16.WIN-PREVIEW-SAFETY: manual fan control is fail-closed in Windows preview
                 // (v1.1-v1.2) until a signed KMDF driver passes HIL gate G-WIN-FAN.
+                fans_off_available: false && limits.fans_off_available,
                 fan_control: false,
                 tdp_control: true,
                 webcam_switch: true,
@@ -539,17 +539,12 @@ impl WindowsWmiEcBackend {
         &self,
         guard: &MutexGuard<'_, ()>,
         snapshot: &CustomMode0x1aSnapshot,
-        clear_boost_on_restore: bool,
     ) {
         if let Some(prev) = snapshot.prev_fan_mode {
-            let mut mask = ec_reg::FAN_MANUAL_MODE_BIT
+            let mask = ec_reg::FAN_MANUAL_MODE_BIT
                 | uwcc_ec_reg::FAN_MODE_TURBO_BIT
                 | uwcc_ec_reg::FAN_MODE_HIGH_BIT;
-            let mut set_bits = prev & mask;
-            if clear_boost_on_restore {
-                mask |= ec_reg::FAN_BOOST_BIT;
-                set_bits &= !ec_reg::FAN_BOOST_BIT;
-            }
+            let set_bits = prev & mask;
             let _ =
                 self.rmw_ec_bits_locked(guard, ec_reg::FAN_MANUAL_MODE, set_bits, mask & !set_bits);
         }
@@ -641,7 +636,7 @@ impl WindowsWmiEcBackend {
         })();
 
         if let Err(err) = res {
-            self.rollback_custom_mode_0x1a_locked(guard, &snap, false);
+            self.rollback_custom_mode_0x1a_locked(guard, &snap);
             return Err(err);
         }
         Ok(snap)
@@ -1157,7 +1152,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
         if self.is_chassis_0x1a_locked(&guard)? {
             let snap = self.enable_custom_mode_0x1a_locked(&guard, true)?;
             if let Err(err) = self.transport.write_ec_byte(reg, watts_u8) {
-                self.rollback_custom_mode_0x1a_locked(&guard, &snap, false);
+                self.rollback_custom_mode_0x1a_locked(&guard, &snap);
                 return Err(err);
             }
             return Ok(());

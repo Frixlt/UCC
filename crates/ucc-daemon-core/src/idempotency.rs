@@ -70,6 +70,57 @@ impl IdempotencyCache {
                 "per-principal in-flight idempotency reservation limit reached",
             ));
         }
+        while p_in_flight
+            + self
+                .per_principal_order
+                .get(principal)
+                .map_or(0, BTreeMap::len)
+            >= MAX_IDEMPOTENCY_PER_PRINCIPAL
+        {
+            let Some(p_order) = self.per_principal_order.get_mut(principal) else {
+                break;
+            };
+            let Some((old_seq, old_key)) = p_order.pop_first() else {
+                break;
+            };
+            if p_order.is_empty() {
+                self.per_principal_order.remove(principal);
+            }
+            self.global_order.remove(&old_seq);
+            let prune_p = if let Some(map) = self.entries.get_mut(principal) {
+                map.remove(old_key.as_ref());
+                map.is_empty()
+            } else {
+                false
+            };
+            if prune_p {
+                self.entries.remove(principal);
+            }
+        }
+        while self.in_flight_global + self.global_order.len() >= MAX_IDEMPOTENCY_GLOBAL {
+            let Some((old_seq, (old_principal, old_key))) = self.global_order.pop_first() else {
+                break;
+            };
+            let prune_entries = if let Some(map) = self.entries.get_mut(old_principal.as_ref()) {
+                map.remove(old_key.as_ref());
+                map.is_empty()
+            } else {
+                false
+            };
+            if prune_entries {
+                self.entries.remove(old_principal.as_ref());
+            }
+            let prune_order =
+                if let Some(p_order) = self.per_principal_order.get_mut(old_principal.as_ref()) {
+                    p_order.remove(&old_seq);
+                    p_order.is_empty()
+                } else {
+                    false
+                };
+            if prune_order {
+                self.per_principal_order.remove(old_principal.as_ref());
+            }
+        }
         let principal_arc = self
             .entries
             .get_key_value(principal)

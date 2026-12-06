@@ -787,6 +787,11 @@ impl BluezCoolerClient {
                     started.push(path.clone());
                 }
                 Ok(Err(err)) if err.to_string().contains("InProgress") => {
+                    if newly_recorded {
+                        if let Some(g) = guard.as_deref_mut() {
+                            g.unrecord_adapter(path);
+                        }
+                    }
                     started.push(path.clone());
                 }
                 Ok(Err(_)) => {

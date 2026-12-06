@@ -830,11 +830,15 @@ impl CpuController {
     pub fn set_governor(&self, governor: Option<&str>) -> Result<(), std::io::Error> {
         let Some(gov) = governor else { return Ok(()) };
         let mut applied: Vec<(&LogicalCpu, Option<String>)> = Vec::new();
+        let mut any_online = false;
+        let mut any_supported = false;
         for core in &self.cores {
             if !core.read_online().unwrap_or(false) {
                 continue;
             }
+            any_online = true;
             if core.has_available_governor(gov) {
+                any_supported = true;
                 let prev = core.read_scaling_governor();
                 if prev.as_deref() == Some(gov) {
                     continue;
@@ -849,6 +853,12 @@ impl CpuController {
                 }
                 applied.push((core, prev));
             }
+        }
+        if any_online && !any_supported {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("CPU governor '{gov}' is not supported by any online core"),
+            ));
         }
         Ok(())
     }

@@ -548,26 +548,33 @@ fn p1_cpu_controller_rolls_back_on_partial_core_failure() {
     }
 
     let ctrl = CpuController::new(root);
-    // Skip chmod 0o444 check when running as root (DAC_OVERRIDE ignores 0o444).
-    if unsafe { libc::geteuid() } != 0 {
-        // Make cpu1/cpufreq/scaling_max_freq read-only to force partial failure on core 1.
-        let cpu1_max = root.join("cpu1/cpufreq/scaling_max_freq");
+    // Force partial failure on core 1: chmod 0o444 for non-root, directory node (EISDIR) for root.
+    let cpu1_max = root.join("cpu1/cpufreq/scaling_max_freq");
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if is_root {
+        fs::remove_file(&cpu1_max).unwrap();
+        fs::create_dir(&cpu1_max).unwrap();
+    } else {
         fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o444)).unwrap();
-
-        let res = ctrl.set_governor_scaling_max_frequency(Some(3200000));
-        // Restore permissions before asserting so TempDir cleans up cleanly.
-        fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o644)).unwrap();
-
-        assert!(
-            res.is_err(),
-            "Write to read-only cpu1 scaling_max_freq must fail"
-        );
-        assert_eq!(
-            ctrl.cores[0].read_scaling_max_freq(),
-            Some(4800000),
-            "Core 0 scaling_max_freq must be rolled back to 4800000 after core 1 failure"
-        );
     }
+
+    let res = ctrl.set_governor_scaling_max_frequency(Some(3200000));
+    if is_root {
+        fs::remove_dir(&cpu1_max).unwrap();
+        fs::write(&cpu1_max, "4800000").unwrap();
+    } else {
+        fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    assert!(
+        res.is_err(),
+        "Write to unwritable cpu1 scaling_max_freq must fail"
+    );
+    assert_eq!(
+        ctrl.cores[0].read_scaling_max_freq(),
+        Some(4800000),
+        "Core 0 scaling_max_freq must be rolled back to 4800000 after core 1 failure"
+    );
 
     // Verify set_enabled_cores rolls back earlier core mutations in reverse order.
     fs::write(root.join("cpu1/online"), "0").unwrap();

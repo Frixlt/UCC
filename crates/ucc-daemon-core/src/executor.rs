@@ -307,7 +307,7 @@ impl ActionExecutor {
     pub fn on_power_state_changed(&self) -> Result<usize, ActionError> {
         let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now_ns = self.clock.awake_now().as_nanos();
-        let revoked = self.lease_manager.revoke_power_state_bound();
+        let revoked = self.lease_manager.revoke_power_state_bound_at(now_ns);
         let revoked_count = revoked.len();
         if revoked
             .iter()

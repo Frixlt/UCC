@@ -3,7 +3,6 @@
 //! per-principal & global quotas + Core reserved slots, TTL expiry, and monotonic `SessionIdentity`
 //! revocation) (`M16.LEASES`, `ADR-11`).
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use ucc_contracts::{
@@ -463,7 +462,28 @@ impl LeaseManager {
     /// Revokes `ExplicitOrProfileBound` leases for `resource` with `priority <= HardwareKey`,
     /// NEVER revoking `LeasePriority::Safety` (`M16 §4.4`).
     pub fn revoke_profile_bound(&self, resource: &LeaseResource) -> Vec<LeaseHandle> {
+        self.revoke_profile_bound_impl(resource, None)
+    }
+
+    /// Time-aware variant of [`Self::revoke_profile_bound`] that prunes expired leases at `now_awake_ns`
+    /// before revoking `ExplicitOrProfileBound` leases.
+    pub fn revoke_profile_bound_at(
+        &self,
+        resource: &LeaseResource,
+        now_awake_ns: u64,
+    ) -> Vec<LeaseHandle> {
+        self.revoke_profile_bound_impl(resource, Some(now_awake_ns))
+    }
+
+    fn revoke_profile_bound_impl(
+        &self,
+        resource: &LeaseResource,
+        now_awake_ns: Option<u64>,
+    ) -> Vec<LeaseHandle> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(now) = now_awake_ns {
+            Self::prune_expired_locked(&mut st, now);
+        }
         let removed = Self::extract_matching(&mut st, |h| {
             h.scope == LeaseScope::ExplicitOrProfileBound
                 && &h.resource == resource
@@ -471,30 +491,6 @@ impl LeaseManager {
         });
         Self::finish_removal(&mut st, !removed.is_empty());
         removed
-    }
-
-    /// Authorized variant of [`Self::revoke_profile_bound`]: non-admin callers may only revoke
-    /// their own `ExplicitOrProfileBound` leases, while `Zone1Core` / admin principals revoke all
-    /// non-`Safety` leases for `resource`.
-    pub fn revoke_profile_bound_authorized(
-        &self,
-        resource: &LeaseResource,
-        caller: &AuthContext,
-    ) -> Vec<LeaseHandle> {
-        self.revoke_profile_bound_authorized_with_snapshots(resource, caller)
-            .into_iter()
-            .map(|s| s.handle)
-            .collect()
-    }
-
-    /// Authorized revoke returning [`LeaseSnapshot`]s so callers can restore removed leases if
-    /// downstream hardware reconciliation fails.
-    pub fn revoke_profile_bound_authorized_with_snapshots(
-        &self,
-        resource: &LeaseResource,
-        caller: &AuthContext,
-    ) -> Vec<LeaseSnapshot> {
-        self.revoke_profile_bound_authorized_with_snapshots_at(resource, caller, None)
     }
 
     /// Time-aware variant of [`Self::revoke_profile_bound_authorized_with_snapshots`] that prunes
@@ -537,15 +533,10 @@ impl LeaseManager {
         removed
     }
 
-    /// Restores leases previously removed by [`Self::release_authorized_with_snapshot`] or
+    /// Time-aware restoration of removed lease snapshots returned by
+    /// [`Self::release_authorized_with_snapshot`] or
     /// [`Self::revoke_profile_bound_authorized_with_snapshots_at`] when downstream hardware
     /// reconciliation fails.
-    pub fn restore_removed_snapshots(&self, snapshots: Vec<LeaseSnapshot>) {
-        self.restore_removed_snapshots_at(snapshots, None);
-    }
-
-    /// Time-aware variant of [`Self::restore_removed_snapshots`] that prunes TTL-expired leases
-    /// and skips snapshots already expired at `now_awake_ns`.
     pub fn restore_removed_snapshots_at(
         &self,
         snapshots: Vec<LeaseSnapshot>,
@@ -635,10 +626,30 @@ impl LeaseManager {
     /// after a failed upsert mutation, preserving its exact `is_core` slot membership.
     /// No-ops if the replaced lease was already revoked, released, or superseded by a newer upsert.
     pub fn restore_snapshot(&self, snapshot: LeaseSnapshot) {
+        self.restore_snapshot_impl(snapshot, None);
+    }
+
+    /// Time-aware variant of [`Self::restore_snapshot`] that skips restoring a lease whose TTL
+    /// already elapsed by `now_awake_ns`.
+    pub fn restore_snapshot_at(&self, snapshot: LeaseSnapshot, now_awake_ns: u64) {
+        self.restore_snapshot_impl(snapshot, Some(now_awake_ns));
+    }
+
+    fn restore_snapshot_impl(&self, snapshot: LeaseSnapshot, now_awake_ns: Option<u64>) {
         let SnapshotKind::Overwritten { replaced_by_seq } = snapshot.kind else {
             return;
         };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(now) = now_awake_ns {
+            Self::prune_expired_locked(&mut st, now);
+            if snapshot
+                .handle
+                .expires_at_awake_ns
+                .is_some_and(|exp| now >= exp)
+            {
+                return;
+            }
+        }
         let lease_id = snapshot.handle.lease_id;
         if !st
             .leases
@@ -662,7 +673,20 @@ impl LeaseManager {
     /// Revokes all non-`Safety` leases marked `revoke_on_power_state_change == true` (both
     /// `ExplicitOrProfileBound` and `SessionBound`) with `priority <= HardwareKey` (`M16 §4.4`).
     pub fn revoke_power_state_bound(&self) -> Vec<LeaseHandle> {
+        self.revoke_power_state_bound_impl(None)
+    }
+
+    /// Time-aware variant of [`Self::revoke_power_state_bound`] that prunes expired leases at
+    /// `now_awake_ns` first.
+    pub fn revoke_power_state_bound_at(&self, now_awake_ns: u64) -> Vec<LeaseHandle> {
+        self.revoke_power_state_bound_impl(Some(now_awake_ns))
+    }
+
+    fn revoke_power_state_bound_impl(&self, now_awake_ns: Option<u64>) -> Vec<LeaseHandle> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(now) = now_awake_ns {
+            Self::prune_expired_locked(&mut st, now);
+        }
         let removed = Self::extract_matching(&mut st, |h| {
             h.revoke_on_power_state_change && h.priority <= LeasePriority::HardwareKey
         });
@@ -739,18 +763,6 @@ impl LeaseManager {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Returns all stored principal keys holding leases (unpruned; see `active_leases(now)` for TTL-filtered queries).
-    #[must_use]
-    pub fn active_principals(&self) -> BTreeSet<String> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .leases
-            .values()
-            .map(|h| h.principal.clone())
-            .collect()
     }
 
     fn prune_expired_locked(st: &mut LeaseState, now_awake_ns: u64) {

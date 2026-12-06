@@ -71,12 +71,6 @@ impl<T> Observation<T> {
         }
     }
 
-    /// Returns `true` iff this observation is `Verified`.
-    #[must_use]
-    pub const fn is_verified(&self) -> bool {
-        matches!(self, Self::Verified { .. })
-    }
-
     /// Returns the carried value when present (`Verified`, `UnverifiedWriteThrough`, or `Stale`).
     #[must_use]
     pub fn value(&self) -> Option<&T> {
@@ -86,28 +80,6 @@ impl<T> Observation<T> {
             | Self::Stale {
                 last_value: value, ..
             } => Some(value),
-            Self::Unknown | Self::Unsupported | Self::Unavailable => None,
-        }
-    }
-
-    /// Returns the timestamp (`measured_at_ns` / `written_at_ns` / `last_at_ns`) when present.
-    #[must_use]
-    pub const fn timestamp_ns(&self) -> Option<u64> {
-        match self {
-            Self::Verified { measured_at_ns, .. } => Some(*measured_at_ns),
-            Self::UnverifiedWriteThrough { written_at_ns, .. } => Some(*written_at_ns),
-            Self::Stale { last_at_ns, .. } => Some(*last_at_ns),
-            Self::Unknown | Self::Unsupported | Self::Unavailable => None,
-        }
-    }
-
-    /// Returns the resource revision associated with this observation, if any.
-    #[must_use]
-    pub const fn resource_rev(&self) -> Option<u64> {
-        match self {
-            Self::Verified { resource_rev, .. }
-            | Self::UnverifiedWriteThrough { resource_rev, .. }
-            | Self::Stale { resource_rev, .. } => Some(*resource_rev),
             Self::Unknown | Self::Unsupported | Self::Unavailable => None,
         }
     }
@@ -575,6 +547,8 @@ impl StateStore {
                 return Err(Ok(prev_rev));
             }
         }
+        let prev_transition_unknown = current.transition_status == TransitionStatus::Unknown;
+        let prev_durability_unknown = current.applied.durability_unknown;
         let prev_freshness = current.observed.freshness;
         let prev_arbiter_epoch = current.observed.arbiter_epoch;
         let prev_observed = Arc::clone(&current.observed);
@@ -612,12 +586,14 @@ impl StateStore {
         let next_rev = prev_rev
             .checked_add(1)
             .expect("StateStore published_revision overflow");
-        let unknown_outcome_epoch =
-            if transition_status == TransitionStatus::Unknown || applied.durability_unknown {
-                prev_unknown_epoch.saturating_add(1)
-            } else {
-                prev_unknown_epoch
-            };
+        let entered_unknown = (!prev_transition_unknown
+            && transition_status == TransitionStatus::Unknown)
+            || (!prev_durability_unknown && applied.durability_unknown);
+        let unknown_outcome_epoch = if entered_unknown {
+            prev_unknown_epoch.saturating_add(1)
+        } else {
+            prev_unknown_epoch
+        };
         let next = Arc::new(StateSnapshot {
             published_revision: next_rev,
             unknown_outcome_epoch,

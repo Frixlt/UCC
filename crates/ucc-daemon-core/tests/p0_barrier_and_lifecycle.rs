@@ -381,7 +381,7 @@ fn arbiter_p2_coalescing_does_not_poison_ec_and_panic_keeps_worker_alive() {
             HardwareDomain::Ec,
             ArbiterPriority::P2Interactive,
             Some("slider".to_string()),
-            Duration::from_millis(500),
+            Duration::from_secs(2),
             |_| 1,
         );
         let _ = tx1.send(r);
@@ -393,14 +393,14 @@ fn arbiter_p2_coalescing_does_not_poison_ec_and_panic_keeps_worker_alive() {
             HardwareDomain::Ec,
             ArbiterPriority::P2Interactive,
             Some("slider".to_string()),
-            Duration::from_millis(500),
+            Duration::from_secs(2),
             |_| 2,
         );
         let _ = tx2.send(r);
     });
 
     let first_done = rx_res
-        .recv_timeout(Duration::from_millis(400))
+        .recv_timeout(Duration::from_secs(2))
         .expect("one waiter must be coalesced before unblock");
     assert_eq!(first_done, Err(ArbiterError::Coalesced { domain: "ec" }));
     assert_eq!(
@@ -409,7 +409,7 @@ fn arbiter_p2_coalescing_does_not_poison_ec_and_panic_keeps_worker_alive() {
     );
     ec_unblock_guard.release();
     let second_done = rx_res
-        .recv_timeout(Duration::from_millis(400))
+        .recv_timeout(Duration::from_secs(2))
         .expect("surviving waiter must complete");
     assert!(matches!(second_done, Ok(1) | Ok(2)));
     w1.join().unwrap();

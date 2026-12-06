@@ -371,7 +371,9 @@ impl KeyboardBacklightController {
                 let zone_colors = map_states_by_led_id(caps, states);
                 if let Err(err) = self.transport.write_keyboard_zones(&zone_colors) {
                     if let Some(prev_b) = prev_brightness {
-                        let _ = self.transport.write_keyboard_brightness(prev_b);
+                        let _ = self
+                            .transport
+                            .write_keyboard_brightness(prev_b.min(caps.max_brightness));
                     }
                     return Err(err);
                 }

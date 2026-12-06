@@ -55,8 +55,6 @@ pub enum StepError {
     },
     #[error("step timed out or partially applied (outcome unknown): {0}")]
     Timeout(String),
-    #[error("rollback failed: {0}")]
-    RollbackError(String),
 }
 
 /// Domain transaction step implemented by leaf controllers (`M16 §1.5`).
@@ -481,11 +479,16 @@ impl ProfileTxEngine {
         use PersistOutcome as P;
         let committed = matches!(persist, P::Durable | P::AppliedButDurabilityUnknown { .. });
         let mut degraded = journal_write_degraded;
-        if has_hw_steps {
+        let has_skipped = entries
+            .iter()
+            .any(|e| e.state == WriteState::ConfirmedNotApplied);
+        if has_hw_steps && (!committed || any_hw_applied) {
             let barrier_state = match &persist {
                 P::Durable | P::AppliedButDurabilityUnknown { .. } => WriteState::ConfirmedApplied,
                 P::RecoveryRequired { .. } => WriteState::OutcomeUnknown,
-                P::StaleRevision { .. } | P::NotApplied { .. } => WriteState::ConfirmedNotApplied,
+                P::StaleRevision { .. } | P::NotApplied { .. } => {
+                    unreachable!("non-committed persist outcomes handled before finalize_persist")
+                }
             };
             if self
                 .journal
@@ -495,7 +498,7 @@ impl ProfileTxEngine {
                 degraded = true;
             }
         }
-        let compact_ok = !committed || !any_hw_applied || degraded;
+        let compact_ok = !committed || !has_skipped || degraded;
         degraded |= !compact_ok && self.journal.compact_skipped(tx_id, &entries).is_err();
         match persist {
             PersistOutcome::Durable => {

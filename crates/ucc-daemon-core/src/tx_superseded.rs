@@ -93,7 +93,7 @@ impl ProfileTxEngine {
             }
         }
         let outcome = if journal_write_degraded && outcome == TxOutcome::RolledBack {
-            compute_tx_outcome(&entries)
+            TxOutcome::Unknown
         } else {
             outcome
         };

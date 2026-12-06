@@ -511,11 +511,49 @@ impl TxJournal {
         }
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let report = self.replay_and_recover_locked()?;
+        let applied_by_exclude: BTreeSet<&str> = entries
+            .iter()
+            .filter(|e| {
+                e.resource.0.as_str() != "__tx_persisted__"
+                    && e.state == WriteState::ConfirmedApplied
+            })
+            .map(|e| e.resource.0.as_str())
+            .collect();
+        let mut unresolved_by_tx: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
+        for (tx_id, e) in &report.valid_entries {
+            if *tx_id == exclude_tx_id || e.resource.0.as_str() == "__tx_persisted__" {
+                continue;
+            }
+            if !matches!(
+                e.state,
+                WriteState::ConfirmedApplied | WriteState::Compensated
+            ) {
+                unresolved_by_tx
+                    .entry(*tx_id)
+                    .or_default()
+                    .insert(e.resource.0.as_str());
+            } else if let Some(set) = unresolved_by_tx.get_mut(tx_id) {
+                set.remove(e.resource.0.as_str());
+            }
+        }
         let retain: BTreeSet<u64> = report
             .unresolved_tx_ids
             .iter()
             .copied()
-            .filter(|&id| id != exclude_tx_id)
+            .filter(|&id| {
+                if id == exclude_tx_id {
+                    return false;
+                }
+                if id < exclude_tx_id && !applied_by_exclude.is_empty() {
+                    let res_set = unresolved_by_tx.get(&id);
+                    if res_set.is_some_and(|s| {
+                        !s.is_empty() && s.iter().all(|k| applied_by_exclude.contains(k))
+                    }) {
+                        return false;
+                    }
+                }
+                true
+            })
             .collect();
         self.compact_locked(&report, &retain)
     }

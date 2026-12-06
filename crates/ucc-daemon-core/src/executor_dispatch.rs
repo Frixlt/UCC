@@ -286,19 +286,20 @@ impl ActionExecutor {
                             };
                         if let Err(err) = io_res {
                             if became_unknown() {
-                                if let Some(base) = base_to_preserve {
-                                    let _ = self.state_store.commit_transition(|st| {
+                                let _ = self.state_store.commit_transition(|st| {
+                                    if let Some(base) = base_to_preserve {
                                         if st.desired.base_profile_id.is_empty() {
                                             st.desired.base_profile_id = base;
                                         }
-                                    });
-                                }
+                                    }
+                                    *st.transition_status = TransitionStatus::Unknown;
+                                });
                                 return ActionOutcome::OutcomeUnknown {
                                     correlation_id: env.correlation_id,
                                 };
                             }
                             if let Some(prev) = prev_snapshot {
-                                self.lease_manager.restore_snapshot(prev);
+                                self.lease_manager.restore_snapshot_at(prev, now_ns);
                             } else {
                                 let _ = self.lease_manager.release_authorized(
                                     handle.lease_id,
@@ -484,19 +485,20 @@ impl ActionExecutor {
                                     };
                                     if let Err(err) = io_res {
                                         if became_unknown() {
-                                            if let Some(base) = base_to_preserve {
-                                                let _ = self.state_store.commit_transition(|st| {
+                                            let _ = self.state_store.commit_transition(|st| {
+                                                if let Some(base) = base_to_preserve {
                                                     if st.desired.base_profile_id.is_empty() {
                                                         st.desired.base_profile_id = base;
                                                     }
-                                                });
-                                            }
+                                                }
+                                                *st.transition_status = TransitionStatus::Unknown;
+                                            });
                                             return ActionOutcome::OutcomeUnknown {
                                                 correlation_id: env.correlation_id,
                                             };
                                         }
                                         if let Some(prev) = prev_snapshot {
-                                            self.lease_manager.restore_snapshot(prev);
+                                            self.lease_manager.restore_snapshot_at(prev, now_ns);
                                         } else {
                                             let _ = self.lease_manager.release_authorized(
                                                 handle.lease_id,
@@ -670,7 +672,7 @@ impl ActionExecutor {
                             // Profile switch revokes ExplicitOrProfileBound TempProfile leases (M16 §4.4).
                             let _ = self
                                 .lease_manager
-                                .revoke_profile_bound(&LeaseResource::TempProfile);
+                                .revoke_profile_bound_at(&LeaseResource::TempProfile, now_ns);
                             self.set_base_profile_id_locked(profile_id.clone());
                             let remaining_temp = self
                                 .lease_manager
@@ -682,13 +684,36 @@ impl ActionExecutor {
                                             correlation_id: env.correlation_id,
                                         };
                                     }
-                                    return ActionOutcome::Rejected(err);
+                                    let (rev, post) = self.state_store.commit_transition(|st| {
+                                        if matches!(
+                                            *st.transition_status,
+                                            TransitionStatus::Converged
+                                                | TransitionStatus::InProgress
+                                        ) {
+                                            *st.transition_status =
+                                                TransitionStatus::PartialDegraded;
+                                        }
+                                    });
+                                    self.event_bus.notify_stream(rev);
+                                    return ActionOutcome::PartiallyApplied {
+                                        details: serde_json::json!({
+                                            "generation": rev,
+                                            "mode_reapply_pending": post.applied.mode_reapply_pending,
+                                            "transition_status": post.transition_status.as_str(),
+                                            "error": err.message,
+                                            "data": data,
+                                        }),
+                                    };
                                 }
                                 let temp_owned = temp_id.to_owned();
                                 let (rev, _) = self.state_store.commit_transition(|st| {
                                     st.desired.active_profile_id = temp_owned.clone();
                                     st.desired.revisions.profile_gen =
                                         st.desired.revisions.profile_gen.saturating_add(1);
+                                    st.applied.committed_gen =
+                                        st.applied.committed_gen.saturating_add(1);
+                                    st.applied.committed_at_ns =
+                                        st.applied.committed_at_ns.max(now_ns);
                                 });
                                 self.publish_profile_applied(temp_owned, rev);
                             }

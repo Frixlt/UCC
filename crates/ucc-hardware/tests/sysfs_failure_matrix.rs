@@ -115,10 +115,19 @@ fn test_matrix_missing_nodes() {
 
 #[test]
 fn test_matrix_readonly_nodes() {
+    let harness = MockSysfsHarness::new();
     if unsafe { libc::geteuid() } == 0 {
+        // Under root (CAP_DAC_OVERRIDE ignores 0o444), verify fail-closed write error via EISDIR.
+        let rel_path = "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
+        let dir_path = harness.root.resolve(rel_path).expect("resolve path");
+        fs::create_dir_all(&dir_path).expect("create dir node");
+        let node = SysfsNode::<String>::new(&harness.root, rel_path);
+        assert!(matches!(
+            node.write(&"modified".to_string()),
+            Err(SysfsError::Io { .. })
+        ));
         return;
     }
-    let harness = MockSysfsHarness::new();
 
     let test_matrix = [
         ("sys/devices/system/cpu/cpu1/online", "1", 0),
@@ -184,10 +193,20 @@ fn test_matrix_readonly_nodes() {
 
 #[test]
 fn test_matrix_permission_denied() {
+    let harness = MockSysfsHarness::new();
     if unsafe { libc::geteuid() } == 0 {
+        // Under root (CAP_DAC_OVERRIDE ignores 0o000), verify fail-closed read/write error via EISDIR.
+        let rel_path = "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
+        let dir_path = harness.root.resolve(rel_path).expect("resolve path");
+        fs::create_dir_all(&dir_path).expect("create dir node");
+        let node = SysfsNode::<String>::new(&harness.root, rel_path);
+        assert!(matches!(node.read(), Err(SysfsError::Io { .. })));
+        assert!(matches!(
+            node.write(&"powersave".to_string()),
+            Err(SysfsError::Io { .. })
+        ));
         return;
     }
-    let harness = MockSysfsHarness::new();
 
     let rel_path = "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";
     harness.create_file(rel_path, "performance");

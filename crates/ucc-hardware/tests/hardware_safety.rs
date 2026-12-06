@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use ucc_core::{FanCurve, FanPoint, FanProfile};
+use ucc_core::{FanPoint, FanProfile};
 #[cfg(feature = "bluez")]
 use ucc_hardware::cooler::NORDIC_UART_SERVICE_UUID;
 use ucc_hardware::ioctl::requests;
@@ -17,8 +17,8 @@ use ucc_hardware::traits::MockHardwareIo;
 use ucc_hardware::{detect_lct_model, BluezCoolerClient};
 use ucc_hardware::{
     validate_settings_json, DmiInfo, FanController, GpuVendor, MetricsHistoryStore, MockSysfs,
-    PlatformBackend, PlatformCapabilities, PlatformError, PowerDeviceController, RaplEnergyCounter,
-    TelemetryCollector, TelemetryConfig, TuxedoIoBackend,
+    PlatformBackend, PlatformError, PowerDeviceController, RaplEnergyCounter, TelemetryCollector,
+    TelemetryConfig, TuxedoIoBackend,
 };
 #[cfg(feature = "bluez")]
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -486,11 +486,4 @@ fn t_sec_10_power_device_scan_rejects_invalid_wifi_interface_name() {
         !devices.iter().any(|d| d["path"] == "wlan0;evil"),
         "scan() allowed unvalidated Wi-Fi interface name into devices list: {devices:?}"
     );
-}
-
-// Keep unused imports guard happy across conditional assertions
-#[allow(dead_code)]
-fn _fan_curve_type_anchor() -> Option<FanCurve> {
-    let _ = PlatformCapabilities::default();
-    None
 }

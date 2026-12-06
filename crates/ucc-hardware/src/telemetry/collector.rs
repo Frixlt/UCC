@@ -642,10 +642,21 @@ impl TelemetryCollector {
                             let monotonic_dt = now.saturating_duration_since(prev_t);
                             if !suspend_gap_detected(prev_bt, curr_boottime, monotonic_dt) {
                                 let dt = monotonic_dt.as_secs_f64();
-                                if dt > 0.0 && curr_uj >= prev_uj {
-                                    let watts = (curr_uj - prev_uj) as f64 / 1_000_000.0 / dt;
-                                    if watts.is_finite() && (0.0..=1000.0).contains(&watts) {
-                                        snap.power_w = Some(watts);
+                                if dt > 0.0 {
+                                    let delta_uj = if curr_uj >= prev_uj {
+                                        Some(curr_uj - prev_uj)
+                                    } else if prev_uj <= u64::from(u32::MAX)
+                                        && curr_uj <= u64::from(u32::MAX)
+                                    {
+                                        Some(u64::from(u32::MAX) - prev_uj + 1 + curr_uj)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(duj) = delta_uj {
+                                        let watts = duj as f64 / 1_000_000.0 / dt;
+                                        if watts.is_finite() && (0.0..=1000.0).contains(&watts) {
+                                            snap.power_w = Some(watts);
+                                        }
                                     }
                                 }
                             }

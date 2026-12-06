@@ -172,7 +172,7 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
         };
 
         let live_at_base = Self::tdp_matches_chunks(&live_tdp, base_tdp_chunks);
-        let odm_at_base = base_odm.is_some() && live_odm == base_odm;
+        let odm_at_base = base_odm.is_none_or(|m| live_odm == Some(m));
         if live_at_base && odm_at_base {
             return CasOutcome::AlreadyBaseline;
         }
@@ -185,13 +185,10 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
                 observed: Self::encode_state(live_odm, &live_tdp),
             };
         }
-        let Some(mode) = base_odm else {
-            return CasOutcome::Failed(
-                "cannot verify ODM rollback without baseline ODM".to_string(),
-            );
-        };
-        if let Err(e) = self.port.write_odm_mode(mode) {
-            return CasOutcome::Failed(e);
+        if let Some(mode) = base_odm {
+            if let Err(e) = self.port.write_odm_mode(mode) {
+                return CasOutcome::Failed(e);
+            }
         }
         let base_tdp: Vec<u32> = base_tdp_chunks
             .iter()
@@ -204,11 +201,16 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
         let Ok(post_tdp) = self.port.read_tdp() else {
             return CasOutcome::Failed("post-rollback TDP readback failed".to_string());
         };
-        let Ok(post_odm) = self.port.read_odm_mode() else {
-            return CasOutcome::Failed("post-rollback ODM readback failed".to_string());
-        };
-        if post_tdp != base_tdp || post_odm != Some(mode) {
+        if post_tdp != base_tdp {
             return CasOutcome::Failed("post-rollback readback mismatch".to_string());
+        }
+        if let Some(mode) = base_odm {
+            let Ok(post_odm) = self.port.read_odm_mode() else {
+                return CasOutcome::Failed("post-rollback ODM readback failed".to_string());
+            };
+            if post_odm != Some(mode) {
+                return CasOutcome::Failed("post-rollback readback mismatch".to_string());
+            }
         }
         CasOutcome::Swapped
     }
