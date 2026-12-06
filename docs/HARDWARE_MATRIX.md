@@ -1,6 +1,6 @@
-# Аппаратная матрица `ucc-rusted` (`v1.0.0 GA`)
+# Аппаратная матрица `ucc-rusted` (`v1.1.3`)
 
-Документ фиксирует поддерживаемые платформы, матрицу обнаружения шасси, EC-интерфейсы, `ioctl`-команды, `sysfs`/`procfs`-узлы, протоколы периферии и аппаратные ограничения, реализованные в `ucc-hardware`, `ucc-lighting`, `ucc-core` и `uccd` по состоянию ветки `hardening/v1.0-ga` (`d15fe00`).
+Документ фиксирует поддерживаемые платформы, матрицу обнаружения шасси, EC-интерфейсы, `ioctl`-команды, `sysfs`/`procfs`-узлы, протоколы периферии и аппаратные ограничения, реализованные в `ucc-hardware`, `ucc-lighting`, `ucc-core` и `uccd` по состоянию релиза `v1.1.3`.
 
 ---
 
@@ -11,7 +11,7 @@
 | Параметр | Uniwill (`UwccBackend`, `M14`) | Uniwill (`TuxedoIoBackend`) | Clevo (`TuxedoIoBackend`) | Windows WMI (`WindowsWmiEcBackend`) | Mock / Unsupported |
 |---|---|---|---|---|---|
 | `PlatformBackendKind` | `Uwcc` (`DeviceVendor::Uniwill`) | `TuxedoIo` (`DeviceVendor::Uniwill`) | `TuxedoIo` (`DeviceVendor::Clevo`) | `WindowsWmi` (`DeviceVendor::Uniwill`) | `Mock` / `Unsupported` |
-| Транспорт | `/dev/uwcc` (`uwcc-rs` `v1.0.0`, `UWCC_API_VERSION = 1`, `O_NOFOLLOW`, 8 ioctl `0x01..=0x08` + WMI ring) | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `WmiEcTransport` (`root\WMI` `AcpiTest_MULong` через `wmiacpi.sys`) | In-memory `MockPlatformBackend` / no-op |
+| Транспорт | `/dev/uwcc` (`uwcc-rs` `v1.1.3`, `UWCC_API_VERSION = 1`, `O_NOFOLLOW`, 9 ioctl `0x01..=0x09` включая `UWCC_IOC_HEARTBEAT` + WMI ring) | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `WmiEcTransport` (`root\WMI` `AcpiTest_MULong` через `wmiacpi.sys`) | In-memory `MockPlatformBackend` / no-op |
 | Кол-во вентиляторов (`fan_idx`) | `2` (`0` = CPU, `1` = GPU) | `2` (`0` = CPU, `1` = GPU) | `3` (`0..=2`, упаковка 3 байт в один `i32`) | `2` (`0` = CPU, `1` = GPU) | Настраивается / `0` |
 | Шкала скважности (raw <-> %) | `0..=200` (`RamFan 1.5` `0x0F00..=0x0F5F` + legacy `0x1804`/`0x1809`) | `0..=200` (`raw = round(200 * pct / 100)`, чтение `ceil(raw * 100 / 200)`) | `0..=255` (`raw = round(255 * pct / 100)`, чтение `round(raw * 100 / 255)`) | `0..=200` (`ec_duty = (pct * 200) / 100`, чтение `(raw * 100) / 200`) | `0..=100` |
 | Возврат в авто-режим | Сброс `CUME`/`UFME` и ручного флага EC (`0x0727`/`0x0751`) + teardown драйвера | `W_UW_FANAUTO` (`_IO`) | `W_CL_FANAUTO` с битовой маской `0x0F` (`bit 0..3`) | Запись `0` в EC-регистр `0x0751` (`FAN_MANUAL_MODE`) | Запись в журнал |
@@ -24,7 +24,7 @@
 
 ### 1.2. Полная таблица `ioctl`-команд `/dev/tuxedo_io`
 
-Минимальная версия API модуля ядра: `MOD_API_MIN_VERSION = "0.2.6"`. На 64-битном Linux все `_IOR`/`_IOW`-команды кодируют размер указателя `8` байт (`_ior_ptr` / `_iow_ptr`), строго сохраняя ABI `uccd/3rdparty/tuxedo_io_lib/tuxedo_io_ioctl.h`. (Для `/dev/uwcc` см. спецификацию 8 `ioctl`-команд `'U' 0x01..=0x08` в `docs/UWCC_DRIVER.md`.)
+Минимальная версия API модуля ядра: `MOD_API_MIN_VERSION = "0.2.6"`. На 64-битном Linux все `_IOR`/`_IOW`-команды кодируют размер указателя `8` байт (`_ior_ptr` / `_iow_ptr`), строго сохраняя ABI `uccd/3rdparty/tuxedo_io_lib/tuxedo_io_ioctl.h`. (Для `/dev/uwcc` см. спецификацию 9 `ioctl`-команд `'U' 0x01..=0x09` в `docs/UWCC_DRIVER.md`.)
 
 | Константа | Magic | Номер (`nr`) | Направление / макрос | Аргумент / назначение |
 |---|---|---|---|---|

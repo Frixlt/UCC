@@ -21,7 +21,9 @@
 #include <fstream>
 #include <sstream>
 #include <optional>
+#include <cstdint>
 #include <filesystem>
+#include <type_traits>
 
 /**
  * @brief Template class for reading/writing sysfs files with type safety
@@ -93,7 +95,12 @@ public:
       if ( not file.is_open() )
         return false;
 
-      return writeImpl( file, value );
+      if ( not writeImpl( file, value ) )
+        return false;
+
+      file.flush();
+      file.close();
+      return not file.fail() and not file.bad();
     }
     catch ( ... )
     {
@@ -218,16 +225,23 @@ private:
       if ( token.empty() )
         continue;
 
-      // Check for range (e.g., "0-7")
-      size_t dashPos = token.find( '-' );
+      // Check for range (e.g., "0-7"), ignoring a leading minus sign on negative values
+      size_t dashPos = token.find( '-', 1 );
 
       if ( dashPos != std::string::npos )
       {
         int32_t start = std::stoi( token.substr( 0, dashPos ) );
         int32_t end = std::stoi( token.substr( dashPos + 1 ) );
 
-        for ( int32_t i = start; i <= end; ++i )
-          result.push_back( i );
+        if ( start > end )
+          return std::nullopt;
+
+        const int64_t span = static_cast< int64_t >( end ) - static_cast< int64_t >( start );
+        if ( span > 65535 )
+          return std::nullopt;
+
+        for ( int64_t i = start; i <= static_cast< int64_t >( end ); ++i )
+          result.push_back( static_cast< int32_t >( i ) );
       }
       else
       {

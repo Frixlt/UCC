@@ -88,5 +88,5 @@
 
 ## 5. Критерии готовности и аварийный откат
 
-- **Контроль качества в CI:** зелёные прогоны `.github/workflows/build.yml`, `windows-check.yml`, `nix.yml`, `release.yml`, `scorecard.yml`, `coverage.yml`, валидатор `scripts/check_arch_docs.py` (`K-1`) и контрактные тесты упаковки (`crates/xtask/tests/packaging_contracts.rs`, `tests/test_contrib_packaging.py`).
+- **Контроль качества в CI:** зелёные прогоны `.github/workflows/build.yml`, `windows-check.yml`, `codeql.yml`, `nix.yml`, `release.yml`, `scorecard.yml`, `coverage.yml`, валидатор `scripts/check_arch_docs.py` (`K-1`) и контрактные тесты упаковки (`crates/xtask/tests/packaging_contracts.rs`, `tests/test_contrib_packaging.py`).
 - **Аварийный откат:** процедура возврата на `tuxedo-drivers`, проверка `ucc-hardware --fan-auto` и восстановление резервных копий `/etc/ucc/` описаны в [`docs/MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md).

@@ -504,11 +504,11 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 		return -ENODEV;
 
 	/*
-	 * Clear 0x07C6 BIT(2) (mask 0x04) and 0x0751 BIT(7)|BIT(6) (mask 0xC0)
-	 * to hand fan control back to EC firmware automatic mode.
+	 * Clear 0x07C6 BIT(2..0) (mask 0x07) and 0x0751 BIT(7..4) (mask 0xF0)
+	 * per safe_fan_auto_rule to hand fan control back to EC firmware automatic mode.
 	 */
-	ret1 = uwcc_ec_rmw_locked(0x07C6U, 0x04U, 0x04U, 0x00U);
-	ret2 = uwcc_ec_rmw_locked(0x0751U, 0xC0U, 0xC0U, 0x00U);
+	ret1 = uwcc_ec_rmw_locked(0x07C6U, 0x07U, 0x07U, 0x00U);
+	ret2 = uwcc_ec_rmw_locked(0x0751U, 0xF0U, 0xF0U, 0x00U);
 
 	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
 	spin_lock(&uwcc_cache_lock);

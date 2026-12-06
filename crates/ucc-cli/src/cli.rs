@@ -605,8 +605,8 @@ pub enum CoolerAction {
         /// Blue (0-255)
         #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
         b: i32,
-        /// Mode (0=static, 1=breathing, etc.)
-        #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
+        /// Mode (0=static, 1=breathing, 0..=10)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=10))]
         mode: i32,
     },
 

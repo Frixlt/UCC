@@ -1160,7 +1160,7 @@ int main(int argc, char **argv) {
   if (app.arguments().contains(QStringLiteral("--probe-n13-keyboard-visualizer"))) {
     QElapsedTimer timer;
     timer.start();
-    ucc::KeyboardVisualizerWidget visualizer(4, 50, nullptr, false);
+    ucc::KeyboardVisualizerWidget visualizer(126, 50, nullptr, false);
     const qint64 elapsedMs = timer.elapsed();
     Q_UNUSED(visualizer);
     QTextStream(stdout) << "ELAPSED_MS=" << elapsedMs << '\n' << Qt::flush;

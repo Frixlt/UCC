@@ -310,6 +310,7 @@ pub enum AppliedDomainStatus {
 #[serde(default)]
 pub struct AppliedState {
     pub committed_gen: u64,
+    pub committed_profile_gen: u64,
     pub committed_at_ns: u64,
     pub committed_profile_id: Option<String>,
     pub odm_tdp_status: AppliedDomainStatus,
@@ -327,6 +328,7 @@ impl AppliedState {
     /// Enforces monotonic commit watermarks against `prev` (`C05`).
     pub fn clamp_monotonic_against(&mut self, prev: &Self) {
         self.committed_gen = self.committed_gen.max(prev.committed_gen);
+        self.committed_profile_gen = self.committed_profile_gen.max(prev.committed_profile_gen);
         self.committed_at_ns = self.committed_at_ns.max(prev.committed_at_ns);
     }
 }

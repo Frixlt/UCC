@@ -472,7 +472,8 @@ impl ProfileTxEngine {
                     let lg = self.latest_profile_gen.load(Ordering::Acquire);
                     let is_newest_desired =
                         req.generation >= st.desired.revisions.profile_gen.max(lg);
-                    let is_newest_committed = req.generation >= st.applied.committed_gen.max(lg);
+                    let is_newest_committed =
+                        req.generation >= st.applied.committed_profile_gen.max(lg);
                     if is_newest_desired {
                         st.desired.base_profile_id = req.target_profile_id.clone();
                         st.desired.active_profile_id = req.target_profile_id.clone();
@@ -482,7 +483,13 @@ impl ProfileTxEngine {
                     if is_newest_committed {
                         st.applied.committed_profile_id = Some(req.target_profile_id.clone());
                     }
-                    st.applied.committed_gen = st.applied.committed_gen.max(req.generation);
+                    st.applied.committed_profile_gen =
+                        st.applied.committed_profile_gen.max(req.generation);
+                    st.applied.committed_gen = st
+                        .applied
+                        .committed_gen
+                        .saturating_add(1)
+                        .max(req.generation);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
                     if any_hw_applied {
                         st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
@@ -532,7 +539,8 @@ impl ProfileTxEngine {
                     let lg = self.latest_profile_gen.load(Ordering::Acquire);
                     let is_newest_desired =
                         req.generation >= st.desired.revisions.profile_gen.max(lg);
-                    let is_newest_committed = req.generation >= st.applied.committed_gen.max(lg);
+                    let is_newest_committed =
+                        req.generation >= st.applied.committed_profile_gen.max(lg);
                     if is_newest_desired {
                         st.desired.base_profile_id = req.target_profile_id.clone();
                         st.desired.active_profile_id = req.target_profile_id.clone();
@@ -542,7 +550,13 @@ impl ProfileTxEngine {
                     if is_newest_committed {
                         st.applied.committed_profile_id = Some(req.target_profile_id.clone());
                     }
-                    st.applied.committed_gen = st.applied.committed_gen.max(req.generation);
+                    st.applied.committed_profile_gen =
+                        st.applied.committed_profile_gen.max(req.generation);
+                    st.applied.committed_gen = st
+                        .applied
+                        .committed_gen
+                        .saturating_add(1)
+                        .max(req.generation);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
                     if any_hw_applied {
                         st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);

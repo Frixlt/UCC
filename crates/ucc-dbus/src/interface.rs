@@ -4037,7 +4037,38 @@ macro_rules! impl_uccd_methods {
                     }
                 };
                 let sender = header.sender().map(|s| s.as_str());
-                if !self.authorizer.check_auth(conn, sender, auth_action).await {
+                let auth_ok = if let Some(dl) = deadline {
+                    let now = self.lanes.clock.now();
+                    if now >= dl {
+                        let dto = ucc_contracts::ExecuteActionResponseDto {
+                            contract_version: ucc_contracts::CONTRACT_VERSION,
+                            correlation_id: 0,
+                            outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                        };
+                        return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                    }
+                    let rem = dl.saturating_duration_since(now);
+                    match tokio::time::timeout(
+                        rem,
+                        self.authorizer.check_auth(conn, sender, auth_action),
+                    )
+                    .await
+                    {
+                        Ok(ok) => ok,
+                        Err(_) => {
+                            let dto = ucc_contracts::ExecuteActionResponseDto {
+                                contract_version: ucc_contracts::CONTRACT_VERSION,
+                                correlation_id: 0,
+                                outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                            };
+                            return serde_json::to_string(&dto)
+                                .unwrap_or_else(|_| "{}".to_string());
+                        }
+                    }
+                } else {
+                    self.authorizer.check_auth(conn, sender, auth_action).await
+                };
+                if !auth_ok {
                     return reject_json(ucc_contracts::ActionError::non_retryable(
                         ucc_contracts::ActionErrorCode::AuthDenied,
                         "Polkit authorization denied for ExecuteActionJSON",
