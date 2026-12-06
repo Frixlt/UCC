@@ -124,17 +124,7 @@ fn write_svg_polyline(
 
 #[cfg(test)]
 pub(crate) fn svg_polyline(points: &[(f64, f64)], max_y: f64, width: f64, height: f64) -> String {
-    if points.is_empty()
-        || !max_y.is_finite()
-        || max_y <= 0.0
-        || !width.is_finite()
-        || width <= 0.0
-        || !height.is_finite()
-        || height <= 0.0
-    {
-        return String::new();
-    }
-    let mut out = String::with_capacity(points.len().saturating_mul(12));
+    let mut out = String::new();
     write_svg_polyline(&mut out, points.iter().copied(), max_y, width, height);
     out
 }

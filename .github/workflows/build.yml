@@ -30,13 +30,13 @@ jobs:
       - name: Detect PKGBUILD _release_sha256-only PR
         id: detect
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
             echo "pkgbuild_sha_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if git cat-file -e HEAD^1:scripts/check_pkgbuild_sha_only.py 2>/dev/null; then
             git show HEAD^1:scripts/check_pkgbuild_sha_only.py | python3 - \
-              --event-name "${{ github.event_name }}" \
+              --event-name "$GITHUB_EVENT_NAME" \
               --github-output "$GITHUB_OUTPUT"
           else
             echo "pkgbuild_sha_only=false" >> "$GITHUB_OUTPUT"
@@ -509,6 +509,7 @@ jobs:
 
       - name: Verify ucc-gui ldd invariants (M12.7 / ADR-01)
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        # Direct invocation required by tests/test_contrib_packaging.py and packaging_contracts.rs.
         run: bash scripts/check_gui_ldd.sh build/bin/ucc-gui
 
       - name: Run CTest
@@ -546,8 +547,9 @@ jobs:
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
             -DBUILD_TESTS=ON
           cmake --build build-rust-runtime --parallel "$(nproc)" --target ucc-gui test_gui_instance
+          # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
           bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
-          ctest --test-dir build-rust-runtime -R "^(test_gui_instance|test_gui_ldd_invariants)$" --output-on-failure
+          ctest --test-dir build-rust-runtime -R "^test_gui_instance$" --output-on-failure
 
       - name: Verify read-only preview build (UCC_READ_ONLY_PREVIEW=ON)
         if: needs.changes.outputs.pkgbuild_sha_only != 'true' && matrix.build_type == 'RelWithDebInfo'
@@ -560,9 +562,10 @@ jobs:
             -DUCC_READ_ONLY_PREVIEW=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
             -DBUILD_TESTS=ON
-          cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_instance test_app_logging ucc-gui
+          cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_regressions test_gui_instance test_app_logging ucc-gui
+          # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
           bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
-          ctest --test-dir build-preview -R "^(test_gui_audit_preview_gallery|test_gui_instance|test_app_logging|test_gui_ldd_invariants)$" --output-on-failure
+          ctest --test-dir build-preview -R "^(test_gui_audit_preview_gallery|test_gui_regressions|test_gui_instance|test_app_logging)$" --output-on-failure
 
       - name: Upload compile_commands.json
         if: needs.changes.outputs.pkgbuild_sha_only != 'true' && matrix.build_type == 'RelWithDebInfo'

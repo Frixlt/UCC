@@ -60,10 +60,8 @@ fn collect_tools_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Stri
     }
     paths.sort();
     for path in paths {
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("symlink_metadata failed for {}: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -1464,7 +1462,7 @@ fn check_tools_rs_file(
             }
             if has_allow_override {
                 violations.push(format!(
-                    "{rel}: forbidden `allow`/`expect(clippy::disallowed_types)` override in tools workspace"
+                    "{rel}: forbidden `allow`/`expect`/`warn(clippy::disallowed_types)` override in tools workspace"
                 ));
             }
         }
@@ -1494,6 +1492,8 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
         violations.push("tools/: no workspace crates found".to_string());
     }
 
+    let canonical_repo_root =
+        fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let mut root_targets: BTreeSet<PathBuf> = BTreeSet::new();
     for cdir in &crate_dirs {
         let manifest_path = cdir.join("Cargo.toml");
@@ -1536,7 +1536,11 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
                 "{cdir_rel}: no crate root targets (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs`, `src/bin/*/main.rs`, `build.rs`) found"
             ));
         }
-        root_targets.extend(crate_root_targets);
+        root_targets.extend(
+            crate_root_targets
+                .into_iter()
+                .map(|p| fs::canonicalize(&p).unwrap_or(p)),
+        );
     }
 
     // Scan all `.rs` files in `tools/` (early-pruning any `target/` directory) for SPDX headers,
@@ -1546,18 +1550,23 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
     if let Err(err) = collect_tools_rs_files(&tools_dir, &mut all_tools_rs) {
         violations.push(format!("tools/: {err}"));
     }
+    for path in &mut all_tools_rs {
+        if let Ok(canon) = fs::canonicalize(&*path) {
+            *path = canon;
+        }
+    }
     all_tools_rs.sort();
     all_tools_rs.dedup();
 
     for file in all_tools_rs {
         checked += 1;
         let is_root_target = root_targets.remove(&file);
-        check_tools_rs_file(repo_root, &file, is_root_target, &mut violations);
+        check_tools_rs_file(&canonical_repo_root, &file, is_root_target, &mut violations);
     }
 
     for target in root_targets {
         checked += 1;
-        check_tools_rs_file(repo_root, &target, true, &mut violations);
+        check_tools_rs_file(&canonical_repo_root, &target, true, &mut violations);
     }
 
     Phase3GateReport {

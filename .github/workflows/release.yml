@@ -218,6 +218,7 @@ jobs:
         with:
           name: source-dist
           if-no-files-found: error
+          retention-days: 7
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
@@ -434,6 +435,7 @@ jobs:
         with:
           name: arch-packages-unsigned
           if-no-files-found: error
+          retention-days: 7
           path: arch-pages-site
 
   publish-arch-repo:

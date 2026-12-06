@@ -785,11 +785,13 @@ pub fn generate_sbom_json(
 }
 
 fn current_git_short_sha(root: &Path) -> String {
-    if let Ok(env_commit) = std::env::var("UCC_BUILD_COMMIT") {
-        let trimmed = env_commit.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+    let env_commit = std::env::var("UCC_BUILD_COMMIT").ok();
+    current_git_short_sha_with_env(root, env_commit.as_deref())
+}
+
+fn current_git_short_sha_with_env(root: &Path, env_commit: Option<&str>) -> String {
+    if let Some(trimmed) = env_commit.map(str::trim).filter(|s| !s.is_empty()) {
+        return trimmed.to_string();
     }
     if let Some(git_sha) = std::process::Command::new("git")
         .current_dir(root)
@@ -1176,7 +1178,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
         ManifestKind::CargoToml => {
             let mut in_workspace_pkg = false;
             for line in content.lines() {
-                let trimmed = line.trim();
+                let trimmed = xtask::strip_toml_comment(line).trim();
                 if trimmed.starts_with('[') {
                     in_workspace_pkg = trimmed == "[workspace.package]";
                     continue;
@@ -1417,13 +1419,28 @@ fn rewrite_manifest_version(
             let mut in_workspace_pkg = false;
             let mut replaced = false;
             for line in &mut lines {
-                let trimmed = line.trim();
+                let code = xtask::strip_toml_comment(line);
+                let trimmed = code.trim();
                 if trimmed.starts_with('[') {
                     in_workspace_pkg = trimmed == "[workspace.package]";
                     continue;
                 }
-                if in_workspace_pkg && trimmed.starts_with("version = \"") {
-                    *line = format!("version = \"{new_version}\"");
+                if in_workspace_pkg
+                    && trimmed
+                        .strip_prefix("version = \"")
+                        .and_then(|s| s.strip_suffix('"'))
+                        .is_some()
+                {
+                    let comment_suffix = &line[code.len()..];
+                    if comment_suffix.is_empty() {
+                        *line = format!("version = \"{new_version}\"");
+                    } else {
+                        let trailing_ws_len = code.len() - code.trim_end().len();
+                        let ws_before_comment = &code[code.len() - trailing_ws_len..];
+                        *line = format!(
+                            "version = \"{new_version}\"{ws_before_comment}{comment_suffix}"
+                        );
+                    }
                     replaced = true;
                     break;
                 }
@@ -1481,7 +1498,8 @@ fn rewrite_manifest_version(
             let mut in_project = false;
             let mut replaced = false;
             let mut updated_pre = false;
-            for line in &mut lines {
+            let mut project_end_idx: Option<usize> = None;
+            for (idx, line) in lines.iter_mut().enumerate() {
                 let code_end = line.find('#').unwrap_or(line.len());
                 let code = &line[..code_end];
                 let trimmed = code.trim();
@@ -1503,6 +1521,9 @@ fn rewrite_manifest_version(
                     }
                     if closes_project {
                         in_project = false;
+                        if replaced && project_end_idx.is_none() {
+                            project_end_idx = Some(idx);
+                        }
                     }
                     continue;
                 }
@@ -1518,6 +1539,9 @@ fn rewrite_manifest_version(
                     }
                     if closes_project {
                         in_project = false;
+                        if replaced && project_end_idx.is_none() {
+                            project_end_idx = Some(idx);
+                        }
                     }
                     continue;
                 }
@@ -1540,7 +1564,12 @@ fn rewrite_manifest_version(
                 return Err("Could not update VERSION in CMakeLists.txt".to_string());
             }
             if !updated_pre && !pre_str.is_empty() {
-                lines.push(format!("set( UCC_PRERELEASE \"{pre_str}\" )"));
+                let prerelease_line = format!("set( UCC_PRERELEASE \"{pre_str}\" )");
+                if let Some(end_idx) = project_end_idx {
+                    lines.insert(end_idx + 1, prerelease_line);
+                } else {
+                    lines.push(prerelease_line);
+                }
             }
         }
         ManifestKind::Pkgbuild => {
@@ -2001,7 +2030,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let outside_git = tmp.path();
         fs::write(outside_git.join(".release-commit"), "abc1234\n").unwrap();
-        assert_eq!(current_git_short_sha(outside_git), "abc1234");
+        assert_eq!(current_git_short_sha_with_env(outside_git, None), "abc1234");
     }
 
     #[test]
@@ -2069,6 +2098,48 @@ mod tests {
         assert_eq!(
             parse_manifest_version(ManifestKind::CMakeLists, &rewritten_close).unwrap(),
             "1.3.0"
+        );
+    }
+
+    #[test]
+    fn cmake_manifest_inserts_prerelease_immediately_after_project_block() {
+        let cmake = concat!(
+            "cmake_minimum_required(VERSION 3.24)\n",
+            "project(ucc\n",
+            "  VERSION 1.2.0\n",
+            "  LANGUAGES CXX\n",
+            ")\n",
+            "add_subdirectory(app)\n",
+        );
+        let rewritten =
+            rewrite_manifest_version(ManifestKind::CMakeLists, cmake, "1.3.0-rc.1").unwrap();
+        let lines: Vec<&str> = rewritten.lines().collect();
+        let close_idx = lines.iter().position(|l| *l == ")").unwrap();
+        assert_eq!(lines[close_idx + 1], "set( UCC_PRERELEASE \"rc.1\" )");
+        assert_eq!(lines[close_idx + 2], "add_subdirectory(app)");
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CMakeLists, &rewritten).unwrap(),
+            "1.3.0-rc.1"
+        );
+    }
+
+    #[test]
+    fn cargo_manifest_strips_inline_toml_comments_on_parse_and_rewrite() {
+        let cargo = concat!(
+            "[workspace.package] # workspace metadata\n",
+            "version = \"1.2.0\" # release version\n",
+            "edition = \"2021\"\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CargoToml, cargo).unwrap(),
+            "1.2.0"
+        );
+        let rewritten =
+            rewrite_manifest_version(ManifestKind::CargoToml, cargo, "1.3.0-rc.1").unwrap();
+        assert!(rewritten.contains("version = \"1.3.0-rc.1\" # release version"));
+        assert_eq!(
+            parse_manifest_version(ManifestKind::CargoToml, &rewritten).unwrap(),
+            "1.3.0-rc.1"
         );
     }
 }

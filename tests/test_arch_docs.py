@@ -616,6 +616,24 @@ BLOCKED
             errs_bad_git = check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root, pqc_verifier_bin=verifier_bin)
             self.assertTrue(any("not a verified Git commit ancestor of HEAD" in e for e in errs_bad_git), errs_bad_git)
 
+            # Existing commit on an unrelated orphan branch (not an ancestor of HEAD) must also FAIL
+            orig_branch = subprocess.check_output(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=tmp_root, text=True
+            ).strip()
+            subprocess.run(["git", "checkout", "-q", "--orphan", "side-orphan"], cwd=tmp_root, check=True)
+            (tmp_root / "orphan.txt").write_text("orphan commit\n", encoding="utf-8")
+            subprocess.run(["git", "add", "orphan.txt"], cwd=tmp_root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "orphan"], cwd=tmp_root, check=True)
+            orphan_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_root, text=True).strip()
+            subprocess.run(["git", "checkout", "-q", orig_branch], cwd=tmp_root, check=True)
+            orphan_rev_rec = make_signed_record(first_v12_id, "evidence/ci_report.log", art_bytes, override_rev=orphan_sha)
+            ev_first.write_text(json.dumps(orphan_rev_rec), encoding="utf-8")
+            errs_orphan_git = check_arch_docs.check_release_evidence_gate(data, "1.2.0", repo_root=tmp_root, pqc_verifier_bin=verifier_bin)
+            self.assertTrue(
+                any("not a verified Git commit ancestor of HEAD" in e for e in errs_orphan_git),
+                errs_orphan_git,
+            )
+
     def test_v2_thermal_pid_requirement_is_locked_and_enforced(self) -> None:
         self.assertIn("V2.THERMAL.PID", check_arch_docs.APPROVED_REQUIREMENT_IDS)
         contracts, gates = self._valid_contracts_and_gates()
@@ -1543,8 +1561,14 @@ acceptance_tests = ["test_x"]
         bad_icnv_icns = b"icns" + struct.pack(">I", 8 + len(bad_icnv_elem)) + bad_icnv_elem
         self.assertFalse(check_arch_docs._is_valid_icns_structure(bad_icnv_icns))
 
+        valid_it32_elem = b"it32" + struct.pack(">I", 8 + 8) + b"\x00\x00\x00\x00\x01\x02\x03\x04"
+
         good_icnv_elem = b"icnV" + struct.pack(">I", 12) + b"\x00\x00\x00\x01"
-        good_icnv_icns = b"icns" + struct.pack(">I", 8 + len(good_icnv_elem)) + good_icnv_elem
+        icnv_only_icns = b"icns" + struct.pack(">I", 8 + len(good_icnv_elem)) + good_icnv_elem
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(icnv_only_icns))
+        good_icnv_icns = (
+            b"icns" + struct.pack(">I", 8 + len(good_icnv_elem) + len(valid_it32_elem)) + good_icnv_elem + valid_it32_elem
+        )
         self.assertTrue(check_arch_docs._is_valid_icns_structure(good_icnv_icns))
 
         oversized_t8mk_elem = b"t8mk" + struct.pack(">I", 8 + 16385) + (b"\xff" * 16385)
@@ -1552,7 +1576,15 @@ acceptance_tests = ["test_x"]
         self.assertFalse(check_arch_docs._is_valid_icns_structure(oversized_t8mk_icns))
 
         exact_t8mk_elem = b"t8mk" + struct.pack(">I", 8 + 16384) + (b"\xff" * 16384)
-        exact_t8mk_icns = b"icns" + struct.pack(">I", 8 + len(exact_t8mk_elem)) + exact_t8mk_elem
+        t8mk_only_icns = b"icns" + struct.pack(">I", 8 + len(exact_t8mk_elem)) + exact_t8mk_elem
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(t8mk_only_icns))
+        t8mk_icnv_only_icns = (
+            b"icns" + struct.pack(">I", 8 + len(exact_t8mk_elem) + len(good_icnv_elem)) + exact_t8mk_elem + good_icnv_elem
+        )
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(t8mk_icnv_only_icns))
+        exact_t8mk_icns = (
+            b"icns" + struct.pack(">I", 8 + len(exact_t8mk_elem) + len(valid_it32_elem)) + exact_t8mk_elem + valid_it32_elem
+        )
         self.assertTrue(check_arch_docs._is_valid_icns_structure(exact_t8mk_icns))
 
         # 2. JP2: jp2h subbox allowlist, no duplicate ihdr, jP only at offset==0 & box_len==12, direct check_acpi
@@ -1691,6 +1723,130 @@ acceptance_tests = ["test_x"]
             errors = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["docs/link.txt"])
             self.assertEqual(errors, [])
 
+
+    def test_r6_round3_fixes(self) -> None:
+        # 1. (P0) JP2 with `free` box inside .icns must be rejected
+        jp2_sig = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
+        ftyp = struct.pack(">I", 20) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + b"jp2 "
+        ihdr = struct.pack(">I", 22) + b"ihdr" + struct.pack(">IIHBBBB", 16, 16, 3, 7, 7, 0, 0)
+        jp2h = struct.pack(">I", 8 + len(ihdr)) + b"jp2h" + ihdr
+        codestream = b"\xff\x4f\xff\x51" + b"\x00" * 8 + b"\xff\xd9"
+        jp2c = struct.pack(">I", 8 + len(codestream)) + b"jp2c" + codestream
+        free_box = struct.pack(">I", 8 + 16) + b"free" + (b"A" * 16)
+        jp2_with_free = jp2_sig + ftyp + jp2h + free_box + jp2c
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_with_free))
+        ic08_free = b"ic08" + struct.pack(">I", 8 + len(jp2_with_free)) + jp2_with_free
+        icns_free = b"icns" + struct.pack(">I", 8 + len(ic08_free)) + ic08_free
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(icns_free))
+
+        # 2. (P1) ICNS: it32 zero-prefix, TOC % 8 == 0, legacy+mask < 64 KiB (single 64 KiB it32 rejected)
+        bad_prefix_it32 = b"it32" + struct.pack(">I", 8 + 8) + b"\x00\x00\x00\x01\xaa\xbb\xcc\xdd"
+        self.assertFalse(
+            check_arch_docs._is_valid_icns_structure(
+                b"icns" + struct.pack(">I", 8 + len(bad_prefix_it32)) + bad_prefix_it32
+            )
+        )
+        full_64k_it32 = b"it32" + struct.pack(">I", 8 + 65536) + (b"\x00\x00\x00\x00" + b"\xaa" * 65532)
+        self.assertFalse(
+            check_arch_docs._is_valid_icns_structure(
+                b"icns" + struct.pack(">I", 8 + len(full_64k_it32)) + full_64k_it32
+            )
+        )
+        valid_it32 = b"it32" + struct.pack(">I", 8 + 8) + b"\x00\x00\x00\x00\x11\x22\x33\x44"
+        bad_toc = b"TOC " + struct.pack(">I", 8 + 10) + (b"\x00" * 10)
+        self.assertFalse(
+            check_arch_docs._is_valid_icns_structure(
+                b"icns" + struct.pack(">I", 8 + len(bad_toc) + len(valid_it32)) + bad_toc + valid_it32
+            )
+        )
+        good_toc = b"TOC " + struct.pack(">I", 8 + 8) + b"it32" + struct.pack(">I", 16)
+        self.assertTrue(
+            check_arch_docs._is_valid_icns_structure(
+                b"icns" + struct.pack(">I", 8 + len(good_toc) + len(valid_it32)) + good_toc + valid_it32
+            )
+        )
+
+        # 3. (P1) JP2 jp2h subbox with sub_len == 0 (extends to end of jp2h)
+        colr_zero_len = struct.pack(">I", 0) + b"colr" + b"\x01\x00\x00\x00\x00\x00\x10"
+        jp2h_zero_sub = struct.pack(">I", 8 + len(ihdr) + len(colr_zero_len)) + b"jp2h" + ihdr + colr_zero_len
+        self.assertTrue(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_zero_sub + jp2c))
+
+        # 4. (P2) check_release_evidence_gate rejects unsupported requirement release instead of skipping
+        bad_rel_toml = {
+            "requirement": [
+                {
+                    "id": "M16.BADREL",
+                    "release": "9.9.9",
+                    "status": "verified",
+                    "evidence_status": "verified",
+                }
+            ]
+        }
+        errs_bad_rel = check_arch_docs.check_release_evidence_gate(bad_rel_toml, "1.2.0")
+        self.assertTrue(
+            any("BLOCKED [1.2.0] `M16.BADREL`: unsupported release `9.9.9`." in e for e in errs_bad_rel),
+            errs_bad_rel,
+        )
+
+        # 6. (P2) git subprocess calls pass timeout=30 and handle TimeoutExpired gracefully
+        with mock.patch.object(
+            check_arch_docs.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=30),
+        ):
+            self.assertFalse(check_arch_docs._verify_git_commit_ancestor(Path("."), "a" * 40, {}))
+            with tempfile.TemporaryDirectory() as td:
+                (Path(td) / "ok.txt").write_text("hi\n", encoding="utf-8")
+                self.assertEqual(check_arch_docs._list_tracked_files(Path(td)), ["ok.txt"])
+
+        # 7. (P3) PNG width/height > 0 & IDAT length > 0; JPEG SOF before SOS & strict 0xFF 0x00 stuffing
+        zero_dim_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 0, 1, 8, 2, 0, 0, 0))
+            + _png_chunk(b"IDAT", zlib.compress(b"\x00\x10\x20\x30"))
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertFalse(check_arch_docs._is_valid_png_structure(zero_dim_png))
+        empty_idat_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + _png_chunk(b"IDAT", b"")
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertFalse(check_arch_docs._is_valid_png_structure(empty_idat_png))
+
+        sos_before_sof_jpg = (
+            b"\xff\xd8"
+            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01" + b"\x11\x22"
+            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\xff\xd9"
+        )
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(sos_before_sof_jpg))
+        bad_stuffing_jpg = (
+            b"\xff\xd8"
+            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\x11\xff\xff\x00\x22"
+            + b"\xff\xd9"
+        )
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(bad_stuffing_jpg))
+
+        # 8. (P3) check_dod_arithmetic accumulates errors without early return; unused helper removed
+        dod_errs = check_arch_docs.check_dod_arithmetic(f"{check_arch_docs.FORBIDDEN_CONTRADICTION_PHRASES[0]} without heading")
+        self.assertTrue(any("Missing §5.1 DoD total count" in e for e in dod_errs), dod_errs)
+        self.assertTrue(any("Missing §5.1 body" in e for e in dod_errs), dod_errs)
+        self.assertTrue(any("Forbidden contradictory phrase" in e for e in dod_errs), dod_errs)
+        self.assertTrue(any("BLOCKED" in e for e in dod_errs), dod_errs)
+        self.assertFalse(hasattr(check_arch_docs, "check_doc_gate_references"))
+
+        # 9. (P3) check_firmware_leak_guard normalizes paths and rejects .. / leading /
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            errs_paths = check_arch_docs.check_firmware_leak_guard(
+                repo, tracked_files=["../escape.bin", "/abs/path.bin"]
+            )
+            self.assertEqual(len(errs_paths), 2, errs_paths)
+            self.assertTrue(all("outside repository root" in e for e in errs_paths), errs_paths)
 
 if __name__ == "__main__":
     unittest.main()

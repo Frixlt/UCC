@@ -172,6 +172,7 @@ pre_remove() {
 
     echo ":: Disabling uccd services..."
     systemctl disable --no-reload uccd.service uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+    systemctl --global disable --no-reload ucc-desktop-tray.service ucc-session-agent.service 2>/dev/null || true
   fi
 }
 

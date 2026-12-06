@@ -252,6 +252,15 @@ run_build_only() {
   cp "$INSTALL_PATH" "${WORK_DIR}/ucc-rusted/ucc.install"
   cp "$TARBALL" "${WORK_DIR}/ucc-rusted/ucc-${VERSION}.tar.gz"
 
+  local pkgbuild_distver
+  pkgbuild_distver="$(
+    sed -nE "s/^[[:space:]]*_distver=['\"]?([^'\"[:space:]#]+)['\"]?[[:space:]]*(#.*)?$/\1/p"       "${WORK_DIR}/ucc-rusted/PKGBUILD" | head -n 1
+  )"
+  if [[ -z "$pkgbuild_distver" || "$pkgbuild_distver" != "$VERSION" ]]; then
+    echo "ERROR: PKGBUILD _distver ('${pkgbuild_distver:-<missing>}') does not match expected VERSION ('${VERSION}')" >&2
+    exit 1
+  fi
+
   chown -R builder:builder "$WORK_DIR"
 
   echo "==> Building ucc-rusted ${VERSION} inside clean Arch builder environment"
@@ -779,6 +788,7 @@ run_finalize_signed() {
 
     gpg_detach_sign "ucc-rusted.db.tar.gz"
     gpg_detach_sign "ucc-rusted.files.tar.gz"
+    rm -f ucc-rusted.db.sig ucc-rusted.files.sig
     cp "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.sig"
     cp "ucc-rusted.files.tar.gz.sig" "ucc-rusted.files.sig"
 

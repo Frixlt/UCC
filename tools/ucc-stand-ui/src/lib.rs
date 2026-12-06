@@ -802,4 +802,100 @@ mod tests {
         }
         assert_eq!(session.inspector_view().pending_faults, 0);
     }
+
+    #[test]
+    fn remove_fault_rejects_missing_or_exhausted_rule_without_mutating_or_truncating() {
+        let mut session = StandSession::new(79, "remove-fault-exhausted-guard");
+        let rule_id = session
+            .inject_fault(
+                Some("fan_mode".to_string()),
+                FaultPoint::BeforeStart,
+                FaultKind::Timeout,
+                Some(1),
+            )
+            .unwrap();
+        session.run_steps(4).unwrap();
+        assert_eq!(session.active_frames().len(), 5);
+
+        let sha_step_2 = session.active_frames()[2].snapshot_sha256.clone();
+        let sha_step_4 = session.active_frames()[4].snapshot_sha256.clone();
+
+        // Rewind to step 2 where `rule_id` is already exhausted (`remaining_triggers == Some(0)`).
+        session.seek_to_step(2).unwrap();
+        assert_eq!(session.inspector_view().fired_faults, 1);
+        assert_eq!(session.inspector_view().pending_faults, 0);
+        assert!(session
+            .runtime()
+            .faults
+            .snapshot_state()
+            .rules
+            .contains_key(&rule_id));
+
+        // Removing an exhausted rule must fail with UnknownFaultId without removing or truncating.
+        assert_eq!(
+            session.remove_fault(rule_id).unwrap_err(),
+            StandUiError::UnknownFaultId(rule_id)
+        );
+        assert_eq!(session.active_frames().len(), 5);
+        assert_eq!(session.current_step(), 2);
+        assert_eq!(session.inspector_view().snapshot_sha256, sha_step_2);
+        assert!(session
+            .runtime()
+            .faults
+            .snapshot_state()
+            .rules
+            .contains_key(&rule_id));
+
+        // Removing a completely unknown id must also preserve future frames.
+        assert_eq!(
+            session.remove_fault(999_999).unwrap_err(),
+            StandUiError::UnknownFaultId(999_999)
+        );
+        assert_eq!(session.active_frames().len(), 5);
+        assert_eq!(session.seek_to_step(4).unwrap().snapshot_sha256, sha_step_4);
+
+        // Rewinding to step 0 where `rule_id` IS still pending removes it and truncates future frames.
+        session.seek_to_step(0).unwrap();
+        assert_eq!(session.inspector_view().pending_faults, 1);
+        session.remove_fault(rule_id).unwrap();
+        assert_eq!(session.active_frames().len(), 1);
+        assert_eq!(session.inspector_view().pending_faults, 0);
+    }
+
+    #[test]
+    fn apply_adversarial_profile_nominal_preserves_future_on_noop_and_resets_when_active() {
+        let mut session = StandSession::new(89, "nominal-profile-noop");
+        session.run_steps(4).unwrap();
+        assert_eq!(session.active_frames().len(), 5);
+        let sha_step_2 = session.active_frames()[2].snapshot_sha256.clone();
+        let sha_step_4 = session.active_frames()[4].snapshot_sha256.clone();
+
+        // Applying Nominal when no profile is active while rewound must be a no-op.
+        session.seek_to_step(2).unwrap();
+        session
+            .apply_adversarial_profile(AdversarialProfile::Nominal)
+            .unwrap();
+        assert_eq!(session.active_frames().len(), 5);
+        assert_eq!(session.current_step(), 2);
+        assert_eq!(session.inspector_view().snapshot_sha256, sha_step_2);
+        assert_eq!(session.seek_to_step(4).unwrap().snapshot_sha256, sha_step_4);
+
+        // Applying Nominal when an adversarial profile IS active resets it and truncates future frames.
+        session.seek_to_step(1).unwrap();
+        session
+            .apply_adversarial_profile(AdversarialProfile::FanStuckZero)
+            .unwrap();
+        session.run_steps(3).unwrap();
+        assert_eq!(session.active_frames().len(), 5);
+
+        session.seek_to_step(2).unwrap();
+        assert!(!session.inspector_view().active_profiles.is_empty());
+        session
+            .apply_adversarial_profile(AdversarialProfile::Nominal)
+            .unwrap();
+        assert_eq!(session.active_frames().len(), 3);
+        assert_eq!(session.current_step(), 2);
+        assert!(session.inspector_view().active_profiles.is_empty());
+        assert_eq!(session.inspector_view().fan_duty_pct, 30.0);
+    }
 }

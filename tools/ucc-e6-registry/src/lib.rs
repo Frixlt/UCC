@@ -891,10 +891,6 @@ impl DurableTrustFloor {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        if let Err(err) = self.ensure_monotonic_over_existing(path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
         #[cfg(unix)]
         let dir = {
             #[cfg(test)]
@@ -938,7 +934,9 @@ impl DurableTrustFloor {
                 });
             }
             if let Err(e) = dir.sync_all() {
-                if e.kind() != std::io::ErrorKind::Unsupported && e.raw_os_error() != Some(22) {
+                if e.kind() != std::io::ErrorKind::Unsupported
+                    && e.kind() != std::io::ErrorKind::InvalidInput
+                {
                     return Err(RegistryError::DurabilityUncertain {
                         reason: format!(
                             "post-rename parent directory fsync failed for {}: {e}",
@@ -1445,7 +1443,7 @@ pub enum RegistryError {
     InvalidSignature { target: String },
 
     #[error(
-        "anti-rollback violation: bundle epoch {bundle_epoch} <= current registry epoch {current_epoch}"
+        "anti-rollback violation: candidate epoch {bundle_epoch} violates monotonicity against current epoch {current_epoch}"
     )]
     RollbackDetected {
         bundle_epoch: u64,
@@ -1902,6 +1900,13 @@ impl TrustedE6Registry {
                 });
             }
         }
+        if !has_active_unexpired_bundle_signer(&self.keys, self.registry_epoch) {
+            return Err(RegistryError::IllegalKeyTransition {
+                key_id: key.key_id.clone(),
+                reason: "handoff bundle requires at least one active unexpired unrestricted key"
+                    .to_string(),
+            });
+        }
         if let Some(exp) = key.expires_at_epoch {
             if self.registry_epoch > exp {
                 return Err(RegistryError::KeyExpired {
@@ -2027,7 +2032,15 @@ impl TrustedE6Registry {
             match signer_in_bundle.status {
                 KeyStatus::Active => {}
                 KeyStatus::RotatedOut { rotated_at_epoch }
-                    if rotated_at_epoch.checked_add(1) == Some(bundle.registry_epoch) => {}
+                    if rotated_at_epoch.checked_add(1) == Some(bundle.registry_epoch) =>
+                {
+                    if !has_active_unexpired_bundle_signer(&bundle.keys, bundle.registry_epoch) {
+                        return Err(RegistryError::IllegalKeyTransition {
+                            key_id: bundle.bundle_signer_key_id.clone(),
+                            reason: "rotation handoff bundle requires at least one active unexpired unrestricted key".to_string(),
+                        });
+                    }
+                }
                 KeyStatus::RotatedOut { rotated_at_epoch } => {
                     return Err(RegistryError::IllegalKeyTransition {
                         key_id: bundle.bundle_signer_key_id.clone(),
@@ -2143,6 +2156,17 @@ fn validate_and_fingerprint_public_keys(
         })?;
     let _ml_vk = Box::new(MlDsaVerifyingKey::<MlDsa87>::decode(&ml_enc));
     Ok(compute_hybrid_key_fingerprint(&ed_bytes, &ml_bytes))
+}
+
+fn has_active_unexpired_bundle_signer(
+    keys: &BTreeMap<String, SigningKeyRecord>,
+    target_epoch: u64,
+) -> bool {
+    keys.values().any(|k| {
+        k.status == KeyStatus::Active
+            && k.can_sign_bundles()
+            && k.expires_at_epoch.is_none_or(|exp| target_epoch <= exp)
+    })
 }
 
 fn verify_record_against_keys(
@@ -3342,6 +3366,12 @@ mod tests {
             matches!(err, RegistryError::DurabilityUncertain { .. }),
             "expected DurabilityUncertain, got {err:?}"
         );
+        assert_eq!(
+            DurableTrustFloor::load(&floor_path)
+                .unwrap()
+                .last_registry_epoch,
+            9
+        );
         let reg = TrustedE6Registry::with_durable_floor(raised.clone()).unwrap();
         assert_eq!(reg.registry_epoch(), 9);
     }
@@ -4356,6 +4386,410 @@ mod tests {
                 key_id: "zero-epoch".to_string(),
                 reason: "created_at_epoch must be >= 1".to_string(),
             })
+        );
+    }
+
+    #[test]
+    fn rotation_handoff_requires_active_unexpired_unrestricted_successor() {
+        let k_old =
+            MaintainerSigner::from_seed_refs("handoff-old", &[0xa4u8; 32], &[0xb4u8; 32]).unwrap();
+        let k_exp =
+            MaintainerSigner::from_seed_refs("handoff-exp", &[0xa5u8; 32], &[0xb5u8; 32]).unwrap();
+        let k_scoped =
+            MaintainerSigner::from_seed_refs("handoff-scoped", &[0xa6u8; 32], &[0xb6u8; 32])
+                .unwrap();
+        let k_good =
+            MaintainerSigner::from_seed_refs("handoff-good", &[0xa7u8; 32], &[0xb7u8; 32]).unwrap();
+
+        let mut producer = TrustedE6Registry::new();
+        // Epoch 1: unrestricted active k_old.
+        producer
+            .register_public_key(
+                k_old.key_id(),
+                "release-maintainer",
+                k_old.ed25519_public_key_hex(),
+                k_old.ml_dsa_87_public_key_hex(),
+                None,
+                vec![],
+            )
+            .unwrap();
+        // Epoch 2: unrestricted active k_exp that expires at epoch 2.
+        producer
+            .register_public_key(
+                k_exp.key_id(),
+                "release-maintainer",
+                k_exp.ed25519_public_key_hex(),
+                k_exp.ml_dsa_87_public_key_hex(),
+                Some(2),
+                vec![],
+            )
+            .unwrap();
+
+        let mut verifier = TrustedE6Registry::with_durable_floor_and_anchors(
+            producer.durable_floor(),
+            producer.keys().clone(),
+        )
+        .unwrap();
+
+        // Epoch 3: rotate k_old to scoped k_scoped; k_exp is now expired (3 > 2), so no active
+        // unexpired unrestricted key remains.
+        let mut bad_producer = producer.clone();
+        bad_producer
+            .rotate_key(
+                k_old.key_id(),
+                k_scoped.key_id(),
+                "fan-maintainer",
+                k_scoped.ed25519_public_key_hex(),
+                k_scoped.ml_dsa_87_public_key_hex(),
+                None,
+                vec!["core.fan.".to_string()],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            bad_producer.export_rotation_handoff_bundle(&k_old),
+            Err(RegistryError::IllegalKeyTransition { key_id, .. }) if key_id == k_old.key_id()
+        ));
+
+        // Even a manually signed handoff bundle must be rejected by verify_bundle.
+        let crafted_handoff = k_old
+            .sign_bundle(
+                bad_producer.registry_epoch(),
+                bad_producer.keys().clone(),
+                bad_producer.records().clone(),
+            )
+            .unwrap();
+        assert!(matches!(
+            verifier.verify_bundle(&crafted_handoff),
+            Err(RegistryError::IllegalKeyTransition { key_id, .. }) if key_id == k_old.key_id()
+        ));
+
+        // Positive control: rotating k_old to an active unexpired unrestricted k_good succeeds.
+        producer
+            .rotate_key(
+                k_old.key_id(),
+                k_good.key_id(),
+                "release-maintainer",
+                k_good.ed25519_public_key_hex(),
+                k_good.ml_dsa_87_public_key_hex(),
+                None,
+                vec![],
+            )
+            .unwrap();
+        let valid_handoff = producer
+            .export_rotation_handoff_bundle(&k_old)
+            .expect("handoff with active unexpired unrestricted successor must succeed");
+        verifier
+            .apply_verified_bundle(valid_handoff)
+            .expect("verifier must accept valid rotation handoff bundle");
+    }
+
+    #[test]
+    fn upgrade_v2_to_v3_json_rejects_unknown_fields_and_duplicate_keys() {
+        let v2_anchor_sk = Ed25519SigningKey::from_bytes(&[0xa8u8; 32]);
+        let v2_anchor_pk_hex = encode_hex(&v2_anchor_sk.verifying_key().to_bytes());
+        let v3_signer =
+            MaintainerSigner::from_seed_refs("maint-v3-json", &[0xa9u8; 32], &[0xb9u8; 32])
+                .unwrap();
+
+        let mut keys = BTreeMap::new();
+        keys.insert(
+            "maint-v2-root".to_string(),
+            VersionedKeyRecord::V2(LegacySigningKeyRecordV2 {
+                key_id: "maint-v2-root".to_string(),
+                ed25519_public_key_hex: v2_anchor_pk_hex,
+                status: KeyStatus::RotatedOut {
+                    rotated_at_epoch: 4,
+                },
+                created_at_epoch: 1,
+                revocation_reason: None,
+            }),
+        );
+        keys.insert(
+            v3_signer.key_id().to_string(),
+            VersionedKeyRecord::V3(SigningKeyRecord {
+                key_id: v3_signer.key_id().to_string(),
+                ed25519_public_key_hex: v3_signer.ed25519_public_key_hex(),
+                ml_dsa_87_public_key_hex: v3_signer.ml_dsa_87_public_key_hex(),
+                key_fingerprint_sha256: v3_signer.key_fingerprint_sha256(),
+                owner_role: "release-maintainer".to_string(),
+                status: KeyStatus::Active,
+                created_at_epoch: 5,
+                expires_at_epoch: None,
+                allowed_capability_prefixes: vec![],
+                revocation_reason: None,
+            }),
+        );
+        let mut upgrade = UpgradeBundleV2ToV3 {
+            target_schema_version: E6_REGISTRY_SCHEMA_VERSION,
+            registry_epoch: 5,
+            signature_algorithm: SignatureAlgorithm::HybridEd25519MlDsa87,
+            keys,
+            v2_continuity_signer_key_id: "maint-v2-root".to_string(),
+            v2_continuity_ed25519_signature_hex: String::new(),
+            v3_self_attestation_key_id: v3_signer.key_id().to_string(),
+            v3_self_attestation_signature: HybridSignature {
+                ed25519_signature_hex: String::new(),
+                ml_dsa_87_signature_hex: String::new(),
+            },
+        };
+        let payload = upgrade.canonical_signing_payload();
+        upgrade.v2_continuity_ed25519_signature_hex =
+            encode_hex(&v2_anchor_sk.sign(&payload).to_bytes());
+        upgrade.v3_self_attestation_signature = v3_signer.sign_payload_hybrid(&payload).unwrap();
+
+        let valid_json = serde_json::to_string(&upgrade).unwrap();
+        let parsed: UpgradeBundleV2ToV3 = serde_json::from_str(&valid_json).unwrap();
+        assert_eq!(parsed, upgrade);
+
+        // Unknown field is rejected by #[serde(deny_unknown_fields)].
+        let mut with_unknown = serde_json::to_value(&upgrade).unwrap();
+        with_unknown.as_object_mut().unwrap().insert(
+            "unexpected_extra_field".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        let err_unknown = serde_json::from_value::<UpgradeBundleV2ToV3>(with_unknown)
+            .expect_err("unknown field in UpgradeBundleV2ToV3 must fail");
+        assert!(
+            err_unknown.to_string().contains("unknown field"),
+            "expected unknown field error, got: {err_unknown}"
+        );
+
+        // Duplicate JSON keys inside `keys` map are rejected by deserialize_btree_map_no_duplicates.
+        let entry_json = serde_json::to_string(upgrade.keys.get("maint-v2-root").unwrap()).unwrap();
+        let mut empty_keys_val = serde_json::to_value(&upgrade).unwrap();
+        empty_keys_val
+            .as_object_mut()
+            .unwrap()
+            .insert("keys".to_string(), serde_json::json!({}));
+        let base_json = serde_json::to_string(&empty_keys_val).unwrap();
+        let dup_keys =
+            format!(r#""keys":{{"maint-v2-root":{entry_json},"maint-v2-root":{entry_json}}}"#);
+        let dup_json = base_json.replacen(r#""keys":{}"#, &dup_keys, 1);
+        assert_ne!(dup_json, base_json);
+        let err_dup = serde_json::from_str::<UpgradeBundleV2ToV3>(&dup_json)
+            .expect_err("duplicate key in UpgradeBundleV2ToV3.keys must fail");
+        assert!(
+            err_dup.to_string().contains("duplicate JSON object key"),
+            "expected duplicate key error, got: {err_dup}"
+        );
+    }
+
+    #[test]
+    fn durable_trust_floor_load_fails_closed_on_malformed_downgraded_or_invalid_keys() {
+        let dir = TempDirGuard::new("ucc_e6_floor_load_fail_closed");
+        let floor_path = dir.path().join("trust_floor.json");
+
+        // 1. Broken JSON.
+        fs::write(&floor_path, "{broken json").unwrap();
+        assert!(matches!(
+            DurableTrustFloor::load(&floor_path),
+            Err(RegistryError::MalformedBundleJson { .. })
+        ));
+
+        // 2. Unknown field rejected by #[serde(deny_unknown_fields)].
+        fs::write(
+            &floor_path,
+            r#"{"min_schema_version":3,"last_registry_epoch":1,"unexpected_field":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            DurableTrustFloor::load(&floor_path),
+            Err(RegistryError::MalformedBundleJson { .. })
+        ));
+
+        // 3. Schema downgrade (min_schema_version < 3).
+        fs::write(
+            &floor_path,
+            r#"{"min_schema_version":2,"last_registry_epoch":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            DurableTrustFloor::load(&floor_path),
+            Err(RegistryError::UnsupportedSchemaVersion {
+                found: 2,
+                expected: E6_REGISTRY_SCHEMA_VERSION,
+            })
+        );
+
+        // 4. Weak Ed25519 key in retired_legacy_v2_ed25519_keys.
+        let weak_pk = "00".repeat(ED25519_PUBLIC_KEY_LEN);
+        fs::write(
+            &floor_path,
+            format!(
+                r#"{{"min_schema_version":3,"last_registry_epoch":1,"retired_legacy_v2_ed25519_keys":["{weak_pk}"]}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            DurableTrustFloor::load(&floor_path),
+            Err(RegistryError::InvalidPublicKey {
+                key_id: "retired_legacy_v2_ed25519_keys".to_string(),
+            })
+        );
+
+        // 5. Non-hex / invalid-length key in retired_legacy_v2_ed25519_keys.
+        fs::write(
+            &floor_path,
+            r#"{"min_schema_version":3,"last_registry_epoch":1,"retired_legacy_v2_ed25519_keys":["not-valid-hex"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            DurableTrustFloor::load(&floor_path),
+            Err(RegistryError::InvalidField { field, .. }) if field == "retired_legacy_v2_ed25519_keys"
+        ));
+    }
+
+    #[test]
+    fn rotated_out_key_boundary_verify_record_vs_insert_verified_record() {
+        let k_old =
+            MaintainerSigner::from_seed_refs("rot-bnd-old", &[0xaau8; 32], &[0xbau8; 32]).unwrap();
+        let k_new =
+            MaintainerSigner::from_seed_refs("rot-bnd-new", &[0xabu8; 32], &[0xbbu8; 32]).unwrap();
+
+        let mut reg = TrustedE6Registry::new();
+        // Epoch 1: register k_old.
+        reg.register_public_key(
+            k_old.key_id(),
+            "release-maintainer",
+            k_old.ed25519_public_key_hex(),
+            k_old.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        // Epoch 2: rotate k_old -> k_new (k_old becomes RotatedOut { rotated_at_epoch: 1 }).
+        reg.rotate_key(
+            k_old.key_id(),
+            k_new.key_id(),
+            "release-maintainer",
+            k_new.ed25519_public_key_hex(),
+            k_new.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(reg.registry_epoch(), 2);
+
+        // Record signed at exact rotated_at_epoch (1): historical verify_record succeeds,
+        // live insert_verified_record rejects with KeyNotActive.
+        let rec_at_rot = k_old
+            .sign_record(
+                "rec-at-rot",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                1,
+                "signed at rotated_at_epoch boundary",
+            )
+            .unwrap();
+        reg.verify_record(&rec_at_rot)
+            .expect("verify_record must accept historical record at rotated_at_epoch");
+        assert_eq!(
+            reg.insert_verified_record(rec_at_rot),
+            Err(RegistryError::KeyNotActive {
+                key_id: k_old.key_id().to_string(),
+            })
+        );
+
+        // Record signed after rotated_at_epoch (2 > 1): verify_record rejects with
+        // RecordEpochOutOfBounds, insert_verified_record rejects with KeyNotActive.
+        let rec_after_rot = k_old
+            .sign_record(
+                "rec-after-rot",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                2,
+                "signed after rotated_at_epoch",
+            )
+            .unwrap();
+        assert_eq!(
+            reg.verify_record(&rec_after_rot),
+            Err(RegistryError::RecordEpochOutOfBounds {
+                record_id: "rec-after-rot".to_string(),
+                key_id: k_old.key_id().to_string(),
+                record_epoch: 2,
+            })
+        );
+        assert_eq!(
+            reg.insert_verified_record(rec_after_rot),
+            Err(RegistryError::KeyNotActive {
+                key_id: k_old.key_id().to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn registry_epoch_u64_max_returns_epoch_overflow() {
+        let k1 = MaintainerSigner::from_seed_refs("ovf-k1", &[0xacu8; 32], &[0xbcu8; 32]).unwrap();
+        let k2 = MaintainerSigner::from_seed_refs("ovf-k2", &[0xadu8; 32], &[0xbdu8; 32]).unwrap();
+
+        let floor = DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, u64::MAX).unwrap();
+        let mut anchors = BTreeMap::new();
+        anchors.insert(
+            k1.key_id().to_string(),
+            SigningKeyRecord {
+                key_id: k1.key_id().to_string(),
+                ed25519_public_key_hex: k1.ed25519_public_key_hex(),
+                ml_dsa_87_public_key_hex: k1.ml_dsa_87_public_key_hex(),
+                key_fingerprint_sha256: k1.key_fingerprint_sha256(),
+                owner_role: "release-maintainer".to_string(),
+                status: KeyStatus::Active,
+                created_at_epoch: 1,
+                expires_at_epoch: None,
+                allowed_capability_prefixes: vec![],
+                revocation_reason: None,
+            },
+        );
+        let mut reg = TrustedE6Registry::with_durable_floor_and_anchors(floor, anchors).unwrap();
+
+        assert_eq!(
+            reg.register_public_key(
+                k2.key_id(),
+                "release-maintainer",
+                k2.ed25519_public_key_hex(),
+                k2.ml_dsa_87_public_key_hex(),
+                None,
+                vec![],
+            ),
+            Err(RegistryError::EpochOverflow)
+        );
+        assert_eq!(
+            reg.rotate_key(
+                k1.key_id(),
+                k2.key_id(),
+                "release-maintainer",
+                k2.ed25519_public_key_hex(),
+                k2.ml_dsa_87_public_key_hex(),
+                None,
+                vec![],
+            ),
+            Err(RegistryError::EpochOverflow)
+        );
+        assert_eq!(
+            reg.revoke_key(k1.key_id(), "overflow test"),
+            Err(RegistryError::EpochOverflow)
+        );
+        let rec = k1
+            .sign_record(
+                "rec-ovf",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                u64::MAX,
+                "overflow record",
+            )
+            .unwrap();
+        assert_eq!(
+            reg.insert_verified_record(rec),
+            Err(RegistryError::EpochOverflow)
         );
     }
 }

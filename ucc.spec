@@ -96,6 +96,48 @@ chmod 755 %{buildroot}%{_sysconfdir}/ucc
 bash scripts/check_gui_ldd.sh "%{buildroot}%{_bindir}/ucc-gui"
 
 %post
+if [ "$1" -ge 2 ] && [ -d /run/systemd/system ]; then
+  _ucc_sleep_state="$(systemctl is-enabled uccd-sleep.service 2>/dev/null || true)"
+  case "${_ucc_sleep_state}" in
+    masked|masked-runtime)
+      ;;
+    enabled)
+      systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+      systemctl enable --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+      ;;
+    enabled-runtime)
+      systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+      systemctl enable --runtime --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+      ;;
+    *)
+      _ucc_sleep_mig=""
+      for _ucc_t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
+        if [ -L "/etc/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service" ]; then
+          _ucc_sleep_mig="enabled"
+          break
+        fi
+      done
+      if [ -z "${_ucc_sleep_mig}" ]; then
+        for _ucc_t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
+          if [ -L "/run/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service" ]; then
+            _ucc_sleep_mig="enabled-runtime"
+            break
+          fi
+        done
+      fi
+      case "${_ucc_sleep_mig}" in
+        enabled)
+          systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+          systemctl enable --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+          ;;
+        enabled-runtime)
+          systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+          systemctl enable --runtime --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+          ;;
+      esac
+      ;;
+  esac
+fi
 if [ -d /run/systemd/system ]; then
   systemctl reload dbus.service > /dev/null 2>&1 || true
 fi
@@ -116,7 +158,7 @@ fi
 
 %files
 %license LICENSE COPYING
-%{_docdir}/ucc/
+%{_datadir}/doc/ucc/
 %{_bindir}/uccd
 %{_bindir}/ucc-gui
 %{_bindir}/ucc-cli

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import struct
 import subprocess
@@ -384,9 +385,11 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
 def check_dod_arithmetic(plan_text: str) -> list[str]:
     errors: list[str] = []
     heading = re.search(r"### 5\.1\..*?\((\d+) пунктов", plan_text)
+    declared_total: int | None = None
     if not heading:
-        return ["Missing §5.1 DoD total count in heading."]
-    declared_total = int(heading.group(1))
+        errors.append("Missing §5.1 DoD total count in heading.")
+    else:
+        declared_total = int(heading.group(1))
 
     s51_match = re.search(
         r"### 5\.1\..*?\n(.*?)\n#### 5\.1\.1\.",
@@ -394,19 +397,19 @@ def check_dod_arithmetic(plan_text: str) -> list[str]:
         flags=re.DOTALL,
     )
     if not s51_match:
-        return ["Missing §5.1 body before §5.1.1."]
-    s51_body = s51_match.group(1)
-
-    group_counts = [
-        int(m.group(1))
-        for m in re.finditer(r"^\d+\.\s+\*\*[^*]+\((\d+)\):\*\*", s51_body, flags=re.MULTILINE)
-    ]
-    if not group_counts:
-        errors.append("No numbered DoD groups found in §5.1.")
-    elif sum(group_counts) != declared_total:
-        errors.append(
-            f"§5.1 DoD sum mismatch: declared {declared_total}, sum of groups {group_counts} = {sum(group_counts)}."
-        )
+        errors.append("Missing §5.1 body before §5.1.1.")
+    else:
+        s51_body = s51_match.group(1)
+        group_counts = [
+            int(m.group(1))
+            for m in re.finditer(r"^\d+\.\s+\*\*[^*]+\((\d+)\):\*\*", s51_body, flags=re.MULTILINE)
+        ]
+        if not group_counts:
+            errors.append("No numbered DoD groups found in §5.1.")
+        elif declared_total is not None and sum(group_counts) != declared_total:
+            errors.append(
+                f"§5.1 DoD sum mismatch: declared {declared_total}, sum of groups {group_counts} = {sum(group_counts)}."
+            )
 
     for phrase in FORBIDDEN_CONTRADICTION_PHRASES:
         if phrase in plan_text:
@@ -558,10 +561,6 @@ def _check_gate_references_text(doc_text: str, valid_gates: set[str], label: str
         )
     return errors
 
-
-def check_doc_gate_references(doc_path: Path, valid_gates: set[str], label: str) -> list[str]:
-    """Verify every G-* gate ID mentioned in a document exists in FINAL_ROADMAP.md."""
-    return _check_gate_references_text(doc_path.read_text(encoding="utf-8"), valid_gates, label)
 
 
 EVIDENCE_SCHEMA_VERSION = 3
@@ -809,6 +808,7 @@ def _verify_git_commit_ancestor(repo_root: Path, revision: str, cache: dict[str,
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
         if cat.returncode != 0 or cat.stdout.strip() != "commit":
             cache[revision] = False
@@ -818,9 +818,10 @@ def _verify_git_commit_ancestor(repo_root: Path, revision: str, cache: dict[str,
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
         ok = anc.returncode == 0
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         ok = False
     cache[revision] = ok
     return ok
@@ -994,7 +995,12 @@ def check_release_evidence_gate(
             continue
         req_id = req.get("id", "<unknown>")
         rel = req.get("release")
-        if not isinstance(rel, str) or rel not in RELEASE_ORDER or RELEASE_ORDER[rel] > target_rank:
+        if not isinstance(rel, str) or rel not in RELEASE_ORDER:
+            errors.append(
+                f"BLOCKED [{target_release}] `{req_id}`: unsupported release `{rel}`."
+            )
+            continue
+        if RELEASE_ORDER[rel] > target_rank:
             continue
         req_rank = RELEASE_ORDER[rel]
         matched_reqs += 1
@@ -1141,10 +1147,15 @@ def _is_valid_png_structure(data: bytes, check_acpi: bool = True) -> bool:
         if not saw_ihdr:
             if chunk_type != b"IHDR" or length != 13:
                 return False
+            width, height = struct.unpack_from(">II", mv, payload_start)
+            if width == 0 or height == 0:
+                return False
             saw_ihdr = True
         elif chunk_type == b"IHDR":
             return False
         elif chunk_type == b"IDAT":
+            if length == 0:
+                return False
             saw_idat = True
         offset = chunk_end
         if chunk_type == b"IEND":
@@ -1228,6 +1239,8 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
         if marker in JPEG_SOF_MARKERS:
             saw_sof = True
         if marker == 0xDA:  # SOS: scan entropy-coded data to next non-RST marker
+            if not saw_sof:
+                return False
             saw_sos = True
             while offset < total:
                 ff_pos = data.find(b"\xff", offset)
@@ -1239,9 +1252,11 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
                 if next_pos >= total:
                     return False
                 next_marker = data[next_pos]
-                if next_marker == 0x00 or (0xD0 <= next_marker <= 0xD7):
+                if (next_marker == 0x00 and next_pos == ff_pos + 1) or (0xD0 <= next_marker <= 0xD7):
                     offset = next_pos + 1
                     continue
+                if next_marker == 0x00:
+                    return False
                 offset = ff_pos
                 break
             else:
@@ -1398,7 +1413,7 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
     return saw_bitstream and offset == total
 
 
-JP2_ALLOWED_BOXES = frozenset({b"jP  ", b"ftyp", b"jp2h", b"jp2c", b"free"})
+JP2_ALLOWED_BOXES = frozenset({b"jP  ", b"ftyp", b"jp2h", b"jp2c"})
 JP2H_ALLOWED_SUBBOXES = frozenset({b"ihdr", b"bpcc", b"colr", b"pclr", b"cmap", b"cdef", b"res "})
 
 
@@ -1463,6 +1478,8 @@ def _is_valid_jp2_structure(data: bytes, check_acpi: bool = True) -> bool:
                 sub_type = data[sub_off + 4 : sub_off + 8]
                 if sub_type not in JP2H_ALLOWED_SUBBOXES:
                     return False
+                if sub_len == 0:
+                    sub_len = box_end - sub_off
                 if sub_len < 8 or sub_off + sub_len > box_end:
                     return False
                 if sub_type == b"ihdr":
@@ -1507,6 +1524,8 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
         return False
     offset = 8
     elem_count = 0
+    saw_image = False
+    legacy_mask_bytes = 0
     seen_ostypes: set[bytes] = set()
     while offset < total:
         if offset + 8 > total:
@@ -1532,20 +1551,34 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
                     return False
             else:
                 return False
+            saw_image = True
         elif ostype == b"icnV":
             if payload_len != 4:
                 return False
+        elif ostype == b"TOC ":
+            if payload_len == 0 or payload_len > ICNS_LEGACY_MAX_PAYLOAD[ostype] or (payload_len % 8) != 0:
+                return False
+            legacy_mask_bytes += payload_len
         elif ostype in ICNS_EXACT_MASK_SIZES:
             if payload_len != ICNS_EXACT_MASK_SIZES[ostype]:
                 return False
+            legacy_mask_bytes += payload_len
         elif ostype in ICNS_LEGACY_MAX_PAYLOAD:
             if payload_len == 0 or payload_len > ICNS_LEGACY_MAX_PAYLOAD[ostype]:
                 return False
+            if ostype == b"it32" and (
+                payload_len <= 4 or data[payload_start : payload_start + 4] != b"\x00\x00\x00\x00"
+            ):
+                return False
+            legacy_mask_bytes += payload_len
+            saw_image = True
         else:
+            return False
+        if legacy_mask_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
             return False
         offset = payload_end
         elem_count += 1
-    return elem_count >= 1 and offset == total
+    return saw_image and elem_count >= 1 and offset == total
 
 
 def _has_valid_image_magic(suffix: str, data: bytes, check_acpi: bool = True) -> bool:
@@ -1581,8 +1614,9 @@ def _list_tracked_files(repo_root: Path) -> list[str]:
             ],
             capture_output=True,
             check=False,
+            timeout=30,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         proc = None
     if proc is not None and proc.returncode == 0:
         raw = proc.stdout.decode("utf-8", errors="surrogateescape")
@@ -1638,7 +1672,12 @@ def check_firmware_leak_guard(
 
     root_str = str(repo_root)
     for rel in files:
-        rel_posix = rel.replace("\\", "/")
+        rel_posix = posixpath.normpath(rel.replace("\\", "/"))
+        if rel_posix.startswith("/") or rel_posix == ".." or rel_posix.startswith("../"):
+            errors.append(
+                f"Leak-Guard (B5): invalid path outside repository root: `{rel}`."
+            )
+            continue
         suffix = os.path.splitext(rel_posix)[1].lower()
         if suffix in LEAK_GUARD_FORBIDDEN_EXTENSIONS:
             errors.append(

@@ -162,6 +162,11 @@ def parse_ctest_junit(xml_text: str, *, require_passing: bool = True) -> CTestSt
     return CTestStats(passed=passed, failed=failed, skipped=skipped, total=total)
 
 
+_RUST_CHAR_LITERAL_RE = re.compile(
+    r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\r\n])'"
+)
+
+
 def _strip_rust_comments(text: str) -> str:
     """Remove Rust `//` line comments and (possibly nested) `/* ... */` block comments."""
     out: list[str] = []
@@ -169,6 +174,43 @@ def _strip_rust_comments(text: str) -> str:
     n = len(text)
     while i < n:
         ch = text[i]
+        prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+
+        # Rust raw string literals: [bc]?r(#*)"..."\1
+        if not prev_is_ident and (
+            ch == "r" or (ch in ("b", "c") and i + 1 < n and text[i + 1] == "r")
+        ):
+            prefix_end = i + 1 if ch == "r" else i + 2
+            j = prefix_end
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - prefix_end
+                closing = '"' + ("#" * hashes)
+                end_idx = text.find(closing, j + 1)
+                if end_idx == -1:
+                    out.append(text[i:])
+                    i = n
+                else:
+                    end_pos = end_idx + len(closing)
+                    out.append(text[i:end_pos])
+                    i = end_pos
+                continue
+
+        # Rust char and byte-char literals: b?'(?:\\.|[^'\\])'
+        if ch == "b" and not prev_is_ident and i + 1 < n and text[i + 1] == "'":
+            char_match = _RUST_CHAR_LITERAL_RE.match(text, i + 1)
+            if char_match is not None:
+                out.append(text[i : char_match.end()])
+                i = char_match.end()
+                continue
+        if ch == "'":
+            char_match = _RUST_CHAR_LITERAL_RE.match(text, i)
+            if char_match is not None:
+                out.append(char_match.group(0))
+                i = char_match.end()
+                continue
+
         if ch == '"':
             out.append(ch)
             i += 1
@@ -362,18 +404,20 @@ def is_stale_publish(
     if prev_sha_raw is None:
         prev_sha = ""
     elif isinstance(prev_sha_raw, str):
-        prev_sha = prev_sha_raw
+        prev_sha = prev_sha_raw.lower()
     else:
         raise ValueError(f"Invalid metadata field 'commit_sha': {prev_sha_raw!r}")
+
+    norm_commit_sha = commit_sha.lower()
 
     prev_ts = _coerce_meta_int(existing_meta.get("commit_timestamp"), "commit_timestamp")
     prev_run = _coerce_meta_int(existing_meta.get("run_number"), "run_number")
 
-    if prev_sha and prev_sha != commit_sha and existing_is_descendant:
-        return True, f"existing commit {prev_sha[:12]} is a descendant of {commit_sha[:12]}"
+    if prev_sha and prev_sha != norm_commit_sha and existing_is_descendant:
+        return True, f"existing commit {prev_sha[:12]} is a descendant of {norm_commit_sha[:12]}"
 
-    if prev_sha and prev_sha != commit_sha and candidate_is_descendant:
-        return False, f"candidate commit {commit_sha[:12]} is a descendant of {prev_sha[:12]}"
+    if prev_sha and prev_sha != norm_commit_sha and candidate_is_descendant:
+        return False, f"candidate commit {norm_commit_sha[:12]} is a descendant of {prev_sha[:12]}"
 
     if commit_timestamp < prev_ts:
         return (
@@ -381,10 +425,10 @@ def is_stale_publish(
             f"commit timestamp {commit_timestamp} is older than published {prev_ts}",
         )
 
-    if commit_timestamp == prev_ts and prev_sha == commit_sha and run_number < prev_run:
+    if commit_timestamp == prev_ts and prev_sha == norm_commit_sha and run_number < prev_run:
         return (
             True,
-            f"run_number {run_number} is older than published {prev_run} for {commit_sha[:12]}",
+            f"run_number {run_number} is older than published {prev_run} for {norm_commit_sha[:12]}",
         )
 
     return False, "candidate run is current"
@@ -440,6 +484,24 @@ def cmd_scan_repo(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_commit_sha(repo_dir: str, sha: str) -> str:
+    """Resolve a commit SHA to its canonical lowercase 40-char object ID if possible."""
+    if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+        return sha.lower()
+    proc = subprocess.run(
+        ["git", "-C", repo_dir, "rev-parse", "--verify", f"{sha}^{{commit}}"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if proc.returncode == 0:
+        resolved = proc.stdout.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{40}", resolved):
+            return resolved
+    return sha.lower()
+
+
 def cmd_check_freshness(args: argparse.Namespace) -> int:
     meta_path = Path(args.existing_meta)
     existing_meta = None
@@ -448,6 +510,9 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
 
     existing_is_descendant = False
     candidate_is_descendant = False
+    resolved_commit_sha = args.commit_sha.lower()
+    effective_meta = existing_meta
+
     if existing_meta and args.repo_root:
         prev_sha_raw = existing_meta.get("commit_sha")
         if prev_sha_raw is None:
@@ -456,13 +521,21 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
             prev_sha = prev_sha_raw
         else:
             raise ValueError(f"Invalid metadata field 'commit_sha': {prev_sha_raw!r}")
+
+        repo_dir = str(Path(args.repo_root).resolve())
+        norm_cand_sha = _resolve_commit_sha(repo_dir, args.commit_sha)
+        norm_prev_sha = _resolve_commit_sha(repo_dir, prev_sha) if prev_sha else ""
+        resolved_commit_sha = norm_cand_sha
+        if prev_sha:
+            effective_meta = dict(existing_meta)
+            effective_meta["commit_sha"] = norm_prev_sha
+
         if (
-            prev_sha
-            and prev_sha != args.commit_sha
-            and re.fullmatch(r"[0-9a-fA-F]{7,40}", args.commit_sha)
-            and re.fullmatch(r"[0-9a-fA-F]{7,40}", prev_sha)
+            norm_prev_sha
+            and norm_prev_sha != norm_cand_sha
+            and re.fullmatch(r"[0-9a-f]{7,40}", norm_cand_sha)
+            and re.fullmatch(r"[0-9a-f]{7,40}", norm_prev_sha)
         ):
-            repo_dir = str(Path(args.repo_root).resolve())
             proc = subprocess.run(
                 [
                     "git",
@@ -470,8 +543,8 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                     repo_dir,
                     "merge-base",
                     "--is-ancestor",
-                    args.commit_sha,
-                    prev_sha,
+                    norm_cand_sha,
+                    norm_prev_sha,
                 ],
                 check=False,
                 stdout=subprocess.DEVNULL,
@@ -486,8 +559,8 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                         repo_dir,
                         "merge-base",
                         "--is-ancestor",
-                        prev_sha,
-                        args.commit_sha,
+                        norm_prev_sha,
+                        norm_cand_sha,
                     ],
                     check=False,
                     stdout=subprocess.DEVNULL,
@@ -496,9 +569,9 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                 candidate_is_descendant = proc_cand.returncode == 0
 
     stale, reason = is_stale_publish(
-        existing_meta,
+        effective_meta,
         commit_timestamp=args.commit_timestamp,
-        commit_sha=args.commit_sha,
+        commit_sha=resolved_commit_sha,
         run_number=args.run_number,
         existing_is_descendant=existing_is_descendant,
         candidate_is_descendant=candidate_is_descendant,

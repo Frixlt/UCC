@@ -448,7 +448,7 @@ impl StandSession {
 
     /// Verifies that advancing `steps` forward from the current cursor will not exceed
     /// `max_frames_per_branch` on the active branch.
-    pub(crate) fn ensure_frame_capacity_for_steps(&self, steps: usize) -> Result<(), StandUiError> {
+    fn ensure_frame_capacity_for_steps(&self, steps: usize) -> Result<(), StandUiError> {
         let branch = self
             .branches
             .get(&self.active_branch)
@@ -471,20 +471,32 @@ impl StandSession {
             return Ok(());
         }
         self.ensure_frame_capacity_for_steps(count)?;
-        let (cursor, recorded_len) = {
+        let (orig_cursor, orig_frames_len) = {
             let branch = self
                 .branches
                 .get(&self.active_branch)
                 .expect("active branch must exist");
             (branch.cursor, branch.frames.len())
         };
-        let remaining_recorded = recorded_len.saturating_sub(1).saturating_sub(cursor);
+        let remaining_recorded = orig_frames_len
+            .saturating_sub(1)
+            .saturating_sub(orig_cursor);
         let skip = count.min(remaining_recorded);
         if skip > 0 {
-            self.seek_to_step(cursor + skip)?;
+            self.seek_to_step(orig_cursor + skip)?;
         }
         for _ in 0..(count - skip) {
-            self.step_forward()?;
+            if let Err(err) = self.step_forward() {
+                let branch = self
+                    .branches
+                    .get_mut(&self.active_branch)
+                    .expect("active branch must exist");
+                branch.frames.truncate(orig_frames_len);
+                branch.cursor = orig_cursor;
+                self.runtime = SimRuntime::try_restore(&branch.frames[orig_cursor].snapshot)
+                    .map_err(StandUiError::RestoreFailed)?;
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -636,6 +648,20 @@ impl StandSession {
     /// Removes a pending fault rule by `rule_id`, truncating rewound future frames and
     /// re-capturing the current cursor frame.
     pub fn remove_fault(&mut self, rule_id: u64) -> Result<(), StandUiError> {
+        let is_pending = {
+            let branch = self
+                .branches
+                .get(&self.active_branch)
+                .expect("active branch must exist");
+            let frame = &branch.frames[branch.cursor];
+            frame
+                .pending_fault_rules
+                .iter()
+                .any(|rule| rule.rule_id == rule_id)
+        };
+        if !is_pending {
+            return Err(StandUiError::UnknownFaultId(rule_id));
+        }
         if self.runtime.faults.remove_rule(rule_id).is_none() {
             return Err(StandUiError::UnknownFaultId(rule_id));
         }
@@ -669,6 +695,10 @@ impl StandSession {
         &mut self,
         profile: AdversarialProfile,
     ) -> Result<(), StandUiError> {
+        if matches!(profile, AdversarialProfile::Nominal) {
+            self.reset_profiles();
+            return Ok(());
+        }
         Self::validate_profile(&profile)?;
         self.runtime.plant.apply_profile(profile);
         self.commit_live_mutation_to_cursor();
@@ -726,5 +756,58 @@ impl StandSession {
             active_profiles: frame.active_profiles.clone(),
             snapshot_sha256: frame.snapshot_sha256.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_steps_rolls_back_frames_cursor_and_runtime_on_clock_overflow() {
+        let mut session = StandSession::new(83, "run-steps-clock-overflow-rollback");
+        session.step_forward().unwrap();
+        assert_eq!(session.current_step(), 1);
+        assert_eq!(session.active_frames().len(), 2);
+
+        // Position the clock so the first step in `run_steps(2)` succeeds (appending a new frame)
+        // and the second step overflows `u64::MAX`.
+        let cur_awake = session.runtime.clock.awake_now().as_nanos();
+        let target_start = u64::MAX - 750_000_000;
+        session
+            .runtime
+            .clock
+            .advance_awake(target_start - cur_awake);
+        session.commit_live_mutation_to_cursor();
+
+        let orig_cursor = session.current_step();
+        let orig_frames_len = session.active_frames().len();
+        let orig_sha = session.inspector_view().snapshot_sha256;
+        let orig_awake = session.inspector_view().awake_ns;
+
+        assert_eq!(
+            session.run_steps(2).unwrap_err(),
+            StandUiError::ClockOverflow
+        );
+        assert_eq!(session.current_step(), orig_cursor);
+        assert_eq!(session.active_frames().len(), orig_frames_len);
+        assert_eq!(session.inspector_view().snapshot_sha256, orig_sha);
+        assert_eq!(session.inspector_view().awake_ns, orig_awake);
+        assert_eq!(session.runtime().snapshot().digest_sha256_hex(), orig_sha);
+
+        // Also verify rollback when rewound (`skip > 0`) before hitting `ClockOverflow`.
+        session.seek_to_step(0).unwrap();
+        let rewound_sha = session.inspector_view().snapshot_sha256;
+        assert_eq!(
+            session.run_steps(3).unwrap_err(),
+            StandUiError::ClockOverflow
+        );
+        assert_eq!(session.current_step(), 0);
+        assert_eq!(session.active_frames().len(), orig_frames_len);
+        assert_eq!(session.inspector_view().snapshot_sha256, rewound_sha);
+        assert_eq!(
+            session.runtime().snapshot().digest_sha256_hex(),
+            rewound_sha
+        );
     }
 }

@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 
 const SEED_LEN: usize = 32;
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SEED_FILE_BYTES: usize = 4096;
 
 #[derive(Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
@@ -77,26 +78,38 @@ fn read_seed_secret(
     file_flag: &str,
     env_var: &str,
 ) -> Result<Zeroizing<[u8; SEED_LEN]>, String> {
-    let (raw, source) = if let Some(path) = flags.get(file_flag) {
-        let content = fs::read_to_string(path)
+    if let Some(path) = flags.get(file_flag) {
+        let file = fs::File::open(path)
             .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?;
-        (Zeroizing::new(content), file_flag)
-    } else {
-        match env::var(env_var) {
-            Ok(val) => (Zeroizing::new(val), env_var),
-            Err(env::VarError::NotPresent) => {
-                return Err(format!(
-                    "missing seed: provide {file_flag} <path> or env {env_var}"
-                ));
-            }
-            Err(env::VarError::NotUnicode(_)) => {
-                return Err(format!(
-                    "invalid seed in env {env_var}: value is not valid UTF-8"
-                ));
-            }
+        let mut buf = Zeroizing::new(Vec::new());
+        file.take(MAX_SEED_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?;
+        if buf.len() > MAX_SEED_FILE_BYTES {
+            return Err(format!(
+                "{file_flag} `{path}` exceeds maximum allowed size of {MAX_SEED_FILE_BYTES} bytes"
+            ));
+        }
+        let raw = std::str::from_utf8(&buf).map_err(|_| {
+            format!("invalid seed in {file_flag} `{path}`: file is not valid UTF-8")
+        })?;
+        return decode_hex_fixed_zeroizing::<SEED_LEN>(raw.trim(), file_flag)
+            .map_err(|e| e.to_string());
+    }
+    let raw = match env::var(env_var) {
+        Ok(val) => Zeroizing::new(val),
+        Err(env::VarError::NotPresent) => {
+            return Err(format!(
+                "missing seed: provide {file_flag} <path> or env {env_var}"
+            ));
+        }
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(format!(
+                "invalid seed in env {env_var}: value is not valid UTF-8"
+            ));
         }
     };
-    decode_hex_fixed_zeroizing::<SEED_LEN>(raw.trim(), source).map_err(|e| e.to_string())
+    decode_hex_fixed_zeroizing::<SEED_LEN>(raw.trim(), env_var).map_err(|e| e.to_string())
 }
 
 fn run_with_io<R: Read, W: Write>(
@@ -585,5 +598,43 @@ mod tests {
                 "expected UTF-8 error, got: {err_utf8}"
             );
         }
+    }
+
+    #[test]
+    fn read_seed_secret_enforces_size_limit_and_utf8_for_seed_files() {
+        let dir = TempDirGuard::new("ucc_e6_cli_seed_bounds");
+        let seed_file = dir.path().join("bounded.seed");
+        let mut flags = BTreeMap::new();
+        flags.insert(
+            "--ed25519-seed-file".to_string(),
+            seed_file.to_string_lossy().into_owned(),
+        );
+
+        // Exactly MAX_SEED_FILE_BYTES with whitespace padding around valid hex succeeds.
+        let valid_hex = "55".repeat(SEED_LEN);
+        let pad_len = MAX_SEED_FILE_BYTES - valid_hex.len();
+        fs::write(&seed_file, format!("{valid_hex}{}", " ".repeat(pad_len))).unwrap();
+        let exact = read_seed_secret(&flags, "--ed25519-seed-file", "UCC_E6_UNUSED_ENV")
+            .expect("seed file at exact MAX_SEED_FILE_BYTES must succeed");
+        assert_eq!(*exact, [0x55u8; SEED_LEN]);
+
+        // MAX_SEED_FILE_BYTES + 1 bytes is rejected fail-closed.
+        fs::write(&seed_file, vec![b'a'; MAX_SEED_FILE_BYTES + 1]).unwrap();
+        let err_oversized = read_seed_secret(&flags, "--ed25519-seed-file", "UCC_E6_UNUSED_ENV")
+            .expect_err("oversized seed file must fail");
+        assert!(
+            err_oversized.contains("exceeds maximum allowed size")
+                && err_oversized.contains("--ed25519-seed-file"),
+            "unexpected oversized seed error: {err_oversized}"
+        );
+
+        // Non-UTF-8 seed file is rejected fail-closed.
+        fs::write(&seed_file, [0xffu8, 0xfe, 0x00]).unwrap();
+        let err_utf8 = read_seed_secret(&flags, "--ed25519-seed-file", "UCC_E6_UNUSED_ENV")
+            .expect_err("non-UTF-8 seed file must fail");
+        assert!(
+            err_utf8.contains("not valid UTF-8") && err_utf8.contains("--ed25519-seed-file"),
+            "unexpected non-UTF-8 seed error: {err_utf8}"
+        );
     }
 }

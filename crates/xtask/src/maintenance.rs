@@ -269,11 +269,11 @@ fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
         }
         dst_file.sync_all()
     })();
+    drop(dst_file);
     if let Err(e) = copy_res {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Restore copy failed for {}: {e}", dst.display()));
     }
-    drop(dst_file);
     if let Err(e) = fs::rename(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Restore replace failed for {}: {e}", dst.display()));
@@ -308,11 +308,11 @@ fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<(), Strin
         file.write_all(content.as_bytes())?;
         file.sync_all()
     })();
+    drop(file);
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Failed to write {}: {e}", tmp.display()));
     }
-    drop(file);
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Failed to replace {}: {e}", path.display()));
@@ -2479,40 +2479,10 @@ impl<'a> DesktopTransition<'a> {
             }
         }
 
-        let canonical_home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
         for (relative, existed) in &state.files {
-            if relative.starts_with('/') {
-                return Err(format!("Absolute transition path rejected: {relative}"));
-            }
-            let safe_rel = sanitize_root_relative_path(relative)?;
-            let mut target = canonical_home.clone();
-            for comp in safe_rel.components() {
-                target.push(comp);
-                match fs::symlink_metadata(&target) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        return Err(format!(
-                            "Refusing to restore desktop file through symlink: {}",
-                            target.display()
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        return Err(format!("Failed inspecting {}: {e}", target.display()));
-                    }
-                }
-            }
-            if target.exists() {
-                let canonical_target = fs::canonicalize(&target)
-                    .map_err(|e| format!("Failed resolving {}: {e}", target.display()))?;
-                if !canonical_target.starts_with(&canonical_home) {
-                    return Err(format!(
-                        "Desktop restore path escapes home {}: {relative}",
-                        canonical_home.display()
-                    ));
-                }
-            }
+            let target = self.resolve_safe_home_path(relative, "restore")?;
             if *existed {
+                let safe_rel = sanitize_root_relative_path(relative)?;
                 copy_regular_file_atomic(&self.directory.join("files").join(&safe_rel), &target)?;
             } else {
                 match fs::remove_file(&target) {

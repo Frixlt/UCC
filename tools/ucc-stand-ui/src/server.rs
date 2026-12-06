@@ -160,7 +160,6 @@ impl InteractiveGuiController {
                     ));
                 }
                 let bounded = steps.min(MAX_PLAY_BURST_STEPS);
-                self.session.ensure_frame_capacity_for_steps(bounded)?;
                 self.session.run_steps(bounded)?;
                 self.playing = true;
                 Ok(())
@@ -515,6 +514,13 @@ fn has_forbidden_header_ctl(s: &str) -> bool {
     s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
 }
 
+fn format_host_ip(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    }
+}
+
 fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
     let port = bound_addr.port();
     let host_lc = trim_http_ows(host).to_ascii_lowercase();
@@ -526,7 +532,7 @@ fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
         return true;
     }
     if port == 80 {
-        return (bound_addr.ip().is_loopback() && host_lc == bound_addr.ip().to_string())
+        return (bound_addr.ip().is_loopback() && host_lc == format_host_ip(bound_addr.ip()))
             || host_lc == "127.0.0.1"
             || host_lc == "localhost"
             || host_lc == "[::1]";
@@ -545,7 +551,8 @@ fn is_allowed_origin(origin: &str, bound_addr: SocketAddr) -> bool {
         return true;
     }
     if port == 80 {
-        return (bound_addr.ip().is_loopback() && orig_lc == format!("http://{}", bound_addr.ip()))
+        return (bound_addr.ip().is_loopback()
+            && orig_lc == format!("http://{}", format_host_ip(bound_addr.ip())))
             || orig_lc == "http://127.0.0.1"
             || orig_lc == "http://localhost"
             || orig_lc == "http://[::1]";
@@ -1505,6 +1512,14 @@ mod tests {
         assert!(is_allowed_origin("http://127.0.0.2:80", port80));
         assert!(is_allowed_origin("http://127.0.0.2", port80));
         assert!(!is_allowed_origin("http://127.0.0.3", port80));
+
+        let v6_port80: SocketAddr = "[::1]:80".parse().unwrap();
+        assert!(is_allowed_host("[::1]", v6_port80));
+        assert!(is_allowed_host("[::1]:80", v6_port80));
+        assert!(!is_allowed_host("::1", v6_port80));
+        assert!(is_allowed_origin("http://[::1]", v6_port80));
+        assert!(is_allowed_origin("http://[::1]:80", v6_port80));
+        assert!(!is_allowed_origin("http://::1", v6_port80));
     }
 
     #[test]
@@ -1636,6 +1651,76 @@ mod tests {
         assert!(
             h_dup_orig.starts_with("HTTP/1.1 400 Bad Request"),
             "got: {h_dup_orig}"
+        );
+    }
+
+    #[test]
+    fn gui_server_enforces_sec_fetch_site_missing_host_and_duplicate_headers() {
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        // Missing Host header rejected with 400 Bad Request
+        let (h_no_host, _) = http_request(addr, "GET /api/state HTTP/1.1\r\n\r\n");
+        assert!(
+            h_no_host.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 for missing Host, got: {h_no_host}"
+        );
+
+        // Sec-Fetch-Site: cross-site and same-site rejected with 403 Forbidden
+        for forbidden_sfs in ["cross-site", "same-site"] {
+            let (h_sfs, _) = http_request(
+                addr,
+                &format!(
+                    "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: {forbidden_sfs}\r\n\r\n"
+                ),
+            );
+            assert!(
+                h_sfs.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403 for Sec-Fetch-Site `{forbidden_sfs}`, got: {h_sfs}"
+            );
+        }
+
+        // Sec-Fetch-Site: same-origin and none permitted with 200 OK
+        for allowed_sfs in ["same-origin", "none"] {
+            let (h_sfs, _) = http_request(
+                addr,
+                &format!(
+                    "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: {allowed_sfs}\r\n\r\n"
+                ),
+            );
+            assert!(
+                h_sfs.starts_with("HTTP/1.1 200 OK"),
+                "expected 200 for Sec-Fetch-Site `{allowed_sfs}`, got: {h_sfs}"
+            );
+        }
+
+        // Duplicate Sec-Fetch-Site rejected with 400 Bad Request
+        let (h_dup_sfs, _) = http_request(
+            addr,
+            &format!(
+                "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+            ),
+        );
+        assert!(
+            h_dup_sfs.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 for duplicate Sec-Fetch-Site, got: {h_dup_sfs}"
+        );
+
+        // Duplicate Content-Type rejected with 400 Bad Request
+        let payload = r#"{"action":"step"}"#;
+        let (h_dup_ct, _) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert!(
+            h_dup_ct.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 for duplicate Content-Type, got: {h_dup_ct}"
         );
     }
 }

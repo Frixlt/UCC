@@ -46,12 +46,12 @@ class SleepInstallTest(unittest.TestCase):
             lines.append(
                 'rc=0; ucc_sleep_hook_enabled "$UCC_SLEEP_TEST_ROOT" || rc=$?; '
                 'if [[ "$rc" -ne 0 && "$rc" -ne 1 ]]; then exit "$rc"; fi; '
-                'printf "ENABLED=%s\n" "$rc"'
+                'printf "ENABLED=%s\\n" "$rc"'
             )
-        lines.append('state=$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT"); printf "BEFORE=%s\n" "$state"')
+        lines.append('state=$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT"); printf "BEFORE=%s\\n" "$state"')
         if migrate:
             lines.append('ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"')
-            lines.append('state=$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT"); printf "AFTER=%s\n" "$state"')
+            lines.append('state=$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT"); printf "AFTER=%s\\n" "$state"')
         result = subprocess.run(
             ['bash', '-c', '\n'.join(lines), 'test', str(SOURCE / 'ucc.install')],
             env={**os.environ, 'UCC_SLEEP_TEST_ROOT': str(self.root)},
@@ -276,7 +276,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
 
 class PkgbuildParallelismTest(unittest.TestCase):
     def setUp(self):
-        _require_tools(self, 'bash', reason='bash required')
+        _require_tools(self, 'bash', 'nproc', reason='bash and nproc required')
 
     def _resolve_jobs_batch(self, cases: list[dict[str, str]]) -> list[tuple[str, str]]:
         import shlex

@@ -295,10 +295,25 @@ fn t_client_09_gnome_extension_contract() {
 
 #[test]
 fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
+    use std::collections::BTreeSet;
+
+    fn extract_first_string_arg(after_open_paren: &str) -> Option<&str> {
+        let mut rest = after_open_paren.trim_start();
+        if let Some(after_qsl) = rest.strip_prefix("QStringLiteral") {
+            let after_ws = after_qsl.trim_start();
+            if let Some(inner) = after_ws.strip_prefix('(') {
+                rest = inner.trim_start();
+            }
+        }
+        let after_quote = rest.strip_prefix('"')?;
+        let end_quote = after_quote.find('"')?;
+        Some(&after_quote[..end_quote])
+    }
+
     let root = repo_root();
     let cpp = std::fs::read_to_string(root.join("libucc-dbus/UccdClient.cpp")).unwrap();
 
-    for method in [
+    const BOOL_METHODS: [&str; 14] = [
         "SetStateMap",
         "SetBatchStateMap",
         "SetActiveProfile",
@@ -313,11 +328,83 @@ fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
         "SetChargeEndThreshold",
         "SetChargeType",
         "SetNVIDIAPowerOffset",
+    ];
+
+    // 1. Inspect every callVoidMethod(...) call site, normalizing whitespace and optional
+    //    QStringLiteral(...), and forbid any of the 14 bool-returning D-Bus methods.
+    for (idx, _) in cpp.match_indices("callVoidMethod(") {
+        if cpp[..idx].ends_with("::") {
+            continue;
+        }
+        let after_paren = &cpp[idx + "callVoidMethod(".len()..];
+        if let Some(method) = extract_first_string_arg(after_paren) {
+            assert!(
+                !BOOL_METHODS.contains(&method),
+                "UccdClient.cpp discards bool return value of {method} via callVoidMethod"
+            );
+        }
+    }
+
+    // 2. Collect all callMethod<bool, ...>(...) and callBoolAsync[Impl](...) call sites.
+    let mut sync_bool_methods = BTreeSet::new();
+    for (idx, _) in cpp.match_indices("callMethod<") {
+        let after_lt = &cpp[idx + "callMethod<".len()..];
+        let Some(gt_rel) = after_lt.find('>') else {
+            continue;
+        };
+        let first_tparam = after_lt[..gt_rel].split(',').next().unwrap_or("").trim();
+        if first_tparam != "bool" {
+            continue;
+        }
+        let after_gt = after_lt[gt_rel + 1..].trim_start();
+        if let Some(after_paren) = after_gt.strip_prefix('(') {
+            if let Some(method) = extract_first_string_arg(after_paren) {
+                sync_bool_methods.insert(method);
+            }
+        }
+    }
+
+    let mut async_bool_methods = BTreeSet::new();
+    for marker in ["callBoolAsync(", "callBoolAsyncImpl("] {
+        for (idx, _) in cpp.match_indices(marker) {
+            if cpp[..idx].ends_with("::") {
+                continue;
+            }
+            let after_paren = &cpp[idx + marker.len()..];
+            if let Some(method) = extract_first_string_arg(after_paren) {
+                async_bool_methods.insert(method);
+            }
+        }
+    }
+
+    // Sync bool methods in UccdClient.cpp must explicitly use callMethod<bool>(...).
+    for method in [
+        "SetBatchStateMap",
+        "SetActiveProfile",
+        "ApplyProfile",
+        "SaveCustomProfile",
+        "DeleteCustomProfile",
+        "SetWebcam",
     ] {
-        let bad = format!("callVoidMethod( \"{method}\"");
         assert!(
-            !cpp.contains(&bad),
-            "UccdClient.cpp discards bool return value of {method} via callVoidMethod"
+            sync_bool_methods.contains(method),
+            "UccdClient.cpp must invoke {method} via callMethod<bool>(...)"
+        );
+    }
+
+    // Async-only bool methods in UccdClient.cpp must explicitly use callBoolAsync(...).
+    // (SetStateMap, SetDisplayRefreshRate, SetNVIDIAPowerOffset are listed in kPolkitMethods
+    // and remain forbidden from callVoidMethod above, with no direct wrapper in UccdClient.cpp.)
+    for method in [
+        "SetChargingProfile",
+        "SetChargingPriority",
+        "SetChargeStartThreshold",
+        "SetChargeEndThreshold",
+        "SetChargeType",
+    ] {
+        assert!(
+            async_bool_methods.contains(method) || sync_bool_methods.contains(method),
+            "UccdClient.cpp must invoke {method} via callBoolAsync(...) or callMethod<bool>(...)"
         );
     }
 }

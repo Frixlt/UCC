@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -132,6 +133,44 @@ class DbusAndSpdxTests(unittest.TestCase):
         self.assertEqual(stats.methods, 2)
         self.assertEqual(stats.signals, 1)
 
+    def test_strip_rust_comments_handles_raw_strings_and_char_literals(self) -> None:
+        sample = r"""
+            fn helpers<'a>(s: &'a str) -> &'a str {
+                let raw1 = r"// not a comment"; // real line comment
+                let raw2 = r#"// still not /* a comment */ "#; /* real block */
+                let raw3 = br#"/* keep */"#;
+                let raw4 = cr##"keep "# // inside"##;
+                let q = '"'; // #[zbus(name = "CommentedAfterChar")]
+                let bq = b'"'; /* #[zbus(signal)] */
+                let esc = '\''; // #[zbus(name = "CommentedAfterEscapedQuote")]
+                let hex_q = '\x22'; // #[zbus(name = "CommentedAfterHexQuote")]
+                let uni_q = '\u{22}'; // #[zbus(name = "CommentedAfterUniQuote")]
+                s
+            }
+            #[zbus(signal)]
+            async fn active_signal();
+            #[zbus(name = "RealMethod")]
+            async fn real_method(&self) -> String {
+                let _ = r#"// keep raw inside method "#;
+                String::new()
+            }
+        """
+        stripped = badge_stats._strip_rust_comments(sample)
+        self.assertIn('r"// not a comment"', stripped)
+        self.assertIn('r#"// still not /* a comment */ "#', stripped)
+        self.assertIn('br#"/* keep */"#', stripped)
+        self.assertIn('cr##"keep "# // inside"##', stripped)
+        self.assertNotIn("real line comment", stripped)
+        self.assertNotIn("real block", stripped)
+        self.assertNotIn("CommentedAfterChar", stripped)
+        self.assertNotIn("CommentedAfterEscapedQuote", stripped)
+        self.assertNotIn("CommentedAfterHexQuote", stripped)
+        self.assertNotIn("CommentedAfterUniQuote", stripped)
+
+        stats = badge_stats.parse_dbus_interface(sample)
+        self.assertEqual(stats.methods, 1)
+        self.assertEqual(stats.signals, 1)
+
     def test_live_repo_dbus_and_spdx(self) -> None:
         if (REPO_ROOT / ".git").exists():
             rc, _raw, data = _cached_live_scan_repo()
@@ -229,6 +268,109 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             run_number=51,
         )
         self.assertFalse(fresh)
+
+    def test_freshness_normalizes_sha_case_and_short_commits(self) -> None:
+        existing = {
+            "commit_sha": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            "commit_timestamp": 1700000200,
+            "run_number": 50,
+        }
+        stale_mixed_case, _ = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000200,
+            commit_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            run_number=49,
+        )
+        self.assertTrue(stale_mixed_case)
+
+        not_descendant_same_sha, _ = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000200,
+            commit_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            run_number=50,
+            existing_is_descendant=True,
+        )
+        self.assertFalse(not_descendant_same_sha)
+
+        if (REPO_ROOT / ".git").exists():
+            head_sha = subprocess.check_output(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+                text=True,
+            ).strip()
+            parent_sha = subprocess.check_output(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD~1"],
+                text=True,
+            ).strip()
+            with tempfile.TemporaryDirectory() as tmp:
+                meta_path = Path(tmp) / "meta.json"
+                meta_path.write_text(
+                    json.dumps(
+                        {
+                            "commit_sha": head_sha[:10].upper(),
+                            "commit_timestamp": 1700000500,
+                            "run_number": 20,
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                # Same commit (short uppercase vs full lowercase), older run -> stale
+                self.assertEqual(
+                    badge_stats.main(
+                        [
+                            "check-freshness",
+                            "--existing-meta",
+                            str(meta_path),
+                            "--repo-root",
+                            str(REPO_ROOT),
+                            "--commit-sha",
+                            head_sha.lower(),
+                            "--commit-timestamp",
+                            "1700000500",
+                            "--run-number",
+                            "19",
+                        ]
+                    ),
+                    badge_stats.EXIT_STALE,
+                )
+                # Same commit (short uppercase vs full lowercase), newer run -> fresh
+                self.assertEqual(
+                    badge_stats.main(
+                        [
+                            "check-freshness",
+                            "--existing-meta",
+                            str(meta_path),
+                            "--repo-root",
+                            str(REPO_ROOT),
+                            "--commit-sha",
+                            head_sha.lower(),
+                            "--commit-timestamp",
+                            "1700000500",
+                            "--run-number",
+                            "21",
+                        ]
+                    ),
+                    0,
+                )
+                # Ancestor commit (parent) against HEAD -> stale even with newer timestamp
+                self.assertEqual(
+                    badge_stats.main(
+                        [
+                            "check-freshness",
+                            "--existing-meta",
+                            str(meta_path),
+                            "--repo-root",
+                            str(REPO_ROOT),
+                            "--commit-sha",
+                            parent_sha[:10].upper(),
+                            "--commit-timestamp",
+                            "1700000900",
+                            "--run-number",
+                            "99",
+                        ]
+                    ),
+                    badge_stats.EXIT_STALE,
+                )
 
     def test_cli_end_to_end_generate_and_freshness(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

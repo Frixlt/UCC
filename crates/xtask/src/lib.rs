@@ -157,25 +157,28 @@ pub fn sha256_reader<R: io::Read>(mut reader: R) -> io::Result<(u64, String)> {
     Ok((total, hasher.finalize_hex()))
 }
 
-/// Verifies that `<workspace_root>/Cargo.toml` declares a workspace `rust-version >= 1.89`,
-/// discovers every member listed in `[workspace] members = [...]`, and confirms each member's
-/// `Cargo.toml` inherits `rust-version.workspace = true`.
-///
-/// Returns `((major, minor), discovered_members)` on success.
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_quotes = false;
+/// Strips an inline `# ...` TOML comment while respecting double- and single-quoted strings.
+pub fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
     let mut escaped = false;
     for (idx, ch) in line.char_indices() {
-        if in_quotes {
+        if in_double {
             if escaped {
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
             } else if ch == '"' {
-                in_quotes = false;
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
             }
         } else if ch == '"' {
-            in_quotes = true;
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
         } else if ch == '#' {
             return &line[..idx];
         }
@@ -183,6 +186,11 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+/// Verifies that `<workspace_root>/Cargo.toml` declares a workspace `rust-version >= 1.89`,
+/// discovers every member listed in `[workspace] members = [...]`, and confirms each member's
+/// `Cargo.toml` inherits `rust-version.workspace = true`.
+///
+/// Returns `((major, minor), discovered_members)` on success.
 pub fn verify_workspace_msrv_and_members(
     workspace_root: &std::path::Path,
     label: &str,
@@ -273,16 +281,32 @@ pub fn verify_workspace_msrv_and_members(
             "{label} closing bracket for workspace members missing"
         ));
     }
-    let members: Vec<String> = members_buf
-        .split(',')
-        .filter_map(|item| {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                return None;
+    let mut members = Vec::new();
+    for item in members_buf.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed =
+            if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                (!inner.is_empty() && !inner.contains('"')).then(|| inner.to_string())
+            } else if let Some(inner) = trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+            {
+                (!inner.is_empty() && !inner.contains('\'')).then(|| inner.to_string())
+            } else {
+                None
+            };
+        match parsed {
+            Some(member) => members.push(member),
+            None => {
+                return Err(format!(
+                    "{label} unrecognized workspace member entry in members = [...]: {trimmed}"
+                ));
             }
-            Some(trimmed.strip_prefix('"')?.strip_suffix('"')?.to_string())
-        })
-        .collect();
+        }
+    }
     if members.is_empty() {
         return Err(format!(
             "{label} workspace members = [...] must list workspace crates"
@@ -346,5 +370,52 @@ mod tests {
         let (msrv, members) = verify_workspace_msrv_and_members(root, "test").unwrap();
         assert_eq!(msrv, (1, 91));
         assert_eq!(members, vec!["crates/a", "crates/b"]);
+    }
+
+    #[test]
+    fn verify_workspace_msrv_accepts_single_quotes_and_rejects_malformed_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("crates/a")).unwrap();
+        std::fs::create_dir_all(root.join("crates/b")).unwrap();
+        std::fs::write(
+            root.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nrust-version.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/b/Cargo.toml"),
+            "[package]\nname = \"b\"\nrust-version.workspace = true\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "members = [\"crates/a\", 'crates/b',]\n",
+                "[workspace.package]\n",
+                "rust-version = \"1.91\"\n",
+            ),
+        )
+        .unwrap();
+        let (_, members) = verify_workspace_msrv_and_members(root, "single-quote").unwrap();
+        assert_eq!(members, vec!["crates/a", "crates/b"]);
+
+        std::fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "[workspace]\n",
+                "members = [\"crates/a\", crates/b]\n",
+                "[workspace.package]\n",
+                "rust-version = \"1.91\"\n",
+            ),
+        )
+        .unwrap();
+        let err = verify_workspace_msrv_and_members(root, "malformed").unwrap_err();
+        assert!(
+            err.contains("unrecognized workspace member entry") && err.contains("crates/b"),
+            "unexpected error: {err}"
+        );
     }
 }

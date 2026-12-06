@@ -32,7 +32,7 @@ jobs:
         run: |
           if git cat-file -e HEAD^1:scripts/check_pkgbuild_sha_only.py 2>/dev/null; then
             git show HEAD^1:scripts/check_pkgbuild_sha_only.py | python3 - \
-              --event-name "${{ github.event_name }}" \
+              --event-name "$GITHUB_EVENT_NAME" \
               --github-output "$GITHUB_OUTPUT"
           else
             echo "pkgbuild_sha_only=false" >> "$GITHUB_OUTPUT"

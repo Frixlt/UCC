@@ -170,32 +170,34 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
     let dist_only = &workflow[dist_pos..publish_pos];
     let dist_block = &workflow[dist_pos..];
 
-    let checks_tag = |block: &str| {
-        block.contains("GITHUB_REF_NAME")
-            || block.contains("github.ref_name")
-            || block.contains("--tag")
-            || block.contains("EXPECTED_VERSION")
-    };
-    let reads_manifest_version = |block: &str| {
-        block.contains("Cargo.toml")
-            && (block.contains("workspace\\.package")
-                || block.contains("[workspace.package]")
-                || block.contains("ACTUAL_VERSION"))
-    };
-    let fails_on_mismatch = |block: &str| {
-        (block.contains("!=") || block.contains("does not match")) && block.contains("exit 1")
-    };
+    let tag_step_header = "\n      - name: Verify release tag matches manifest version\n";
+    let tag_step_start = verify_block.find(tag_step_header).expect(
+        "R17: release.yml verify job must define step 'Verify release tag matches manifest version'",
+    );
+    let after_header = &verify_block[tag_step_start + tag_step_header.len()..];
+    let tag_step_end = after_header
+        .find("\n      - ")
+        .unwrap_or(after_header.len());
+    let tag_step = &after_header[..tag_step_end];
+
     assert!(
-        checks_tag(verify_block),
-        "R17: release.yml verify job must read the git tag (GITHUB_REF_NAME)"
+        tag_step.contains("if: github.ref_type == 'tag'"),
+        "R17: 'Verify release tag matches manifest version' step must guard on if: github.ref_type == 'tag'"
     );
     assert!(
-        reads_manifest_version(verify_block),
-        "R17: release.yml verify job must read the manifest version from Cargo.toml"
+        tag_step.contains("GITHUB_REF_NAME"),
+        "R17: 'Verify release tag matches manifest version' step must read GITHUB_REF_NAME"
     );
     assert!(
-        fails_on_mismatch(verify_block),
-        "R17: release.yml verify job must compare the tag against the manifest version and fail on mismatch"
+        tag_step.contains("Cargo.toml")
+            && (tag_step.contains("workspace\\.package")
+                || tag_step.contains("[workspace.package]")),
+        "R17: 'Verify release tag matches manifest version' step must read [workspace.package] from Cargo.toml"
+    );
+    assert!(
+        (tag_step.contains("!=") || tag_step.contains("does not match"))
+            && tag_step.contains("exit 1"),
+        "R17: 'Verify release tag matches manifest version' step must compare tag vs manifest version and exit 1 on mismatch"
     );
     assert!(
         dist_only.contains("needs: [verify]") || dist_only.contains("needs: verify"),

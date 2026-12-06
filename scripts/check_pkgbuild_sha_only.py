@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import re
 import subprocess
@@ -153,10 +154,12 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
 
 
 def _run_git(repo_root: pathlib.Path, args: list[str]) -> str:
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
     proc = subprocess.run(
         ["git", "-c", "core.quotePath=true", "-C", str(repo_root), *args],
         check=True,
         capture_output=True,
+        env=env,
     )
     return proc.stdout.decode("utf-8", errors="strict")
 
@@ -184,6 +187,7 @@ def detect_pkgbuild_sha_only(
             "--no-textconv",
             "--no-color",
             "--no-renames",
+            "--no-relative",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--ignore-submodules=none",
