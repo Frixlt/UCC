@@ -5,7 +5,9 @@
 //! (`~/.config/ucc/settings`, with `~/.config/ucc/settings.json` alternate) configuration paths.
 
 use crate::error::ConfigError;
-use crate::persistence::{append_suffix, is_read_only_preview, write_atomic, write_atomic_restore};
+use crate::persistence::{
+    append_suffix, is_read_only_preview, write_atomic_restore, write_atomic_with_gate,
+};
 use crate::settings::{create_default_settings, UccSettings};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -576,8 +578,38 @@ impl ConfigManager {
         Ok(target_path)
     }
 
+    /// Saves settings using `write_atomic_with_gate`, aborting cleanly without replacing the
+    /// target file if `commit_gate()` returns `false`.
+    pub fn save_with_gate(
+        &self,
+        settings: &UccSettings,
+        commit_gate: impl FnOnce() -> bool,
+    ) -> Result<Option<PathBuf>, ConfigError> {
+        if is_read_only_preview() {
+            return Err(ConfigError::ReadOnlyPreview);
+        }
+
+        let target_path = self.resolve_write_path();
+        if self.save_to_with_gate(&target_path, settings, commit_gate)? {
+            Ok(Some(target_path))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Saves settings directly to an explicit target path using atomic persistence.
     pub fn save_to(&self, path: &Path, settings: &UccSettings) -> Result<(), ConfigError> {
+        let _ = self.save_to_with_gate(path, settings, || true)?;
+        Ok(())
+    }
+
+    /// Saves settings directly to an explicit target path using `write_atomic_with_gate`.
+    pub fn save_to_with_gate(
+        &self,
+        path: &Path,
+        settings: &UccSettings,
+        commit_gate: impl FnOnce() -> bool,
+    ) -> Result<bool, ConfigError> {
         if is_read_only_preview() {
             return Err(ConfigError::ReadOnlyPreview);
         }
@@ -585,7 +617,7 @@ impl ConfigManager {
         Self::validate_settings(settings)?;
 
         let json = settings.to_json_pretty()?;
-        write_atomic(path, json.as_bytes())
+        write_atomic_with_gate(path, json.as_bytes(), commit_gate)
     }
 }
 

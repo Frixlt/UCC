@@ -2907,3 +2907,229 @@ fn issue_67_legacy_set_active_profile_syncs_facade_without_duplicate_reapply() {
         "one SetActiveProfile call must emit exactly one ProfileChanged signal even after lease/power reconcile"
     );
 }
+
+#[test]
+fn issue_57_terminal_journal_failure_preserves_committed_profile_and_disk_mapping_across_restart() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use ucc_hardware::Sysfs;
+    use uccd::backend::DbusSignalEvent;
+
+    struct HookedSysfs {
+        inner: Arc<MockSysfs>,
+        journal: Mutex<Option<Arc<ucc_daemon_core::TxJournal>>>,
+        arm_enospc_on_brightness_write: AtomicBool,
+    }
+
+    impl Sysfs for HookedSysfs {
+        fn read(&self, path: &Path) -> Result<String, std::io::Error> {
+            self.inner.read(path)
+        }
+
+        fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
+            self.inner.write(path, content)?;
+            if path.file_name().and_then(|n| n.to_str()) == Some("brightness")
+                && self
+                    .arm_enospc_on_brightness_write
+                    .swap(false, Ordering::AcqRel)
+            {
+                if let Some(ref journal) = *self.journal.lock().unwrap_or_else(|e| e.into_inner()) {
+                    journal.set_inject_enospc(true);
+                }
+            }
+            Ok(())
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+
+        fn read_dir(&self, path: &Path) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+            self.inner.read_dir(path)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock_sysfs = Arc::new(MockSysfs::new());
+    let ac_dir = tmp.path().join("sys/class/power_supply/AC0");
+    mock_sysfs.set_file(ac_dir.join("type"), "Mains\n");
+    mock_sysfs.set_file(ac_dir.join("online"), "1\n");
+    let bl_dir = tmp.path().join("sys/class/backlight/intel_backlight");
+    mock_sysfs.set_file(bl_dir.join("brightness"), "50");
+    mock_sysfs.set_file(bl_dir.join("max_brightness"), "100");
+    mock_sysfs.set_file(bl_dir.join("type"), "raw");
+
+    let hooked = Arc::new(HookedSysfs {
+        inner: Arc::clone(&mock_sysfs),
+        journal: Mutex::new(None),
+        arm_enospc_on_brightness_write: AtomicBool::new(false),
+    });
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+
+    let build_backend = |hooked_sysfs: Arc<HookedSysfs>, plat: Arc<MockPlatformBackend>| {
+        let backend = Arc::new(
+            LiveUccdBackend::new(UccdDependencies {
+                device_name: "issue-57-restart-semantics".into(),
+                platform: plat,
+                sysfs: hooked_sysfs.clone(),
+                lighting_transport: Arc::new(MockLightingTransport::new()),
+                config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+                sys_root: tmp.path().to_path_buf(),
+                telemetry_config: TelemetryConfig {
+                    sys_root: tmp.path().to_path_buf(),
+                    ..Default::default()
+                },
+                power_devices: PowerDeviceController::new(
+                    tmp.path().join("sys"),
+                    tmp.path().join("proc"),
+                    default_process_runner(),
+                    tmp.path().join("bin"),
+                ),
+                lid_policy: Default::default(),
+            })
+            .with_clock(Arc::new(MockClock::new())),
+        );
+        *hooked_sysfs
+            .journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(backend.tx_journal()));
+        backend
+    };
+
+    let backend = build_backend(Arc::clone(&hooked), Arc::clone(&platform));
+    backend.facade().mark_running(false);
+    assert!(backend.set_active_profile(ucc_config::PROFILE_ID_QUIET));
+
+    let mut office_60 = ucc_config::default_office_profile();
+    office_60.id = "issue57-office-60".to_string();
+    office_60.name = "Issue 57 Office 60".to_string();
+    office_60.display.use_brightness = true;
+    office_60.display.brightness = 60;
+    assert!(backend.save_custom_profile(&serde_json::to_string(&office_60).unwrap()));
+
+    let mut sig_rx = backend.subscribe_signals();
+    while sig_rx.try_recv().is_ok() {}
+
+    hooked
+        .arm_enospc_on_brightness_write
+        .store(true, Ordering::Release);
+    assert!(
+        !backend.set_active_profile("issue57-office-60"),
+        "SetActiveProfile must return false on terminal journal failure"
+    );
+
+    // Observed hardware write occurred, while compatibility, disk mapping, and M16 state
+    // remain on Quiet [Built-in].
+    assert_eq!(
+        mock_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+        "60"
+    );
+
+    let active_json: serde_json::Value =
+        serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    assert_eq!(active_json["id"], ucc_config::PROFILE_ID_QUIET);
+
+    let disk_settings = ConfigManager::load_from_path(&tmp.path().join("settings.json")).unwrap();
+    assert_eq!(
+        disk_settings.state_map.get("power_ac").map(String::as_str),
+        Some(ucc_config::PROFILE_ID_QUIET)
+    );
+
+    let snap = backend.facade().state_store().load();
+    assert_eq!(snap.desired.active_profile_id, ucc_config::PROFILE_ID_QUIET);
+    assert_eq!(snap.desired.base_profile_id, ucc_config::PROFILE_ID_QUIET);
+    assert_eq!(
+        snap.applied.committed_profile_id.as_deref(),
+        Some(ucc_config::PROFILE_ID_QUIET)
+    );
+    assert!(snap.applied.durability_unknown);
+    assert_eq!(
+        snap.transition_status,
+        ucc_daemon_core::TransitionStatus::Unknown
+    );
+
+    let diag: serde_json::Value =
+        serde_json::from_str(&backend.facade().get_diagnostics_json()).unwrap();
+    assert_eq!(diag["durability_unknown"], true);
+
+    let mut profile_changed_count = 0usize;
+    while let Ok(ev) = sig_rx.try_recv() {
+        if matches!(ev, DbusSignalEvent::ProfileChanged { .. }) {
+            profile_changed_count += 1;
+        }
+    }
+    assert_eq!(profile_changed_count, 0);
+
+    let replay = backend.tx_journal().replay_and_recover().unwrap();
+    assert_eq!(replay.unresolved_tx_ids.len(), 1);
+    drop(backend);
+
+    // Simulated daemon restart with persisted settings.json + unresolved TxJournal.
+    let restarted = build_backend(Arc::clone(&hooked), Arc::clone(&platform));
+    restarted.activate_hardware();
+
+    assert!(restarted.facade().is_profile_journal_blocked());
+    let restarted_snap = restarted.facade().state_store().load();
+    assert!(restarted_snap.applied.mode_reapply_pending);
+    assert_eq!(
+        restarted_snap.transition_status,
+        ucc_daemon_core::TransitionStatus::Unknown
+    );
+
+    let restarted_active: serde_json::Value =
+        serde_json::from_str(&restarted.get_active_profile_json()).unwrap();
+    assert_eq!(
+        restarted_active["id"], "unapplied",
+        "restarted daemon must surface unapplied hardware baseline rather than failed Office target"
+    );
+    assert_eq!(
+        mock_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+        "60"
+    );
+
+    let restarted_diag: serde_json::Value =
+        serde_json::from_str(&restarted.facade().get_diagnostics_json()).unwrap();
+    assert_eq!(restarted_diag["transition_status"], "unknown");
+
+    let restarted_disk = ConfigManager::load_from_path(&tmp.path().join("settings.json")).unwrap();
+    assert_eq!(
+        restarted_disk.state_map.get("power_ac").map(String::as_str),
+        Some(ucc_config::PROFILE_ID_QUIET)
+    );
+    assert!(!restarted.set_active_profile(ucc_config::PROFILE_ID_HIGH_PERFORMANCE));
+
+    let typed_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.profile.set_active"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: ucc_config::PROFILE_ID_HIGH_PERFORMANCE.to_string(),
+        }),
+        lease: None,
+    })
+    .unwrap();
+    let typed_resp: ExecuteActionResponseDto =
+        serde_json::from_str(&restarted.execute_action_json(
+            &typed_req,
+            ":1.57",
+            Some(1000),
+            PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+    assert!(
+        !matches!(typed_resp.outcome, ActionOutcome::Applied { .. }),
+        "restarted daemon with unresolved TxJournal must fail closed on typed SetActiveProfile, got {typed_resp:?}"
+    );
+    let restarted_disk_after =
+        ConfigManager::load_from_path(&tmp.path().join("settings.json")).unwrap();
+    assert_eq!(
+        restarted_disk_after
+            .state_map
+            .get("power_ac")
+            .map(String::as_str),
+        Some(ucc_config::PROFILE_ID_QUIET)
+    );
+}

@@ -630,6 +630,19 @@ pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>
 /// 7. Atomically replaces `target_path` using `renameat`.
 /// 8. Syncs the parent directory once and logs any sync failure via `tracing::warn!`.
 pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(), ConfigError> {
+    write_atomic_with_gate(target_path, content, || true).map(|_| ())
+}
+
+/// Atomically writes content to `target_path`, invoking `commit_gate` after the temporary
+/// file is staged and synced and before backups are rotated or `target_path` is replaced.
+///
+/// If `commit_gate()` returns `false`, the staged temporary file is unlinked without modifying
+/// `target_path` or its backups, and `Ok(false)` is returned.
+pub fn write_atomic_with_gate(
+    target_path: impl AsRef<Path>,
+    content: &[u8],
+    commit_gate: impl FnOnce() -> bool,
+) -> Result<bool, ConfigError> {
     // 1. Guard against writes during read-only preview mode
     if is_read_only_preview() {
         return Err(ConfigError::ReadOnlyPreview);
@@ -775,6 +788,10 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
         let mut target_temp_guard =
             unix_io::write_temp_in_dir(dir_fd, temp_name, content, target_mode, parent)?;
 
+        if !commit_gate() {
+            return Ok(false);
+        }
+
         // 5. Rotate backup of existing target file (both canonical .bak and legacy .backup)
         if existing_mode.is_some() {
             let existing_bytes = match unix_io::read_bounded_in_dir(dir_fd, file_name, target_path)
@@ -903,7 +920,7 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
 
         // 7. Ensure directory durability once and log any error
         unix_io::sync_dir_logged(&dir_handle, parent);
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(not(unix))]
@@ -959,6 +976,10 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
             temp_file.sync_all()?;
             guard
         };
+
+        if !commit_gate() {
+            return Ok(false);
+        }
 
         let rotate_backup = |src_content: &[u8], dest_path: &Path| -> Result<(), std::io::Error> {
             let bak_parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
@@ -1062,7 +1083,7 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
             }
         })?;
         temp_guard.disarm();
-        Ok(())
+        Ok(true)
     }
 }
 

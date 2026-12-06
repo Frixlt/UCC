@@ -320,6 +320,7 @@ impl LiveUccdBackend {
             expected_stored_profile,
             delete_profile_id,
             &temp_profile_op,
+            journal_tx_guard.as_mut(),
             &mut rollback_failed,
         );
         let final_outcome = if let Some(ref mut guard) = journal_tx_guard {
@@ -393,6 +394,7 @@ impl LiveUccdBackend {
         expected_stored_profile: Option<&UccProfile>,
         delete_profile_id: Option<&str>,
         temp_profile_op: &TempProfileOp,
+        mut journal_tx_guard: Option<&mut DurableProfileJournalGuard<'_>>,
         rollback_failed: &mut bool,
     ) -> ApplyOutcome {
         let profile = committed_profile;
@@ -1857,19 +1859,22 @@ impl LiveUccdBackend {
                 return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
             }
 
-            if persist_state_updates.is_some()
+            let mut pending_settings_save: Option<ucc_config::UccSettings> = None;
+            let cfg_mgr_guard = if persist_state_updates.is_some()
                 || persist_profile_update.is_some()
                 || expected_stored_profile.is_some()
                 || delete_profile_id.is_some()
             {
+                let mgr = self.lock_mutex(&self.config_manager);
                 let mut stale_err = false;
-                let txn_res = if persist_state_updates.is_some()
+                let mut candidate = self.read_rw(&self.settings).clone();
+                let valid = if persist_state_updates.is_some()
                     || persist_profile_update.is_some()
                     || delete_profile_id.is_some()
                 {
-                    self.update_settings(|s| {
+                    (|| {
                         if let Some(expected) = expected_stored_profile {
-                            match s.profiles.get(&expected.id) {
+                            match candidate.profiles.get(&expected.id) {
                                 None => return None,
                                 Some(stored) if stored != expected => {
                                     stale_err = true;
@@ -1880,11 +1885,13 @@ impl LiveUccdBackend {
                         }
                         if let Some((updated_prof, require_existing)) = persist_profile_update {
                             if super::profile_readback::is_builtin_profile_id(&updated_prof.id)
-                                || (require_existing && !s.profiles.contains_key(&updated_prof.id))
+                                || (require_existing
+                                    && !candidate.profiles.contains_key(&updated_prof.id))
                             {
                                 return None;
                             }
-                            s.profiles
+                            candidate
+                                .profiles
                                 .insert(updated_prof.id.clone(), updated_prof.clone());
                         }
                         if let Some(del_id) = delete_profile_id {
@@ -1893,9 +1900,9 @@ impl LiveUccdBackend {
                             {
                                 return None;
                             }
-                            s.profiles.remove(del_id)?;
+                            candidate.profiles.remove(del_id)?;
                             let fallback_id = default_office_profile().id;
-                            for target in s.state_map.values_mut() {
+                            for target in candidate.state_map.values_mut() {
                                 if target == del_id {
                                     *target = fallback_id.clone();
                                 }
@@ -1903,36 +1910,37 @@ impl LiveUccdBackend {
                         }
                         if let Some(updates) = persist_state_updates {
                             if updates.iter().any(|(_, prof_id)| {
-                                !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
+                                !prof_id.is_empty() && !candidate.profiles.contains_key(prof_id)
                             }) {
                                 return None;
                             }
                             for (state_key, prof_id) in updates {
                                 if prof_id.is_empty() {
-                                    s.state_map.remove(state_key);
+                                    candidate.state_map.remove(state_key);
                                 } else {
-                                    s.state_map.insert(state_key.clone(), prof_id.clone());
+                                    candidate
+                                        .state_map
+                                        .insert(state_key.clone(), prof_id.clone());
                                 }
                             }
                         }
                         Some(())
-                    })
+                    })()
+                    .is_some()
                 } else if let Some(expected) = expected_stored_profile {
-                    let _mgr = self.lock_mutex(&self.config_manager);
-                    let s = self.read_rw(&self.settings);
-                    match s.profiles.get(&expected.id) {
-                        None => None,
+                    match candidate.profiles.get(&expected.id) {
+                        None => false,
                         Some(stored) if stored != expected => {
                             stale_err = true;
-                            None
+                            false
                         }
-                        Some(_) => Some(()),
+                        Some(_) => true,
                     }
                 } else {
-                    Some(())
+                    true
                 };
-
-                if txn_res.is_none() {
+                if !valid {
+                    drop(mgr);
                     if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
                         *rollback_failed = true;
                     }
@@ -1942,7 +1950,74 @@ impl LiveUccdBackend {
                         ApplyOutcome::Failed
                     };
                 }
+                if (persist_state_updates.is_some()
+                    || persist_profile_update.is_some()
+                    || delete_profile_id.is_some())
+                    && candidate != *self.read_rw(&self.settings)
+                {
+                    pending_settings_save = Some(candidate);
+                }
+                Some(mgr)
+            } else {
+                None
+            };
+
+            // C05 (#57): Require durable terminal journal persistence (`ConfirmedApplied`) strictly
+            // BEFORE replacing `settings.json` on disk or mutating compatibility `active_profile` /
+            // `temp_profile_name`. Wait-free on `settings.json` failure before the gate (staging
+            // `save_with_gate` error triggers rollback + `Compensated`), while terminal journal
+            // failure aborts cleanly without rewriting persistent state.
+            if let (Some(candidate), Some(mgr)) = (pending_settings_save, cfg_mgr_guard.as_ref()) {
+                let mut gate_committed = false;
+                let save_res = mgr.save_with_gate(&candidate, || {
+                    let ok = match journal_tx_guard.as_deref_mut() {
+                        Some(jg) => jg.finish(ucc_contracts::WriteState::ConfirmedApplied),
+                        None => true,
+                    };
+                    if ok {
+                        gate_committed = true;
+                    }
+                    ok
+                });
+                match save_res {
+                    Ok(Some(_)) => {
+                        self.has_persisted_config.store(true, Ordering::Release);
+                        *self.write_rw(&self.settings) = candidate;
+                    }
+                    Ok(None) => {
+                        drop(cfg_mgr_guard);
+                        return ApplyOutcome::OutcomeUnknown;
+                    }
+                    Err(err) if !gate_committed => {
+                        warn!(
+                            profile_id = %committed_profile.id,
+                            error = %err,
+                            "Phase 3 settings persistence failed before journal commit; rolling back"
+                        );
+                        drop(cfg_mgr_guard);
+                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                            *rollback_failed = true;
+                        }
+                        return ApplyOutcome::Failed;
+                    }
+                    Err(err) => {
+                        warn!(
+                            profile_id = %committed_profile.id,
+                            error = %err,
+                            "Phase 3 settings rename failed after durable journal commit; latching durability_unknown"
+                        );
+                        self.facade.mark_journal_durability_unknown();
+                        drop(cfg_mgr_guard);
+                        return ApplyOutcome::OutcomeUnknown;
+                    }
+                }
+            } else if let Some(jg) = journal_tx_guard {
+                if !jg.finish(ucc_contracts::WriteState::ConfirmedApplied) {
+                    drop(cfg_mgr_guard);
+                    return ApplyOutcome::OutcomeUnknown;
+                }
             }
+            drop(cfg_mgr_guard);
 
             *self.write_rw(&self.active_profile) = committed_profile.clone();
             let device_ok = self.apply_fan_and_device_state_locked(committed_profile, false);
