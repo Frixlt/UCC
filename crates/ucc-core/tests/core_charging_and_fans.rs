@@ -217,7 +217,7 @@ fn fan_profile_water_cooler_fan_speed_fallback_and_empty_tables() {
 #[test]
 fn fan_control_logic_empty_curve_critical_temp_and_profile_hot_swap() {
     // 1. Empty curve at 95C (above OVERHEAT_TEMPERATURE_C): checked API returns None,
-    //    unchecked returns 0, while the temperature filter still tracks 95C.
+    //    unchecked enforces 100%, while the temperature filter still tracks 95C.
     let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), FanLogicType::Cpu);
     assert_eq!(logic.report_temperature_checked(95), None);
     assert_eq!(logic.filtered_temperature(), 95);

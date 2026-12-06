@@ -687,7 +687,7 @@ impl WindowsWmiEcBackend {
         let _ec_guard = self.lock_ec();
         let raw_end = self.transport.read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)?;
         let end = Self::decode_charge_end(raw_end);
-        if !(MIN_CHARGE_THRESHOLD_PERCENT..=MAX_CHARGE_THRESHOLD_PERCENT).contains(&end) {
+        if !((MIN_CHARGE_THRESHOLD_PERCENT + 1)..=MAX_CHARGE_THRESHOLD_PERCENT).contains(&end) {
             return Err(PlatformError::InvalidArgument(
                 "EC reported invalid charge end threshold",
             ));

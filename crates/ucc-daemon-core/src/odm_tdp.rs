@@ -120,8 +120,14 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
     }
 
     fn verify_readback(&self, expected: &ResourceValue) -> Result<(), StepError> {
-        let observed_tdp = self.port.read_tdp().map_err(StepError::ApplyError)?;
-        let observed_odm = self.port.read_odm_mode().map_err(StepError::ApplyError)?;
+        let observed_tdp = self
+            .port
+            .read_tdp()
+            .map_err(|e| StepError::Timeout(format!("post-mutation tdp readback failed: {e}")))?;
+        let observed_odm = self
+            .port
+            .read_odm_mode()
+            .map_err(|e| StepError::Timeout(format!("post-mutation odm readback failed: {e}")))?;
         let (_, expected_tdp_chunks) = Self::decode_state_raw(expected)
             .ok_or_else(|| StepError::ApplyError("corrupt expected odm_tdp state".to_string()))?;
         if !Self::tdp_matches_chunks(&observed_tdp, expected_tdp_chunks) {

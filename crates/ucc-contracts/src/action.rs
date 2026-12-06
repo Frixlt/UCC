@@ -532,6 +532,16 @@ impl ActionPayload {
                 if let LeaseResource::Custom(name) = resource {
                     validate_identifier(name, "custom lease resource name")?;
                 }
+                if matches!(
+                    resource,
+                    LeaseResource::TempProfile | LeaseResource::TempFanCurves
+                ) && !payload.is_object()
+                {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("AcquireLease({resource:?}) payload must be a JSON object"),
+                    ));
+                }
                 if *resource == LeaseResource::TempProfile {
                     if let Some(pid_val) = payload.as_object().and_then(|m| m.get("profile_id")) {
                         let Some(s) = pid_val.as_str() else {
@@ -551,13 +561,7 @@ impl ActionPayload {
                 ttl_ms,
                 ..
             } => {
-                validate_identifier(app_id, "app_id")?;
-                if app_id.len() > 128 {
-                    return Err(ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        "RegisterPowerRequest app_id exceeds 128 bytes",
-                    ));
-                }
+                validate_identifier_with_max_len(app_id, "app_id", 128)?;
                 if !matches!(mode.as_str(), "" | "ac" | "type_c" | "bat") {
                     return Err(ActionError::non_retryable(
                         ActionErrorCode::ValidationError,
@@ -597,13 +601,7 @@ impl ActionPayload {
                 validate_identifier(profile, "charge profile")?;
             }
             CoreCommand::UnregisterPowerRequest { app_id } => {
-                validate_identifier(app_id, "app_id")?;
-                if app_id.len() > 128 {
-                    return Err(ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        "UnregisterPowerRequest app_id exceeds 128 bytes",
-                    ));
-                }
+                validate_identifier_with_max_len(app_id, "app_id", 128)?;
             }
             CoreCommand::SetStateMap {
                 state_key,
@@ -691,10 +689,18 @@ impl ActionPayload {
 }
 
 fn validate_identifier(s: &str, field_name: &str) -> Result<(), ActionError> {
-    if s.is_empty() || s.len() > MAX_IDENTIFIER_LEN {
+    validate_identifier_with_max_len(s, field_name, MAX_IDENTIFIER_LEN)
+}
+
+fn validate_identifier_with_max_len(
+    s: &str,
+    field_name: &str,
+    max_len: usize,
+) -> Result<(), ActionError> {
+    if s.is_empty() || s.len() > max_len {
         return Err(ActionError::non_retryable(
             ActionErrorCode::ValidationError,
-            format!("{field_name} must be 1..={MAX_IDENTIFIER_LEN} bytes"),
+            format!("{field_name} must be 1..={max_len} bytes"),
         ));
     }
     if s.chars().any(char::is_control) {
@@ -706,14 +712,18 @@ fn validate_identifier(s: &str, field_name: &str) -> Result<(), ActionError> {
     Ok(())
 }
 
-fn validate_nested_json_str(raw: &str, field: &str) -> Result<(), ActionError> {
+fn precheck_nested_json_str(raw: &str, field: &str) -> Result<(), ActionError> {
     if raw.len() > MAX_ACTION_REQUEST_BYTES {
         return Err(ActionError::non_retryable(
             ActionErrorCode::ValidationError,
             format!("{field} exceeds maximum {MAX_ACTION_REQUEST_BYTES} bytes"),
         ));
     }
-    check_json_depth(raw, MAX_ACTION_JSON_DEPTH)?;
+    check_json_depth(raw, MAX_ACTION_JSON_DEPTH)
+}
+
+fn validate_nested_json_str(raw: &str, field: &str) -> Result<(), ActionError> {
+    precheck_nested_json_str(raw, field)?;
     serde_json::from_str::<serde::de::IgnoredAny>(raw).map_err(|e| {
         ActionError::non_retryable(
             ActionErrorCode::ValidationError,
@@ -724,13 +734,7 @@ fn validate_nested_json_str(raw: &str, field: &str) -> Result<(), ActionError> {
 }
 
 fn parse_nested_json_str(raw: &str, field: &str) -> Result<Value, ActionError> {
-    if raw.len() > MAX_ACTION_REQUEST_BYTES {
-        return Err(ActionError::non_retryable(
-            ActionErrorCode::ValidationError,
-            format!("{field} exceeds maximum {MAX_ACTION_REQUEST_BYTES} bytes"),
-        ));
-    }
-    check_json_depth(raw, MAX_ACTION_JSON_DEPTH)?;
+    precheck_nested_json_str(raw, field)?;
     serde_json::from_str::<Value>(raw).map_err(|e| {
         ActionError::non_retryable(
             ActionErrorCode::ValidationError,
@@ -832,7 +836,7 @@ pub fn validate_profile_pump_safety(val: &Value) -> Result<(), ActionError> {
 
 /// Recursively validates fan profile JSON (including nested maps & aliases) against V12.
 pub fn validate_fan_profile_pump_safety(val: &Value, depth: usize) -> Result<(), ActionError> {
-    if depth >= MAX_ACTION_JSON_DEPTH {
+    if depth > MAX_ACTION_JSON_DEPTH {
         return Err(ActionError::non_retryable(
             ActionErrorCode::ValidationError,
             format!("fan profile JSON nesting exceeds {MAX_ACTION_JSON_DEPTH}"),

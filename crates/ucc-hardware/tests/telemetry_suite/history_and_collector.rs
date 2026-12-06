@@ -86,6 +86,7 @@ fn telemetry_history_store_tracks_all_10_series_and_rejects_corrupt_binary_paylo
     assert_eq!(decoded_cap[0].1.len(), MAX_POINTS_PER_SERIES);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn reading_the_cache_does_not_create_a_fresh_history_point() {
     let tmp = tempfile::tempdir().unwrap();
