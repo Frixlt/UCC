@@ -252,10 +252,39 @@ mod tests {
             c_obj
         );
 
-        // P0-LeasePriority & redaction
+        // P0-LeasePriority & redaction (including Windows Named Pipe SY/BA principals)
         assert_eq!(LeasePriority::Plugin.weight(), 20);
         assert_eq!(LeasePriority::HardwareKey.weight(), 80);
         assert_eq!(LeasePriority::Safety.weight(), 255);
+        let owner = CallerPrincipal::unix_uid(1000, Some(":1.10".into()));
+        let other = CallerPrincipal::unix_uid(1001, Some(":1.11".into()));
+        let win_admin = CallerPrincipal {
+            quota_key: "BA:sid:S-1-5-32-544".into(),
+            uid: None,
+            pid: Some(42),
+            transport_id: Some("BA:sid:S-1-5-32-544:pid:42:conn:1".into()),
+        };
+        assert!(win_admin.is_privileged_admin());
+        let handle = LeaseHandle {
+            lease_id: 7,
+            resource: LeaseResource::TempProfile,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            priority: LeasePriority::User,
+            principal: owner.quota_key.clone(),
+            session: None,
+            acquired_seq: 1,
+            acquired_at_awake_ns: 0,
+            expires_at_awake_ns: Some(9_999),
+            revoke_on_power_state_change: true,
+            is_active_console: false,
+            payload: serde_json::json!({"profile_id": "custom"}),
+        };
+        assert_eq!(handle.redacted_for(&owner).payload["profile_id"], "custom");
+        assert_eq!(
+            handle.redacted_for(&win_admin).payload["profile_id"],
+            "custom"
+        );
+        assert!(handle.redacted_for(&other).payload.is_null());
     }
 
     #[test]

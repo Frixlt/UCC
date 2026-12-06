@@ -163,6 +163,23 @@ fn env_for(
     }
 }
 
+struct BarrierGuard(Option<Arc<std::sync::Barrier>>);
+impl BarrierGuard {
+    fn new(b: Arc<std::sync::Barrier>) -> Self {
+        Self(Some(b))
+    }
+    fn release(&mut self) {
+        if let Some(b) = self.0.take() {
+            b.wait();
+        }
+    }
+}
+impl Drop for BarrierGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[test]
 fn issue_52_diagnostics_separates_worker_readiness_from_hardware_ownership_and_availability() {
     let port = Arc::new(RecordingPort::new());
@@ -769,6 +786,7 @@ fn round2_p1_arbiter_p2_queue_timeout_does_not_poison_state_store() {
         );
     });
     entered.wait();
+    let mut release_guard = BarrierGuard::new(Arc::clone(&release));
 
     let ptc = PowerThermalController::with_timeout(
         Arc::clone(&arbiter),
@@ -790,7 +808,7 @@ fn round2_p1_arbiter_p2_queue_timeout_does_not_poison_state_store() {
         Some(HardwareHealth::Degraded)
     );
 
-    release.wait();
+    release_guard.release();
     p1_holder.join().expect("p1 join");
 }
 
@@ -884,6 +902,7 @@ fn round3_idempotency_in_flight_deadline_exceeded_under_mock_clock() {
     let exec_t = Arc::clone(&exec);
     let t1 = std::thread::spawn(move || exec_t.execute(env1));
     entered.wait();
+    let mut release_guard = BarrierGuard::new(Arc::clone(&release));
 
     // Even with a frozen MockDeterministicClock, wall wait_timeout must break out with DeadlineExceeded.
     let res2 = exec.execute(env2);
@@ -894,7 +913,7 @@ fn round3_idempotency_in_flight_deadline_exceeded_under_mock_clock() {
         other => panic!("expected DeadlineExceeded, got {other:?}"),
     }
 
-    release.wait();
+    release_guard.release();
     assert!(matches!(
         t1.join().unwrap().outcome,
         ActionOutcome::Applied { .. }
@@ -934,6 +953,7 @@ fn round3_arbiter_eviction_and_shutdown_drop_outside_lock_survives_panicking_dro
         );
     });
     entered.wait();
+    let mut release_guard = BarrierGuard::new(Arc::clone(&release));
 
     // Enqueue a P2 task whose captured guard panics on Drop when coalesced.
     let arb_t1 = Arc::clone(&arbiter);
@@ -987,7 +1007,7 @@ fn round3_arbiter_eviction_and_shutdown_drop_outside_lock_survives_panicking_dro
         HardwareHealth::Healthy
     );
 
-    release.wait();
+    release_guard.release();
     assert_eq!(t2.join().unwrap().unwrap(), 2);
     blocker.join().unwrap();
 
@@ -1010,6 +1030,7 @@ fn round3_arbiter_eviction_and_shutdown_drop_outside_lock_survives_panicking_dro
         );
     });
     entered2.wait();
+    let mut release2_guard = BarrierGuard::new(Arc::clone(&release2));
     let arb_t3 = Arc::clone(&arbiter);
     let t3 = std::thread::spawn(move || {
         let guard = PanicOnDrop;
@@ -1043,7 +1064,7 @@ fn round3_arbiter_eviction_and_shutdown_drop_outside_lock_survives_panicking_dro
         ),
         "expected WorkerStopped, got {t3_res:?}"
     );
-    release2.wait();
+    release2_guard.release();
     blocker2.join().unwrap();
 }
 

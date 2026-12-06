@@ -359,10 +359,12 @@ impl ActionPayload {
                         }
                     }
                     LeaseResource::TempProfile => {
-                        if payload
-                            .as_object()
-                            .is_some_and(|m| m.len() == 1 && m.contains_key("profile_id"))
-                        {
+                        if payload.as_object().is_some_and(|m| {
+                            m.len() == 1
+                                && m.get("profile_id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.is_empty() && s.len() <= MAX_IDENTIFIER_LEN)
+                        }) {
                             PrivilegeLevel::Control
                         } else if profile_value_requires_manage_hardware(payload) {
                             PrivilegeLevel::ManageHardware
@@ -520,6 +522,19 @@ impl ActionPayload {
                             ActionErrorCode::ValidationError,
                             "custom lease resource name must be 1..=256 bytes",
                         ));
+                    }
+                }
+                if *resource == LeaseResource::TempProfile {
+                    if let Some(pid_val) = payload.as_object().and_then(|m| m.get("profile_id")) {
+                        match pid_val.as_str() {
+                            Some(s) if !s.is_empty() && s.len() <= MAX_IDENTIFIER_LEN => {}
+                            _ => {
+                                return Err(ActionError::non_retryable(
+                                    ActionErrorCode::ValidationError,
+                                    "AcquireLease(TempProfile) payload.profile_id must be a 1..=256 byte string",
+                                ));
+                            }
+                        }
                     }
                 }
                 check_value_depth(payload, MAX_ACTION_JSON_DEPTH, 0)?;
@@ -996,8 +1011,7 @@ impl ActionRequest {
         }
     }
 
-    /// Bounded pre-auth JSON parser (`<= MAX_ACTION_REQUEST_BYTES`, `depth <= MAX_ACTION_JSON_DEPTH`).
-    pub fn parse_pre_auth(raw: &str) -> Result<Self, ActionError> {
+    fn parse_raw_pre_auth(raw: &str) -> Result<Self, ActionError> {
         if raw.len() > MAX_ACTION_REQUEST_BYTES {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::ValidationError,
@@ -1008,12 +1022,17 @@ impl ActionRequest {
             ));
         }
         check_json_depth(raw, MAX_ACTION_JSON_DEPTH)?;
-        let req: Self = serde_json::from_str(raw).map_err(|e| {
+        serde_json::from_str(raw).map_err(|e| {
             ActionError::non_retryable(
                 ActionErrorCode::ValidationError,
                 format!("malformed ActionRequest JSON: {e}"),
             )
-        })?;
+        })
+    }
+
+    /// Bounded pre-auth JSON parser (`<= MAX_ACTION_REQUEST_BYTES`, `depth <= MAX_ACTION_JSON_DEPTH`).
+    pub fn parse_pre_auth(raw: &str) -> Result<Self, ActionError> {
+        let req = Self::parse_raw_pre_auth(raw)?;
         req.validate_pre_auth()?;
         Ok(req)
     }
@@ -1021,22 +1040,7 @@ impl ActionRequest {
     /// Bounded pre-auth JSON parser returning both the validated request and its required
     /// `PrivilegeLevel` in a single nested JSON parse.
     pub fn parse_pre_auth_and_privilege(raw: &str) -> Result<(Self, PrivilegeLevel), ActionError> {
-        if raw.len() > MAX_ACTION_REQUEST_BYTES {
-            return Err(ActionError::non_retryable(
-                ActionErrorCode::ValidationError,
-                format!(
-                    "ActionRequest payload {} bytes exceeds maximum {MAX_ACTION_REQUEST_BYTES}",
-                    raw.len()
-                ),
-            ));
-        }
-        check_json_depth(raw, MAX_ACTION_JSON_DEPTH)?;
-        let req: Self = serde_json::from_str(raw).map_err(|e| {
-            ActionError::non_retryable(
-                ActionErrorCode::ValidationError,
-                format!("malformed ActionRequest JSON: {e}"),
-            )
-        })?;
+        let req = Self::parse_raw_pre_auth(raw)?;
         let priv_level = req.validate_pre_auth_and_privilege()?;
         Ok((req, priv_level))
     }

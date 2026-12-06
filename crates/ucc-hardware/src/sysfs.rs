@@ -413,7 +413,9 @@ impl SysfsRoot {
         }
     }
 
-    /// Reads directory entries with `O_NOFOLLOW | O_DIRECTORY` containment on Unix.
+    /// Reads directory entries with `O_DIRECTORY` + `verify_fd_within_root` containment in
+    /// Linux production mode (allowing kernel `/sys` class symlinks) and `O_DIRECTORY | O_NOFOLLOW`
+    /// in sandbox/non-Linux modes.
     pub fn read_dir(&self, path: impl AsRef<Path>) -> Result<Vec<PathBuf>, SysfsError> {
         let full_path = self.resolve(path.as_ref())?;
         #[cfg(unix)]

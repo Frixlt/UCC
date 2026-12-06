@@ -80,6 +80,10 @@ fn contained_write_survives_symlink_swap_after_validation() {
         fs::symlink_metadata(target).unwrap().is_symlink(),
         "the audit shim must swap the node"
     );
+    assert!(
+        result.is_err(),
+        "write_string must return Err when target is swapped to a symlink: {result:?}"
+    );
     assert_eq!(
         fs::read_to_string(outside).unwrap(),
         "unchanged",

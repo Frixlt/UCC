@@ -378,13 +378,6 @@ impl HidrawDeviceTransport {
                 }
             }
         }
-        if self.dev_root == Path::new(DEFAULT_DEV_ROOT) {
-            if let Some(name) = path.strip_prefix("/dev/") {
-                if is_valid_hidraw_name(name) {
-                    return Some(name);
-                }
-            }
-        }
         None
     }
 
@@ -402,7 +395,7 @@ impl HidrawDeviceTransport {
         let mut opts = OpenOptions::new();
         opts.read(true)
             .write(true)
-            .custom_flags(libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         let file = opts.open(&target).map_err(LightingError::Io)?;
         let meta = file.metadata().map_err(LightingError::Io)?;
         if !meta.file_type().is_char_device() {

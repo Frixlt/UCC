@@ -359,6 +359,9 @@ impl HardwareArbiter {
         if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
             return Err(ArbiterError::DomainPoisoned { domain: "ec" });
         }
+        if self.fence.shutting_down.load(Ordering::Acquire) {
+            return Err(ArbiterError::WorkerStopped { domain: "ec" });
+        }
         let cur_epoch = self.fence.ownership_epoch.load(Ordering::Acquire) & EPOCH_MASK;
         let next = cur_epoch + 1;
         self.fence.p0_latch.store(false, Ordering::Release);
@@ -450,6 +453,15 @@ impl HardwareArbiter {
         u8_to_health(self.fence.health[domain as usize].load(Ordering::Acquire))
     }
 
+    pub(crate) fn mark_domain_degraded(&self, domain: HardwareDomain) {
+        let _ = self.fence.health[domain as usize].compare_exchange(
+            HEALTH_HEALTHY,
+            HEALTH_DEGRADED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
     /// Returns the total number of queued tasks currently waiting on `domain`.
     #[must_use]
     pub fn queued_count(&self, domain: HardwareDomain) -> usize {
@@ -520,7 +532,11 @@ impl HardwareArbiter {
                     Ok(token) => {
                         let current_epoch =
                             fence.ownership_epoch.load(Ordering::Acquire) & EPOCH_MASK;
-                        if current_epoch != token.issued_epoch {
+                        if fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
+                            Err(ArbiterError::DomainPoisoned { domain: dom })
+                        } else if fence.shutting_down.load(Ordering::Acquire) {
+                            Err(ArbiterError::WorkerStopped { domain: dom })
+                        } else if current_epoch != token.issued_epoch {
                             Err(ArbiterError::StaleEpoch {
                                 issued_epoch: token.issued_epoch,
                                 current_epoch,

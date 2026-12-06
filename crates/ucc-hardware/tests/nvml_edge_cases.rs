@@ -87,43 +87,70 @@ fn counter(lib: &Library, symbol: &[u8]) -> u32 {
     unsafe { lib.get::<unsafe extern "C" fn() -> u32>(symbol).unwrap()() }
 }
 
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    fn set(pairs: &[(&'static str, std::ffi::OsString)]) -> Self {
+        let mut saved = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            saved.push((*k, std::env::var_os(k)));
+            std::env::set_var(k, v);
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, prev) in self.saved.iter().rev() {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
 #[test]
 fn index_only_driver_does_not_guess_reversed_order() {
+    let _lock = E16_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_extra_nvml(lib_dir.path(), false);
-    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib = unsafe { Library::new(&so_path).unwrap() };
     assert!(unsafe { lib.get::<unsafe extern "C" fn() -> u32>(b"nvmlAuditBdfCalls") }.is_err());
     let dir = tempfile::tempdir().unwrap();
     gpu(dir.path(), "0000:02:00.0", "active");
     gpu(dir.path(), "0000:03:00.0", "suspended");
-    std::env::set_var("UCC_E16_FIXTURE_FORWARD_ORDER", "1");
+    let _env = EnvGuard::set(&[("UCC_E16_FIXTURE_FORWARD_ORDER", "1".into())]);
     let wrapper =
         unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
             .unwrap();
     let result = wrapper.get_telemetry(0).map(|sample| sample.temperature_c);
-    std::env::remove_var("UCC_E16_FIXTURE_FORWARD_ORDER");
+    drop(_env);
     assert_eq!(counter(&lib, b"nvmlAuditSleepingProbes"), 0, "{result:?}");
 }
 
 #[test]
 fn bdf_lookup_failure_never_writes_to_an_unidentified_gpu() {
+    let _lock = E16_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_extra_nvml(lib_dir.path(), true);
-    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib = unsafe { Library::new(&so_path).unwrap() };
     assert_eq!(counter(&lib, b"nvmlAuditBdfCalls"), 0);
     let dir = tempfile::tempdir().unwrap();
     gpu(dir.path(), "0000:02:00.0", "active");
     gpu(dir.path(), "0000:03:00.0", "suspended");
-    std::env::set_var("UCC_E16_FIXTURE_FORWARD_ORDER", "1");
-    std::env::set_var("UCC_E16_FIXTURE_REFUSE_BDF", "1");
+    let _env = EnvGuard::set(&[
+        ("UCC_E16_FIXTURE_FORWARD_ORDER", "1".into()),
+        ("UCC_E16_FIXTURE_REFUSE_BDF", "1".into()),
+    ]);
     let wrapper =
         unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
             .unwrap();
     let result = wrapper.set_power_limit(0, 45_000);
-    std::env::remove_var("UCC_E16_FIXTURE_FORWARD_ORDER");
-    std::env::remove_var("UCC_E16_FIXTURE_REFUSE_BDF");
+    drop(_env);
     assert_eq!(counter(&lib, b"nvmlAuditBdfCalls"), 1);
     assert!(
         result.is_err() && counter(&lib, b"nvmlAuditSleepingProbes") == 0,
@@ -133,9 +160,9 @@ fn bdf_lookup_failure_never_writes_to_an_unidentified_gpu() {
 
 #[test]
 fn bdf_lookup_keeps_the_identity_checked_before_enumeration() {
+    let _lock = E16_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_extra_nvml(lib_dir.path(), true);
-    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib = unsafe { Library::new(&so_path).unwrap() };
     assert_eq!(counter(&lib, b"nvmlAuditBdfCalls"), 0);
     let dir = tempfile::tempdir().unwrap();
@@ -147,11 +174,18 @@ fn bdf_lookup_keeps_the_identity_checked_before_enumeration() {
     let wrapper =
         unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), &so_path) }.unwrap();
     fs::write(active.join("power/runtime_status"), "active").unwrap();
-    std::env::set_var("UCC_E16_FIXTURE_HOTPLUG_FROM", &new_gpu);
-    std::env::set_var("UCC_E16_FIXTURE_HOTPLUG_TO", &target);
+    let _env = EnvGuard::set(&[
+        (
+            "UCC_E16_FIXTURE_HOTPLUG_FROM",
+            new_gpu.as_os_str().to_os_string(),
+        ),
+        (
+            "UCC_E16_FIXTURE_HOTPLUG_TO",
+            target.as_os_str().to_os_string(),
+        ),
+    ]);
     let result = wrapper.get_telemetry(0).map(|sample| sample.temperature_c);
-    std::env::remove_var("UCC_E16_FIXTURE_HOTPLUG_FROM");
-    std::env::remove_var("UCC_E16_FIXTURE_HOTPLUG_TO");
+    drop(_env);
     assert!(
         target.exists(),
         "fixture must insert a new PCI device during enumeration"
@@ -161,10 +195,10 @@ fn bdf_lookup_keeps_the_identity_checked_before_enumeration() {
 
 #[test]
 fn root_replacement_cannot_authorize_an_external_file() {
+    let _lock = E16_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     if std::env::var_os("UCC_PRELOAD_CHILD").is_none() {
         let preload_dir = tempfile::tempdir().unwrap();
         let so_path = compile_open_ancestor(preload_dir.path());
-        let _lock = E16_TEST_MUTEX.lock().unwrap();
 
         let exe = std::env::current_exe().unwrap();
         let out = Command::new(exe)
@@ -185,7 +219,6 @@ fn root_replacement_cannot_authorize_an_external_file() {
         );
         return;
     }
-    let _lock = E16_TEST_MUTEX.lock().unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
@@ -313,9 +346,9 @@ unsigned int nvmlAuditCountCalls(void) { return count_calls; }
 
 #[test]
 fn index_only_init_hotplug_suspended_gpu_fails_closed_without_livelock() {
+    let _lock = E16_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_index_only_init_flags_hotplug_nvml(lib_dir.path());
-    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib = unsafe { Library::new(&so_path).unwrap() };
     let dir = tempfile::tempdir().unwrap();
     let pci = dir.path().join("pci");
@@ -326,11 +359,12 @@ fn index_only_init_hotplug_suspended_gpu_fails_closed_without_livelock() {
     let wrapper =
         unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), &so_path) }.unwrap();
     fs::write(active.join("power/runtime_status"), "active").unwrap();
-    std::env::set_var("UCC_R8_HOTPLUG_FROM", &new_gpu);
-    std::env::set_var("UCC_R8_HOTPLUG_TO", &target);
+    let _env = EnvGuard::set(&[
+        ("UCC_R8_HOTPLUG_FROM", new_gpu.as_os_str().to_os_string()),
+        ("UCC_R8_HOTPLUG_TO", target.as_os_str().to_os_string()),
+    ]);
     let result = wrapper.get_telemetry(0).map(|s| s.temperature_c);
-    std::env::remove_var("UCC_R8_HOTPLUG_FROM");
-    std::env::remove_var("UCC_R8_HOTPLUG_TO");
+    drop(_env);
     assert!(
         target.exists(),
         "fixture must hotplug a second suspended GPU during nvmlInit_v2"

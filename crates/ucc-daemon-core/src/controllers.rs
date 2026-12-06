@@ -25,7 +25,8 @@ pub use crate::telemetry::{
 pub struct LightingController {
     arbiter: Arc<HardwareArbiter>,
     state_store: Arc<StateStore>,
-    seq_lock: Mutex<()>,
+    hw_seq: Arc<AtomicU64>,
+    committed_seq: AtomicU64,
     saved_keyboard_states: Mutex<Option<String>>,
     custom_profiles: Mutex<BTreeMap<String, String>>,
 }
@@ -40,7 +41,8 @@ impl LightingController {
         Self {
             arbiter,
             state_store,
-            seq_lock: Mutex::new(()),
+            hw_seq: Arc::new(AtomicU64::new(0)),
+            committed_seq: AtomicU64::new(0),
             saved_keyboard_states: Mutex::new(None),
             custom_profiles: Mutex::new(BTreeMap::new()),
         }
@@ -83,50 +85,62 @@ impl LightingController {
         FE: FnOnce() -> Result<(), String> + Send + 'static,
         FH: FnOnce() -> Result<(), String> + Send + 'static,
     {
-        let _seq = self.seq_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let ec_res = self
+        let pre_seq = self.hw_seq.load(Ordering::Acquire);
+        let ec_seq_counter = Arc::clone(&self.hw_seq);
+        let (ec_seq, ec_res) = self
             .arbiter
             .execute_sync(
                 HardwareDomain::Ec,
                 ArbiterPriority::P2Interactive,
                 Some("lightbar_ec_power".to_string()),
                 Duration::from_millis(500),
-                move |_| ec_power_on(),
+                move |_| {
+                    let seq = ec_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                    (seq, ec_power_on())
+                },
             )
             .map_err(|e| {
-                self.mark_lighting_arbiter_error(HardwareDomain::Ec, &e);
+                self.mark_lighting_arbiter_error(HardwareDomain::Ec, pre_seq, &e);
                 e.to_string()
             })?;
         if let Err(err) = ec_res {
-            self.mark_lighting_failed();
+            self.mark_lighting_failed(HardwareDomain::Ec, ec_seq);
             return Err(err);
         }
 
-        let hid_res = self
+        let hid_pre_seq = self.hw_seq.load(Ordering::Acquire);
+        let hid_seq_counter = Arc::clone(&self.hw_seq);
+        let (hid_seq, hid_res) = self
             .arbiter
             .execute_sync(
                 HardwareDomain::HidLighting,
                 ArbiterPriority::P2Interactive,
                 Some("lightbar_hid".to_string()),
                 Duration::from_millis(500),
-                move |_| hid_write(),
+                move |_| {
+                    let seq = hid_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                    (seq, hid_write())
+                },
             )
             .map_err(|e| {
-                self.mark_lighting_arbiter_error(HardwareDomain::HidLighting, &e);
+                self.mark_lighting_arbiter_error(HardwareDomain::HidLighting, hid_pre_seq, &e);
                 e.to_string()
             })?;
         if let Err(err) = hid_res {
-            self.mark_lighting_failed();
+            self.mark_lighting_failed(HardwareDomain::HidLighting, hid_seq);
             return Err(err);
         }
 
-        let (rev, _) = self.state_store.commit_transition(|st| {
+        let ec_healthy = self.arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Healthy;
+        let rev = commit_sequenced(&self.state_store, &self.committed_seq, hid_seq, |st| {
             st.desired.revisions.lighting_gen = st.desired.revisions.lighting_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
             st.applied.lighting_status = AppliedDomainStatus::Applied;
-            st.observed
-                .set_domain_health_preserving_poison("ec", HardwareHealth::Healthy);
+            if ec_healthy {
+                st.observed
+                    .set_domain_health_preserving_poison("ec", HardwareHealth::Healthy);
+            }
             st.observed
                 .set_domain_health_preserving_poison("hid_lighting", HardwareHealth::Healthy);
             st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
@@ -134,21 +148,32 @@ impl LightingController {
         Ok(rev)
     }
 
-    fn mark_lighting_failed(&self) {
-        self.state_store.commit_transition(|st| {
+    fn mark_lighting_failed(&self, domain: HardwareDomain, seq: u64) {
+        commit_sequenced(&self.state_store, &self.committed_seq, seq, |st| {
             st.applied.lighting_status = AppliedDomainStatus::Failed;
+            st.observed
+                .set_domain_health_preserving_poison(domain.as_str(), HardwareHealth::Degraded);
             degrade_transition_status(st.transition_status);
         });
     }
 
-    fn mark_lighting_arbiter_error(&self, domain: HardwareDomain, err: &ArbiterError) {
+    fn mark_lighting_arbiter_error(
+        &self,
+        domain: HardwareDomain,
+        pre_seq: u64,
+        err: &ArbiterError,
+    ) {
         if let Some(health) = arbiter_error_domain_health(&self.arbiter, domain, err) {
-            self.state_store.commit_transition(|st| {
-                st.applied.lighting_status = AppliedDomainStatus::Failed;
-                st.observed
-                    .set_domain_health_preserving_poison(domain.as_str(), health);
-                degrade_transition_status(st.transition_status);
-            });
+            commit_arbiter_error(
+                &self.arbiter,
+                &self.state_store,
+                &self.hw_seq,
+                &self.committed_seq,
+                pre_seq,
+                domain,
+                health,
+                |st| st.applied.lighting_status = AppliedDomainStatus::Failed,
+            );
         }
     }
 
@@ -208,8 +233,8 @@ impl CpuDomainController {
             Some("cpu_policy".to_string()),
             Duration::from_millis(500),
             move |_| {
-                let out = op();
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                let out = op();
                 (seq, out)
             },
         );
@@ -243,10 +268,12 @@ impl CpuDomainController {
                     arbiter_error_domain_health(&self.arbiter, HardwareDomain::SysfsCpu, &arb_err)
                 {
                     commit_arbiter_error(
+                        &self.arbiter,
                         &self.state_store,
+                        &self.hw_seq,
                         &self.committed_seq,
                         pre_seq,
-                        "sysfs_cpu",
+                        HardwareDomain::SysfsCpu,
                         health,
                         |st| st.applied.cpu_status = AppliedDomainStatus::Failed,
                     );
@@ -298,8 +325,8 @@ impl DisplayDeviceController {
             Some("display_brightness".to_string()),
             Duration::from_millis(500),
             move |_| {
-                let out = hw_write(percent);
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                let out = hw_write(percent);
                 (seq, out)
             },
         );
@@ -331,6 +358,10 @@ impl DisplayDeviceController {
             Ok((seq, Err(err))) => {
                 commit_sequenced(&self.state_store, &self.committed_seq, seq, |st| {
                     st.applied.display_status = AppliedDomainStatus::Failed;
+                    st.observed.set_domain_health_preserving_poison(
+                        "sysfs_device",
+                        HardwareHealth::Degraded,
+                    );
                     degrade_transition_status(st.transition_status);
                 });
                 Err(err)
@@ -342,10 +373,12 @@ impl DisplayDeviceController {
                     &arb_err,
                 ) {
                     commit_arbiter_error(
+                        &self.arbiter,
                         &self.state_store,
+                        &self.hw_seq,
                         &self.committed_seq,
                         pre_seq,
-                        "sysfs_device",
+                        HardwareDomain::SysfsDevice,
                         health,
                         |st| st.applied.display_status = AppliedDomainStatus::Failed,
                     );
@@ -446,8 +479,8 @@ impl CoolingController {
                         )),
                     );
                 }
-                let out = hw_write(voltage_code);
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                let out = hw_write(voltage_code);
                 (seq, out)
             },
         );
@@ -483,10 +516,12 @@ impl CoolingController {
                     arbiter_error_domain_health(&self.arbiter, HardwareDomain::BleCooler, &arb_err)
                 {
                     commit_arbiter_error(
+                        &self.arbiter,
                         &self.state_store,
+                        &self.hw_seq,
                         &self.committed_seq,
                         pre_seq,
-                        "ble_cooler",
+                        HardwareDomain::BleCooler,
                         health,
                         |_| {},
                     );
@@ -550,7 +585,7 @@ impl PowerThermalController {
             || start_percent >= end_percent
         {
             return Err(format!(
-                "invalid charge thresholds start={start_percent} (20..=95) end={end_percent} (20..=100)"
+                "invalid charge thresholds start={start_percent} (20..=95) end={end_percent} (20..=100), require start < end"
             ));
         }
         let pre_seq = self.hw_seq.load(Ordering::Acquire);
@@ -561,8 +596,8 @@ impl PowerThermalController {
             Some("charge_thresholds".to_string()),
             self.arbiter_timeout,
             move |_| {
-                let out = hw_write(start_percent, end_percent);
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                let out = hw_write(start_percent, end_percent);
                 (seq, out)
             },
         );
@@ -591,6 +626,8 @@ impl PowerThermalController {
             Ok((seq, Err(err))) => {
                 commit_sequenced(&self.state_store, &self.committed_seq, seq, |st| {
                     st.applied.charging_status = AppliedDomainStatus::Failed;
+                    st.observed
+                        .set_domain_health_preserving_poison("ec", HardwareHealth::Degraded);
                     degrade_transition_status(st.transition_status);
                 });
                 Err(err)
@@ -600,10 +637,12 @@ impl PowerThermalController {
                     arbiter_error_domain_health(&self.arbiter, HardwareDomain::Ec, &arb_err)
                 {
                     commit_arbiter_error(
+                        &self.arbiter,
                         &self.state_store,
+                        &self.hw_seq,
                         &self.committed_seq,
                         pre_seq,
-                        "ec",
+                        HardwareDomain::Ec,
                         health,
                         |st| st.applied.charging_status = AppliedDomainStatus::Failed,
                     );
@@ -639,11 +678,14 @@ fn degrade_transition_status(status: &mut TransitionStatus) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_arbiter_error<F>(
+    arbiter: &HardwareArbiter,
     state_store: &StateStore,
+    hw_seq: &AtomicU64,
     committed_seq: &AtomicU64,
     pre_seq: u64,
-    domain: &str,
+    domain: HardwareDomain,
     health: HardwareHealth,
     mark_failed: F,
 ) where
@@ -655,9 +697,19 @@ fn commit_arbiter_error<F>(
         }
         mark_failed(st);
         st.observed
-            .set_domain_health_preserving_poison(domain, health);
+            .set_domain_health_preserving_poison(domain.as_str(), health);
+        if domain == HardwareDomain::Ec && health == HardwareHealth::Poisoned {
+            let (own, epoch) = arbiter.ownership_and_epoch();
+            st.observed.ownership = own;
+            st.observed.arbiter_epoch = st.observed.arbiter_epoch.max(epoch);
+        }
         degrade_transition_status(st.transition_status);
-        committed_seq.fetch_max(pre_seq, Ordering::AcqRel);
+        let floor = if health == HardwareHealth::Poisoned {
+            u64::MAX
+        } else {
+            hw_seq.load(Ordering::Acquire).max(pre_seq)
+        };
+        committed_seq.fetch_max(floor, Ordering::AcqRel);
         Ok(())
     });
 }

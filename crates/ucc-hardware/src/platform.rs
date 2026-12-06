@@ -146,12 +146,12 @@ pub trait PlatformBackend: Send + Sync {
         Err(PlatformError::Unsupported("Webcam switch unsupported"))
     }
 
-    /// Reads CPU TCC temperature offset (`0..=63` °C) when supported.
+    /// Reads CPU TCC temperature offset (`0..=40` °C) when supported.
     fn read_tcc_offset(&self) -> Result<u8, PlatformError> {
         Err(PlatformError::Unsupported("CPU TCC offset unsupported"))
     }
 
-    /// Sets CPU TCC temperature offset (`0..=63` °C) when supported.
+    /// Sets CPU TCC temperature offset (`0..=40` °C) when supported.
     fn set_tcc_offset(&self, _offset_c: u8) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported("CPU TCC offset unsupported"))
     }

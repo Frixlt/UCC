@@ -113,7 +113,7 @@ impl ProfileTxEngine {
             TxOutcome::Unknown
         } else if has_reconcile_work {
             TxOutcome::PartiallyApplied
-        } else if entries.is_empty() {
+        } else if entries.is_empty() || (!prior_comp_failure && !journal_write_degraded) {
             TxOutcome::RolledBack
         } else {
             compute_tx_outcome(&entries)

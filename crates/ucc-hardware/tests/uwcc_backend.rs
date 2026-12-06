@@ -3028,19 +3028,10 @@ int main(void) {
 }
 "#;
 
-    let tag = format!("ucc_uwcc_uapi_abi_{}", std::process::id());
-    let src_path = std::env::temp_dir().join(format!("{tag}.c"));
-    let bin_path = std::env::temp_dir().join(&tag);
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("ucc_uwcc_uapi_abi.c");
+    let bin_path = tmp.path().join("ucc_uwcc_uapi_abi");
     std::fs::write(&src_path, c_src).unwrap();
-
-    struct Cleanup(PathBuf, PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-            let _ = std::fs::remove_file(&self.1);
-        }
-    }
-    let _cleanup = Cleanup(src_path.clone(), bin_path.clone());
 
     let compile = Command::new("cc")
         .arg("-std=c11")

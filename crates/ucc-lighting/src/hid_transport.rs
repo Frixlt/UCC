@@ -942,6 +942,16 @@ impl UniwillHidTransport {
         Ok(dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_4ZONE && self.ec_lid_logo_hook.is_some())
     }
 
+    /// Returns `true` for `048D:7001` where turning off the lid logo issues global `stop_fx`
+    /// (`0x08 0x05`) and extinguishes the front lightbar; `false` for `048D:7000`.
+    pub fn lid_logo_off_extinguishes_front(&self) -> bool {
+        let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dev) = self.find_device_cached(&mut *state).ok().flatten() else {
+            return false;
+        };
+        dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_4ZONE
+    }
+
     /// Writes the lid logo LED (`048D:7001` HID Zone 3 + EC persistence, or `048D:7000` `Logo` zone).
     pub fn write_lid_logo(
         &self,
@@ -1434,6 +1444,10 @@ impl LightingTransport for UniwillHidTransport {
 
     fn has_lid_logo(&self) -> Result<bool, LightingError> {
         UniwillHidTransport::has_lid_logo(self)
+    }
+
+    fn lid_logo_off_extinguishes_front(&self) -> bool {
+        UniwillHidTransport::lid_logo_off_extinguishes_front(self)
     }
 
     fn write_lid_logo(

@@ -190,14 +190,14 @@ pub mod uwcc_ec_reg {
     /// Always modify via RMW to preserve protection bits (`BIT(3..6)`).
     pub const CUSTOM_MODE_CTRL: u16 = 0x0726;
     pub const CUSTOM_MODE_CTRL_BIT: u8 = 1 << 7;
-    /// Uniwill `0x1A` AC-replug shadow of `CUME` (`0x07E8 BIT(5) = 0x20`).
-    /// Setting this alongside `0x0727 BIT(6)` prevents AC reconnect from dropping Custom mode.
     /// Liquid-cooler status & EC-published OC/PWUP boost level (`0x07C7`):
     /// `BIT(1)` = `LC_CONNECTED` (RW), `BIT(4..2)` = OC boost level `0..=7` (RO).
     pub const LC_STATUS: u16 = 0x07C7;
     pub const LC_CONNECTED_BIT: u8 = 1 << 1;
     pub const LC_OC_LEVEL_SHIFT: u8 = 2;
     pub const LC_OC_LEVEL_MASK: u8 = 0x07;
+    /// Uniwill `0x1A` AC-replug shadow of `CUME` (`0x07E8 BIT(5) = 0x20`).
+    /// Setting this alongside `0x0727 BIT(6)` prevents AC reconnect from dropping Custom mode.
     pub const CUSTOM_MODE_AC_SHADOW: u16 = 0x07E8;
     pub const CUSTOM_MODE_AC_SHADOW_BIT: u8 = 1 << 5;
 

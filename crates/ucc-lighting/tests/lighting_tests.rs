@@ -348,7 +348,10 @@ fn lightbar_welcome_skip_shutdown_and_keyboard_changed_guards() {
     assert_eq!(lb.status_json()["managed"], false);
     assert_eq!(
         mock.ops(),
-        vec![LightingOp::WriteLightbarColor(RgbColor::BLACK)]
+        vec![
+            LightingOp::WriteLightbarColor(RgbColor::BLACK),
+            LightingOp::WriteLightbarBrightness(0),
+        ]
     );
 
     // Guard: second shutdown() and keyboard_changed() after shutdown are no-ops.

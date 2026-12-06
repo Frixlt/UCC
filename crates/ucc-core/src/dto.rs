@@ -431,65 +431,49 @@ struct LegacyProfileDtoWire {
 pub struct LegacyProfileDto {
     pub id: String,
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub display: Option<LegacyDisplayDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu: Option<LegacyCpuDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub webcam: Option<LegacyWebcamDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fan: Option<LegacyFanDto>,
-    #[serde(
-        default,
-        rename = "odmProfile",
-        deserialize_with = "deserialize_legacy_odm_profile",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "odmProfile", skip_serializing_if = "Option::is_none")]
     pub odm_profile: Option<LegacyOdmProfileDto>,
-    #[serde(
-        default,
-        rename = "odmPowerLimits",
-        deserialize_with = "deserialize_legacy_odm_power_limits",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "odmPowerLimits", skip_serializing_if = "Option::is_none")]
     pub odm_power_limits: Option<LegacyOdmPowerLimitsDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<LegacyKeyboardDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lid: Option<ProfileLidLighting>,
     #[serde(
-        default,
         rename = "selectedKeyboardProfile",
         skip_serializing_if = "Option::is_none"
     )]
     pub selected_keyboard_profile: Option<String>,
-    #[serde(
-        default,
-        rename = "nvidiaCTGPOffset",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "nvidiaCTGPOffset", skip_serializing_if = "Option::is_none")]
     pub nvidia_ctgp_offset: Option<i32>,
     #[serde(
-        default,
         rename = "nvidiaDynamicBoostW",
         skip_serializing_if = "Option::is_none"
     )]
     pub nvidia_dynamic_boost_w: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub charging_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub charging_priority: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub charge_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub charge_start_threshold: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub charge_end_threshold: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub charging: Option<ChargingPolicy>,
-    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -994,6 +978,15 @@ impl LegacyProfileDto {
     }
 
     /// Converts internal strongly-typed `UccProfile` into legacy DTO matching C++ wire schema.
+    /// Checked conversion from domain [`UccProfile`] rejecting any `u32 > i32::MAX`
+    /// fields (matching [`LegacyProfileDto::to_json`]) instead of saturating to `i32::MAX`.
+    pub fn try_from_profile(profile: &UccProfile) -> Result<Self, ValidationError> {
+        let _ = LegacyProfileDtoRef::try_from_profile(profile)?;
+        Ok(Self::from_profile(profile))
+    }
+
+    /// Infallible conversion from [`UccProfile`]; saturates out-of-range `u32 > i32::MAX`
+    /// fields to `i32::MAX`. Prefer [`Self::try_from_profile`] for strict validation.
     pub fn from_profile(profile: &UccProfile) -> Self {
         let display = Some(LegacyDisplayDto {
             brightness: profile.display.brightness,

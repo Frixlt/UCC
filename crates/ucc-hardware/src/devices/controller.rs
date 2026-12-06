@@ -56,9 +56,9 @@ fn trusted_program_candidates(program: &str) -> Option<&'static [&'static str]> 
 }
 
 fn resolve_trusted_program(program: &str) -> Option<&'static str> {
-    static NVIDIA_SMI: OnceLock<Option<&'static str>> = OnceLock::new();
-    static SYSTEMCTL: OnceLock<Option<&'static str>> = OnceLock::new();
-    static IW: OnceLock<Option<&'static str>> = OnceLock::new();
+    static NVIDIA_SMI: OnceLock<&'static str> = OnceLock::new();
+    static SYSTEMCTL: OnceLock<&'static str> = OnceLock::new();
+    static IW: OnceLock<&'static str> = OnceLock::new();
 
     let candidates = trusted_program_candidates(program)?;
     let cache = match candidates[0] {
@@ -67,7 +67,12 @@ fn resolve_trusted_program(program: &str) -> Option<&'static str> {
         "/usr/bin/iw" => &IW,
         _ => return None,
     };
-    *cache.get_or_init(|| candidates.iter().copied().find(|p| Path::new(p).exists()))
+    if let Some(&cached) = cache.get() {
+        return Some(cached);
+    }
+    let found = candidates.iter().copied().find(|p| Path::new(p).exists())?;
+    let _ = cache.set(found);
+    Some(found)
 }
 
 pub fn default_process_runner() -> ProcessRunner {

@@ -14,7 +14,6 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-static SYSFS_ROOT_ENV_MUTEX: Mutex<()> = Mutex::new(());
 use tempfile::TempDir;
 use ucc_core::UccProfile;
 use ucc_hardware::ioctl::requests;
@@ -404,23 +403,36 @@ fn r21_ble_write_value_has_explicit_timeout_and_tx_proxy_cleanup() {
 fn p0_05_sysfs_root_production_enforces_sys_proc_prefix_and_ignores_env() {
     use ucc_hardware::SysfsRoot;
 
-    struct EnvGuard(Option<String>);
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(v) => std::env::set_var("UCC_SYSFS_ROOT", v),
-                None => std::env::remove_var("UCC_SYSFS_ROOT"),
-            }
-        }
+    // Run in an isolated child process with UCC_SYSFS_ROOT pre-set so we never mutate
+    // process-global `environ` concurrently with sibling tests.
+    if std::env::var_os("UCC_P0_05_CHILD").is_none() {
+        let tmp = TempDir::new().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .env("UCC_SYSFS_ROOT", tmp.path())
+            .env("UCC_P0_05_CHILD", "1")
+            .args([
+                "--exact",
+                "p0_05_sysfs_root_production_enforces_sys_proc_prefix_and_ignores_env",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "p0_05 child failed:
+stdout: {stdout}
+stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
     }
 
-    let _env_lock = SYSFS_ROOT_ENV_MUTEX
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let tmp = TempDir::new().unwrap();
-    let _guard = EnvGuard(std::env::var("UCC_SYSFS_ROOT").ok());
-    std::env::set_var("UCC_SYSFS_ROOT", tmp.path());
-
+    assert!(
+        std::env::var_os("UCC_SYSFS_ROOT").is_some(),
+        "child process must receive UCC_SYSFS_ROOT"
+    );
     let prod = SysfsRoot::production();
     assert_eq!(
         prod.root_path(),
@@ -436,24 +448,21 @@ fn p0_05_sysfs_root_production_enforces_sys_proc_prefix_and_ignores_env() {
         "P0-05: SysfsRoot::production() must reject /tmp paths"
     );
 
-    // Verify `read_string` does not blindly call `fs::read_to_string(&full_path)` without symlink protection.
-    let sysfs_src_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sysfs.rs");
-    let sysfs_src = fs::read_to_string(&sysfs_src_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", sysfs_src_path.display()));
-    let read_start = sysfs_src
-        .find("pub fn read_string")
-        .expect("sysfs.rs must define `pub fn read_string`");
-    let read_end = sysfs_src[read_start..]
-        .find("pub fn write_string")
-        .map(|off| read_start + off)
-        .unwrap_or(sysfs_src.len());
-    let read_body = &sysfs_src[read_start..read_end];
-    assert!(
-        read_body.contains("O_NOFOLLOW")
-            || read_body.contains("symlink_metadata")
-            || read_body.contains("/proc/self/fd/"),
-        "P0-05: SysfsRoot::read_string must enforce symlink/descriptor boundary checks instead of raw fs::read_to_string"
-    );
+    // Behavioral check: SysfsRoot::read_string must reject a symlink escaping the root.
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("sysroot");
+    let outside = tmp.path().join("secret.txt");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&outside, "top-secret").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        let custom = SysfsRoot::custom(&root);
+        assert!(
+            custom.read_string("/escape").is_err(),
+            "P0-05: SysfsRoot::read_string must reject symlink escaping root"
+        );
+    }
 }
 
 #[test]

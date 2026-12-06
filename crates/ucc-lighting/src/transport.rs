@@ -94,6 +94,13 @@ pub trait LightingTransport: Send + Sync {
         Ok(false)
     }
 
+    /// Returns `true` when turning off the lid logo (`write_lid_logo(false, ...)`)
+    /// extinguishes the front lightbar (e.g., `048D:7001` global `stop_fx` `0x08 0x05`).
+    /// Returns `false` for independent/shared-zone topologies such as `048D:7000`.
+    fn lid_logo_off_extinguishes_front(&self) -> bool {
+        true
+    }
+
     /// Applies lid logo LED state (`enabled`, RGB `0..=255`, brightness `0..=255`).
     fn write_lid_logo(
         &self,
@@ -502,16 +509,31 @@ impl LightingTransport for SysfsLedTransport {
                 return Ok(Vec::new());
             }
             let mut out = Vec::with_capacity(cached.len());
+            let mut complete = true;
             for p in cached.iter() {
                 if !p.has_multi_intensity {
                     continue;
                 }
-                if let Ok(text) = self.sysfs.read(&p.multi_intensity) {
-                    Self::parse_rgb_triples_into(&text, &mut out);
+                let before = out.len();
+                match self.sysfs.read(&p.multi_intensity) {
+                    Ok(text) => {
+                        Self::parse_rgb_triples_into(&text, &mut out);
+                        if out.len() == before {
+                            complete = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        complete = false;
+                        break;
+                    }
                 }
             }
-            if !out.is_empty() {
+            if complete && !out.is_empty() {
                 return Ok(out);
+            }
+            if !complete {
+                return Ok(Vec::new());
             }
         }
 
@@ -533,8 +555,15 @@ impl LightingTransport for SysfsLedTransport {
             kbd_entries.sort_by(|(ida, pa), (idb, pb)| ida.cmp(idb).then_with(|| pa.cmp(pb)));
             out.reserve(kbd_entries.len());
             for (_, entry) in kbd_entries {
-                if let Ok(text) = self.sysfs.read(&entry.join("multi_intensity")) {
-                    Self::parse_rgb_triples_into(&text, &mut out);
+                let before = out.len();
+                match self.sysfs.read(&entry.join("multi_intensity")) {
+                    Ok(text) => {
+                        Self::parse_rgb_triples_into(&text, &mut out);
+                        if out.len() == before {
+                            return Ok(Vec::new());
+                        }
+                    }
+                    Err(_) => return Ok(Vec::new()),
                 }
             }
         }

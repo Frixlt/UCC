@@ -422,16 +422,23 @@ impl TxJournal {
                 }
                 cur_tx = Some(tx_id);
             }
-            if state == WriteState::Superseded && had_hw_mutation {
-                cur_has_uncompensated_superseded = true;
-            }
+            let effective_state = if state == WriteState::Superseded {
+                if had_hw_mutation {
+                    cur_has_uncompensated_superseded = true;
+                    state
+                } else {
+                    WriteState::ConfirmedNotApplied
+                }
+            } else {
+                state
+            };
             scratch.push(JournalEntry {
                 op_id: OpId(op_id),
                 resource: ResourceKey(String::new()),
                 expected_resource_rev: 0,
                 baseline_value: ResourceValue::Bool(false),
                 target_value: ResourceValue::Bool(false),
-                state,
+                state: effective_state,
             });
         }
         if let Some(prev_tx) = cur_tx {
@@ -473,11 +480,20 @@ impl TxJournal {
         }
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let report = self.replay_and_recover_locked()?;
+        let has_applied = entries
+            .iter()
+            .any(|e| e.state == WriteState::ConfirmedApplied);
         let retain: BTreeSet<u64> = report
             .unresolved_tx_ids
             .iter()
             .copied()
-            .filter(|&id| id > exclude_tx_id)
+            .filter(|&id| {
+                if has_applied {
+                    id > exclude_tx_id
+                } else {
+                    id != exclude_tx_id
+                }
+            })
             .collect();
         self.compact_locked(&report, &retain)
     }
@@ -487,6 +503,12 @@ impl TxJournal {
         report: &JournalReplayReport,
         retain: &BTreeSet<u64>,
     ) -> io::Result<()> {
+        if self.inject_enospc.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected ENOSPC on TxJournal::compact",
+            ));
+        }
         if report.valid_entries.is_empty() && !self.path.exists() {
             return Ok(());
         }

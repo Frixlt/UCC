@@ -2039,7 +2039,6 @@ impl NvmlWrapper {
         self.apply_power_limit_for_handle(session_guard, handle, power_mw)
     }
 
-    /// Set power limit in milliwatts for an explicit PCI BDF (`"0000:02:00.0"`).
     /// Reads the enforced/configured power management limit in milliwatts by PCI BDF, if supported.
     pub fn get_power_limit_by_bdf(&self, bdf: &str) -> Result<Option<u32>, NvmlError> {
         let Some(get_limit) = self.fn_device_get_power_management_limit else {
@@ -2057,6 +2056,7 @@ impl NvmlWrapper {
         Ok(Some(limit_mw))
     }
 
+    /// Set power limit in milliwatts for an explicit PCI BDF (`"0000:02:00.0"`).
     pub fn set_power_limit_by_bdf(&self, bdf: &str, power_mw: u32) -> Result<(), NvmlError> {
         let (session_guard, handle) = self.resolve_pinned_handle_by_bdf(bdf)?;
         self.apply_power_limit_for_handle(session_guard, handle, power_mw)
@@ -2311,7 +2311,6 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
             ));
 
             // When all GPUs are suspended at construction, neither init_v2 nor init_flags is called.
-            let log_all_suspended = tmp.path().join("events_suspended.log");
             fs::write(&log_path, "").unwrap();
             let sysfs_susp = tmp.path().join("pci_susp");
             write_mock_gpu(&sysfs_susp, "0000:01:00.0", "suspended");
@@ -2329,7 +2328,6 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
                 susp_events.is_empty(),
                 "must not call NVML init when all GPUs are suspended: {susp_events:?}"
             );
-            let _ = log_all_suspended;
 
             // Once all siblings on `wrapper` wake up, telemetry still succeeds cleanly without NO_ATTACH.
             fs::write(&sibling_status, "active").unwrap();

@@ -190,14 +190,49 @@ fn lease_manager_anti_resurrection_core_slots_safety_protection_and_tie_breakers
     assert_eq!(expired[0].lease_id, h2.lease_id);
 }
 
+struct BarrierGuard(Option<Arc<Barrier>>);
+impl BarrierGuard {
+    fn new(b: Arc<Barrier>) -> Self {
+        Self(Some(b))
+    }
+    fn release(&mut self) {
+        if let Some(b) = self.0.take() {
+            b.wait();
+        }
+    }
+}
+impl Drop for BarrierGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 struct RecordingP0Hardware {
     calls: Mutex<Vec<String>>,
+    counters: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
 }
 
 impl RecordingP0Hardware {
     fn new() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            counters: None,
+        }
+    }
+    fn with_writer_counters(active: Arc<AtomicUsize>, max_writers: Arc<AtomicUsize>) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            counters: Some((active, max_writers)),
+        }
+    }
+    fn record_call(&self, call: String) {
+        if let Some((active, max_writers)) = &self.counters {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_writers.fetch_max(cur, Ordering::SeqCst);
+            self.calls.lock().unwrap().push(call);
+            active.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            self.calls.lock().unwrap().push(call);
         }
     }
     fn calls(&self) -> Vec<String> {
@@ -207,24 +242,15 @@ impl RecordingP0Hardware {
 
 impl P0SafetyHardwarePort for RecordingP0Hardware {
     fn set_pwup(&self, enable: bool, level: u8) -> Result<(), String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("set_pwup({enable},{level})"));
+        self.record_call(format!("set_pwup({enable},{level})"));
         Ok(())
     }
     fn set_mode_enable(&self, enable: bool) -> Result<(), String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("set_mode_enable({enable})"));
+        self.record_call(format!("set_mode_enable({enable})"));
         Ok(())
     }
     fn set_fans_auto(&self) -> Result<(), String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push("set_fans_auto()".to_string());
+        self.record_call("set_fans_auto()".to_string());
         Ok(())
     }
 }
@@ -259,6 +285,7 @@ fn p0_shutdown_completes_under_250ms_while_non_ec_wedged_and_uses_m16_order() {
         );
     });
     nvml_entered.wait();
+    let mut nvml_release_guard = BarrierGuard::new(Arc::clone(&nvml_release));
 
     let hw = Arc::new(RecordingP0Hardware::new());
     let started = Instant::now();
@@ -286,7 +313,7 @@ fn p0_shutdown_completes_under_250ms_while_non_ec_wedged_and_uses_m16_order() {
     assert_eq!(rep2, report);
     assert_eq!(hw.calls().len(), 3);
 
-    nvml_release.wait();
+    nvml_release_guard.release();
     nvml_thread.join().expect("nvml thread join");
 }
 
@@ -344,6 +371,7 @@ fn arbiter_p2_coalescing_does_not_poison_ec_and_panic_keeps_worker_alive() {
         );
     });
     ec_hold.wait();
+    let mut ec_unblock_guard = BarrierGuard::new(Arc::clone(&ec_unblock));
 
     let (tx_res, rx_res) = std::sync::mpsc::channel();
     let arb_w1 = Arc::clone(&arbiter);
@@ -379,7 +407,7 @@ fn arbiter_p2_coalescing_does_not_poison_ec_and_panic_keeps_worker_alive() {
         arbiter.domain_health(HardwareDomain::Ec),
         HardwareHealth::Healthy
     );
-    ec_unblock.wait();
+    ec_unblock_guard.release();
     let second_done = rx_res
         .recv_timeout(Duration::from_millis(400))
         .expect("surviving waiter must complete");
@@ -444,10 +472,18 @@ fn wedged_ec_poisoned_blocks_mark_running_and_no_second_writer() {
         );
     });
     ec_entered.wait();
+    let mut ec_release_guard = BarrierGuard::new(Arc::clone(&ec_release));
 
-    let hw = Arc::new(RecordingP0Hardware::new());
+    let hw = Arc::new(RecordingP0Hardware::with_writer_counters(
+        Arc::clone(&active),
+        Arc::clone(&max_writers),
+    ));
     let sus_rep = lifecycle.suspend(Arc::clone(&hw)).expect("suspend");
     assert!(sus_rep.ec_poisoned);
+    assert!(
+        hw.calls().is_empty(),
+        "P0 hardware callbacks must not execute while wedged EC writer is active"
+    );
     assert_eq!(max_writers.load(Ordering::SeqCst), 1);
     assert_eq!(
         arbiter.domain_health(HardwareDomain::Ec),
@@ -465,6 +501,6 @@ fn wedged_ec_poisoned_blocks_mark_running_and_no_second_writer() {
     let mask = DomainMask::EC.union(DomainMask::NVML);
     assert!(mask.contains(HardwareDomain::Ec) && !mask.contains(HardwareDomain::BleCooler));
 
-    ec_release.wait();
+    ec_release_guard.release();
     wedged.join().unwrap();
 }

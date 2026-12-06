@@ -464,6 +464,11 @@ impl HidDeviceTransport for WindowsHidTransport {
 
     fn get_feature_report(&self, path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
         const STACK_REPORT_CAP: usize = 65;
+        if len == 0 {
+            return Err(LightingError::InvalidConfig(
+                "HID feature report read length cannot be 0".to_string(),
+            ));
+        }
         let feature_len = self.resolve_field(path, |r| r.feature_report_byte_length)?;
         if feature_len == 0 {
             return Err(LightingError::InvalidConfig(

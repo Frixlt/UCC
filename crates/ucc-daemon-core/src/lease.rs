@@ -452,6 +452,15 @@ impl LeaseManager {
         revoked
     }
 
+    fn finish_removal(st: &mut LeaseState, changed: bool) {
+        if changed {
+            if st.leases.is_empty() {
+                st.min_expiry_awake_ns = u64::MAX;
+            }
+            st.generation = st.generation.saturating_add(1);
+        }
+    }
+
     /// Renews TTL of an active lease (`M16 §4.4`).
     pub fn renew(
         &self,
@@ -460,24 +469,15 @@ impl LeaseManager {
         ttl_ms: u64,
         now_awake_ns: u64,
     ) -> Result<LeaseHandle, LeaseError> {
+        let invalid_ttl = || LeaseError::InvalidTtl {
+            ttl_ms,
+            max_ttl_ms: self.quotas.max_ttl_ms,
+        };
         if ttl_ms == 0 || ttl_ms > self.quotas.max_ttl_ms {
-            return Err(LeaseError::InvalidTtl {
-                ttl_ms,
-                max_ttl_ms: self.quotas.max_ttl_ms,
-            });
+            return Err(invalid_ttl());
         }
-        let ttl_ns = ttl_ms
-            .checked_mul(1_000_000)
-            .ok_or(LeaseError::InvalidTtl {
-                ttl_ms,
-                max_ttl_ms: self.quotas.max_ttl_ms,
-            })?;
-        let new_exp = now_awake_ns
-            .checked_add(ttl_ns)
-            .ok_or(LeaseError::InvalidTtl {
-                ttl_ms,
-                max_ttl_ms: self.quotas.max_ttl_ms,
-            })?;
+        let ttl_ns = ttl_ms.checked_mul(1_000_000).ok_or_else(invalid_ttl)?;
+        let new_exp = now_awake_ns.checked_add(ttl_ns).ok_or_else(invalid_ttl)?;
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_expired_locked(&mut st, now_awake_ns);
@@ -553,12 +553,7 @@ impl LeaseManager {
                     s.connection_id == session.connection_id && s.generation <= session.generation
                 })
         });
-        if !removed.is_empty() {
-            if st.leases.is_empty() {
-                st.min_expiry_awake_ns = u64::MAX;
-            }
-            st.generation = st.generation.saturating_add(1);
-        }
+        Self::finish_removal(st, !removed.is_empty());
         removed
     }
 
@@ -571,12 +566,7 @@ impl LeaseManager {
                 && &h.resource == resource
                 && h.priority <= LeasePriority::HardwareKey
         });
-        if !removed.is_empty() {
-            if st.leases.is_empty() {
-                st.min_expiry_awake_ns = u64::MAX;
-            }
-            st.generation = st.generation.saturating_add(1);
-        }
+        Self::finish_removal(&mut st, !removed.is_empty());
         removed
     }
 
@@ -601,9 +591,23 @@ impl LeaseManager {
         resource: &LeaseResource,
         caller: &AuthContext,
     ) -> Vec<LeaseSnapshot> {
+        self.revoke_profile_bound_authorized_with_snapshots_at(resource, caller, None)
+    }
+
+    /// Time-aware variant of [`Self::revoke_profile_bound_authorized_with_snapshots`] that prunes
+    /// TTL-expired leases at `now_awake_ns` before selecting active leases for revocation.
+    pub fn revoke_profile_bound_authorized_with_snapshots_at(
+        &self,
+        resource: &LeaseResource,
+        caller: &AuthContext,
+        now_awake_ns: Option<u64>,
+    ) -> Vec<LeaseSnapshot> {
         let is_admin =
             caller.trust_zone == TrustZone::Zone1Core || caller.principal.is_privileged_admin();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(now) = now_awake_ns {
+            Self::prune_expired_locked(&mut st, now);
+        }
         let ids: Vec<u64> = st
             .leases
             .iter()
@@ -626,12 +630,7 @@ impl LeaseManager {
                 });
             }
         }
-        if !removed.is_empty() {
-            if st.leases.is_empty() {
-                st.min_expiry_awake_ns = u64::MAX;
-            }
-            st.generation = st.generation.saturating_add(1);
-        }
+        Self::finish_removal(&mut st, !removed.is_empty());
         removed
     }
 
@@ -658,6 +657,39 @@ impl LeaseManager {
                             continue;
                         }
                     }
+                }
+            }
+            if matches!(
+                snap.handle.resource,
+                LeaseResource::TempProfile | LeaseResource::TempFanCurves
+            ) && st.leases.values().any(|h| {
+                st.core_lease_ids.contains(&h.lease_id) == snap.is_core
+                    && h.scope == snap.handle.scope
+                    && h.principal == snap.handle.principal
+                    && h.resource == snap.handle.resource
+                    && h.priority == snap.handle.priority
+                    && h.session == snap.handle.session
+            }) {
+                continue;
+            }
+            if snap.is_core {
+                if st.core_lease_ids.len() >= self.quotas.core_reserved_slots {
+                    continue;
+                }
+            } else {
+                let non_core_total = st.leases.len().saturating_sub(st.core_lease_ids.len());
+                if non_core_total >= self.quotas.max_total_leases {
+                    continue;
+                }
+                let p_count = st
+                    .leases
+                    .iter()
+                    .filter(|(id, h)| {
+                        !st.core_lease_ids.contains(id) && h.principal == snap.handle.principal
+                    })
+                    .count();
+                if p_count >= self.quotas.max_leases_per_principal {
+                    continue;
                 }
             }
             if let Some(exp) = snap.handle.expires_at_awake_ns {
@@ -708,12 +740,7 @@ impl LeaseManager {
         let removed = Self::extract_matching(&mut st, |h| {
             h.revoke_on_power_state_change && h.priority <= LeasePriority::HardwareKey
         });
-        if !removed.is_empty() {
-            if st.leases.is_empty() {
-                st.min_expiry_awake_ns = u64::MAX;
-            }
-            st.generation = st.generation.saturating_add(1);
-        }
+        Self::finish_removal(&mut st, !removed.is_empty());
         removed
     }
 

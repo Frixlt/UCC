@@ -372,7 +372,9 @@ impl CpuTelemetryReader {
             }
         }
 
-        sum_khz.checked_div(count).map(|avg| (avg / 1000) as u32)
+        sum_khz
+            .checked_div(count)
+            .and_then(|avg| u32::try_from(avg / 1000).ok())
     }
 
     /// Reads CPU package temperature in Celsius from `coretemp`, `k10temp`, or `zenpower` hwmon nodes.

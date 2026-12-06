@@ -154,10 +154,13 @@ impl LifecycleCoordinator {
                 to: LifecycleState::Running,
             });
         }
-        let epoch = self
-            .arbiter
-            .claim_ownership()
-            .map_err(|_| LifecycleError::EcPoisoned)?;
+        let epoch = self.arbiter.claim_ownership().map_err(|err| match err {
+            ArbiterError::DomainPoisoned { .. } => LifecycleError::EcPoisoned,
+            _ => LifecycleError::InvalidTransition {
+                from: inner.phase,
+                to: LifecycleState::Running,
+            },
+        })?;
         inner.phase = LifecycleState::Running;
         inner.sleep_inhibitor_held = true;
         inner.startup_degraded = degraded;
@@ -169,7 +172,7 @@ impl LifecycleCoordinator {
         let ec_health = if degraded {
             None
         } else {
-            Some(HardwareHealth::Healthy)
+            Some(self.arbiter.domain_health(HardwareDomain::Ec))
         };
         self.publish_state_locked(
             LifecycleState::Running,
@@ -485,7 +488,12 @@ impl LifecycleCoordinator {
         );
 
         match res {
-            Ok(report) => report,
+            Ok(report) => {
+                if !report.errors.is_empty() {
+                    self.arbiter.mark_domain_degraded(HardwareDomain::Ec);
+                }
+                report
+            }
             Err(ArbiterError::TimedOut { .. } | ArbiterError::DomainPoisoned { .. }) => {
                 P0TriadReport {
                     pwup_ok: false,

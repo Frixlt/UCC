@@ -9,10 +9,8 @@
 
 use crate::detection::{DeviceCapabilities, DeviceVendor};
 use crate::platform::{PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError};
-use crate::uwcc::ramfan::{
-    encode_fan_table, flags as ramfan_flags, reg as ramfan_reg, EncodedRamFanTable, RamFanCurve,
-    RAMFAN_POINTS,
-};
+#[cfg(test)]
+use crate::uwcc::ramfan::reg as ramfan_reg;
 use crate::uwcc::uwcc_ec_reg;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
@@ -420,9 +418,6 @@ pub struct WindowsWmiEcBackend {
     pl4_doubled: AtomicU8,
     /// Lazily cached EC `0x0740` project ID (`u16::MAX` = unset), populated under `ec_lock`.
     project_id_cache: AtomicU16,
-    /// Lazily cached EC `0x078E BIT(6)` RamFan 1.5 capability (`0` = unset, `1` = false, `2` = true).
-    #[allow(dead_code)]
-    ramfan_supported_cache: AtomicU8,
     /// Tracked manual fan targets `[cpu, gpu]` for Uniwill `0x1A` combined RamFan/boost control.
     manual_fan_targets: Mutex<[Option<u8>; 2]>,
     /// Tracks explicit `set_fan_boost(true)` state on Uniwill `0x1A`.
@@ -457,7 +452,6 @@ impl WindowsWmiEcBackend {
             ec_lock: Mutex::new(()),
             pl4_doubled: AtomicU8::new(0),
             project_id_cache: AtomicU16::new(PROJECT_ID_UNSET),
-            ramfan_supported_cache: AtomicU8::new(0),
             manual_fan_targets: Mutex::new([None, None]),
             explicit_fan_boost: AtomicBool::new(false),
         }
@@ -503,12 +497,6 @@ impl WindowsWmiEcBackend {
         )
     }
 
-    #[allow(dead_code)]
-    fn rmw_ec_bits(&self, addr: u16, set_mask: u8, clear_mask: u8) -> Result<u8, PlatformError> {
-        let guard = self.lock_ec();
-        self.rmw_ec_bits_locked(&guard, addr, set_mask, clear_mask)
-    }
-
     fn project_id_locked(&self, _guard: &MutexGuard<'_, ()>) -> Result<u8, PlatformError> {
         let cached = self.project_id_cache.load(Ordering::Acquire);
         if cached != PROJECT_ID_UNSET {
@@ -531,24 +519,6 @@ impl WindowsWmiEcBackend {
         }
         let guard = self.lock_ec();
         self.is_chassis_0x1a_locked(&guard)
-    }
-
-    #[allow(dead_code)]
-    fn is_ramfan_supported_locked(
-        &self,
-        _guard: &MutexGuard<'_, ()>,
-    ) -> Result<bool, PlatformError> {
-        match self.ramfan_supported_cache.load(Ordering::Acquire) {
-            1 => Ok(false),
-            2 => Ok(true),
-            _ => {
-                let raw = self.transport.read_ec_byte(uwcc_ec_reg::FAN_CTRL_CAPS)?;
-                let supported = (raw & uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT) != 0;
-                self.ramfan_supported_cache
-                    .store(if supported { 2 } else { 1 }, Ordering::Release);
-                Ok(supported)
-            }
-        }
     }
 
     fn is_pl4_doubled(&self) -> Result<bool, PlatformError> {
@@ -693,107 +663,6 @@ impl WindowsWmiEcBackend {
             0,
             uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
         )?;
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    fn write_ramfan_table_locked(
-        &self,
-        _guard: &MutexGuard<'_, ()>,
-        up_base: u16,
-        down_base: u16,
-        duty_base: u16,
-        table: &EncodedRamFanTable,
-    ) -> Result<(), PlatformError> {
-        for i in 0..RAMFAN_POINTS {
-            let offset = i as u16;
-            self.transport
-                .write_ec_byte(up_base + offset, table.up[i])?;
-            // Slot [0] of DownT (0x0F10 / 0x0F40) is reserved and must never be overwritten.
-            if i > 0 {
-                self.transport
-                    .write_ec_byte(down_base + offset, table.down[i])?;
-            }
-            self.transport
-                .write_ec_byte(duty_base + offset, table.duty[i])?;
-        }
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    fn apply_ramfan_curve_locked(
-        &self,
-        guard: &MutexGuard<'_, ()>,
-        curve: &RamFanCurve,
-    ) -> Result<(), PlatformError> {
-        curve.validate()?;
-        let cpu_table = encode_fan_table(&curve.cpu);
-        let gpu_table = encode_fan_table(&curve.gpu);
-
-        let write_result = (|| -> Result<(), PlatformError> {
-            // 1. Disarm RamFan 1.5 table latch (0x07C6 BIT(2)) while updating EC RAM.
-            self.rmw_ec_bits_locked(
-                guard,
-                ramfan_reg::AP_OEM_6,
-                0,
-                ramfan_flags::ENABLE_UNIVERSAL_FAN_CTRL,
-            )?;
-            // 2. Enable independent CPU/GPU split tables (0x07C5 BIT(7)).
-            self.rmw_ec_bits_locked(
-                guard,
-                ramfan_reg::UNIVERSAL_FAN_CTRL,
-                ramfan_flags::SPLIT_TABLES,
-                0,
-            )?;
-            // 3. Write CPU & GPU RamFan 1.5 tables (0x0F00..=0x0F5F, skipping DownT[0]).
-            self.write_ramfan_table_locked(
-                guard,
-                ramfan_reg::CPU_UP_BASE,
-                ramfan_reg::CPU_DOWN_BASE,
-                ramfan_reg::CPU_DUTY_BASE,
-                &cpu_table,
-            )?;
-            self.write_ramfan_table_locked(
-                guard,
-                ramfan_reg::GPU_UP_BASE,
-                ramfan_reg::GPU_DOWN_BASE,
-                ramfan_reg::GPU_DUTY_BASE,
-                &gpu_table,
-            )?;
-            // 4. Verify both CPU and GPU tables are populated before latching.
-            if self.transport.read_ec_byte(ramfan_reg::CPU_UP_BASE)? == 0
-                && self.transport.read_ec_byte(ramfan_reg::CPU_UP_BASE + 1)? == 0
-            {
-                return Err(PlatformError::InvalidArgument(
-                    "RamFan 1.5 verification failed: EC[0x0F00..=0x0F01] are zero",
-                ));
-            }
-            if self.transport.read_ec_byte(ramfan_reg::GPU_UP_BASE)? == 0
-                && self.transport.read_ec_byte(ramfan_reg::GPU_UP_BASE + 1)? == 0
-            {
-                return Err(PlatformError::InvalidArgument(
-                    "RamFan 1.5 verification failed: EC[0x0F30..=0x0F31] are zero",
-                ));
-            }
-            // 5. Latch custom table (0x07C6 BIT(2)) via masked RMW preserving BIT(6).
-            self.rmw_ec_bits_locked(
-                guard,
-                ramfan_reg::AP_OEM_6,
-                ramfan_flags::ENABLE_UNIVERSAL_FAN_CTRL,
-                0,
-            )?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let _ = self.rmw_ec_bits_locked(
-                guard,
-                ramfan_reg::AP_OEM_6,
-                0,
-                ramfan_flags::ENABLE_UNIVERSAL_FAN_CTRL,
-            );
-            return Err(err);
-        }
         Ok(())
     }
 
@@ -2575,8 +2444,7 @@ mod tests {
 
     #[test]
     fn windows_wmi_0x1a_legacy_dual_fan_rollback_perf_rollback_and_boost_preserve() {
-        // (a) Non-RamFan 0x1A: cold-start GPU write drives CPU_FAN_DUTY to 200 and rolls it back
-        //     on GPU_FAN_DUTY write failure.
+        // (a) Non-RamFan 0x1A: manual fan writes are fail-closed and leave EC duty registers untouched.
         let transport = Arc::new(MockWmiEcTransport::new(true));
         transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
         transport.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, 0x00);
@@ -2643,7 +2511,7 @@ mod tests {
         );
         transport.set_fail_write_reg(None);
 
-        // (c) RamFan 1.5 apply_ramfan_curve_locked failure preserves explicit_fan_boost.
+        // (c) Fail-closed manual fan write on RamFan 1.5 0x1A preserves explicit_fan_boost.
         let ramfan_transport = Arc::new(MockWmiEcTransport::new(true));
         ramfan_transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
         ramfan_transport.set_reg(

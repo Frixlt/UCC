@@ -348,8 +348,11 @@ impl PowerPolicy {
             return false;
         }
 
-        let key = (owner.to_string(), name.to_string());
-        if let Some(existing) = self.requests.get_mut(&key) {
+        if let Some((_, existing)) = self
+            .requests
+            .iter_mut()
+            .find(|((o, n), _)| o == owner && n == name)
+        {
             if existing.reason != reason || existing.mode != mode {
                 existing.reason.clear();
                 existing.reason.push_str(reason);
@@ -369,7 +372,7 @@ impl PowerPolicy {
         }
 
         self.requests.insert(
-            key,
+            (owner.to_string(), name.to_string()),
             AppPowerRequest {
                 reason: reason.to_string(),
                 mode: mode.to_string(),
@@ -381,10 +384,9 @@ impl PowerPolicy {
 
     /// Unregisters an existing application request.
     pub fn unregister_request(&mut self, owner: &str, name: &str) -> bool {
-        let removed = self
-            .requests
-            .remove(&(owner.to_string(), name.to_string()))
-            .is_some();
+        let before = self.requests.len();
+        self.requests.retain(|k, _| !(k.0 == owner && k.1 == name));
+        let removed = self.requests.len() != before;
         if removed {
             self.revision = self.revision.wrapping_add(1);
         }

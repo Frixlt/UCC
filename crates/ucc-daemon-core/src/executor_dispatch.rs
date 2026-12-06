@@ -70,7 +70,13 @@ impl ActionExecutor {
             (String::new(), String::new())
         };
         let durability_unknown = snap.applied.durability_unknown;
+        let prev_transition_unknown = snap.transition_status == TransitionStatus::Unknown;
         drop(snap);
+        let became_unknown = || {
+            let post = self.state_store.load();
+            (!durability_unknown && post.applied.durability_unknown)
+                || (!prev_transition_unknown && post.transition_status == TransitionStatus::Unknown)
+        };
 
         match env.request.payload {
             ActionPayload::Core(cmd @ CoreCommand::SetSensorDataCollectionStatus { enabled }) => {
@@ -253,6 +259,11 @@ impl ActionExecutor {
                                 port.clear_temp_profile()
                             };
                         if let Err(err) = io_res {
+                            if became_unknown() {
+                                return ActionOutcome::OutcomeUnknown {
+                                    correlation_id: env.correlation_id,
+                                };
+                            }
                             if let Some(prev) = prev_snapshot {
                                 self.lease_manager.restore_snapshot(prev);
                             } else {
@@ -261,13 +272,6 @@ impl ActionExecutor {
                                     &env.auth,
                                     now_ns,
                                 );
-                            }
-                            if !durability_unknown
-                                && self.state_store.load().applied.durability_unknown
-                            {
-                                return ActionOutcome::OutcomeUnknown {
-                                    correlation_id: env.correlation_id,
-                                };
                             }
                             return ActionOutcome::Rejected(err);
                         }
@@ -322,9 +326,10 @@ impl ActionExecutor {
             ActionPayload::Core(CoreCommand::ClearTempProfile) => {
                 let revoked = self
                     .lease_manager
-                    .revoke_profile_bound_authorized_with_snapshots(
+                    .revoke_profile_bound_authorized_with_snapshots_at(
                         &LeaseResource::TempProfile,
                         &env.auth,
+                        Some(now_ns),
                     );
                 match self.reconcile_temp_profile_locked(now_ns) {
                     Ok(changed) => {
@@ -361,8 +366,7 @@ impl ActionExecutor {
                         }
                     }
                     Err(err) => {
-                        if !durability_unknown && self.state_store.load().applied.durability_unknown
-                        {
+                        if became_unknown() {
                             ActionOutcome::OutcomeUnknown {
                                 correlation_id: env.correlation_id,
                             }
@@ -434,6 +438,11 @@ impl ActionExecutor {
                                         port.clear_temp_profile()
                                     };
                                     if let Err(err) = io_res {
+                                        if became_unknown() {
+                                            return ActionOutcome::OutcomeUnknown {
+                                                correlation_id: env.correlation_id,
+                                            };
+                                        }
                                         if let Some(prev) = prev_snapshot {
                                             self.lease_manager.restore_snapshot(prev);
                                         } else {
@@ -442,13 +451,6 @@ impl ActionExecutor {
                                                 &env.auth,
                                                 now_ns,
                                             );
-                                        }
-                                        if !durability_unknown
-                                            && self.state_store.load().applied.durability_unknown
-                                        {
-                                            return ActionOutcome::OutcomeUnknown {
-                                                correlation_id: env.correlation_id,
-                                            };
                                         }
                                         return ActionOutcome::Rejected(err);
                                     }
@@ -545,9 +547,7 @@ impl ActionExecutor {
                                     }
                                 }
                                 Err(err) => {
-                                    if !durability_unknown
-                                        && self.state_store.load().applied.durability_unknown
-                                    {
+                                    if became_unknown() {
                                         ActionOutcome::OutcomeUnknown {
                                             correlation_id: env.correlation_id,
                                         }
@@ -641,8 +641,7 @@ impl ActionExecutor {
                         }
                     }
                     Err(err) => {
-                        if !durability_unknown && self.state_store.load().applied.durability_unknown
-                        {
+                        if became_unknown() {
                             ActionOutcome::OutcomeUnknown {
                                 correlation_id: env.correlation_id,
                             }

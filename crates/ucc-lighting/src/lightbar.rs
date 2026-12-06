@@ -2,6 +2,7 @@
 
 //! Front lightbar controller (`M6.3`–`M6.6`) ported from `LightbarController.hpp`.
 
+#[cfg(test)]
 use crate::hid_transport::LIGHTBAR_FRONT_ZONES;
 use crate::transport::{LightbarCapabilities, LightingError, LightingTransport, RgbColor};
 use serde::{Deserialize, Serialize};
@@ -270,7 +271,6 @@ impl Default for LightbarSettings {
 fn parse_u8_range(val: &Value, err_msg: &str) -> Result<u8, LightingError> {
     let n = val
         .as_i64()
-        .filter(|_| !val.is_boolean())
         .ok_or_else(|| LightingError::InvalidConfig(err_msg.into()))?;
     if !(0..=255).contains(&n) {
         return Err(LightingError::InvalidConfig(err_msg.into()));
@@ -932,6 +932,7 @@ impl LightbarController {
             self.config.managed = false;
             if self.caps.is_some() {
                 self.write_color_result(RgbColor::BLACK)?;
+                self.write_brightness_result(0)?;
             }
         }
         if let Some(err) = logo_err {
@@ -957,10 +958,7 @@ impl LightbarController {
                     self.last_error = err.to_string();
                     return Err(err);
                 }
-                let shared_zone_logo = self
-                    .caps
-                    .as_ref()
-                    .is_some_and(|c| c.zones > LIGHTBAR_FRONT_ZONES);
+                let shared_zone_logo = !self.transport.lid_logo_off_extinguishes_front();
                 if !shared_zone_logo {
                     // 048D:7001 `write_lid_logo(false)` issues `0x08 0x05` which extinguishes
                     // the front bar; invalidate dedup cache so lid-open restores it cleanly.
@@ -1185,7 +1183,16 @@ impl LightbarController {
                 if logo.effective_profile(self.power_mode).color_mode == LightbarColorMode::Auto {
                     let (on, rgb, br) = self.resolve_lid_logo_idle_with_kbd(&logo, kbd_majority);
                     if on && self.lid_logo_last_written_color != Some(rgb) {
-                        let _ = self.write_lid_logo_raw(true, rgb, br);
+                        match self.write_lid_logo_raw(true, rgb, br) {
+                            Ok(()) => {
+                                self.last_ok = true;
+                                self.last_error.clear();
+                            }
+                            Err(e) => {
+                                self.last_ok = false;
+                                self.last_error = e.to_string();
+                            }
+                        }
                     }
                 }
             }
@@ -1300,10 +1307,7 @@ impl LightbarController {
             return Ok(());
         }
 
-        let shared_zone_logo = self
-            .caps
-            .as_ref()
-            .is_some_and(|c| c.zones > LIGHTBAR_FRONT_ZONES);
+        let shared_zone_logo = !self.transport.lid_logo_off_extinguishes_front();
 
         let front_completing =
             front_elapsed.is_some_and(|e| e >= self.active_animation.duration_ms());
@@ -1647,10 +1651,7 @@ impl LightbarController {
                 .then_some(idle_color)
         });
         let has_logo = self.has_lid_logo;
-        let shared_zone_logo = self
-            .caps
-            .as_ref()
-            .is_some_and(|c| c.zones > LIGHTBAR_FRONT_ZONES);
+        let shared_zone_logo = !self.transport.lid_logo_off_extinguishes_front();
         let lid_logo_idle = if !self.lid_logo_animating && has_logo {
             self.config
                 .lid_logo

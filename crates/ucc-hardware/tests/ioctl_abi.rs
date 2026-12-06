@@ -184,19 +184,10 @@ fn cpp_header_ioctl_abi_matches_rust_byte_for_byte() {
     }
     cpp.push_str("  return 0;\n}\n");
 
-    let tag = format!("ucc_ioctl_abi_{}", std::process::id());
-    let src_path = std::env::temp_dir().join(format!("{tag}.cpp"));
-    let bin_path = std::env::temp_dir().join(&tag);
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("ucc_ioctl_abi.cpp");
+    let bin_path = tmp.path().join("ucc_ioctl_abi");
     std::fs::write(&src_path, &cpp).unwrap();
-
-    struct Cleanup(PathBuf, PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-            let _ = std::fs::remove_file(&self.1);
-        }
-    }
-    let _cleanup = Cleanup(src_path.clone(), bin_path.clone());
 
     let compile = Command::new("c++")
         .arg("-std=c++17")

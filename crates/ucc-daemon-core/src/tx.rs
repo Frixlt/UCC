@@ -646,7 +646,7 @@ impl ProfileTxEngine {
         req: &TxRequest,
         steps: &[&dyn TxStep],
         mut entries: Vec<JournalEntry>,
-        reason: String,
+        mut reason: String,
         mut journal_write_degraded: bool,
     ) -> TxExecutionReport {
         let mut degraded_domains: Vec<HardwareDomain> = Vec::new();
@@ -687,7 +687,7 @@ impl ProfileTxEngine {
                         degraded_domains.push(steps[j].domain());
                     }
                 }
-                let _ = io_err;
+                reason = format!("{reason}; compensation journal write failed: {io_err}");
                 break;
             }
 

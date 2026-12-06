@@ -79,7 +79,8 @@ impl DomainMask {
     }
 }
 
-/// Priority classes enforced by `HardwareArbiter` (`P0 > P1 > P2 > P3 > P4`).
+/// Priority classes enforced by `HardwareArbiter` (`P0` highest urgency, `P4` lowest).
+/// Note: derived `Ord` orders by numeric tier rank (`P0Safety < P4Telemetry`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum ArbiterPriority {
@@ -271,7 +272,6 @@ impl DomainQueue {
         }
         if self.consecutive_above_p4 >= 16 {
             if let Some(t) = Self::pop_live(&mut self.p4, &mut aborted) {
-                self.consecutive_high_pri = 0;
                 self.consecutive_above_p4 = 0;
                 return (pruned_p0, aborted, Some((ArbiterPriority::P4Telemetry, t)));
             }

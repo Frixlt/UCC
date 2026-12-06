@@ -111,10 +111,10 @@ impl FanCurve {
             }
 
             if temp > prev.temp && temp < entry.temp {
-                let temp_diff = i64::from(entry.temp) - i64::from(prev.temp);
-                if temp_diff == 0 || prev.speed == entry.speed {
+                if prev.speed == entry.speed {
                     return prev.speed as i32;
                 }
+                let temp_diff = i64::from(entry.temp) - i64::from(prev.temp);
                 let dt = i64::from(temp) - i64::from(prev.temp);
                 let ds = i64::from(entry.speed) - i64::from(prev.speed);
                 // Exact non-negative rational value: (prev.speed * temp_diff + dt * ds) / temp_diff.

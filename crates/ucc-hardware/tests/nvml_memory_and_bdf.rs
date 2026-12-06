@@ -225,6 +225,32 @@ fn compile_power_fail_bdf_nvml(dir: &Path) -> PathBuf {
     so
 }
 
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    fn set(pairs: &[(&'static str, std::ffi::OsString)]) -> Self {
+        let mut saved = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            saved.push((*k, std::env::var_os(k)));
+            std::env::set_var(k, v);
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, prev) in self.saved.iter().rev() {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
 fn gpu(root: &Path, bdf: &str, status: &str) -> PathBuf {
     let dev = root.join(bdf);
     fs::create_dir_all(dev.join("power")).unwrap();
@@ -236,9 +262,11 @@ fn gpu(root: &Path, bdf: &str, status: &str) -> PathBuf {
 
 #[test]
 fn hotplug_does_not_change_the_selected_active_pci_device() {
+    let _lock = NVML_REMEDIATION_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let mock = compile_hotplug_bdf_nvml(tmp.path());
-    let _lock = NVML_REMEDIATION_MUTEX.lock().unwrap();
     let lib = unsafe { Library::new(&mock).unwrap() };
 
     let pci = tmp.path().join("pci");
@@ -248,11 +276,18 @@ fn hotplug_does_not_change_the_selected_active_pci_device() {
     let wrapper =
         unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), &mock) }.unwrap();
     fs::write(orig.join("power/runtime_status"), "active").unwrap();
-    std::env::set_var("UCC_E16_FIXTURE_HOTPLUG_FROM", incoming);
-    std::env::set_var("UCC_E16_FIXTURE_HOTPLUG_TO", &target);
+    let _env = EnvGuard::set(&[
+        (
+            "UCC_E16_FIXTURE_HOTPLUG_FROM",
+            incoming.as_os_str().to_os_string(),
+        ),
+        (
+            "UCC_E16_FIXTURE_HOTPLUG_TO",
+            target.as_os_str().to_os_string(),
+        ),
+    ]);
     let result = wrapper.get_telemetry(0).map(|sample| sample.temperature_c);
-    std::env::remove_var("UCC_E16_FIXTURE_HOTPLUG_FROM");
-    std::env::remove_var("UCC_E16_FIXTURE_HOTPLUG_TO");
+    drop(_env);
     assert!(target.exists());
     let selected_new_gpu = unsafe {
         lib.get::<unsafe extern "C" fn() -> u32>(b"nvmlAuditSelectedNewGpu")
@@ -266,9 +301,11 @@ fn hotplug_does_not_change_the_selected_active_pci_device() {
 
 #[test]
 fn index_only_driver_rejects_multiple_gpus_even_when_all_active() {
+    let _lock = NVML_REMEDIATION_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_extra_nvml_index(lib_dir.path());
-    let _lock = NVML_REMEDIATION_MUTEX.lock().unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     gpu(dir.path(), "0000:02:00.0", "active");
@@ -291,9 +328,11 @@ fn index_only_driver_rejects_multiple_gpus_even_when_all_active() {
 
 #[test]
 fn bdf_lookup_allows_explicit_target_when_another_gpu_is_suspended() {
+    let _lock = NVML_REMEDIATION_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_extra_nvml_bdf_with_flags(lib_dir.path());
-    let _lock = NVML_REMEDIATION_MUTEX.lock().unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     gpu(dir.path(), "0000:02:00.0", "suspended");
@@ -320,9 +359,11 @@ fn bdf_lookup_allows_explicit_target_when_another_gpu_is_suspended() {
 
 #[test]
 fn index_only_driver_requires_an_unambiguous_singleton_in_both_views() {
+    let _lock = NVML_REMEDIATION_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let mock = compile_index_probes_nvml(dir.path());
-    let _lock = NVML_REMEDIATION_MUTEX.lock().unwrap();
     let pci = dir.path().join("pci");
     let device = pci.join("0000:03:00.0");
     fs::create_dir_all(device.join("power")).unwrap();
@@ -361,9 +402,11 @@ fn bdf_fixture_with_failures(dir: &Path, library: PathBuf) -> (NvmlWrapper, Libr
 
 #[test]
 fn driver_sensor_failure_is_not_reported_as_zero_degrees() {
+    let _lock = NVML_REMEDIATION_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let library = compile_failing_bdf_nvml(dir.path());
-    let _lock = NVML_REMEDIATION_MUTEX.lock().unwrap();
     let (nvml, _) = bdf_fixture_with_failures(dir.path(), library);
     let result = nvml
         .get_telemetry_by_bdf("0000:03:00.0")
@@ -377,9 +420,11 @@ fn driver_sensor_failure_is_not_reported_as_zero_degrees() {
 
 #[test]
 fn power_write_requires_known_driver_constraints() {
+    let _lock = NVML_REMEDIATION_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let library = compile_failing_bdf_nvml(dir.path());
-    let _lock = NVML_REMEDIATION_MUTEX.lock().unwrap();
     let (nvml, lib) = bdf_fixture_with_failures(dir.path(), library);
     let result = nvml.set_power_limit_by_bdf("0000:03:00.0", 45_000);
     let writes = unsafe {
@@ -394,9 +439,11 @@ fn power_write_requires_known_driver_constraints() {
 
 #[test]
 fn index_only_rechecks_count_after_driver_topology_changes() {
+    let _lock = NVML_REMEDIATION_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let so = compile_topology_change_nvml(dir.path());
-    let _lock = NVML_REMEDIATION_MUTEX.lock().unwrap();
     let pci = dir.path().join("pci");
     let dev = pci.join("0000:03:00.0");
     fs::create_dir_all(dev.join("power")).unwrap();
@@ -419,9 +466,11 @@ fn index_only_rechecks_count_after_driver_topology_changes() {
 
 #[test]
 fn power_sensor_failure_does_not_produce_a_zero_sample() {
+    let _lock = NVML_REMEDIATION_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let so = compile_power_fail_bdf_nvml(dir.path());
-    let _lock = NVML_REMEDIATION_MUTEX.lock().unwrap();
     let pci = dir.path().join("pci");
     let dev = pci.join("0000:03:00.0");
     fs::create_dir_all(dev.join("power")).unwrap();

@@ -61,6 +61,23 @@ impl P0SafetyHardwarePort for CountingP0Hw {
     }
 }
 
+struct BarrierGuard(Option<Arc<Barrier>>);
+impl BarrierGuard {
+    fn new(b: Arc<Barrier>) -> Self {
+        Self(Some(b))
+    }
+    fn release(&mut self) {
+        if let Some(b) = self.0.take() {
+            b.wait();
+        }
+    }
+}
+impl Drop for BarrierGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 #[test]
 fn lease_security_safety_renew_spoofed_internal_and_power_inhibit_multi() {
     let lm = LeaseManager::new(LeaseQuotas::default());
@@ -212,6 +229,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let t_susp = std::thread::spawn(move || lc3_t.suspend(hw3_t));
     // Guarantee suspend() is mid-triad inside set_pwup before shutdown() enters!
     entered.wait();
+    let mut release_guard = BarrierGuard::new(Arc::clone(&release));
     let lc3_s = Arc::clone(&lc3);
     let hw3_s = Arc::clone(&hw3);
     let t_shut = std::thread::spawn(move || lc3_s.shutdown(hw3_s));
@@ -224,7 +242,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
         );
         std::thread::yield_now();
     }
-    release.wait();
+    release_guard.release();
     let susp_rep = t_susp.join().expect("suspend join").expect("suspend ok");
     let shut_rep = t_shut.join().expect("shutdown join");
     assert!(susp_rep.all_ok());
@@ -262,11 +280,12 @@ fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
         }));
     }
     entered.wait();
+    let mut release_guard = BarrierGuard::new(Arc::clone(&release));
     let t0 = Instant::now();
     arb.shutdown_workers();
     // Shared 200ms budget (not 3 * 200ms = 600ms).
     assert!(t0.elapsed() < Duration::from_millis(450));
-    release.wait();
+    release_guard.release();
     for h in handles {
         h.join().expect("join wedged caller");
     }
@@ -576,6 +595,7 @@ fn telemetry_arm_watchdog_after_resume_stale_p4_and_executor_redaction_and_gates
         );
     });
     ble_entered.wait();
+    let mut ble_release_guard = BarrierGuard::new(Arc::clone(&ble_release));
     let cool = Arc::new(CoolingController::new(
         Arc::clone(&arb_cool),
         Arc::clone(&ss_cool),
@@ -606,7 +626,7 @@ fn telemetry_arm_watchdog_after_resume_stale_p4_and_executor_redaction_and_gates
     ss_cool.commit_transition(|st| {
         st.observed.thermal_safety = ThermalSafetyState::SensorInvalid;
     });
-    ble_release.wait();
+    ble_release_guard.release();
     let err = pump_thread
         .join()
         .expect("pump join")

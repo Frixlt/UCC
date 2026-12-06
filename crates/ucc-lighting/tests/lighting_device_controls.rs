@@ -426,7 +426,7 @@ fn keyboard_apply_states_json_and_profile_json_validation() {
                 blue: 100,
             },
             KeyboardBacklightState {
-                brightness: 50,
+                brightness: 0,
                 red: 255,
                 green: 0,
                 blue: 42,
@@ -509,7 +509,7 @@ fn lightbar_low_nonzero_brightness_floors_to_one_and_keyboard_clamps_current_sta
         }
     }))
     .expect("configure zero lightbar");
-    assert!(lb.trigger(true));
+    assert!(!lb.trigger(true));
     assert!(
         lb_mock
             .ops()

@@ -43,6 +43,16 @@ impl IdempotencyCache {
         key: String,
         request_digest: [u8; 32],
     ) -> Result<(Arc<str>, Arc<str>), ActionError> {
+        if self
+            .entries
+            .get(principal)
+            .is_some_and(|m| m.contains_key(key.as_str()))
+        {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::IdempotencyConflict,
+                "idempotency key already exists in cache",
+            ));
+        }
         if self.in_flight_global >= MAX_IDEMPOTENCY_GLOBAL {
             return Err(ActionError::retryable(
                 ActionErrorCode::QueueFull,
@@ -64,11 +74,6 @@ impl IdempotencyCache {
             .entries
             .get_key_value(principal)
             .map(|(k, _)| k)
-            .or_else(|| {
-                self.per_principal_order
-                    .get_key_value(principal)
-                    .map(|(k, _)| k)
-            })
             .map_or_else(|| Arc::from(principal), Arc::clone);
         let key_arc: Arc<str> = Arc::from(key);
         self.in_flight_global += 1;
