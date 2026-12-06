@@ -4,6 +4,7 @@ pub mod cooler;
 pub mod cpu;
 pub mod detection;
 pub mod devices;
+pub mod drm_kms;
 pub mod fan_controller;
 pub mod ioctl;
 pub mod nvml;
