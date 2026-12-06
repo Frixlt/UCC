@@ -52,7 +52,7 @@ static int methodTimeoutMs( const QString &method )
   // Polkit-gated Control and ManageHardware setters can wait up to 30 s for an
   // interactive authentication dialog; give them a 35 s D-Bus timeout so they
   // do not time out prematurely. Kept sorted for O(log N) binary_search.
-  static constexpr std::array< QLatin1String, 52 > kPolkitMethods = {
+  static constexpr std::array< QLatin1String, 53 > kPolkitMethods = {
     QLatin1String( "AddCustomProfile" ),
     QLatin1String( "ApplyFanProfiles" ),
     QLatin1String( "ApplyProfile" ),
@@ -100,6 +100,7 @@ static int methodTimeoutMs( const QString &method )
     QLatin1String( "SetWaterCoolerPumpVoltage" ),
     QLatin1String( "SetWebcam" ),
     QLatin1String( "TriggerLightbarAnimation" ),
+    QLatin1String( "TriggerLightbarNotification" ),
     QLatin1String( "TurnOffWaterCoolerFan" ),
     QLatin1String( "TurnOffWaterCoolerLED" ),
     QLatin1String( "TurnOffWaterCoolerPump" ),

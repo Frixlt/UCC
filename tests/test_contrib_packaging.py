@@ -310,8 +310,12 @@ class Repro1d07126ContribTest(unittest.TestCase):
             content = wf.read_text(encoding='utf-8')
             if not re.search(r'(?m)^\s*permissions\s*:', content):
                 missing_permissions.append(wf.name)
-            for ref in re.findall(r'(?m)^\s*-?\s*uses:\s*([^\s#]+@(?:master|main))\b', content):
-                unpinned_actions.append(f'{wf.name}: {ref}')
+            for ref in re.findall(r'(?m)^\s*-?\s*uses:\s*([^\s#]+@[^\s#]+)', content):
+                if ref.startswith('./'):
+                    continue
+                tag = ref.rsplit('@', 1)[1]
+                if not re.fullmatch(r'[0-9a-f]{40}', tag):
+                    unpinned_actions.append(f'{wf.name}: {ref}')
 
         self.assertFalse(
             missing_permissions,

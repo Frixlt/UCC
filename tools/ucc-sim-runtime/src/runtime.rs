@@ -177,7 +177,10 @@ impl SimRuntime {
                 threshold_c,
                 override_duty,
             } => {
-                if self.ports.hardware.cpu_temp_c >= *threshold_c {
+                if !self.ports.hardware.cpu_temp_c.is_finite()
+                    || !threshold_c.is_finite()
+                    || self.ports.hardware.cpu_temp_c >= *threshold_c
+                {
                     self.ports.inject_ec_autonomous_write(
                         &ResourceKey::FanDuty(0),
                         ResourceValue::Int(*override_duty),

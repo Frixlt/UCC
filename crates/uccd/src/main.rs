@@ -181,12 +181,18 @@ fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_in
     else {
         return;
     };
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-    let Ok(file) = opts.open(pid_path) else {
+    let Ok(fd) = nix::fcntl::openat(
+        &dir_file,
+        file_name,
+        nix::fcntl::OFlag::O_RDONLY
+            | nix::fcntl::OFlag::O_NOFOLLOW
+            | nix::fcntl::OFlag::O_CLOEXEC
+            | nix::fcntl::OFlag::O_NONBLOCK,
+        nix::sys::stat::Mode::empty(),
+    ) else {
         return;
     };
+    let file = fs::File::from(fd);
     let Ok(st) = fstat(&file) else {
         return;
     };

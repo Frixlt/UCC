@@ -57,24 +57,44 @@ fn parse_args() -> Result<CliArgs, String> {
             raw.into_string()
                 .map_err(|_| format!("{flag} value is not valid UTF-8"))
         };
+    let mut seen_repo_root = false;
+    let mut seen_hil_snapshot = false;
+    let mut seen_out_report = false;
+    let mut seen_max_steps = false;
     while let Some(raw_arg) = args.next() {
         let arg = raw_arg
             .into_string()
             .map_err(|_| "CLI argument is not valid UTF-8".to_string())?;
         match arg.as_str() {
             "--repo-root" => {
+                if seen_repo_root {
+                    return Err("duplicate flag --repo-root".to_string());
+                }
+                seen_repo_root = true;
                 let v = next_utf8(&mut args, "--repo-root", "path")?;
                 repo_root = validate_path_arg("--repo-root", v)?;
             }
             "--hil-snapshot" => {
+                if seen_hil_snapshot {
+                    return Err("duplicate flag --hil-snapshot".to_string());
+                }
+                seen_hil_snapshot = true;
                 let v = next_utf8(&mut args, "--hil-snapshot", "path")?;
                 hil_snapshot = Some(validate_path_arg("--hil-snapshot", v)?);
             }
             "--out-report" => {
+                if seen_out_report {
+                    return Err("duplicate flag --out-report".to_string());
+                }
+                seen_out_report = true;
                 let v = next_utf8(&mut args, "--out-report", "path")?;
                 out_report = Some(validate_path_arg("--out-report", v)?);
             }
             "--max-steps" => {
+                if seen_max_steps {
+                    return Err("duplicate flag --max-steps".to_string());
+                }
+                seen_max_steps = true;
                 let v = next_utf8(&mut args, "--max-steps", "u64")?;
                 max_steps = v
                     .parse::<u64>()
@@ -758,11 +778,12 @@ fn run() -> Result<bool, String> {
         passed: bool,
     }
     let mut diffs: Vec<DiffRow> = Vec::new();
-    let mut hil_all_ok = true;
+    let mut hil_all_ok: Option<bool> = None;
     let mut board_str = String::new();
     let mut bios_str = String::new();
 
     if let Some(ref snap) = hil {
+        hil_all_ok = Some(true);
         board_str = snap.dmi_board.clone();
         bios_str = snap.dmi_bios.clone();
         let checks: &[(u16, &str, &str)] = &[
@@ -790,7 +811,7 @@ fn run() -> Result<bool, String> {
                 _ => false,
             };
             if !passed {
-                hil_all_ok = false;
+                hil_all_ok = Some(false);
             }
             diffs.push(DiffRow {
                 addr,
@@ -811,7 +832,7 @@ fn run() -> Result<bool, String> {
     }
     let xram_sha256 = sha256_hex(&xram_slice);
 
-    let overall_ok = core_milestones_ok && hil_all_ok;
+    let overall_ok = core_milestones_ok && hil_all_ok.unwrap_or(true);
 
     // Build sanitized deterministic JSON report (NO local paths, NO OEM ROM bytes).
     let mut json = String::new();
@@ -887,7 +908,12 @@ fn run() -> Result<bool, String> {
     json.push_str("  ],\n");
     json.push_str("  \"hil_comparison\": {\n");
     json.push_str(&format!("    \"compared\": {},\n", hil.is_some()));
-    json.push_str(&format!("    \"all_passed\": {},\n", hil_all_ok));
+    let hil_all_ok_str = match hil_all_ok {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    };
+    json.push_str(&format!("    \"all_passed\": {hil_all_ok_str},\n"));
     json.push_str("    \"checks\": [\n");
     for (idx, d) in diffs.iter().enumerate() {
         let comma = if idx + 1 < diffs.len() { "," } else { "" };
@@ -912,7 +938,20 @@ fn run() -> Result<bool, String> {
                 fs::create_dir_all(parent).map_err(|e| format!("create report dir: {e}"))?;
             }
         }
-        fs::write(&out_path, &json).map_err(|e| format!("write report: {e}"))?;
+        if let Ok(meta) = fs::symlink_metadata(&out_path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to overwrite symlink report path '{}'",
+                    out_path.display()
+                ));
+            }
+        }
+        let tmp_path = out_path.with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, &json).map_err(|e| format!("write temp report: {e}"))?;
+        fs::rename(&tmp_path, &out_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("rename report: {e}")
+        })?;
     } else {
         print!("{json}");
     }

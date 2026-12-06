@@ -31,10 +31,14 @@ fi
 package() {
 	local _srcroot
 	if [[ -n "${UCC_SOURCE_DIR:-}" ]]; then
-		if [[ -f "${UCC_SOURCE_DIR}/kernel/uwcc-rs/Kbuild" ]]; then
-			_srcroot="$(cd "${UCC_SOURCE_DIR}/kernel/uwcc-rs" && pwd)"
+		local _src_base="${UCC_SOURCE_DIR}"
+		if [[ "${_src_base}" != /* ]]; then
+			_src_base="${startdir}/${_src_base}"
+		fi
+		if [[ -f "${_src_base}/kernel/uwcc-rs/Kbuild" ]]; then
+			_srcroot="$(cd "${_src_base}/kernel/uwcc-rs" && pwd)"
 		else
-			_srcroot="$(cd "${UCC_SOURCE_DIR}" && pwd)"
+			_srcroot="$(cd "${_src_base}" && pwd)"
 		fi
 	elif [[ -f "${startdir}/../../Kbuild" ]]; then
 		_srcroot="$(cd "${startdir}/../.." && pwd)"

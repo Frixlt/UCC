@@ -472,6 +472,15 @@ impl ActionPayload {
                 }
                 for (k, v) in entries {
                     validate_identifier(k, "SetBatchStateMap key")?;
+                    if !matches!(
+                        k.as_str(),
+                        "power_ac" | "power_type_c" | "power_bat" | "power_wc"
+                    ) {
+                        return Err(ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            format!("SetBatchStateMap state_key '{k}' is not a valid power state"),
+                        ));
+                    }
                     validate_identifier(v, "SetBatchStateMap value")?;
                 }
             }
@@ -577,6 +586,12 @@ impl ActionPayload {
             }
             CoreCommand::SetManualPowerMode { mode } => {
                 validate_identifier(mode, "mode")?;
+                if mode.parse::<ucc_core::ManualPowerMode>().is_err() {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("SetManualPowerMode mode '{mode}' must be 'auto', 'ac', 'type_c', or 'bat'"),
+                    ));
+                }
             }
             CoreCommand::SetChargeProfile { profile } => {
                 validate_identifier(profile, "charge profile")?;
@@ -589,6 +604,15 @@ impl ActionPayload {
                 profile_id,
             } => {
                 validate_identifier(state_key, "state_key")?;
+                if !matches!(
+                    state_key.as_str(),
+                    "power_ac" | "power_type_c" | "power_bat" | "power_wc"
+                ) {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("SetStateMap state_key '{state_key}' is not a valid power state"),
+                    ));
+                }
                 validate_identifier(profile_id, "profile_id")?;
             }
             CoreCommand::SetMuxBootMode { mode } => {

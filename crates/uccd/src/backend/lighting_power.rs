@@ -1589,8 +1589,13 @@ impl LiveUccdBackend {
         }
         let revoked_leases = self.facade.revoke_session_leases(owner) > 0;
         let mut policy = self.write_rw(&self.power_policy);
-        self.lock_mutex(&self.power_request_expiries)
-            .retain(|(req_owner, _), _| req_owner != owner);
+        {
+            let mut expiries = self.lock_mutex(&self.power_request_expiries);
+            expiries.retain(|(req_owner, _), _| req_owner != owner);
+            let next = expiries.values().copied().min().unwrap_or(u64::MAX);
+            self.next_power_request_expiry_ns
+                .store(next, Ordering::Release);
+        }
         let existed = policy.requests().keys().any(|(o, _)| o == owner);
         if existed {
             policy.remove_owner(owner);

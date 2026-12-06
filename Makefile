@@ -13,7 +13,7 @@ ifeq ($(VERSION),)
   VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
 endif
 
-# If VERSION is still empty, use 1.0.0 as fallback (matches Cargo.toml / CMakeLists.txt / PKGBUILD)
+# Generic fallback if all version sources (Cargo.toml / CMakeLists.txt / git) are unavailable
 ifeq ($(VERSION),)
   VERSION := 1.0.0
 endif
@@ -25,8 +25,8 @@ GITHASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 RELEASE_TS := 0.$(shell date +%Y%m%d.%H%M)
 
 # RPM and Debian prerelease versions use tilde (~) so 1.0.0~rc1 < 1.0.0
-RPM_VERSION := $(subst -,~,$(VERSION))
-DEB_VERSION := $(subst -,~,$(VERSION))
+RPM_VERSION := $(shell printf '%s' "$(VERSION)" | sed -E 's/-/~/; s/-/./g')
+DEB_VERSION := $(RPM_VERSION)
 
 # Canonical release archive name matching PKGBUILD and ucc.spec: ucc-<version>.tar.gz
 DISTNAME := ucc-$(VERSION)
@@ -106,7 +106,7 @@ rpm: dist
 	@sed -e 's/^%global dist_version .*/%global dist_version $(VERSION)/' \
 	     -e 's/^Version:.*/Version:        $(RPM_VERSION)/' \
 	     -e 's/^Release:.*/Release:        $(RELEASE_TS)/' \
-	     -e 's/Source0:.*/Source0:        $(ARCHIVE)/' \
+	     -e 's/^Source0:.*/Source0:        $(ARCHIVE)/' \
 	     ucc.spec > dist/rpmbuild/SPECS/ucc.spec
 	@rpmbuild -ba \
 		--define "_topdir $$(pwd)/dist/rpmbuild" \
@@ -125,7 +125,7 @@ srpm: dist
 	@sed -e 's/^%global dist_version .*/%global dist_version $(VERSION)/' \
 	     -e 's/^Version:.*/Version:        $(RPM_VERSION)/' \
 	     -e 's/^Release:.*/Release:        $(RELEASE_TS)/' \
-	     -e 's/Source0:.*/Source0:        $(ARCHIVE)/' \
+	     -e 's/^Source0:.*/Source0:        $(ARCHIVE)/' \
 	     ucc.spec > dist/rpmbuild/SPECS/ucc.spec
 	@rpmbuild -bs \
 		--define "_topdir $$(pwd)/dist/rpmbuild" \
@@ -138,10 +138,11 @@ srpm: dist
 deb: dist
 	@echo "Building Debian packages..."
 	@mkdir -p dist/deb
+	@rm -rf dist/deb/ucc-$(VERSION)
 	@cd dist/deb && tar xzf ../$(ARCHIVE)
 	@sed -i '1s/(\([^:)]*:\)\?[^)]*)/(\1$(DEB_VERSION)+$(RELEASE_TS))/' dist/deb/ucc-$(VERSION)/debian/changelog
 	@cd dist/deb/ucc-$(VERSION) && debuild -uc -us
-	@echo "Debian packages created in dist/"
+	@echo "Debian packages created in dist/deb/"
 
 arch:
 	@echo "Building Arch Linux package..."

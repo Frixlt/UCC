@@ -42,7 +42,7 @@
 +--------------------------------------------------------------------------------------+
 | PRIVILEGED SYSTEM LAYER (UID=0, systemd hardening: ProtectSystem=strict,             |
 | NoNewPrivileges=true, MemoryDenyWriteExecute=yes, CapabilityBoundingSet=             |
-| CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN)                                           |
+| CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN CAP_LINUX_IMMUTABLE)                       |
 |                                                                                      |
 |  +--------------------------------------------------------------------------------+  |
 |  | uccd (uccd.service, Type=dbus, BusName=com.uniwill.uccd, /run/uccd.pid flock)  |  |
@@ -314,7 +314,7 @@ D-Bus Caller (:1.xxx)
 | Шов (trait / модуль) | Текущая реализация Linux (`tuxedo_io`) | Нативный ядерный модуль `kernel/uwcc-rs` (`ADR-05`) | Кроссплатформенная реализация Windows (`ADR-06`) |
 |---|---|---|---|
 | `PlatformBackend` (`crates/ucc-hardware/src/platform.rs`) | `TuxedoIoBackend<TuxedoIoDevice>` (`/dev/tuxedo_io` ioctl) + `MockPlatformBackend` | `kernel/uwcc-rs` (`/dev/uwcc`, Rust `no_std` + `acpi_shim.c` для `INOU0000`: `ECRR`/`ECRW`, `SMRW`, `PWUP`, `validation.rs`, `ring_buffer.rs`, `uwcc_rs.rs`; Kernel Dead-Man Switch `UWCC_IOC_HEARTBEAT` реализован по `ADR-16` / `C03`) | `WindowsWmiEcBackend` поверх `WmiEcTransport` (`root\WMI` `AcpiTest_MULong` через встроенный `wmiacpi.sys`, без подписанного KMDF-драйвера; Windows GA к `v1.5`/`v2.0.0 GA`) |
-| `LightingTransport` (`crates/ucc-lighting/src/transport.rs`) | `SysfsLedTransport` (`/sys/bus/hid/drivers/ite_8291`, `/sys/class/leds/*`) | `UniwillHidTransport` поверх `HidDeviceTransport` (`/dev/hidraw*` для `048D:600B/CE00/7001/7000`, EC-питание полосы `0x767`/`0x768`) | `UniwillHidTransport` поверх `HidDeviceTransport` (`HidD_SetFeature` / `hidapi`) |
+| `LightingTransport` (`crates/ucc-lighting/src/transport.rs`) | `SysfsLedTransport` (`/sys/bus/hid/drivers/ite_8291`, `/sys/class/leds/*`) | `UniwillHidTransport` поверх `HidDeviceTransport` (`/dev/hidraw*` для `048D:600B/CE00/7001/7000`, EC-питание полосы `0x0748` (`EC_ADDR_LIGHTBAR_AC_CTRL`)) | `UniwillHidTransport` поверх `HidDeviceTransport` (`HidD_SetFeature` / `hidapi`) |
 | `ucc-dbus::ipc` + `ucc-config::platform_paths` | System D-Bus (`com.uniwill.uccd`), пути `/etc/ucc`, `~/.config/ucc`, `/run/ucc` | Без изменений (D-Bus API `com.uniwill.uccd` и интеграции Hyprland/Noctalia сохраняются) | JSON-RPC с newline-фреймингом (`encode_frame`/`decode_frame`/`dispatch_json_rpc`) поверх Named Pipe `\\.\pipe\ucc-rusted`; пути `%ProgramData%\ucc-rusted`, `%APPDATA%\ucc-rusted`, `%ProgramData%\ucc-rusted\run` |
 
 ### Граница модулей ОС (`#[cfg(unix)]` vs переносимый слой)

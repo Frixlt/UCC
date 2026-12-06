@@ -8,7 +8,7 @@ use zbus::zvariant::OwnedValue;
 static DEFAULT_BRIGHTNESS: AtomicI32 = AtomicI32::new(100);
 static ACTIVE_PROFILE_JSON: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
-/// Backend trait covering all 122 baseline D-Bus methods.
+/// Backend trait covering all 135 D-Bus methods.
 pub trait UccdBackend: Send + Sync + 'static {
     fn get_device_name(&self) -> String {
         "ucc-rusted Laptop".to_string()

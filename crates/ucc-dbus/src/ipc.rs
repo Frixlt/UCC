@@ -403,6 +403,12 @@ fn fan_profile_value_requires_manage_hardware_at(val: &Value, depth: usize) -> b
             } else {
                 fan_table_is_absent_or_empty(map.get("waterCoolerFan"))
             };
+            if ["tableCPU", "cpu", "tableGPU", "gpu"]
+                .iter()
+                .any(|k| map.get(*k).is_some_and(|v| !v.is_null() && !v.is_array()))
+            {
+                return true;
+            }
             if wc_fan_absent_or_empty
                 && (map.get("tableCPU").is_some_and(wc_fan_table_has_zero_speed)
                     || map.get("cpu").is_some_and(wc_fan_table_has_zero_speed)
@@ -418,9 +424,12 @@ fn fan_profile_value_requires_manage_hardware_at(val: &Value, depth: usize) -> b
                 _ => false,
             })
         }
-        Value::Array(arr) => arr
-            .iter()
-            .any(|item| fan_profile_value_requires_manage_hardware_at(item, depth)),
+        Value::Array(arr) => {
+            depth == 0
+                || arr
+                    .iter()
+                    .any(|item| fan_profile_value_requires_manage_hardware_at(item, depth + 1))
+        }
         _ => depth == 0,
     }
 }
@@ -567,7 +576,7 @@ fn profile_value_requires_manage_hardware(val: &Value) -> bool {
         fan.and_then(|f| f.get("manualFanSpeed"))
             .is_some_and(|v| match v {
                 Value::Null => false,
-                Value::Number(n) => n.as_i64().is_none_or(|s| s == 0),
+                Value::Number(n) => n.as_i64().is_none_or(|s| s == 0 || s < -1),
                 _ => true,
             });
     let has_wc_pump_table = fan

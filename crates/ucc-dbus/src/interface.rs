@@ -973,7 +973,7 @@ macro_rules! impl_uccd_methods {
                 status: &str,
             ) -> zbus::Result<()>;
 
-            // Methods (122)
+            // Methods (135)
             #[zbus(name = "GetDeviceName")]
             pub async fn get_device_name(
                 &self,

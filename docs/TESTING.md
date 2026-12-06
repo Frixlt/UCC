@@ -463,7 +463,7 @@ Run before any writes to hardware registers:
    - Switch to a manual mode (or enable the water cooler), run `systemctl suspend`, and resume.
    - Inspect `journalctl -u uccd-sleep.service -u uccd.service -b`:
      - `ucc-sleep prepare` applied `WakeupPolicy`, wrote `/run/ucc/sleep-state.json`, and stopped `uccd.service`;
-     - `ucc-sleep resume` started `uccd.service`, `uccd` restored saved state before claiming the bus name, and `/run/ucc/sleep-state.json` was removed.
+     - `ucc-sleep resume` started `uccd.service`, `uccd` restored saved state after claiming the bus name during hardware activation, and `/run/ucc/sleep-state.json` was removed.
 
 4. **CPU, Fans, and Lighting**:
    - Verify `cpu.enabledCores` (individual P/E core toggles, kernel-locked `cpu0` preservation, restoration of all cores on daemon stop).

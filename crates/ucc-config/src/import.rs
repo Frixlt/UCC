@@ -208,6 +208,7 @@ pub fn validate_tcc_fan_points(points: &[Value]) -> Result<Vec<TccFanPoint>, Con
         ));
     }
     let mut previous = -1_i64;
+    let mut prev_speed = 0_i64;
     let mut validated = Vec::with_capacity(points.len());
     for point in points {
         let obj = require_object(point, "Invalid TCC fan point")?;
@@ -223,12 +224,13 @@ pub fn validate_tcc_fan_points(points: &[Value]) -> Result<Vec<TccFanPoint>, Con
             speed_val,
             "Invalid TCC fan temperature/speed or point order",
         )?;
-        if !(previous < temp && temp <= 120) || !(0..=100).contains(&speed) {
+        if !(previous < temp && temp <= 120) || !(0..=100).contains(&speed) || speed < prev_speed {
             return Err(ConfigError::Validation(
                 "Invalid TCC fan temperature/speed or point order".to_string(),
             ));
         }
         previous = temp;
+        prev_speed = speed;
         validated.push(TccFanPoint { temp, speed });
     }
     Ok(validated)
@@ -242,13 +244,18 @@ pub fn validate_fan_points_slice(points: &[TccFanPoint]) -> Result<(), ConfigErr
         ));
     }
     let mut previous = -1_i64;
+    let mut prev_speed = 0_i64;
     for point in points {
-        if !(previous < point.temp && point.temp <= 120) || !(0..=100).contains(&point.speed) {
+        if !(previous < point.temp && point.temp <= 120)
+            || !(0..=100).contains(&point.speed)
+            || point.speed < prev_speed
+        {
             return Err(ConfigError::Validation(
                 "Invalid TCC fan temperature/speed or point order".to_string(),
             ));
         }
         previous = point.temp;
+        prev_speed = point.speed;
     }
     Ok(())
 }
@@ -761,6 +768,7 @@ pub fn merge_tcc(
         let table_gpu_val = serde_json::to_value(&table_gpu)?;
 
         let mut new_fan = Map::new();
+        validate_merge_tcc_pump_safety(fan)?;
         for key in [
             "useControl",
             "sameSpeed",
@@ -811,19 +819,33 @@ pub fn merge_tcc(
                 None | Some(Value::Null) => {
                     display.insert("refreshRate".to_string(), json!(-1));
                 }
-                Some(Value::Number(num)) if num.as_i64().is_none() => {
-                    let rate = num
-                        .as_f64()
-                        .filter(|r| r.is_finite() && (-1.0..=1000.0).contains(r))
-                        .ok_or_else(|| {
-                            ConfigError::Validation("Invalid display refreshRate".to_string())
-                        })?;
-                    display.insert(
-                        "refreshRate".to_string(),
-                        json!((rate + 0.5).floor() as i64),
-                    );
+                Some(Value::Number(num)) => {
+                    if let Some(i) = num.as_i64() {
+                        if i != -1 && !(1..=1000).contains(&i) {
+                            return Err(ConfigError::Validation(
+                                "Invalid display refreshRate".to_string(),
+                            ));
+                        }
+                    } else {
+                        let rate = num
+                            .as_f64()
+                            .filter(|r| r.is_finite() && (*r == -1.0 || (1.0..=1000.0).contains(r)))
+                            .ok_or_else(|| {
+                                ConfigError::Validation("Invalid display refreshRate".to_string())
+                            })?;
+                        let rounded = if rate == -1.0 {
+                            -1_i64
+                        } else {
+                            (rate + 0.5).floor() as i64
+                        };
+                        display.insert("refreshRate".to_string(), json!(rounded));
+                    }
                 }
-                _ => {}
+                _ => {
+                    return Err(ConfigError::Validation(
+                        "Invalid display refreshRate".to_string(),
+                    ));
+                }
             }
         }
 
@@ -863,6 +885,9 @@ pub fn merge_tcc(
     // Explicit exported UCC profiles and their cooler settings take precedence.
     if let Some(Value::Object(explicit_profiles)) = settings_obj.get("profiles") {
         for (k, v) in explicit_profiles {
+            if let Some(fan_obj) = v.get("fan").and_then(Value::as_object) {
+                validate_merge_tcc_pump_safety(fan_obj)?;
+            }
             merged_profiles.insert(k.clone(), v.clone());
         }
     }
@@ -881,6 +906,37 @@ pub fn merge_tcc(
     });
 
     Ok((Value::Object(result_map), report))
+}
+
+fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), ConfigError> {
+    if let Some(v) = fan.get("manualPumpVoltage").filter(|v| !v.is_null()) {
+        let code = require_strict_int(v, "Invalid manualPumpVoltage")?;
+        if !matches!(code, -1 | 0 | 2 | 3 | 4) {
+            return Err(ConfigError::Validation(format!(
+                "Invalid or forbidden manualPumpVoltage={code} (V12=1 is forbidden)"
+            )));
+        }
+    }
+    if let Some(v) = fan.get("tablePump").filter(|v| !v.is_null()) {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| ConfigError::Validation("Invalid tablePump".to_string()))?;
+        for point in arr {
+            let obj = require_object(point, "Invalid tablePump point")?;
+            let speed = require_strict_int(
+                obj.get("speed").ok_or_else(|| {
+                    ConfigError::Validation("Missing tablePump speed".to_string())
+                })?,
+                "Invalid tablePump speed",
+            )?;
+            if !(0..=3).contains(&speed) {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid or forbidden tablePump speed={speed} (expected 0..=3; V12 is forbidden)"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cpu_policy(name: &str) -> Result<(&'static str, &'static str), ConfigError> {

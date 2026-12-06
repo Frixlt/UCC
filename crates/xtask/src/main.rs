@@ -233,7 +233,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("PKGBUILD sha256sums already matches {digest}");
                     }
                 }
-                maybe_run_git_cliff(&root, &parsed.version);
+                if !changed.is_empty() {
+                    maybe_run_git_cliff(&root, &parsed.version);
+                }
                 println!("Next steps:");
                 println!(
                     "  1. cargo update --workspace --offline && cargo update --manifest-path tools/Cargo.toml --workspace --offline"

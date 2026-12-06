@@ -873,8 +873,13 @@ impl UccdBackend for LiveUccdBackend {
         let owner = if sender.is_empty() { "local" } else { sender };
         let ok = {
             let mut policy = self.write_rw(&self.power_policy);
-            self.lock_mutex(&self.power_request_expiries)
-                .remove(&(owner.to_string(), name.to_string()));
+            {
+                let mut expiries = self.lock_mutex(&self.power_request_expiries);
+                expiries.remove(&(owner.to_string(), name.to_string()));
+                let next = expiries.values().copied().min().unwrap_or(u64::MAX);
+                self.next_power_request_expiry_ns
+                    .store(next, Ordering::Release);
+            }
             policy.unregister_request(owner, name)
         };
         if ok {

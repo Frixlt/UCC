@@ -322,20 +322,23 @@ pub async fn run_keyboard(
                     1,
                 ));
             };
-            for item in arr {
-                if item.get("id").and_then(Value::as_str) == Some(id)
-                    || item.get("name").and_then(Value::as_str) == Some(id)
-                {
-                    if let Some(json_content) = item.get("json").and_then(json_field_to_string) {
-                        return client
-                            .run_write_rpc(
-                                client
-                                    .proxy()
-                                    .set_keyboard_backlight_states_json(&json_content),
-                                json_mode,
-                            )
-                            .await;
-                    }
+            let matched = arr
+                .iter()
+                .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+                .or_else(|| {
+                    arr.iter()
+                        .find(|item| item.get("name").and_then(Value::as_str) == Some(id))
+                });
+            if let Some(item) = matched {
+                if let Some(json_content) = item.get("json").and_then(json_field_to_string) {
+                    return client
+                        .run_write_rpc(
+                            client
+                                .proxy()
+                                .set_keyboard_backlight_states_json(&json_content),
+                            json_mode,
+                        )
+                        .await;
                 }
             }
             Err(err_json("Keyboard profile not found", json_mode, 1))

@@ -2540,6 +2540,7 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 		    ACPI_SUCCESS(acpi_evaluate_integer(h_dpmf, NULL, NULL, &dpmf)) &&
 		    ACPI_SUCCESS(acpi_evaluate_integer(h_sdmf, NULL, NULL, &sdmf)) &&
 		    tpnb != 0ULL && tpnl >= UWCC_TPNV_MIN_LEN && tpnl <= UWCC_TPNV_MAX_LEN &&
+		    tpnb <= (u64)PHYS_ADDR_MAX && tpnb <= (u64)PHYS_ADDR_MAX - tpnl &&
 		    dpmf >= UWCC_MUX_MODE_IGPU_ONLY && dpmf <= UWCC_MUX_MODE_DYNAMIC &&
 		    sdmf <= 0xFFULL) {
 			void __iomem *tpnv = acpi_os_map_iomem((phys_addr_t)tpnb, (size_t)tpnl);

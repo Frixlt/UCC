@@ -118,13 +118,19 @@ fn restore_platform_safe_sleep_state(settings_choice: Option<&str>) {
     if !backend.is_available() {
         return;
     }
-    if let Err(err) = backend.set_pwup(false, 0) {
-        eprintln!("ucc-sleep: warning: failed to disable PWUP during sleep transition: {err}");
+    match backend.set_pwup(false, 0) {
+        Ok(()) | Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
+        Err(err) => {
+            eprintln!("ucc-sleep: warning: failed to disable PWUP during sleep transition: {err}");
+        }
     }
-    if let Err(err) = backend.set_mode_enable(false) {
-        eprintln!(
-            "ucc-sleep: warning: failed to disable EC mode-enable (0x0741 BIT(0)) during sleep transition: {err}"
-        );
+    match backend.set_mode_enable(false) {
+        Ok(()) | Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
+        Err(err) => {
+            eprintln!(
+                "ucc-sleep: warning: failed to disable EC mode-enable (0x0741 BIT(0)) during sleep transition: {err}"
+            );
+        }
     }
     if let Err(err) = backend.set_fans_auto() {
         eprintln!(

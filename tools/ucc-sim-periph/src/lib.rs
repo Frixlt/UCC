@@ -427,6 +427,7 @@ impl BoundedInputPipeline {
                         .is_some_and(|(d, _)| !self.last_seq_by_device.contains_key(&d)),
                 );
             if distinct_tracked >= MAX_TRACKED_DEVICES {
+                self.total_produced = self.total_produced.saturating_add(1);
                 self.total_dropped = self.total_dropped.saturating_add(1);
                 return Err(InputPipelineError::DeviceLimitExceeded {
                     max_devices: MAX_TRACKED_DEVICES,

@@ -291,7 +291,12 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                     .or_else(|| val.get(modern_key).filter(|v| !v.is_null()))
                     .and_then(Value::as_array)
                 {
-                    print_curve_table(label, arr)?;
+                    let unit_col = if modern_key == "pump" {
+                        "Level"
+                    } else {
+                        "Speed (%)"
+                    };
+                    print_curve_table(label, unit_col, arr)?;
                 }
             }
 
@@ -397,16 +402,22 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
     }
 }
 
-fn print_curve_table(label: &str, arr: &[Value]) -> Result<(), i32> {
+fn print_curve_table(label: &str, unit_col: &str, arr: &[Value]) -> Result<(), i32> {
     if arr.is_empty() {
         return Ok(());
     }
     outln!("\n  {}:", label)?;
-    outln!("    {:<10} Speed (%)", "Temp (°C)")?;
+    outln!("    {:<10} {}", "Temp (°C)", unit_col)?;
     outln!("    {:<10} ---------", "--------")?;
     for item in arr {
-        let temp = item.get("temp").and_then(Value::as_i64).unwrap_or(0);
-        let speed = item.get("speed").and_then(Value::as_i64).unwrap_or(0);
+        let temp = item
+            .get("temp")
+            .and_then(crate::client::json_number_as_i32)
+            .unwrap_or(0);
+        let speed = item
+            .get("speed")
+            .and_then(crate::client::json_number_as_i32)
+            .unwrap_or(0);
         outln!("    {:<10} {}", temp, speed)?;
     }
     Ok(())

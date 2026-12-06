@@ -23,7 +23,8 @@ pub enum Verdict {
     Inconclusive,
     /// Simulation, solver, or test harness failure prevented trustworthy evaluation.
     InfrastructureError,
-    /// Target platform, capability, or applicability matrix marks the check unsupported.
+    /// Target platform, capability, or applicability matrix marks the check unsupported
+    /// (corresponds to `NotApplicable` in Contract C11 / `ARCHITECTURE_CONTRACTS.md`).
     Unsupported,
 }
 

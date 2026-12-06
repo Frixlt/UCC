@@ -257,18 +257,25 @@ impl SettingsManager {
             serde_json::json!(settings.keyboard_layout),
         );
 
-        let lightbar: serde_json::Value = serde_json::from_str(&settings.lightbar_settings)
-            .unwrap_or_else(|_| serde_json::json!({}));
+        let lightbar: serde_json::Value = if settings.lightbar_settings.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(&settings.lightbar_settings)?
+        };
         map.insert("lightbar".to_string(), lightbar);
 
-        let power_devices: serde_json::Value =
-            serde_json::from_str(&settings.power_device_settings)
-                .unwrap_or_else(|_| serde_json::json!({}));
+        let power_devices: serde_json::Value = if settings.power_device_settings.trim().is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_str(&settings.power_device_settings)?
+        };
         map.insert("powerDevices".to_string(), power_devices);
 
-        let kb_states: serde_json::Value =
-            serde_json::from_str(&settings.keyboard_backlight_states)
-                .unwrap_or_else(|_| serde_json::json!([]));
+        let kb_states: serde_json::Value = if settings.keyboard_backlight_states.trim().is_empty() {
+            serde_json::json!([])
+        } else {
+            serde_json::from_str(&settings.keyboard_backlight_states)?
+        };
         map.insert("keyboardBacklightStates".to_string(), kb_states);
 
         map.insert(
@@ -287,8 +294,7 @@ impl SettingsManager {
 
         let mut profiles_json = serde_json::Map::new();
         for (k, v) in &settings.profiles {
-            let val: serde_json::Value =
-                serde_json::from_str(v).unwrap_or_else(|_| serde_json::json!({}));
+            let val: serde_json::Value = serde_json::from_str(v)?;
             profiles_json.insert(k.clone(), val);
         }
         map.insert(
@@ -298,8 +304,7 @@ impl SettingsManager {
 
         let mut kbp_json = serde_json::Map::new();
         for (k, v) in &settings.custom_keyboard_profiles {
-            let val: serde_json::Value =
-                serde_json::from_str(v).unwrap_or_else(|_| serde_json::json!({}));
+            let val: serde_json::Value = serde_json::from_str(v)?;
             kbp_json.insert(k.clone(), val);
         }
         map.insert(
@@ -309,8 +314,7 @@ impl SettingsManager {
 
         let mut fanp_json = serde_json::Map::new();
         for (k, v) in &settings.custom_fan_profiles {
-            let val: serde_json::Value =
-                serde_json::from_str(v).unwrap_or_else(|_| serde_json::json!({}));
+            let val: serde_json::Value = serde_json::from_str(v)?;
             fanp_json.insert(k.clone(), val);
         }
         map.insert(

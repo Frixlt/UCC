@@ -248,7 +248,7 @@ public:
   std::optional< int > getGpuFrequency();
   std::optional< double > getCpuPower();
   std::optional< double > getGpuPower();
-  // Extended discrete GPU metrics (NVIDIA, -1 when unavailable)
+  // Extended discrete GPU metrics (NVIDIA, std::nullopt when unavailable; daemon sentinel -999)
   std::optional< int > getDGpuGrClockOffsetMHz();     ///< Graphics-clock offset at current P-state
   std::optional< int > getDGpuMemClockOffsetMHz();    ///< Memory-clock offset at current P-state
   std::optional< int > getFanSpeedRPM();
@@ -299,7 +299,7 @@ private slots:
 
 private:
   void connectToDaemon();          ///< (Re)create the interface and subscribe to D-Bus signals
-  void subscribeDbusSignals();     ///< Connect D-Bus signals (idempotent - disconnects first)
+  void subscribeDbusSignals();     ///< Connect D-Bus signals (idempotent via m_dbusSignalsSubscribed)
 
   std::unique_ptr< QDBusInterface > m_interface;
   QDBusServiceWatcher *m_serviceWatcher = nullptr;

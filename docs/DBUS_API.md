@@ -216,7 +216,7 @@
 | 93 | `DeleteCustomKeyboardProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Lighting` `[256KB]` | Удаляет пользовательский профиль подсветки клавиатуры по `id`. |
 | 94 | `GetLightbarSettingsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON конфигурации передней полосы Lightbar (`managed`, `silent_mode`, `welcome_anim`, `power_settings`). |
 | 95 | `GetLightbarStatusJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON текущего состояния Lightbar (доступность, активная анимация, базовый цвет). |
-| 96 | `SetLightbarSettingsJSON` | `(s) -> (b)` | `(json: &str) -> bool` | `Control` | `Lighting` `[256KB]` | Нормализует, сохраняет и применяет настройки Lightbar; эмитит `lightbar_settings_changed`. |
+| 96 | `SetLightbarSettingsJSON` | `(s) -> (b)` | `(json: &str) -> bool` | `Control` | `Lighting` `[256KB]` | Нормализует, сохраняет и применяет настройки Lightbar; эмитит `LightbarSettingsChanged`. |
 | 97 | `TriggerLightbarAnimation` | `(b) -> (b)` | `(force: bool) -> bool` | `Control` | `Lighting` | Запускает анимацию Lightbar (`force=true` — тестовый прогон даже при `silent_mode`; `force=false` — уведомление с учётом политики). |
 
 ### 3.8. Зарядка аккумулятора (14 методов)
@@ -285,13 +285,13 @@
 
 | # | Сигнал | Сигнатура D-Bus | Аргументы | Условие генерации |
 |---|---|---|---|---|
-| 1 | `profile_changed` | `(sss)` | `profile_id: &str`, `keyboard_profile_id: &str`, `fan_profile_id: &str` | Смена активного профиля (`SetActiveProfile`, `ApplyProfile`, смена источника питания по `stateMap`), а также обновление связанного профиля вентиляторов или подсветки клавиатуры. |
-| 2 | `mode_reapply_pending_changed` | `(b)` | `pending: bool` | Изменение флага отложенного повторного применения режима (`true` при обнаружении рассинхронизации, `false` после вызова `ConsumeModeReapplyPending`). |
-| 3 | `power_state_changed` | `(s)` | `state: &str` | Изменение активного состояния питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`). |
-| 4 | `power_policy_changed` | `(s)` | `json: &str` | Изменение решения политики питания (смена источника питания, `SetManualPowerMode`, `RegisterPowerRequest`/`UnregisterPowerRequest`, подключение/отключение СЖО). Payload совпадает с `GetPowerPolicyJSON`. |
-| 5 | `power_device_status_changed` | `(s)` | `json: &str` | Обновление статуса периферийных устройств питания после сканирования (`ScanPowerDevices`), смены настроек (`SetPowerDeviceSettingsJSON`) или смены режима питания. Payload совпадает с `GetPowerDeviceStatusJSON`. |
-| 6 | `lightbar_settings_changed` | `(s)` | `json: &str` | Сохранение новых настроек Lightbar через `SetLightbarSettingsJSON`. Payload совпадает с `GetLightbarSettingsJSON`. |
-| 7 | `water_cooler_status_changed` | `(s)` | `status: &str` | Изменение состояния подключения, питания, вентилятора, помпы или автоконтроля СЖО LCT. |
+| 1 | `ProfileChanged` | `(sss)` | `profile_id: &str`, `keyboard_profile_id: &str`, `fan_profile_id: &str` | Смена активного профиля (`SetActiveProfile`, `ApplyProfile`, смена источника питания по `stateMap`), а также обновление связанного профиля вентиляторов или подсветки клавиатуры. |
+| 2 | `ModeReapplyPendingChanged` | `(b)` | `pending: bool` | Изменение флага отложенного повторного применения режима (`true` при обнаружении рассинхронизации, `false` после вызова `ConsumeModeReapplyPending`). |
+| 3 | `PowerStateChanged` | `(s)` | `state: &str` | Изменение активного состояния питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`). |
+| 4 | `PowerPolicyChanged` | `(s)` | `json: &str` | Изменение решения политики питания (смена источника питания, `SetManualPowerMode`, `RegisterPowerRequest`/`UnregisterPowerRequest`, подключение/отключение СЖО). Payload совпадает с `GetPowerPolicyJSON`. |
+| 5 | `PowerDeviceStatusChanged` | `(s)` | `json: &str` | Обновление статуса периферийных устройств питания после сканирования (`ScanPowerDevices`), смены настроек (`SetPowerDeviceSettingsJSON`) или смены режима питания. Payload совпадает с `GetPowerDeviceStatusJSON`. |
+| 6 | `LightbarSettingsChanged` | `(s)` | `json: &str` | Сохранение новых настроек Lightbar через `SetLightbarSettingsJSON`. Payload совпадает с `GetLightbarSettingsJSON`. |
+| 7 | `WaterCoolerStatusChanged` | `(s)` | `status: &str` | Изменение состояния подключения, питания, вентилятора, помпы или автоконтроля СЖО LCT. |
 
 ---
 
@@ -348,7 +348,7 @@
 
 Примечание: `odmPowerLimits` при десериализации принимает как объект `{"tdpValues": [PL1, PL2, PL4]}`, так и плоский массив `[PL1, PL2, PL4]`.
 
-### 5.2. `PowerPolicy` (`GetPowerPolicyJSON`, `power_policy_changed`)
+### 5.2. `PowerPolicy` (`GetPowerPolicyJSON`, `PowerPolicyChanged`)
 
 ```json
 {
