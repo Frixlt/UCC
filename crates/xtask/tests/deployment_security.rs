@@ -269,19 +269,67 @@ fn r23_build_verification_checks_all_workspace_members_including_session_agent()
     let root = workspace_root();
     let root_cargo = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
 
-    // Extract workspace members from `[workspace] members = [...]`.
-    let members_start = root_cargo
-        .find("members = [")
-        .expect("root Cargo.toml must define workspace members");
-    let after = &root_cargo[members_start + "members = [".len()..];
-    let members_end = after.find(']').expect("closing bracket for members");
-    let members_block = &after[..members_end];
+    // Extract workspace members from `[workspace] members = [...]`, stripping TOML `#` comments.
+    let mut in_workspace = false;
+    let mut in_members = false;
+    let mut members_closed = false;
+    let mut members_buf = String::new();
+    for raw_line in root_cargo.lines() {
+        let code = xtask::strip_toml_comment(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if in_members {
+            if let Some(close_idx) = code.find(']') {
+                members_buf.push_str(&code[..close_idx]);
+                members_closed = true;
+                break;
+            }
+            members_buf.push_str(code);
+            members_buf.push('\n');
+            continue;
+        }
+        if code.starts_with('[') {
+            in_workspace = code == "[workspace]";
+            continue;
+        }
+        if in_workspace {
+            if let Some((key, val)) = code.split_once('=') {
+                if key.trim() == "members" {
+                    if let Some(after_bracket) = val.trim_start().strip_prefix('[') {
+                        in_members = true;
+                        if let Some(close_idx) = after_bracket.find(']') {
+                            members_buf.push_str(&after_bracket[..close_idx]);
+                            members_closed = true;
+                            break;
+                        }
+                        members_buf.push_str(after_bracket);
+                        members_buf.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        members_closed,
+        "root Cargo.toml must define [workspace] members = [...]"
+    );
 
-    let workspace_members: Vec<String> = members_block
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim().trim_end_matches(',').trim();
-            let unquoted = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    let workspace_members: Vec<String> = members_buf
+        .split(',')
+        .filter_map(|item| {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })?;
             Some(unquoted.trim_start_matches("crates/").to_string())
         })
         .collect();

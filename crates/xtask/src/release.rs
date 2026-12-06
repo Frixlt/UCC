@@ -178,7 +178,7 @@ fn find_unquoted_close_paren(s: &str) -> Option<usize> {
     None
 }
 
-fn first_shell_token_span(s: &str) -> Option<(usize, usize)> {
+fn first_shell_token_span(s: &str) -> Result<Option<(usize, usize)>, String> {
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -186,7 +186,7 @@ fn first_shell_token_span(s: &str) -> Option<(usize, usize)> {
         i += 1;
     }
     if i >= len {
-        return None;
+        return Ok(None);
     }
     let start = i;
     if bytes[i] == b'\'' {
@@ -194,14 +194,16 @@ fn first_shell_token_span(s: &str) -> Option<(usize, usize)> {
         while i < len && bytes[i] != b'\'' {
             i += 1;
         }
-        if i < len {
-            i += 1;
+        if i >= len {
+            return Err("Unterminated single-quoted token in sha256sums=(...)".to_string());
         }
-        return Some((start, i));
+        i += 1;
+        return Ok(Some((start, i)));
     }
     if bytes[i] == b'"' {
         i += 1;
         let mut escaped = false;
+        let mut closed = false;
         while i < len {
             if escaped {
                 escaped = false;
@@ -209,16 +211,20 @@ fn first_shell_token_span(s: &str) -> Option<(usize, usize)> {
                 escaped = true;
             } else if bytes[i] == b'"' {
                 i += 1;
+                closed = true;
                 break;
             }
             i += 1;
         }
-        return Some((start, i));
+        if !closed {
+            return Err("Unterminated double-quoted token in sha256sums=(...)".to_string());
+        }
+        return Ok(Some((start, i)));
     }
     while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b')' {
         i += 1;
     }
-    (start < i).then_some((start, i))
+    Ok((start < i).then_some((start, i)))
 }
 
 /// Rewrites the release tarball SHA-256 checksum in a `PKGBUILD` with `sha256`.
@@ -281,7 +287,9 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             continue;
         };
 
-        if let Some(inner) = rest.strip_suffix(')') {
+        if let Some(close_pos) = find_unquoted_close_paren(rest) {
+            let inner = &rest[..close_pos];
+            let after_close = &rest[close_pos + 1..];
             let inner_trimmed = inner.trim();
             if inner_trimmed.is_empty() {
                 // Preserve local-source `sha256sums=()` branch untouched.
@@ -291,15 +299,15 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             let indent = code[..indent_len].to_string();
             let ws_before_comment = code[code_trimmed_end.len()..].to_string();
             let comment_suffix = lines[i][code.len()..].to_string();
-            let Some((_, first_end)) = first_shell_token_span(inner_trimmed) else {
+            let Some((_, first_end)) = first_shell_token_span(inner_trimmed)? else {
                 i += 1;
                 continue;
             };
             let trailing = inner_trimmed[first_end..].trim_start();
             let rebuilt = if trailing.is_empty() {
-                format!("{indent}sha256sums=('{normalized}')")
+                format!("{indent}sha256sums=('{normalized}'){after_close}")
             } else {
-                format!("{indent}sha256sums=('{normalized}' {trailing})")
+                format!("{indent}sha256sums=('{normalized}' {trailing}){after_close}")
             };
             lines[i] = if comment_suffix.is_empty() {
                 rebuilt
@@ -315,7 +323,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
         let mut first_token_loc: Option<(usize, usize, usize)> = None;
         let mut closed_line: Option<usize> = None;
         let start_col = indent_len + "sha256sums=(".len();
-        if let Some((rel_s, rel_e)) = first_shell_token_span(&code[start_col..]) {
+        if let Some((rel_s, rel_e)) = first_shell_token_span(&code[start_col..])? {
             first_token_loc = Some((i, start_col + rel_s, start_col + rel_e));
         }
 
@@ -324,7 +332,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
             let line_code = crate::strip_toml_comment(&lines[j]);
             if let Some(close_pos) = find_unquoted_close_paren(line_code) {
                 if first_token_loc.is_none() {
-                    if let Some((rel_s, rel_e)) = first_shell_token_span(&line_code[..close_pos]) {
+                    if let Some((rel_s, rel_e)) = first_shell_token_span(&line_code[..close_pos])? {
                         first_token_loc = Some((j, rel_s, rel_e));
                     }
                 }
@@ -332,7 +340,7 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
                 break;
             }
             if first_token_loc.is_none() {
-                if let Some((rel_s, rel_e)) = first_shell_token_span(line_code) {
+                if let Some((rel_s, rel_e)) = first_shell_token_span(line_code)? {
                     first_token_loc = Some((j, rel_s, rel_e));
                 }
             }
@@ -628,6 +636,33 @@ prepare() {
             rewrite_pkgbuild_sha256(&with_extra, SAMPLE_HASH_A).unwrap(),
             format!("pkgname=ucc-rusted\nsha256sums=('{SAMPLE_HASH_A}' '{extra}' 'keep spaces')\n")
         );
+    }
+
+    #[test]
+    fn rewrite_pkgbuild_single_line_handles_quoted_paren_trailing_comment_and_unclosed_quotes() {
+        let with_quoted_paren_and_comment =
+            "pkgname=ucc-rusted\nsha256sums=('placeholder)val') ; # trailing comment\n";
+        assert_eq!(
+            rewrite_pkgbuild_sha256(with_quoted_paren_and_comment, SAMPLE_HASH_A).unwrap(),
+            format!("pkgname=ucc-rusted\nsha256sums=('{SAMPLE_HASH_A}') ; # trailing comment\n")
+        );
+
+        let unclosed_single = "pkgname=ucc-rusted\nsha256sums=('unclosed)\n";
+        let err_single = rewrite_pkgbuild_sha256(unclosed_single, SAMPLE_HASH_A).unwrap_err();
+        assert!(
+            err_single.contains("Unterminated single-quoted"),
+            "expected unclosed single-quote error, got: {err_single}"
+        );
+
+        let unclosed_double = "pkgname=ucc-rusted\nsha256sums=(\"unclosed)\n";
+        let err_double = rewrite_pkgbuild_sha256(unclosed_double, SAMPLE_HASH_A).unwrap_err();
+        assert!(
+            err_double.contains("Unterminated double-quoted"),
+            "expected unclosed double-quote error, got: {err_double}"
+        );
+
+        assert!(first_shell_token_span("'unclosed").is_err());
+        assert!(first_shell_token_span("\"unclosed\\\"").is_err());
     }
 
     #[test]

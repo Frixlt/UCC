@@ -25,6 +25,7 @@
 #![deny(clippy::disallowed_types)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -157,7 +158,7 @@ pub enum KeyStatus {
 /// `SHA-256(lp("ed25519") || pk_ed25519 || lp("ml-dsa-87") || pk_mldsa87)`.
 pub fn compute_hybrid_key_fingerprint(
     ed25519_pk: &[u8; ED25519_PUBLIC_KEY_LEN],
-    ml_dsa_87_pk: &[u8],
+    ml_dsa_87_pk: &[u8; ML_DSA_87_PUBLIC_KEY_LEN],
 ) -> String {
     let mut buf = Vec::with_capacity(
         lp_len("ed25519".len()) + ed25519_pk.len() + lp_len("ml-dsa-87".len()) + ml_dsa_87_pk.len(),
@@ -416,7 +417,11 @@ impl MaintainerSigner {
     pub fn key_fingerprint_sha256(&self) -> String {
         let ed_pk = self.ed25519_signing_key.verifying_key().to_bytes();
         let ml_pk = self.ml_dsa_87_signing_key.verifying_key().encode();
-        compute_hybrid_key_fingerprint(&ed_pk, ml_pk.as_slice())
+        let ml_pk_arr: &[u8; ML_DSA_87_PUBLIC_KEY_LEN] = ml_pk
+            .as_slice()
+            .try_into()
+            .expect("ML-DSA-87 encoded verifying key length is ML_DSA_87_PUBLIC_KEY_LEN");
+        compute_hybrid_key_fingerprint(&ed_pk, ml_pk_arr)
     }
 
     /// Produces a deterministic hybrid (`Ed25519 + ML-DSA-87`, `ctx = b""`) signature over `payload`.
@@ -927,15 +932,20 @@ impl DurableTrustFloor {
                 ),
             });
         }
+        let file_name = path.file_name().ok_or_else(|| RegistryError::IoError {
+            reason: format!(
+                "trust floor path {} does not have a valid file name",
+                path.display()
+            ),
+        })?;
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("e6_trust_floor.json");
-        let lock_path = parent.join(format!(".{file_name}.lock"));
+        let mut lock_name = OsString::from(".");
+        lock_name.push(file_name);
+        lock_name.push(".lock");
+        let lock_path = parent.join(lock_name);
         if let Ok(meta) = fs::symlink_metadata(&lock_path) {
             if meta.file_type().is_symlink() {
                 return Err(RegistryError::IoError {
@@ -980,7 +990,10 @@ impl DurableTrustFloor {
         let mut created: Option<(std::path::PathBuf, fs::File)> = None;
         for _ in 0..16 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+            let mut tmp_name = OsString::from(".");
+            tmp_name.push(file_name);
+            tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+            let candidate = parent.join(tmp_name);
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1132,6 +1145,31 @@ pub struct UpgradeBundleV2ToV3 {
 }
 
 impl UpgradeBundleV2ToV3 {
+    /// Deserializes a JSON `v2 -> v3` upgrade bundle directly, enforcing the maximum JSON size
+    /// limit (`MAX_BUNDLE_JSON_BYTES`), rejecting unknown or duplicate fields, and verifying
+    /// `target_schema_version == E6_REGISTRY_SCHEMA_VERSION`.
+    pub fn from_json_str(json: &str) -> Result<Self, RegistryError> {
+        if json.len() > MAX_BUNDLE_JSON_BYTES {
+            return Err(RegistryError::MalformedBundleJson {
+                reason: format!(
+                    "upgrade bundle JSON ({} bytes) exceeds maximum allowed size of {MAX_BUNDLE_JSON_BYTES} bytes",
+                    json.len()
+                ),
+            });
+        }
+        let bundle: Self =
+            serde_json::from_str(json).map_err(|err| RegistryError::MalformedBundleJson {
+                reason: err.to_string(),
+            })?;
+        if bundle.target_schema_version != E6_REGISTRY_SCHEMA_VERSION {
+            return Err(RegistryError::UnsupportedSchemaVersion {
+                found: bundle.target_schema_version,
+                expected: E6_REGISTRY_SCHEMA_VERSION,
+            });
+        }
+        Ok(bundle)
+    }
+
     /// Canonical byte payload covered by both the v2 continuity Ed25519 signature and the v3
     /// hybrid self-attestation signature.
     pub fn canonical_signing_payload(&self) -> Vec<u8> {
@@ -4751,7 +4789,7 @@ mod tests {
         upgrade.v3_self_attestation_signature = v3_signer.sign_payload_hybrid(&payload).unwrap();
 
         let valid_json = serde_json::to_string(&upgrade).unwrap();
-        let parsed: UpgradeBundleV2ToV3 = serde_json::from_str(&valid_json).unwrap();
+        let parsed = UpgradeBundleV2ToV3::from_json_str(&valid_json).unwrap();
         assert_eq!(parsed, upgrade);
 
         // Unknown field is rejected by #[serde(deny_unknown_fields)].
@@ -4779,7 +4817,7 @@ mod tests {
             format!(r#""keys":{{"maint-v2-root":{entry_json},"maint-v2-root":{entry_json}}}"#);
         let dup_json = base_json.replacen(r#""keys":{}"#, &dup_keys, 1);
         assert_ne!(dup_json, base_json);
-        let err_dup = serde_json::from_str::<UpgradeBundleV2ToV3>(&dup_json)
+        let err_dup = UpgradeBundleV2ToV3::from_json_str(&dup_json)
             .expect_err("duplicate key in UpgradeBundleV2ToV3.keys must fail");
         assert!(
             err_dup.to_string().contains("duplicate JSON object key"),
@@ -6002,5 +6040,141 @@ mod tests {
             *decode_hex_fixed_zeroizing::<32>(&lower_32, "test_secret_hex").unwrap(),
             [0xAA; 32]
         );
+    }
+
+    #[test]
+    fn upgrade_bundle_v2_to_v3_from_json_str_validates_size_and_target_schema_version() {
+        let v2_anchor_sk = Ed25519SigningKey::from_bytes(&[0xc1u8; 32]);
+        let v2_anchor_pk_hex = encode_hex(&v2_anchor_sk.verifying_key().to_bytes());
+        let v3_signer =
+            MaintainerSigner::from_seed_refs("maint-v3-from-json", &[0xc2u8; 32], &[0xd2u8; 32])
+                .unwrap();
+
+        let mut keys = BTreeMap::new();
+        keys.insert(
+            "maint-v2-root".to_string(),
+            VersionedKeyRecord::V2(LegacySigningKeyRecordV2 {
+                key_id: "maint-v2-root".to_string(),
+                ed25519_public_key_hex: v2_anchor_pk_hex,
+                status: KeyStatus::RotatedOut {
+                    rotated_at_epoch: 4,
+                },
+                created_at_epoch: 1,
+                revocation_reason: None,
+            }),
+        );
+        keys.insert(
+            v3_signer.key_id().to_string(),
+            VersionedKeyRecord::V3(SigningKeyRecord {
+                key_id: v3_signer.key_id().to_string(),
+                ed25519_public_key_hex: v3_signer.ed25519_public_key_hex(),
+                ml_dsa_87_public_key_hex: v3_signer.ml_dsa_87_public_key_hex(),
+                key_fingerprint_sha256: v3_signer.key_fingerprint_sha256(),
+                owner_role: "release-maintainer".to_string(),
+                status: KeyStatus::Active,
+                created_at_epoch: 5,
+                expires_at_epoch: None,
+                allowed_capability_prefixes: vec![],
+                revocation_reason: None,
+            }),
+        );
+        let mut upgrade = UpgradeBundleV2ToV3 {
+            target_schema_version: E6_REGISTRY_SCHEMA_VERSION,
+            registry_epoch: 5,
+            signature_algorithm: SignatureAlgorithm::HybridEd25519MlDsa87,
+            keys,
+            v2_continuity_signer_key_id: "maint-v2-root".to_string(),
+            v2_continuity_ed25519_signature_hex: String::new(),
+            v3_self_attestation_key_id: v3_signer.key_id().to_string(),
+            v3_self_attestation_signature: HybridSignature {
+                ed25519_signature_hex: String::new(),
+                ml_dsa_87_signature_hex: String::new(),
+            },
+        };
+        let payload = upgrade.canonical_signing_payload();
+        upgrade.v2_continuity_ed25519_signature_hex =
+            encode_hex(&v2_anchor_sk.sign(&payload).to_bytes());
+        upgrade.v3_self_attestation_signature = v3_signer.sign_payload_hybrid(&payload).unwrap();
+
+        // 1. Valid bundle succeeds.
+        let valid_json = serde_json::to_string(&upgrade).unwrap();
+        let parsed = UpgradeBundleV2ToV3::from_json_str(&valid_json)
+            .expect("valid UpgradeBundleV2ToV3 JSON must succeed");
+        assert_eq!(parsed, upgrade);
+
+        // 2. Oversized JSON (> MAX_BUNDLE_JSON_BYTES) fails closed before parsing.
+        let prefix = r#"{"target_schema_version":3,"pad":""#;
+        let suffix = r#""}"#;
+        let pad_len = MAX_BUNDLE_JSON_BYTES + 1 - prefix.len() - suffix.len();
+        let oversized = format!("{prefix}{}{suffix}", "a".repeat(pad_len));
+        assert_eq!(oversized.len(), MAX_BUNDLE_JSON_BYTES + 1);
+        let err_oversized = UpgradeBundleV2ToV3::from_json_str(&oversized)
+            .expect_err("oversized UpgradeBundleV2ToV3 JSON must fail");
+        assert!(
+            matches!(
+                err_oversized,
+                RegistryError::MalformedBundleJson { ref reason }
+                    if reason.contains("exceeds maximum allowed size")
+            ),
+            "expected size-limit MalformedBundleJson, got: {err_oversized:?}"
+        );
+
+        // 3. Wrong target_schema_version is rejected fail-closed.
+        for bad_version in [2u32, E6_REGISTRY_SCHEMA_VERSION + 1] {
+            let mut wrong_ver = upgrade.clone();
+            wrong_ver.target_schema_version = bad_version;
+            let wrong_json = serde_json::to_string(&wrong_ver).unwrap();
+            let err_ver = UpgradeBundleV2ToV3::from_json_str(&wrong_json)
+                .expect_err("wrong target_schema_version must fail");
+            assert!(
+                matches!(
+                    err_ver,
+                    RegistryError::UnsupportedSchemaVersion {
+                        found,
+                        expected: E6_REGISTRY_SCHEMA_VERSION
+                    } if found == bad_version
+                ),
+                "expected UnsupportedSchemaVersion({bad_version}), got: {err_ver:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn durable_trust_floor_save_atomic_rejects_paths_without_file_name() {
+        let floor = DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, 1).unwrap();
+        for invalid_path in [
+            Path::new(""),
+            Path::new("/"),
+            Path::new("."),
+            Path::new(".."),
+        ] {
+            let err = floor
+                .save_atomic(invalid_path)
+                .expect_err("save_atomic must reject path without a file name");
+            assert!(
+                matches!(
+                    err,
+                    RegistryError::IoError { ref reason }
+                        if reason.contains("does not have a valid file name")
+                ),
+                "expected IoError for path {}, got: {err:?}",
+                invalid_path.display()
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let dir = TempDirGuard::new("ucc_e6_floor_non_utf8");
+            let non_utf8_name =
+                OsString::from_vec(vec![b'f', b'l', b'o', b'o', b'r', b'_', 0xff, b'.', b'j']);
+            let non_utf8_path = dir.path().join(non_utf8_name);
+            floor
+                .save_atomic(&non_utf8_path)
+                .expect("save_atomic must handle non-UTF-8 file names losslessly");
+            let loaded = DurableTrustFloor::load(&non_utf8_path)
+                .expect("load must read floor saved at non-UTF-8 file name");
+            assert_eq!(loaded, floor);
+        }
     }
 }

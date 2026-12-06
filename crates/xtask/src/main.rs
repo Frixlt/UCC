@@ -963,7 +963,13 @@ fn stage_release_metadata(
 
     let manifest_path = doc_dir.join("RELEASE_MANIFEST.json");
     let sbom_path = doc_dir.join("SBOM.json");
-    let prev_manifest = fs::read(&manifest_path).ok();
+    let prev_manifest = xtask::open_regular_file_nonblock(&manifest_path)
+        .and_then(|(mut file, _)| {
+            let mut buf = Vec::new();
+            io::Read::read_to_end(&mut file, &mut buf)?;
+            Ok(buf)
+        })
+        .ok();
     xtask::atomic_write_bytes(&manifest_path, manifest.as_bytes(), None)?;
     if let Err(err) = xtask::atomic_write_bytes(&sbom_path, sbom.as_bytes(), None) {
         match prev_manifest {
@@ -1428,8 +1434,8 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
         }
         ManifestKind::PackageNix => {
             for line in content.lines() {
-                let code = xtask::strip_toml_comment(line);
-                if let Some(pos) = code.find("version ? \"") {
+                let code = strip_nix_comment(line);
+                if let Some(pos) = find_nix_version_param(code) {
                     let rest = &code[pos + "version ? \"".len()..];
                     let end_q = rest
                         .find('"')
@@ -1497,6 +1503,70 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             Ok(pkgver)
         }
     }
+}
+
+fn strip_nix_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_indented = false;
+    while i < len {
+        if in_double {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_double = false;
+            }
+            i += 1;
+        } else if in_indented {
+            if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
+                if i + 2 < len && matches!(bytes[i + 2], b'\'' | b'$') {
+                    i += 3;
+                    continue;
+                }
+                if i + 2 < len && bytes[i + 2] == b'\\' {
+                    i += 4;
+                    continue;
+                }
+                in_indented = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+        } else if bytes[i] == b'"' {
+            in_double = true;
+            i += 1;
+        } else if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
+            in_indented = true;
+            i += 2;
+        } else if bytes[i] == b'#' {
+            return &line[..i];
+        } else {
+            i += 1;
+        }
+    }
+    line
+}
+
+fn is_nix_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'\'')
+}
+
+fn find_nix_version_param(code: &str) -> Option<usize> {
+    const NEEDLE: &str = "version ? \"";
+    let bytes = code.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = code[search_from..].find(NEEDLE) {
+        let pos = search_from + rel;
+        if pos == 0 || !is_nix_ident_char(bytes[pos - 1]) {
+            return Some(pos);
+        }
+        search_from = pos + NEEDLE.len();
+    }
+    None
 }
 
 fn split_semver_prerelease(version: &str) -> (&str, Option<&str>) {
@@ -1657,8 +1727,8 @@ fn rewrite_manifest_version(
         ManifestKind::PackageNix => {
             let mut found = false;
             for line in &mut lines {
-                let code = xtask::strip_toml_comment(line);
-                if let Some(pos) = code.find("version ? \"") {
+                let code = strip_nix_comment(line);
+                if let Some(pos) = find_nix_version_param(code) {
                     let prefix = &code[..pos + "version ? \"".len()];
                     let rest = &code[pos + "version ? \"".len()..];
                     let end_q = rest
@@ -2345,6 +2415,23 @@ mod tests {
         );
         let nix_unclosed = "{ version ? \"1.2.0, }: {}\n";
         assert!(parse_manifest_version(ManifestKind::PackageNix, nix_unclosed).is_err());
+
+        let nix_prime_and_boundary = concat!(
+            "{ version' ? \"0.0.0\", # version ? \"9.9.9\"\n",
+            "  my_version ? \"8.8.8\",\n",
+            "  note ? ''# still string'' # version ? \"7.7.7\"\n",
+            "  version ? \"1.2.3\", }: {}\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::PackageNix, nix_prime_and_boundary).unwrap(),
+            "1.2.3"
+        );
+        let rewritten_nix =
+            rewrite_manifest_version(ManifestKind::PackageNix, nix_prime_and_boundary, "1.3.0")
+                .unwrap();
+        assert!(rewritten_nix.contains("my_version ? \"8.8.8\""));
+        assert!(rewritten_nix.contains("version ? \"1.3.0\""));
+        assert!(rewritten_nix.contains("# version ? \"9.9.9\""));
 
         let dkms_commented = "PACKAGE_VERSION=\"1.2.0\" # release\n";
         assert_eq!(

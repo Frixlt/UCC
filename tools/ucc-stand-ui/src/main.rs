@@ -45,9 +45,9 @@ where
     S: AsRef<str>,
 {
     let mut mode_opt: Option<String> = None;
-    let mut steps_opt: Option<usize> = None;
-    let mut seed_opt: Option<u64> = None;
-    let mut bind_opt: Option<SocketAddr> = None;
+    let mut steps_str: Option<String> = None;
+    let mut seed_str: Option<String> = None;
+    let mut bind_str: Option<String> = None;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -62,48 +62,31 @@ where
                 mode_opt = Some(m.as_ref().to_owned());
             }
             "--steps" => {
-                if steps_opt.is_some() {
+                if steps_str.is_some() {
                     return Err("Duplicate --steps flag".to_owned());
                 }
                 let Some(raw) = iter.next() else {
                     return Err("Missing value for --steps".to_owned());
                 };
-                let parsed = raw
-                    .as_ref()
-                    .parse::<usize>()
-                    .map_err(|_| format!("Invalid --steps value `{}`", raw.as_ref()))?;
-                if parsed > MAX_CLI_STEPS {
-                    return Err(format!(
-                        "--steps {parsed} exceeds maximum allowed ({MAX_CLI_STEPS})"
-                    ));
-                }
-                steps_opt = Some(parsed);
+                steps_str = Some(raw.as_ref().to_owned());
             }
             "--seed" => {
-                if seed_opt.is_some() {
+                if seed_str.is_some() {
                     return Err("Duplicate --seed flag".to_owned());
                 }
                 let Some(raw) = iter.next() else {
                     return Err("Missing value for --seed".to_owned());
                 };
-                let parsed = raw
-                    .as_ref()
-                    .parse::<u64>()
-                    .map_err(|_| format!("Invalid --seed value `{}`", raw.as_ref()))?;
-                seed_opt = Some(parsed);
+                seed_str = Some(raw.as_ref().to_owned());
             }
             "--bind" => {
-                if bind_opt.is_some() {
+                if bind_str.is_some() {
                     return Err("Duplicate --bind flag".to_owned());
                 }
                 let Some(raw) = iter.next() else {
                     return Err("Missing value for --bind".to_owned());
                 };
-                let parsed = raw
-                    .as_ref()
-                    .parse::<SocketAddr>()
-                    .map_err(|_| format!("Invalid --bind socket address `{}`", raw.as_ref()))?;
-                bind_opt = Some(parsed);
+                bind_str = Some(raw.as_ref().to_owned());
             }
             "-h" | "--help" => return Ok(CliAction::Help),
             other => return Err(format!("Unknown argument: {other}")),
@@ -111,14 +94,6 @@ where
     }
 
     let mode_str = mode_opt.unwrap_or_else(|| "tui".to_string());
-    let steps = steps_opt.unwrap_or(5);
-    let seed = seed_opt.unwrap_or(1);
-    let bind_explicit = bind_opt.is_some();
-    let bind: SocketAddr = bind_opt.unwrap_or_else(|| {
-        "127.0.0.1:8787"
-            .parse()
-            .expect("valid default loopback addr")
-    });
 
     let mode = match mode_str.as_str() {
         "tui" => CliMode::Tui,
@@ -131,6 +106,38 @@ where
                 "Unsupported mode `{other}` (expected tui|tui-interactive|gui-html|gui-serve|inspect)"
             ));
         }
+    };
+
+    let steps = match steps_str {
+        Some(raw) => {
+            let parsed = raw
+                .parse::<usize>()
+                .map_err(|_| format!("Invalid --steps value `{raw}`"))?;
+            if parsed > MAX_CLI_STEPS {
+                return Err(format!(
+                    "--steps {parsed} exceeds maximum allowed ({MAX_CLI_STEPS})"
+                ));
+            }
+            parsed
+        }
+        None => 5,
+    };
+
+    let seed = match seed_str {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("Invalid --seed value `{raw}`"))?,
+        None => 1,
+    };
+
+    let bind_explicit = bind_str.is_some();
+    let bind: SocketAddr = match bind_str {
+        Some(raw) => raw
+            .parse::<SocketAddr>()
+            .map_err(|_| format!("Invalid --bind socket address `{raw}`"))?,
+        None => "127.0.0.1:8787"
+            .parse()
+            .expect("valid default loopback addr"),
     };
 
     if bind_explicit && mode != CliMode::GuiServe {
@@ -300,6 +307,18 @@ mod tests {
         assert_eq!(parse_cli_args(["-h"]).unwrap(), CliAction::Help);
         assert_eq!(
             parse_cli_args(["--mode", "invalid", "--help"]).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_args(["--steps", "invalid", "--help"]).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_args(["--seed", "invalid", "--help"]).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_args(["--bind", "invalid", "--help"]).unwrap(),
             CliAction::Help
         );
         assert_eq!(

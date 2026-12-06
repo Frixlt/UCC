@@ -84,6 +84,45 @@ fn collect_tools_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Stri
     Ok(())
 }
 
+fn collect_tools_manifest_dirs(
+    tools_root: &Path,
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if !check_dir_not_symlink(dir)? {
+        return Err(format!("not a directory: {}", dir.display()));
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for path in paths {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("symlink_metadata failed for {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("symlink is forbidden: {}", path.display()));
+        }
+        if meta.is_dir() {
+            if matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("target" | ".git")
+            ) {
+                continue;
+            }
+            collect_tools_manifest_dirs(tools_root, &path, out)?;
+        } else if meta.is_file()
+            && path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
+            && dir != tools_root
+        {
+            out.push(dir.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
 /// Counts non-test, non-empty, non-comment lines of Rust code by reusing
 /// `arch_check::preprocess_rust_source(source, true, false)`.
 pub fn count_non_test_loc(source: &str) -> usize {
@@ -1261,6 +1300,17 @@ fn parse_disallowed_type_paths(raw: &str) -> Vec<String> {
 
 fn check_tools_clippy_toml(tools_dir: &Path, violations: &mut Vec<String>) {
     let path = tools_dir.join("clippy.toml");
+    match check_file_not_symlink(&path) {
+        Ok(true) => {}
+        Ok(false) => {
+            violations.push("tools/clippy.toml: failed reading file: file missing".to_string());
+            return;
+        }
+        Err(err) => {
+            violations.push(format!("tools/clippy.toml: {err}"));
+            return;
+        }
+    }
     let content = match fs::read_to_string(&path) {
         Ok(c) => c,
         Err(err) => {
@@ -1749,7 +1799,15 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
     check_tools_clippy_toml(&tools_dir, &mut violations);
     check_no_shadowing_clippy_configs(repo_root, &tools_dir, &tools_dir, &mut violations);
 
-    let crate_dirs = resolve_workspace_member_dirs(&tools_dir, &members, &mut violations);
+    let mut crate_dirs = resolve_workspace_member_dirs(&tools_dir, &members, &mut violations);
+    let mut discovered_dirs = Vec::new();
+    if let Err(err) = collect_tools_manifest_dirs(&tools_dir, &tools_dir, &mut discovered_dirs) {
+        violations.push(format!("tools/: {err}"));
+    }
+    crate_dirs.extend(discovered_dirs);
+    crate_dirs.sort();
+    let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
+    crate_dirs.retain(|d| seen_canon.insert(fs::canonicalize(d).unwrap_or_else(|_| d.clone())));
     if crate_dirs.is_empty() {
         violations.push("tools/: no workspace crates found".to_string());
     }
@@ -3144,6 +3202,66 @@ path = "sub/escape.rs"
         assert_eq!(
             strip_leading_attributes("#  [cfg(feature = \"a\")] #[doc = \"b\"] pub y: Mutex<u8>"),
             "pub y: Mutex<u8>"
+        );
+    }
+
+    #[test]
+    fn round7_check_tools_workspace_hygiene_checks_unregistered_path_crate() {
+        let tmp = TempDir::new().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        let registered = tools_dir.join("demo-tool");
+        let unregistered = tools_dir.join("hidden-crate");
+        fs::create_dir_all(registered.join("src")).unwrap();
+        fs::create_dir_all(unregistered.join("src")).unwrap();
+
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"demo-tool\"]\n[workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tools_dir.join("clippy.toml"),
+            "disallowed-types = [\"std::collections::HashMap\", \"std::collections::HashSet\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            registered.join("Cargo.toml"),
+            "[package]\nname = \"demo-tool\"\nversion = \"0.1.0\"\n[lints]\nworkspace = true\n",
+        )
+        .unwrap();
+        fs::write(
+            registered.join("src/lib.rs"),
+            "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\n",
+        )
+        .unwrap();
+
+        // Unregistered path-crate under tools/ missing [lints] workspace = true and #![forbid(unsafe_code)].
+        fs::write(
+            unregistered.join("Cargo.toml"),
+            "[package]\nname = \"hidden-crate\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            unregistered.join("src/lib.rs"),
+            "// SPDX-License-Identifier: GPL-3.0-or-later\npub fn sneak() {}\n",
+        )
+        .unwrap();
+
+        let report = check_tools_workspace_hygiene(tmp.path());
+        assert!(!report.passed);
+        assert!(
+            report.violations.iter().any(|v| {
+                v.contains("tools/hidden-crate/Cargo.toml") && v.contains("workspace = true")
+            }),
+            "expected missing workspace lints violation for unregistered crate, got: {:?}",
+            report.violations
+        );
+        assert!(
+            report.violations.iter().any(|v| {
+                v.contains("tools/hidden-crate/src/lib.rs") && v.contains("forbid(unsafe_code)")
+            }),
+            "expected missing #![forbid(unsafe_code)] violation for unregistered crate, got: {:?}",
+            report.violations
         );
     }
 }

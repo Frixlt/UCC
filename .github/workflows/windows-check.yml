@@ -72,7 +72,7 @@ jobs:
   windows-gnu-cross-check:
     name: Cross-check (x86_64-pc-windows-gnu)
     needs: [changes]
-    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -111,7 +111,7 @@ jobs:
   windows-msvc-check:
     name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)
     needs: [changes]
-    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
+    if: ${{ !cancelled() }}
     runs-on: windows-2022
     timeout-minutes: 25
     steps:

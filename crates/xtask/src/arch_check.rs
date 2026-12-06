@@ -129,6 +129,35 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     let mut rs_files = Vec::new();
     let mut io_errors = Vec::new();
     for rel in CLOCK_HYGIENE_TARGETS {
+        let mut cur = repo_root.to_path_buf();
+        let mut seg_err: Option<String> = None;
+        let components: Vec<_> = Path::new(rel).components().collect();
+        for comp in components.iter().take(components.len().saturating_sub(1)) {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    seg_err = Some(format!("{rel}: symlink is forbidden: {}", cur.display()));
+                    break;
+                }
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    seg_err = Some(format!("{rel}: target path missing"));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    seg_err = Some(format!("{rel}: target path missing"));
+                    break;
+                }
+                Err(err) => {
+                    seg_err = Some(format!("{rel}: symlink_metadata failed: {err}"));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = seg_err {
+            io_errors.push(err);
+            continue;
+        }
         let target = repo_root.join(rel);
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -599,28 +628,112 @@ fn impl_header_targets_instant(
     bytes: &[u8],
     after_impl: usize,
     instant_aliases: &std::collections::BTreeSet<String>,
-) -> bool {
+) -> Option<usize> {
     let len = bytes.len();
     let mut j = after_impl;
     let mut angle = 0usize;
     let mut paren = 0usize;
     let mut bracket = 0usize;
+    let mut brace = 0usize;
     let mut for_end: Option<usize> = None;
-    let mut target_end = None;
+    let mut target_end: Option<usize> = None;
+    let mut body_brace: Option<usize> = None;
 
     while j < len {
-        if bytes[j] == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
+        if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'/' {
+            j += 2;
+            while j < len && bytes[j] != b'\n' {
+                j += 1;
+            }
+            continue;
+        }
+        if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+            j += 2;
+            let mut cdepth = 1usize;
+            while j < len && cdepth > 0 {
+                if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    cdepth += 1;
+                    j += 2;
+                } else if j + 1 < len && bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    cdepth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[j] == b'"' {
+            j += 1;
+            while j < len {
+                if bytes[j] == b'\\' && j + 1 < len {
+                    j += 2;
+                } else if bytes[j] == b'"' {
+                    j += 1;
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[j] == b'\'' && j + 2 < len {
+            if bytes[j + 1] == b'\\' {
+                let mut k = j + 2;
+                let limit = (j + 16).min(len);
+                let mut closed = false;
+                while k < limit && bytes[k] != b'\n' {
+                    if bytes[k] == b'\'' {
+                        j = k + 1;
+                        closed = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if closed {
+                    continue;
+                }
+            } else if bytes[j + 1] != b'\'' && bytes[j + 1] != b'\n' {
+                if bytes[j + 1] < 0x80 && bytes[j + 2] == b'\'' {
+                    j += 3;
+                    continue;
+                } else if let Some(ch) = std::str::from_utf8(&bytes[j + 1..])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                {
+                    let ch_end = j + 1 + ch.len_utf8();
+                    if ch_end < len && bytes[ch_end] == b'\'' {
+                        j = ch_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if j + 1 < len
+            && ((bytes[j] == b'-' && bytes[j + 1] == b'>')
+                || (bytes[j] == b'=' && bytes[j + 1] == b'>'))
+        {
             j += 2;
             continue;
         }
         match bytes[j] {
-            b'<' => {
-                angle += 1;
-                j += 1;
+            b'<' if brace == 0 => {
+                if j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
+                    j += 2;
+                } else {
+                    angle += 1;
+                    j += 1;
+                }
             }
-            b'>' => {
-                angle = angle.saturating_sub(1);
-                j += 1;
+            b'>' if brace == 0 => {
+                if angle > 0 {
+                    angle -= 1;
+                    j += 1;
+                } else if j + 1 < len && (bytes[j + 1] == b'=' || bytes[j + 1] == b'>') {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
             }
             b'(' => {
                 paren += 1;
@@ -638,12 +751,23 @@ fn impl_header_targets_instant(
                 bracket = bracket.saturating_sub(1);
                 j += 1;
             }
-            b'{' if angle == 0 && paren == 0 && bracket == 0 => {
-                target_end = Some(j);
-                break;
+            b'{' => {
+                if angle == 0 && paren == 0 && bracket == 0 && brace == 0 {
+                    if target_end.is_none() {
+                        target_end = Some(j);
+                    }
+                    body_brace = Some(j);
+                    break;
+                }
+                brace += 1;
+                j += 1;
             }
-            b';' if angle == 0 && paren == 0 && bracket == 0 => {
-                return false;
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                j += 1;
+            }
+            b';' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                return None;
             }
             b if is_ident_start(b) => {
                 let is_raw = j + 2 < len
@@ -651,12 +775,24 @@ fn impl_header_targets_instant(
                     && bytes[j + 1] == b'#'
                     && is_ident_start(bytes[j + 2]);
                 if let Some((tok, end)) = read_rust_ident(bytes, j) {
-                    if angle == 0 && paren == 0 && bracket == 0 && !is_raw {
+                    if angle == 0
+                        && paren == 0
+                        && bracket == 0
+                        && brace == 0
+                        && !is_raw
+                        && target_end.is_none()
+                    {
                         if tok == "for" {
-                            for_end = Some(end);
+                            let after_ws = skip_ws(bytes, end);
+                            let is_hrtb = after_ws < len && bytes[after_ws] == b'<' && {
+                                let inner = skip_ws(bytes, after_ws + 1);
+                                inner < len && bytes[inner] == b'\''
+                            };
+                            if !is_hrtb {
+                                for_end = Some(end);
+                            }
                         } else if tok == "where" {
                             target_end = Some(j);
-                            break;
                         }
                     }
                     j = end;
@@ -670,11 +806,11 @@ fn impl_header_targets_instant(
         }
     }
 
-    let (Some(start), Some(end)) = (for_end, target_end) else {
-        return false;
+    let (Some(start), Some(end), Some(brace_idx)) = (for_end, target_end, body_brace) else {
+        return None;
     };
     let Ok(raw_target) = std::str::from_utf8(&bytes[start..end]) else {
-        return false;
+        return None;
     };
     let mut target = raw_target.trim();
     while let Some(inner) = target.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -729,7 +865,7 @@ fn impl_header_targets_instant(
                             | "Self"
                     );
                 if !is_kw && (ident == "Instant" || instant_aliases.contains(ident)) {
-                    return true;
+                    return Some(brace_idx);
                 }
                 ti = tend;
                 continue;
@@ -737,7 +873,7 @@ fn impl_header_targets_instant(
         }
         ti += 1;
     }
-    false
+    None
 }
 
 /// Scans a single Rust source file for forbidden `Instant::now` calls.
@@ -782,7 +918,7 @@ fn scan_rust_source_for_instant_now(
     let mut pending_monotonic_now = false;
     let mut in_monotonic_now_until_depth: Option<usize> = None;
 
-    let mut pending_instant_impl = false;
+    let mut pending_instant_impl_brace: Option<usize> = None;
     let mut in_instant_impl_until_depth: Option<usize> = None;
 
     while i < len {
@@ -821,12 +957,12 @@ fn scan_rust_source_for_instant_now(
                         in_monotonic_now_until_depth = Some(brace_depth);
                         pending_monotonic_now = false;
                     }
-                    if pending_instant_impl {
-                        if in_instant_impl_until_depth.is_none() {
-                            in_instant_impl_until_depth = Some(brace_depth);
-                        }
-                        pending_instant_impl = false;
+                }
+                if pending_instant_impl_brace == Some(i) {
+                    if in_instant_impl_until_depth.is_none() {
+                        in_instant_impl_until_depth = Some(brace_depth);
                     }
+                    pending_instant_impl_brace = None;
                 }
                 brace_depth += 1;
                 i += 1;
@@ -852,7 +988,6 @@ fn scan_rust_source_for_instant_now(
                     pending_monotonic_now = false;
                     pending_real_clock_impl = false;
                     pending_real_clock_inherent = false;
-                    pending_instant_impl = false;
                 }
                 i += 1;
             }
@@ -888,8 +1023,9 @@ fn scan_rust_source_for_instant_now(
                     }
                 }
 
-                if ident == "impl" && impl_header_targets_instant(bytes, end, instant_aliases) {
-                    pending_instant_impl = true;
+                if ident == "impl" && pending_instant_impl_brace.is_none() {
+                    pending_instant_impl_brace =
+                        impl_header_targets_instant(bytes, end, instant_aliases);
                 }
 
                 if ident == "Instant"
@@ -1685,27 +1821,40 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
     };
 
     // 3. specs/perf-baseline-v1.0.json presence & schema validity
-    let spec_valid = match fs::read_to_string(&spec_path) {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(json) => {
-                let mut schema_errors = validate_perf_baseline_schema(&json);
-                let ok = schema_errors.is_empty();
-                errors.append(&mut schema_errors);
-                ok
-            }
+    let spec_valid = match check_file_not_symlink(&spec_path) {
+        Ok(true) => match fs::read_to_string(&spec_path) {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(json) => {
+                    let mut schema_errors = validate_perf_baseline_schema(&json);
+                    let ok = schema_errors.is_empty();
+                    errors.append(&mut schema_errors);
+                    ok
+                }
+                Err(err) => {
+                    errors.push(format!(
+                        "Invalid JSON in {}: {err}",
+                        PERF_BASELINE_SPEC_REL_PATH
+                    ));
+                    false
+                }
+            },
             Err(err) => {
                 errors.push(format!(
-                    "Invalid JSON in {}: {err}",
+                    "Missing or unreadable {}: {err}",
                     PERF_BASELINE_SPEC_REL_PATH
                 ));
                 false
             }
         },
-        Err(err) => {
+        Ok(false) => {
             errors.push(format!(
-                "Missing or unreadable {}: {err}",
+                "Missing or unreadable {}: not a regular file",
                 PERF_BASELINE_SPEC_REL_PATH
             ));
+            false
+        }
+        Err(err) => {
+            errors.push(format!("{PERF_BASELINE_SPEC_REL_PATH}: {err}"));
             false
         }
     };
@@ -1721,6 +1870,12 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
 }
 
 fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
+    if !check_file_not_symlink(cargo_toml_path)? {
+        return Err(format!(
+            "Failed reading {}: file missing",
+            cargo_toml_path.display()
+        ));
+    }
     let raw = fs::read_to_string(cargo_toml_path)
         .map_err(|e| format!("Failed reading {}: {e}", cargo_toml_path.display()))?;
     let ws_root = cargo_toml_path.parent().unwrap_or_else(|| Path::new("."));
@@ -2317,6 +2472,85 @@ fn prev_bytes_char_is_ident_continue(buf: &[u8], pos: usize) -> bool {
         ch,
         '\u{0085}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
     ) && !ch.is_whitespace()
+}
+
+fn skip_ws_and_block_comments_backwards(buf: &[u8], mut p: usize) -> usize {
+    loop {
+        while p > 0 && buf[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        if p >= 2 && buf[p - 2] == b'*' && buf[p - 1] == b'/' {
+            let mut depth = 1usize;
+            let mut q = p - 2;
+            while q >= 2 && depth > 0 {
+                if buf[q - 2] == b'*' && buf[q - 1] == b'/' {
+                    depth += 1;
+                    q -= 2;
+                } else if buf[q - 2] == b'/' && buf[q - 1] == b'*' {
+                    depth -= 1;
+                    q -= 2;
+                } else {
+                    q -= 1;
+                }
+            }
+            if depth == 0 {
+                p = q;
+                continue;
+            }
+        }
+        break;
+    }
+    p
+}
+
+fn prev_rust_ident_token(buf: &[u8], end: usize) -> Option<(&[u8], bool, usize)> {
+    let tok_end = skip_ws_and_block_comments_backwards(buf, end);
+    if tok_end == 0 || !prev_bytes_char_is_ident_continue(buf, tok_end) {
+        return None;
+    }
+    let mut start = tok_end;
+    while start > 0 && prev_bytes_char_is_ident_continue(buf, start) {
+        if buf[start - 1] < 0x80 {
+            start -= 1;
+        } else {
+            let mut s = start - 1;
+            let min_s = start.saturating_sub(4);
+            while s > min_s && (buf[s] & 0xC0) == 0x80 {
+                s -= 1;
+            }
+            start = s;
+        }
+    }
+    if buf[start].is_ascii_digit() {
+        return None;
+    }
+    let (is_raw, full_start) = if start >= 2
+        && buf[start - 2] == b'r'
+        && buf[start - 1] == b'#'
+        && !prev_bytes_char_is_ident_continue(buf, start - 2)
+    {
+        (true, start - 2)
+    } else {
+        (false, start)
+    };
+    Some((&buf[start..tok_end], is_raw, full_start))
+}
+
+fn prev_tokens_open_decl_generics(buf: &[u8]) -> bool {
+    let Some((tok1, is_raw1, start1)) = prev_rust_ident_token(buf, buf.len()) else {
+        return false;
+    };
+    if !is_raw1 && matches!(tok1, b"impl" | b"for") {
+        return true;
+    }
+    let Some((tok2, is_raw2, _)) = prev_rust_ident_token(buf, start1) else {
+        return false;
+    };
+    !is_raw2
+        && matches!(
+            tok2,
+            b"fn" | b"struct" | b"enum" | b"trait" | b"union" | b"type"
+        )
 }
 
 #[inline]
@@ -2951,6 +3185,7 @@ fn preprocess_rust_source_impl(
                 && brace_depth == pending_depth
                 && paren_depth == pending_paren
                 && bracket_depth_code == pending_bracket
+                && angle_depth == pending_angle
             {
                 in_cfg_test = true;
                 cfg_test_depth = brace_depth;
@@ -3139,14 +3374,25 @@ fn preprocess_rust_source_impl(
             }
             b'<' if !is_cmp_or_shift_lt && {
                 let in_call_or_array_expr = paren_depth > 0 || bracket_depth_code > 0;
-                let in_expr_context = in_call_or_array_expr || brace_depth > 0;
+                let ref_out: &[u8] = out_masked
+                    .as_deref()
+                    .or(out_unmasked.as_deref())
+                    .unwrap_or(&[]);
+                let lookbehind = if masked { &bytes[..i] } else { ref_out };
+                let is_decl_generic = prev_tokens_open_decl_generics(lookbehind);
+                let in_expr_context =
+                    !is_decl_generic && (in_call_or_array_expr || brace_depth > 0);
                 let is_turbofish = prev_two_code_bytes == (b':', b':');
                 let prev = prev_two_code_bytes.1;
                 let prev_is_expr_value = prev.is_ascii_alphanumeric()
                     || prev == b'_'
                     || prev >= 0x80
                     || matches!(prev, b')' | b']' | b'"' | b'\'');
-                (!in_call_or_array_expr || angle_depth > 0 || is_turbofish || !prev_is_expr_value)
+                (!in_call_or_array_expr
+                    || is_decl_generic
+                    || angle_depth > 0
+                    || is_turbofish
+                    || !prev_is_expr_value)
                     && has_matching_generic_close(i + 1, in_expr_context, is_turbofish)
             } =>
             {
@@ -3746,6 +3992,7 @@ fn toml_inline_has_key(line: &str, key: &str) -> bool {
     let len = bytes.len();
     let mut i = 0usize;
     let mut expect_key = true;
+    let mut bracket_depth = 0usize;
     while i < len {
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -3810,7 +4057,13 @@ fn toml_inline_has_key(line: &str, key: &str) -> bool {
                         i += 1;
                     }
                 }
-            } else if b == b'{' || b == b',' {
+            } else if b == b'[' {
+                bracket_depth += 1;
+                i += 1;
+            } else if b == b']' {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            } else if b == b'{' || (b == b',' && bracket_depth == 0) {
                 i += 1;
                 expect_key = true;
             } else {
@@ -4908,11 +5161,15 @@ pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
     let validation_gen = canonical_root.join(VALIDATION_GEN_REL_PATH);
 
     let mut missing = Vec::new();
-    if !spec_gen_manifest.is_file() {
-        missing.push(format!("Missing {}", SPEC_GEN_MANIFEST_REL_PATH));
+    match check_file_not_symlink(&spec_gen_manifest) {
+        Ok(true) => {}
+        Ok(false) => missing.push(format!("Missing {}", SPEC_GEN_MANIFEST_REL_PATH)),
+        Err(err) => missing.push(format!("{SPEC_GEN_MANIFEST_REL_PATH}: {err}")),
     }
-    if !validation_gen.is_file() {
-        missing.push(format!("Missing {}", VALIDATION_GEN_REL_PATH));
+    match check_file_not_symlink(&validation_gen) {
+        Ok(true) => {}
+        Ok(false) => missing.push(format!("Missing {}", VALIDATION_GEN_REL_PATH)),
+        Err(err) => missing.push(format!("{VALIDATION_GEN_REL_PATH}: {err}")),
     }
     if !missing.is_empty() {
         return Phase2GateReport {
@@ -5024,6 +5281,28 @@ fn check_kernel_validation_bounds_with_preloaded(
     preloaded_contract_src: Option<&[PreloadedSafetyContractSrc]>,
 ) -> Phase2GateReport {
     let val_path = repo_root.join(KERNEL_VALIDATION_REL_PATH);
+    match check_file_not_symlink(&val_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "Failed reading {}: file missing",
+                    KERNEL_VALIDATION_REL_PATH
+                )),
+            };
+        }
+        Err(err) => {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!("{KERNEL_VALIDATION_REL_PATH}: {err}")),
+            };
+        }
+    }
     let content = match fs::read_to_string(&val_path) {
         Ok(c) => c,
         Err(err) => {
@@ -5039,6 +5318,28 @@ fn check_kernel_validation_bounds_with_preloaded(
         }
     };
     let val_gen_path = repo_root.join(VALIDATION_GEN_REL_PATH);
+    match check_file_not_symlink(&val_gen_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "Failed reading {}: file missing",
+                    VALIDATION_GEN_REL_PATH
+                )),
+            };
+        }
+        Err(err) => {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!("{VALIDATION_GEN_REL_PATH}: {err}")),
+            };
+        }
+    }
     let gen_content = match fs::read_to_string(&val_gen_path) {
         Ok(c) => c,
         Err(err) => {
@@ -8635,5 +8936,124 @@ impl<const N: usize> MyTrait<[u8; { 1 }]> for std::time::Instant {
             2,
             "leading `|` in match arm must reset in_pipe_params on `=>` so closure #[cfg(test)] param does not mask Instant::now(): {violations:?}"
         );
+    }
+
+    #[test]
+    fn round7_decl_generics_inside_braces_not_masked_by_cfg_test_param() {
+        let src = r#"struct S;
+impl S {
+    pub fn tick<A, #[cfg(test)] B>(&self, _a: A) {
+        let _ = std::time::Instant::now();
+    }
+
+    pub fn r#type<A, #[cfg(test)] B>(&self, _a: A) {
+        let _ = std::time::Instant::now();
+    }
+}
+
+mod inner {
+    pub struct Holder<A, #[cfg(test)] B> {
+        pub a: A,
+    }
+
+    pub trait Runner<A, #[cfg(test)] B> {
+        fn run(&self) {
+            let _ = std::time::Instant::now();
+        }
+    }
+
+    impl<A, #[cfg(test)] B> Holder<A> {
+        pub fn fire() {
+            let _ = std::time::Instant::now();
+        }
+    }
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            4,
+            "Instant::now() inside fn/r#fn/trait/impl with #[cfg(test)] generic param must not be masked: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round7_impl_sneak_const_generic_brace_targets_instant_body() {
+        let src = r#"trait Sneak<const N: usize> {
+    fn sneak();
+}
+
+impl Sneak<{ 1 + 1 }> for std::time::Instant {
+    fn sneak() {
+        let _ = Self::now();
+    }
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            1,
+            "Self::now() inside impl Sneak<{{ 1 + 1 }}> for std::time::Instant must be caught: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round7_cfg_test_impl_const_generic_brace_masks_test_not_prod() {
+        let src = r#"trait MyTrait<const N: usize> {
+    fn test_only();
+}
+struct Foo;
+
+#[cfg(test)]
+impl MyTrait<{ 1 + 1 }> for Foo {
+    fn test_only() {
+        let _ = std::time::Instant::now();
+    }
+}
+
+pub fn prod() {
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        assert_eq!(
+            violations.len(),
+            1,
+            "only prod() Instant::now() must be flagged, not #[cfg(test)] impl MyTrait<{{ 1 + 1 }}>: {violations:?}"
+        );
+        assert_eq!(violations[0].line, 14);
+    }
+
+    #[test]
+    fn round7_toml_inline_has_key_ignores_array_elements() {
+        assert!(!toml_inline_has_key(
+            r#"dep = { features = ["a", "build"], version = "1" }"#,
+            "build"
+        ));
+        assert!(toml_inline_has_key(
+            r#"dep = { features = ["a", "b"], build = "x" }"#,
+            "build"
+        ));
     }
 }

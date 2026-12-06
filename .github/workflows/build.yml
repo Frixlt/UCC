@@ -159,7 +159,7 @@ jobs:
   security-audit:
     name: Security & dependency audit (cargo-audit & cargo-deny)
     needs: [changes]
-    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -194,7 +194,7 @@ jobs:
   uwcc-kernel-uapi:
     name: uwcc-rs UAPI ABI (C11/C++20), no_std tests & packaging
     needs: [changes]
-    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -277,7 +277,7 @@ jobs:
   rust-primary:
     name: rust fmt, clippy & tests (1.99.1)
     needs: [changes]
-    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -353,7 +353,7 @@ jobs:
   rust-interop-fixtures:
     name: rust interop test fixtures (1.99.1)
     needs: [changes]
-    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -392,7 +392,7 @@ jobs:
   rust-msrv:
     name: rust MSRV tests (1.89.0)
     needs: [changes]
-    if: ${{ !cancelled() && needs.changes.result != 'failure' }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -439,7 +439,7 @@ jobs:
   build:
     name: cmake (${{ matrix.build_type }})
     needs: [changes, rust-interop-fixtures]
-    if: ${{ !cancelled() && needs.changes.result != 'failure' && needs.rust-interop-fixtures.result == 'success' }}
+    if: ${{ !cancelled() && needs.rust-interop-fixtures.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -532,7 +532,7 @@ jobs:
         run: |
           env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
             UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
-            ctest --output-on-failure --output-junit ctest-results.xml --parallel "$(nproc)"
+            ctest --no-tests=error --output-on-failure --output-junit ctest-results.xml --parallel "$(nproc)"
 
       - name: Parse canonical CTest statistics (RelWithDebInfo)
         if: needs.changes.outputs.pkgbuild_sha_only != 'true' && matrix.build_type == 'RelWithDebInfo'
@@ -560,7 +560,7 @@ jobs:
           cmake --build build-rust-runtime --parallel "$(nproc)" --target ucc-gui test_gui_instance
           # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
           bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
-          ctest --test-dir build-rust-runtime -R "^test_gui_instance$" --output-on-failure
+          ctest --test-dir build-rust-runtime --no-tests=error -R "^test_gui_instance$" --output-on-failure
 
       - name: Verify read-only preview build (UCC_READ_ONLY_PREVIEW=ON)
         if: needs.changes.outputs.pkgbuild_sha_only != 'true' && matrix.build_type == 'RelWithDebInfo'
@@ -576,7 +576,7 @@ jobs:
           cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_regressions test_gui_instance test_app_logging ucc-gui
           # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
           bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
-          ctest --test-dir build-preview -R "^(test_gui_audit_preview_gallery|test_gui_regressions|test_gui_instance|test_app_logging)$" --output-on-failure
+          ctest --test-dir build-preview --no-tests=error -R "^(test_gui_audit_preview_gallery|test_gui_regressions|test_gui_instance|test_app_logging)$" --output-on-failure
 
       - name: Upload compile_commands.json
         if: needs.changes.outputs.pkgbuild_sha_only != 'true' && matrix.build_type == 'RelWithDebInfo'

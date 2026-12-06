@@ -240,6 +240,7 @@ LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
 LEAK_GUARD_CLEANROOM_PREFIX = "tools/cleanroom-stubs/"
 LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
 _ASCII_LOWER_TABLE = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
+_IASL_COMMENT_RE = re.compile(rb"//[^\r\n]*|/\*.*?\*/", re.DOTALL)
 _DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
 _OPERATION_REGION_EC_LOWER_RE = re.compile(
     rb"\boperationregion\s*\([^,)]*,\s*(?:embeddedcontrol|0x0*3|0*3)\b"
@@ -323,7 +324,8 @@ def parse_versioned_manifests_count(xtask_text: str) -> int:
     if not match:
         raise ValueError(f"Could not locate `const VERSIONED_MANIFESTS` in {XTASK_MAIN_REL}.")
     declared = int(match.group(1))
-    entries = re.findall(r"ManifestKind::[A-Za-z0-9_]+", match.group(2))
+    body_no_comments = re.sub(r"//[^\r\n]*", "", match.group(2))
+    entries = re.findall(r"ManifestKind::[A-Za-z0-9_]+", body_no_comments)
     if entries and len(entries) != declared:
         raise ValueError(
             f"VERSIONED_MANIFESTS declared length ({declared}) != entries ({len(entries)}) in {XTASK_MAIN_REL}."
@@ -333,7 +335,7 @@ def parse_versioned_manifests_count(xtask_text: str) -> int:
 
 def parse_writestate_variants(plan_text: str) -> set[str]:
     match = re.search(
-        r"pub enum WriteState\s*\{(.*?)\n\}",
+        r"pub enum WriteState\s*\{(.*?)\n\s*\}",
         plan_text,
         flags=re.DOTALL,
     )
@@ -350,12 +352,12 @@ def parse_writestate_variants(plan_text: str) -> set[str]:
     return variants
 
 
-_TRANSITION_NODE_PAT = r"(?:\{[A-Za-z0-9_,\s]+\}|[A-Z][A-Za-z0-9_]*(?:\s*\|\s*[A-Z][A-Za-z0-9_]*)*)"
+_TRANSITION_NODE_PAT = r"(?:\{[^}]+\}|[A-Z][A-Za-z0-9_]*(?:\s*\|\s*[A-Z][A-Za-z0-9_]*)*)"
 TRANSITION_RE = re.compile(rf"({_TRANSITION_NODE_PAT})\s*(?:→|->)\s*(?=({_TRANSITION_NODE_PAT}))")
 TRANSITION_RHS_ONLY_RE = re.compile(rf"(?:→|->)\s*({_TRANSITION_NODE_PAT})")
 EXPLICIT_TRANSITION_RE = re.compile(r"\bTransition\s*:")
 TRANSITION_RHS_CHECK_RE = re.compile(r"(?:→|->)\s*[*`]*(?:[A-Z][A-Za-z0-9_]*|\{)")
-PARENTHETICAL_RE = re.compile(r"\([^)]*\)")
+PARENTHETICAL_RE = re.compile(r"\([^()]*\)")
 GATE_ID_RE = re.compile(r"\bG-[A-Z0-9-]+\b")
 
 
@@ -374,7 +376,12 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
         if "→" not in line and "->" not in line:
             continue
 
-        cleaned_paren = PARENTHETICAL_RE.sub(" ", line)
+        cleaned_paren = line
+        while True:
+            next_paren = PARENTHETICAL_RE.sub(" ", cleaned_paren)
+            if next_paren == cleaned_paren:
+                break
+            cleaned_paren = next_paren
         is_explicit_transition = EXPLICIT_TRANSITION_RE.search(line) is not None
         if not is_explicit_transition:
             if writestate_re is None or not (
@@ -444,7 +451,12 @@ def check_dod_arithmetic(plan_text: str) -> list[str]:
                 f"Forbidden contradictory phrase detected in Master Plan (`{phrase}`)."
             )
 
-    if "BLOCKED" not in plan_text:
+    s511_match = re.search(
+        r"^#### 5\.1\.1\..*?(?=\n#{2,4}\s|\Z)",
+        plan_text,
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    if not s511_match or re.search(r"\bBLOCKED\b", s511_match.group(0)) is None:
         errors.append("Master Plan missing mandatory `BLOCKED` gate policy (A01-01).")
 
     return errors
@@ -846,9 +858,10 @@ def _verify_git_commit_ancestor(repo_root: Path, revision: str, cache: dict[str,
     if revision in cache:
         return cache[revision]
     git_env = _clean_git_env()
+    safe_dir = f"safe.directory={repo_root.resolve()}"
     try:
         cat = subprocess.run(
-            ["git", "-C", str(repo_root), "cat-file", "-t", revision],
+            ["git", "-c", safe_dir, "-C", str(repo_root), "cat-file", "-t", revision],
             capture_output=True,
             text=True,
             check=False,
@@ -859,7 +872,7 @@ def _verify_git_commit_ancestor(repo_root: Path, revision: str, cache: dict[str,
             cache[revision] = False
             return False
         anc = subprocess.run(
-            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", revision, "HEAD"],
+            ["git", "-c", safe_dir, "-C", str(repo_root), "merge-base", "--is-ancestor", revision, "HEAD"],
             capture_output=True,
             text=True,
             check=False,
@@ -1007,6 +1020,17 @@ def _is_fake_or_doc_only_evidence(item_stripped: str) -> bool:
     return any(marker in low for marker in FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS)
 
 
+def _extract_signed_evidence_rel(item_stripped: str) -> str | None:
+    """Extract repo-relative `.evidence.json` path from an evidence entry, or None if not a signed evidence ref."""
+    if item_stripped.startswith("evidence:"):
+        cand = item_stripped[len("evidence:") :].strip()
+    else:
+        cand = item_stripped
+    if cand.endswith(".evidence.json"):
+        return cand
+    return None
+
+
 def check_release_evidence_gate(
     toml_data: dict,
     target_release: str,
@@ -1083,10 +1107,9 @@ def check_release_evidence_gate(
                 )
                 continue
 
-            if item_stripped.startswith("evidence:"):
-                evidence_files.append(item_stripped[len("evidence:"):].strip())
-            elif item_stripped.endswith(".evidence.json"):
-                evidence_files.append(item_stripped)
+            ev_rel = _extract_signed_evidence_rel(item_stripped)
+            if ev_rel is not None:
+                evidence_files.append(ev_rel)
             else:
                 errors.append(
                     f"BLOCKED [{target_release}] `{req_id}`: unverified or non-signed evidence entry rejected (`{item}`)."
@@ -1185,7 +1208,118 @@ def _png_expected_decompressed_size(
     return total
 
 
-def _is_valid_png_structure(data: bytes, check_acpi: bool = True) -> bool:
+def _normalize_asl_bytes(data: bytes, has_nul: bool | None = None) -> bytes:
+    """Strip NUL bytes (UTF-16LE/BE), ASCII-lowercase, and strip IASL /* ... */ and // comments."""
+    if has_nul is None:
+        has_nul = b"\x00" in data
+    asl_lower = data.translate(_ASCII_LOWER_TABLE, b"\x00") if has_nul else data.lower()
+    if (b"definitionblock" in asl_lower or b"operationregion" in asl_lower) and (
+        b"/*" in asl_lower or b"//" in asl_lower
+    ):
+        asl_lower = _IASL_COMMENT_RE.sub(b" ", asl_lower)
+    return asl_lower
+
+
+def _has_acpi_or_asl_signature(data: bytes) -> bool:
+    """Return True if payload contains an ACPI binary table header or ASL DefinitionBlock/EC OperationRegion."""
+    if _find_acpi_binary_signature(data) is not None:
+        return True
+    asl_lower = _normalize_asl_bytes(data)
+    if b"definitionblock" in asl_lower and _DEFINITION_BLOCK_LOWER_RE.search(asl_lower):
+        return True
+    if b"operationregion" in asl_lower and _OPERATION_REGION_EC_LOWER_RE.search(asl_lower):
+        return True
+    return False
+
+
+def _decompress_png_metadata_chunk(
+    chunk_type: bytes, payload: bytes, max_output: int
+) -> tuple[bool, bytes | None]:
+    """Parse and bounded-decompress zlib payload in PNG zTXt, iCCP, or compressed iTXt chunks."""
+    if chunk_type in (b"zTXt", b"iCCP"):
+        nul = payload.find(b"\x00")
+        if nul <= 0 or nul + 2 > len(payload) or payload[nul + 1] != 0:
+            return False, None
+        compressed = payload[nul + 2 :]
+    elif chunk_type == b"iTXt":
+        nul1 = payload.find(b"\x00")
+        if nul1 <= 0 or nul1 + 3 > len(payload):
+            return False, None
+        comp_flag = payload[nul1 + 1]
+        comp_method = payload[nul1 + 2]
+        if comp_flag not in (0, 1) or comp_method != 0:
+            return False, None
+        nul2 = payload.find(b"\x00", nul1 + 3)
+        if nul2 == -1:
+            return False, None
+        nul3 = payload.find(b"\x00", nul2 + 1)
+        if nul3 == -1:
+            return False, None
+        if comp_flag == 0:
+            return True, None
+        compressed = payload[nul3 + 1 :]
+    else:
+        return True, None
+
+    if max_output <= 0:
+        return False, None
+    try:
+        dec = zlib.decompressobj()
+        decompressed = dec.decompress(compressed, max_output)
+        if not dec.eof and len(decompressed) < max_output:
+            decompressed += dec.flush(max_output - len(decompressed))
+    except zlib.error:
+        return False, None
+    if not dec.eof or dec.unused_data:
+        return False, None
+    return True, decompressed
+
+
+def _scan_png_compressed_metadata_for_leaks(data: bytes) -> str | None:
+    """Scan PNG zTXt/iCCP/compressed iTXt chunks for ACPI/ASL leaks or oversized uncompressed metadata."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
+        return None
+    offset = 8
+    total = len(data)
+    metadata_bytes = 0
+    while offset + 12 <= total:
+        length = struct.unpack_from(">I", data, offset)[0]
+        chunk_type = data[offset + 4 : offset + 8]
+        payload_start = offset + 8
+        payload_end = payload_start + length
+        chunk_end = payload_end + 4
+        if chunk_end > total:
+            break
+        if chunk_type in (b"zTXt", b"iCCP", b"iTXt"):
+            remaining = LEAK_GUARD_MAX_BINARY_BYTES - metadata_bytes
+            ok, decompressed = _decompress_png_metadata_chunk(
+                chunk_type, data[payload_start:payload_end], remaining + 1
+            )
+            if not ok:
+                return f"corrupt or oversized compressed PNG `{chunk_type.decode('ascii')}` metadata chunk"
+            if decompressed is not None:
+                metadata_bytes += max(length, len(decompressed))
+                if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+                    return f"uncompressed PNG `{chunk_type.decode('ascii')}` metadata exceeds {LEAK_GUARD_MAX_BINARY_BYTES} bytes"
+                if _has_acpi_or_asl_signature(decompressed):
+                    return f"ACPI/ASL signature detected in compressed PNG `{chunk_type.decode('ascii')}` metadata"
+            else:
+                metadata_bytes += length
+        elif chunk_type in PNG_METADATA_CHUNK_TYPES:
+            metadata_bytes += length
+        offset = chunk_end
+        if chunk_type == b"IEND":
+            break
+    return None
+
+
+def _is_valid_png_structure(
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    max_decompressed_budget: list[int] | None = None,
+    max_dimension: int | None = None,
+) -> bool:
     """Verify strict PNG structure: IHDR, fixed chunk sizes, metadata cap, CRC32, valid IDAT zlib frame, IEND at EOF."""
     if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
         return False
@@ -1224,6 +1358,8 @@ def _is_valid_png_structure(data: bytes, check_acpi: bool = True) -> bool:
             )
             if width == 0 or height == 0:
                 return False
+            if max_dimension is not None and (width > max_dimension or height > max_dimension):
+                return False
             color_spec = PNG_COLOR_TYPE_CHANNELS_AND_DEPTHS.get(color_type)
             if (
                 color_spec is None
@@ -1261,9 +1397,27 @@ def _is_valid_png_structure(data: bytes, check_acpi: bool = True) -> bool:
                 return False
             seen_unique_chunks.add(chunk_type)
         elif chunk_type in PNG_METADATA_CHUNK_TYPES:
-            metadata_bytes += length
-            if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
-                return False
+            if chunk_type in (b"zTXt", b"iCCP", b"iTXt"):
+                remaining = LEAK_GUARD_MAX_BINARY_BYTES - metadata_bytes
+                ok, decompressed = _decompress_png_metadata_chunk(
+                    chunk_type, data[payload_start:payload_end], remaining + 1
+                )
+                if not ok:
+                    return False
+                if decompressed is not None:
+                    metadata_bytes += max(length, len(decompressed))
+                    if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+                        return False
+                    if _has_acpi_or_asl_signature(decompressed):
+                        return False
+                else:
+                    metadata_bytes += length
+                    if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+                        return False
+            else:
+                metadata_bytes += length
+                if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+                    return False
         elif chunk_type == b"IDAT":
             if length == 0:
                 return False
@@ -1280,14 +1434,21 @@ def _is_valid_png_structure(data: bytes, check_acpi: bool = True) -> bool:
         return False
 
     expected_raw = _png_expected_decompressed_size(width, height, bit_depth, color_type, interlace)
-    if expected_raw <= 0 or expected_raw > PNG_MAX_DECOMPRESSED_BYTES:
+    budget_limit = (
+        max_decompressed_budget[0] if max_decompressed_budget is not None else PNG_MAX_DECOMPRESSED_BYTES
+    )
+    if expected_raw <= 0 or expected_raw > budget_limit:
         return False
     try:
         dec = zlib.decompressobj()
         decompressed = dec.decompress(b"".join(idat_chunks), expected_raw + 1)
     except zlib.error:
         return False
-    return dec.eof and not dec.unused_data and len(decompressed) == expected_raw
+    if not (dec.eof and not dec.unused_data and len(decompressed) == expected_raw):
+        return False
+    if max_decompressed_budget is not None:
+        max_decompressed_budget[0] -= expected_raw
+    return True
 
 
 JPEG_SOF_MARKERS: frozenset[int] = frozenset(
@@ -1345,9 +1506,12 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
     offset = 2
     saw_sof = False
     sof_nf = 0
+    sof_width = 0
+    sof_height = 0
     saw_sos = False
     metadata_bytes = 0
     table_bytes = 0
+    bitstream_bytes = 0
     while offset < total:
         if data[offset] != 0xFF:
             return False
@@ -1372,11 +1536,11 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
             return False
         if marker in JPEG_METADATA_MARKERS:
             metadata_bytes += seg_len
-            if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+            if metadata_bytes + table_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
                 return False
         elif marker in (0xC4, 0xDB):  # DHT, DQT
             table_bytes += seg_len
-            if table_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+            if metadata_bytes + table_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
                 return False
         elif marker in (0xDC, 0xDD):  # DNL, DRI
             if seg_len != 4:
@@ -1390,6 +1554,8 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
                 return False
             saw_sof = True
             sof_nf = nf
+            sof_width = width
+            sof_height = height
         elif marker == 0xDA:  # SOS
             if not saw_sof or seg_len < 8:
                 return False
@@ -1399,6 +1565,7 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
         offset += seg_len
         if marker == 0xDA:  # SOS: scan entropy-coded data to next non-RST marker
             saw_sos = True
+            scan_start = offset
             while offset < total:
                 ff_pos = data.find(b"\xff", offset)
                 if ff_pos == -1:
@@ -1413,6 +1580,9 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
                     offset = next_pos + 1
                     continue
                 if next_marker == 0x00:
+                    return False
+                bitstream_bytes += ff_pos - scan_start
+                if bitstream_bytes > max(4096, sof_width * sof_height * 4):
                     return False
                 offset = ff_pos
                 break
@@ -1467,7 +1637,7 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
     if total < 22 or data[:4] != b"\x00\x00\x01\x00":
         return False
     count = struct.unpack_from("<H", data, 4)[0]
-    if count == 0:
+    if count == 0 or count > 256:
         return False
     dir_end = 6 + count * 16
     if dir_end > total:
@@ -1489,13 +1659,21 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
         prev_end = end
     if (total - covered_bytes) > 64:
         return False
+    decomp_budget = [PNG_MAX_DECOMPRESSED_BYTES]
     for start, end in spans:
         size = end - start
         if data.startswith(b"\x89PNG\r\n\x1a\n", start, end):
-            if not _is_valid_png_structure(data[start:end], check_acpi=False):
+            if not _is_valid_png_structure(
+                data[start:end],
+                check_acpi=False,
+                max_decompressed_budget=decomp_budget,
+                max_dimension=256,
+            ):
                 return False
-        elif not _is_valid_ico_dib(data, start, size):
-            return False
+        else:
+            if size > decomp_budget[0] or not _is_valid_ico_dib(data, start, size):
+                return False
+            decomp_budget[0] -= size
     return True
 
 
@@ -1510,6 +1688,8 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
         return False
     offset = 12
     saw_bitstream = False
+    saw_single_frame = False
+    saw_anmf = False
     metadata_bytes = 0
     alph_bytes = 0
     seen_unique_chunks: set[bytes] = set()
@@ -1535,16 +1715,18 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
             seen_unique_chunks.add(fourcc)
         elif fourcc in WEBP_METADATA_CHUNKS:
             metadata_bytes += chunk_size
-            if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+            if metadata_bytes + alph_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
                 return False
         elif fourcc == b"ALPH":
             if fourcc in seen_unique_chunks or chunk_size < 1:
                 return False
             seen_unique_chunks.add(fourcc)
             alph_bytes += chunk_size
-            if alph_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+            if metadata_bytes + alph_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
                 return False
         elif fourcc == b"VP8 ":
+            if saw_single_frame or saw_anmf:
+                return False
             # RFC 6386 keyframe: frame_type bit 0 == 0, start code 0x9d 0x01 0x2a at bytes 3..6, non-zero 14-bit width/height at 6..10.
             if (
                 chunk_size < 10
@@ -1554,15 +1736,26 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
                 return False
             vp8_w = struct.unpack_from("<H", data, payload_start + 6)[0] & 0x3FFF
             vp8_h = struct.unpack_from("<H", data, payload_start + 8)[0] & 0x3FFF
-            if vp8_w == 0 or vp8_h == 0:
+            if vp8_w == 0 or vp8_h == 0 or chunk_size > max(4096, vp8_w * vp8_h * 4):
                 return False
+            saw_single_frame = True
             saw_bitstream = True
         elif fourcc == b"VP8L":
+            if saw_single_frame or saw_anmf:
+                return False
             # WebP lossless bitstream signature byte 0x2f at offset 0 and 3-bit version_number == 0.
             if chunk_size < 5 or data[payload_start] != 0x2F or (data[payload_start + 4] >> 5) != 0:
                 return False
+            vp8l_bits = struct.unpack_from("<I", data, payload_start + 1)[0]
+            vp8l_w = (vp8l_bits & 0x3FFF) + 1
+            vp8l_h = ((vp8l_bits >> 14) & 0x3FFF) + 1
+            if chunk_size > max(4096, vp8l_w * vp8l_h * 4):
+                return False
+            saw_single_frame = True
             saw_bitstream = True
         elif fourcc == b"ANMF":
+            if saw_single_frame:
+                return False
             # ANMF payload is a 16-byte frame header followed by RIFF sub-chunks (ALPH, VP8 , VP8L).
             if chunk_size < 24:
                 return False
@@ -1582,6 +1775,8 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
                 elif sub_next > sub_end:
                     return False
                 if sub_fourcc == b"VP8 ":
+                    if saw_frame_bitstream:
+                        return False
                     if (
                         sub_size < 10
                         or (data[sub_payload] & 1) != 0
@@ -1590,11 +1785,18 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
                         return False
                     sub_w = struct.unpack_from("<H", data, sub_payload + 6)[0] & 0x3FFF
                     sub_h = struct.unpack_from("<H", data, sub_payload + 8)[0] & 0x3FFF
-                    if sub_w == 0 or sub_h == 0:
+                    if sub_w == 0 or sub_h == 0 or sub_size > max(4096, sub_w * sub_h * 4):
                         return False
                     saw_frame_bitstream = True
                 elif sub_fourcc == b"VP8L":
+                    if saw_frame_bitstream:
+                        return False
                     if sub_size < 5 or data[sub_payload] != 0x2F or (data[sub_payload + 4] >> 5) != 0:
+                        return False
+                    sub_bits = struct.unpack_from("<I", data, sub_payload + 1)[0]
+                    sub_w = (sub_bits & 0x3FFF) + 1
+                    sub_h = ((sub_bits >> 14) & 0x3FFF) + 1
+                    if sub_size > max(4096, sub_w * sub_h * 4):
                         return False
                     saw_frame_bitstream = True
                 elif sub_fourcc == b"ALPH":
@@ -1602,13 +1804,14 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
                         return False
                     saw_frame_alph = True
                     alph_bytes += sub_size
-                    if alph_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+                    if metadata_bytes + alph_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
                         return False
                 else:
                     return False
                 sub_off = sub_next
             if not saw_frame_bitstream or sub_off != sub_end:
                 return False
+            saw_anmf = True
             saw_bitstream = True
         offset = chunk_end
     return saw_bitstream and offset == total
@@ -1619,8 +1822,13 @@ JP2H_ALLOWED_SUBBOXES = frozenset({b"ihdr", b"bpcc", b"colr", b"pclr", b"cmap", 
 JP2H_UNIQUE_SUBBOXES = frozenset({b"colr", b"cdef", b"bpcc"})
 
 
-def _is_valid_jp2_structure(data: bytes, check_acpi: bool = True) -> bool:
-    """Walk ISO/IEC 15444-1 JP2 boxes to exact EOF, validating allowlisted boxes, ftyp, jp2h/ihdr, and jp2c SOC+SIZ..EOC."""
+def _is_valid_jp2_structure(
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    max_decompressed_budget: list[int] | None = None,
+) -> bool:
+    """Walk ISO/IEC 15444-1 JP2 boxes to exact EOF, validating allowlisted boxes, ftyp, jp2h/ihdr, and jp2c SOC+SIZ+COD+QCD+SOT..EOC."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
     total = len(data)
@@ -1631,6 +1839,11 @@ def _is_valid_jp2_structure(data: bytes, check_acpi: bool = True) -> bool:
     valid_ftyp = False
     valid_jp2h = False
     valid_jp2c = False
+    ihdr_width = 0
+    ihdr_height = 0
+    ihdr_nc = 0
+    siz_width = 0
+    siz_height = 0
     while offset < total:
         if offset + 8 > total:
             return False
@@ -1700,6 +1913,9 @@ def _is_valid_jp2_structure(data: bytes, check_acpi: bool = True) -> bool:
                     height, width, nc = struct.unpack_from(">IIH", data, sub_off + 8)
                     if height == 0 or width == 0 or nc == 0:
                         return False
+                    ihdr_width = width
+                    ihdr_height = height
+                    ihdr_nc = nc
                     saw_ihdr = True
                 else:
                     if sub_type in JP2H_UNIQUE_SUBBOXES:
@@ -1714,7 +1930,7 @@ def _is_valid_jp2_structure(data: bytes, check_acpi: bool = True) -> bool:
                 return False
             valid_jp2h = True
         elif box_type == b"jp2c":
-            # JPEG 2000 codestream must start with SOC (0xFF4F) + SIZ (0xFF51), valid SIZ header, and end with EOC (0xFFD9).
+            # JPEG 2000 codestream must start with SOC (0xFF4F) + SIZ (0xFF51), contain COD+QCD+SOT, and end with EOC (0xFFD9).
             if valid_jp2c:
                 return False
             if (
@@ -1726,22 +1942,60 @@ def _is_valid_jp2_structure(data: bytes, check_acpi: bool = True) -> bool:
             l_siz = struct.unpack_from(">H", data, payload_start + 4)[0]
             if l_siz < 41 or 4 + l_siz + 2 > payload_len:
                 return False
-            xsiz, ysiz = struct.unpack_from(">II", data, payload_start + 8)
-            if xsiz == 0 or ysiz == 0:
+            xsiz, ysiz, xosiz, yosiz = struct.unpack_from(">IIII", data, payload_start + 8)
+            if xsiz == 0 or ysiz == 0 or xosiz >= xsiz or yosiz >= ysiz:
                 return False
             csiz = struct.unpack_from(">H", data, payload_start + 40)[0]
             if csiz < 1 or l_siz != 38 + 3 * csiz:
                 return False
+            siz_width = xsiz - xosiz
+            siz_height = ysiz - yosiz
+            if payload_len > max(4096, siz_width * siz_height * 4):
+                return False
+            cs_pos = payload_start + 4 + l_siz
+            cs_end = box_end - 2
+            saw_cod = False
+            saw_qcd = False
+            saw_sot = False
+            while cs_pos + 4 <= cs_end:
+                if data[cs_pos] != 0xFF:
+                    return False
+                marker = data[cs_pos + 1]
+                if marker == 0x90:  # SOT
+                    lsot = struct.unpack_from(">H", data, cs_pos + 2)[0]
+                    if lsot != 10 or cs_pos + 2 + lsot > cs_end:
+                        return False
+                    saw_sot = True
+                    break
+                seg_len = struct.unpack_from(">H", data, cs_pos + 2)[0]
+                if seg_len < 2 or cs_pos + 2 + seg_len > cs_end:
+                    return False
+                if marker == 0x52:  # COD
+                    saw_cod = True
+                elif marker == 0x5C:  # QCD
+                    saw_qcd = True
+                cs_pos += 2 + seg_len
+            if not (saw_cod and saw_qcd and saw_sot):
+                return False
             valid_jp2c = True
         seen.add(box_type)
         offset = box_end
-    return (
+    if not (
         offset == total
         and b"jP  " in seen
         and valid_ftyp
         and valid_jp2h
         and valid_jp2c
-    )
+        and ihdr_width == siz_width
+        and ihdr_height == siz_height
+    ):
+        return False
+    if max_decompressed_budget is not None:
+        jp2_est = ihdr_width * ihdr_height * max(ihdr_nc, 1)
+        if jp2_est <= 0 or jp2_est > max_decompressed_budget[0]:
+            return False
+        max_decompressed_budget[0] -= jp2_est
+    return True
 
 
 def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
@@ -1757,6 +2011,7 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
     elem_count = 0
     saw_image = False
     legacy_mask_bytes = 0
+    decomp_budget = [PNG_MAX_DECOMPRESSED_BYTES]
     seen_ostypes: set[bytes] = set()
     while offset < total:
         if offset + 8 > total:
@@ -1774,11 +2029,17 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
         if ostype in ICNS_PNG_OR_JP2_TYPES:
             if data.startswith(b"\x89PNG\r\n\x1a\n", payload_start, payload_end):
                 if not _is_valid_png_structure(
-                    data[payload_start:payload_end], check_acpi=False
+                    data[payload_start:payload_end],
+                    check_acpi=False,
+                    max_decompressed_budget=decomp_budget,
                 ):
                     return False
             elif data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n", payload_start, payload_end):
-                if not _is_valid_jp2_structure(data[payload_start:payload_end], check_acpi=False):
+                if not _is_valid_jp2_structure(
+                    data[payload_start:payload_end],
+                    check_acpi=False,
+                    max_decompressed_budget=decomp_budget,
+                ):
                     return False
             else:
                 return False
@@ -1830,11 +2091,15 @@ def _has_valid_image_magic(suffix: str, data: bytes, check_acpi: bool = True) ->
 
 
 def _list_tracked_files(repo_root: Path) -> list[str]:
-    """Return git-tracked and untracked non-ignored relative paths (or walk repo_root)."""
+    """Return git-tracked and untracked non-ignored relative paths (or walk repo_root when not a git repo)."""
+    safe_dir = f"safe.directory={repo_root.resolve()}"
+    git_err: str | None = None
     try:
         proc = subprocess.run(
             [
                 "git",
+                "-c",
+                safe_dir,
                 "-C",
                 str(repo_root),
                 "ls-files",
@@ -1848,11 +2113,19 @@ def _list_tracked_files(repo_root: Path) -> list[str]:
             timeout=30,
             env=_clean_git_env(),
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
         proc = None
+        git_err = str(exc)
     if proc is not None and proc.returncode == 0:
         raw = proc.stdout.decode("utf-8", errors="surrogateescape")
         return list(dict.fromkeys(rel for rel in raw.split("\0") if rel))
+    if (repo_root / ".git").exists():
+        if proc is not None:
+            stderr_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+            detail = f"exit code {proc.returncode}" + (f": {stderr_msg}" if stderr_msg else "")
+        else:
+            detail = git_err or "unknown error"
+        raise RuntimeError(f"git ls-files failed in `{repo_root}` ({detail}).")
     rels: list[str] = []
     _fallback_skip_prefixes = (
         ".git/",
@@ -1900,11 +2173,22 @@ def check_firmware_leak_guard(
 ) -> list[str]:
     """Firmware/AML Leak-Guard (B5 / C07): block firmware dumps, large binary blobs, and ASL leaks."""
     errors: list[str] = []
-    files = _list_tracked_files(repo_root) if tracked_files is None else tracked_files
+    if tracked_files is None:
+        try:
+            files = _list_tracked_files(repo_root)
+        except RuntimeError as exc:
+            return [f"Leak-Guard (B5): {exc}"]
+    else:
+        files = tracked_files
 
     root_resolved = repo_root.resolve()
     root_str = str(repo_root)
     for rel in files:
+        if "\x00" in rel:
+            errors.append(
+                f"Leak-Guard (B5): invalid path containing NUL byte: `{rel!r}`."
+            )
+            continue
         rel_posix = posixpath.normpath(rel.replace("\\", "/"))
         if rel_posix.startswith("/") or rel_posix == ".." or rel_posix.startswith("../"):
             errors.append(
@@ -1980,9 +2264,13 @@ def check_firmware_leak_guard(
                 errors.append(
                     f"Leak-Guard (B5): ACPI `{acpi_sig}` binary table header detected: `{rel_posix}`."
                 )
+            if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) < LEAK_GUARD_MAX_BINARY_BYTES:
+                png_meta_err = _scan_png_compressed_metadata_for_leaks(data)
+                if png_meta_err is not None:
+                    errors.append(f"Leak-Guard (B5): {png_meta_err}: `{rel_posix}`.")
 
-        # Strip NUL bytes and ASCII-lowercase in one C pass to catch UTF-16LE/BE ASL leaks.
-        asl_lower = data.translate(_ASCII_LOWER_TABLE, b"\x00") if has_nul else data.lower()
+        # Strip NUL bytes, ASCII-lowercase, and strip IASL /* ... */ and // comments.
+        asl_lower = _normalize_asl_bytes(data, has_nul=has_nul)
         if b"definitionblock" in asl_lower and _DEFINITION_BLOCK_LOWER_RE.search(asl_lower):
             errors.append(
                 f"Leak-Guard (B5): ASL `DefinitionBlock` signature detected: `{rel_posix}`."
@@ -2111,19 +2399,21 @@ def check_repo_consistency(
                             evidence = req.get("evidence")
                             if not isinstance(evidence, list):
                                 continue
+                            req_is_verified = (
+                                req.get("status") == "verified"
+                                or req.get("evidence_status") == "verified"
+                            )
                             for item in evidence:
                                 if not isinstance(item, str):
                                     continue
                                 item_stripped = item.strip()
-                                if item_stripped.startswith("evidence:"):
-                                    ev_rel = item_stripped[len("evidence:"):].strip()
-                                elif item_stripped.endswith(".evidence.json"):
-                                    ev_rel = item_stripped
-                                else:
-                                    continue
-                                if not ev_rel.endswith(".evidence.json"):
-                                    continue
-                                if _resolve_repo_relative_file(repo_root, ev_rel) is None:
+                                ev_rel = _extract_signed_evidence_rel(item_stripped)
+                                if ev_rel is None:
+                                    if req_is_verified and item_stripped.startswith("evidence:"):
+                                        raw_ev = item_stripped[len("evidence:") :].strip()
+                                        errors.append(
+                                            f"Design evidence check `{req_id}` (`{raw_ev}`): evidence path must end with `.evidence.json` and resolve inside repo root."
+                                        )
                                     continue
                                 errors.extend(
                                     _verify_signed_evidence_record(

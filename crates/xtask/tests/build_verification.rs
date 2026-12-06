@@ -24,14 +24,28 @@ fn test_build_02_cargo_alias_for_xtask_exists() {
     let root = manifest_dir.parent().unwrap().parent().unwrap();
     let config =
         fs::read_to_string(root.join(".cargo/config.toml")).expect(".cargo/config.toml must exist");
-    let active_config: String = config
-        .lines()
-        .map(|l| xtask::strip_toml_comment(l).trim())
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut in_alias = false;
+    let mut has_xtask_alias = false;
+    for raw_line in config.lines() {
+        let code = xtask::strip_toml_comment(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code.starts_with('[') {
+            in_alias = code == "[alias]";
+            continue;
+        }
+        if in_alias {
+            if let Some((key, val)) = code.split_once('=') {
+                if key.trim() == "xtask" && val.trim() == "\"run --package xtask --\"" {
+                    has_xtask_alias = true;
+                    break;
+                }
+            }
+        }
+    }
     assert!(
-        active_config.contains("xtask = \"run --package xtask --\""),
-        ".cargo/config.toml must configure cargo xtask alias"
+        has_xtask_alias,
+        ".cargo/config.toml [alias] section must configure xtask = \"run --package xtask --\""
     );
 }

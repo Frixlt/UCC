@@ -30,6 +30,13 @@ fn filter_slash_comment_lines(text: &str) -> String {
         .join("\n")
 }
 
+fn format_tilde_version(semver: &str) -> String {
+    match semver.split_once('-') {
+        Some((base, pre)) => format!("{base}~{}", pre.replace('-', ".")),
+        None => semver.to_string(),
+    }
+}
+
 #[test]
 fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
     let root = repo_root();
@@ -859,6 +866,7 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
         "Cargo.toml workspace version must not be empty"
     );
 
+    let expected_tilde = format_tilde_version(workspace_version);
     for manifest in [
         "Cargo.toml",
         "tools/Cargo.toml",
@@ -870,10 +878,21 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
         "kernel/uwcc-rs/dkms.conf",
         "kernel/uwcc-rs/packaging/arch/PKGBUILD",
     ] {
-        let expected_line = format!("{manifest}: {workspace_version}");
+        let prefix = format!("{manifest}: ");
+        let reported = stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(&prefix))
+            .map(str::trim);
+        let matches = match reported {
+            Some(ver) if manifest == "debian/changelog" || manifest == "ucc.spec" => {
+                ver == workspace_version || format_tilde_version(ver) == expected_tilde
+            }
+            Some(ver) => ver == workspace_version,
+            None => false,
+        };
         assert!(
-            stdout.lines().any(|line| line.trim() == expected_line),
-            "check-versions output missing '{expected_line}':\n{stdout}"
+            matches,
+            "check-versions output missing matching '{manifest}: {workspace_version}' (got {reported:?}):\n{stdout}"
         );
     }
     let summary = format!("All 9 versioned manifests match {workspace_version}");

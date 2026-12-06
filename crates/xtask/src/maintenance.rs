@@ -1451,9 +1451,7 @@ impl<'a> DeploymentManager<'a> {
         })?;
         let canonical_backup = fs::canonicalize(backup)
             .map_err(|e| format!("Failed resolving backup {}: {e}", backup.display()))?;
-        if !canonical_backup.starts_with(&canonical_deployments)
-            || canonical_backup == canonical_deployments
-        {
+        if canonical_backup.parent() != Some(canonical_deployments.as_path()) {
             return Err(format!(
                 "Refusing backup outside {}: {}",
                 canonical_deployments.display(),
@@ -3423,6 +3421,38 @@ mod tests {
         }
         #[cfg(not(unix))]
         let _ = &mut mgr;
+    }
+
+    #[test]
+    fn from_backup_rejects_nested_subdirectory_inside_backup_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sysroot");
+        let deployments = root.join("var/lib/ucc/deployments");
+        let valid_backup = deployments.join("20261206-1");
+        let nested_backup = valid_backup.join("inputs/nested");
+        fs::create_dir_all(&nested_backup).unwrap();
+
+        let state = DeploymentState {
+            phase: "installed".to_string(),
+            package: "ucc-rusted-1.2.0-1-x86_64.pkg.tar.zst".to_string(),
+            manifest: json!({}),
+            package_installed: true,
+            package_install_started: true,
+            services_touched: false,
+            units: BTreeMap::new(),
+        };
+        let state_json = serde_json::to_string_pretty(&state).unwrap();
+        fs::write(valid_backup.join("state.json"), &state_json).unwrap();
+        fs::write(nested_backup.join("state.json"), &state_json).unwrap();
+
+        let runner = MockRunner::default();
+        let err_nested = DeploymentManager::from_backup(&nested_backup, &root, &runner)
+            .err()
+            .expect("nested subdirectory inside backup dir must be rejected");
+        assert!(
+            err_nested.contains("Refusing backup outside"),
+            "unexpected error for nested backup subdir: {err_nested}"
+        );
     }
 
     #[test]

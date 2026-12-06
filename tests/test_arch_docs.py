@@ -60,8 +60,17 @@ def _jpeg_sos(ns: int = 1) -> bytes:
     )
 
 
-def _jp2_codestream(extra: bytes = b"", *, xsiz: int = 16, ysiz: int = 16, l_siz: int = 41) -> bytes:
-    """Build a minimal JPEG 2000 codestream with SOC + SIZ (L_siz >= 41) + optional payload + EOC."""
+def _jp2_codestream(
+    extra: bytes = b"",
+    *,
+    xsiz: int = 16,
+    ysiz: int = 16,
+    l_siz: int = 41,
+    include_cod: bool = True,
+    include_qcd: bool = True,
+    include_sot: bool = True,
+) -> bytes:
+    """Build a minimal JPEG 2000 codestream with SOC + SIZ + COD + QCD + SOT + optional payload + EOC."""
     siz_body = struct.pack(
         ">HHIIIIIIIIH",
         l_siz,
@@ -78,7 +87,14 @@ def _jp2_codestream(extra: bytes = b"", *, xsiz: int = 16, ysiz: int = 16, l_siz
     ) + b"\x07\x01\x01"
     if len(siz_body) < l_siz:
         siz_body += b"\x00" * (l_siz - len(siz_body))
-    return b"\xff\x4f\xff\x51" + siz_body + extra + b"\xff\xd9"
+    markers = b""
+    if include_cod:
+        markers += b"\xff\x52" + struct.pack(">H", 12) + (b"\x00" * 10)
+    if include_qcd:
+        markers += b"\xff\x5c" + struct.pack(">H", 4) + (b"\x00" * 2)
+    if include_sot:
+        markers += b"\xff\x90" + struct.pack(">H", 10) + (b"\x00" * 8)
+    return b"\xff\x4f\xff\x51" + siz_body + markers + extra + b"\xff\xd9"
 
 
 def _copy_minimal_repo_fixture(dst_root: Path) -> None:
@@ -417,11 +433,11 @@ BLOCKED
         env_bin = os.environ.get("UCC_E6_VERIFY_BIN", "").strip()
         if env_bin:
             cand = Path(env_bin)
-            if cand.is_file():
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
                 return cand
             if not cand.is_absolute():
                 rel_cand = REPO_ROOT / cand
-                if rel_cand.is_file():
+                if rel_cand.is_file() and (os.name == "nt" or os.access(rel_cand, os.X_OK)):
                     return rel_cand
             return None
         ext = ".exe" if os.name == "nt" else ""
@@ -2716,6 +2732,325 @@ acceptance_tests = ["test_x"]
             ev_file.write_text(json.dumps(rec), encoding="utf-8")
             errs_bad_sha = check_arch_docs.check_repo_consistency(copy_root, mode="design")
             self.assertTrue(any("artifact SHA-256 mismatch" in e for e in errs_bad_sha), errs_bad_sha)
+
+
+    def test_r7_png_compressed_metadata_decompression_and_asl_leak_detection(self) -> None:
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+        idat = zlib.compress((b"\x00" + b"\x10\x20\x30" * 2) * 2)
+
+        def make_png_with_chunk(chunk_type: bytes, payload: bytes) -> bytes:
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", ihdr)
+                + _png_chunk(chunk_type, payload)
+                + _png_chunk(b"IDAT", idat)
+                + _png_chunk(b"IEND", b"")
+            )
+
+        # Benign compressed zTXt, iCCP, compressed iTXt, and uncompressed iTXt pass
+        self.assertTrue(
+            check_arch_docs._is_valid_png_structure(
+                make_png_with_chunk(b"zTXt", b"Comment\x00\x00" + zlib.compress(b"benign note"))
+            )
+        )
+        self.assertTrue(
+            check_arch_docs._is_valid_png_structure(
+                make_png_with_chunk(b"iCCP", b"sRGB\x00\x00" + zlib.compress(b"icc-profile-bytes"))
+            )
+        )
+        self.assertTrue(
+            check_arch_docs._is_valid_png_structure(
+                make_png_with_chunk(b"iTXt", b"Comment\x00\x01\x00en\x00\x00" + zlib.compress(b"benign itxt"))
+            )
+        )
+        self.assertTrue(
+            check_arch_docs._is_valid_png_structure(
+                make_png_with_chunk(b"iTXt", b"Comment\x00\x00\x00en\x00\x00plain text")
+            )
+        )
+
+        # Zip-bomb / >64 KiB uncompressed payload in zTXt, iCCP, and compressed iTXt rejected
+        big_z = zlib.compress(b"A" * (check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES + 1024))
+        self.assertLess(len(big_z), 1024)
+        for ctype, payload in (
+            (b"zTXt", b"Comment\x00\x00" + big_z),
+            (b"iCCP", b"sRGB\x00\x00" + big_z),
+            (b"iTXt", b"Comment\x00\x01\x00\x00\x00" + big_z),
+        ):
+            self.assertFalse(check_arch_docs._is_valid_png_structure(make_png_with_chunk(ctype, payload)))
+
+        # Corrupt zlib stream rejected
+        self.assertFalse(
+            check_arch_docs._is_valid_png_structure(
+                make_png_with_chunk(b"zTXt", b"Comment\x00\x00\x78\x9c\xff\xff\xff")
+            )
+        )
+
+        # ASL/ACPI signatures hidden in compressed zTXt/iCCP/iTXt rejected in both PNG validator and leak guard
+        asl_payload = zlib.compress(b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {}')
+        ec_payload = zlib.compress(b"Operation" + b"Region (EC0, EmbeddedControl, 0x00, 0x100)")
+        acpi_hdr = bytearray(36)
+        acpi_hdr[0:4] = b"DSDT"
+        acpi_hdr[4:8] = (36).to_bytes(4, "little")
+        acpi_payload = zlib.compress(bytes(acpi_hdr))
+
+        for ctype, payload in (
+            (b"zTXt", b"Comment\x00\x00" + asl_payload),
+            (b"iCCP", b"sRGB\x00\x00" + ec_payload),
+            (b"iTXt", b"Comment\x00\x01\x00\x00\x00" + acpi_payload),
+        ):
+            png_bytes = make_png_with_chunk(ctype, payload)
+            self.assertFalse(check_arch_docs._is_valid_png_structure(png_bytes, check_acpi=False))
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td)
+                (repo / "assets").mkdir()
+                (repo / "assets" / "leak.png").write_bytes(png_bytes)
+                errs = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["assets/leak.png"])
+                self.assertTrue(any("compressed PNG" in e for e in errs), errs)
+
+    def test_r7_webp_jp2_bitstream_bounds_and_combined_budgets(self) -> None:
+        def wrap_webp(body: bytes) -> bytes:
+            return b"RIFF" + struct.pack("<I", len(body)) + body
+
+        vp8_1x1 = b"VP8 " + struct.pack("<I", 10) + b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"
+        vp8l_1x1 = b"VP8L" + struct.pack("<I", 5) + b"\x2f\x00\x00\x00\x00" + b"\x00"
+        vp8x = b"VP8X" + struct.pack("<I", 10) + (b"\x00" * 10)
+        anim = b"ANIM" + struct.pack("<I", 6) + (b"\x00" * 6)
+        anmf_payload = (b"\x00" * 16) + vp8_1x1
+        anmf = b"ANMF" + struct.pack("<I", len(anmf_payload)) + anmf_payload
+
+        # WebP: duplicate VP8 / VP8L and mixing VP8/VP8L with ANMF rejected
+        self.assertTrue(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8_1x1)))
+        self.assertTrue(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8l_1x1)))
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8_1x1 + vp8_1x1)))
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8l_1x1 + vp8l_1x1)))
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8_1x1 + vp8l_1x1)))
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8x + anim + vp8_1x1 + anmf)))
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8x + anim + anmf + vp8_1x1)))
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8x + anim + anmf + vp8l_1x1)))
+
+        # Bitstream size upper bound: > max(4096, w * h * 4) rejected for WebP, JPEG, JP2
+        oversized_vp8 = b"VP8 " + struct.pack("<I", 4098) + b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00" + (b"\x00" * 4088)
+        oversized_vp8l = b"VP8L" + struct.pack("<I", 4098) + b"\x2f\x00\x00\x00\x00" + (b"\x00" * 4093)
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + oversized_vp8)))
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + oversized_vp8l)))
+
+        oversized_jpg = b"\xff\xd8" + _jpeg_sof0(height=1, width=1, nf=1) + _jpeg_sos(ns=1) + (b"\x11" * 4097) + b"\xff\xd9"
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(oversized_jpg))
+
+        jp2_sig = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
+        ftyp = struct.pack(">I", 20) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + b"jp2 "
+        ihdr = struct.pack(">I", 22) + b"ihdr" + struct.pack(">IIHBBBB", 16, 16, 3, 7, 7, 0, 0)
+        jp2h = struct.pack(">I", 8 + len(ihdr)) + b"jp2h" + ihdr
+
+        # JP2: ihdr/SIZ dimension mismatch, missing COD/QCD/SOT, and oversized bitstream rejected
+        for bad_cs in (
+            _jp2_codestream(xsiz=32, ysiz=16),
+            _jp2_codestream(xsiz=16, ysiz=32),
+            _jp2_codestream(include_cod=False),
+            _jp2_codestream(include_qcd=False),
+            _jp2_codestream(include_sot=False),
+            _jp2_codestream(extra=b"\x00" * 4096),
+        ):
+            jp2c = struct.pack(">I", 8 + len(bad_cs)) + b"jp2c" + bad_cs
+            self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h + jp2c))
+
+        # Combined budget: JPEG metadata_bytes + table_bytes >= 64 KiB rejected
+        half = 34 * 1024
+        app1 = b"\xff\xe1" + struct.pack(">H", half) + (b"\x00" * (half - 2))
+        dqt = b"\xff\xdb" + struct.pack(">H", half) + (b"\x00" * (half - 2))
+        split_jpg = b"\xff\xd8" + app1 + dqt + _jpeg_sof0(1, 1, 1) + _jpeg_sos(1) + b"\x11\xff\xd9"
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(split_jpg))
+
+        # Combined budget: WebP metadata_bytes + alph_bytes >= 64 KiB rejected (top-level & ANMF)
+        exif = b"EXIF" + struct.pack("<I", half) + (b"\x00" * half)
+        alph = b"ALPH" + struct.pack("<I", half) + (b"\x00" * half)
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8x + exif + alph + vp8_1x1)))
+        anmf_alph_payload = (b"\x00" * 16) + alph + vp8_1x1
+        anmf_alph = b"ANMF" + struct.pack("<I", len(anmf_alph_payload)) + anmf_alph_payload
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8x + anim + exif + anmf_alph)))
+
+    def test_r7_ico_icns_cumulative_budget_and_ico_caps(self) -> None:
+        # ICO count > 256 rejected
+        png_1x1 = _make_valid_png(1, 1)
+        count = 257
+        dir_end = 6 + count * 16
+        entries = b""
+        payloads = b""
+        off = dir_end
+        for _ in range(count):
+            entries += struct.pack("<BBBBHHII", 1, 1, 0, 0, 1, 32, len(png_1x1), off)
+            payloads += png_1x1
+            off += len(png_1x1)
+        too_many_ico = struct.pack("<HHH", 0, 1, count) + entries + payloads
+        self.assertFalse(check_arch_docs._is_valid_ico_structure(too_many_ico))
+
+        # ICO PNG width/height > 256 rejected; 256x1 passes
+        png_257 = _make_valid_png(257, 1)
+        ico_257 = (
+            struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", 0, 1, 0, 0, 1, 32, len(png_257), 22)
+            + png_257
+        )
+        self.assertFalse(check_arch_docs._is_valid_ico_structure(ico_257))
+        png_256 = _make_valid_png(256, 1)
+        ico_256 = (
+            struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", 0, 1, 0, 0, 1, 32, len(png_256), 22)
+            + png_256
+        )
+        self.assertTrue(check_arch_docs._is_valid_ico_structure(ico_256))
+
+        # Shared cumulative decompression budget across multi-entry ICO and ICNS
+        # Each 10x10 RGB PNG decompresses to 10 * (1 + 30) = 310 bytes. Two entries = 620 > 500.
+        png_10 = _make_valid_png(10, 10)
+        ico_2 = (
+            struct.pack("<HHH", 0, 1, 2)
+            + struct.pack("<BBBBHHII", 10, 10, 0, 0, 1, 32, len(png_10), 6 + 32)
+            + struct.pack("<BBBBHHII", 10, 10, 0, 0, 1, 32, len(png_10), 6 + 32 + len(png_10))
+            + png_10
+            + png_10
+        )
+        e1 = b"ic07" + struct.pack(">I", 8 + len(png_10)) + png_10
+        e2 = b"ic08" + struct.pack(">I", 8 + len(png_10)) + png_10
+        icns_2 = b"icns" + struct.pack(">I", 8 + len(e1) + len(e2)) + e1 + e2
+        with mock.patch.object(check_arch_docs, "PNG_MAX_DECOMPRESSED_BYTES", 500):
+            self.assertTrue(check_arch_docs._is_valid_png_structure(png_10))
+            self.assertFalse(check_arch_docs._is_valid_ico_structure(ico_2))
+            self.assertFalse(check_arch_docs._is_valid_icns_structure(icns_2))
+
+    def test_r7_iasl_comments_git_safe_dir_transition_evidence_and_p3_fixes(self) -> None:
+        # 1. IASL /* ... */ and // comments stripped before ASL matching
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "block_comment.txt").write_text(
+                "Definition" + 'Block /* obfuscated */ ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {}\n',
+                encoding="utf-8",
+            )
+            (repo / "line_comment.txt").write_text(
+                "Operation" + "Region (/* ) */ EC0, // split\n EmbeddedControl, 0x00, 0x100)\n",
+                encoding="utf-8",
+            )
+            errs = check_arch_docs.check_firmware_leak_guard(
+                repo, tracked_files=["block_comment.txt", "line_comment.txt"]
+            )
+            self.assertTrue(any("DefinitionBlock" in e and "block_comment.txt" in e for e in errs), errs)
+            self.assertTrue(any("EmbeddedControl" in e and "line_comment.txt" in e for e in errs), errs)
+
+            # NUL byte in rel path rejected cleanly without ValueError
+            errs_nul = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["bad\x00path.txt"])
+            self.assertTrue(any("NUL byte" in e for e in errs_nul), errs_nul)
+
+        # 2. git -c safe.directory=... passed and fail-closed when .git exists
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "gitrepo"
+            (repo / ".git").mkdir(parents=True)
+            (repo / "a.txt").write_text("ok\n", encoding="utf-8")
+            expected_safe = f"safe.directory={repo.resolve()}"
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 128, stdout=b"", stderr=b"dubious ownership")
+
+            with mock.patch.object(check_arch_docs.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(RuntimeError):
+                    check_arch_docs._list_tracked_files(repo)
+                errs_git = check_arch_docs.check_firmware_leak_guard(repo)
+                self.assertTrue(any("git ls-files failed" in e for e in errs_git), errs_git)
+                self.assertFalse(check_arch_docs._verify_git_commit_ancestor(repo, "a" * 40, {}))
+            self.assertTrue(all("-c" in c and expected_safe in c for c in seen_cmds), seen_cmds)
+
+        # 3. check_transition_closure nested parens & broadened {[^}]+} set pattern
+        variants = {"NotStarted", "Dispatched"}
+        nested = "- Transition: NotStarted (outer (inner) note) -> GhostNested\n"
+        errs_nested = check_arch_docs.check_transition_closure(nested, variants)
+        self.assertTrue(any("GhostNested" in e for e in errs_nested), errs_nested)
+        broad_set = "- Transition: {NotStarted, Ghost-Hyphen} -> Dispatched\n"
+        errs_set = check_arch_docs.check_transition_closure(broad_set, variants)
+        self.assertTrue(any("Ghost-Hyphen" in e for e in errs_set), errs_set)
+
+        # 4. Design-mode broken evidence path & unified .evidence.json suffix rules
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "design_broken_ev"
+            _copy_minimal_repo_fixture(copy_root)
+            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
+            toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
+            toml_text = toml_path.read_text(encoding="utf-8")
+            toml_path.write_text(
+                toml_text.replace(
+                    "evidence:evidence/STAND.DRIVER.evidence.json",
+                    "evidence:evidence/DOES_NOT_EXIST.evidence.json",
+                ),
+                encoding="utf-8",
+            )
+            errs_missing_ev = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("DOES_NOT_EXIST.evidence.json" in e and "does not resolve" in e for e in errs_missing_ev),
+                errs_missing_ev,
+            )
+
+        # Release-gate rejects evidence: prefix lacking .evidence.json suffix
+        bad_suffix_toml = {
+            "requirement": [
+                {
+                    "id": "M16.CORE",
+                    "release": "1.2.0",
+                    "status": "verified",
+                    "evidence_status": "verified",
+                    "evidence": ["evidence:evidence/not_valid_suffix.json"],
+                }
+            ]
+        }
+        errs_suffix = check_arch_docs.check_release_evidence_gate(bad_suffix_toml, "1.2.0")
+        self.assertTrue(
+            any("unverified or non-signed evidence entry rejected" in e for e in errs_suffix),
+            errs_suffix,
+        )
+
+        # 5. P3: // comments in VERSIONED_MANIFESTS, indented } in WriteState, \bBLOCKED\b in §5.1.1, os.X_OK in _resolve_ucc_e6_verify_bin
+        xtask_sample = """
+        const VERSIONED_MANIFESTS: [ManifestKind; 2] = [
+            ManifestKind::Cargo,
+            // ManifestKind::CommentedOut,
+            ManifestKind::Pkgbuild,
+        ];
+        """
+        self.assertEqual(check_arch_docs.parse_versioned_manifests_count(xtask_sample), 2)
+
+        indented_enum = """
+        ```rust
+        pub enum WriteState {
+            NotStarted,
+            Dispatched,
+            }
+        ```
+        """
+        self.assertEqual(
+            check_arch_docs.parse_writestate_variants(indented_enum),
+            {"NotStarted", "Dispatched"},
+        )
+
+        dod_unblocked = """
+### 5.1. DoD (2 пунктов)
+
+1. **A (2):** ok
+
+#### 5.1.1. Policy
+UNBLOCKED only here
+"""
+        errs_dod = check_arch_docs.check_dod_arithmetic(dod_unblocked)
+        self.assertTrue(any("BLOCKED" in e for e in errs_dod), errs_dod)
+
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as td:
+                cand_bin = Path(td) / "ucc-e6-verify"
+                cand_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                with mock.patch.dict(os.environ, {"UCC_E6_VERIFY_BIN": str(cand_bin)}):
+                    with mock.patch.object(os, "access", return_value=False):
+                        self.assertIsNone(self._resolve_ucc_e6_verify_bin())
+                    with mock.patch.object(os, "access", return_value=True):
+                        self.assertEqual(self._resolve_ucc_e6_verify_bin(), cand_bin)
 
 
 if __name__ == "__main__":
