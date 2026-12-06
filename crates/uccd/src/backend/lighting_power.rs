@@ -179,8 +179,8 @@ impl LiveUccdBackend {
         C: FnOnce(),
     {
         let mgr = self.lock_mutex(&self.config_manager);
-        if self.write_aborted_by_shutdown() {
-            tracing::warn!("update_settings aborted by shutdown");
+        if self.write_aborted_by_shutdown() || self.facade.is_profile_journal_blocked() {
+            tracing::warn!("update_settings aborted by shutdown or journal durability block");
             return None;
         }
         let mut candidate = self.read_rw(&self.settings).clone();
@@ -1476,6 +1476,7 @@ impl LiveUccdBackend {
             Some(())
         })
         .is_some()
+            && !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn set_lightbar_settings_json_impl(&self, json_str: &str) -> bool {
@@ -1517,6 +1518,7 @@ impl LiveUccdBackend {
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
                 || !self.facade.allows_mutation()
+                || self.facade.is_profile_journal_blocked()
             {
                 return false;
             }
@@ -1589,6 +1591,9 @@ impl LiveUccdBackend {
             }
             (lb.settings_json().to_string(), my_seq)
         };
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
             self.emit_signal(DbusSignalEvent::LightbarSettingsChanged { json: actual_json });
         }
@@ -1785,6 +1790,9 @@ impl LiveUccdBackend {
                 }
             }
         }
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
             json: self.power_devices.status().to_string(),
         });
@@ -1858,6 +1866,6 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 }

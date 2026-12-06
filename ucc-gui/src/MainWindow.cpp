@@ -2352,7 +2352,7 @@ void MainWindow::refreshKeyboardLightingState()
             m_keyboardBrightnessSlider->setValue( hwBrightness );
             labelsNeedUpdate = true;
           }
-          if ( labelsNeedUpdate || !m_keyboardVisualizer )
+          if ( labelsNeedUpdate || m_keyboardVisualizer )
             updateKeyboardAppearanceLabels( true, m_keyboardVisualizer ? &statesArray : nullptr );
         }
       } );

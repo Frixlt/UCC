@@ -883,7 +883,8 @@ impl RealClock {
         static BOOT_ID: OnceLock<[u8; 16]> = OnceLock::new();
         *BOOT_ID.get_or_init(|| {
             #[cfg(target_os = "linux")]
-            if let Some(id) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            if let Some(id) = production_sysfs_root()
+                .read_string(std::path::Path::new("/proc/sys/kernel/random/boot_id"))
                 .ok()
                 .and_then(|raw| ucc_core::clock::parse_boot_id_uuid(&raw))
                 .filter(|&id| id != [0u8; 16])

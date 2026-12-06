@@ -434,7 +434,7 @@ impl UccdFacade {
         self.state_store.commit_transition(|st| {
             st.applied.durability_unknown = true;
             st.applied.mode_reapply_pending = true;
-            *st.transition_status = TransitionStatus::Unknown;
+            st.mark_unknown_outcome();
         });
     }
 

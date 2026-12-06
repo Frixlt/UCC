@@ -1447,6 +1447,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -1542,7 +1543,7 @@ impl LiveUccdBackend {
                 self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
             }
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn commit_direct_charging_token(
@@ -1569,6 +1570,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -1665,7 +1667,7 @@ impl LiveUccdBackend {
                 self.reconcile_charging_token_to_committed(path, kind, prev_hw);
             }
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     /// Best-effort charging wrapper used by shutdown/AC/resume restore (`ISSUE-08`, `ISSUE-24`).
@@ -1759,6 +1761,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -1806,7 +1809,7 @@ impl LiveUccdBackend {
                 self.reconcile_platform_charging_profile(prev_hw);
             }
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn get_charge_start_available_thresholds_impl(&self) -> String {
@@ -1927,10 +1930,11 @@ impl LiveUccdBackend {
             let res = if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.facade.allows_mutation()
+                || self.facade.is_profile_journal_blocked()
             {
                 Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
-                    "charge threshold update aborted by shutdown or lifecycle state",
+                    "charge threshold update aborted by shutdown, lifecycle, or journal block",
                 ))
             } else {
                 let (inflight_start, live_start) =
@@ -2055,6 +2059,11 @@ impl LiveUccdBackend {
                                     Err(ActionError::retryable(
                                         ActionErrorCode::HardwareUnavailable,
                                         "failed to persist charge threshold pair",
+                                    ))
+                                } else if self.facade.is_profile_journal_blocked() {
+                                    Err(ActionError::retryable(
+                                        ActionErrorCode::HardwareUnavailable,
+                                        "charge threshold settings durability uncertain",
                                     ))
                                 } else {
                                     Ok(serde_json::json!({

@@ -206,8 +206,8 @@ UCC_IMPORT_CHECK_BIN="${CARGO_TARGET_DIR:-target}/debug/ucc-import-check" \
   - 3 Node.js tests (when `node` is installed): `test_gnome_launch` (`tests/test_gnome_launch.cjs`), `test_gnome_refresh` (`tests/test_gnome_refresh.cjs`), `test_gnome_extension_contracts` (`tests/test_gnome_extension_contracts.cjs`).
 - **11 Qt6 GUI tests** (when `BUILD_GUI=ON` and `dbus-run-session` is installed):
   - `test_fan_curve_editor` (`QT_QPA_PLATFORM=offscreen`);
-  - 5 shards of `test_gui_audit` (52 slots total: `test_gui_audit_profiles_cpu` [16], `test_gui_audit_dashboard_cooling` [7], `test_gui_audit_lighting_devices` [8], `test_gui_audit_monitor_theme` [12], `test_gui_audit_preview_gallery` [9]);
-  - `test_gui_regressions` (19 regression slots in normal builds; compiled with `-DUCC_REPO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"` so `n26_preview_mode_allows_readonly_webcam_sw_available` can reliably locate `libucc-dbus/PreviewMode.hpp` even in out-of-tree or `ccache` builds where `__FILE__` may be rewritten);
+  - 5 shards of `test_gui_audit` (53 slots total: `test_gui_audit_profiles_cpu` [17], `test_gui_audit_dashboard_cooling` [7], `test_gui_audit_lighting_devices` [8], `test_gui_audit_monitor_theme` [12], `test_gui_audit_preview_gallery` [9]);
+  - `test_gui_regressions` (20 regression slots in normal builds; compiled with `-DUCC_REPO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"` so `n26_preview_mode_allows_readonly_webcam_sw_available` can reliably locate `libucc-dbus/PreviewMode.hpp` even in out-of-tree or `ccache` builds where `__FILE__` may be rewritten);
   - `test_gui_instance` (`QT_QPA_PLATFORM=offscreen`);
   - `test_gui_rust_e2e` (excluded when `UCC_READ_ONLY_PREVIEW=ON`);
   - `test_system_monitor` (excluded when `UCC_READ_ONLY_PREVIEW=ON`);

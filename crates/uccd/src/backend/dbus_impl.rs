@@ -91,6 +91,7 @@ impl LiveUccdBackend {
             },
         )
         .is_some()
+            && !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn set_mode_button_action_impl(&self, action: &str) -> bool {
@@ -112,6 +113,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -166,7 +168,7 @@ impl LiveUccdBackend {
             }
             return false;
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn get_hotkey_actions_json_impl(&self) -> String {
@@ -217,6 +219,7 @@ impl LiveUccdBackend {
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
                 || !self.facade.allows_mutation()
+                || self.facade.is_profile_journal_blocked()
             {
                 return false;
             }
@@ -274,7 +277,7 @@ impl LiveUccdBackend {
                 }
                 return false;
             }
-            return true;
+            return !self.facade.is_profile_journal_blocked();
         }
 
         self.update_settings(|s| {
@@ -288,6 +291,7 @@ impl LiveUccdBackend {
             Some(())
         })
         .is_some()
+            && !self.facade.is_profile_journal_blocked()
     }
 }
 
@@ -1470,6 +1474,7 @@ impl UccdBackend for LiveUccdBackend {
                 .map(|_| ())
         })
         .is_some()
+            && !self.facade.is_profile_journal_blocked()
     }
 
     fn get_custom_fan_profiles_json(&self) -> String {
@@ -1810,8 +1815,9 @@ impl UccdBackend for LiveUccdBackend {
         if self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
-            return Err("daemon lifecycle does not permit mutations".to_string());
+            return Err("daemon lifecycle or journal state does not permit mutations".to_string());
         }
         let prev_val = self
             .sysfs
@@ -1845,6 +1851,9 @@ impl UccdBackend for LiveUccdBackend {
                 }
             }
             return Err("Failed to persist Fn-Lock status".to_string());
+        }
+        if self.facade.is_profile_journal_blocked() {
+            return Err("Fn-Lock settings durability uncertain".to_string());
         }
         Ok(())
     }
@@ -1892,6 +1901,9 @@ impl UccdBackend for LiveUccdBackend {
             .is_none()
         {
             return Err("Failed to persist dGPU D0 metrics setting".to_string());
+        }
+        if self.facade.is_profile_journal_blocked() {
+            return Err("dGPU D0 metrics settings durability uncertain".to_string());
         }
         Ok(())
     }
@@ -2166,6 +2178,9 @@ impl UccdBackend for LiveUccdBackend {
             .is_none()
         {
             return Err("Failed to persist monitor history horizon".to_string());
+        }
+        if self.facade.is_profile_journal_blocked() {
+            return Err("Monitor history horizon settings durability uncertain".to_string());
         }
         Ok(())
     }
@@ -3046,6 +3061,12 @@ impl LiveUccdBackend {
             }
         }?;
 
+        if self.facade.is_profile_journal_blocked() {
+            return Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "settings durability uncertain",
+            ));
+        }
         // Advance published revision in StateStore on confirmed domain command execution.
         let _ = self.facade.record_hardware_applied(0);
         Ok(result)

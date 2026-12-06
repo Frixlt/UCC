@@ -1284,7 +1284,7 @@ impl LiveUccdBackend {
                 Some(())
             });
         }
-        ok
+        ok && !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn turn_off_water_cooler_led_impl(&self) -> bool {
@@ -1337,7 +1337,7 @@ impl LiveUccdBackend {
                 Some(())
             });
         }
-        ok
+        ok && !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn turn_off_water_cooler_fan_impl(&self) -> bool {
@@ -1847,7 +1847,10 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if ucc_config::is_read_only_preview() || self.shutting_down.load(Ordering::SeqCst) {
+        if ucc_config::is_read_only_preview()
+            || self.shutting_down.load(Ordering::SeqCst)
+            || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
         if self
@@ -1867,7 +1870,7 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     /// Toggles platform water-cooler `PWUP` when supported by the active backend (`M14` / `ADR-05`).

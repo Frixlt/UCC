@@ -147,9 +147,9 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
                     let b = b_val.as_i64().ok_or_else(|| {
                         format!("Invalid 'brightness' in customKeyboardProfiles.{id}")
                     })?;
-                    if b < 0 || b > max_brightness {
+                    if b < 0 || b > effective_max_brightness {
                         return Err(format!(
-                            "Brightness {b} out of range 0..={max_brightness} in customKeyboardProfiles.{id}"
+                            "Brightness {b} out of range 0..={effective_max_brightness} in customKeyboardProfiles.{id}"
                         ));
                     }
                 }
