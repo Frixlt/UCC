@@ -71,9 +71,9 @@ All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-ses
 
 The out-of-tree `uwcc-rs` Rust kernel driver (`kernel/uwcc-rs/`) is verified outside Cargo via standalone `rustc` test harnesses, `rustfmt`, C11/C++20 UAPI ABI checks, and packaging checks (matching the `uwcc-kernel-uapi` CI job).
 
-### Host `no_std` Unit Tests (13 Tests)
+### Host `no_std` Unit Tests (21 Tests)
 
-Compile and run the `ring_buffer` (6 tests) and `validation` (7 tests) modules directly with `rustc` (place outputs in an executable `$TMPDIR` on `noexec` `/tmp` systems):
+Compile and run the `ring_buffer` (6 tests) and `validation` (15 tests) modules directly with `rustc` (place outputs in an executable `$TMPDIR` on `noexec` `/tmp` systems):
 
 ```bash
 OUT_DIR="${TMPDIR:-/tmp}"
@@ -191,15 +191,16 @@ UCC_IMPORT_CHECK_BIN="${CARGO_TARGET_DIR:-target}/debug/ucc-import-check" \
 
 #### Normal Suite Breakdown (`tests/CMakeLists.txt`)
 
-`tests/CMakeLists.txt` registers **20** base CTest entries without optional JS runtimes (including `test_gui_ldd_invariants`), up to **24** when both `gjs` and `node` are installed (`21` with `gjs` only, `23` with `node` only); together with `libucc-dbus` (`libucc_dbus_async`) and `ucc-gui` (`test_gui_memory_lifetime`, `test_v1_gui_features`), the full CMake build registers **27** CTest targets:
+`tests/CMakeLists.txt` registers **21** base CTest entries without optional JS runtimes (including `test_gui_ldd_invariants`), up to **25** when both `gjs` and `node` are installed (`22` with `gjs` only, `24` with `node` only); together with `libucc-dbus` (`libucc_dbus_async`) and `ucc-gui` (`test_gui_memory_lifetime`, `test_v1_gui_features`), the full CMake build registers **28** CTest targets:
 
 - **2 `ucc-desktop-support` C++ unit tests**: `test_session_telemetry`, `test_process_terminator`.
-- **5 Python CTest suites**:
+- **6 Python CTest suites**:
   - `test_import_check` (invoked via `tests/run_import_check_test.sh`, exercising `tests/test_import_check.py` against `ucc-import-check`);
   - `test_sleep_install` (`tests/test_sleep_install.py`);
   - `test_contrib_packaging` (`tests/test_contrib_packaging.py`);
   - `test_badge_stats` (`tests/test_badge_stats.py`);
-  - `test_arch_docs` (`tests/test_arch_docs.py`).
+  - `test_arch_docs` (`tests/test_arch_docs.py`);
+  - `test_pkgbuild_sha_only` (`tests/test_pkgbuild_sha_only.py`).
 - **4 optional GNOME Shell tests**:
   - 1 GJS test (when `gjs` and `dbus-run-session` are installed): `test_gnome_async` (`tests/test_gnome_async.js` via `tests/run_gnome_async_test.sh`);
   - 3 Node.js tests (when `node` is installed): `test_gnome_launch` (`tests/test_gnome_launch.cjs`), `test_gnome_refresh` (`tests/test_gnome_refresh.cjs`), `test_gnome_extension_contracts` (`tests/test_gnome_extension_contracts.cjs`).
@@ -344,7 +345,7 @@ CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/` plu
 
 ## 5. CI Workflow Structure
 
-The repository ships **6** GitHub Actions workflows (pinning all **12** unique actions across **56** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, and `fix/**`, on `pull_request`, and via `workflow_dispatch`), plus `coverage.yml` (Codecov via `cargo-llvm-cov`), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`), and `scorecard.yml` (OpenSSF Scorecard).
+The repository ships **7** GitHub Actions workflows (pinning all **17** unique actions across **71** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, and `fix/**`, on `pull_request`, and via `workflow_dispatch`), plus `codeql.yml` (CodeQL static analysis), `coverage.yml` (Codecov via `cargo-llvm-cov`), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`), and `scorecard.yml` (OpenSSF Scorecard).
 
 ### `.github/workflows/build.yml` (`Build & Test`)
 
@@ -363,8 +364,8 @@ The repository ships **6** GitHub Actions workflows (pinning all **12** unique a
 | Job | Runner / Trigger / Toolchain | Scope |
 | --- | --- | --- |
 | `linux-contract-tests` | `ubuntu-24.04`, `workflow_dispatch` only, Rust `1.99.1` | Runs Windows-seam contract tests on Linux: `ucc-dbus` (`named_pipe_ipc`, `ipc_framing`), `ucc-hardware` (`windows_wmi_backend`, `windows_power_display_lid`, `winrt_ble_cooler`), `ucc-lighting` (`windows_hid_transport`, `hid_transport`), `ucc-config` (`windows_platform_paths`), and `uccd` (`windows_service_lifecycle`). |
-| `windows-gnu-cross-check` | `ubuntu-24.04`, Rust `1.99.1` | Cross-checks portable crates (`ucc-core`, `ucc-config`, `ucc-dbus`) for `x86_64-pc-windows-gnu` with `--locked`. |
-| `windows-msvc-check` | `windows-2022`, Rust `1.99.1` | Native `cargo clippy --all-targets ... -- -D warnings` and `cargo test ... --no-fail-fast` for `ucc-core`, `ucc-config`, and `ucc-dbus` on `x86_64-pc-windows-msvc`. |
+| `windows-gnu-cross-check` | `ubuntu-24.04`, Rust `1.99.1` | Cross-checks portable crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, plus `tools/Cargo.toml` crates `ucc-e6-registry` and `ucc-stand-ui`) for `x86_64-pc-windows-gnu` with `--locked`. |
+| `windows-msvc-check` | `windows-2022`, Rust `1.99.1` | Native `cargo clippy --all-targets ... -- -D warnings`, `cargo test ... --no-fail-fast`, and CLI/tools builds for `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, and `ucc-stand-ui` on `x86_64-pc-windows-msvc`. |
 
 ---
 

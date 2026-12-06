@@ -732,23 +732,37 @@ impl LiveUccdBackend {
                 ac_online,
                 false,
             );
-            if !self.is_ec_poisoned() {
+            {
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-                if let Err(err) = lb.set_lid_closed(false) {
-                    tracing::warn!("Failed to restore lid-logo lighting on lid open: {err}");
+                if self.write_aborted_by_shutdown()
+                    || self.is_ec_poisoned()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    self.set_lightbar_animating(false);
+                } else {
+                    if let Err(err) = lb.set_lid_closed(false) {
+                        tracing::warn!("Failed to restore lid-logo lighting on lid open: {err}");
+                    }
+                    self.set_lightbar_animating(lb.is_animating());
                 }
-                self.set_lightbar_animating(lb.is_animating());
             }
             self.restore_lid_lighting();
             return true;
         }
 
-        if !self.is_ec_poisoned() {
+        {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if let Err(err) = lb.set_lid_closed(true) {
-                tracing::warn!("Failed to blank lid-logo lighting on lid close: {err}");
+            if self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                self.set_lightbar_animating(false);
+            } else {
+                if let Err(err) = lb.set_lid_closed(true) {
+                    tracing::warn!("Failed to blank lid-logo lighting on lid close: {err}");
+                }
+                self.set_lightbar_animating(lb.is_animating());
             }
-            self.set_lightbar_animating(lb.is_animating());
         }
 
         let (blank_kbd_on_lid_close, blank_wc_led_on_lid_close) =
