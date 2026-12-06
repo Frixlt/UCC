@@ -789,11 +789,19 @@ impl ProcessRunner for RealProcessRunner {
 
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
-        if let Some(ref p) = stdout_pipe {
-            set_nonblocking_fd(p.as_raw_fd())?;
-        }
-        if let Some(ref p) = stderr_pipe {
-            set_nonblocking_fd(p.as_raw_fd())?;
+        for pipe_fd in [
+            stdout_pipe.as_ref().map(AsRawFd::as_raw_fd),
+            stderr_pipe.as_ref().map(AsRawFd::as_raw_fd),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Err(e) = set_nonblocking_fd(pipe_fd) {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                terminate_child_tree(&mut child);
+                return Err(e);
+            }
         }
 
         let mut stdout_bytes = Vec::new();

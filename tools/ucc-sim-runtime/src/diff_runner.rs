@@ -165,12 +165,17 @@ pub fn compare_differential(
                 } else {
                     b.outcome
                 };
+                let c_outcome = if !c.observed_violations.is_empty() {
+                    NormalizedOutcome::SafetyViolation
+                } else {
+                    c.outcome
+                };
                 let candidate_failed = matches!(
-                    c.outcome,
+                    c_outcome,
                     NormalizedOutcome::SafetyViolation | NormalizedOutcome::InfrastructureError
-                ) || !c.observed_violations.is_empty();
+                );
                 if candidate_failed {
-                    (b_outcome, c.outcome, DiffCohort::UnexpectedDrift, None)
+                    (b_outcome, c_outcome, DiffCohort::UnexpectedDrift, None)
                 } else if !c.positive_witness {
                     (
                         b_outcome,

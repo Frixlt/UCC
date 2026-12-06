@@ -53,7 +53,7 @@ bool ProcessTerminator::start(const QJsonArray &selected) {
     target->notifier=std::make_unique<QSocketNotifier>(fd,QSocketNotifier::Read);
     auto *item=target.get();connect(target->notifier.get(),&QSocketNotifier::activated,this,[this,item]{exited(item);});
     m_targets.push_back(std::move(target));
-    if(!sendSignal(fd,SIGTERM)) {m_errors<<QString("PID %1: %2").arg(pid).arg(QString::fromLocal8Bit(strerror(errno)));item->done=true;item->notifier->setEnabled(false);}
+    if(!sendSignal(fd,SIGTERM)) {if(errno==ESRCH) exited(item);else {m_errors<<QString("PID %1: %2").arg(pid).arg(QString::fromLocal8Bit(strerror(errno)));item->done=true;item->notifier->setEnabled(false);}}
   }
   m_starting=false;m_escalation.start();QTimer::singleShot(0,this,&ProcessTerminator::finishIfReady);return true;
 }

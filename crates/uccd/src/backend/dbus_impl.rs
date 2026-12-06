@@ -560,10 +560,13 @@ impl UccdBackend for LiveUccdBackend {
             }
         }
         drop(_reconcile_guard);
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         if changed {
             self.emit_profile_changed(&updated);
         }
-        !self.facade.is_profile_journal_blocked()
+        true
     }
 
     fn get_display_brightness(&self) -> i32 {
@@ -2069,7 +2072,7 @@ impl UccdBackend for LiveUccdBackend {
                 prof.fan.enable_water_cooler = enable;
             },
         );
-        if !persisted {
+        if !persisted || self.facade.is_profile_journal_blocked() {
             return false;
         }
         self.water_cooler_user_disabled

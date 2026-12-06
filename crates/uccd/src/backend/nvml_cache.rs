@@ -364,8 +364,11 @@ impl LiveUccdBackend {
             }
         }
         drop(_reconcile_guard);
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         self.emit_profile_changed(&updated);
-        !self.facade.is_profile_journal_blocked()
+        true
     }
 
     pub(super) fn set_nvidia_power_offset_internal(&self, offset: i32) -> bool {

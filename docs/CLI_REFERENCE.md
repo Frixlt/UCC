@@ -459,7 +459,7 @@ ucc-hardware --audit | --fan-auto
 ucc-import-check <SETTINGS_JSON> <CAPABILITIES_JSON>
 ```
 
-Проверяет размер входных файлов (лимит `16 MiB`), синтаксис `UccSettings`, секции `powerDevices` и `lightbar`, соответствие `keyboardBacklightStates` и `customKeyboardProfiles` числу зон и `maxBrightness`/`ledIds` из `CAPABILITIES_JSON`, диапазоны точек кривых `customFanProfiles` (`temp` `0..=150`, `speed` `0..=100`), валидность всех профилей и наличие привязок `power_ac`, `power_type_c`, `power_bat` в `stateMap`.
+Проверяет размер входных файлов (лимит `16 MiB`), синтаксис `UccSettings`, секции `powerDevices` и `lightbar`, соответствие `keyboardBacklightStates` и `customKeyboardProfiles` числу зон и `maxBrightness`/`ledIds` из `CAPABILITIES_JSON`, диапазоны и монотонность (`temp > prev_temp`, `speed >= prev_speed`) точек кривых `customFanProfiles` (`temp` `-20..=150`, `speed` `0..=100` для вентиляторов и `0..=3` для `tablePump`/`pump`), валидность всех профилей и наличие привязок `power_ac`, `power_type_c`, `power_bat` в `stateMap`.
 
 - Успешный вывод (`exit 0`): `{"ok":true,"profiles":3,"keyboardZones":<N>,"devices":<M>}`.
 - Коды возврата: `0` — валидно, `1` — импорт отклонён (причина в `stderr`), `2` — неверное число аргументов.

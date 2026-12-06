@@ -583,8 +583,10 @@ impl ProfileTxController {
             .collect();
 
         if steps.is_empty() {
-            self.state.health = ControllerHealth::Healthy;
-            return Ok(ControllerHealth::Healthy);
+            return Err(
+                "cannot auto-reconcile with empty desired_state; use resume-verify or abort-safe-auto"
+                    .to_owned(),
+            );
         }
 
         let report = self.execute_tx(&steps, auth, deadline, ports, clock, faults);
@@ -834,6 +836,7 @@ impl FanSafetyController {
         // Preserves C04 closed WriteState FSM: OutcomeUnknown -> Superseded on reconciliation,
         // and terminal CompensationUnknown is never mutated.
         let mut readback_resources = 0usize;
+        let mut readback_conflict = false;
         for entry in &mut controller.state.last_tx_entries {
             if matches!(
                 entry.state,
@@ -849,12 +852,14 @@ impl FanSafetyController {
                         entry.state = WriteState::Superseded;
                     } else if entry.state == WriteState::CompensationUnknown
                         && slot.value != entry.baseline_value
-                        && controller.state.health != ControllerHealth::Poisoned
                     {
-                        controller.state.health = ControllerHealth::Degraded {
-                            mode_reapply_pending: true,
-                            has_compensation_conflict: true,
-                        };
+                        readback_conflict = true;
+                        if controller.state.health != ControllerHealth::Poisoned {
+                            controller.state.health = ControllerHealth::Degraded {
+                                mode_reapply_pending: true,
+                                has_compensation_conflict: true,
+                            };
+                        }
                     }
                 }
             }
@@ -879,7 +884,9 @@ impl FanSafetyController {
             ThermalSafetyState::Unknown
         };
 
-        let degraded_exit_ok = if let ControllerHealth::Degraded { .. } = controller.state.health {
+        let degraded_exit_ok = if readback_conflict {
+            false
+        } else if let ControllerHealth::Degraded { .. } = controller.state.health {
             controller.exit_degraded_resume_verify(ports).is_ok()
         } else {
             true

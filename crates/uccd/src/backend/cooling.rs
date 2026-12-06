@@ -967,7 +967,8 @@ impl LiveUccdBackend {
                     prof.fan.manual_pump_voltage = Some(code);
                 }
             },
-        ) {
+        ) || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
         let ok = {
@@ -1242,6 +1243,7 @@ impl LiveUccdBackend {
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.facade.is_profile_journal_blocked()
                     || !self.facade.allows_mutation()
                 {
                     ok = false;
@@ -1274,6 +1276,7 @@ impl LiveUccdBackend {
         if !ok
             && !self.write_aborted_by_shutdown()
             && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.facade.is_profile_journal_blocked()
             && self.facade.allows_mutation()
         {
             let _ = self.update_settings(|s| {
@@ -1309,6 +1312,7 @@ impl LiveUccdBackend {
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.facade.is_profile_journal_blocked()
                     || !self.facade.allows_mutation()
                 {
                     ok = false;
@@ -1327,6 +1331,7 @@ impl LiveUccdBackend {
         if !ok
             && !self.write_aborted_by_shutdown()
             && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.facade.is_profile_journal_blocked()
             && self.facade.allows_mutation()
         {
             let _ = self.update_settings(|s| {
@@ -1395,7 +1400,8 @@ impl LiveUccdBackend {
             |prof| {
                 prof.fan.auto_control_wc = enabled;
             },
-        ) {
+        ) || self.facade.is_profile_journal_blocked()
+        {
             return false;
         }
         let updated = {
@@ -1784,6 +1790,7 @@ impl LiveUccdBackend {
                 },
             )
             .is_none()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -1792,6 +1799,7 @@ impl LiveUccdBackend {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.facade.is_profile_journal_blocked()
                 || !self.facade.allows_mutation()
             {
                 false
