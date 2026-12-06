@@ -35,7 +35,10 @@ static int num_results = 0;
 
 static void record_result(const char *name, int passed, const char *detail)
 {
-	struct test_result *r = &results[num_results++];
+	struct test_result *r;
+	if (num_results >= (int)(sizeof(results) / sizeof(results[0])))
+		return;
+	r = &results[num_results++];
 	r->name = name;
 	r->passed = passed;
 	snprintf(r->detail, sizeof(r->detail), "%s", detail ? detail : "");
@@ -52,8 +55,11 @@ static void msleep(unsigned int ms)
 
 static int read_sysfs_str(const char *path, char *buf, size_t len)
 {
-	int fd = open(path, O_RDONLY);
+	int fd;
 	ssize_t n;
+	if (!buf || len == 0)
+		return -EINVAL;
+	fd = open(path, O_RDONLY);
 	if (fd < 0)
 		return -errno;
 	n = read(fd, buf, len - 1);

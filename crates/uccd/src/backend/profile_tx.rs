@@ -2571,7 +2571,10 @@ impl LiveUccdBackend {
                 ProfileState::Bat => LightbarPowerMode::Bat,
             };
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if self.write_aborted_by_shutdown() {
+            if self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 self.lightbar_animating.store(false, Ordering::SeqCst);
             } else {
                 lb.set_power_mode(lb_mode);

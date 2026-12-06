@@ -2292,15 +2292,16 @@ impl LiveUccdBackend {
         let lightbar_started = self.clock.now();
         if let Some(ref lb_cfg) = lb_val {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if self.write_aborted_by_shutdown()
-                || self.is_ec_poisoned()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-            {
+            if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
                 self.lightbar_animating.store(false, Ordering::SeqCst);
                 return;
             }
-            let _ = lb.configure(lb_cfg);
-            self.set_lightbar_animating(lb.is_animating());
+            if self.is_ec_poisoned() {
+                self.lightbar_animating.store(false, Ordering::SeqCst);
+            } else {
+                let _ = lb.configure(lb_cfg);
+                self.set_lightbar_animating(lb.is_animating());
+            }
         }
         let lightbar_ms = self.clock.elapsed_since(lightbar_started).as_millis();
         if should_abort() {
@@ -2762,9 +2763,11 @@ impl LiveUccdBackend {
                 }
             }
         }
-        self.restore_usb_sleep_charging_from_settings();
-        self.restore_fn_lock_from_settings();
-        self.sync_mode_button_ec_enable(false);
+        if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+            self.restore_usb_sleep_charging_from_settings();
+            self.restore_fn_lock_from_settings();
+            self.sync_mode_button_ec_enable(false);
+        }
         // #55: Prune expired power requests and TempProfile leases BEFORE power reconciliation
         // and BEFORE opening external mutations via mark_running().
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
