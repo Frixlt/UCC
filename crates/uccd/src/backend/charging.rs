@@ -537,9 +537,9 @@ impl LiveUccdBackend {
                 let start_path = bat.join("charge_control_start_threshold");
                 let end_path = bat.join("charge_control_end_threshold");
                 let ct_path = bat.join("charge_type");
-                let has_start = self.sysfs.exists(&start_path);
-                let has_end = self.sysfs.exists(&end_path);
-                let has_ct = self.sysfs.exists(&ct_path);
+                let has_start = start.is_some() && self.sysfs.exists(&start_path);
+                let has_end = (start.is_some() || end.is_some()) && self.sysfs.exists(&end_path);
+                let has_ct = target_ct.is_some() && self.sysfs.exists(&ct_path);
 
                 if (explicit_end && !has_end) || (explicit_start && !has_start) {
                     return Err(Box::new(rb));
@@ -1004,14 +1004,19 @@ impl LiveUccdBackend {
             )
         };
         let mut ok = true;
-        if let Some(bat) = self.discover_battery_dir() {
+        if let Some(bat) =
+            (unmanaged_start.is_some() || unmanaged_end.is_some() || unmanaged_type.is_some())
+                .then(|| self.discover_battery_dir())
+                .flatten()
+        {
             let start_path = bat.join("charge_control_start_threshold");
             let end_path = bat.join("charge_control_end_threshold");
-            let cur_end = self
-                .sysfs
-                .read(&end_path)
-                .ok()
-                .and_then(|s| s.trim().parse::<u8>().ok());
+            let cur_end = unmanaged_start.and_then(|_| {
+                self.sysfs
+                    .read(&end_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+            });
             let restore_end_first =
                 matches!((unmanaged_start, cur_end), (Some(ps), Some(ce)) if ps >= ce);
             let restore_end = |ok: &mut bool| {

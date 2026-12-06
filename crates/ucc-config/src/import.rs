@@ -1278,7 +1278,7 @@ pub fn convert_offline_import(
 
     let settings_val = Value::Object(result_map);
     let parsed =
-        serde_json::from_value::<crate::UccSettings>(settings_val.clone()).map_err(|err| {
+        <crate::UccSettings as serde::Deserialize>::deserialize(&settings_val).map_err(|err| {
             ConfigError::Validation(format!(
                 "Converted settings failed schema validation: {err}"
             ))
@@ -1384,10 +1384,13 @@ pub fn convert_mechrevo_tcc(
             u8::MAX
         )));
     }
-    serde_json::from_value::<Vec<ucc_core::KeyboardBacklightState>>(Value::Array(states.clone()))
-        .map_err(|err| {
-        ConfigError::Validation(format!("Invalid keyboardBacklightStates entries: {err}"))
-    })?;
+    for state in states {
+        <ucc_core::KeyboardBacklightState as serde::Deserialize>::deserialize(state).map_err(
+            |err| {
+                ConfigError::Validation(format!("Invalid keyboardBacklightStates entries: {err}"))
+            },
+        )?;
+    }
 
     result_map.insert(
         "customKeyboardProfiles".to_string(),

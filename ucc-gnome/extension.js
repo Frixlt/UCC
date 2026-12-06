@@ -319,8 +319,18 @@ class UccIndicator extends PanelMenu.Button {
         if (content) {
             this._contentBin.set_child(content);
         }
-        if (id === 'dashboard' && this.menu?.isOpen) this._pollMetrics();
-        if (id === 'hardware' && this.menu?.isOpen && this._state.connected) this._pollSlowState();
+        if (id === 'dashboard') {
+            if (this.menu?.isOpen && this._state.connected && !this._destroyed && this.visible) {
+                this._startFastTimer();
+                this._pollMetrics();
+            }
+        } else {
+            this._stopFastTimer();
+        }
+        if ((id === 'hardware' || id === 'profile' || id === 'watercooler') &&
+            this.menu?.isOpen && this._state.connected) {
+            this._pollSlowState();
+        }
     }
 
     // Dashboard tab
@@ -1248,12 +1258,22 @@ class UccIndicator extends PanelMenu.Button {
 
     // Polling
 
-    _startTimers() {
+    _startFastTimer() {
         if (!this._fastTimerId) {
             this._fastTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
                 if (this.menu.isOpen && (!this._activeTab || this._activeTab === 'dashboard')) this._pollMetrics();
                 return GLib.SOURCE_CONTINUE;
             });
+        }
+    }
+
+    _stopFastTimer() {
+        if (this._fastTimerId) { GLib.source_remove(this._fastTimerId); this._fastTimerId = 0; }
+    }
+
+    _startTimers() {
+        if (!this._activeTab || this._activeTab === 'dashboard') {
+            this._startFastTimer();
         }
         if (!this._slowTimerId) {
             this._slowTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
@@ -1264,7 +1284,7 @@ class UccIndicator extends PanelMenu.Button {
     }
 
     _stopTimers() {
-        if (this._fastTimerId) { GLib.source_remove(this._fastTimerId); this._fastTimerId = 0; }
+        this._stopFastTimer();
         if (this._slowTimerId) { GLib.source_remove(this._slowTimerId); this._slowTimerId = 0; }
     }
 
@@ -1316,14 +1336,17 @@ class UccIndicator extends PanelMenu.Button {
         const startWcEnableSeq = this._wcEnableReqSeq ?? 0;
         const wcSupported = this._state.waterCoolerSupported !== false;
         const hardwareVisible = !this._activeTab || this._activeTab === 'hardware';
+        const profileVisible = !this._activeTab || this._activeTab === 'profile';
+        const wcVisible = wcSupported && (!this._activeTab || this._activeTab === 'watercooler');
+        const needActiveProfile = profileVisible || wcVisible;
         return this._readState('slow', () => Promise.all([
-            this._client.getActiveProfileJSON(),
+            needActiveProfile ? this._client.getActiveProfileJSON() : Promise.resolve(null),
             this._client.getPowerState(),
             hardwareVisible ? this._client.getWebcamEnabled() : Promise.resolve(null),
             hardwareVisible ? this._client.getFnLock() : Promise.resolve(null),
             hardwareVisible ? this._client.getDisplayBrightness() : Promise.resolve(null),
-            wcSupported ? this._client.isWaterCoolerEnabled() : Promise.resolve(null),
-            wcSupported ? this._client.getWaterCoolerConnected() : Promise.resolve(null),
+            wcVisible ? this._client.isWaterCoolerEnabled() : Promise.resolve(null),
+            wcVisible ? this._client.getWaterCoolerConnected() : Promise.resolve(null),
         ]), ([ap, ps, webcam, fn, br, wcEn, wcConn]) => {
             const s = this._state;
 

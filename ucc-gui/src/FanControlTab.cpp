@@ -73,7 +73,7 @@ void FanControlTab::hideEvent( QHideEvent *event )
 
 void FanControlTab::pollWaterCoolerStatus()
 {
-  if (!m_waterCoolerSupported || !isVisible() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || (m_uccdClient && !m_uccdClient->isConnected()) || m_waterCoolerReadPending) return;
+  if (!m_waterCoolerSupported || !isVisible() || !isWaterCoolerSubTabActive() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || (m_uccdClient && !m_uccdClient->isConnected()) || m_waterCoolerReadPending) return;
   m_waterCoolerReadPending = true;
   const quint64 gen = m_waterCoolerReadGen;
   readUccdBatch(this, {"GetWaterCoolerConnected", "GetWaterCoolerPumpLevel", "GetWaterCoolerFanSpeed"},
@@ -165,6 +165,7 @@ void FanControlTab::setupUI()
 
   // Sub-tabs
   QTabWidget *subTabs = new QTabWidget();
+  m_subTabs = subTabs;
   subTabs->setObjectName("coolingPages");
   subTabs->tabBar()->hide();
   subTabs->setStyleSheet(
@@ -295,6 +296,11 @@ void FanControlTab::setupUI()
   }
 
   mainLayout->addWidget( subTabs );
+  connect( subTabs, &QTabWidget::currentChanged, this, [this]( int index ) {
+    updateWaterCoolerPolling();
+    if ( index == 1 )
+      pollWaterCoolerStatus();
+  } );
 }
 
 // Signal wiring
@@ -1041,7 +1047,7 @@ void FanControlTab::updateWaterCoolerPolling()
 
   const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
   if ( wcEnabled ) {
-    if ( isVisible() && daemonAvailable ) {
+    if ( isVisible() && isWaterCoolerSubTabActive() && daemonAvailable ) {
       if ( !m_waterCoolerPollTimer->isActive() )
         m_waterCoolerPollTimer->start( 2000 );
     } else {

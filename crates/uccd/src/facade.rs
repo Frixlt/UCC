@@ -680,6 +680,12 @@ impl UccdFacade {
             let base_id = base_profile_id_fn();
             return Some((lease_target, base_id));
         }
+        if converged_without_reapply
+            && !snap.desired.base_profile_id.is_empty()
+            && *cur == snap.desired.base_profile_id
+        {
+            return None;
+        }
         let base_id = base_profile_id_fn();
         if *cur == base_id && converged_without_reapply {
             return None;

@@ -333,10 +333,7 @@ impl LiveUccdBackend {
             if let Some(v) = self.lookup_other_in_flight_brightness(tx_id) {
                 return Some(v);
             }
-            let live = self
-                .discover_backlight_device()
-                .map(|_| self.get_display_brightness_impl())
-                .filter(|&b| b >= 0);
+            let live = Some(self.get_display_brightness_impl()).filter(|&b| b >= 0);
             if let Some(v) = self.lookup_other_in_flight_brightness(tx_id) {
                 return Some(v);
             }
@@ -344,11 +341,8 @@ impl LiveUccdBackend {
                 return live;
             }
         }
-        self.lookup_other_in_flight_brightness(tx_id).or_else(|| {
-            self.discover_backlight_device()
-                .map(|_| self.get_display_brightness_impl())
-                .filter(|&b| b >= 0)
-        })
+        self.lookup_other_in_flight_brightness(tx_id)
+            .or_else(|| Some(self.get_display_brightness_impl()).filter(|&b| b >= 0))
     }
 
     pub(super) fn record_in_flight_webcam_baseline(&self, tx_id: u64, baseline: bool) {

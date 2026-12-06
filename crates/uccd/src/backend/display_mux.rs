@@ -445,7 +445,8 @@ impl LiveUccdBackend {
         };
         entries.sort();
 
-        let mut candidates: Vec<(bool, bool, String, PathBuf)> = Vec::new();
+        let mut internal: Vec<(String, PathBuf)> = Vec::new();
+        let mut external: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -459,156 +460,175 @@ impl LiveUccdBackend {
             let is_internal = conn_name.starts_with("eDP")
                 || conn_name.starts_with("LVDS")
                 || conn_name.starts_with("DSI");
-            let is_disabled = self
-                .sysfs
-                .read(&entry.join("enabled"))
-                .ok()
-                .is_some_and(|e| e.trim().eq_ignore_ascii_case("disabled"));
-            candidates.push((!is_internal, is_disabled, conn_name.to_string(), entry));
-        }
-        candidates.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-
-        for (not_internal, _, display_name, entry) in candidates {
-            let Ok(status) = self.sysfs.read(&entry.join("status")) else {
-                continue;
-            };
-            if status.trim() != "connected" {
-                continue;
+            if is_internal {
+                internal.push((conn_name.to_string(), entry));
+            } else {
+                external.push((conn_name.to_string(), entry));
             }
-            let Ok(modes_raw) = self.sysfs.read(&entry.join("modes")) else {
-                continue;
+        }
+
+        for (not_internal, tier) in [(false, internal), (true, external)] {
+            let ordered: Vec<(String, PathBuf)> = if tier.len() > 1 {
+                let mut keyed: Vec<(bool, String, PathBuf)> = tier
+                    .into_iter()
+                    .map(|(conn_name, entry)| {
+                        let is_disabled = self
+                            .sysfs
+                            .read(&entry.join("enabled"))
+                            .ok()
+                            .is_some_and(|e| e.trim().eq_ignore_ascii_case("disabled"));
+                        (is_disabled, conn_name, entry)
+                    })
+                    .collect();
+                keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                keyed
+                    .into_iter()
+                    .map(|(_, name, entry)| (name, entry))
+                    .collect()
+            } else {
+                tier
             };
-            let mut order: Vec<(i32, i32)> = Vec::new();
-            let mut grouped: BTreeMap<(i32, i32), Vec<i32>> = BTreeMap::new();
-            for line in modes_raw.lines() {
-                if let Some((w, h, hz_opt)) = Self::parse_drm_mode_line(line) {
-                    let rates = grouped.entry((w, h)).or_insert_with(|| {
-                        order.push((w, h));
-                        Vec::new()
-                    });
-                    if let Some(hz) = hz_opt {
-                        if !rates.contains(&hz) {
-                            rates.push(hz);
+
+            for (display_name, entry) in ordered {
+                let Ok(status) = self.sysfs.read(&entry.join("status")) else {
+                    continue;
+                };
+                if status.trim() != "connected" {
+                    continue;
+                }
+                let Ok(modes_raw) = self.sysfs.read(&entry.join("modes")) else {
+                    continue;
+                };
+                let mut order: Vec<(i32, i32)> = Vec::new();
+                let mut grouped: BTreeMap<(i32, i32), Vec<i32>> = BTreeMap::new();
+                for line in modes_raw.lines() {
+                    if let Some((w, h, hz_opt)) = Self::parse_drm_mode_line(line) {
+                        let rates = grouped.entry((w, h)).or_insert_with(|| {
+                            order.push((w, h));
+                            Vec::new()
+                        });
+                        if let Some(hz) = hz_opt {
+                            if !rates.contains(&hz) {
+                                rates.push(hz);
+                            }
                         }
                     }
                 }
-            }
-            if order.is_empty() {
-                continue;
-            }
-            // #65: Prefer authoritative compositor-enumerated modes (e.g., Hyprland) over raw
-            // EDID timings so rates unavailable to the active GPU/compositor (such as 300 Hz)
-            // are never offered when live compositor modes are available.
-            let compositor_info = self.query_compositor_modes(&display_name);
-            let mut mode_source = "drm";
-            let mut active = self
-                .sysfs
-                .read(&entry.join("mode"))
-                .ok()
-                .and_then(|m| Self::parse_drm_mode_line(&m));
+                if order.is_empty() {
+                    continue;
+                }
+                // #65: Prefer authoritative compositor-enumerated modes (e.g., Hyprland) over raw
+                // EDID timings so rates unavailable to the active GPU/compositor (such as 300 Hz)
+                // are never offered when live compositor modes are available.
+                let compositor_info = self.query_compositor_modes(&display_name);
+                let mut mode_source = "drm";
+                let mut active = self
+                    .sysfs
+                    .read(&entry.join("mode"))
+                    .ok()
+                    .and_then(|m| Self::parse_drm_mode_line(&m));
 
-            let mut used_compositor_modes = false;
-            if let Some((comp_active, comp_modes)) = compositor_info {
-                if !comp_modes.is_empty() {
-                    mode_source = "compositor";
-                    used_compositor_modes = true;
-                    order.clear();
-                    grouped.clear();
-                    for ((w, h), mut rates) in comp_modes {
-                        rates.sort_unstable_by(|a, b| b.cmp(a));
-                        rates.dedup();
-                        order.push((w, h));
-                        grouped.insert((w, h), rates);
+                let mut used_compositor_modes = false;
+                if let Some((comp_active, comp_modes)) = compositor_info {
+                    if !comp_modes.is_empty() {
+                        mode_source = "compositor";
+                        used_compositor_modes = true;
+                        order.clear();
+                        grouped.clear();
+                        for ((w, h), mut rates) in comp_modes {
+                            rates.sort_unstable_by(|a, b| b.cmp(a));
+                            rates.dedup();
+                            order.push((w, h));
+                            grouped.insert((w, h), rates);
+                        }
+                        order.sort_unstable_by(|a, b| {
+                            (i64::from(b.0) * i64::from(b.1))
+                                .cmp(&(i64::from(a.0) * i64::from(a.1)))
+                                .then_with(|| b.0.cmp(&a.0))
+                        });
                     }
-                    order.sort_unstable_by(|a, b| {
-                        (i64::from(b.0) * i64::from(b.1))
-                            .cmp(&(i64::from(a.0) * i64::from(a.1)))
-                            .then_with(|| b.0.cmp(&a.0))
-                    });
+                    if let Some((cw, ch, chz)) = comp_active {
+                        active = Some((cw, ch, Some(chz)));
+                    }
                 }
-                if let Some((cw, ch, chz)) = comp_active {
-                    active = Some((cw, ch, Some(chz)));
-                }
-            }
-            if !used_compositor_modes {
-                let missing_resolutions: std::collections::BTreeSet<(i32, i32)> = grouped
-                    .iter()
-                    .filter(|(_, rates)| rates.is_empty())
-                    .map(|(res, _)| *res)
-                    .collect();
-                if !missing_resolutions.is_empty() {
-                    if let Some(edid_bytes) = Self::read_connector_edid_bytes(&entry.join("edid")) {
-                        let mux_state = if !not_internal
-                            && !self.is_ec_poisoned()
-                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                if !used_compositor_modes {
+                    let missing_resolutions: std::collections::BTreeSet<(i32, i32)> = grouped
+                        .iter()
+                        .filter(|(_, rates)| rates.is_empty())
+                        .map(|(res, _)| *res)
+                        .collect();
+                    if !missing_resolutions.is_empty() {
+                        if let Some(edid_bytes) =
+                            Self::read_connector_edid_bytes(&entry.join("edid"))
                         {
-                            self.platform.read_mux_state().ok()
-                        } else {
-                            None
-                        };
-                        let edid_rates = Self::filter_edid_refresh_rates_for_mux(
-                            Self::parse_edid_refresh_rates(&edid_bytes),
-                            mux_state,
-                        );
-                        let mut used_edid = false;
-                        for (ew, eh, ehz) in edid_rates {
-                            if missing_resolutions.contains(&(ew, eh)) {
-                                if let Some(rates) = grouped.get_mut(&(ew, eh)) {
-                                    if !rates.contains(&ehz) {
-                                        rates.push(ehz);
-                                        used_edid = true;
+                            let mux_state = if !not_internal
+                                && !self.is_ec_poisoned()
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                            {
+                                self.platform.read_mux_state().ok()
+                            } else {
+                                None
+                            };
+                            let edid_rates = Self::filter_edid_refresh_rates_for_mux(
+                                Self::parse_edid_refresh_rates(&edid_bytes),
+                                mux_state,
+                            );
+                            let mut used_edid = false;
+                            for (ew, eh, ehz) in edid_rates {
+                                if missing_resolutions.contains(&(ew, eh)) {
+                                    if let Some(rates) = grouped.get_mut(&(ew, eh)) {
+                                        if !rates.contains(&ehz) {
+                                            rates.push(ehz);
+                                            used_edid = true;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if used_edid {
-                            mode_source = "edid_fallback";
+                            if used_edid {
+                                mode_source = "edid_fallback";
+                            }
                         }
                     }
+                    for rates in grouped.values_mut() {
+                        rates.sort_unstable_by(|a, b| b.cmp(a));
+                    }
                 }
-                for rates in grouped.values_mut() {
-                    rates.sort_unstable_by(|a, b| b.cmp(a));
-                }
-            }
-            let active_json = match active {
-                Some((aw, ah, Some(ahz))) => json!({
-                    "xResolution": aw,
-                    "yResolution": ah,
-                    "refreshRates": [ahz],
-                }),
-                Some((aw, ah, None)) => json!({
-                    "xResolution": aw,
-                    "yResolution": ah,
-                    "refreshRates": [],
-                }),
-                None => json!({
-                    "xResolution": 0,
-                    "yResolution": 0,
-                    "refreshRates": [],
-                }),
-            };
-            let display_modes: Vec<Value> = order
-                .into_iter()
-                .map(|(w, h)| {
-                    let rates = grouped.remove(&(w, h)).unwrap_or_default();
-                    json!({
-                        "xResolution": w,
-                        "yResolution": h,
-                        "refreshRates": rates,
+                let active_json = match active {
+                    Some((aw, ah, Some(ahz))) => json!({
+                        "xResolution": aw,
+                        "yResolution": ah,
+                        "refreshRates": [ahz],
+                    }),
+                    Some((aw, ah, None)) => json!({
+                        "xResolution": aw,
+                        "yResolution": ah,
+                        "refreshRates": [],
+                    }),
+                    None => json!({
+                        "xResolution": 0,
+                        "yResolution": 0,
+                        "refreshRates": [],
+                    }),
+                };
+                let display_modes: Vec<Value> = order
+                    .into_iter()
+                    .map(|(w, h)| {
+                        let rates = grouped.remove(&(w, h)).unwrap_or_default();
+                        json!({
+                            "xResolution": w,
+                            "yResolution": h,
+                            "refreshRates": rates,
+                        })
                     })
+                    .collect();
+                return json!({
+                    "displayName": display_name,
+                    "activeMode": active_json,
+                    "displayModes": display_modes,
+                    "modeSource": mode_source,
                 })
-                .collect();
-            return json!({
-                "displayName": display_name,
-                "activeMode": active_json,
-                "displayModes": display_modes,
-                "modeSource": mode_source,
-            })
-            .to_string();
+                .to_string();
+            }
         }
         EMPTY_DISPLAY_MODES_JSON.to_string()
     }

@@ -154,6 +154,8 @@ private:
   PumpCurveEditorWidget *m_pumpCurveEditor = nullptr;
 
   // Water cooler hardware controls (moved from HardwareTab)
+  QTabWidget *m_subTabs = nullptr;
+  bool isWaterCoolerSubTabActive() const { return !m_subTabs || m_subTabs->currentIndex() == 1; }
   QTimer *m_waterCoolerPollTimer = nullptr;
   bool m_isWcConnected = false;
   QCheckBox *m_waterCoolerEnableCheckBox = nullptr;

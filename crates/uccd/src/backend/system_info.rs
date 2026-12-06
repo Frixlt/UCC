@@ -419,30 +419,33 @@ impl LiveUccdBackend {
             (sv, bv, bn, sku, mfg, cpu, igpu, dgpu)
         });
 
-        let latest = if pci_dgpu.is_empty() || pci_igpu.is_empty() {
-            self.read_rw(&self.latest_telemetry).clone()
-        } else {
-            None
-        };
-        let dgpu_model: &str = if !pci_dgpu.is_empty() {
-            pci_dgpu.as_str()
-        } else {
-            latest
+        let (fallback_dgpu, fallback_igpu) = if pci_dgpu.is_empty() || pci_igpu.is_empty() {
+            let guard = self.read_rw(&self.latest_telemetry);
+            let dgpu = guard
                 .as_ref()
                 .and_then(|s| s.dgpu.as_ref())
                 .map(|d| d.vendor.as_str())
                 .filter(|&v| v != "unknown")
-                .unwrap_or("")
-        };
-        let igpu_model: &str = if !pci_igpu.is_empty() {
-            pci_igpu.as_str()
-        } else {
-            latest
+                .unwrap_or("");
+            let igpu = guard
                 .as_ref()
                 .and_then(|s| s.igpu.as_ref())
                 .map(|g| g.vendor.as_str())
                 .filter(|&v| v != "unknown")
-                .unwrap_or("")
+                .unwrap_or("");
+            (dgpu, igpu)
+        } else {
+            ("", "")
+        };
+        let dgpu_model: &str = if !pci_dgpu.is_empty() {
+            pci_dgpu.as_str()
+        } else {
+            fallback_dgpu
+        };
+        let igpu_model: &str = if !pci_igpu.is_empty() {
+            pci_igpu.as_str()
+        } else {
+            fallback_igpu
         };
         let laptop_model = self.get_device_name_impl();
         let mut payload = json!({
@@ -490,17 +493,30 @@ impl LiveUccdBackend {
                     json!(i32::from(105u8.saturating_sub(off))),
                 );
             }
-            let cached_rpms = self.read_rw(&self.latest_fan_rpms).clone();
-            let rpms = if cached_rpms.is_empty()
-                && !self.is_ec_poisoned()
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-            {
-                self.sample_fan_rpms(self.capabilities.device.number_of_fans)
-            } else {
-                cached_rpms
+            let cached_rpm_json = {
+                let rpms = self.read_rw(&self.latest_fan_rpms);
+                if rpms.is_empty() {
+                    None
+                } else if rpms.iter().any(Option::is_some) {
+                    Some(Some(json!(&*rpms)))
+                } else {
+                    Some(None)
+                }
             };
-            if rpms.iter().any(Option::is_some) {
-                obj.insert("realRpm".to_string(), json!(rpms));
+            match cached_rpm_json {
+                Some(Some(val)) => {
+                    obj.insert("realRpm".to_string(), val);
+                }
+                Some(None) => {}
+                None if !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst) =>
+                {
+                    let rpms = self.sample_fan_rpms(self.capabilities.device.number_of_fans);
+                    if rpms.iter().any(Option::is_some) {
+                        obj.insert("realRpm".to_string(), json!(rpms));
+                    }
+                }
+                None => {}
             }
             if !self.is_ec_poisoned() && !self.cooler_suspending.load(Ordering::SeqCst) {
                 if let Ok(mux) = self.platform.read_mux_state() {

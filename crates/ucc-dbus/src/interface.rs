@@ -5,9 +5,9 @@ use crate::auth::{AuthAction, Authorizer, PolkitAuthorizer};
 use crate::backend::{DefaultUccdBackend, UccdBackend};
 use crate::clock::{default_clock, MonotonicClock};
 use crate::ipc::{
-    fan_points_require_manage_hardware, fan_profile_requires_manage_hardware,
-    is_valid_hotkey_action, is_valid_hotkey_id, is_valid_mode_button_action,
-    is_valid_pump_voltage_code, validate_and_classify_profile_json, FORBIDDEN_PUMP_VOLTAGE_CODE,
+    fan_points_require_manage_hardware, is_valid_hotkey_action, is_valid_hotkey_id,
+    is_valid_mode_button_action, is_valid_pump_voltage_code, validate_and_classify_profile_json,
+    FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -2144,12 +2144,14 @@ macro_rules! impl_uccd_methods {
                 if !payload_within_limit("ApplyFanProfiles", fan_profiles_json) {
                     return false;
                 }
-                if let Err(reason) = crate::ipc::validate_fan_profile_pump_table(fan_profiles_json) {
+                let (pump_res, requires_manage_hw) =
+                    crate::ipc::validate_and_classify_fan_profile_json(fan_profiles_json);
+                if let Err(reason) = pump_res {
                     tracing::warn!(%reason, "Rejecting ApplyFanProfiles with invalid/forbidden pump curve");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                let action = if fan_profile_requires_manage_hardware(fan_profiles_json) {
+                let action = if requires_manage_hw {
                     AuthAction::ManageHardware
                 } else {
                     AuthAction::Control
@@ -2464,12 +2466,14 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                if let Err(reason) = crate::ipc::validate_fan_profile_pump_table(json) {
+                let (pump_res, requires_manage_hw) =
+                    crate::ipc::validate_and_classify_fan_profile_json(json);
+                if let Err(reason) = pump_res {
                     tracing::warn!(%reason, "Rejecting SetFanProfile with invalid/forbidden pump curve");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                let action = if fan_profile_requires_manage_hardware(json) {
+                let action = if requires_manage_hw {
                     AuthAction::ManageHardware
                 } else {
                     AuthAction::Control
@@ -2782,12 +2786,14 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                if let Err(reason) = crate::ipc::validate_fan_profile_pump_table(json) {
+                let (pump_res, requires_manage_hw) =
+                    crate::ipc::validate_and_classify_fan_profile_json(json);
+                if let Err(reason) = pump_res {
                     tracing::warn!(%reason, "Rejecting SaveCustomFanProfile with invalid/forbidden pump curve");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                let action = if fan_profile_requires_manage_hardware(json) {
+                let action = if requires_manage_hw {
                     AuthAction::ManageHardware
                 } else {
                     AuthAction::Control

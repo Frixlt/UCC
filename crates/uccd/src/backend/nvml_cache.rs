@@ -472,17 +472,25 @@ impl LiveUccdBackend {
         }
 
         if let Some(nvml) = self.nvml_wrapper() {
-            let (dgpu, epoch_before) = {
+            let (dgpu_bdf, immutable_base, epoch_before) = {
                 let latest = self.read_rw(&self.latest_telemetry);
                 let epoch = self.lock_mutex(&self.nvml_power_cache).cache_epoch;
-                (latest.as_ref().and_then(|s| s.dgpu.clone()), epoch)
+                let (bdf, base) = latest
+                    .as_ref()
+                    .and_then(|s| s.dgpu.as_ref())
+                    .map(|d| {
+                        (
+                            d.bdf.clone(),
+                            d.default_power_limit_w
+                                .or(d.max_power_limit_w)
+                                .or(d.enforced_power_limit_w),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                (bdf, base, epoch)
             };
-            if let Some(dgpu) = dgpu {
-                if let Some(ref bdf) = dgpu.bdf {
-                    let immutable_base = dgpu
-                        .default_power_limit_w
-                        .or(dgpu.max_power_limit_w)
-                        .or(dgpu.enforced_power_limit_w);
+            if let Some(ref bdf) = dgpu_bdf {
+                {
                     let baseline_w = {
                         let mut cache = self.lock_mutex(&self.nvml_power_cache);
                         if cache.cache_epoch != epoch_before {
@@ -602,12 +610,14 @@ impl LiveUccdBackend {
         if let Some(val) = self.lock_mutex(&self.nvml_power_cache).power_offset {
             return Some(val);
         }
-        let dgpu = self
-            .read_rw(&self.latest_telemetry)
-            .as_ref()
-            .and_then(|s| s.dgpu.clone())?;
-        let base_w = dgpu.default_power_limit_w.or(dgpu.max_power_limit_w)?;
-        let cur_w = dgpu.enforced_power_limit_w?;
+        let (base_w, cur_w) = {
+            let latest = self.read_rw(&self.latest_telemetry);
+            let dgpu = latest.as_ref().and_then(|s| s.dgpu.as_ref())?;
+            (
+                dgpu.default_power_limit_w.or(dgpu.max_power_limit_w)?,
+                dgpu.enforced_power_limit_w?,
+            )
+        };
         Some((cur_w - base_w).round() as i32)
     }
 

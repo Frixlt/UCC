@@ -505,6 +505,24 @@ pub fn fan_profile_requires_manage_hardware(fan_json: &str) -> bool {
     fan_profile_value_requires_manage_hardware(&val)
 }
 
+/// Single-pass parse returning `(pump_validation_result, requires_manage_hardware)`.
+/// Malformed JSON passes pump validation (`Ok(())`) and fails closed to `requires_manage_hardware = true`.
+pub fn validate_and_classify_fan_profile_json(fan_json: &str) -> (Result<(), String>, bool) {
+    if fan_json.len() > MAX_IPC_FRAME_BYTES {
+        return (
+            Err("fan profile payload exceeds maximum size".to_string()),
+            true,
+        );
+    }
+    let Ok(val) = serde_json::from_str::<Value>(fan_json) else {
+        return (Ok(()), true);
+    };
+    (
+        validate_fan_profile_pump_value(&val),
+        fan_profile_value_requires_manage_hardware(&val),
+    )
+}
+
 fn profile_value_requires_manage_hardware(val: &Value) -> bool {
     if !val.is_object() {
         return true;

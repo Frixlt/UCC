@@ -693,7 +693,9 @@ impl LiveUccdBackend {
         // Phase 1: Reversible CPU writes FIRST (`M8-PROD-04`).
         // Snapshot the power-device revision and effective mode before Phase 1 so any
         // concurrent update during Phases 1-3 remains pending for the reconciler.
-        let phase1_effective = self.current_decision().effective;
+        let phase1_effective = self
+            .current_decision_state_for(self.detect_physical_power_source())
+            .effective;
         let phase1_pd_rev = self.power_devices.revision();
         let cpu_res = match self.apply_cpu_settings_deferred_rollback(profile) {
             Ok(res) => res,
@@ -2235,7 +2237,7 @@ impl LiveUccdBackend {
                 let dec = self.current_decision_state_for(src);
                 let apply_state = dec.profile_state.as_str().to_string();
                 let phys_fallback = dec.effective.as_str().to_string();
-                let (target_profile, expected_stored) = {
+                let (target_profile, has_expected_stored) = {
                     let matched = {
                         let s = self.read_rw(&self.settings);
                         s.get_active_profile_for_mode_with_fallback(
@@ -2245,14 +2247,14 @@ impl LiveUccdBackend {
                         .cloned()
                     };
                     match matched {
-                        Some(p) => (p.clone(), Some(p)),
+                        Some(p) => (p, true),
                         None => {
                             let cur = self.read_rw(&self.active_profile).clone();
                             let known = self.read_rw(&self.settings).profiles.contains_key(&cur.id);
                             if known {
-                                (cur, None)
+                                (cur, false)
                             } else {
-                                (default_high_performance_profile(), None)
+                                (default_high_performance_profile(), false)
                             }
                         }
                     }
@@ -2281,7 +2283,7 @@ impl LiveUccdBackend {
                     None,
                     None,
                     None,
-                    expected_stored.as_ref(),
+                    has_expected_stored.then_some(&target_profile),
                     None,
                     temp_op.clone(),
                     force_apply,
@@ -2298,9 +2300,10 @@ impl LiveUccdBackend {
                                 &apply_state,
                                 Some(phys_now),
                             );
-                            match expected_stored.as_ref() {
-                                Some(exp) => cur_mapped.is_some_and(|cur| cur == exp),
-                                None => cur_mapped.is_none(),
+                            if has_expected_stored {
+                                cur_mapped.is_some_and(|cur| cur == &target_profile)
+                            } else {
+                                cur_mapped.is_none()
                             }
                         };
                         if decision_matches && stored_matches {

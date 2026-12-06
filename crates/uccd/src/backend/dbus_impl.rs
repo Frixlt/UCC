@@ -590,45 +590,62 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_cpu_power_values_json(&self) -> String {
+        const DISABLED_CPU_POWER_JSON: &str = r#"{"powerDraw":-1.0}"#;
         if !self.sensor_data_collection.load(Ordering::SeqCst) {
-            return json!({ "powerDraw": -1.0 }).to_string();
+            return DISABLED_CPU_POWER_JSON.to_string();
         }
-        let mut obj = serde_json::Map::new();
-        if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
-            obj.insert(
-                "powerDraw".to_string(),
-                json!(snap.cpu.power_w.unwrap_or(-1.0)),
-            );
-            if let Some(lim) = snap.cpu.max_power_limit_w {
-                obj.insert("maxPowerLimit".to_string(), json!(lim));
-            }
-        } else {
-            obj.insert("powerDraw".to_string(), json!(-1.0));
+        #[derive(serde::Serialize)]
+        struct CpuPowerValues<'a> {
+            #[serde(rename = "powerDraw")]
+            power_draw: f64,
+            #[serde(rename = "maxPowerLimit", skip_serializing_if = "Option::is_none")]
+            max_power_limit: Option<f64>,
+            #[serde(rename = "pl1W", skip_serializing_if = "Option::is_none")]
+            pl1_w: Option<i32>,
+            #[serde(rename = "pl2W", skip_serializing_if = "Option::is_none")]
+            pl2_w: Option<i32>,
+            #[serde(rename = "pl4W", skip_serializing_if = "Option::is_none")]
+            pl4_w: Option<i32>,
+            #[serde(rename = "tccLimitC", skip_serializing_if = "Option::is_none")]
+            tcc_limit_c: Option<i32>,
+            #[serde(rename = "pmscMode", skip_serializing_if = "Option::is_none")]
+            pmsc_mode: Option<&'a str>,
         }
+        let (power_draw, max_power_limit) =
+            if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
+                (snap.cpu.power_w.unwrap_or(-1.0), snap.cpu.max_power_limit_w)
+            } else {
+                (-1.0, None)
+            };
+        let mut payload = CpuPowerValues {
+            power_draw,
+            max_power_limit,
+            pl1_w: None,
+            pl2_w: None,
+            pl4_w: None,
+            tcc_limit_c: None,
+            pmsc_mode: None,
+        };
         if self.platform.is_available()
             && !self.is_ec_poisoned()
             && !self.cooler_suspending.load(Ordering::SeqCst)
         {
-            if let Ok(pl1) = self.platform.read_tdp(0) {
-                obj.insert("pl1W".to_string(), json!(pl1));
+            let ch = self.capabilities.tdp_channels;
+            if ch > 0 {
+                payload.pl1_w = self.platform.read_tdp(0).ok();
             }
-            if let Ok(pl2) = self.platform.read_tdp(1) {
-                obj.insert("pl2W".to_string(), json!(pl2));
+            if ch > 1 {
+                payload.pl2_w = self.platform.read_tdp(1).ok();
             }
-            if let Ok(pl4) = self.platform.read_tdp(2) {
-                obj.insert("pl4W".to_string(), json!(pl4));
+            if ch > 2 {
+                payload.pl4_w = self.platform.read_tdp(2).ok();
             }
             if let Ok(tcc_offset) = self.platform.read_tcc_offset() {
-                obj.insert(
-                    "tccLimitC".to_string(),
-                    json!(i32::from(105u8.saturating_sub(tcc_offset))),
-                );
+                payload.tcc_limit_c = Some(i32::from(105u8.saturating_sub(tcc_offset)));
             }
-            if let Some(pmsc_mode) = self.read_pmsc_mode_label() {
-                obj.insert("pmscMode".to_string(), json!(pmsc_mode));
-            }
+            payload.pmsc_mode = self.read_pmsc_mode_label();
         }
-        Value::Object(obj).to_string()
+        serde_json::to_string(&payload).unwrap_or_else(|_| DISABLED_CPU_POWER_JSON.to_string())
     }
 
     fn consume_mode_reapply_pending(&self) -> bool {

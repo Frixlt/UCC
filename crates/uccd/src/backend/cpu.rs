@@ -311,6 +311,26 @@ impl LiveUccdBackend {
         Ok(())
     }
 
+    fn write_cpu_with_known_prev(
+        &self,
+        path: &Path,
+        prev_trimmed: &str,
+        val: &str,
+        rollback: &mut Vec<(PathBuf, String)>,
+    ) -> Result<(), String> {
+        if prev_trimmed == val.trim() {
+            return Ok(());
+        }
+        if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return Err("Shutdown or suspend in progress".to_string());
+        }
+        self.sysfs
+            .write(path, val)
+            .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+        rollback.push((path.to_path_buf(), prev_trimmed.to_string()));
+        Ok(())
+    }
+
     #[must_use]
     pub(super) fn rollback_cpu_writes(&self, writes: Vec<(PathBuf, String)>) -> bool {
         let mut ok = true;
@@ -589,9 +609,12 @@ impl LiveUccdBackend {
                 let hw_max = self.read_u32_sysfs(&cpufreq.join("cpuinfo_max_freq"));
                 let min_path = cpufreq.join("scaling_min_freq");
                 let max_path = cpufreq.join("scaling_max_freq");
-                let (has_min, cur_min) = match self.sysfs.read(&min_path) {
-                    Ok(raw) => (true, raw.trim().parse::<u32>().ok()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
+                let (prev_min_raw, cur_min) = match self.sysfs.read(&min_path) {
+                    Ok(raw) => {
+                        let parsed = raw.trim().parse::<u32>().ok();
+                        (Some(raw), parsed)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
                     Err(e) => {
                         return Err(format!(
                             "Failed reading baseline {}: {e}",
@@ -599,9 +622,12 @@ impl LiveUccdBackend {
                         ));
                     }
                 };
-                let (has_max, cur_max) = match self.sysfs.read(&max_path) {
-                    Ok(raw) => (true, raw.trim().parse::<u32>().ok()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
+                let (prev_max_raw, cur_max) = match self.sysfs.read(&max_path) {
+                    Ok(raw) => {
+                        let parsed = raw.trim().parse::<u32>().ok();
+                        (Some(raw), parsed)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
                     Err(e) => {
                         return Err(format!(
                             "Failed reading baseline {}: {e}",
@@ -643,25 +669,45 @@ impl LiveUccdBackend {
                 };
 
                 if min_first {
-                    if let (true, Some(v)) = (has_min, target_min) {
+                    if let (Some(prev_raw), Some(v)) = (prev_min_raw.as_deref(), target_min) {
                         if cur_min != Some(v) {
-                            self.write_cpu_with_rollback(&min_path, &v.to_string(), &mut rollback)?;
+                            self.write_cpu_with_known_prev(
+                                &min_path,
+                                prev_raw.trim(),
+                                &v.to_string(),
+                                &mut rollback,
+                            )?;
                         }
                     }
-                    if let (true, Some(v)) = (has_max, target_max) {
+                    if let (Some(prev_raw), Some(v)) = (prev_max_raw.as_deref(), target_max) {
                         if cur_max != Some(v) {
-                            self.write_cpu_with_rollback(&max_path, &v.to_string(), &mut rollback)?;
+                            self.write_cpu_with_known_prev(
+                                &max_path,
+                                prev_raw.trim(),
+                                &v.to_string(),
+                                &mut rollback,
+                            )?;
                         }
                     }
                 } else {
-                    if let (true, Some(v)) = (has_max, target_max) {
+                    if let (Some(prev_raw), Some(v)) = (prev_max_raw.as_deref(), target_max) {
                         if cur_max != Some(v) {
-                            self.write_cpu_with_rollback(&max_path, &v.to_string(), &mut rollback)?;
+                            self.write_cpu_with_known_prev(
+                                &max_path,
+                                prev_raw.trim(),
+                                &v.to_string(),
+                                &mut rollback,
+                            )?;
                         }
                     }
-                    if let (true, Some(v)) = (has_min, target_min) {
+                    if let (Some(prev_raw), Some(v)) = (prev_min_raw.as_deref(), target_min) {
                         if cur_min != Some(v) {
-                            self.write_cpu_with_rollback(&min_path, &v.to_string(), &mut rollback)?;
+                            self.write_cpu_with_known_prev(
+                                &min_path,
+                                prev_raw.trim(),
+                                &v.to_string(),
+                                &mut rollback,
+                            )?;
                         }
                     }
                 }
