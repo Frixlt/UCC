@@ -1328,12 +1328,15 @@ impl LightbarController {
             return Ok(());
         }
 
-        let shared_zone_logo = !self.transport.lid_logo_off_extinguishes_front();
-
         let front_completing =
             front_elapsed.is_some_and(|e| e >= self.active_animation.duration_ms());
         let logo_completing =
             logo_elapsed.is_some_and(|e| e >= self.lid_logo_active_anim.duration_ms());
+        let shared_zone_logo = if front_completing || logo_completing {
+            !self.transport.lid_logo_off_extinguishes_front()
+        } else {
+            false
+        };
 
         let mut first_err: Option<LightingError> = None;
 

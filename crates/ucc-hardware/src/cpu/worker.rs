@@ -114,32 +114,29 @@ impl CpuWorker {
 
         let prev_no_turbo = self.cpu_ctrl.read_intel_pstate_no_turbo();
         let prev_hwp_boost = self.cpu_ctrl.read_intel_hwp_dynamic_boost();
-        let prev_gov = self
-            .cpu_ctrl
-            .first_online_core()
-            .and_then(|c| c.read_scaling_governor());
-        let prev_epp = self
-            .cpu_ctrl
-            .first_online_core()
-            .and_then(|c| c.read_energy_performance_preference());
-        // Snapshot frequency bounds before toggling intel_pstate/no_turbo, which can immediately
-        // clamp scaling_max_freq down to base_frequency in the kernel.
-        let prev_min_freqs: Vec<(usize, u32)> = self
-            .cpu_ctrl
-            .cores
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.read_online().unwrap_or(false))
-            .filter_map(|(i, c)| c.read_scaling_min_freq().map(|v| (i, v)))
-            .collect();
-        let prev_max_freqs: Vec<(usize, u32)> = self
-            .cpu_ctrl
-            .cores
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.read_online().unwrap_or(false))
-            .filter_map(|(i, c)| c.read_scaling_max_freq().map(|v| (i, v)))
-            .collect();
+        // Snapshot governor/EPP and frequency bounds in a single pass over online cores before
+        // toggling intel_pstate/no_turbo, which can immediately clamp scaling_max_freq down to base_frequency.
+        let mut prev_gov: Option<String> = None;
+        let mut prev_epp: Option<String> = None;
+        let mut found_first_online = false;
+        let mut prev_min_freqs: Vec<(usize, u32)> = Vec::with_capacity(self.cpu_ctrl.cores.len());
+        let mut prev_max_freqs: Vec<(usize, u32)> = Vec::with_capacity(self.cpu_ctrl.cores.len());
+        for (i, c) in self.cpu_ctrl.cores.iter().enumerate() {
+            if !c.read_online().unwrap_or(false) {
+                continue;
+            }
+            if !found_first_online {
+                found_first_online = true;
+                prev_gov = c.read_scaling_governor();
+                prev_epp = c.read_energy_performance_preference();
+            }
+            if let Some(v) = c.read_scaling_min_freq() {
+                prev_min_freqs.push((i, v));
+            }
+            if let Some(v) = c.read_scaling_max_freq() {
+                prev_max_freqs.push((i, v));
+            }
+        }
         let rollback_freqs = |ctrl: &CpuController| {
             // Widen scaling_min_freq to hardware minimum first so restoring a lower prev_max_freq
             // cannot fail with EINVAL when scaling_min_freq was raised above prev_max_freq.
@@ -457,6 +454,13 @@ impl CpuWorker {
         let mut epp_to_check: Option<Option<&str>> = None;
         let mut cached_driver: Option<String> = None;
         let mut acpi_fallback: Option<bool> = None;
+        let check_freqs = cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some();
+        let mut freq_cache = check_freqs.then(|| {
+            self.core_freq_cache
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
 
         for (i, core) in self.cpu_ctrl.cores.iter().enumerate() {
             let (controllable, online_opt) = core.read_online_state();
@@ -525,14 +529,9 @@ impl CpuWorker {
                 }
             }
 
-            if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
+            if let Some(ref mut cache) = freq_cache {
                 let scaling_min = core.read_scaling_min_freq();
                 let scaling_max = core.read_scaling_max_freq();
-                let mut cache = self
-                    .core_freq_cache
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
                 let snapshot = cache
                     .entries
                     .entry((core.core_index, no_turbo))

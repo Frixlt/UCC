@@ -209,7 +209,7 @@ impl SysfsLedTransport {
     }
 
     fn read_u32(&self, path: &Path) -> Option<u32> {
-        self.read_trimmed(path)?.parse::<u32>().ok()
+        self.sysfs.read(path).ok()?.trim().parse::<u32>().ok()
     }
 
     fn check_white_backlight(
@@ -687,7 +687,14 @@ impl LightingTransport for SysfsLedTransport {
         self.sysfs.write(&lb.multi_intensity, &payload)?;
         // Linux led-class-multicolor drivers (e.g. ite_8291_lb, tuxedo-keyboard) stage
         // multi_intensity in kernel memory and only flush to hardware on a brightness write.
-        let commit_brightness = last_brightness.or_else(|| self.read_u32(&lb.brightness));
+        let commit_brightness = last_brightness.or_else(|| {
+            let b = self.read_u32(&lb.brightness)?;
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_lightbar_brightness = Some(b);
+            Some(b)
+        });
         if let Some(b) = commit_brightness {
             self.sysfs.write(&lb.brightness, &b.to_string())?;
         }
@@ -743,7 +750,14 @@ impl LightingTransport for SysfsLedTransport {
             }
         }
         self.sysfs.write(&lb.multi_intensity, &payload)?;
-        let commit_brightness = last_brightness.or_else(|| self.read_u32(&lb.brightness));
+        let commit_brightness = last_brightness.or_else(|| {
+            let b = self.read_u32(&lb.brightness)?;
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_lightbar_brightness = Some(b);
+            Some(b)
+        });
         if let Some(b) = commit_brightness {
             self.sysfs.write(&lb.brightness, &b.to_string())?;
         }

@@ -140,6 +140,23 @@ pub struct LeaseHandle {
 }
 
 impl LeaseHandle {
+    /// Redacts sensitive fields in place for `viewer` (`M16 §4.3`):
+    /// non-root viewers cannot inspect other principals' `connection_id` or payload details.
+    pub fn redact_in_place(&mut self, viewer: &CallerPrincipal) {
+        if viewer.is_privileged_admin() || viewer.quota_key == self.principal {
+            return;
+        }
+        self.principal.clear();
+        self.principal.push_str("<redacted>");
+        if let Some(s) = &mut self.session {
+            s.connection_id.clear();
+            s.connection_id.push_str("<redacted>");
+            s.principal.clear();
+            s.principal.push_str("<redacted>");
+        }
+        self.payload = serde_json::Value::Null;
+    }
+
     /// Returns a redacted copy suitable for returning to `viewer` (`M16 §4.3`):
     /// non-root viewers cannot inspect other principals' `connection_id` or payload details.
     #[must_use]

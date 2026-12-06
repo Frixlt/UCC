@@ -308,27 +308,28 @@ impl LeaseManager {
         Self::prune_expired_locked(&mut st, now_awake_ns);
         let is_core_zone = caller.trust_zone == TrustZone::Zone1Core;
         let is_admin = is_core_zone || caller.principal.is_privileged_admin();
-        let to_remove: Vec<u64> = st
-            .leases
-            .iter()
-            .filter_map(|(&lease_id, existing)| {
+        let mut revoked = 0usize;
+        {
+            let LeaseState {
+                leases,
+                core_lease_ids,
+                ..
+            } = &mut *st;
+            leases.retain(|&lease_id, existing| {
                 if !predicate(existing) {
-                    return None;
+                    return true;
                 }
                 if existing.priority == LeasePriority::Safety && !is_core_zone {
-                    return None;
+                    return true;
                 }
                 let is_owner = existing.principal == caller.principal.quota_key;
                 if !is_owner && !is_admin {
-                    return None;
+                    return true;
                 }
-                Some(lease_id)
-            })
-            .collect();
-        let revoked = to_remove.len();
-        for lease_id in to_remove {
-            st.leases.remove(&lease_id);
-            st.core_lease_ids.remove(&lease_id);
+                core_lease_ids.remove(&lease_id);
+                revoked += 1;
+                false
+            });
         }
         Self::finish_removal(&mut st, revoked > 0);
         revoked

@@ -128,19 +128,21 @@ impl LogicalCpu {
     }
 
     fn read_path_u32(&self, path: &Path) -> Option<u32> {
-        self.read_path(path).ok()?.trim().parse::<u32>().ok()
+        self.sysfs
+            .read_with(path, |s| s.trim().parse::<u32>().ok())
+            .ok()
+            .flatten()
     }
 
     pub(crate) fn read_online_state(&self) -> (bool, Option<bool>) {
-        match self.read_path(&self.online_path) {
-            Ok(content) => {
-                let online = match content.trim() {
-                    "1" | "true" => Some(true),
-                    "0" | "false" => Some(false),
-                    _ => None,
-                };
-                (true, online)
-            }
+        match self
+            .sysfs
+            .read_with(&self.online_path, |content| match content.trim() {
+                "1" | "true" => Some(true),
+                "0" | "false" => Some(false),
+                _ => None,
+            }) {
+            Ok(online) => (true, online),
             Err(SysfsError::NotFound(_)) => (false, Some(true)),
             Err(_) => (true, None),
         }
@@ -330,6 +332,9 @@ pub struct CpuController {
     pub root_path: PathBuf,
     pub cores: Vec<LogicalCpu>,
     sysfs: Arc<SysfsRoot>,
+    no_turbo_path: PathBuf,
+    hwp_dynamic_boost_path: PathBuf,
+    boost_path: PathBuf,
 }
 
 impl Default for CpuController {
@@ -342,10 +347,23 @@ impl CpuController {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root_path = root.into();
         let sysfs = make_sysfs_root(&root_path);
+        let rel_or_abs = |rel: &str| {
+            if sysfs.root_path() == Path::new("/") {
+                root_path.join(rel)
+            } else {
+                PathBuf::from(rel)
+            }
+        };
+        let no_turbo_path = rel_or_abs("intel_pstate/no_turbo");
+        let hwp_dynamic_boost_path = rel_or_abs("intel_pstate/hwp_dynamic_boost");
+        let boost_path = rel_or_abs("cpufreq/boost");
         let mut controller = Self {
             root_path,
             cores: Vec::new(),
             sysfs,
+            no_turbo_path,
+            hwp_dynamic_boost_path,
+            boost_path,
         };
         controller.refresh_available_cores();
         controller
@@ -356,14 +374,6 @@ impl CpuController {
             self.sysfs.read_string(self.root_path.join(rel))
         } else {
             self.sysfs.read_string(rel)
-        }
-    }
-
-    fn write_rel(&self, rel: &str, data: &str) -> Result<(), SysfsError> {
-        if self.sysfs.root_path() == Path::new("/") {
-            self.sysfs.write_string(self.root_path.join(rel), data)
-        } else {
-            self.sysfs.write_string(rel, data)
         }
     }
 
@@ -896,42 +906,51 @@ impl CpuController {
     }
 
     pub fn read_intel_pstate_no_turbo(&self) -> Option<bool> {
-        let content = self.read_rel("intel_pstate/no_turbo").ok()?;
-        match content.trim() {
-            "1" | "true" => Some(true),
-            "0" | "false" => Some(false),
-            _ => None,
-        }
+        self.sysfs
+            .read_with(&self.no_turbo_path, |content| match content.trim() {
+                "1" | "true" => Some(true),
+                "0" | "false" => Some(false),
+                _ => None,
+            })
+            .ok()
+            .flatten()
     }
 
     pub fn write_intel_pstate_no_turbo(&self, val: bool) -> Result<(), std::io::Error> {
-        self.write_rel("intel_pstate/no_turbo", if val { "1" } else { "0" })
+        self.sysfs
+            .write_string(&self.no_turbo_path, if val { "1" } else { "0" })
             .map_err(std::io::Error::from)
     }
 
     pub fn read_intel_hwp_dynamic_boost(&self) -> Option<bool> {
-        let content = self.read_rel("intel_pstate/hwp_dynamic_boost").ok()?;
-        match content.trim() {
-            "1" | "true" => Some(true),
-            "0" | "false" => Some(false),
-            _ => None,
-        }
+        self.sysfs
+            .read_with(&self.hwp_dynamic_boost_path, |content| {
+                match content.trim() {
+                    "1" | "true" => Some(true),
+                    "0" | "false" => Some(false),
+                    _ => None,
+                }
+            })
+            .ok()
+            .flatten()
     }
 
     pub fn write_intel_hwp_dynamic_boost(&self, val: bool) -> Result<(), std::io::Error> {
-        self.write_rel(
-            "intel_pstate/hwp_dynamic_boost",
-            if val { "1" } else { "0" },
-        )
-        .map_err(std::io::Error::from)
+        self.sysfs
+            .write_string(&self.hwp_dynamic_boost_path, if val { "1" } else { "0" })
+            .map_err(std::io::Error::from)
     }
 
     pub fn has_boost(&self) -> bool {
-        !matches!(self.read_rel("cpufreq/boost"), Err(SysfsError::NotFound(_)))
+        !matches!(
+            self.sysfs.read_with(&self.boost_path, |_| ()),
+            Err(SysfsError::NotFound(_))
+        )
     }
 
     pub fn write_boost(&self, val: bool) -> Result<(), std::io::Error> {
-        self.write_rel("cpufreq/boost", if val { "1" } else { "0" })
+        self.sysfs
+            .write_string(&self.boost_path, if val { "1" } else { "0" })
             .map_err(std::io::Error::from)
     }
 }

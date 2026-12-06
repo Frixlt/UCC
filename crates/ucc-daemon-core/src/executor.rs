@@ -166,7 +166,7 @@ impl ActionExecutor {
             for (domain, health) in updates {
                 st.observed
                     .domain_health
-                    .insert(domain.as_str().to_string(), health);
+                    .insert(std::borrow::Cow::Borrowed(domain.as_str()), health);
             }
         });
     }
@@ -202,7 +202,7 @@ impl ActionExecutor {
         let (generation, mut leases) = self.lease_manager.active_leases(now_ns);
         if !is_admin {
             for lease in &mut leases {
-                *lease = lease.redacted_for(viewer);
+                lease.redact_in_place(viewer);
             }
         }
         GetActiveLeasesResponseDto {
@@ -514,13 +514,18 @@ impl ActionExecutor {
         impl Drop for IdemGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    let mut cache = self
-                        .exec
-                        .idempotency
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    cache.abort_in_flight(&self.principal, &self.key);
-                    self.exec.idempotency_cv.notify_all();
+                    let notify = {
+                        let mut cache = self
+                            .exec
+                            .idempotency
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        cache.abort_in_flight(&self.principal, &self.key);
+                        cache.has_waiters()
+                    };
+                    if notify {
+                        self.exec.idempotency_cv.notify_all();
+                    }
                 }
             }
         }
@@ -568,10 +573,12 @@ impl ActionExecutor {
                                 ));
                             }
                             let remaining = Duration::from_nanos(deadline_ns - now_ns);
-                            let (guard_next, wait_res) = self
+                            cache.inc_waiters();
+                            let (mut guard_next, wait_res) = self
                                 .idempotency_cv
                                 .wait_timeout(cache, remaining)
                                 .unwrap_or_else(|e| e.into_inner());
+                            guard_next.dec_waiters();
                             cache = guard_next;
                             if wait_res.timed_out()
                                 && matches!(
@@ -588,10 +595,12 @@ impl ActionExecutor {
                                 ));
                             }
                         } else {
+                            cache.inc_waiters();
                             cache = self
                                 .idempotency_cv
                                 .wait(cache)
                                 .unwrap_or_else(|e| e.into_inner());
+                            cache.dec_waiters();
                         }
                     }
                     None => {
@@ -642,14 +651,19 @@ impl ActionExecutor {
                     | ActionOutcome::PartiallyApplied { .. }
                     | ActionOutcome::OutcomeUnknown { .. }
             ) {
-                let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
-                cache.commit_completed(
-                    Arc::clone(&guard.principal),
-                    Arc::clone(&guard.key),
-                    outcome.clone(),
-                );
-                guard.armed = false;
-                self.idempotency_cv.notify_all();
+                let notify = {
+                    let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.commit_completed(
+                        Arc::clone(&guard.principal),
+                        Arc::clone(&guard.key),
+                        outcome.clone(),
+                    );
+                    guard.armed = false;
+                    cache.has_waiters()
+                };
+                if notify {
+                    self.idempotency_cv.notify_all();
+                }
             }
         }
 

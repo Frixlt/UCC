@@ -479,13 +479,18 @@ impl TelemetryCollector {
         cpu_fan_pct: Option<u8>,
         gpu_fan_pct: Option<u8>,
     ) {
+        let mut batch = [(MetricId::CpuFanDuty, 0i64, 0.0f64); 2];
+        let mut len = 0usize;
         if let Some(cpu) = cpu_fan_pct {
-            self.history
-                .push(MetricId::CpuFanDuty, timestamp_ms, f64::from(cpu));
+            batch[len] = (MetricId::CpuFanDuty, timestamp_ms, f64::from(cpu));
+            len += 1;
         }
         if let Some(gpu) = gpu_fan_pct {
-            self.history
-                .push(MetricId::GpuFanDuty, timestamp_ms, f64::from(gpu));
+            batch[len] = (MetricId::GpuFanDuty, timestamp_ms, f64::from(gpu));
+            len += 1;
+        }
+        if len > 0 {
+            self.history.push_batch(&batch[..len]);
         }
     }
 

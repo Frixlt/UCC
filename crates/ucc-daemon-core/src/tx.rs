@@ -138,7 +138,9 @@ impl ProfileTxEngine {
             .collect();
 
         // Phase 1: Capture mandatory baselines directly into JournalEntry vec (0 hardware writes).
-        let mut entries: Vec<JournalEntry> = Vec::with_capacity(active_steps.len());
+        let has_hw_steps = !req.software_only && !active_steps.is_empty();
+        let mut entries: Vec<JournalEntry> =
+            Vec::with_capacity(active_steps.len() + usize::from(has_hw_steps));
         for (idx, step) in active_steps.iter().enumerate() {
             match step.capture_baseline() {
                 Ok(base) => entries.push(JournalEntry {
@@ -180,12 +182,14 @@ impl ProfileTxEngine {
         }
 
         // Phase 2: Durable intent logging (batched single fsync) BEFORE any hardware dispatch (ENOSPC fail-closed).
-        let has_hw_steps = !req.software_only && !active_steps.is_empty();
-        let mut batch_entries = entries.clone();
         if has_hw_steps {
-            batch_entries.push(Self::phase4_barrier_entry(WriteState::NotStarted));
+            entries.push(Self::phase4_barrier_entry(WriteState::NotStarted));
         }
-        if let Err(io_err) = self.journal.append_durable_batch(tx_id, &batch_entries) {
+        let batch_res = self.journal.append_durable_batch(tx_id, &entries);
+        if has_hw_steps {
+            entries.pop();
+        }
+        if let Err(io_err) = batch_res {
             let mut pending = false;
             self.state_store.commit_transition(|st| {
                 st.applied.durability_unknown = true;

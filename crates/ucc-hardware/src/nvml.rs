@@ -163,7 +163,13 @@ impl NvidiaPowerGuard {
         while n < raw.len() {
             match file.read(&mut raw[n..]) {
                 Ok(0) => break,
-                Ok(read) => n += read,
+                Ok(read) => {
+                    let prev = n;
+                    n += read;
+                    if raw[prev..n].contains(&b'\n') {
+                        break;
+                    }
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return None,
             }

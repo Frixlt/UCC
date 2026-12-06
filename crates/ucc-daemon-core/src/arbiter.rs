@@ -3,6 +3,7 @@
 //! `arbiter_epoch` fencing, `catch_unwind` panic isolation, bounded worker shutdown,
 //! reentrancy guard, and fail-closed `Poisoned` domain handling (`M16.ARBITER`, `C01`, `C02`, `C03`).
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io;
@@ -300,7 +301,9 @@ impl HardwareArbiter {
                     if !aborted.is_empty() {
                         break (None, aborted, false);
                     }
+                    q.worker_waiting = true;
                     q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                    q.worker_waiting = false;
                 }
             };
             drop_tasks_safely(aborted_to_drop);
@@ -500,6 +503,21 @@ impl HardwareArbiter {
         T: Send + 'static,
         F: FnOnce(FencingToken) -> T + Send + 'static,
     {
+        self.execute_sync_cow(domain, priority, coalesce_key.map(Cow::Owned), timeout, op)
+    }
+
+    pub(crate) fn execute_sync_cow<T, F>(
+        &self,
+        domain: HardwareDomain,
+        priority: ArbiterPriority,
+        coalesce_key: Option<Cow<'static, str>>,
+        timeout: Duration,
+        op: F,
+    ) -> Result<T, ArbiterError>
+    where
+        T: Send + 'static,
+        F: FnOnce(FencingToken) -> T + Send + 'static,
+    {
         let dom = domain.as_str();
         let dom_idx = domain as usize;
         if let Some(current) = CURRENT_WORKER_DOMAIN.with(Cell::get) {
@@ -583,18 +601,20 @@ impl HardwareArbiter {
         );
 
         let mut boxed_opt = Some(boxed);
-        let (enqueue_res, aborted_to_drop, evicted_to_cancel) = {
+        let (enqueue_res, wake_worker, aborted_to_drop, evicted_to_cancel) = {
             let (lock, _) = &*exec.queue;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             if q.stopped || self.fence.shutting_down.load(Ordering::Acquire) {
                 (
                     Err(ArbiterError::WorkerStopped { domain: dom }),
+                    false,
                     Vec::new(),
                     None,
                 )
             } else if self.fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
                 (
                     Err(ArbiterError::DomainPoisoned { domain: dom }),
+                    false,
                     Vec::new(),
                     None,
                 )
@@ -646,6 +666,7 @@ impl HardwareArbiter {
                             domain: dom,
                             priority,
                         }),
+                        false,
                         aborted,
                         evicted,
                     )
@@ -674,11 +695,12 @@ impl HardwareArbiter {
                         }
                         ArbiterPriority::P4Telemetry => q.p4.push_back(item),
                     }
-                    (Ok(()), aborted, evicted)
+                    let wake = q.worker_waiting;
+                    (Ok(()), wake, aborted, evicted)
                 }
             }
         };
-        if enqueue_res.is_ok() {
+        if wake_worker {
             exec.queue.1.notify_one();
         }
         drop_tasks_safely(aborted_to_drop);

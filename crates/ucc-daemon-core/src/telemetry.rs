@@ -141,15 +141,6 @@ impl TelemetryStore {
             sample.sampled_committed_gen,
             sample.cancelled,
             move |obs| {
-                if sample.cpu_temp_c.is_some_and(is_valid_temperature_c) {
-                    cpu_seen_ref.store(true, Ordering::Release);
-                }
-                if sample.gpu_temp_c.is_some_and(is_valid_temperature_c) {
-                    gpu_seen_ref.store(true, Ordering::Release);
-                }
-                let cpu_seen = cpu_seen_ref.load(Ordering::Acquire);
-                let gpu_seen = gpu_seen_ref.load(Ordering::Acquire);
-                let tripped_at = tripped_ref.load(Ordering::Acquire);
                 obs.freshness.last_tick_attempt_ns = Some(ts);
                 let mut cpu_valid = false;
                 let mut gpu_valid = false;
@@ -161,6 +152,9 @@ impl TelemetryStore {
                         obs.cpu_temp_c = Observation::verified(t, ts, "telemetry_p4", 0);
                         cpu_valid = true;
                         max_valid_temp = max_valid_temp.max(t);
+                        if !cpu_seen_ref.load(Ordering::Relaxed) {
+                            cpu_seen_ref.store(true, Ordering::Release);
+                        }
                     } else {
                         obs.cpu_temp_c = Observation::Unavailable;
                     }
@@ -170,6 +164,9 @@ impl TelemetryStore {
                         obs.gpu_temp_c = Observation::verified(t, ts, "telemetry_p4", 0);
                         gpu_valid = true;
                         max_valid_temp = max_valid_temp.max(t);
+                        if !gpu_seen_ref.load(Ordering::Relaxed) {
+                            gpu_seen_ref.store(true, Ordering::Release);
+                        }
                     } else {
                         obs.gpu_temp_c = Observation::Unavailable;
                     }
@@ -185,6 +182,8 @@ impl TelemetryStore {
                     device_contact = true;
                 }
                 if temp_ok {
+                    let cpu_seen = cpu_valid || cpu_seen_ref.load(Ordering::Acquire);
+                    let gpu_seen = gpu_valid || gpu_seen_ref.load(Ordering::Acquire);
                     let omitted_ts = |omitted_and_seen: bool, o: &Observation<f64>| {
                         if !omitted_and_seen {
                             Some(ts)
@@ -202,40 +201,45 @@ impl TelemetryStore {
                     }
                     // Exit SensorInvalid only on a sample strictly at/after the watchdog trip with
                     // temp < 80 °C AND no previously observed omitted sensor Unavailable/Stale/pre-trip/timed-out/>= 80 °C.
-                    let obs_unsafe = |o: &Observation<f64>| match o {
-                        Observation::Verified {
-                            value,
-                            measured_at_ns,
-                            ..
-                        } => {
-                            *value >= SENSOR_RECOVERY_MAX_TEMP_C
-                                || *measured_at_ns < tripped_at
-                                || ts.saturating_sub(*measured_at_ns) > SENSOR_WATCHDOG_TIMEOUT_NS
-                        }
-                        Observation::UnverifiedWriteThrough {
-                            value,
-                            written_at_ns,
-                            ..
-                        } => {
-                            *value >= SENSOR_RECOVERY_MAX_TEMP_C
-                                || *written_at_ns < tripped_at
-                                || ts.saturating_sub(*written_at_ns) > SENSOR_WATCHDOG_TIMEOUT_NS
-                        }
-                        Observation::Unavailable
-                        | Observation::Stale { .. }
-                        | Observation::Unknown
-                        | Observation::Unsupported => true,
-                    };
-                    let omitted_sensor_unsafe = (sample.cpu_temp_c.is_none()
-                        && cpu_seen
-                        && obs_unsafe(&obs.cpu_temp_c))
-                        || (sample.gpu_temp_c.is_none() && gpu_seen && obs_unsafe(&obs.gpu_temp_c));
                     if obs.thermal_safety == ThermalSafetyState::SensorInvalid
-                        && ts >= tripped_at
                         && max_valid_temp < SENSOR_RECOVERY_MAX_TEMP_C
-                        && !omitted_sensor_unsafe
                     {
-                        obs.thermal_safety = ThermalSafetyState::Normal;
+                        let tripped_at = tripped_ref.load(Ordering::Acquire);
+                        let obs_unsafe = |o: &Observation<f64>| match o {
+                            Observation::Verified {
+                                value,
+                                measured_at_ns,
+                                ..
+                            } => {
+                                *value >= SENSOR_RECOVERY_MAX_TEMP_C
+                                    || *measured_at_ns < tripped_at
+                                    || ts.saturating_sub(*measured_at_ns)
+                                        > SENSOR_WATCHDOG_TIMEOUT_NS
+                            }
+                            Observation::UnverifiedWriteThrough {
+                                value,
+                                written_at_ns,
+                                ..
+                            } => {
+                                *value >= SENSOR_RECOVERY_MAX_TEMP_C
+                                    || *written_at_ns < tripped_at
+                                    || ts.saturating_sub(*written_at_ns)
+                                        > SENSOR_WATCHDOG_TIMEOUT_NS
+                            }
+                            Observation::Unavailable
+                            | Observation::Stale { .. }
+                            | Observation::Unknown
+                            | Observation::Unsupported => true,
+                        };
+                        let omitted_sensor_unsafe = (sample.cpu_temp_c.is_none()
+                            && cpu_seen
+                            && obs_unsafe(&obs.cpu_temp_c))
+                            || (sample.gpu_temp_c.is_none()
+                                && gpu_seen
+                                && obs_unsafe(&obs.gpu_temp_c));
+                        if ts >= tripped_at && !omitted_sensor_unsafe {
+                            obs.thermal_safety = ThermalSafetyState::Normal;
+                        }
                     }
                 }
                 if let Some(w) = sample.cpu_power_draw_w {

@@ -3,6 +3,7 @@
 //! `DisplayDeviceController`, `CoolingController`, `PowerThermalController`)
 //! (`M16.CORE`, `M16 §1.1`, `§1.3`, `§1.4`, `§2.3`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -110,10 +111,10 @@ impl LightingController {
         let ec_task_seq_w = Arc::clone(&ec_task_seq);
         let (ec_seq, ec_phase, ec_res) = self
             .arbiter
-            .execute_sync(
+            .execute_sync_cow(
                 HardwareDomain::Ec,
                 ArbiterPriority::P2Interactive,
-                Some("lightbar_ec_power".to_string()),
+                Some(Cow::Borrowed("lightbar_ec_power")),
                 Duration::from_millis(500),
                 move |_| {
                     let seq = ec_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
@@ -138,10 +139,10 @@ impl LightingController {
         let ec_phase_check = Arc::clone(&self.ec_phase_seq);
         let (hid_seq, hid_res) =
             self.arbiter
-                .execute_sync(
+                .execute_sync_cow(
                     HardwareDomain::HidLighting,
                     ArbiterPriority::P2Interactive,
-                    Some("lightbar_hid".to_string()),
+                    Some(Cow::Borrowed("lightbar_hid")),
                     Duration::from_millis(500),
                     move |_| {
                         if ec_phase_check.load(Ordering::Acquire) != ec_phase {
@@ -275,10 +276,10 @@ impl CpuDomainController {
         let seq_counter = Arc::clone(&self.hw_seq);
         let task_seq = Arc::new(AtomicU64::new(0));
         let task_seq_w = Arc::clone(&task_seq);
-        let res = self.arbiter.execute_sync(
+        let res = self.arbiter.execute_sync_cow(
             HardwareDomain::SysfsCpu,
             ArbiterPriority::P2Interactive,
-            Some("cpu_policy".to_string()),
+            Some(Cow::Borrowed("cpu_policy")),
             Duration::from_millis(500),
             move |_| {
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
@@ -371,10 +372,10 @@ impl DisplayDeviceController {
         let seq_counter = Arc::clone(&self.hw_seq);
         let task_seq = Arc::new(AtomicU64::new(0));
         let task_seq_w = Arc::clone(&task_seq);
-        let res = self.arbiter.execute_sync(
+        let res = self.arbiter.execute_sync_cow(
             HardwareDomain::SysfsDevice,
             ArbiterPriority::P2Interactive,
-            Some("display_brightness".to_string()),
+            Some(Cow::Borrowed("display_brightness")),
             Duration::from_millis(500),
             move |_| {
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
@@ -510,10 +511,10 @@ impl CoolingController {
         let task_seq = Arc::new(AtomicU64::new(0));
         let task_seq_w = Arc::clone(&task_seq);
         let ss = Arc::clone(&self.state_store);
-        let res = self.arbiter.execute_sync(
+        let res = self.arbiter.execute_sync_cow(
             HardwareDomain::BleCooler,
             ArbiterPriority::P2Interactive,
-            Some("ble_pump_voltage".to_string()),
+            Some(Cow::Borrowed("ble_pump_voltage")),
             Duration::from_millis(500),
             move |token| {
                 if token.is_cancelled() {
@@ -650,10 +651,10 @@ impl PowerThermalController {
         let seq_counter = Arc::clone(&self.hw_seq);
         let task_seq = Arc::new(AtomicU64::new(0));
         let task_seq_w = Arc::clone(&task_seq);
-        let res = self.arbiter.execute_sync(
+        let res = self.arbiter.execute_sync_cow(
             HardwareDomain::Ec,
             ArbiterPriority::P2Interactive,
-            Some("charge_thresholds".to_string()),
+            Some(Cow::Borrowed("charge_thresholds")),
             self.arbiter_timeout,
             move |_| {
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;

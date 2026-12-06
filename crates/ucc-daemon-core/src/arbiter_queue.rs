@@ -2,6 +2,7 @@
 //! Domain types, priority queues, anti-starvation scheduling, and error taxonomy for
 //! [`crate::HardwareArbiter`].
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -161,7 +162,7 @@ pub(crate) trait AbortFlag: Send + Sync {
 pub(crate) struct QueuedTask {
     pub(crate) issued_epoch: u64,
     pub(crate) is_p0: bool,
-    pub(crate) coalesce_key: Option<String>,
+    pub(crate) coalesce_key: Option<Cow<'static, str>>,
     pub(crate) slot_state: Arc<dyn AbortFlag>,
     pub(crate) task: BoxedTask,
 }
@@ -187,6 +188,7 @@ pub(crate) struct DomainQueue {
     pub(crate) p3: VecDeque<QueuedTask>,
     pub(crate) p4: VecDeque<QueuedTask>,
     pub(crate) stopped: bool,
+    pub(crate) worker_waiting: bool,
     pub(crate) consecutive_high_pri: u8,
     pub(crate) consecutive_above_p4: u8,
 }
@@ -200,6 +202,7 @@ impl DomainQueue {
             p3: VecDeque::new(),
             p4: VecDeque::new(),
             stopped: false,
+            worker_waiting: false,
             consecutive_high_pri: 0,
             consecutive_above_p4: 0,
         }

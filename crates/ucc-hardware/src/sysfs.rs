@@ -322,10 +322,15 @@ impl SysfsRoot {
         self.resolve_cow(target_path.as_ref()).map(Cow::into_owned)
     }
 
-    /// Reads raw string content from a sysfs node.
-    pub fn read_string(&self, path: impl AsRef<Path>) -> Result<String, SysfsError> {
+    /// Reads a sysfs node into a stack buffer (falling back to heap for nodes >= 256 bytes)
+    /// and passes the trimmed UTF-8 slice directly to `parse` without allocating a `String`.
+    pub fn read_with<T>(
+        &self,
+        path: impl AsRef<Path>,
+        parse: impl FnOnce(&str) -> T,
+    ) -> Result<T, SysfsError> {
         let full_path = self.resolve_cow(path.as_ref())?;
-        let res = (|| -> io::Result<String> {
+        let res = (|| -> io::Result<T> {
             let mut opts = OpenOptions::new();
             opts.read(true);
             #[cfg(unix)]
@@ -346,10 +351,10 @@ impl SysfsRoot {
                 }
             }
 
-            let s = if n < buf.len() {
+            if n < buf.len() {
                 let text = std::str::from_utf8(&buf[..n])
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                text.trim_end_matches(['\r', '\n']).to_string()
+                Ok(parse(text.trim_end_matches(['\r', '\n'])))
             } else {
                 const MAX_SYSFS_READ_BYTES: usize = 64 * 1024;
                 let mut bytes = Vec::with_capacity(512);
@@ -362,26 +367,28 @@ impl SysfsRoot {
                         format!("sysfs node exceeds maximum {MAX_SYSFS_READ_BYTES} bytes"),
                     ));
                 }
-                let mut s = String::from_utf8(bytes)
+                let text = std::str::from_utf8(&bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                let trimmed_len = s.trim_end_matches(['\r', '\n']).len();
-                s.truncate(trimmed_len);
-                s
-            };
-            Ok(s)
+                Ok(parse(text.trim_end_matches(['\r', '\n'])))
+            }
         })();
         res.map_err(|e| SysfsError::from_io(e, full_path.into_owned()))
     }
 
+    /// Reads raw string content from a sysfs node.
+    pub fn read_string(&self, path: impl AsRef<Path>) -> Result<String, SysfsError> {
+        self.read_with(path, str::to_string)
+    }
+
     /// Writes raw string content to a sysfs node, logging to the journal.
     pub fn write_string(&self, path: impl AsRef<Path>, data: &str) -> Result<(), SysfsError> {
-        let full_path = self.resolve(path.as_ref())?;
+        let full_path = self.resolve_cow(path.as_ref())?;
         let res = (|| -> io::Result<()> {
             let mut opts = OpenOptions::new();
             opts.write(true);
             #[cfg(unix)]
             opts.custom_flags(libc::O_NOFOLLOW);
-            let mut file = opts.open(&full_path)?;
+            let mut file = opts.open(full_path.as_ref())?;
 
             #[cfg(target_os = "linux")]
             self.verify_fd_within_root(file.as_raw_fd())?;
@@ -397,11 +404,11 @@ impl SysfsRoot {
         })();
 
         let success = res.is_ok();
-        self.journal.record(&full_path, data, success);
+        self.journal.record(full_path.as_ref(), data, success);
 
         match res {
             Ok(()) => Ok(()),
-            Err(e) => Err(SysfsError::from_io(e, full_path)),
+            Err(e) => Err(SysfsError::from_io(e, full_path.into_owned())),
         }
     }
 

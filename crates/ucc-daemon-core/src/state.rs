@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
@@ -338,7 +339,7 @@ pub struct ObservedState {
     pub water_cooler_connected: bool,
     pub fan_control_enabled: bool,
     pub freshness: FreshnessMetrics,
-    pub domain_health: BTreeMap<String, HardwareHealth>,
+    pub domain_health: BTreeMap<Cow<'static, str>, HardwareHealth>,
     pub thermal_safety: ThermalSafetyState,
     pub lifecycle: LifecycleState,
     pub ownership: OwnershipState,
@@ -353,7 +354,8 @@ impl ObservedState {
                 *slot = health;
             }
         } else {
-            self.domain_health.insert(domain.to_string(), health);
+            self.domain_health
+                .insert(Cow::Owned(domain.to_string()), health);
         }
     }
 
@@ -362,7 +364,7 @@ impl ObservedState {
     pub(crate) fn preserve_poison_against(&mut self, prev: &Self) {
         for (domain, health) in &prev.domain_health {
             if *health == HardwareHealth::Poisoned {
-                if let Some(slot) = self.domain_health.get_mut(domain.as_str()) {
+                if let Some(slot) = self.domain_health.get_mut(domain.as_ref()) {
                     *slot = HardwareHealth::Poisoned;
                 } else {
                     self.domain_health
@@ -384,7 +386,7 @@ impl Default for ObservedState {
             "hid_lighting",
             "ble_cooler",
         ] {
-            domain_health.insert(domain.to_string(), HardwareHealth::Unknown);
+            domain_health.insert(Cow::Borrowed(domain), HardwareHealth::Unknown);
         }
         Self {
             cpu_temp_c: Observation::default(),
@@ -458,11 +460,52 @@ impl Default for StateSnapshot {
     }
 }
 
+/// Copy-on-write handle over an `Arc<T>` inside [`StateTransition`].
+/// Clones the underlying `T` only when mutated via `DerefMut`.
+pub struct LazyArcMut<T: Clone> {
+    shared: Arc<T>,
+    owned: Option<T>,
+}
+
+impl<T: Clone> LazyArcMut<T> {
+    #[inline]
+    fn new(shared: Arc<T>) -> Self {
+        Self {
+            shared,
+            owned: None,
+        }
+    }
+
+    #[inline]
+    fn into_arc_if_mutated(self) -> (Arc<T>, bool) {
+        match self.owned {
+            Some(v) => (Arc::new(v), true),
+            None => (self.shared, false),
+        }
+    }
+}
+
+impl<T: Clone> Deref for LazyArcMut<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.owned.as_ref().unwrap_or(&self.shared)
+    }
+}
+
+impl<T: Clone> DerefMut for LazyArcMut<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.owned.get_or_insert_with(|| (*self.shared).clone())
+    }
+}
+
 /// Mutable view passed to `StateStore::commit_transition` for atomic Read-Your-Writes.
 pub struct StateTransition<'a> {
-    pub desired: &'a mut DesiredState,
-    pub applied: &'a mut AppliedState,
-    pub observed: &'a mut ObservedState,
+    pub desired: LazyArcMut<DesiredState>,
+    pub applied: LazyArcMut<AppliedState>,
+    pub observed: LazyArcMut<ObservedState>,
     pub transition_status: &'a mut TransitionStatus,
     unknown_outcome_marked: bool,
 }
@@ -560,28 +603,27 @@ impl StateStore {
         }
         let prev_transition_unknown = current.transition_status == TransitionStatus::Unknown;
         let prev_durability_unknown = current.applied.durability_unknown;
-        let prev_freshness = current.observed.freshness;
-        let prev_arbiter_epoch = current.observed.arbiter_epoch;
-        let prev_observed = Arc::clone(&current.observed);
-        let prev_revisions = current.desired.revisions.clone();
+        let prev_desired = Arc::clone(&current.desired);
         let prev_applied = Arc::clone(&current.applied);
-        let mut desired = (*current.desired).clone();
-        let mut applied = (*current.applied).clone();
-        let mut observed = (*current.observed).clone();
+        let prev_observed = Arc::clone(&current.observed);
         let mut transition_status = current.transition_status;
         drop(current);
 
-        let (res, tx_marked_unknown) = {
-            let mut tx = StateTransition {
-                desired: &mut desired,
-                applied: &mut applied,
-                observed: &mut observed,
-                transition_status: &mut transition_status,
-                unknown_outcome_marked: false,
-            };
-            let out = mutate(&mut tx);
-            (out, tx.unknown_outcome_marked)
+        let mut tx = StateTransition {
+            desired: LazyArcMut::new(Arc::clone(&prev_desired)),
+            applied: LazyArcMut::new(Arc::clone(&prev_applied)),
+            observed: LazyArcMut::new(Arc::clone(&prev_observed)),
+            transition_status: &mut transition_status,
+            unknown_outcome_marked: false,
         };
+        let res = mutate(&mut tx);
+        let StateTransition {
+            mut desired,
+            mut applied,
+            mut observed,
+            unknown_outcome_marked: tx_marked_unknown,
+            ..
+        } = tx;
         let out = match res {
             Ok(v) => v,
             Err(err) => {
@@ -590,18 +632,30 @@ impl StateStore {
             }
         };
 
-        observed.freshness.clamp_monotonic_against(&prev_freshness);
-        observed.preserve_poison_against(&prev_observed);
-        observed.arbiter_epoch = observed.arbiter_epoch.max(prev_arbiter_epoch);
-        desired.revisions.clamp_monotonic_against(&prev_revisions);
-        applied.clamp_monotonic_against(&prev_applied);
+        if let Some(obs) = observed.owned.as_mut() {
+            obs.freshness
+                .clamp_monotonic_against(&prev_observed.freshness);
+            obs.preserve_poison_against(&prev_observed);
+            obs.arbiter_epoch = obs.arbiter_epoch.max(prev_observed.arbiter_epoch);
+        }
+        if let Some(des) = desired.owned.as_mut() {
+            des.revisions
+                .clamp_monotonic_against(&prev_desired.revisions);
+        }
+        if let Some(app) = applied.owned.as_mut() {
+            app.clamp_monotonic_against(&prev_applied);
+        }
+
+        let (desired_arc, _) = desired.into_arc_if_mutated();
+        let (applied_arc, _) = applied.into_arc_if_mutated();
+        let (observed_arc, _) = observed.into_arc_if_mutated();
 
         let next_rev = prev_rev
             .checked_add(1)
             .expect("StateStore published_revision overflow");
         let entered_unknown = tx_marked_unknown
             || (!prev_transition_unknown && transition_status == TransitionStatus::Unknown)
-            || (!prev_durability_unknown && applied.durability_unknown);
+            || (!prev_durability_unknown && applied_arc.durability_unknown);
         let unknown_outcome_epoch = if entered_unknown {
             prev_unknown_epoch.saturating_add(1)
         } else {
@@ -610,9 +664,9 @@ impl StateStore {
         let next = Arc::new(StateSnapshot {
             published_revision: next_rev,
             unknown_outcome_epoch,
-            desired: Arc::new(desired),
-            applied: Arc::new(applied),
-            observed: Arc::new(observed),
+            desired: desired_arc,
+            applied: applied_arc,
+            observed: observed_arc,
             transition_status,
         });
         let prev = self.inner.swap(Arc::clone(&next));

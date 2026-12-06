@@ -506,7 +506,7 @@ pub fn read_sysfs_hidraw_interface_number(
 
 #[derive(Debug, Default)]
 struct KeyboardHidState {
-    cached_dev: Option<Option<HidDeviceInfo>>,
+    cached_dev: Option<Option<Arc<HidDeviceInfo>>>,
     cached_kind: Option<IteKeyboardKind>,
     cached_colors: Vec<RgbColor>,
     cached_brightness: Option<u32>,
@@ -514,9 +514,10 @@ struct KeyboardHidState {
 
 #[derive(Debug, Default)]
 struct LightbarHidState {
-    cached_dev: Option<Option<HidDeviceInfo>>,
+    cached_dev: Option<Option<Arc<HidDeviceInfo>>>,
     cached_brightness: Option<u32>,
     lightbar_7001_powered: bool,
+    lightbar_7001_zone3_powered: bool,
     lightbar_7000_active: bool,
     cached_7001_zone2_colors: Option<[RgbColor; LIGHTBAR_FRONT_ZONES]>,
     lid_logo_active: bool,
@@ -526,20 +527,22 @@ struct LightbarHidState {
 
 trait HidDeviceCacheState {
     const PRODUCT_IDS: &'static [u16];
-    fn cached_dev(&self) -> Option<&Option<HidDeviceInfo>>;
-    fn set_cached_dev(&mut self, dev: Option<HidDeviceInfo>, transport: &UniwillHidTransport);
+    fn cached_dev(&self) -> Option<&Option<Arc<HidDeviceInfo>>>;
+    fn set_cached_dev(&mut self, dev: Option<Arc<HidDeviceInfo>>, transport: &UniwillHidTransport);
     fn invalidate(&mut self);
 }
 
 impl HidDeviceCacheState for KeyboardHidState {
     const PRODUCT_IDS: &'static [u16] = &ITE_KEYBOARD_PRODUCT_IDS;
 
-    fn cached_dev(&self) -> Option<&Option<HidDeviceInfo>> {
+    fn cached_dev(&self) -> Option<&Option<Arc<HidDeviceInfo>>> {
         self.cached_dev.as_ref()
     }
 
-    fn set_cached_dev(&mut self, dev: Option<HidDeviceInfo>, transport: &UniwillHidTransport) {
-        self.cached_kind = dev.as_ref().map(|d| transport.classify_keyboard_device(d));
+    fn set_cached_dev(&mut self, dev: Option<Arc<HidDeviceInfo>>, transport: &UniwillHidTransport) {
+        self.cached_kind = dev
+            .as_deref()
+            .map(|d| transport.classify_keyboard_device(d));
         self.cached_dev = Some(dev);
     }
 
@@ -552,11 +555,15 @@ impl HidDeviceCacheState for KeyboardHidState {
 impl HidDeviceCacheState for LightbarHidState {
     const PRODUCT_IDS: &'static [u16] = &ITE_LIGHTBAR_PRODUCT_IDS;
 
-    fn cached_dev(&self) -> Option<&Option<HidDeviceInfo>> {
+    fn cached_dev(&self) -> Option<&Option<Arc<HidDeviceInfo>>> {
         self.cached_dev.as_ref()
     }
 
-    fn set_cached_dev(&mut self, dev: Option<HidDeviceInfo>, _transport: &UniwillHidTransport) {
+    fn set_cached_dev(
+        &mut self,
+        dev: Option<Arc<HidDeviceInfo>>,
+        _transport: &UniwillHidTransport,
+    ) {
         self.cached_dev = Some(dev);
     }
 
@@ -564,6 +571,7 @@ impl HidDeviceCacheState for LightbarHidState {
         self.cached_dev = None;
         self.last_ec_lightbar_power = None;
         self.lightbar_7001_powered = false;
+        self.lightbar_7001_zone3_powered = false;
         self.lightbar_7000_active = false;
         self.cached_7001_zone2_colors = None;
         self.cached_ite7000_zones = None;
@@ -699,6 +707,19 @@ impl UniwillHidTransport {
         Ok(())
     }
 
+    fn ensure_7001_zone3_power_on(
+        &self,
+        state: &mut LightbarHidState,
+        dev: &HidDeviceInfo,
+    ) -> Result<(), LightingError> {
+        if !state.lightbar_7001_zone3_powered {
+            let pwr_on = [0x1A, 0x03, 0x01, 0x04, 0x00, 0x00, 0x00, 0x01];
+            self.hid.send_feature_report(&dev.path, &pwr_on)?;
+            state.lightbar_7001_zone3_powered = true;
+        }
+        Ok(())
+    }
+
     fn find_device(&self, product_ids: &[u16]) -> Result<Option<HidDeviceInfo>, LightingError> {
         let best = self
             .hid
@@ -745,11 +766,11 @@ impl UniwillHidTransport {
     fn find_device_cached<S: HidDeviceCacheState>(
         &self,
         state: &mut S,
-    ) -> Result<Option<HidDeviceInfo>, LightingError> {
+    ) -> Result<Option<Arc<HidDeviceInfo>>, LightingError> {
         if let Some(cached) = state.cached_dev() {
             return Ok(cached.clone());
         }
-        let dev = self.find_device(S::PRODUCT_IDS)?;
+        let dev = self.find_device(S::PRODUCT_IDS)?.map(Arc::new);
         state.set_cached_dev(dev.clone(), self);
         Ok(dev)
     }
@@ -780,8 +801,9 @@ impl UniwillHidTransport {
                     if fresh.path == dev.path {
                         return Err(first_err);
                     }
+                    let fresh = Arc::new(fresh);
                     state.invalidate();
-                    state.set_cached_dev(Some(fresh.clone()), self);
+                    state.set_cached_dev(Some(Arc::clone(&fresh)), self);
                     let retry_res = op(state, &fresh);
                     if retry_res.is_err() {
                         state.invalidate();
@@ -844,7 +866,7 @@ impl UniwillHidTransport {
                 }
                 let retry_dev = match self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS) {
                     Ok(Some(fresh)) if fresh.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE => {
-                        state.cached_dev = Some(Some(fresh.clone()));
+                        state.cached_dev = Some(Some(Arc::new(fresh.clone())));
                         fresh
                     }
                     _ => dev.clone(),
@@ -1058,12 +1080,10 @@ impl UniwillHidTransport {
                 let turned_on_ec = state.last_ec_lightbar_power != Some(true);
                 self.ensure_lightbar_ec_power_on(state)?;
                 let lb_level = Self::scale_lightbar_7001_brightness(u32::from(brightness));
-                let pwr_on = [0x1A, 0x03, 0x01, 0x04, 0x00, 0x00, 0x00, 0x01];
                 let set_col = [0x14, 0x03, 0x01, rgb.r, rgb.g, rgb.b, 0x00, 0x00];
                 let apply = [0x08, 0x23, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
                 let res = self
-                    .hid
-                    .send_feature_report(&dev.path, &pwr_on)
+                    .ensure_7001_zone3_power_on(state, dev)
                     .and_then(|()| self.hid.send_feature_report(&dev.path, &set_col))
                     .and_then(|()| self.hid.send_feature_report(&dev.path, &apply))
                     .and_then(|()| {
@@ -1095,8 +1115,9 @@ impl UniwillHidTransport {
                 self.hid.send_feature_report(&dev.path, &stop_fx)?;
                 self.hid.send_feature_report(&dev.path, &clear_z3)?;
                 self.hid.send_feature_report(&dev.path, &pwr_off)?;
-                // `0x08 0x05` extinguishes Zone 2 as a side effect.
+                // `0x08 0x05` extinguishes Zone 2 as a side effect, and `0x1A 0x03 0x00` powers off Zone 3.
                 state.lightbar_7001_powered = false;
+                state.lightbar_7001_zone3_powered = false;
                 if let Some(ref hook) = self.ec_lid_logo_hook {
                     hook(false, RgbColor::BLACK, 0)?;
                 }
@@ -1269,7 +1290,7 @@ impl LightingTransport for UniwillHidTransport {
             .map(|d| d.path.clone());
         let prev_kind = state.cached_kind;
         state.invalidate();
-        let dev = self.find_device(&ITE_KEYBOARD_PRODUCT_IDS)?;
+        let dev = self.find_device(&ITE_KEYBOARD_PRODUCT_IDS)?.map(Arc::new);
         state.set_cached_dev(dev.clone(), self);
         let Some(dev) = dev else {
             state.cached_colors.clear();
@@ -1431,7 +1452,7 @@ impl LightingTransport for UniwillHidTransport {
     fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
         state.invalidate();
-        let dev = self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS)?;
+        let dev = self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS)?.map(Arc::new);
         state.set_cached_dev(dev.clone(), self);
         let Some(dev) = dev else {
             state.lid_logo_active = false;
@@ -1481,6 +1502,7 @@ impl LightingTransport for UniwillHidTransport {
                         let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &reset)?;
                         self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                        state.lightbar_7001_zone3_powered = false;
                     }
                     self.hid.send_feature_report(&dev.path, &clear_z2)?;
                     self.hid.send_feature_report(&dev.path, &pwr_off)?;

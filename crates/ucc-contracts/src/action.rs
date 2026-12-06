@@ -488,22 +488,10 @@ impl ActionPayload {
             | CoreCommand::AddCustomProfile { profile_json }
             | CoreCommand::SaveCustomProfile { profile_json }
             | CoreCommand::UpdateCustomProfile { profile_json } => {
-                let val = parse_nested_json_str(profile_json, "profile_json")?;
-                if !val.is_object() {
-                    return Err(ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        "profile_json must be a JSON object",
-                    ));
-                }
+                validate_nested_json_object_str(profile_json, "profile_json")?;
             }
             CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
-                let val = parse_nested_json_str(fan_profiles_json, "fan_profiles_json")?;
-                if !val.is_object() {
-                    return Err(ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        "fan_profiles_json must be a JSON object",
-                    ));
-                }
+                validate_nested_json_object_str(fan_profiles_json, "fan_profiles_json")?;
             }
             CoreCommand::SetPowerDeviceSettings { settings_json }
             | CoreCommand::SetLightbarSettings { settings_json } => {
@@ -730,6 +718,17 @@ fn validate_nested_json_str(raw: &str, field: &str) -> Result<(), ActionError> {
             format!("invalid JSON in {field}: {e}"),
         )
     })?;
+    Ok(())
+}
+
+fn validate_nested_json_object_str(raw: &str, field: &str) -> Result<(), ActionError> {
+    validate_nested_json_str(raw, field)?;
+    if !raw.trim_start().starts_with('{') {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("{field} must be a JSON object"),
+        ));
+    }
     Ok(())
 }
 

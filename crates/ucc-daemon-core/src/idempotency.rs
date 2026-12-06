@@ -26,6 +26,7 @@ pub(crate) enum IdempotencyEntry {
 pub(crate) struct IdempotencyCache {
     next_seq: u64,
     in_flight_global: usize,
+    waiters: usize,
     in_flight_per_principal: HashMap<Arc<str>, usize>,
     entries: HashMap<Arc<str>, HashMap<Arc<str>, IdempotencyEntry>>,
     global_order: BTreeMap<u64, (Arc<str>, Arc<str>)>,
@@ -33,6 +34,21 @@ pub(crate) struct IdempotencyCache {
 }
 
 impl IdempotencyCache {
+    #[inline]
+    pub(crate) fn inc_waiters(&mut self) {
+        self.waiters = self.waiters.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn dec_waiters(&mut self) {
+        self.waiters = self.waiters.saturating_sub(1);
+    }
+
+    #[inline]
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.waiters > 0
+    }
+
     pub(crate) fn get(&self, principal: &str, key: &str) -> Option<&IdempotencyEntry> {
         self.entries.get(principal)?.get(key)
     }

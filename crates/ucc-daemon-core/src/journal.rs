@@ -260,16 +260,21 @@ impl TxJournal {
         self.replay_and_recover_locked()
     }
 
-    fn replay_and_recover_locked(&self) -> io::Result<JournalReplayReport> {
+    fn replay_and_recover_with_unresolved_locked(
+        &self,
+    ) -> io::Result<(JournalReplayReport, BTreeMap<u64, BTreeSet<String>>)> {
         let file = match File::open(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(JournalReplayReport {
-                    valid_entries: Vec::new(),
-                    unresolved_tx_ids: Vec::new(),
-                    max_tx_id: 0,
-                    truncated_torn_tail: false,
-                });
+                return Ok((
+                    JournalReplayReport {
+                        valid_entries: Vec::new(),
+                        unresolved_tx_ids: Vec::new(),
+                        max_tx_id: 0,
+                        truncated_torn_tail: false,
+                    },
+                    BTreeMap::new(),
+                ));
             }
             Err(e) => return Err(e),
         };
@@ -389,16 +394,21 @@ impl TxJournal {
 
         // Collapse latest WriteState per (tx_id, op_id) while tracking whether an op ever
         // mutated hardware (`ConfirmedApplied` / `OutcomeUnknown`) before ending in `Superseded`.
-        let mut latest: BTreeMap<(u64, u64), (WriteState, bool, String)> = BTreeMap::new();
+        let mut latest: BTreeMap<(u64, u64), (WriteState, bool, &str)> = BTreeMap::new();
         for (tx_id, entry) in &valid_entries {
             let key = (*tx_id, entry.op_id.0);
-            let prev_mutated = latest.get(&key).is_some_and(|(_, m, _)| *m);
-            let mutated = prev_mutated
-                || matches!(
-                    entry.state,
-                    WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
-                );
-            latest.insert(key, (entry.state, mutated, entry.resource.0.clone()));
+            let is_mut = matches!(
+                entry.state,
+                WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
+            );
+            latest
+                .entry(key)
+                .and_modify(|(st, mutated, res)| {
+                    *st = entry.state;
+                    *mutated |= is_mut;
+                    *res = entry.resource.0.as_str();
+                })
+                .or_insert((entry.state, is_mut, entry.resource.0.as_str()));
         }
         let mut unresolved_resources: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
         let mut cur_tx: Option<u64> = None;
@@ -425,7 +435,7 @@ impl TxJournal {
                         .map(|e| e.resource.0.clone())
                         .collect();
                     unresolved_resources.insert(prev_tx, res_set);
-                } else if outcome == TxOutcome::Committed {
+                } else if outcome == TxOutcome::Committed && !unresolved_resources.is_empty() {
                     let covered: BTreeSet<&str> = scratch
                         .iter()
                         .filter(|e| {
@@ -465,7 +475,7 @@ impl TxJournal {
             };
             scratch.push(JournalEntry {
                 op_id: OpId(op_id),
-                resource: ResourceKey(resource),
+                resource: ResourceKey(resource.to_string()),
                 expected_resource_rev: 0,
                 baseline_value: ResourceValue::Bool(false),
                 target_value: ResourceValue::Bool(false),
@@ -482,12 +492,20 @@ impl TxJournal {
         }
         let unresolved_tx_ids: Vec<u64> = unresolved_resources.keys().copied().collect();
 
-        Ok(JournalReplayReport {
-            valid_entries,
-            unresolved_tx_ids,
-            max_tx_id,
-            truncated_torn_tail,
-        })
+        Ok((
+            JournalReplayReport {
+                valid_entries,
+                unresolved_tx_ids,
+                max_tx_id,
+                truncated_torn_tail,
+            },
+            unresolved_resources,
+        ))
+    }
+
+    fn replay_and_recover_locked(&self) -> io::Result<JournalReplayReport> {
+        self.replay_and_recover_with_unresolved_locked()
+            .map(|(report, _)| report)
     }
 
     /// Atomically compacts the journal to retain only `retain_tx_ids` (temp 0600 + `sync_all` + `rename` + dir `fsync`).
@@ -510,7 +528,7 @@ impl TxJournal {
             return Ok(());
         }
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let report = self.replay_and_recover_locked()?;
+        let (report, unresolved_by_tx) = self.replay_and_recover_with_unresolved_locked()?;
         let applied_by_exclude: BTreeSet<&str> = entries
             .iter()
             .filter(|e| {
@@ -519,34 +537,6 @@ impl TxJournal {
             })
             .map(|e| e.resource.0.as_str())
             .collect();
-        let mut latest_by_op: BTreeMap<(u64, u64), (WriteState, bool, &str)> = BTreeMap::new();
-        for (tx_id, e) in &report.valid_entries {
-            if *tx_id == exclude_tx_id || e.resource.0.as_str() == "__tx_persisted__" {
-                continue;
-            }
-            let key = (*tx_id, e.op_id.0);
-            let prev_mutated = latest_by_op.get(&key).is_some_and(|(_, m, _)| *m);
-            let mutated = prev_mutated
-                || matches!(
-                    e.state,
-                    WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
-                );
-            latest_by_op.insert(key, (e.state, mutated, e.resource.0.as_str()));
-        }
-        let mut unresolved_by_tx: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
-        for ((tx_id, _op_id), (state, had_hw_mutation, resource)) in latest_by_op {
-            let effective_state = if state == WriteState::Superseded && !had_hw_mutation {
-                WriteState::ConfirmedNotApplied
-            } else {
-                state
-            };
-            if !matches!(
-                effective_state,
-                WriteState::ConfirmedNotApplied | WriteState::Compensated
-            ) {
-                unresolved_by_tx.entry(tx_id).or_default().insert(resource);
-            }
-        }
         let retain: BTreeSet<u64> = report
             .unresolved_tx_ids
             .iter()
@@ -558,7 +548,7 @@ impl TxJournal {
                 if id < exclude_tx_id && !applied_by_exclude.is_empty() {
                     let res_set = unresolved_by_tx.get(&id);
                     if res_set.is_some_and(|s| {
-                        !s.is_empty() && s.iter().all(|k| applied_by_exclude.contains(k))
+                        !s.is_empty() && s.iter().all(|k| applied_by_exclude.contains(k.as_str()))
                     }) {
                         return false;
                     }

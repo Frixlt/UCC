@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Types, quota configuration, errors, and internal state for [`crate::lease::LeaseManager`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -96,7 +96,7 @@ pub(crate) struct LeaseState {
     /// Lease IDs granted true `Zone1Core` status (prevents spoofed `internal:*` from consuming core slots).
     pub(crate) core_lease_ids: BTreeSet<u64>,
     /// Bounded highest revoked generation per `connection_id` with LRU ticket (`ADR-11`).
-    pub(crate) revoked_sessions: BTreeMap<Arc<str>, (u64, u64)>,
+    pub(crate) revoked_sessions: HashMap<Arc<str>, (u64, u64)>,
     pub(crate) revoked_order: BTreeMap<u64, Arc<str>>,
     pub(crate) next_revoked_ticket: u64,
 }
@@ -110,7 +110,7 @@ impl Default for LeaseState {
             min_expiry_awake_ns: u64::MAX,
             leases: BTreeMap::new(),
             core_lease_ids: BTreeSet::new(),
-            revoked_sessions: BTreeMap::new(),
+            revoked_sessions: HashMap::new(),
             revoked_order: BTreeMap::new(),
             next_revoked_ticket: 1,
         }
