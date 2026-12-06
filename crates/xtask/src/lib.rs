@@ -362,6 +362,36 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], mode: Option<u32>) -> io::Re
     atomic_write_with(path, mode, |file| file.write_all(data))
 }
 
+/// Atomically creates or replaces a symlink at `link` pointing to `target` via a unique sibling
+/// temporary symlink (retrying up to 64 times on `ErrorKind::AlreadyExists`) and `fs::rename`.
+#[cfg(unix)]
+pub fn atomic_symlink(target: impl AsRef<Path>, link: &Path) -> io::Result<()> {
+    const MAX_ATTEMPTS: usize = 64;
+    if let Some(parent) = link.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let target = target.as_ref();
+    for attempt in 0..MAX_ATTEMPTS {
+        let tmp = unique_temp_path(link);
+        match std::os::unix::fs::symlink(target, &tmp) {
+            Ok(()) => {
+                if let Err(err) = fs::rename(&tmp, link) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
 /// Parsed version metadata from `CMakeLists.txt`'s `project(... VERSION ...)` and
 /// `set(UCC_PRERELEASE ...)` declarations.
 #[derive(Debug, Clone, PartialEq, Eq)]

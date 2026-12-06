@@ -208,7 +208,7 @@ def detect_pkgbuild_sha_only(
         )
         if _parse_allowed_name_status(name_status) is None:
             return False
-        allowed_args = sorted(_ALLOWED_PKGBUILDS)
+        allowed_args = [f":(top){p}" for p in sorted(_ALLOWED_PKGBUILDS)]
         raw_diff = _run_git(
             repo_root, [*diff_base, "--raw", base_oid, head_oid, "--", *allowed_args]
         )

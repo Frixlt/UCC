@@ -18,6 +18,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from check_pkgbuild_sha_only import (  # noqa: E402
+    _FORBIDDEN_LINE_SEPS,
     detect_pkgbuild_sha_only,
     is_pkgbuild_sha_only_diff,
     main,
@@ -195,6 +196,15 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
             )
         )
 
+    def test_rejects_gitlink_mode_in_raw_diff(self) -> None:
+        self.assertFalse(
+            is_pkgbuild_sha_only_diff(
+                "M\tPKGBUILD\n",
+                ":160000 160000 1111111 2222222 M\tPKGBUILD\n",
+                _make_unified(f"-_release_sha256='{SHA_A}'", f"+_release_sha256='{SHA_B}'"),
+            )
+        )
+
     def test_rejects_modifying_other_line(self) -> None:
         self.assertFalse(
             is_pkgbuild_sha_only_diff(
@@ -306,7 +316,9 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
     def test_rejects_cr_and_non_lf_line_separator_injection(self) -> None:
         name_status = "M\tPKGBUILD\n"
         raw_diff = ":100644 100644 1111111 2222222 M\tPKGBUILD\n"
-        for sep in ("\r", "\x0b", "\x0c", "\u2028", "\u2029"):
+        expected_seps = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+        self.assertEqual(_FORBIDDEN_LINE_SEPS, expected_seps)
+        for sep in _FORBIDDEN_LINE_SEPS:
             with self.subTest(where="sha_line", sep=repr(sep)):
                 self.assertFalse(
                     is_pkgbuild_sha_only_diff(
@@ -715,6 +727,45 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
                 f"expected rename in git diff -M output, got: {rename_status!r}",
             )
             self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
+
+    def test_repo_root_subdirectory_and_option_like_base_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.com")
+
+            pkgbuild = repo / "PKGBUILD"
+            pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_A}'\n",
+                encoding="utf-8",
+            )
+            subdir = repo / "nested" / "subdir"
+            subdir.mkdir(parents=True)
+            (subdir / "placeholder.txt").write_text("ok\n", encoding="utf-8")
+            self._git(repo, "add", "PKGBUILD", "nested/subdir/placeholder.txt")
+            self._git(repo, "commit", "-m", "init")
+
+            self._git(repo, "checkout", "-b", "pr-sha")
+            pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_B}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "commit", "-m", "update sha")
+
+            self._git(repo, "checkout", "main")
+            self._git(repo, "merge", "--no-ff", "pr-sha", "-m", "merge pr-sha")
+
+            self.assertTrue(detect_pkgbuild_sha_only("pull_request", subdir))
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = main(["--event-name", "pull_request", "--repo-root", str(subdir)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(stdout.getvalue(), "pkgbuild_sha_only=true\n")
+
+            self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo, base_ref="--all"))
 
 
 if __name__ == "__main__":

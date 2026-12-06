@@ -206,6 +206,131 @@ class DbusAndSpdxTests(unittest.TestCase):
         self.assertEqual(stats.methods, 2)
         self.assertEqual(stats.signals, 1)
 
+    def test_dbus_parser_duplicate_methods_and_zero_counts(self) -> None:
+        dup_sample = """
+            #[zbus(signal)]
+            async fn active_signal();
+            #[zbus(name = "GetValue")]
+            async fn get_value_a(&self) -> u32 { 0 }
+            #[zbus(name = "GetValue")]
+            async fn get_value_b(&self) -> u32 { 1 }
+        """
+        with self.assertRaisesRegex(ValueError, "Duplicate D-Bus method names"):
+            badge_stats.parse_dbus_interface(dup_sample)
+
+        zero_methods = """
+            #[zbus(signal)]
+            async fn only_signal();
+        """
+        with self.assertRaisesRegex(ValueError, "Unexpected D-Bus API counts"):
+            badge_stats.parse_dbus_interface(zero_methods)
+
+        zero_signals = """
+            #[zbus(name = "OnlyMethod")]
+            async fn only_method(&self) -> u32 { 0 }
+        """
+        with self.assertRaisesRegex(ValueError, "Unexpected D-Bus API counts"):
+            badge_stats.parse_dbus_interface(zero_signals)
+
+    def test_dbus_parser_named_signal_and_nested_block_comments(self) -> None:
+        sample = """
+            /* outer comment
+               /* nested comment
+                  #[zbus(name = "NestedCommentMethod")]
+                  #[zbus(signal, name = "NestedCommentSignal")]
+               */
+               still inside outer comment
+               #[zbus(name = "OuterCommentMethod")]
+               #[zbus(signal)]
+            */
+            #[zbus(signal, name = "CustomProfileChanged")]
+            async fn profile_changed();
+            #[zbus(signal)]
+            async fn plain_signal();
+            #[zbus(name = "GetStatus")]
+            async fn get_status(&self) -> String { String::new() }
+        """
+        stats = badge_stats.parse_dbus_interface(sample)
+        self.assertEqual(stats.methods, 1)
+        self.assertEqual(stats.signals, 2)
+
+    def test_scan_spdx_coverage_isolated_git_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_repo = Path(tmp) / "repo"
+            tmp_repo.mkdir()
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith("GIT_")
+            }
+            clean_env.update(
+                {
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_TERMINAL_PROMPT": "0",
+                }
+            )
+            subprocess.run(
+                ["git", "-C", str(tmp_repo), "init", "-q"],
+                check=True,
+                env=clean_env,
+            )
+
+            (tmp_repo / "src").mkdir()
+            (tmp_repo / "src" / "ok.rs").write_text(
+                "// SPDX-License-Identifier: GPL-3.0-or-later\nfn ok() {}\n",
+                encoding="utf-8",
+            )
+            (tmp_repo / "CMakeLists.txt").write_text(
+                "# SPDX-License-Identifier: GPL-3.0-or-later\nproject(ucc)\n",
+                encoding="utf-8",
+            )
+            (tmp_repo / "src" / "missing.py").write_text(
+                "print('missing header')\n",
+                encoding="utf-8",
+            )
+            (tmp_repo / "uccd" / "3rdparty").mkdir(parents=True)
+            (tmp_repo / "uccd" / "3rdparty" / "vendor.c").write_text(
+                "int vendor(void) { return 0; }\n",
+                encoding="utf-8",
+            )
+            (tmp_repo / "docs").mkdir()
+            (tmp_repo / "docs" / "gen.py").write_text(
+                "print('excluded prefix')\n",
+                encoding="utf-8",
+            )
+            (tmp_repo / "README.md").write_text("# readme\n", encoding="utf-8")
+            os.symlink("missing.py", tmp_repo / "src" / "link.rs")
+
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(tmp_repo),
+                    "add",
+                    "src/ok.rs",
+                    "CMakeLists.txt",
+                    "src/missing.py",
+                    "src/link.rs",
+                    "uccd/3rdparty/vendor.c",
+                    "docs/gen.py",
+                    "README.md",
+                ],
+                check=True,
+                env=clean_env,
+            )
+
+            with self.assertRaisesRegex(ValueError, "src/missing.py"):
+                badge_stats.scan_spdx_coverage(tmp_repo, require_full=True)
+
+            stats = badge_stats.scan_spdx_coverage(tmp_repo, require_full=False)
+            self.assertEqual(stats.total, 3)
+            self.assertEqual(stats.covered, 2)
+            self.assertEqual(stats.missing, ("src/missing.py",))
+
+            non_git = Path(tmp) / "not_a_repo"
+            non_git.mkdir()
+            with self.assertRaises(ValueError):
+                badge_stats.scan_spdx_coverage(non_git, require_full=False)
+
     def test_live_repo_dbus_and_spdx(self) -> None:
         if (REPO_ROOT / ".git").exists():
             rc, _raw, data = _cached_live_scan_repo()
@@ -563,6 +688,37 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 badge_stats.EXIT_STALE,
             )
 
+            # Descendant commit (HEAD) against parent with smaller timestamp (clock skew) -> NOT stale
+            meta_path.write_text(
+                json.dumps(
+                    {
+                        "commit_sha": parent_sha[:10].upper(),
+                        "commit_timestamp": 1700000900,
+                        "run_number": 50,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_path),
+                        "--repo-root",
+                        str(tmp_repo),
+                        "--commit-sha",
+                        head_sha.lower(),
+                        "--commit-timestamp",
+                        "1700000100",
+                        "--run-number",
+                        "10",
+                    ]
+                ),
+                0,
+            )
+
     def test_cli_end_to_end_generate_and_freshness(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -661,6 +817,157 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                 ),
                 badge_stats.EXIT_STALE,
             )
+
+
+    def test_staleness_guard_candidate_descendant_allows_clock_skew(self) -> None:
+        existing = {
+            "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "commit_timestamp": 1700000900,
+            "run_number": 50,
+        }
+        stale, reason = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000100,
+            commit_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            run_number=10,
+            candidate_is_descendant=True,
+        )
+        self.assertFalse(stale)
+        self.assertIn("descendant", reason)
+
+    def test_cmd_generate_validation_failures(self) -> None:
+        valid_rust = {"passed": 100, "failed": 0, "ignored": 1, "suites": 3}
+        valid_ctest = {"passed": 10, "failed": 0, "skipped": 1, "total": 11}
+        valid_repo = {
+            "dbus": {"methods": 10, "signals": 2},
+            "spdx": {"covered": 5, "total": 5},
+        }
+
+        def run_generate(
+            rust_payload: object,
+            ctest_payload: object,
+            repo_payload: object,
+        ) -> int:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                rust_path = tmp_dir / "rust.json"
+                ctest_path = tmp_dir / "ctest.json"
+                repo_path = tmp_dir / "repo.json"
+                out_dir = tmp_dir / "out"
+
+                for path, payload in (
+                    (rust_path, rust_payload),
+                    (ctest_path, ctest_payload),
+                    (repo_path, repo_payload),
+                ):
+                    if isinstance(payload, str):
+                        path.write_text(payload, encoding="utf-8")
+                    else:
+                        path.write_text(json.dumps(payload), encoding="utf-8")
+
+                return badge_stats.main(
+                    [
+                        "generate",
+                        "--rust-stats",
+                        str(rust_path),
+                        "--ctest-stats",
+                        str(ctest_path),
+                        "--repo-stats",
+                        str(repo_path),
+                        "--out-dir",
+                        str(out_dir),
+                        "--commit-sha",
+                        "1111111111111111111111111111111111111111",
+                        "--commit-timestamp",
+                        "1700000500",
+                        "--run-id",
+                        "1",
+                        "--run-number",
+                        "1",
+                    ]
+                )
+
+        # Booleans in JSON
+        self.assertEqual(
+            run_generate({**valid_rust, "passed": True}, valid_ctest, valid_repo),
+            1,
+        )
+        self.assertEqual(
+            run_generate(valid_rust, {**valid_ctest, "failed": False}, valid_repo),
+            1,
+        )
+        # Negative numbers
+        self.assertEqual(
+            run_generate({**valid_rust, "ignored": -1}, valid_ctest, valid_repo),
+            1,
+        )
+        self.assertEqual(
+            run_generate(valid_rust, {**valid_ctest, "skipped": -1}, valid_repo),
+            1,
+        )
+        # ctest.total != passed + failed + skipped
+        self.assertEqual(
+            run_generate(valid_rust, {**valid_ctest, "total": 99}, valid_repo),
+            1,
+        )
+        # rust.failed > 0
+        self.assertEqual(
+            run_generate({**valid_rust, "failed": 1}, valid_ctest, valid_repo),
+            1,
+        )
+        # Invalid JSON and non-object JSON
+        self.assertEqual(
+            run_generate("{not-valid-json", valid_ctest, valid_repo),
+            1,
+        )
+        self.assertEqual(
+            run_generate(valid_rust, valid_ctest, ["not", "a", "dict"]),
+            1,
+        )
+
+    def test_malformed_existing_meta_types(self) -> None:
+        with self.assertRaises(ValueError):
+            badge_stats.is_stale_publish(
+                "not-a-dict",  # type: ignore[arg-type]
+                commit_timestamp=1700000200,
+                commit_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                run_number=1,
+            )
+
+        for bad_meta in (
+            {"commit_sha": 12345, "commit_timestamp": 1700000200, "run_number": 1},
+            {"commit_sha": "aaaa", "commit_timestamp": True, "run_number": 1},
+            {"commit_sha": "aaaa", "commit_timestamp": "not-an-int", "run_number": 1},
+            {"commit_sha": "aaaa", "commit_timestamp": 1700000200, "run_number": False},
+        ):
+            with self.assertRaises(ValueError):
+                badge_stats.is_stale_publish(
+                    bad_meta,
+                    commit_timestamp=1700000200,
+                    commit_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    run_number=2,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_path = Path(tmp) / "meta.json"
+            for raw in ("{bad-json", "[]", '{"commit_sha": 123}'):
+                meta_path.write_text(raw, encoding="utf-8")
+                self.assertEqual(
+                    badge_stats.main(
+                        [
+                            "check-freshness",
+                            "--existing-meta",
+                            str(meta_path),
+                            "--commit-sha",
+                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "--commit-timestamp",
+                            "1700000200",
+                            "--run-number",
+                            "2",
+                        ]
+                    ),
+                    1,
+                )
 
 
 if __name__ == "__main__":

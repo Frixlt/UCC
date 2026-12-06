@@ -86,6 +86,18 @@ CARGO_ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}" \
 %cmake_install
 target/rpm/release/xtask install-runtime "%{buildroot}%{_prefix}" target/rpm/release
 
+# Generate and install CLI man page and shell completions
+_ucc_cli_stage="$(mktemp -d)"
+trap 'rm -rf "${_ucc_cli_stage}"' EXIT
+target/rpm/release/xtask manpages "${_ucc_cli_stage}/man"
+target/rpm/release/xtask completions "${_ucc_cli_stage}/completions"
+install -Dm644 "${_ucc_cli_stage}/man/ucc-cli.1" "%{buildroot}%{_mandir}/man1/ucc-cli.1"
+install -Dm644 "${_ucc_cli_stage}/completions/ucc-cli.bash" "%{buildroot}%{_datadir}/bash-completion/completions/ucc-cli"
+install -Dm644 "${_ucc_cli_stage}/completions/_ucc-cli" "%{buildroot}%{_datadir}/zsh/site-functions/_ucc-cli"
+install -Dm644 "${_ucc_cli_stage}/completions/ucc-cli.fish" "%{buildroot}%{_datadir}/fish/vendor_completions.d/ucc-cli.fish"
+rm -rf "${_ucc_cli_stage}"
+trap - EXIT
+
 # Create configuration directory
 mkdir -p %{buildroot}%{_sysconfdir}/ucc
 

@@ -884,7 +884,7 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
             .find_map(|line| line.trim().strip_prefix(&prefix))
             .map(str::trim);
         let matches = match reported {
-            Some(ver) if manifest == "debian/changelog" || manifest == "ucc.spec" => {
+            Some(ver) if manifest == "debian/changelog" => {
                 ver == workspace_version || format_tilde_version(ver) == expected_tilde
             }
             Some(ver) => ver == workspace_version,
@@ -1080,5 +1080,87 @@ fn integration_tests_must_not_use_real_sysfs() {
         violations.is_empty(),
         "Integration tests under crates/*/tests/ must use ScopedSysfs or MockSysfs instead of RealSysfs (which blocks temp paths in --release builds):\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn uwcc_dkms_uapi_v1_minimum_version_floor_consistent_across_packaging() {
+    let root = repo_root();
+
+    let pkgbuild = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("PKGBUILD")).expect("PKGBUILD must exist"),
+    );
+    let pkgbuild_floor = pkgbuild
+        .split("uwcc-dkms>=")
+        .nth(1)
+        .map(|rest| {
+            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '~')
+                .next()
+                .unwrap_or("")
+                .trim()
+        })
+        .filter(|s| !s.is_empty())
+        .expect("PKGBUILD optdepends must declare uwcc-dkms>=<version>");
+
+    let spec = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("ucc.spec")).expect("ucc.spec must exist"),
+    );
+    let spec_floor = spec
+        .lines()
+        .find_map(|line| {
+            let after = line.split_once("uwcc-dkms")?.1.trim_start();
+            let ver_rest = after.strip_prefix(">=")?.trim_start();
+            let ver = ver_rest
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != '~')
+                .next()
+                .unwrap_or("")
+                .trim();
+            (!ver.is_empty()).then_some(ver)
+        })
+        .expect("ucc.spec must declare uwcc-dkms >= <version>");
+
+    let control = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("debian/control")).expect("debian/control must exist"),
+    );
+    let control_floor = control
+        .lines()
+        .find_map(|line| {
+            let after = line.split_once("uwcc-dkms")?.1.trim_start();
+            let inside = after.strip_prefix('(')?.trim_start();
+            let ver_rest = inside.strip_prefix(">=")?.trim_start();
+            let ver = ver_rest.split(')').next()?.trim();
+            (!ver.is_empty()).then_some(ver)
+        })
+        .expect("debian/control must declare uwcc-dkms (>= <version>)");
+
+    assert_eq!(
+        pkgbuild_floor, spec_floor,
+        "uwcc-dkms minimum version floor mismatch between PKGBUILD ({pkgbuild_floor}) and ucc.spec ({spec_floor})"
+    );
+    assert_eq!(
+        pkgbuild_floor, control_floor,
+        "uwcc-dkms minimum version floor mismatch between PKGBUILD ({pkgbuild_floor}) and debian/control ({control_floor})"
+    );
+
+    let parse_triple = |v: &str| -> (u64, u64, u64) {
+        let base = v.split(['-', '~', '+']).next().unwrap_or(v);
+        let mut parts = base.split('.');
+        let major = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("valid major version");
+        let minor = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("valid minor version");
+        let patch = parts
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("valid patch version");
+        (major, minor, patch)
+    };
+    assert!(
+        parse_triple(pkgbuild_floor) >= (1, 1, 3),
+        "uwcc-dkms UAPI v1 minimum version floor must be >= 1.1.3 across PKGBUILD, ucc.spec, and debian/control (got {pkgbuild_floor})"
     );
 }

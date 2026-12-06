@@ -8,10 +8,12 @@ import argparse
 from dataclasses import asdict, dataclass
 from itertools import islice
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -356,10 +358,15 @@ def parse_dbus_interface(text: str) -> DbusApiStats:
 
 def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxStats:
     """Scan Git-tracked source files for `SPDX-License-Identifier:` headers."""
-    tracked_raw = subprocess.check_output(
-        ["git", "-C", str(repo_root), "ls-files", "-z"],
-        text=True,
-    )
+    try:
+        tracked_raw = subprocess.check_output(
+            ["git", "-C", str(repo_root), "ls-files", "-z"],
+            text=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        raise ValueError(
+            f"Failed to list git-tracked files in {repo_root}: {exc}"
+        ) from exc
     tracked = [rel for rel in tracked_raw.split("\0") if rel]
 
     checked = 0
@@ -371,7 +378,7 @@ def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxSta
         path = repo_root / rel
         if path.suffix not in SPDX_SOURCE_EXTS and path.name != "CMakeLists.txt":
             continue
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             continue
         checked += 1
         with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -520,7 +527,28 @@ def is_stale_publish(
 
 def _write_json(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(serialized)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def cmd_parse_rust(args: argparse.Namespace) -> int:

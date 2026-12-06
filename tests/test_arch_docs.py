@@ -173,30 +173,41 @@ class ArchDocsConsistencyTests(unittest.TestCase):
 
         verifier_bin = self._resolve_ucc_e6_verify_bin()
         committed_evidence_files = sorted((REPO_ROOT / "evidence").glob("*.evidence.json"))
-        if committed_evidence_files and verifier_bin is not None:
-            for ev_path in committed_evidence_files:
-                rec = json.loads(ev_path.read_text(encoding="utf-8"))
-                signer_id = rec.get("signer_key_id")
-                self.assertIn(signer_id, anchors, f"{ev_path.name}: unknown signer `{signer_id}`")
-                anchor = anchors[signer_id]
-                self.assertEqual(
-                    anchor.get("status"),
-                    "active",
-                    f"{ev_path.name}: signer `{signer_id}` is not active",
-                )
-                ok, verify_err = check_arch_docs._verify_hybrid_pqc_signature_detailed(
-                    anchor["ed25519_public_key_hex"],
-                    anchor["ml_dsa_87_public_key_hex"],
-                    check_arch_docs.canonical_evidence_payload(rec),
-                    rec["ed25519_signature_hex"],
-                    rec["ml_dsa_87_signature_hex"],
-                    repo_root=REPO_ROOT,
-                    pqc_verifier_bin=verifier_bin,
-                )
-                self.assertTrue(
-                    ok,
-                    f"Committed evidence `{ev_path.name}` failed hybrid PQC signature verification: {verify_err}",
-                )
+        if committed_evidence_files:
+            if verifier_bin is None:
+                if os.environ.get("UCC_E6_VERIFY_BIN", "").strip():
+                    self.fail("UCC_E6_VERIFY_BIN set but binary not found or not executable")
+                if os.environ.get("CI") and os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
+                    self.fail(
+                        "ucc-e6-verify binary not found in CI "
+                        "(set UCC_E6_VERIFY_BIN or explicit opt-out UCC_ALLOW_SKIP_E6_VERIFY=1)"
+                    )
+                if os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
+                    self.skipTest("ucc-e6-verify binary not prebuilt (set UCC_E6_VERIFY_BIN)")
+            else:
+                for ev_path in committed_evidence_files:
+                    rec = json.loads(ev_path.read_text(encoding="utf-8"))
+                    signer_id = rec.get("signer_key_id")
+                    self.assertIn(signer_id, anchors, f"{ev_path.name}: unknown signer `{signer_id}`")
+                    anchor = anchors[signer_id]
+                    self.assertEqual(
+                        anchor.get("status"),
+                        "active",
+                        f"{ev_path.name}: signer `{signer_id}` is not active",
+                    )
+                    ok, verify_err = check_arch_docs._verify_hybrid_pqc_signature_detailed(
+                        anchor["ed25519_public_key_hex"],
+                        anchor["ml_dsa_87_public_key_hex"],
+                        check_arch_docs.canonical_evidence_payload(rec),
+                        rec["ed25519_signature_hex"],
+                        rec["ml_dsa_87_signature_hex"],
+                        repo_root=REPO_ROOT,
+                        pqc_verifier_bin=verifier_bin,
+                    )
+                    self.assertTrue(
+                        ok,
+                        f"Committed evidence `{ev_path.name}` failed hybrid PQC signature verification: {verify_err}",
+                    )
 
         verified_reqs = [
             req
@@ -3051,6 +3062,271 @@ UNBLOCKED only here
                         self.assertIsNone(self._resolve_ucc_e6_verify_bin())
                     with mock.patch.object(os, "access", return_value=True):
                         self.assertEqual(self._resolve_ucc_e6_verify_bin(), cand_bin)
+
+
+    def test_r8_iasl_string_url_embedded_png_jpeg_webp_and_gate_fixes(self) -> None:
+        # (a) DefinitionBlock / OperationRegion after https://... and "/*"
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "url_def.txt").write_text(
+                'See https://example.com/spec Definition' + 'Block ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {}\n',
+                encoding="utf-8",
+            )
+            (repo / "url_opreg.txt").write_text(
+                "Ref https://example.com/ec Operation" + "Region (EC0, EmbeddedControl, 0x00, 0x100)\n",
+                encoding="utf-8",
+            )
+            (repo / "str_block_def.txt").write_text(
+                'x = "/*"; Definition' + 'Block /* obfuscated */ ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {} // */\n',
+                encoding="utf-8",
+            )
+            (repo / "str_block_opreg.txt").write_text(
+                'x = "/*"; Operation' + 'Region (/* ) */ EC0, EmbeddedControl, 0x00, 0x100) // */\n',
+                encoding="utf-8",
+            )
+            errs = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=["url_def.txt", "url_opreg.txt", "str_block_def.txt", "str_block_opreg.txt"],
+            )
+            self.assertTrue(any("DefinitionBlock" in e and "url_def.txt" in e for e in errs), errs)
+            self.assertTrue(any("EmbeddedControl" in e and "url_opreg.txt" in e for e in errs), errs)
+            self.assertTrue(any("DefinitionBlock" in e and "str_block_def.txt" in e for e in errs), errs)
+            self.assertTrue(any("EmbeddedControl" in e and "str_block_opreg.txt" in e for e in errs), errs)
+
+        # (b) < 64 KiB .ico and .icns with compressed PNG zTXt / iCCP / iTXt ACPI/ASL leak
+        ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat = zlib.compress(b"\x00\x10\x20\x30", level=9)
+        asl_secret = b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {}'
+        ztxt_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"zTXt", b"note\x00\x00" + zlib.compress(asl_secret))
+            + _png_chunk(b"IDAT", idat)
+            + _png_chunk(b"IEND", b"")
+        )
+        iccp_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"iCCP", b"prof\x00\x00" + zlib.compress(asl_secret))
+            + _png_chunk(b"IDAT", idat)
+            + _png_chunk(b"IEND", b"")
+        )
+        itxt_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"iTXt", b"k\x00\x01\x00\x00\x00" + zlib.compress(asl_secret))
+            + _png_chunk(b"IDAT", idat)
+            + _png_chunk(b"IEND", b"")
+        )
+        ico_ztxt = (
+            struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", 1, 1, 0, 0, 1, 32, len(ztxt_png), 22)
+            + ztxt_png
+        )
+        icns_iccp_entry = b"ic07" + struct.pack(">I", 8 + len(iccp_png)) + iccp_png
+        icns_iccp = b"icns" + struct.pack(">I", 8 + len(icns_iccp_entry)) + icns_iccp_entry
+        ico_itxt = (
+            struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", 1, 1, 0, 0, 1, 32, len(itxt_png), 22)
+            + itxt_png
+        )
+        self.assertLess(len(ico_ztxt), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertLess(len(icns_iccp), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertLess(len(ico_itxt), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "icons").mkdir()
+            (repo / "icons/leak_ztxt.ico").write_bytes(ico_ztxt)
+            (repo / "icons/leak_iccp.icns").write_bytes(icns_iccp)
+            (repo / "icons/leak_itxt.ico").write_bytes(ico_itxt)
+            errs_ico = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=["icons/leak_ztxt.ico", "icons/leak_iccp.icns", "icons/leak_itxt.ico"],
+            )
+            self.assertTrue(any("zTXt" in e and "leak_ztxt.ico" in e for e in errs_ico), errs_ico)
+            self.assertTrue(any("iCCP" in e and "leak_iccp.icns" in e for e in errs_ico), errs_ico)
+            self.assertTrue(any("iTXt" in e and "leak_itxt.ico" in e for e in errs_ico), errs_ico)
+
+        # (c) JPEG repeated DRI / duplicate DNL / > 64 SOS segments
+        dri_seg = b"\xff\xdd\x00\x04\x00\x10"
+        dnl_seg = b"\xff\xdc\x00\x04\x00\x01"
+        jpg_dri_spam = (
+            b"\xff\xd8"
+            + (dri_seg * (check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES // 4))
+            + _jpeg_sof0(1, 1, 1)
+            + _jpeg_sos(1)
+            + b"\x11"
+            + b"\xff\xd9"
+        )
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_dri_spam))
+
+        jpg_dup_dnl = (
+            b"\xff\xd8"
+            + _jpeg_sof0(1, 1, 1)
+            + _jpeg_sos(1)
+            + b"\x11"
+            + dnl_seg
+            + dnl_seg
+            + b"\xff\xd9"
+        )
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_dup_dnl))
+
+        jpg_many_sos = (
+            b"\xff\xd8"
+            + _jpeg_sof0(1, 1, 1)
+            + ((_jpeg_sos(1) + b"\x11") * 65)
+            + b"\xff\xd9"
+        )
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_many_sos))
+
+        jpg_ok_progressive = (
+            b"\xff\xd8"
+            + dri_seg
+            + _jpeg_sof0(1, 1, 1)
+            + ((_jpeg_sos(1) + b"\x11") * 4)
+            + dnl_seg
+            + b"\xff\xd9"
+        )
+        self.assertTrue(check_arch_docs._is_valid_jpeg_structure(jpg_ok_progressive))
+
+        # (d) WebP repeated 1x1 ANMF frames, missing VP8X/ANIM, and > 256 ANMF frames
+        def wrap_webp(body: bytes) -> bytes:
+            return b"RIFF" + struct.pack("<I", len(body)) + body
+
+        vp8x_chunk = b"VP8X" + struct.pack("<I", 10) + b"\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        anim_chunk = b"ANIM" + struct.pack("<I", 6) + b"\x00" * 6
+        vp8_1x1_4k = b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00" + (b"\xaa" * 3990)
+        anmf_4k_payload = (b"\x00" * 16) + b"VP8 " + struct.pack("<I", len(vp8_1x1_4k)) + vp8_1x1_4k
+        anmf_4k_chunk = b"ANMF" + struct.pack("<I", len(anmf_4k_payload)) + anmf_4k_payload
+        # 20 x 1x1 frames with 4000 bytes each => 80000 > max(4096, 20*4)
+        self.assertFalse(
+            check_arch_docs._is_valid_webp_structure(
+                wrap_webp(b"WEBP" + vp8x_chunk + anim_chunk + (anmf_4k_chunk * 20))
+            )
+        )
+        # Missing VP8X or ANIM before ANMF rejected
+        tiny_vp8 = b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"
+        anmf_tiny_payload = (b"\x00" * 16) + b"VP8 " + struct.pack("<I", len(tiny_vp8)) + tiny_vp8
+        anmf_tiny_chunk = b"ANMF" + struct.pack("<I", len(anmf_tiny_payload)) + anmf_tiny_payload
+        self.assertFalse(
+            check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + anim_chunk + anmf_tiny_chunk))
+        )
+        self.assertFalse(
+            check_arch_docs._is_valid_webp_structure(wrap_webp(b"WEBP" + vp8x_chunk + anmf_tiny_chunk))
+        )
+        # > 256 ANMF frames rejected
+        self.assertFalse(
+            check_arch_docs._is_valid_webp_structure(
+                wrap_webp(b"WEBP" + vp8x_chunk + anim_chunk + (anmf_tiny_chunk * 257))
+            )
+        )
+
+        # (e) < 64 KiB PNG with zTXt (40 KiB decompressed) + tEXt (30 KiB) >= 64 KiB
+        png_ztxt_plus_text = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"zTXt", b"z\x00\x00" + zlib.compress(b"A" * 40000))
+            + _png_chunk(b"tEXt", b"t\x00" + (b"B" * 30000))
+            + _png_chunk(b"IDAT", idat)
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertLess(len(png_ztxt_plus_text), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "assets").mkdir()
+            (repo / "assets/combo_meta.png").write_bytes(png_ztxt_plus_text)
+            errs_png = check_arch_docs.check_firmware_leak_guard(
+                repo, tracked_files=["assets/combo_meta.png"]
+            )
+            self.assertTrue(
+                any("tEXt" in e and "exceeds" in e and "combo_meta.png" in e for e in errs_png),
+                errs_png,
+            )
+
+        # (f) Broken symlink evidence/trust_anchors.json in design mode triggers error
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as td:
+                copy_root = Path(td) / "design_broken_ta"
+                _copy_minimal_repo_fixture(copy_root)
+                (copy_root / "evidence").mkdir()
+                (copy_root / check_arch_docs.TRUST_ANCHORS_REL).symlink_to(
+                    copy_root / "evidence" / "nonexistent_target.json"
+                )
+                errs_ta = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+                self.assertTrue(
+                    any("trust anchors" in e and "does not resolve" in e for e in errs_ta),
+                    errs_ta,
+                )
+
+        # (g) Design-mode verified requirement with evidence: missing .evidence.json suffix
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "design_bad_suffix"
+            _copy_minimal_repo_fixture(copy_root)
+            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
+            toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
+            toml_text = toml_path.read_text(encoding="utf-8")
+            stand_block_old = (
+                'id = "STAND.DRIVER"\n'
+            )
+            self.assertIn(stand_block_old, toml_text)
+            head, tail = toml_text.split(stand_block_old, 1)
+            tail = tail.replace('status = "open"', 'status = "verified"', 1)
+            tail = tail.replace('evidence_status = "required"', 'evidence_status = "verified"', 1)
+            tail = tail.replace(
+                "evidence:evidence/STAND.DRIVER.evidence.json",
+                "evidence:evidence/STAND.DRIVER.json",
+                1,
+            )
+            toml_path.write_text(head + stand_block_old + tail, encoding="utf-8")
+            errs_design_suffix = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("must end with `.evidence.json`" in e for e in errs_design_suffix),
+                errs_design_suffix,
+            )
+
+        # (h) check_release_evidence_gate rejects non-string / empty req["id"]
+        bad_id_toml = {
+            "requirement": [
+                {
+                    "id": 123,
+                    "release": "1.2.0",
+                    "status": "verified",
+                    "evidence_status": "verified",
+                    "evidence": ["evidence:evidence/x.evidence.json"],
+                },
+                {
+                    "id": "   ",
+                    "release": "1.2.0",
+                    "status": "verified",
+                    "evidence_status": "verified",
+                    "evidence": ["evidence:evidence/y.evidence.json"],
+                },
+            ]
+        }
+        errs_bad_id = check_arch_docs.check_release_evidence_gate(bad_id_toml, "1.2.0")
+        self.assertEqual(
+            sum("missing non-empty string `id`" in e for e in errs_bad_id),
+            2,
+            errs_bad_id,
+        )
+
+        # (i) parse_versioned_manifests_count strips /* ... */ comments and rejects declared > 0 with 0 entries
+        xtask_block = """
+        const VERSIONED_MANIFESTS: [ManifestKind; 2] = [
+            ManifestKind::Cargo,
+            /* ManifestKind::CommentedOut, */
+            ManifestKind::Pkgbuild,
+        ];
+        """
+        self.assertEqual(check_arch_docs.parse_versioned_manifests_count(xtask_block), 2)
+        xtask_all_commented = """
+        const VERSIONED_MANIFESTS: [ManifestKind; 2] = [
+            /* ManifestKind::Cargo,
+               ManifestKind::Pkgbuild, */
+        ];
+        """
+        with self.assertRaises(ValueError):
+            check_arch_docs.parse_versioned_manifests_count(xtask_all_commented)
 
 
 if __name__ == "__main__":

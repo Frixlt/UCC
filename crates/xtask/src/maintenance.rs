@@ -1353,7 +1353,7 @@ pub struct DeploymentState {
 fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
     let mut found: Option<String> = None;
     for line in pkgbuild.lines() {
-        let code = crate::strip_toml_comment(line).trim();
+        let code = crate::strip_toml_comment(line).trim_end();
         if let Some(rest) = code.strip_prefix("epoch=") {
             let trimmed = rest.trim();
             let unquoted = if trimmed.starts_with('"') {
@@ -1373,15 +1373,15 @@ fn parse_pkgbuild_epoch(pkgbuild: &str) -> Result<String, String> {
             } else {
                 trimmed
             };
-            if unquoted.is_empty()
-                || !unquoted.chars().all(|c| c.is_ascii_digit())
-                || unquoted.parse::<u64>().is_err()
-            {
+            if unquoted.is_empty() || !unquoted.chars().all(|c| c.is_ascii_digit()) {
                 return Err(format!(
                     "Invalid epoch= in PKGBUILD (expected non-negative integer): {line}"
                 ));
             }
-            found = Some(unquoted.to_string());
+            let epoch: u64 = unquoted.parse().map_err(|_| {
+                format!("Invalid epoch= in PKGBUILD (expected non-negative integer): {line}")
+            })?;
+            found = Some(epoch.to_string());
         }
     }
     Ok(found.unwrap_or_else(|| "0".to_string()))
@@ -2481,11 +2481,36 @@ impl<'a> DesktopTransition<'a> {
             }
         }
 
+        let backup_files_root = self.directory.join("files");
         for (relative, existed) in &state.files {
             let target = self.resolve_safe_home_path(relative, "restore")?;
             if *existed {
                 let safe_rel = sanitize_root_relative_path(relative)?;
-                copy_regular_file_atomic(&self.directory.join("files").join(&safe_rel), &target)?;
+                let mut cur = backup_files_root.clone();
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to restore through symlink: {}",
+                            cur.display()
+                        ));
+                    }
+                }
+                for comp in safe_rel.components() {
+                    cur.push(comp);
+                    let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                        format!(
+                            "Failed inspecting backup restore path {}: {e}",
+                            cur.display()
+                        )
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to restore through symlink: {}",
+                            cur.display()
+                        ));
+                    }
+                }
+                copy_regular_file_atomic(&cur, &target)?;
             } else {
                 match fs::remove_file(&target) {
                     Ok(()) => {}
@@ -3463,6 +3488,17 @@ mod tests {
         );
         assert_eq!(parse_pkgbuild_epoch("epoch=\"3\" # quoted\n").unwrap(), "3");
         assert_eq!(parse_pkgbuild_epoch("epoch='0'\n").unwrap(), "0");
+        assert_eq!(parse_pkgbuild_epoch("epoch=00\n").unwrap(), "0");
+        assert_eq!(parse_pkgbuild_epoch("epoch=\"007\"\n").unwrap(), "7");
+        assert_eq!(
+            parse_pkgbuild_epoch("pkgname=ucc\nepoch=2\nbuild() {\n  epoch=0\n\tepoch=9\n}\n")
+                .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            parse_pkgbuild_epoch("pkgname=ucc\nbuild() {\n  epoch=5\n}\n").unwrap(),
+            "0"
+        );
         assert_eq!(parse_pkgbuild_epoch("pkgname=ucc\n").unwrap(), "0");
         assert!(parse_pkgbuild_epoch("epoch=-1\n").is_err());
         assert!(parse_pkgbuild_epoch("epoch=abc\n").is_err());

@@ -53,7 +53,9 @@ ucc_restore_settings() {
   local cleanup_backup=1
   if [ ! -e "$package_root/etc/ucc/settings" ] && [ ! -L "$package_root/etc/ucc/settings" ] &&
       [ -f "$package_root/var/lib/ucc/package-upgrade/settings" ] &&
-      [ -f "$package_root/var/lib/ucc/package-upgrade/pending" ]; then
+      [ ! -L "$package_root/var/lib/ucc/package-upgrade/settings" ] &&
+      [ -f "$package_root/var/lib/ucc/package-upgrade/pending" ] &&
+      [ ! -L "$package_root/var/lib/ucc/package-upgrade/pending" ]; then
     if install -d -m 0755 "$package_root/etc/ucc" &&
         install -m 0600 "$package_root/var/lib/ucc/package-upgrade/settings" "$package_root/etc/ucc/settings"; then
       if [ -f "$package_root/etc/ucc/settings.pacsave" ] && [ ! -L "$package_root/etc/ucc/settings.pacsave" ]; then

@@ -228,11 +228,29 @@ gpg_detach_sign() {
   gpg "${gpg_args[@]}" --output "${target_file}.sig" "$target_file"
 }
 
+atomic_write_cmd() {
+  local dest="$1"
+  shift
+  local dir tmp_file
+  dir="$(dirname "$dest")"
+  mkdir -p "$dir"
+  tmp_file="$(mktemp "${dir}/.tmp.XXXXXX")"
+  if ! "$@" > "$tmp_file"; then
+    rm -f "$tmp_file"
+    return 1
+  fi
+  chmod 0644 "$tmp_file"
+  if ! mv -f "$tmp_file" "$dest"; then
+    rm -f "$tmp_file"
+    return 1
+  fi
+}
+
 export_public_key() {
   mkdir -p "$ARCH_OUT_DIR"
-  gpg --armor --export "$GPG_FPR" > "${OUT_DIR}/ucc-rusted.gpg"
-  cp "${OUT_DIR}/ucc-rusted.gpg" "${ARCH_OUT_DIR}/ucc-rusted.gpg"
-  printf '%s\n' "$GPG_FPR" > "${ARCH_OUT_DIR}/KEY_FINGERPRINT.txt"
+  atomic_write_cmd "${OUT_DIR}/ucc-rusted.gpg" gpg --armor --export "$GPG_FPR"
+  atomic_write_cmd "${ARCH_OUT_DIR}/ucc-rusted.gpg" cat "${OUT_DIR}/ucc-rusted.gpg"
+  atomic_write_cmd "${ARCH_OUT_DIR}/KEY_FINGERPRINT.txt" printf '%s\n' "$GPG_FPR"
 }
 
 run_build_only() {
@@ -337,10 +355,10 @@ run_build_only() {
     exit 1
   fi
 
-  printf '%s\n' "$VERSION" > "${ARCH_OUT_DIR}/VERSION.txt"
+  atomic_write_cmd "${ARCH_OUT_DIR}/VERSION.txt" printf '%s\n' "$VERSION"
   (
     cd "$ARCH_OUT_DIR"
-    sha256sum ./*.pkg.tar.zst > SHA256SUMS
+    atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
   )
   chmod -R a+rX "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
@@ -514,7 +532,7 @@ run_index_db() {
     if [[ -s SHA256SUMS ]]; then
       sha256sum -c SHA256SUMS
     else
-      sha256sum ./*.pkg.tar.zst > SHA256SUMS
+      atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
     fi
   )
   chmod -R a+rX "$OUT_DIR"
@@ -595,8 +613,8 @@ EOF
 )"
   fi
 
-  touch "${OUT_DIR}/.nojekyll"
-  cat > "${OUT_DIR}/index.html" <<EOF
+  atomic_write_cmd "${OUT_DIR}/.nojekyll" true
+  atomic_write_cmd "${OUT_DIR}/index.html" cat <<EOF
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -779,7 +797,7 @@ run_finalize_signed() {
 
     local pkg
     for pkg in "${pkgs[@]}"; do
-      if [[ ! -s "${pkg}.sig" ]]; then
+      if [[ -L "${pkg}.sig" || ! -f "${pkg}.sig" || ! -s "${pkg}.sig" ]]; then
         echo "ERROR: missing package signature '${pkg}.sig'" >&2
         exit 1
       fi
@@ -799,7 +817,7 @@ run_finalize_signed() {
   )
 
   export_public_key
-  printf '%s\n' "$VERSION" > "${ARCH_OUT_DIR}/VERSION.txt"
+  atomic_write_cmd "${ARCH_OUT_DIR}/VERSION.txt" printf '%s\n' "$VERSION"
   render_site_html 1
   chmod -R a+rX "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"

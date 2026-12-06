@@ -1590,3 +1590,46 @@ fn release_compute_file_sha256_rejects_fifo_without_blocking() {
         "expected non-regular file rejection for FIFO tarball, got: {err}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn desktop_transition_restore_rejects_intermediate_symlink_in_backup_files() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("control-center.desktop"), b"secret-content").unwrap();
+
+    let rel = ".config/autostart/control-center.desktop";
+    fs::create_dir_all(state_dir.join("files/.config")).unwrap();
+    symlink(&outside, state_dir.join("files/.config/autostart")).unwrap();
+    fs::write(
+        state_dir.join("state.json"),
+        serde_json::to_string_pretty(&json!({
+            "phase": "quiesced",
+            "source": tmp.path().display().to_string(),
+            "oldUnits": [],
+            "files": { rel: true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let runner = RecordingRunner::default();
+    let transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
+    let err = transition
+        .restore()
+        .expect_err("restore must reject intermediate symlink directory under state/files");
+    assert!(
+        err.contains("symlink"),
+        "expected symlink rejection in restore, got: {err}"
+    );
+    assert!(
+        !home.join(rel).exists(),
+        "restore must not copy file through symlinked backup directory"
+    );
+}

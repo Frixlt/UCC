@@ -826,6 +826,23 @@ impl DurableTrustFloor {
     }
 
     fn read_bounded_optional(path: &Path) -> Result<Option<String>, RegistryError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(RegistryError::IoError {
+                    reason: format!(
+                        "refusing to follow symlink trust floor file {}",
+                        path.display()
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(RegistryError::IoError {
+                    reason: e.to_string(),
+                });
+            }
+        }
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
@@ -2604,6 +2621,12 @@ fn validate_key_transition(
 }
 
 fn validate_record_fields(record: &SignedEvidenceRecord) -> Result<(), RegistryError> {
+    if record.registry_epoch == 0 {
+        return Err(RegistryError::InvalidField {
+            field: "registry_epoch".to_owned(),
+            reason: "registry_epoch must be >= 1".to_owned(),
+        });
+    }
     validate_identifier_field("record_id", &record.record_id)?;
     validate_capability_prefix("capability_id", &record.capability_id)?;
     validate_identifier_field("signer_key_id", &record.signer_key_id)?;
@@ -2763,35 +2786,89 @@ pub const fn unix_nofollow_nonblock_flags() -> i32 {
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
+        target_os = "dragonfly",
         target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
+        target_os = "netbsd"
     ))]
     {
         0x0100 | 0x0004
     }
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
     {
         0o100000 | 0o4000
     }
     #[cfg(all(
-        target_os = "linux",
-        not(any(target_arch = "aarch64", target_arch = "arm"))
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x20000 | 0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6"
+        )
+    ))]
+    {
+        0x20000 | 0x0080
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
     ))]
     {
         0o400000 | 0o4000
     }
     #[cfg(not(any(
-        target_os = "linux",
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
+        target_os = "dragonfly",
         target_os = "openbsd",
         target_os = "netbsd",
-        target_os = "dragonfly"
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "mips32r6",
+                target_arch = "mips64r6",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )
     )))]
     {
-        0
+        compile_error!("unsupported Unix target for O_NOFOLLOW | O_NONBLOCK flags");
     }
 }
 
@@ -5439,6 +5516,121 @@ mod tests {
         assert_eq!(final_floor.last_registry_epoch, threads as u64);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn durable_trust_floor_rejects_symlinks_and_directory_paths() {
+        use std::os::unix::fs::symlink;
+
+        let floor = DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, 2).unwrap();
+
+        // (a) Symlink at floor_path rejected by both load and save_atomic.
+        let dir_sym_floor = TempDirGuard::new("ucc_e6_floor_symlink_path");
+        let target_file = dir_sym_floor.path().join("real_floor.json");
+        let existing_floor = DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, 1).unwrap();
+        existing_floor.save_atomic(&target_file).unwrap();
+        let sym_floor_path = dir_sym_floor.path().join("trust_floor.json");
+        symlink(&target_file, &sym_floor_path).unwrap();
+
+        assert!(matches!(
+            DurableTrustFloor::load(&sym_floor_path),
+            Err(RegistryError::IoError { ref reason })
+                if reason.contains("refusing to follow symlink trust floor file")
+        ));
+        assert!(matches!(
+            floor.save_atomic(&sym_floor_path),
+            Err(RegistryError::IoError { ref reason })
+                if reason.contains("refusing to follow symlink trust floor file")
+        ));
+        assert_eq!(
+            DurableTrustFloor::load(&target_file).unwrap(),
+            existing_floor,
+            "symlink target must remain unmodified"
+        );
+
+        // (b) Symlink at .<file_name>.lock rejected by save_atomic.
+        let dir_sym_lock = TempDirGuard::new("ucc_e6_floor_symlink_lock");
+        let lock_target = dir_sym_lock.path().join("real_lock");
+        fs::write(&lock_target, b"lock-target").unwrap();
+        let lock_symlink = dir_sym_lock.path().join(".trust_floor.json.lock");
+        symlink(&lock_target, &lock_symlink).unwrap();
+        let floor_under_sym_lock = dir_sym_lock.path().join("trust_floor.json");
+
+        assert!(matches!(
+            floor.save_atomic(&floor_under_sym_lock),
+            Err(RegistryError::IoError { ref reason })
+                if reason.contains("refusing to follow symlink lock file")
+        ));
+        assert!(
+            !floor_under_sym_lock.exists(),
+            "floor file must not be created when lock path is a symlink"
+        );
+
+        // (c) Directory at floor_path rejected by both load and save_atomic.
+        let dir_as_floor = TempDirGuard::new("ucc_e6_floor_dir_path");
+        let floor_dir = dir_as_floor.path().join("trust_floor.json");
+        fs::create_dir(&floor_dir).unwrap();
+
+        assert!(matches!(
+            DurableTrustFloor::load(&floor_dir),
+            Err(RegistryError::IoError { ref reason })
+                if reason.contains("is not a regular file")
+        ));
+        assert!(matches!(
+            floor.save_atomic(&floor_dir),
+            Err(RegistryError::IoError { ref reason })
+                if reason.contains("is not a regular file")
+        ));
+    }
+
+    #[test]
+    fn durable_trust_floor_save_atomic_waits_for_external_os_file_lock() {
+        let dir = TempDirGuard::new("ucc_e6_floor_external_lock");
+        let floor_path = dir.path().join("trust_floor.json");
+        let lock_path = dir.path().join(".trust_floor.json.lock");
+
+        let external_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        external_lock.lock().unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let floor = DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, 3).unwrap();
+
+        let bar_worker = std::sync::Arc::clone(&barrier);
+        let rel_worker = std::sync::Arc::clone(&released);
+        let path_worker = floor_path.clone();
+        let floor_worker = floor.clone();
+        let handle = std::thread::spawn(move || {
+            bar_worker.wait();
+            floor_worker.save_atomic(&path_worker)?;
+            assert!(
+                rel_worker.load(Ordering::SeqCst),
+                "save_atomic must not complete before external OS lock is released"
+            );
+            Ok::<(), RegistryError>(())
+        });
+
+        barrier.wait();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            !floor_path.exists(),
+            "floor file must not appear while external OS lock is still held"
+        );
+        released.store(true, Ordering::SeqCst);
+        drop(external_lock);
+
+        handle
+            .join()
+            .unwrap()
+            .expect("save_atomic must succeed once external OS lock is released");
+        assert_eq!(DurableTrustFloor::load(&floor_path).unwrap(), floor);
+    }
+
     #[test]
     fn rotate_at_exact_expiry_epoch_then_export_rotation_handoff_fails_with_key_expired() {
         let k_old =
@@ -6176,5 +6368,212 @@ mod tests {
                 .expect("load must read floor saved at non-UTF-8 file name");
             assert_eq!(loaded, floor);
         }
+    }
+
+    #[test]
+    fn sign_record_and_verify_record_reject_zero_registry_epoch() {
+        let signer =
+            MaintainerSigner::from_seed_refs("epoch0-signer", &[0xe1u8; 32], &[0xf1u8; 32])
+                .unwrap();
+        let expected_err = RegistryError::InvalidField {
+            field: "registry_epoch".to_owned(),
+            reason: "registry_epoch must be >= 1".to_owned(),
+        };
+
+        assert_eq!(
+            signer
+                .sign_record(
+                    "rec-epoch-0",
+                    "core.fan.set_duty",
+                    EvidenceLevel::E6,
+                    sample_hw(),
+                    sample_sha256(),
+                    sample_commit(),
+                    0,
+                    "zero epoch must fail",
+                )
+                .err(),
+            Some(expected_err.clone())
+        );
+
+        let mut reg = TrustedE6Registry::new();
+        reg.register_public_key(
+            signer.key_id(),
+            "release-maintainer",
+            signer.ed25519_public_key_hex(),
+            signer.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        let mut tampered = signer
+            .sign_record(
+                "rec-epoch-1",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                1,
+                "valid epoch 1",
+            )
+            .unwrap();
+        tampered.registry_epoch = 0;
+        assert_eq!(reg.verify_record(&tampered).err(), Some(expected_err));
+    }
+
+    #[test]
+    fn with_durable_floor_and_anchors_rejects_invalid_anchor_sets() {
+        let k1 = MaintainerSigner::from_seed_refs("anc-k1", &[0xe2u8; 32], &[0xf2u8; 32]).unwrap();
+        let k_dup_ed =
+            MaintainerSigner::from_seed_refs("anc-dup-ed", &[0xe2u8; 32], &[0xf3u8; 32]).unwrap();
+        let k_dup_ml =
+            MaintainerSigner::from_seed_refs("anc-dup-ml", &[0xe3u8; 32], &[0xf2u8; 32]).unwrap();
+
+        let make_rec = |signer: &MaintainerSigner, created_at_epoch: u64| SigningKeyRecord {
+            key_id: signer.key_id().to_string(),
+            ed25519_public_key_hex: signer.ed25519_public_key_hex(),
+            ml_dsa_87_public_key_hex: signer.ml_dsa_87_public_key_hex(),
+            key_fingerprint_sha256: signer.key_fingerprint_sha256(),
+            owner_role: "release-maintainer".to_string(),
+            status: KeyStatus::Active,
+            created_at_epoch,
+            expires_at_epoch: None,
+            allowed_capability_prefixes: vec![],
+            revocation_reason: None,
+        };
+
+        let base_floor = DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, 2).unwrap();
+
+        // 1. MapKeyMismatch
+        let mut mismatch_anchors = BTreeMap::new();
+        mismatch_anchors.insert("wrong-map-key".to_string(), make_rec(&k1, 1));
+        assert_eq!(
+            TrustedE6Registry::with_durable_floor_and_anchors(base_floor.clone(), mismatch_anchors)
+                .err(),
+            Some(RegistryError::MapKeyMismatch {
+                map_key: "wrong-map-key".to_string(),
+                inner_id: k1.key_id().to_string(),
+            })
+        );
+
+        // 2. Reuse of retired_legacy_v2_key_ids
+        let mut floor_retired_id = base_floor.clone();
+        floor_retired_id
+            .retired_legacy_v2_key_ids
+            .insert(k1.key_id().to_string());
+        let mut single_anchor = BTreeMap::new();
+        single_anchor.insert(k1.key_id().to_string(), make_rec(&k1, 1));
+        assert_eq!(
+            TrustedE6Registry::with_durable_floor_and_anchors(
+                floor_retired_id,
+                single_anchor.clone()
+            )
+            .err(),
+            Some(RegistryError::DuplicateKeyId {
+                key_id: k1.key_id().to_string(),
+            })
+        );
+
+        // 3. Reuse of retired_legacy_v2_ed25519_keys
+        let mut floor_retired_ed = base_floor.clone();
+        floor_retired_ed
+            .retired_legacy_v2_ed25519_keys
+            .insert(k1.ed25519_public_key_hex());
+        assert_eq!(
+            TrustedE6Registry::with_durable_floor_and_anchors(floor_retired_ed, single_anchor)
+                .err(),
+            Some(RegistryError::DuplicatePublicKey {
+                public_key_hex: k1.ed25519_public_key_hex(),
+            })
+        );
+
+        // 4. Duplicate Ed25519 key across anchors
+        let mut dup_ed_anchors = BTreeMap::new();
+        dup_ed_anchors.insert(k1.key_id().to_string(), make_rec(&k1, 1));
+        dup_ed_anchors.insert(k_dup_ed.key_id().to_string(), make_rec(&k_dup_ed, 1));
+        assert_eq!(
+            TrustedE6Registry::with_durable_floor_and_anchors(base_floor.clone(), dup_ed_anchors)
+                .err(),
+            Some(RegistryError::DuplicatePublicKey {
+                public_key_hex: k1.ed25519_public_key_hex(),
+            })
+        );
+
+        // 5. Duplicate ML-DSA-87 key across anchors
+        let mut dup_ml_anchors = BTreeMap::new();
+        dup_ml_anchors.insert(k1.key_id().to_string(), make_rec(&k1, 1));
+        dup_ml_anchors.insert(k_dup_ml.key_id().to_string(), make_rec(&k_dup_ml, 1));
+        assert_eq!(
+            TrustedE6Registry::with_durable_floor_and_anchors(base_floor.clone(), dup_ml_anchors)
+                .err(),
+            Some(RegistryError::DuplicatePublicKey {
+                public_key_hex: k1.ml_dsa_87_public_key_hex(),
+            })
+        );
+
+        // 6. created_at_epoch > floor.last_registry_epoch
+        let mut future_anchor = BTreeMap::new();
+        future_anchor.insert(k1.key_id().to_string(), make_rec(&k1, 3));
+        assert!(matches!(
+            TrustedE6Registry::with_durable_floor_and_anchors(base_floor, future_anchor),
+            Err(RegistryError::IllegalKeyTransition { ref key_id, ref reason })
+                if key_id == k1.key_id() && reason.contains("exceeds bundle epoch")
+        ));
+    }
+
+    #[test]
+    fn fingerprint_mismatch_rejected_by_verifying_keys_and_bundle_exports() {
+        let k1 = MaintainerSigner::from_seed_refs("fp-key", &[0xe4u8; 32], &[0xf4u8; 32]).unwrap();
+        let k1_mismatched =
+            MaintainerSigner::from_seed_refs("fp-key", &[0xe5u8; 32], &[0xf5u8; 32]).unwrap();
+        let k2 = MaintainerSigner::from_seed_refs("fp-next", &[0xe6u8; 32], &[0xf6u8; 32]).unwrap();
+
+        let mut reg = TrustedE6Registry::new();
+        reg.register_public_key(
+            k1.key_id(),
+            "release-maintainer",
+            k1.ed25519_public_key_hex(),
+            k1.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+
+        // 1. SigningKeyRecord::verifying_keys
+        let mut tampered_rec = reg.keys().get(k1.key_id()).unwrap().clone();
+        tampered_rec.key_fingerprint_sha256 = "0".repeat(64);
+        assert_eq!(
+            tampered_rec.verifying_keys().err(),
+            Some(RegistryError::FingerprintMismatch {
+                key_id: k1.key_id().to_string(),
+            })
+        );
+
+        // 2. export_signed_bundle
+        assert_eq!(
+            reg.export_signed_bundle(&k1_mismatched),
+            Err(RegistryError::FingerprintMismatch {
+                key_id: k1.key_id().to_string(),
+            })
+        );
+
+        // 3. export_rotation_handoff_bundle
+        reg.rotate_key(
+            k1.key_id(),
+            k2.key_id(),
+            "release-maintainer",
+            k2.ed25519_public_key_hex(),
+            k2.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            reg.export_rotation_handoff_bundle(&k1_mismatched),
+            Err(RegistryError::FingerprintMismatch {
+                key_id: k1.key_id().to_string(),
+            })
+        );
     }
 }

@@ -240,7 +240,7 @@ LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
 LEAK_GUARD_CLEANROOM_PREFIX = "tools/cleanroom-stubs/"
 LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
 _ASCII_LOWER_TABLE = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
-_IASL_COMMENT_RE = re.compile(rb"//[^\r\n]*|/\*.*?\*/", re.DOTALL)
+_IASL_COMMENT_RE = re.compile(rb'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*.*?\*/', re.DOTALL)
 _DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
 _OPERATION_REGION_EC_LOWER_RE = re.compile(
     rb"\boperationregion\s*\([^,)]*,\s*(?:embeddedcontrol|0x0*3|0*3)\b"
@@ -324,9 +324,9 @@ def parse_versioned_manifests_count(xtask_text: str) -> int:
     if not match:
         raise ValueError(f"Could not locate `const VERSIONED_MANIFESTS` in {XTASK_MAIN_REL}.")
     declared = int(match.group(1))
-    body_no_comments = re.sub(r"//[^\r\n]*", "", match.group(2))
+    body_no_comments = re.sub(r"//[^\r\n]*|/\*.*?\*/", "", match.group(2), flags=re.DOTALL)
     entries = re.findall(r"ManifestKind::[A-Za-z0-9_]+", body_no_comments)
-    if entries and len(entries) != declared:
+    if declared > 0 and len(entries) != declared:
         raise ValueError(
             f"VERSIONED_MANIFESTS declared length ({declared}) != entries ({len(entries)}) in {XTASK_MAIN_REL}."
         )
@@ -1067,7 +1067,12 @@ def check_release_evidence_gate(
                 f"BLOCKED [{target_release}]: invalid requirement entry (expected table)."
             )
             continue
-        req_id = req.get("id", "<unknown>")
+        req_id = req.get("id")
+        if not isinstance(req_id, str) or not req_id.strip():
+            errors.append(
+                f"BLOCKED [{target_release}]: requirement entry missing non-empty string `id`."
+            )
+            continue
         rel = req.get("release")
         if not isinstance(rel, str) or rel not in RELEASE_ORDER:
             errors.append(
@@ -1208,26 +1213,46 @@ def _png_expected_decompressed_size(
     return total
 
 
-def _normalize_asl_bytes(data: bytes, has_nul: bool | None = None) -> bytes:
-    """Strip NUL bytes (UTF-16LE/BE), ASCII-lowercase, and strip IASL /* ... */ and // comments."""
+def _normalize_asl_bytes(data: bytes, has_nul: bool | None = None) -> tuple[bytes, bytes]:
+    """Strip NUL bytes (UTF-16LE/BE), ASCII-lowercase, and return (raw_lower, comment_stripped_lower)."""
     if has_nul is None:
         has_nul = b"\x00" in data
-    asl_lower = data.translate(_ASCII_LOWER_TABLE, b"\x00") if has_nul else data.lower()
-    if (b"definitionblock" in asl_lower or b"operationregion" in asl_lower) and (
-        b"/*" in asl_lower or b"//" in asl_lower
+    asl_raw = data.translate(_ASCII_LOWER_TABLE, b"\x00") if has_nul else data.lower()
+    if (b"definitionblock" in asl_raw or b"operationregion" in asl_raw) and (
+        b"/*" in asl_raw or b"//" in asl_raw
     ):
-        asl_lower = _IASL_COMMENT_RE.sub(b" ", asl_lower)
-    return asl_lower
+        asl_stripped = _IASL_COMMENT_RE.sub(
+            lambda m: m.group(0) if m.group(0).startswith(b'"') else b" ",
+            asl_raw,
+        )
+        return asl_raw, asl_stripped
+    return asl_raw, asl_raw
+
+
+def _has_asl_definition_block(asl_raw: bytes, asl_stripped: bytes) -> bool:
+    if b"definitionblock" not in asl_raw:
+        return False
+    if _DEFINITION_BLOCK_LOWER_RE.search(asl_raw):
+        return True
+    return asl_stripped is not asl_raw and _DEFINITION_BLOCK_LOWER_RE.search(asl_stripped) is not None
+
+
+def _has_asl_operation_region_ec(asl_raw: bytes, asl_stripped: bytes) -> bool:
+    if b"operationregion" not in asl_raw:
+        return False
+    if _OPERATION_REGION_EC_LOWER_RE.search(asl_raw):
+        return True
+    return asl_stripped is not asl_raw and _OPERATION_REGION_EC_LOWER_RE.search(asl_stripped) is not None
 
 
 def _has_acpi_or_asl_signature(data: bytes) -> bool:
     """Return True if payload contains an ACPI binary table header or ASL DefinitionBlock/EC OperationRegion."""
     if _find_acpi_binary_signature(data) is not None:
         return True
-    asl_lower = _normalize_asl_bytes(data)
-    if b"definitionblock" in asl_lower and _DEFINITION_BLOCK_LOWER_RE.search(asl_lower):
+    asl_raw, asl_stripped = _normalize_asl_bytes(data)
+    if _has_asl_definition_block(asl_raw, asl_stripped):
         return True
-    if b"operationregion" in asl_lower and _OPERATION_REGION_EC_LOWER_RE.search(asl_lower):
+    if _has_asl_operation_region_ec(asl_raw, asl_stripped):
         return True
     return False
 
@@ -1275,13 +1300,15 @@ def _decompress_png_metadata_chunk(
     return True, decompressed
 
 
-def _scan_png_compressed_metadata_for_leaks(data: bytes) -> str | None:
+def _scan_png_compressed_metadata_for_leaks(
+    data: bytes, *, metadata_budget: list[int] | None = None
+) -> str | None:
     """Scan PNG zTXt/iCCP/compressed iTXt chunks for ACPI/ASL leaks or oversized uncompressed metadata."""
     if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
         return None
     offset = 8
     total = len(data)
-    metadata_bytes = 0
+    metadata_bytes = metadata_budget[0] if metadata_budget is not None else 0
     while offset + 12 <= total:
         length = struct.unpack_from(">I", data, offset)[0]
         chunk_type = data[offset + 4 : offset + 8]
@@ -1305,11 +1332,17 @@ def _scan_png_compressed_metadata_for_leaks(data: bytes) -> str | None:
                     return f"ACPI/ASL signature detected in compressed PNG `{chunk_type.decode('ascii')}` metadata"
             else:
                 metadata_bytes += length
+                if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+                    return f"PNG `{chunk_type.decode('ascii')}` metadata exceeds {LEAK_GUARD_MAX_BINARY_BYTES} bytes"
         elif chunk_type in PNG_METADATA_CHUNK_TYPES:
             metadata_bytes += length
+            if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+                return f"PNG `{chunk_type.decode('ascii')}` metadata exceeds {LEAK_GUARD_MAX_BINARY_BYTES} bytes"
         offset = chunk_end
         if chunk_type == b"IEND":
             break
+    if metadata_budget is not None:
+        metadata_budget[0] = metadata_bytes
     return None
 
 
@@ -1509,6 +1542,8 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
     sof_width = 0
     sof_height = 0
     saw_sos = False
+    saw_dnl = False
+    sos_count = 0
     metadata_bytes = 0
     table_bytes = 0
     bitstream_bytes = 0
@@ -1545,6 +1580,13 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
         elif marker in (0xDC, 0xDD):  # DNL, DRI
             if seg_len != 4:
                 return False
+            if marker == 0xDC:
+                if saw_dnl:
+                    return False
+                saw_dnl = True
+            table_bytes += seg_len
+            if metadata_bytes + table_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
+                return False
         elif marker in JPEG_SOF_MARKERS:
             if saw_sof or seg_len < 11:
                 return False
@@ -1561,6 +1603,12 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
                 return False
             ns = data[offset + 2]
             if not (1 <= ns <= min(sof_nf, 4)) or seg_len != 6 + 2 * ns:
+                return False
+            sos_count += 1
+            if sos_count > 64:
+                return False
+            table_bytes += seg_len
+            if metadata_bytes + table_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
                 return False
         offset += seg_len
         if marker == 0xDA:  # SOS: scan entropy-coded data to next non-RST marker
@@ -1690,6 +1738,9 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
     saw_bitstream = False
     saw_single_frame = False
     saw_anmf = False
+    anmf_count = 0
+    total_anmf_bitstream = 0
+    total_anmf_pixels = 0
     metadata_bytes = 0
     alph_bytes = 0
     seen_unique_chunks: set[bytes] = set()
@@ -1754,7 +1805,14 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
             saw_single_frame = True
             saw_bitstream = True
         elif fourcc == b"ANMF":
-            if saw_single_frame:
+            if (
+                saw_single_frame
+                or b"VP8X" not in seen_unique_chunks
+                or b"ANIM" not in seen_unique_chunks
+            ):
+                return False
+            anmf_count += 1
+            if anmf_count > 256:
                 return False
             # ANMF payload is a 16-byte frame header followed by RIFF sub-chunks (ALPH, VP8 , VP8L).
             if chunk_size < 24:
@@ -1787,6 +1845,10 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
                     sub_h = struct.unpack_from("<H", data, sub_payload + 8)[0] & 0x3FFF
                     if sub_w == 0 or sub_h == 0 or sub_size > max(4096, sub_w * sub_h * 4):
                         return False
+                    total_anmf_bitstream += sub_size
+                    total_anmf_pixels += sub_w * sub_h
+                    if total_anmf_bitstream > max(4096, total_anmf_pixels * 4):
+                        return False
                     saw_frame_bitstream = True
                 elif sub_fourcc == b"VP8L":
                     if saw_frame_bitstream:
@@ -1797,6 +1859,10 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
                     sub_w = (sub_bits & 0x3FFF) + 1
                     sub_h = ((sub_bits >> 14) & 0x3FFF) + 1
                     if sub_size > max(4096, sub_w * sub_h * 4):
+                        return False
+                    total_anmf_bitstream += sub_size
+                    total_anmf_pixels += sub_w * sub_h
+                    if total_anmf_bitstream > max(4096, total_anmf_pixels * 4):
                         return False
                     saw_frame_bitstream = True
                 elif sub_fourcc == b"ALPH":
@@ -2264,23 +2330,29 @@ def check_firmware_leak_guard(
                 errors.append(
                     f"Leak-Guard (B5): ACPI `{acpi_sig}` binary table header detected: `{rel_posix}`."
                 )
-            if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) < LEAK_GUARD_MAX_BINARY_BYTES:
-                png_meta_err = _scan_png_compressed_metadata_for_leaks(data)
-                if png_meta_err is not None:
-                    errors.append(f"Leak-Guard (B5): {png_meta_err}: `{rel_posix}`.")
+            if len(data) < LEAK_GUARD_MAX_BINARY_BYTES:
+                png_sig = b"\x89PNG\r\n\x1a\n"
+                png_pos = data.find(png_sig)
+                if png_pos != -1:
+                    png_meta_budget = [0]
+                    while png_pos != -1:
+                        png_meta_err = _scan_png_compressed_metadata_for_leaks(
+                            data if png_pos == 0 else data[png_pos:],
+                            metadata_budget=png_meta_budget,
+                        )
+                        if png_meta_err is not None:
+                            errors.append(f"Leak-Guard (B5): {png_meta_err}: `{rel_posix}`.")
+                            break
+                        png_pos = data.find(png_sig, png_pos + len(png_sig))
 
-        # Strip NUL bytes, ASCII-lowercase, and strip IASL /* ... */ and // comments.
-        asl_lower = _normalize_asl_bytes(data, has_nul=has_nul)
-        if b"definitionblock" in asl_lower and _DEFINITION_BLOCK_LOWER_RE.search(asl_lower):
+        # Strip NUL bytes, ASCII-lowercase, and strip IASL /* ... */ and // comments (string-aware).
+        asl_raw, asl_stripped = _normalize_asl_bytes(data, has_nul=has_nul)
+        if _has_asl_definition_block(asl_raw, asl_stripped):
             errors.append(
                 f"Leak-Guard (B5): ASL `DefinitionBlock` signature detected: `{rel_posix}`."
             )
 
-        if (
-            not is_cleanroom
-            and b"operationregion" in asl_lower
-            and _OPERATION_REGION_EC_LOWER_RE.search(asl_lower)
-        ):
+        if not is_cleanroom and _has_asl_operation_region_ec(asl_raw, asl_stripped):
             errors.append(
                 f"Leak-Guard (B5): ASL EmbeddedControl OperationRegion forbidden outside `{LEAK_GUARD_CLEANROOM_PREFIX}`: `{rel_posix}`."
             )
@@ -2376,7 +2448,7 @@ def check_repo_consistency(
 
     if toml_data is not None:
         errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
-        if mode == "design" and (repo_root / TRUST_ANCHORS_REL).exists():
+        if mode == "design" and ((repo_root / TRUST_ANCHORS_REL).exists() or (repo_root / TRUST_ANCHORS_REL).is_symlink()):
             resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
             if resolved_ta is None:
                 errors.append(f"Design evidence check: trust anchors `{TRUST_ANCHORS_REL}` does not resolve inside repo root.")

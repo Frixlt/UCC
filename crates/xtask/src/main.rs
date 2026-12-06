@@ -431,15 +431,7 @@ fn stage_dist_assets(
     let sleep_alias = dest.join("lib/systemd/system/uccd-pre-sleep.service");
     #[cfg(unix)]
     {
-        if let Some(parent) = sleep_alias.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp_alias = xtask::unique_temp_path(&sleep_alias);
-        std::os::unix::fs::symlink("uccd-sleep.service", &tmp_alias)?;
-        if let Err(err) = fs::rename(&tmp_alias, &sleep_alias) {
-            let _ = fs::remove_file(&tmp_alias);
-            return Err(err.into());
-        }
+        xtask::atomic_symlink("uccd-sleep.service", &sleep_alias)?;
     }
     #[cfg(not(unix))]
     {
@@ -1446,7 +1438,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             Err("Missing version parameter in package.nix".to_string())
         }
         ManifestKind::DebianChangelog => {
-            let first = content.lines().next().unwrap_or("");
+            let first = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
             if let Some(open) = first.find('(') {
                 if let Some(close) = first[open + 1..].find(')') {
                     let raw = first[open + 1..open + 1 + close].trim();
@@ -1751,9 +1743,9 @@ fn rewrite_manifest_version(
             if format_tilde_version(&current) == format_tilde_version(new_version) {
                 return Ok(content.to_string());
             }
-            let raw_top = content
-                .lines()
-                .next()
+            let first_non_empty_idx = lines.iter().position(|l| !l.trim().is_empty()).unwrap_or(0);
+            let raw_top = lines
+                .get(first_non_empty_idx)
                 .and_then(|l| l.split_once('(').map(|x| x.1))
                 .and_then(|r| r.split_once(')').map(|x| x.0))
                 .unwrap_or("")
@@ -1776,8 +1768,10 @@ fn rewrite_manifest_version(
                 format!(" -- frixit <05mba0622@gmail.com>  {rfc_date}"),
                 String::new(),
             ];
-            let mut combined = entry;
-            combined.extend(lines);
+            let mut combined = Vec::with_capacity(lines.len() + entry.len());
+            combined.extend_from_slice(&lines[..first_non_empty_idx]);
+            combined.extend(entry);
+            combined.extend_from_slice(&lines[first_non_empty_idx..]);
             lines = combined;
         }
         ManifestKind::DkmsConf => {
@@ -1913,7 +1907,7 @@ pub fn check_versions_in_root(
     let mismatches: Vec<String> = versions
         .iter()
         .filter(|(file, v)| {
-            if *file == "ucc.spec" || *file == "debian/changelog" {
+            if *file == "debian/changelog" {
                 v != expected && format_tilde_version(v) != expected_tilde
             } else {
                 v != expected
@@ -2404,6 +2398,50 @@ mod tests {
         // Idempotent re-bump does not prepend a duplicate changelog entry.
         let second = bump_versions_in_root(root, "1.2.0-rc-1", false).unwrap();
         assert!(second.is_empty());
+
+        // ucc.spec %global dist_version must match exact SemVer (not lossy tilde equivalence).
+        fs::write(
+            root.join("ucc.spec"),
+            "%global dist_version 1.2.0-rc.1\nName:           ucc\nVersion:        1.2.0~rc.1\nRelease:        1%{?dist}\n",
+        )
+        .unwrap();
+        let mismatch_err = check_versions_in_root(root)
+            .expect_err("ucc.spec dist_version drift must be rejected")
+            .to_string();
+        assert!(
+            mismatch_err.contains("ucc.spec=1.2.0-rc.1"),
+            "expected ucc.spec mismatch error, got: {mismatch_err}"
+        );
+    }
+
+    #[test]
+    fn debian_changelog_handles_leading_blank_lines_on_parse_and_rewrite() {
+        let changelog = concat!(
+            "\n\n",
+            "ucc (1:1.1.0) unstable; urgency=medium\n",
+            "\n",
+            "  * Initial.\n",
+            "\n",
+            " -- frixit <05mba0622@gmail.com>  Thu, 22 Oct 2026 22:00:00 +0300\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::DebianChangelog, changelog).unwrap(),
+            "1.1.0"
+        );
+        let rewritten =
+            rewrite_manifest_version(ManifestKind::DebianChangelog, changelog, "1.2.0").unwrap();
+        assert!(
+            rewritten.starts_with("\n\nucc (1:1.2.0) unstable; urgency=medium\n"),
+            "leading blank lines and epoch must be preserved: {rewritten:?}"
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::DebianChangelog, &rewritten).unwrap(),
+            "1.2.0"
+        );
+        assert_eq!(
+            rewrite_manifest_version(ManifestKind::DebianChangelog, &rewritten, "1.2.0").unwrap(),
+            rewritten
+        );
     }
 
     #[test]

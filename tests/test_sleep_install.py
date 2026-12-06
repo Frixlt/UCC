@@ -147,7 +147,7 @@ class SleepInstallTest(unittest.TestCase):
 
 class PackageSettingsUpgradeTest(unittest.TestCase):
     def setUp(self):
-        _require_tools(self, 'bash', reason='bash required')
+        _require_tools(self, 'bash', 'install', reason='bash and install required')
 
     def test_upgrade_from_private_package_retains_live_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -340,7 +340,8 @@ class PkgbuildParallelismTest(unittest.TestCase):
         self.assertEqual(results, [('2', '3'), ('2', '2')])
 
     def test_invalid_or_empty_settings_fall_back_to_nproc(self):
-        expected = str(len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1))
+        clean_env = {k: v for k, v in os.environ.items() if k not in {'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT'}}
+        expected = subprocess.check_output(['nproc'], env=clean_env, text=True).strip()
         cases = [
             {},
             {'MAKEFLAGS': '-j'},

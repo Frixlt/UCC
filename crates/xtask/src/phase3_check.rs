@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::arch_check::{
-    self, check_dir_not_symlink, collect_all_rs_files, decode_toml_statements,
-    expand_workspace_member_pattern, parse_toml_string_field, preprocess_rust_source,
-    split_once_outside_quotes, split_toml_key_segments,
+    self, check_dir_not_symlink, check_path_no_symlinks, collect_all_rs_files,
+    decode_toml_statements, expand_workspace_member_pattern, parse_toml_string_field,
+    preprocess_rust_source, split_once_outside_quotes, split_toml_key_segments,
 };
 
 const MAX_DAEMON_CORE_NON_TEST_LOC: usize = 800;
@@ -53,6 +53,14 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 fn collect_tools_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    collect_tools_rs_files_inner(dir, dir, out)
+}
+
+fn collect_tools_rs_files_inner(
+    tools_root: &Path,
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     if !check_dir_not_symlink(dir)? {
         return Err(format!("not a directory: {}", dir.display()));
     }
@@ -70,13 +78,14 @@ fn collect_tools_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Stri
             return Err(format!("symlink is forbidden: {}", path.display()));
         }
         if meta.is_dir() {
-            if matches!(
-                path.file_name().and_then(|n| n.to_str()),
-                Some("target" | ".git")
-            ) {
+            let name = path.file_name().and_then(|n| n.to_str());
+            if name == Some(".git")
+                || (name == Some("target")
+                    && (dir == tools_root || dir.join("Cargo.toml").is_file()))
+            {
                 continue;
             }
-            collect_tools_rs_files(&path, out)?;
+            collect_tools_rs_files_inner(tools_root, &path, out)?;
         } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
@@ -106,10 +115,11 @@ fn collect_tools_manifest_dirs(
             return Err(format!("symlink is forbidden: {}", path.display()));
         }
         if meta.is_dir() {
-            if matches!(
-                path.file_name().and_then(|n| n.to_str()),
-                Some("target" | ".git")
-            ) {
+            let name = path.file_name().and_then(|n| n.to_str());
+            if name == Some(".git")
+                || (name == Some("target")
+                    && (dir == tools_root || dir.join("Cargo.toml").is_file()))
+            {
                 continue;
             }
             collect_tools_manifest_dirs(tools_root, &path, out)?;
@@ -725,19 +735,19 @@ fn check_daemon_core_loc(repo_root: &Path) -> Phase3GateReport {
     let core_src = repo_root.join("crates/ucc-daemon-core/src");
     let mut files = Vec::new();
     let mut violations = Vec::new();
-    match check_dir_not_symlink(&core_src) {
-        Ok(false) => {
-            violations.push("crates/ucc-daemon-core/src: directory missing".to_string());
-        }
-        Err(err) => {
-            violations.push(format!("crates/ucc-daemon-core/src: {err}"));
-        }
-        Ok(true) => {
+    match check_path_no_symlinks(repo_root, "crates/ucc-daemon-core/src") {
+        Ok(Some(meta)) if meta.is_dir() => {
             if let Err(err) = collect_rs_files(&core_src, &mut files) {
                 violations.push(format!("crates/ucc-daemon-core/src: {err}"));
             } else if files.is_empty() {
                 violations.push("crates/ucc-daemon-core/src: no .rs files found".to_string());
             }
+        }
+        Ok(_) => {
+            violations.push("crates/ucc-daemon-core/src: directory missing".to_string());
+        }
+        Err(err) => {
+            violations.push(format!("crates/ucc-daemon-core/src: {err}"));
         }
     }
 
@@ -773,17 +783,17 @@ fn check_uccd_facade_complexity(repo_root: &Path) -> Phase3GateReport {
     let mut violations = Vec::new();
     let mut checked = 0usize;
 
-    match check_dir_not_symlink(&uccd_src) {
-        Ok(false) => {
+    match check_path_no_symlinks(repo_root, "crates/uccd/src") {
+        Ok(Some(meta)) if meta.is_dir() => {
+            if let Err(err) = collect_rs_files(&uccd_src, &mut files) {
+                violations.push(format!("crates/uccd/src: {err}"));
+            }
+        }
+        Ok(_) => {
             violations.push("crates/uccd/src: directory missing".to_string());
         }
         Err(err) => {
             violations.push(format!("crates/uccd/src: {err}"));
-        }
-        Ok(true) => {
-            if let Err(err) = collect_rs_files(&uccd_src, &mut files) {
-                violations.push(format!("crates/uccd/src: {err}"));
-            }
         }
     }
 
@@ -1074,7 +1084,7 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
         let rhs = rhs.trim();
         match seg_refs.as_slice() {
             ["workspace", "members"] => {
-                members = parse_toml_string_array(rhs);
+                members = parse_toml_string_array(rhs).unwrap_or_default();
             }
             ["workspace"] => {
                 if let Some(body) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
@@ -1082,7 +1092,7 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
                         if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
                             let e_segs = split_toml_key_segments(ek);
                             if e_segs.len() == 1 && e_segs[0] == "members" {
-                                members = parse_toml_string_array(ev);
+                                members = parse_toml_string_array(ev).unwrap_or_default();
                             }
                         }
                     }
@@ -1419,7 +1429,10 @@ fn check_no_shadowing_clippy_configs(
             continue;
         }
         if meta.is_dir() {
-            if matches!(name, Some("target" | ".git")) {
+            if name == Some(".git")
+                || (name == Some("target")
+                    && (dir == tools_dir || dir.join("Cargo.toml").is_file()))
+            {
                 continue;
             }
             check_no_shadowing_clippy_configs(repo_root, tools_dir, &path, violations);
@@ -1898,20 +1911,37 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
 }
 
 /// Extracts quoted strings from a TOML string array literal `[ "a", 'b', ... ]`.
-fn parse_toml_string_array(raw: &str) -> Vec<String> {
+/// Returns `None` if the input is not a valid string-only TOML array.
+fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
     let trimmed = raw.trim();
-    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return Vec::new();
-    };
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))?;
     let bytes = inner.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut items = Vec::new();
+    let mut expect_elem = true;
     while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if !expect_elem {
+            if bytes[i] == b',' {
+                i += 1;
+                expect_elem = true;
+                continue;
+            }
+            return None;
+        }
         match bytes[i] {
             b'"' => {
                 i += 1;
                 let mut val = String::new();
+                let mut closed = false;
                 while i < len {
                     if bytes[i] == b'\\' && i + 1 < len {
                         match bytes[i + 1] {
@@ -1931,6 +1961,7 @@ fn parse_toml_string_array(raw: &str) -> Vec<String> {
                         }
                     } else if bytes[i] == b'"' {
                         i += 1;
+                        closed = true;
                         break;
                     } else {
                         let ch = inner[i..].chars().next().unwrap_or(' ');
@@ -1938,7 +1969,11 @@ fn parse_toml_string_array(raw: &str) -> Vec<String> {
                         i += ch.len_utf8();
                     }
                 }
+                if !closed {
+                    return None;
+                }
                 items.push(val);
+                expect_elem = false;
             }
             b'\'' => {
                 i += 1;
@@ -1946,15 +1981,17 @@ fn parse_toml_string_array(raw: &str) -> Vec<String> {
                 while i < len && bytes[i] != b'\'' {
                     i += 1;
                 }
-                items.push(inner[start..i].to_string());
-                if i < len {
-                    i += 1;
+                if i >= len {
+                    return None;
                 }
+                items.push(inner[start..i].to_string());
+                i += 1;
+                expect_elem = false;
             }
-            _ => i += 1,
+            _ => return None,
         }
     }
-    items
+    Some(items)
 }
 
 /// Counts net bracket depth `[` minus `]` outside quoted strings.
@@ -2020,6 +2057,7 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
     let stmts = combine_multiline_toml_statements(content);
 
     let mut current: Option<TraceabilityEntry> = None;
+    let mut in_requirement_subtable = false;
 
     let mut flush_entry = |entry_opt: &mut Option<TraceabilityEntry>| {
         let Some(entry) = entry_opt.take() else {
@@ -2076,7 +2114,12 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
     for (line_no, stmt) in stmts {
         if let Some(inner) = stmt.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
             let segs = split_toml_key_segments(inner);
+            if segs.len() > 1 && segs[0] == "requirement" && current.is_some() {
+                in_requirement_subtable = true;
+                continue;
+            }
             flush_entry(&mut current);
+            in_requirement_subtable = false;
             if segs.len() == 1 && segs[0] == "requirement" {
                 current = Some(TraceabilityEntry {
                     line: line_no,
@@ -2086,7 +2129,16 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
             continue;
         }
         if stmt.starts_with('[') && stmt.ends_with(']') {
+            let segs = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+            if segs.len() > 1 && segs[0] == "requirement" && current.is_some() {
+                in_requirement_subtable = true;
+                continue;
+            }
             flush_entry(&mut current);
+            in_requirement_subtable = false;
+            continue;
+        }
+        if in_requirement_subtable {
             continue;
         }
         let Some(entry) = current.as_mut() else {
@@ -2103,10 +2155,10 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
             if lhs_segs.len() == 1 {
                 match lhs_segs[0].as_str() {
                     "acceptance_tests" => {
-                        entry.acceptance_tests = Some(parse_toml_string_array(val));
+                        entry.acceptance_tests = parse_toml_string_array(val);
                     }
                     "evidence" => {
-                        entry.evidence = Some(parse_toml_string_array(val));
+                        entry.evidence = parse_toml_string_array(val);
                     }
                     _ => {}
                 }
@@ -2131,15 +2183,31 @@ fn check_requirements_traceability_content(content: &str) -> Phase3GateReport {
 
 fn check_requirements_traceability_present(repo_root: &Path) -> Phase3GateReport {
     let path = repo_root.join("docs/architecture/REQUIREMENTS_TRACEABILITY.toml");
-    if let Err(err) = check_file_not_symlink(&path) {
-        return Phase3GateReport {
-            rule: "REQUIREMENTS_TRACEABILITY_PRESENT",
-            passed: false,
-            items_checked: 0,
-            violations: vec![format!(
-                "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: {err}"
-            )],
-        };
+    match check_path_no_symlinks(
+        repo_root,
+        "docs/architecture/REQUIREMENTS_TRACEABILITY.toml",
+    ) {
+        Ok(Some(meta)) if meta.is_file() => {}
+        Ok(_) => {
+            return Phase3GateReport {
+                rule: "REQUIREMENTS_TRACEABILITY_PRESENT",
+                passed: false,
+                items_checked: 0,
+                violations: vec![
+                    "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: file missing".to_string(),
+                ],
+            };
+        }
+        Err(err) => {
+            return Phase3GateReport {
+                rule: "REQUIREMENTS_TRACEABILITY_PRESENT",
+                passed: false,
+                items_checked: 0,
+                violations: vec![format!(
+                    "docs/architecture/REQUIREMENTS_TRACEABILITY.toml: {err}"
+                )],
+            };
+        }
     }
     match fs::read_to_string(&path) {
         Ok(content) => check_requirements_traceability_content(&content),
@@ -3262,6 +3330,108 @@ path = "sub/escape.rs"
             }),
             "expected missing #![forbid(unsafe_code)] violation for unregistered crate, got: {:?}",
             report.violations
+        );
+    }
+
+    #[test]
+    fn round8_tools_src_target_module_not_skipped() {
+        let tmp = TempDir::new().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        let demo = tools_dir.join("demo-tool");
+        let src_target = demo.join("src/target");
+        let build_target = demo.join("target");
+        let ws_target = tools_dir.join("target");
+        fs::create_dir_all(&src_target).unwrap();
+        fs::create_dir_all(&build_target).unwrap();
+        fs::create_dir_all(&ws_target).unwrap();
+
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"demo-tool\"]\n[workspace.lints.clippy]\ndisallowed_types = \"deny\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tools_dir.join("clippy.toml"),
+            "disallowed-types = [\"std::collections::HashMap\", \"std::collections::HashSet\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            demo.join("Cargo.toml"),
+            "[package]\nname = \"demo-tool\"\nversion = \"0.1.0\"\n[lints]\nworkspace = true\n",
+        )
+        .unwrap();
+        fs::write(
+            demo.join("src/lib.rs"),
+            "// SPDX-License-Identifier: GPL-3.0-or-later\n#![forbid(unsafe_code)]\nmod target;\n",
+        )
+        .unwrap();
+        // Violation inside `src/target/mod.rs` MUST be caught.
+        fs::write(
+            src_target.join("mod.rs"),
+            "use std::collections::HashMap;\npub fn leak() -> HashMap<u8, u8> { HashMap::new() }\n",
+        )
+        .unwrap();
+        // Cargo build output dirs (`tools/target/` and `tools/<crate>/target/`) MUST still be skipped.
+        fs::write(
+            build_target.join("generated.rs"),
+            "use std::collections::HashMap;\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_target.join("generated.rs"),
+            "use std::collections::HashMap;\n",
+        )
+        .unwrap();
+
+        let report = check_tools_workspace_hygiene(tmp.path());
+        assert!(!report.passed);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.contains("tools/demo-tool/src/target/mod.rs") && v.contains("HashMap")),
+            "expected HashMap violation in tools/demo-tool/src/target/mod.rs, got: {:?}",
+            report.violations
+        );
+        assert!(
+            !report.violations.iter().any(|v| v.contains("generated.rs")),
+            "Cargo target/ build output files must remain skipped, got: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn round8_traceability_subtable_and_non_string_array_elements() {
+        assert_eq!(
+            parse_toml_string_array(r#"["a", 'b']"#),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(parse_toml_string_array(r#"["a", 123]"#), None);
+        assert_eq!(parse_toml_string_array("[true]"), None);
+
+        let mut toml = String::new();
+        for idx in 1..=47 {
+            toml.push_str(&format!(
+                "[[requirement]]\nid = \"REQ-{idx}\"\ncomponent = \"uccd\"\nrelease = \"1.2.0\"\nacceptance_tests = [\"t_{idx}\"]\nevidence = [\"e_{idx}\"]\n[requirement.meta]\nowner = \"team\"\nid = \"IGNORED\"\n"
+            ));
+        }
+        let report = check_requirements_traceability_content(&toml);
+        assert!(
+            report.passed,
+            "valid traceability with [requirement.meta] subtables must pass: {:?}",
+            report.violations
+        );
+        assert_eq!(report.items_checked, 47);
+
+        let bad_toml = toml.replacen(
+            r#"acceptance_tests = ["t_1"]"#,
+            r#"acceptance_tests = ["t_1", 42]"#,
+            1,
+        );
+        let bad_report = check_requirements_traceability_content(&bad_toml);
+        assert!(
+            !bad_report.passed,
+            "non-string element in acceptance_tests must fail"
         );
     }
 }

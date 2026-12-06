@@ -146,6 +146,20 @@ package() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
   DESTDIR="$pkgdir" cmake --install "$srcdir/build"
   "$srcdir/rust/release/xtask" install-runtime "$pkgdir/usr" "$srcdir/rust/release"
+  (
+    cli_stage="$(mktemp -d)"
+    trap 'rm -rf "$cli_stage"' EXIT
+    "$srcdir/rust/release/xtask" manpages "$cli_stage/man"
+    "$srcdir/rust/release/xtask" completions "$cli_stage/completions"
+    install -Dm644 "$cli_stage/man/ucc-cli.1" \
+      "$pkgdir/usr/share/man/man1/ucc-cli.1"
+    install -Dm644 "$cli_stage/completions/ucc-cli.bash" \
+      "$pkgdir/usr/share/bash-completion/completions/ucc-cli"
+    install -Dm644 "$cli_stage/completions/_ucc-cli" \
+      "$pkgdir/usr/share/zsh/site-functions/_ucc-cli"
+    install -Dm644 "$cli_stage/completions/ucc-cli.fish" \
+      "$pkgdir/usr/share/fish/vendor_completions.d/ucc-cli.fish"
+  )
   install -dm755 "$pkgdir/etc/ucc"
   install -Dm644 "$source_root/COPYING" \
     "$pkgdir/usr/share/licenses/$pkgname/COPYING"

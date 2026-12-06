@@ -171,6 +171,6 @@ jobs:
         shell: bash
         run: |
           cargo build --manifest-path tools/Cargo.toml --bin ucc-stand-ui --bin ucc-e6-verify --locked
-          ./tools/target/debug/ucc-stand-ui.exe --mode tui --steps 3 | grep -q 'UCC'
-          ./tools/target/debug/ucc-stand-ui.exe --mode gui-html --steps 3 | grep -qi '<html'
-          ./tools/target/debug/ucc-e6-verify.exe --help | grep -qi 'verify-hybrid'
+          TUI_OUT="$(./tools/target/debug/ucc-stand-ui.exe --mode tui --steps 3)" && grep -q 'UCC' <<< "$TUI_OUT"
+          GUI_OUT="$(./tools/target/debug/ucc-stand-ui.exe --mode gui-html --steps 3)" && grep -qi '<html' <<< "$GUI_OUT"
+          VERIFY_OUT="$(./tools/target/debug/ucc-e6-verify.exe --help)" && grep -qi 'verify-hybrid' <<< "$VERIFY_OUT"

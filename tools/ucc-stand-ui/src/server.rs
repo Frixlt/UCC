@@ -166,8 +166,12 @@ impl InteractiveGuiController {
                         "play steps must be >= 1".to_owned(),
                     ));
                 }
-                let bounded = steps.min(MAX_PLAY_BURST_STEPS);
-                self.session.run_steps(bounded)?;
+                if steps > MAX_PLAY_BURST_STEPS {
+                    return Err(StandUiError::InvalidActionParameter(format!(
+                        "play steps {steps} exceeds maximum burst ({MAX_PLAY_BURST_STEPS})"
+                    )));
+                }
+                self.session.run_steps(steps)?;
                 self.playing = true;
                 Ok(())
             }
@@ -238,6 +242,8 @@ pub const INTERACTIVE_GUI_HTML: &str = r#"<!DOCTYPE html>
   .card { background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 0.75rem; }
   pre { background: #020617; padding: 0.75rem; border-radius: 6px; overflow: auto; max-height: 420px; }
   #err { color: #f87171; min-height: 1.2em; }
+  .seek-input { width: 4.5rem; }
+  .branch-input { width: 8.5rem; }
 </style>
 </head>
 <body>
@@ -255,9 +261,9 @@ pub const INTERACTIVE_GUI_HTML: &str = r#"<!DOCTYPE html>
   <button id="btnStep" type="button">Step</button>
   <button id="btnBack" type="button">Back</button>
   <button id="btnReplay" type="button">Replay (0)</button>
-  <input id="seekStep" type="number" min="0" value="0" style="width:4.5rem"/>
+  <input id="seekStep" class="seek-input" type="number" min="0" value="0"/>
   <button id="btnSeek" type="button">Seek</button>
-  <input id="branchName" type="text" placeholder="branch name" maxlength="128" style="width:8.5rem"/>
+  <input id="branchName" class="branch-input" type="text" placeholder="branch name" maxlength="128"/>
   <button id="btnBranch" type="button">Branch</button>
   <select id="branchSelect" aria-label="Branch"></select>
   <button id="btnSwitch" type="button">Switch</button>
@@ -422,7 +428,14 @@ document.getElementById('btnPause').addEventListener('click', () => act({action:
 document.getElementById('btnStep').addEventListener('click', () => act({action:'step'}));
 document.getElementById('btnBack').addEventListener('click', () => act({action:'back'}));
 document.getElementById('btnReplay').addEventListener('click', () => act({action:'replay'}));
-document.getElementById('btnSeek').addEventListener('click', () => act({action:'seek',step:Number(document.getElementById('seekStep').value)||0}));
+document.getElementById('btnSeek').addEventListener('click', () => {
+  const raw = document.getElementById('seekStep').value.trim();
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+    document.getElementById('err').textContent = 'Invalid seek step: enter a non-negative integer';
+    return;
+  }
+  act({action:'seek',step:Number(raw)});
+});
 document.getElementById('btnBranch').addEventListener('click', () => act({action:'branch',name:document.getElementById('branchName').value}));
 document.getElementById('btnSwitch').addEventListener('click', () => act({action:'switch',name:document.getElementById('branchSelect').value}));
 document.getElementById('btnFaultClear').addEventListener('click', () => act({action:'fault_clear'}));
@@ -1363,18 +1376,24 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn extract_inline_script_body(html: &str) -> &str {
-    const START_TAG: &str = "<script>";
-    const END_TAG: &str = "</script>";
+fn extract_inline_tag_body<'a>(html: &'a str, start_tag: &str, end_tag: &str) -> &'a str {
     let start = html
-        .find(START_TAG)
-        .expect("INTERACTIVE_GUI_HTML must contain <script>")
-        + START_TAG.len();
+        .find(start_tag)
+        .unwrap_or_else(|| panic!("INTERACTIVE_GUI_HTML must contain {start_tag}"))
+        + start_tag.len();
     let rest = &html[start..];
     let end = rest
-        .find(END_TAG)
-        .expect("INTERACTIVE_GUI_HTML must contain </script>");
+        .find(end_tag)
+        .unwrap_or_else(|| panic!("INTERACTIVE_GUI_HTML must contain {end_tag}"));
     &rest[..end]
+}
+
+fn extract_inline_script_body(html: &str) -> &str {
+    extract_inline_tag_body(html, "<script>", "</script>")
+}
+
+fn extract_inline_style_body(html: &str) -> &str {
+    extract_inline_tag_body(html, "<style>", "</style>")
 }
 
 fn inline_script_csp_hash() -> &'static str {
@@ -1386,12 +1405,22 @@ fn inline_script_csp_hash() -> &'static str {
     })
 }
 
+fn inline_style_csp_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        let style = extract_inline_style_body(INTERACTIVE_GUI_HTML);
+        let digest = sha256(style.as_bytes());
+        format!("'sha256-{}'", base64_encode(&digest))
+    })
+}
+
 fn content_security_policy_header() -> &'static str {
     static CSP: OnceLock<String> = OnceLock::new();
     CSP.get_or_init(|| {
         format!(
-            "default-src 'none'; script-src {}; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'",
-            inline_script_csp_hash()
+            "default-src 'none'; script-src {}; style-src {}; connect-src 'self'; base-uri 'none'; object-src 'none'; form-action 'self'; frame-ancestors 'none'",
+            inline_script_csp_hash(),
+            inline_style_csp_hash()
         )
     })
 }
@@ -1514,11 +1543,13 @@ mod tests {
             "Content-Security-Policy: {}",
             content_security_policy_header()
         )));
-        assert!(!h1.contains("script-src 'unsafe-inline'"));
+        assert!(!h1.contains("'unsafe-inline'"));
         assert!(h1.contains("script-src 'sha256-"));
+        assert!(h1.contains("style-src 'sha256-"));
         assert!(b1.contains("UCC Simulation Stand — Interactive Console"));
         assert!(!b1.contains("innerHTML"));
         assert!(!b1.contains("onclick="));
+        assert!(!b1.contains("style="));
 
         // 2. Select Mode B fixture
         let payload = r#"{"action":"select_fixture","fixture":"mode-b-contention"}"#;
@@ -1834,6 +1865,12 @@ mod tests {
         assert!(INTERACTIVE_GUI_HTML.contains("Refresh failed"));
         assert!(INTERACTIVE_GUI_HTML.contains("Action failed"));
         assert!(INTERACTIVE_GUI_HTML.contains("catch (e)"));
+        assert!(INTERACTIVE_GUI_HTML
+            .contains("const raw = document.getElementById('seekStep').value.trim();"));
+        assert!(INTERACTIVE_GUI_HTML
+            .contains("if (!/^\\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)))"));
+        assert!(INTERACTIVE_GUI_HTML.contains("Invalid seek step: enter a non-negative integer"));
+        assert!(!INTERACTIVE_GUI_HTML.contains("||0"));
     }
 
     #[test]
@@ -2592,7 +2629,7 @@ mod tests {
     }
 
     #[test]
-    fn csp_uses_exact_inline_script_sha256_hash_without_unsafe_inline() {
+    fn csp_uses_exact_inline_script_and_style_sha256_hashes_without_unsafe_inline() {
         // Verify pure-Rust SHA-256 + Base64 against NIST FIPS 180-4 / RFC 4648 known answers.
         assert_eq!(
             base64_encode(&sha256(b"")),
@@ -2609,20 +2646,85 @@ mod tests {
             "JI1qYdIGOLjlwCaTDD5gOaM85Flk/yFn9uzt1BnbBsE="
         );
 
-        // Ensure INTERACTIVE_GUI_HTML has exactly one inline <script> block.
+        // Ensure INTERACTIVE_GUI_HTML has exactly one inline <script> and one inline <style> block,
+        // and no inline style="..." attributes.
         assert_eq!(INTERACTIVE_GUI_HTML.matches("<script>").count(), 1);
         assert_eq!(INTERACTIVE_GUI_HTML.matches("</script>").count(), 1);
+        assert_eq!(INTERACTIVE_GUI_HTML.matches("<style>").count(), 1);
+        assert_eq!(INTERACTIVE_GUI_HTML.matches("</style>").count(), 1);
+        assert!(!INTERACTIVE_GUI_HTML.contains("style="));
 
         let script = extract_inline_script_body(INTERACTIVE_GUI_HTML);
-        let computed = format!("'sha256-{}'", base64_encode(&sha256(script.as_bytes())));
-        assert_eq!(inline_script_csp_hash(), computed);
+        let computed_script = format!("'sha256-{}'", base64_encode(&sha256(script.as_bytes())));
+        assert_eq!(inline_script_csp_hash(), computed_script);
         assert_eq!(
             inline_script_csp_hash(),
-            "'sha256-GUAc7lL4Flo3c2ufw9V2+pviFMZkf3t1Momn0uT2Y3o='"
+            "'sha256-Ti+AHGGoQL2pnKoukSn45pPiVfs776GcMpwsTQHGuKw='"
+        );
+
+        let style = extract_inline_style_body(INTERACTIVE_GUI_HTML);
+        let computed_style = format!("'sha256-{}'", base64_encode(&sha256(style.as_bytes())));
+        assert_eq!(inline_style_csp_hash(), computed_style);
+        assert_eq!(
+            inline_style_csp_hash(),
+            "'sha256-R+Mxo4qBKq0X0Q9l7NiNck9gDuEc9Q4WX7Lj5+DryKk='"
         );
 
         let csp = content_security_policy_header();
-        assert!(csp.contains(&format!("script-src {computed};")));
-        assert!(!csp.contains("script-src 'unsafe-inline'"));
+        assert!(csp.contains(&format!("script-src {computed_script};")));
+        assert!(csp.contains(&format!("style-src {computed_style};")));
+        assert!(!csp.contains("'unsafe-inline'"));
+    }
+
+    #[test]
+    fn play_rejects_steps_exceeding_max_play_burst_steps_fail_closed() {
+        // 1. Controller rejects MAX_PLAY_BURST_STEPS + 1 with InvalidActionParameter and resets playing.
+        let mut ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        assert!(
+            ctrl.apply(GuiActionRequest::Play { steps: 1 })
+                .unwrap()
+                .playing
+        );
+        let err = ctrl
+            .apply(GuiActionRequest::Play {
+                steps: MAX_PLAY_BURST_STEPS + 1,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, StandUiError::InvalidActionParameter(_)),
+            "expected InvalidActionParameter, got: {err:?}"
+        );
+        let snap = ctrl.snapshot();
+        assert!(!snap.playing);
+        assert_eq!(snap.model.inspector.current_step, 1);
+
+        // 2. HTTP POST /api/action returns 400 Bad Request with playing=false.
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+        let payload = format!(
+            r#"{{"action":"play","steps":{}}}"#,
+            MAX_PLAY_BURST_STEPS + 1
+        );
+        let (head, body) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert!(
+            head.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 Bad Request, got: {head}"
+        );
+        let err_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(err_json["playing"], serde_json::json!(false));
+        assert!(
+            err_json["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("exceeds maximum burst")),
+            "expected burst limit error message, got: {body}"
+        );
     }
 }

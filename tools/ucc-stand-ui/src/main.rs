@@ -44,6 +44,14 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    let args: Vec<S> = args.into_iter().collect();
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_ref(), "-h" | "--help"))
+    {
+        return Ok(CliAction::Help);
+    }
+
     let mut mode_opt: Option<String> = None;
     let mut steps_str: Option<String> = None;
     let mut seed_str: Option<String> = None;
@@ -88,7 +96,6 @@ where
                 };
                 bind_str = Some(raw.as_ref().to_owned());
             }
-            "-h" | "--help" => return Ok(CliAction::Help),
             other => return Err(format!("Unknown argument: {other}")),
         }
     }
@@ -299,6 +306,25 @@ mod tests {
         assert!(parse_cli_args(["--mode", "gui-serve", "--bind", "0.0.0.0:8787"]).is_err());
         assert!(parse_cli_args(["--mode", "gui-serve", "--bind", "192.168.1.10:8787"]).is_err());
         assert!(parse_cli_args(["--mode", "tui", "--bind", "127.0.0.1:9000"]).is_err());
+        assert!(parse_cli_args(["--mode", "tui", "--mode", "gui-html"])
+            .unwrap_err()
+            .contains("Duplicate --mode"));
+        assert!(parse_cli_args(["--steps", "1", "--steps", "2"])
+            .unwrap_err()
+            .contains("Duplicate --steps"));
+        assert!(parse_cli_args(["--seed", "1", "--seed", "2"])
+            .unwrap_err()
+            .contains("Duplicate --seed"));
+        assert!(parse_cli_args([
+            "--mode",
+            "gui-serve",
+            "--bind",
+            "127.0.0.1:8787",
+            "--bind",
+            "127.0.0.1:8788",
+        ])
+        .unwrap_err()
+        .contains("Duplicate --bind"));
     }
 
     #[test]
@@ -319,6 +345,26 @@ mod tests {
         );
         assert_eq!(
             parse_cli_args(["--bind", "invalid", "--help"]).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_args(["--unknown", "--help"]).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_args(["--unknown", "-h"]).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_args(["--mode", "tui", "--mode", "gui-html", "--help"]).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_args(["--steps", "1", "--steps", "2", "-h"]).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_args(["--mode", "--help"]).unwrap(),
             CliAction::Help
         );
         assert_eq!(
