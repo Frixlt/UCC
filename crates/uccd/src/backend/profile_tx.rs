@@ -33,7 +33,7 @@ pub(super) struct ReconcileFailureBackoff {
 pub(super) enum TempProfileOp {
     Keep,
     Clear,
-    Set(String),
+    Set { id: String, from_lease: bool },
 }
 
 fn policy_json_matches_meta(
@@ -507,10 +507,9 @@ impl LiveUccdBackend {
                     TempProfileOp::Keep => {}
                     TempProfileOp::Clear => {
                         *self.write_rw(&self.temp_profile_name) = None;
-                        self.temp_profile_from_lease.store(false, Ordering::Release);
                     }
-                    TempProfileOp::Set(id) => {
-                        *self.write_rw(&self.temp_profile_name) = Some(id.clone());
+                    TempProfileOp::Set { id, from_lease } => {
+                        *self.write_rw(&self.temp_profile_name) = Some((id.clone(), *from_lease));
                     }
                 }
                 let new_epoch = self
@@ -2066,10 +2065,9 @@ impl LiveUccdBackend {
                 TempProfileOp::Keep => {}
                 TempProfileOp::Clear => {
                     *self.write_rw(&self.temp_profile_name) = None;
-                    self.temp_profile_from_lease.store(false, Ordering::Release);
                 }
-                TempProfileOp::Set(id) => {
-                    *self.write_rw(&self.temp_profile_name) = Some(id.clone());
+                TempProfileOp::Set { id, from_lease } => {
+                    *self.write_rw(&self.temp_profile_name) = Some((id.clone(), *from_lease));
                 }
             }
 
@@ -2947,9 +2945,8 @@ impl LiveUccdBackend {
             if deleted {
                 {
                     let mut temp = self.write_rw(&self.temp_profile_name);
-                    if temp.as_deref() == Some(profile_id) {
+                    if temp.as_ref().map(|(id, _)| id.as_str()) == Some(profile_id) {
                         *temp = None;
-                        self.temp_profile_from_lease.store(false, Ordering::Release);
                     }
                 }
                 if self.base_profile_id_for_current_power_state()

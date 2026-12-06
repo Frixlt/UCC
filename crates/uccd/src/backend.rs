@@ -520,10 +520,10 @@ pub struct LiveUccdBackend {
     pub(super) config_recovered: AtomicBool,
     pub(super) has_persisted_config: AtomicBool,
     pub(super) active_profile: RwLock<UccProfile>,
-    pub(super) temp_profile_name: RwLock<Option<String>>,
-    /// Tracks whether `temp_profile_name` was set by an M16 `TempProfile` lease so expiry
-    /// cleans up `temp_profile_name` even if the lease target matches the current base profile.
-    pub(super) temp_profile_from_lease: AtomicBool,
+    /// Active temporary profile override `(profile_id, from_m16_lease)`. Storing the lease origin
+    /// alongside the profile ID under the same `RwLock` guarantees atomic transitions between
+    /// M16-leased overrides and lease-less legacy `SetTempProfile` overrides.
+    pub(super) temp_profile_name: RwLock<Option<(String, bool)>>,
     pub(super) custom_fan_profiles: RwLock<BTreeMap<String, FanProfile>>,
     pub(super) custom_fan_profile_cache:
         Mutex<HashMap<String, (String, serde_json::Value, FanProfile)>>,
@@ -881,7 +881,6 @@ impl LiveUccdBackend {
             has_persisted_config: AtomicBool::new(has_persisted_config),
             active_profile: RwLock::new(active_profile),
             temp_profile_name: RwLock::new(None),
-            temp_profile_from_lease: AtomicBool::new(false),
             custom_fan_profiles: RwLock::new(custom_fan_map),
             custom_fan_profile_cache: Mutex::new(HashMap::new()),
             history,
@@ -2424,8 +2423,10 @@ impl LiveUccdBackend {
         if self.expire_due_power_requests() && self.facade.allows_mutation() {
             self.reconcile_power_state(false);
         }
-        let lease_expired_cleanup = self.temp_profile_from_lease.load(Ordering::Acquire)
-            && self.read_rw(&self.temp_profile_name).is_some();
+        let lease_expired_cleanup = self
+            .read_rw(&self.temp_profile_name)
+            .as_ref()
+            .is_some_and(|(_, from_lease)| *from_lease);
         if let Some((target_id, base_id)) = self
             .facade
             .pending_expired_temp_profile_target_lazy(lease_expired_cleanup, || {
@@ -2480,11 +2481,11 @@ impl LiveUccdBackend {
                 if resolved.trim().is_empty() {
                     return false;
                 }
-                let applied = self.set_temp_profile_with_resume(&resolved, allow_during_resume);
-                if applied && active_lease.is_some() {
-                    self.temp_profile_from_lease.store(true, Ordering::Release);
-                }
-                applied
+                self.set_temp_profile_with_resume_and_lease(
+                    &resolved,
+                    allow_during_resume,
+                    active_lease.is_some(),
+                )
             };
             if ok {
                 if self.is_vendor_unsupported() && !self.cooler_suspending.load(Ordering::SeqCst) {
