@@ -325,7 +325,7 @@ async fn connect_uccd(
     Ok((conn, proxy))
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LightbarNotifyConfig {
     managed: bool,
     silent_mode: bool,
@@ -334,9 +334,28 @@ struct LightbarNotifyConfig {
     type_c_enabled: bool,
     lid_logo_notify_enabled: bool,
     lid_logo_silent_mode: bool,
+    lid_logo_respect_dnd: bool,
     lid_logo_ac_enabled: bool,
     lid_logo_bat_enabled: bool,
     lid_logo_type_c_enabled: bool,
+}
+
+impl Default for LightbarNotifyConfig {
+    fn default() -> Self {
+        Self {
+            managed: false,
+            silent_mode: false,
+            ac_enabled: false,
+            bat_enabled: false,
+            type_c_enabled: false,
+            lid_logo_notify_enabled: false,
+            lid_logo_silent_mode: false,
+            lid_logo_respect_dnd: true,
+            lid_logo_ac_enabled: false,
+            lid_logo_bat_enabled: false,
+            lid_logo_type_c_enabled: false,
+        }
+    }
 }
 
 impl LightbarNotifyConfig {
@@ -365,6 +384,10 @@ impl LightbarNotifyConfig {
             .and_then(|l| l.get("silent_mode"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let lid_logo_respect_dnd = logo
+            .and_then(|l| l.get("respect_dnd"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let logo_base_enabled = logo
             .and_then(|l| l.get("enabled"))
             .and_then(|v| v.as_bool())
@@ -385,6 +408,7 @@ impl LightbarNotifyConfig {
             type_c_enabled: mode_enabled("type_c"),
             lid_logo_notify_enabled,
             lid_logo_silent_mode,
+            lid_logo_respect_dnd,
             lid_logo_ac_enabled: logo_mode_enabled("ac"),
             lid_logo_bat_enabled: logo_mode_enabled("bat"),
             lid_logo_type_c_enabled: logo_mode_enabled("type_c"),
@@ -392,7 +416,12 @@ impl LightbarNotifyConfig {
     }
 
     fn enabled_for_mode(&self, mode: &str) -> bool {
-        let front_ok = self.managed
+        self.enabled_for_mode_with_dnd(mode, false)
+    }
+
+    fn enabled_for_mode_with_dnd(&self, mode: &str, inhibited: bool) -> bool {
+        let front_ok = !inhibited
+            && self.managed
             && !self.silent_mode
             && match mode {
                 "ac" => self.ac_enabled,
@@ -400,7 +429,8 @@ impl LightbarNotifyConfig {
                 "type_c" => self.type_c_enabled,
                 _ => false,
             };
-        let logo_ok = self.lid_logo_notify_enabled
+        let logo_ok = (!inhibited || !self.lid_logo_respect_dnd)
+            && self.lid_logo_notify_enabled
             && !self.lid_logo_silent_mode
             && match mode {
                 "ac" => self.lid_logo_ac_enabled,
@@ -430,6 +460,7 @@ fn parse_policy_mode_value(val: &Value) -> String {
         .to_string()
 }
 
+#[cfg(test)]
 fn lightbar_notify_enabled(settings: &Value, policy: &Value) -> bool {
     LightbarNotifyConfig::from_value(settings).enabled_for_mode(&parse_policy_mode_value(policy))
 }
@@ -2550,14 +2581,16 @@ async fn main() {
                             let Some((_, ref proxy)) = uccd_conn else {
                                 continue;
                             };
-                            let cached_decision =
+                            let cached_ctx =
                                 match (state.lightbar_notify, state.policy_mode.as_deref()) {
-                                    (Some(cfg), Some(mode)) => Some(cfg.enabled_for_mode(mode)),
+                                    (Some(cfg), Some(mode)) => {
+                                        if !cfg.enabled_for_mode(mode) {
+                                            continue;
+                                        }
+                                        Some((cfg, mode.to_string()))
+                                    }
                                     _ => None,
                                 };
-                            if cached_decision == Some(false) {
-                                continue;
-                            }
                             if lightbar_task
                                 .as_ref()
                                 .is_some_and(|handle| !handle.is_finished())
@@ -2570,14 +2603,14 @@ async fn main() {
                             let lightbar_proxy = proxy.clone();
                             let lightbar_notif_proxy = notif_proxy.clone();
                             let lightbar_shutdown = shutdown_rx.clone();
-                            if cached_decision == Some(true) {
+                            if let Some((cfg, mode)) = cached_ctx {
                                 lightbar_task = Some(tokio::spawn(async move {
-                                    if notifications_inhibited(
+                                    let inhibited = notifications_inhibited(
                                         lightbar_notif_proxy.as_ref(),
                                         Some(&lightbar_shutdown),
                                     )
-                                    .await
-                                    {
+                                    .await;
+                                    if !cfg.enabled_for_mode_with_dnd(&mode, inhibited) {
                                         tracing::debug!(
                                             "Skipping lightbar notification animation while desktop notifications are inhibited"
                                         );
@@ -2611,12 +2644,6 @@ async fn main() {
                                             Some(&lightbar_shutdown),
                                         ),
                                     );
-                                    if inhibited {
-                                        tracing::debug!(
-                                            "Skipping lightbar notification animation while desktop notifications are inhibited"
-                                        );
-                                        return;
-                                    }
                                     let settings = match settings_res {
                                         None => return,
                                         Some(Ok(s)) => {
@@ -2631,17 +2658,25 @@ async fn main() {
                                         }
                                         Some(Err(_)) => Value::Null,
                                     };
-                                    if lightbar_notify_enabled(&settings, &policy)
-                                        && matches!(
-                                            run_rpc_with_timeout_or_shutdown(
-                                                &lightbar_shutdown,
-                                                write_rpc_timeout_duration(),
-                                                lightbar_proxy.trigger_lightbar_animation(false),
-                                            )
-                                            .await,
-                                            Some(Err(_))
+                                    let cfg = LightbarNotifyConfig::from_value(&settings);
+                                    let mode = parse_policy_mode_value(&policy);
+                                    if !cfg.enabled_for_mode_with_dnd(&mode, inhibited) {
+                                        if inhibited {
+                                            tracing::debug!(
+                                                "Skipping lightbar notification animation while desktop notifications are inhibited"
+                                            );
+                                        }
+                                        return;
+                                    }
+                                    if matches!(
+                                        run_rpc_with_timeout_or_shutdown(
+                                            &lightbar_shutdown,
+                                            write_rpc_timeout_duration(),
+                                            lightbar_proxy.trigger_lightbar_animation(false),
                                         )
-                                    {
+                                        .await,
+                                        Some(Err(_))
+                                    ) {
                                         warn!("Failed or timed out triggering lightbar notification animation");
                                     }
                                 }));

@@ -2037,8 +2037,29 @@ pub fn write_offline_import_bundle(
         }
 
         #[cfg(unix)]
-        nix::unistd::fsync(&staging_dir_fd)
-            .map_err(|e| map_errno_perm(e, "Permission denied syncing staging directory"))?;
+        loop {
+            match nix::unistd::fsync(&staging_dir_fd) {
+                Ok(()) => break,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(
+                    nix::errno::Errno::EINVAL
+                    | nix::errno::Errno::EOPNOTSUPP
+                    | nix::errno::Errno::ENOSYS,
+                ) => {
+                    tracing::debug!(
+                        path = %staging_dir.display(),
+                        "Staging directory fsync unsupported on underlying filesystem"
+                    );
+                    break;
+                }
+                Err(e) => {
+                    return Err(map_errno_perm(
+                        e,
+                        "Permission denied syncing staging directory",
+                    ));
+                }
+            }
+        }
 
         #[cfg(not(unix))]
         if fs::symlink_metadata(output_dir).is_ok() {
