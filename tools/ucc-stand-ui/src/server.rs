@@ -842,6 +842,54 @@ fn write_all_with_deadline(
     Ok(())
 }
 
+fn write_vectored_all_with_deadline(
+    mut stream: &TcpStream,
+    mut head: &[u8],
+    mut body: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !head.is_empty() || !body.is_empty() {
+        let Some(rem) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|rem| !rem.is_zero())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "overall response write deadline exceeded",
+            ));
+        };
+        let _ = stream.set_write_timeout(Some(rem));
+        let res = if !head.is_empty() && !body.is_empty() {
+            let slices = [io::IoSlice::new(head), io::IoSlice::new(body)];
+            stream.write_vectored(&slices)
+        } else if !head.is_empty() {
+            stream.write(head)
+        } else {
+            stream.write(body)
+        };
+        match res {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write response bytes to stream",
+                ));
+            }
+            Ok(n) => {
+                if n <= head.len() {
+                    head = &head[n..];
+                } else {
+                    let body_written = n - head.len();
+                    head = &[];
+                    body = &body[body_written..];
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn write_http_response_with_deadline(
     mut stream: &TcpStream,
     status: &str,
@@ -861,8 +909,7 @@ fn write_http_response_with_deadline(
         head_buf[head_len..head_len + body.len()].copy_from_slice(body);
         write_all_with_deadline(stream, &head_buf[..head_len + body.len()], deadline)?;
     } else {
-        write_all_with_deadline(stream, &head_buf[..head_len], deadline)?;
-        write_all_with_deadline(stream, body, deadline)?;
+        write_vectored_all_with_deadline(stream, &head_buf[..head_len], body, deadline)?;
     }
     // All response bytes have already been written to the TcpStream.
     stream.flush()

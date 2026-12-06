@@ -424,7 +424,11 @@ fn read_bounded_tui_line<R: BufRead>(input: &mut R) -> io::Result<Option<Result<
         }
         return Ok(Some(Err(())));
     }
-    Ok(Some(Ok(String::from_utf8_lossy(&buf).into_owned())))
+    let line = match String::from_utf8(buf) {
+        Ok(valid) => valid,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    Ok(Some(Ok(line)))
 }
 
 /// Runs an interactive TUI command/render loop over `input` and `output`,

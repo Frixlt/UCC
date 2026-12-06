@@ -104,8 +104,14 @@ pub struct BaselineCheckReport {
 
 /// Runs all `arch-check` rules against `repo_root`.
 pub fn run_arch_check(repo_root: &Path) -> ArchCheckReport {
-    let clock_hygiene = check_clock_hygiene(repo_root);
-    let no_sim_deps_in_prod_lock = check_no_sim_deps_in_prod_lock(repo_root);
+    let (clock_hygiene, no_sim_deps_in_prod_lock) = std::thread::scope(|s| {
+        let clock_handle = s.spawn(|| check_clock_hygiene(repo_root));
+        let lock_report = check_no_sim_deps_in_prod_lock(repo_root);
+        let clock_report = clock_handle
+            .join()
+            .unwrap_or_else(|_| check_clock_hygiene(repo_root));
+        (clock_report, lock_report)
+    });
     let passed = clock_hygiene.passed && no_sim_deps_in_prod_lock.passed;
     ArchCheckReport {
         passed,
@@ -2577,15 +2583,22 @@ fn check_safety_contract_isolation_with_preloaded(
                         ));
                     }
                 }
-                for (idx, code) in code_only.lines().enumerate() {
-                    for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
-                        if code_contains_ident(code, forbidden) {
-                            violations.push(format!(
-                                "{}:{}: forbidden epistemic reference `{}`",
-                                rel,
-                                idx + 1,
-                                forbidden
-                            ));
+                let candidate_forbidden: Vec<&str> = FORBIDDEN_SAFETY_CONTRACT_DEPS
+                    .iter()
+                    .copied()
+                    .filter(|forbidden| code_only.contains(forbidden))
+                    .collect();
+                if !candidate_forbidden.is_empty() {
+                    for (idx, code) in code_only.lines().enumerate() {
+                        for &forbidden in &candidate_forbidden {
+                            if code_contains_ident(code, forbidden) {
+                                violations.push(format!(
+                                    "{}:{}: forbidden epistemic reference `{}`",
+                                    rel,
+                                    idx + 1,
+                                    forbidden
+                                ));
+                            }
                         }
                     }
                 }

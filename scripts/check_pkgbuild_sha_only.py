@@ -32,24 +32,31 @@ def _split_lf_strict(text: str) -> list[str] | None:
     return text.split("\n")
 
 
-def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str) -> bool:
-    """Return True iff the diff changes only `_release_sha256='...'` in allowlisted PKGBUILDs."""
+def _parse_allowed_name_status(name_status: str) -> list[str] | None:
     raw_status_lines = _split_lf_strict(name_status)
-    raw_diff_lines = _split_lf_strict(raw_diff)
-    unified_lines = _split_lf_strict(unified_diff)
-    if raw_status_lines is None or raw_diff_lines is None or unified_lines is None:
-        return False
+    if raw_status_lines is None:
+        return None
     status_lines = [line for line in raw_status_lines if line.strip()]
     if not status_lines:
-        return False
+        return None
     changed_paths: list[str] = []
     for line in status_lines:
         parts = line.split("\t")
         if len(parts) != 2 or parts[0] != "M" or parts[1] not in _ALLOWED_PKGBUILDS:
-            return False
+            return None
         if parts[1] in changed_paths:
-            return False
+            return None
         changed_paths.append(parts[1])
+    return changed_paths
+
+
+def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str) -> bool:
+    """Return True iff the diff changes only `_release_sha256='...'` in allowlisted PKGBUILDs."""
+    changed_paths = _parse_allowed_name_status(name_status)
+    raw_diff_lines = _split_lf_strict(raw_diff)
+    unified_lines = _split_lf_strict(unified_diff)
+    if changed_paths is None or raw_diff_lines is None or unified_lines is None:
+        return False
 
     raw_lines = [line for line in raw_diff_lines if line.strip()]
     if len(raw_lines) != len(changed_paths):
@@ -142,6 +149,8 @@ def detect_pkgbuild_sha_only(
         _run_git(repo_root, ["rev-parse", "--verify", base_ref])
         _run_git(repo_root, ["rev-parse", "--verify", head_ref])
         name_status = _run_git(repo_root, ["diff", "--name-status", base_ref, head_ref])
+        if _parse_allowed_name_status(name_status) is None:
+            return False
         allowed_args = sorted(_ALLOWED_PKGBUILDS)
         raw_diff = _run_git(repo_root, ["diff", "--raw", base_ref, head_ref, "--", *allowed_args])
         unified_diff = _run_git(

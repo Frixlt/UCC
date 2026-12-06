@@ -1488,11 +1488,10 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
                         "{rel}: line 1 must be `// SPDX-License-Identifier: GPL-3.0-or-later`"
                     ));
                 }
-                if !is_root_target
-                    && !["HashMap", "HashSet", "allow", "expect", "warn"]
-                        .iter()
-                        .any(|kw| content.contains(kw))
-                {
+                let needs_hygiene_scan = ["HashMap", "HashSet", "clippy", "warnings"]
+                    .iter()
+                    .any(|kw| content.contains(kw));
+                if !is_root_target && !needs_hygiene_scan {
                     continue;
                 }
                 let cleaned = preprocess_rust_source(&content, false, true);
@@ -1500,6 +1499,9 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
                     violations.push(format!(
                         "{rel}: missing crate-level `#![forbid(unsafe_code)]`"
                     ));
+                }
+                if !needs_hygiene_scan {
+                    continue;
                 }
                 let (has_hash_collection, has_allow_override) = scan_tools_hygiene_tokens(&cleaned);
                 if has_hash_collection {

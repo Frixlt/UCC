@@ -1559,6 +1559,8 @@ def check_firmware_leak_guard(
         has_nul = b"\x00" in data
         if has_nul:
             is_binary = True
+        elif data.isascii():
+            is_binary = False
         else:
             try:
                 data.decode("utf-8")

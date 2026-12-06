@@ -422,7 +422,22 @@ impl StandSession {
 
     /// Runs `count` consecutive forward steps on the active branch.
     pub fn run_steps(&mut self, count: usize) -> Result<(), StandUiError> {
-        for _ in 0..count {
+        if count == 0 {
+            return Ok(());
+        }
+        let (cursor, recorded_len) = {
+            let branch = self
+                .branches
+                .get(&self.active_branch)
+                .expect("active branch must exist");
+            (branch.cursor, branch.frames.len())
+        };
+        let remaining_recorded = recorded_len.saturating_sub(1).saturating_sub(cursor);
+        let skip = count.min(remaining_recorded);
+        if skip > 0 {
+            self.seek_to_step(cursor + skip)?;
+        }
+        for _ in 0..(count - skip) {
             self.step_forward()?;
         }
         Ok(())
