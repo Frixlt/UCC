@@ -2573,3 +2573,228 @@ fn issue_56_unified_ingress_deadline_propagates_to_execution() {
         "non-expired IPC ExecuteActionJSON must apply cleanly, got {ok_ipc_dto:?}"
     );
 }
+
+#[test]
+fn issue_57_terminal_journal_failure_after_hw_write_suppresses_commit_and_blocks_mutations() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use ucc_hardware::Sysfs;
+    use uccd::backend::DbusSignalEvent;
+
+    struct HookedSysfs {
+        inner: Arc<MockSysfs>,
+        journal: Mutex<Option<Arc<ucc_daemon_core::TxJournal>>>,
+        arm_enospc_on_brightness_write: AtomicBool,
+    }
+
+    impl Sysfs for HookedSysfs {
+        fn read(&self, path: &Path) -> Result<String, std::io::Error> {
+            self.inner.read(path)
+        }
+
+        fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
+            self.inner.write(path, content)?;
+            if path.file_name().and_then(|n| n.to_str()) == Some("brightness")
+                && self
+                    .arm_enospc_on_brightness_write
+                    .swap(false, Ordering::AcqRel)
+            {
+                if let Some(ref journal) = *self.journal.lock().unwrap_or_else(|e| e.into_inner()) {
+                    journal.set_inject_enospc(true);
+                }
+            }
+            Ok(())
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+
+        fn read_dir(&self, path: &Path) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+            self.inner.read_dir(path)
+        }
+    }
+
+    let make_case_backend = |dir: &Path| {
+        let mock_sysfs = Arc::new(MockSysfs::new());
+        let bl_dir = dir.join("sys/class/backlight/intel_backlight");
+        mock_sysfs.set_file(bl_dir.join("brightness"), "50");
+        mock_sysfs.set_file(bl_dir.join("max_brightness"), "100");
+        mock_sysfs.set_file(bl_dir.join("type"), "raw");
+
+        let hooked = Arc::new(HookedSysfs {
+            inner: Arc::clone(&mock_sysfs),
+            journal: Mutex::new(None),
+            arm_enospc_on_brightness_write: AtomicBool::new(false),
+        });
+
+        let cfg = ConfigManager::with_custom_path(dir.join("settings.json"));
+
+        let backend = Arc::new(
+            LiveUccdBackend::new(UccdDependencies {
+                device_name: "issue-57-terminal-fail".into(),
+                platform: Arc::new(MockPlatformBackend::uniwill_default()),
+                sysfs: hooked.clone(),
+                lighting_transport: Arc::new(MockLightingTransport::new()),
+                config_manager: cfg,
+                sys_root: dir.to_path_buf(),
+                telemetry_config: TelemetryConfig {
+                    sys_root: dir.to_path_buf(),
+                    ..Default::default()
+                },
+                power_devices: PowerDeviceController::new(
+                    dir.join("sys"),
+                    dir.join("proc"),
+                    default_process_runner(),
+                    dir.join("bin"),
+                ),
+                lid_policy: Default::default(),
+            })
+            .with_clock(Arc::new(MockClock::new())),
+        );
+        *hooked.journal.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::clone(backend.tx_journal()));
+        backend.facade().mark_running(false);
+
+        let mut custom = ucc_config::default_office_profile();
+        custom.id = "issue57-brightness-60".to_string();
+        custom.name = "Issue 57 Brightness 60".to_string();
+        custom.display.use_brightness = true;
+        custom.display.brightness = 60;
+        assert!(backend.save_custom_profile(&serde_json::to_string(&custom).unwrap()));
+
+        (backend, mock_sysfs, hooked, bl_dir)
+    };
+
+    // 1. Legacy D-Bus route (SetActiveProfile): inject ENOSPC strictly AFTER intent durability and
+    //    hardware brightness write (50 -> 60), BEFORE terminal journal persistence.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (backend, mock_sysfs, hooked, bl_dir) = make_case_backend(tmp.path());
+        let mut sig_rx = backend.subscribe_signals();
+        while sig_rx.try_recv().is_ok() {}
+
+        hooked
+            .arm_enospc_on_brightness_write
+            .store(true, Ordering::Release);
+        assert!(
+            !backend.set_active_profile("issue57-brightness-60"),
+            "SetActiveProfile must return false when terminal journal persistence fails"
+        );
+        assert_eq!(
+            mock_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+            "60",
+            "hardware brightness write must have occurred before terminal journal failure"
+        );
+        let mut profile_changed_count = 0usize;
+        while let Ok(ev) = sig_rx.try_recv() {
+            if matches!(ev, DbusSignalEvent::ProfileChanged { .. }) {
+                profile_changed_count += 1;
+            }
+        }
+        assert_eq!(
+            profile_changed_count, 0,
+            "ProfileChanged must NOT be emitted when terminal journal write fails"
+        );
+        let replay = backend.tx_journal().replay_and_recover().unwrap();
+        assert_eq!(
+            replay.unresolved_tx_ids.len(),
+            1,
+            "unresolved intent must remain in persisted TxJournal"
+        );
+        assert!(backend.facade().is_profile_journal_blocked());
+        assert!(
+            backend
+                .facade()
+                .state_store()
+                .load()
+                .applied
+                .durability_unknown
+        );
+
+        // Even after storage recovers, latched durability_unknown blocks subsequent mutations.
+        backend.tx_journal().set_inject_enospc(false);
+        assert!(
+            !backend.set_active_profile(ucc_config::PROFILE_ID_HIGH_PERFORMANCE),
+            "latched durability_unknown fence must block subsequent SetActiveProfile calls"
+        );
+    }
+
+    // 2. Typed ExecuteActionJSON route (CoreCommand::SetActiveProfile): must return
+    //    ActionOutcome::OutcomeUnknown, suppress ProfileChanged, and fence further mutations.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (backend, mock_sysfs, hooked, bl_dir) = make_case_backend(tmp.path());
+        let mut sig_rx = backend.subscribe_signals();
+        while sig_rx.try_recv().is_ok() {}
+
+        hooked
+            .arm_enospc_on_brightness_write
+            .store(true, Ordering::Release);
+        let req = serde_json::to_string(&ActionRequest {
+            id: ActionId::new("core.profile.set_active"),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::SetActiveProfile {
+                profile_id: "issue57-brightness-60".to_string(),
+            }),
+            lease: None,
+        })
+        .unwrap();
+        let resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+            &req,
+            ":1.57",
+            Some(1000),
+            PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+        assert!(
+            matches!(resp.outcome, ActionOutcome::OutcomeUnknown { .. }),
+            "typed SetActiveProfile must return C05 OutcomeUnknown on terminal journal failure, got {resp:?}"
+        );
+        assert_eq!(
+            mock_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+            "60"
+        );
+        let mut profile_changed_count = 0usize;
+        while let Ok(ev) = sig_rx.try_recv() {
+            if matches!(ev, DbusSignalEvent::ProfileChanged { .. }) {
+                profile_changed_count += 1;
+            }
+        }
+        assert_eq!(
+            profile_changed_count, 0,
+            "typed SetActiveProfile must NOT emit ProfileChanged when terminal journal write fails"
+        );
+        assert!(backend.facade().is_profile_journal_blocked());
+
+        backend.tx_journal().set_inject_enospc(false);
+        let req2 = serde_json::to_string(&ActionRequest {
+            id: ActionId::new("core.profile.set_active"),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::SetActiveProfile {
+                profile_id: ucc_config::PROFILE_ID_HIGH_PERFORMANCE.to_string(),
+            }),
+            lease: None,
+        })
+        .unwrap();
+        let resp2: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+            &req2,
+            ":1.57",
+            Some(1000),
+            PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+        assert!(
+            matches!(resp2.outcome, ActionOutcome::Rejected(_)),
+            "latched durability_unknown must reject subsequent typed SetActiveProfile, got {resp2:?}"
+        );
+    }
+}

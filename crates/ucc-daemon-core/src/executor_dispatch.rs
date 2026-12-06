@@ -240,6 +240,13 @@ impl ActionExecutor {
                                     now_ns,
                                 );
                             }
+                            if !durability_unknown
+                                && self.state_store.load().applied.durability_unknown
+                            {
+                                return ActionOutcome::OutcomeUnknown {
+                                    correlation_id: env.correlation_id,
+                                };
+                            }
                             return ActionOutcome::Rejected(err);
                         }
                     }
@@ -299,7 +306,16 @@ impl ActionExecutor {
                             }),
                         }
                     }
-                    Err(err) => ActionOutcome::Rejected(err),
+                    Err(err) => {
+                        if !durability_unknown && self.state_store.load().applied.durability_unknown
+                        {
+                            ActionOutcome::OutcomeUnknown {
+                                correlation_id: env.correlation_id,
+                            }
+                        } else {
+                            ActionOutcome::Rejected(err)
+                        }
+                    }
                 }
             }
             ActionPayload::Core(CoreCommand::AcquireLease {
@@ -372,6 +388,13 @@ impl ActionExecutor {
                                                 now_ns,
                                             );
                                         }
+                                        if !durability_unknown
+                                            && self.state_store.load().applied.durability_unknown
+                                        {
+                                            return ActionOutcome::OutcomeUnknown {
+                                                correlation_id: env.correlation_id,
+                                            };
+                                        }
                                         return ActionOutcome::Rejected(err);
                                     }
                                 }
@@ -437,7 +460,17 @@ impl ActionExecutor {
                                         }),
                                     }
                                 }
-                                Err(err) => ActionOutcome::Rejected(err),
+                                Err(err) => {
+                                    if !durability_unknown
+                                        && self.state_store.load().applied.durability_unknown
+                                    {
+                                        ActionOutcome::OutcomeUnknown {
+                                            correlation_id: env.correlation_id,
+                                        }
+                                    } else {
+                                        ActionOutcome::Rejected(err)
+                                    }
+                                }
                             }
                         } else {
                             ActionOutcome::Applied {
@@ -505,7 +538,16 @@ impl ActionExecutor {
                             data,
                         }
                     }
-                    Err(err) => ActionOutcome::Rejected(err),
+                    Err(err) => {
+                        if !durability_unknown && self.state_store.load().applied.durability_unknown
+                        {
+                            ActionOutcome::OutcomeUnknown {
+                                correlation_id: env.correlation_id,
+                            }
+                        } else {
+                            ActionOutcome::Rejected(err)
+                        }
+                    }
                 }
             }
         }

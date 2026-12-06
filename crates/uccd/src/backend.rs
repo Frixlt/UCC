@@ -461,6 +461,7 @@ pub(super) enum ApplyOutcome {
     SupersededReconciled,
     StaleRevision,
     Failed,
+    OutcomeUnknown,
 }
 
 pub(super) struct CpuApplyResult {
@@ -662,6 +663,11 @@ impl LiveUccdBackend {
     /// Returns the thin M16 `UccdFacade` delegating to `ucc-daemon-core`.
     pub fn facade(&self) -> &Arc<crate::facade::UccdFacade> {
         &self.facade
+    }
+
+    /// Returns the durable `TxJournal` backing profile transactions (for recovery & fault tests).
+    pub fn tx_journal(&self) -> &Arc<ucc_daemon_core::TxJournal> {
+        &self.tx_journal
     }
 
     /// Attaches a `uwcc-rs` capability descriptor (`struct uwcc_info`) for driver-health diagnostics.

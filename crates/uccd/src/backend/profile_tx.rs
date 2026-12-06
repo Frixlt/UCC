@@ -313,8 +313,7 @@ impl LiveUccdBackend {
         };
         let mut rollback_failed = false;
         let outcome = self.apply_profile_txn_inner(
-            committed_profile,
-            emit_signal,
+            &committed_profile,
             persist_state_updates,
             target_state_key,
             persist_profile_update,
@@ -323,9 +322,10 @@ impl LiveUccdBackend {
             temp_profile_op,
             &mut rollback_failed,
         );
-        if let Some(ref mut guard) = journal_tx_guard {
+        let final_outcome = if let Some(ref mut guard) = journal_tx_guard {
             let final_state = match outcome {
                 ApplyOutcome::Committed => ucc_contracts::WriteState::ConfirmedApplied,
+                ApplyOutcome::OutcomeUnknown => ucc_contracts::WriteState::OutcomeUnknown,
                 ApplyOutcome::StaleRevision | ApplyOutcome::SupersededReconciled => {
                     if rollback_failed {
                         ucc_contracts::WriteState::CompensationFailed
@@ -343,16 +343,27 @@ impl LiveUccdBackend {
                     }
                 }
             };
-            guard.finish(final_state);
+            if guard.finish(final_state) {
+                outcome
+            } else {
+                // C05: Hardware operation ran, but terminal outcome persistence failed.
+                // Never publish commit confirmation or ProfileChanged; surface OutcomeUnknown
+                // and preserve the durability_unknown fence until recovery.
+                ApplyOutcome::OutcomeUnknown
+            }
+        } else {
+            outcome
+        };
+        if final_outcome == ApplyOutcome::Committed && emit_signal {
+            self.emit_profile_changed(&committed_profile);
         }
-        outcome
+        final_outcome
     }
 
     #[allow(clippy::too_many_arguments)]
     fn apply_profile_txn_inner(
         &self,
-        committed_profile: UccProfile,
-        emit_signal: bool,
+        committed_profile: &UccProfile,
         persist_state_updates: Option<&[(String, String)]>,
         target_state_key: Option<&str>,
         persist_profile_update: Option<(&UccProfile, bool)>,
@@ -361,7 +372,7 @@ impl LiveUccdBackend {
         temp_profile_op: TempProfileOp,
         rollback_failed: &mut bool,
     ) -> ApplyOutcome {
-        let profile = &committed_profile;
+        let profile = committed_profile;
 
         if self.is_vendor_unsupported() {
             {
@@ -451,9 +462,6 @@ impl LiveUccdBackend {
                     }
                 }
                 self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
-            }
-            if emit_signal {
-                self.emit_profile_changed(&committed_profile);
             }
             return ApplyOutcome::Committed;
         }
@@ -2054,9 +2062,6 @@ impl LiveUccdBackend {
             drop(_tx_guard);
         }
         let _ = self.tick_fans_once();
-        if emit_signal {
-            self.emit_profile_changed(&committed_profile);
-        }
         ApplyOutcome::Committed
     }
 
@@ -2300,7 +2305,7 @@ impl LiveUccdBackend {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                         self.set_mode_reapply_pending(true);
                     }
-                    ApplyOutcome::Failed => {
+                    ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                         self.set_mode_reapply_pending(true);
                         let _ =
@@ -2576,7 +2581,9 @@ impl LiveUccdBackend {
                             return true;
                         }
                         ApplyOutcome::SupersededReconciled => continue,
-                        ApplyOutcome::StaleRevision | ApplyOutcome::Failed => return false,
+                        ApplyOutcome::StaleRevision
+                        | ApplyOutcome::Failed
+                        | ApplyOutcome::OutcomeUnknown => return false,
                     }
                 }
             }
@@ -2757,7 +2764,7 @@ impl LiveUccdBackend {
                         return true;
                     }
                     ApplyOutcome::StaleRevision | ApplyOutcome::SupersededReconciled => continue,
-                    ApplyOutcome::Failed => return false,
+                    ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return false,
                 }
             }
 
@@ -2801,9 +2808,9 @@ struct DurableProfileJournalGuard<'a> {
 }
 
 impl DurableProfileJournalGuard<'_> {
-    fn finish(&mut self, final_state: ucc_contracts::WriteState) {
+    fn finish(&mut self, final_state: ucc_contracts::WriteState) -> bool {
         if self.finished {
-            return;
+            return true;
         }
         self.finished = true;
         self.entry.state = final_state;
@@ -2820,6 +2827,7 @@ impl DurableProfileJournalGuard<'_> {
                 "Failed to persist terminal TxJournal outcome record; latching durability_unknown"
             );
             self.facade.mark_journal_durability_unknown();
+            false
         } else {
             // Only decrement the in-flight/unresolved counter for resolved terminal outcomes;
             // unresolved outcomes (`CompensationFailed` / `OutcomeUnknown`) keep `io_state.0 >= 1`
@@ -2844,6 +2852,7 @@ impl DurableProfileJournalGuard<'_> {
                     }
                 }
             }
+            true
         }
     }
 }

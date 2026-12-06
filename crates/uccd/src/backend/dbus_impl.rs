@@ -786,7 +786,7 @@ impl UccdBackend for LiveUccdBackend {
             ) {
                 ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => return true,
                 ApplyOutcome::StaleRevision => continue,
-                ApplyOutcome::Failed => return false,
+                ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => return false,
             }
         }
         false
@@ -817,7 +817,9 @@ impl UccdBackend for LiveUccdBackend {
         ) {
             ApplyOutcome::Committed => true,
             ApplyOutcome::SupersededReconciled => true,
-            ApplyOutcome::StaleRevision | ApplyOutcome::Failed => false,
+            ApplyOutcome::StaleRevision | ApplyOutcome::Failed | ApplyOutcome::OutcomeUnknown => {
+                false
+            }
         }
     }
 
@@ -1069,7 +1071,9 @@ impl UccdBackend for LiveUccdBackend {
                 ) {
                     ApplyOutcome::Committed => return true,
                     ApplyOutcome::StaleRevision => continue,
-                    ApplyOutcome::SupersededReconciled | ApplyOutcome::Failed => return false,
+                    ApplyOutcome::SupersededReconciled
+                    | ApplyOutcome::Failed
+                    | ApplyOutcome::OutcomeUnknown => return false,
                 }
             } else {
                 return self
@@ -1169,7 +1173,9 @@ impl UccdBackend for LiveUccdBackend {
                 ) {
                     ApplyOutcome::Committed => return true,
                     ApplyOutcome::StaleRevision => continue,
-                    ApplyOutcome::SupersededReconciled | ApplyOutcome::Failed => return false,
+                    ApplyOutcome::SupersededReconciled
+                    | ApplyOutcome::Failed
+                    | ApplyOutcome::OutcomeUnknown => return false,
                 }
             } else {
                 let updated = self
@@ -2522,7 +2528,9 @@ impl LiveUccdBackend {
                 allow_during_resume,
             ) {
                 ApplyOutcome::Committed => return true,
-                ApplyOutcome::SupersededReconciled | ApplyOutcome::Failed => return false,
+                ApplyOutcome::SupersededReconciled
+                | ApplyOutcome::Failed
+                | ApplyOutcome::OutcomeUnknown => return false,
                 ApplyOutcome::StaleRevision => continue,
             }
         }
