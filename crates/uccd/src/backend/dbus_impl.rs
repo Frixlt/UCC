@@ -2390,21 +2390,39 @@ impl UccdBackend for LiveUccdBackend {
                 .as_ref()
                 .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound));
 
-        // R10 P1-1 / R3-6 P1-1: Snapshot this caller's per-sender monotonic disconnect sequence
-        // before dispatch so: (a) a reconnecting client with a reused session key is never locked
-        // out, (b) unrelated client disconnects cannot trigger false revocation, and (c) any
-        // concurrent `NameOwnerChanged` disconnect of `caller` during dispatch (even across FIFO
-        // eviction) yields `after_seq > before_seq` and immediately revokes the lease.
+        // R10 P1-1 / R25 P2: Register an in-flight disconnect flag for this `SessionBound` caller
+        // under `disconnected_senders` with an RAII cleanup guard so: (a) a reconnecting client
+        // with a reused session key is never locked out, (b) unrelated client disconnects (even
+        // past the 1024-entry FIFO cap) can never trigger false revocation, and (c) any concurrent
+        // `NameOwnerChanged` disconnect of `caller` during dispatch immediately revokes the lease.
         // Note: on live D-Bus, `ucc-dbus` also verifies `NameHasOwner` before and after dispatch.
-        let sender_disconnect_seq_before =
-            if acquires_session_bound && caller.starts_with(':') {
-                let guard = self.lock_mutex(&self.disconnected_senders);
-                Some(guard.0.get(caller).copied().unwrap_or_else(|| {
-                    self.disconnected_senders_evicted_seq.load(Ordering::SeqCst)
-                }))
-            } else {
-                None
-            };
+        struct InFlightSessionCallGuard<'a> {
+            backend: &'a LiveUccdBackend,
+            id: u64,
+        }
+        impl Drop for InFlightSessionCallGuard<'_> {
+            fn drop(&mut self) {
+                let mut disconnected = self.backend.lock_mutex(&self.backend.disconnected_senders);
+                disconnected
+                    .in_flight_session_calls
+                    .retain(|(entry_id, _, _)| *entry_id != self.id);
+            }
+        }
+        let in_flight_disconnect_tracker = if acquires_session_bound && caller.starts_with(':') {
+            let mut disconnected = self.lock_mutex(&self.disconnected_senders);
+            let id = disconnected.next_in_flight_id;
+            disconnected.next_in_flight_id = disconnected.next_in_flight_id.saturating_add(1);
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            disconnected.in_flight_session_calls.push((
+                id,
+                caller.to_string(),
+                std::sync::Arc::clone(&flag),
+            ));
+            drop(disconnected);
+            Some((flag, InFlightSessionCallGuard { backend: self, id }))
+        } else {
+            None
+        };
 
         // R7 P3: When both a transport deadline/budget and a payload deadline_ms are provided,
         // enforce the tighter (.min) of the two for both monotonic and awake deadlines while
@@ -2561,19 +2579,11 @@ impl UccdBackend for LiveUccdBackend {
             ActionOutcome::Applied { .. } | ActionOutcome::PartiallyApplied { .. }
         );
         let mut revoked_disconnected_caller = false;
-        if let Some(before_seq) = sender_disconnect_seq_before {
-            if outcome_committed {
-                let sender_disconnect_seq_after = {
-                    let guard = self.lock_mutex(&self.disconnected_senders);
-                    guard.0.get(caller).copied().unwrap_or_else(|| {
-                        self.disconnected_senders_evicted_seq.load(Ordering::SeqCst)
-                    })
-                };
-                if sender_disconnect_seq_after > before_seq {
-                    let _ = self.facade.revoke_session_leases(caller);
-                    self.reconcile_expired_temp_profile_leases();
-                    revoked_disconnected_caller = true;
-                }
+        if let Some((disconnected_flag, _in_flight_guard)) = in_flight_disconnect_tracker {
+            if outcome_committed && disconnected_flag.load(Ordering::Acquire) {
+                let _ = self.facade.revoke_session_leases(caller);
+                self.reconcile_expired_temp_profile_leases();
+                revoked_disconnected_caller = true;
             }
         }
 
@@ -2876,7 +2886,7 @@ impl LiveUccdBackend {
         let ok = {
             let _disc_guard = if owner.starts_with(':') {
                 let disconnected = self.lock_mutex(&self.disconnected_senders);
-                if disconnected.0.contains_key(owner) {
+                if disconnected.seen.contains_key(owner) {
                     return false;
                 }
                 Some(disconnected)

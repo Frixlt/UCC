@@ -222,7 +222,7 @@ impl SimRuntime {
                     .invariant_outcomes
                     .insert(format!("tick:{label}"), "ok".to_owned());
             }
-            SimEventPayload::PrepareForSleep { .. } => {
+            SimEventPayload::PrepareForSleep => {
                 let _ =
                     FanSafetyController::prepare_for_sleep(&mut self.controller, &mut self.ports);
             }

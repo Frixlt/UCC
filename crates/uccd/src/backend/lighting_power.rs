@@ -1649,16 +1649,18 @@ impl LiveUccdBackend {
         }
         if owner.starts_with(':') {
             let mut disconnected = self.lock_mutex(&self.disconnected_senders);
-            disconnected.2 = disconnected.2.saturating_add(1);
-            let seq = disconnected.2;
-            if disconnected.0.insert(owner.to_string(), seq).is_none() {
-                disconnected.1.push_back(owner.to_string());
-                if disconnected.1.len() > 1024 {
-                    if let Some(oldest) = disconnected.1.pop_front() {
-                        if let Some(old_seq) = disconnected.0.remove(&oldest) {
-                            self.disconnected_senders_evicted_seq
-                                .fetch_max(old_seq, Ordering::SeqCst);
-                        }
+            disconnected.seq = disconnected.seq.saturating_add(1);
+            let seq = disconnected.seq;
+            for (_, in_flight_caller, flag) in &disconnected.in_flight_session_calls {
+                if in_flight_caller == owner {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            if disconnected.seen.insert(owner.to_string(), seq).is_none() {
+                disconnected.order.push_back(owner.to_string());
+                if disconnected.order.len() > 1024 {
+                    if let Some(oldest) = disconnected.order.pop_front() {
+                        disconnected.seen.remove(&oldest);
                     }
                 }
             }

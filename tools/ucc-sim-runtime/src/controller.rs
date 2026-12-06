@@ -55,6 +55,7 @@ pub enum TxOutcome {
     RolledBack,
     PartiallyApplied,
     Unknown,
+    Rejected,
 }
 
 /// Diagnostics emitted by a transaction.
@@ -207,11 +208,19 @@ impl ProfileTxController {
         self.state.next_tx_id = self.state.next_tx_id.saturating_add(1);
 
         if steps.is_empty() {
+            // An empty transaction must never report Committed (SAFE-CTRL-001) and must not
+            // bypass auth/lifecycle/ownership/deadline validation.
+            let _ = (
+                auth.authorized,
+                ports.execution.lifecycle,
+                ports.execution.ownership,
+                clock.is_expired(&deadline),
+            );
             self.state.last_tx_entries.clear();
-            self.state.last_tx_outcome = Some(TxOutcome::Committed);
+            self.state.last_tx_outcome = Some(TxOutcome::Rejected);
             return ProfileTxReport {
                 tx_id,
-                outcome: TxOutcome::Committed,
+                outcome: TxOutcome::Rejected,
                 entries: Vec::new(),
                 diagnostics: Vec::new(),
             };
@@ -653,6 +662,50 @@ impl FanSafetyController {
                 }
                 CancelOutcome::AlreadyInFlight => {
                     unresolved_in_flight += 1;
+                    if let Some(op) = ports.execution.pending_ops.get(&op_id) {
+                        let resource = op.command.resource.clone();
+                        let target_value = op.command.target_value.clone();
+                        if let Some(entry) = controller
+                            .state
+                            .last_tx_entries
+                            .iter_mut()
+                            .find(|e| e.resource == resource)
+                        {
+                            entry.op_id = op_id;
+                            entry.state = WriteState::OutcomeUnknown;
+                        } else {
+                            let (baseline_value, expected_resource_rev) = ports
+                                .read_resource(&resource)
+                                .map(|slot| (slot.value.clone(), slot.rev))
+                                .unwrap_or((ResourceValue::Int(0), 0));
+                            controller.state.last_tx_entries.push(JournalEntry {
+                                op_id,
+                                resource,
+                                expected_resource_rev,
+                                baseline_value,
+                                target_value,
+                                state: WriteState::OutcomeUnknown,
+                            });
+                        }
+                    }
+                    match controller.state.health {
+                        ControllerHealth::Poisoned => {}
+                        ControllerHealth::Degraded {
+                            has_compensation_conflict,
+                            ..
+                        } => {
+                            controller.state.health = ControllerHealth::Degraded {
+                                mode_reapply_pending: true,
+                                has_compensation_conflict,
+                            };
+                        }
+                        ControllerHealth::Healthy => {
+                            controller.state.health = ControllerHealth::Degraded {
+                                mode_reapply_pending: true,
+                                has_compensation_conflict: false,
+                            };
+                        }
+                    }
                 }
                 CancelOutcome::AlreadyCompleted | CancelOutcome::NotFound => {}
             }

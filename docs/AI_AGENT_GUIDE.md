@@ -62,7 +62,7 @@
      - `ManageHardware` — изменение TDP/лимитов мощности, отключение управления вентиляторами (`fan.useControl == false`), произвольные пороги/тип зарядки, ручное напряжение помпы.
    - Выберите соответствующую линию `OffloadLane` (`Read`, `Profile`, `Charging`, `Lighting`, `PowerGpu`, `Cooler`, `Display`, `Misc`), чтобы блокирующий вызов не замедлял соседние подсистемы.
 3. **`crates/ucc-dbus/src/proxy.rs`**: добавьте метод в `#[zbus::proxy]` трейты `UccdProxy` и `UccdLegacyProxy` с точной сигнатурой (PascalCase-имя D-Bus метода).
-4. **`crates/ucc-dbus/src/ipc.rs`**: если метод должен быть доступен через кроссплатформенный JSON-RPC (`ADR-06`), добавьте его ветку в `dispatch_json_rpc`.
+4. **`crates/ucc-dbus/src/ipc.rs`**: если метод должен быть доступен через кроссплатформенный JSON-RPC (`ADR-06`), добавьте его ветку в `dispatch_json_rpc_with_identity_and_clock`.
 
 ### Шаг 3. Реализация в демоне (`crates/uccd`)
 - Прокиньте метод в `crates/uccd/src/backend/dbus_impl.rs` и реализуйте бизнес-логику в соответствующем модуле (`crates/uccd/src/backend/{charging,cooling,cpu,display_mux,lighting_power,nvml_cache,profile_readback,profile_rollback,profile_tx,system_info}.rs`).
@@ -97,7 +97,7 @@
 Все автотесты должны быть воспроизводимы на машине без Uniwill EC, без NVIDIA GPU, без подключённой СЖО и без root-прав.
 
 ### 3.1 Sysfs и Procfs через `SysfsRoot`
-- Используйте `ucc_hardware::sysfs::SysfsRoot::new(tempdir.path())` (с `tempfile::TempDir`) и прикреплённый `SysfsWriteJournal`.
+- Используйте `ucc_hardware::sysfs::SysfsRoot::custom(tempdir.path())` (с `tempfile::TempDir`) и его встроенный `SysfsWriteJournal` (доступный через `root.journal()`).
 - Создавайте синтетическую иерархию файлов (`sys/bus/pci/devices/.../power/runtime_status`, `sys/class/power_supply/...`, `sys/devices/system/cpu/...`, `sys/class/leds/...`) внутри `TempDir`.
 - Проверяйте не только возвращаемый `Result`, но и журнал записей (`journal.entries()`), чтобы подтвердить порядок и содержимое записей.
 - Проверяйте защиту от path traversal (`..`) и симлинков (`SysfsError::UnsafePath` / `O_NOFOLLOW`).

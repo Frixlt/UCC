@@ -504,6 +504,18 @@ pub(super) struct PendingMuxChange {
     pub cold_reboot_required: bool,
 }
 
+/// Tracks recently disconnected D-Bus unique names and in-flight `SessionBound` calls under one
+/// lock so concurrent disconnects revoke only matching callers without false positives across FIFO
+/// eviction (`R25 P2`).
+#[derive(Default)]
+pub(super) struct DisconnectedSendersState {
+    pub(super) seen: HashMap<String, u64>,
+    pub(super) order: VecDeque<String>,
+    pub(super) seq: u64,
+    pub(super) next_in_flight_id: u64,
+    pub(super) in_flight_session_calls: Vec<(u64, String, Arc<AtomicBool>)>,
+}
+
 pub struct LiveUccdBackend {
     pub(super) device_name: String,
     pub(super) platform: Arc<dyn PlatformBackend>,
@@ -642,8 +654,7 @@ pub struct LiveUccdBackend {
     pub(super) hw_reconcile_lock: Mutex<()>,
     reconcile_backoff: Mutex<Option<profile_tx::ReconcileFailureBackoff>>,
     pub(super) charging_commit_state: Mutex<ChargingCommittedState>,
-    pub(super) disconnected_senders: Mutex<(HashMap<String, u64>, VecDeque<String>, u64)>,
-    pub(super) disconnected_senders_evicted_seq: AtomicU64,
+    pub(super) disconnected_senders: Mutex<DisconnectedSendersState>,
     pub(super) cpu_policy_applied_rev: Mutex<Option<(u64, ProfileState)>>,
     pub(super) last_power_state: Mutex<Option<String>>,
     pub(super) last_applied_profile_state: Mutex<Option<String>>,
@@ -994,8 +1005,7 @@ impl LiveUccdBackend {
             hw_reconcile_lock: Mutex::new(()),
             reconcile_backoff: Mutex::new(None),
             charging_commit_state: Mutex::new(ChargingCommittedState::default()),
-            disconnected_senders: Mutex::new((HashMap::new(), VecDeque::new(), 0)),
-            disconnected_senders_evicted_seq: AtomicU64::new(0),
+            disconnected_senders: Mutex::new(DisconnectedSendersState::default()),
             cpu_policy_applied_rev: Mutex::new(None),
             last_power_state: Mutex::new(None),
             last_applied_profile_state: Mutex::new(None),

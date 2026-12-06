@@ -36,6 +36,7 @@ impl NormalizedOutcome {
                 Some(TxOutcome::Committed) => Self::Committed,
                 None => Self::InfrastructureError,
                 Some(TxOutcome::RolledBack) => Self::SafelyRolledBack,
+                Some(TxOutcome::Rejected) => Self::Rejected,
                 Some(TxOutcome::PartiallyApplied | TxOutcome::Unknown) => Self::DegradedSafe,
             },
         }

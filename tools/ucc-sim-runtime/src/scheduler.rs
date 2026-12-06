@@ -73,8 +73,8 @@ pub enum SimEventPayload {
     },
     /// Trigger a controller reconciliation tick.
     ControllerTick { label: String },
-    /// Trigger `PrepareForSleep` with a drain budget in nanoseconds.
-    PrepareForSleep { drain_budget_ns: u64 },
+    /// Trigger `PrepareForSleep`.
+    PrepareForSleep,
     /// Trigger host suspend advancement for `sleep_duration_ns`.
     SuspendAdvance { sleep_duration_ns: u64 },
     /// Trigger `ResumeReconciliation`.

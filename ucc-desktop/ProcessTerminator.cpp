@@ -32,13 +32,13 @@ ProcessTerminator::ProcessTerminator(SessionPaths paths,QObject *parent):QObject
     finish();
   });
 }
-ProcessTerminator::~ProcessTerminator() {for(auto &target:m_targets) {target->notifier.reset();if(target->fd>=0) close(target->fd);}}
+void ProcessTerminator::clearTargets() {for(auto &target:m_targets) {target->notifier.reset();if(target->fd>=0) close(target->fd);} m_targets.clear();}
+ProcessTerminator::~ProcessTerminator() {clearTargets();}
 bool ProcessTerminator::start(const QJsonArray &selected) {
   if(m_running || selected.isEmpty()) return false;
   if(getuid()==0) {QTimer::singleShot(0,this,[this]{emit finished("Run process management as your desktop user");});return false;}
   if(readOnlyPreview) {QTimer::singleShot(0,this,[this]{emit finished("Process termination is disabled in read-only preview");});return false;}
-  for(auto &target:m_targets) {target->notifier.reset();if(target->fd>=0) close(target->fd);}
-  m_targets.clear();m_errors.clear();m_terminated=0;m_killed=0;m_running=true;m_starting=true;
+  clearTargets();m_errors.clear();m_terminated=0;m_killed=0;m_running=true;m_starting=true;
   QSet<qint64> seen;
   for(const auto &value:selected) {
     const auto token=value.toObject();const auto pid=token["pid"].toInteger();if(seen.contains(pid)) continue;seen.insert(pid);
@@ -66,7 +66,7 @@ void ProcessTerminator::exited(Target *target) {
 void ProcessTerminator::finishIfReady() {if(m_running && !m_starting && std::all_of(m_targets.begin(),m_targets.end(),[](const auto &t){return t->done;})) finish();}
 void ProcessTerminator::finish() {
   if(!m_running) return;
-  m_running=false;m_escalation.stop();m_deadline.stop();
+  m_running=false;m_escalation.stop();m_deadline.stop();clearTargets();
   QString text=QString("Exited: %1 · Forced: %2").arg(m_terminated).arg(m_killed);
   if(!m_errors.isEmpty()) text+="\n"+m_errors.join("\n");
   emit finished(text);

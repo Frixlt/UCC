@@ -684,6 +684,28 @@ pub trait ProcessRunner: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealProcessRunner;
 
+const REAL_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const REAL_PROCESS_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+fn read_bounded_stream<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = n.min(cap - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
 impl ProcessRunner for RealProcessRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutput, std::io::Error> {
         if !std::path::Path::new(program).is_absolute() {
@@ -692,15 +714,58 @@ impl ProcessRunner for RealProcessRunner {
                 format!("program path must be absolute: {program}"),
             ));
         }
-        let output = std::process::Command::new(program)
+        let mut child = std::process::Command::new(program)
             .env_clear()
             .args(args)
-            .output()?;
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+
+        let stdout_handle = child.stdout.take().map(|r| {
+            std::thread::spawn(move || read_bounded_stream(r, REAL_PROCESS_MAX_OUTPUT_BYTES))
+        });
+        let stderr_handle = child.stderr.take().map(|r| {
+            std::thread::spawn(move || read_bounded_stream(r, REAL_PROCESS_MAX_OUTPUT_BYTES))
+        });
+
+        let deadline = Instant::now() + REAL_PROCESS_TIMEOUT;
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "process timed out after {}s: {program}",
+                            REAL_PROCESS_TIMEOUT.as_secs()
+                        ),
+                    ));
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        };
+
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
         Ok(ProcessOutput {
-            status_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8(output.stdout)
+            status_code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8(stdout_bytes)
                 .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-            stderr: String::from_utf8(output.stderr)
+            stderr: String::from_utf8(stderr_bytes)
                 .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
         })
     }

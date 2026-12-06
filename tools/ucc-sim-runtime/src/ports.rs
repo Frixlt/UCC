@@ -555,6 +555,35 @@ impl SimExecutionPorts {
         faults: &mut FaultEngine,
     ) -> (ExecutionOutcome, PersistOutcome) {
         let op_id = op.op_id;
+        // Re-verify lifecycle and ownership fencing before executing a queued op (C01/C02).
+        if !matches!(
+            self.execution.lifecycle,
+            LifecycleState::Starting | LifecycleState::Running
+        ) {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: format!(
+                        "lifecycle {:?} no longer permits execution",
+                        self.execution.lifecycle
+                    ),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
+        if !matches!(
+            self.execution.ownership,
+            OwnershipState::Claimed(g) if g > 0 && g == op.owner_generation
+        ) {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: format!(
+                        "stale or fenced owner generation (op={}, current={:?})",
+                        op.owner_generation, self.execution.ownership
+                    ),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
         // Check deadline before start.
         if clock.is_expired(&op.command.deadline) {
             return (
