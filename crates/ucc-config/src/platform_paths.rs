@@ -90,7 +90,10 @@ where
             let program_data =
                 abs_win_env("PROGRAMDATA").unwrap_or_else(|| r"C:\ProgramData".to_string());
             let app_data = abs_win_env("APPDATA")
-                .or_else(|| abs_win_env("USERPROFILE").map(|p| format!(r"{p}\AppData\Roaming")))
+                .or_else(|| {
+                    abs_win_env("USERPROFILE")
+                        .map(|p| format!(r"{}\AppData\Roaming", p.trim_end_matches(['\\', '/'])))
+                })
                 .unwrap_or_else(|| program_data.clone());
             let system_config_dir = Path::new(&program_data).join("ucc-rusted");
             let runtime_dir = system_config_dir.join("run");

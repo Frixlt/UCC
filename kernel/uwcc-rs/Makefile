@@ -91,7 +91,7 @@ else
 modules: check-rust
 	$(MAKE) -C "$(KDIR)" M="$(SRC_DIR)" modules
 
-modules_install:
+modules_install: modules
 	$(MAKE) -C "$(KDIR)" M="$(SRC_DIR)" modules_install
 	@if [ -z "$${INSTALL_MOD_PATH:-}" ]; then depmod -a "$(KVER)"; fi
 

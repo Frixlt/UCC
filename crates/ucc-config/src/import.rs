@@ -1619,6 +1619,11 @@ pub fn convert_mechrevo_tcc(
                     "Invalid fan speed bounds: min={min_f}, max={max_f}"
                 )));
             }
+            if !(-100..=100).contains(&off_f) {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid offsetFanspeed: {off_f} (expected -100..=100)"
+                )));
+            }
 
             (min_f, max_f, off_f)
         };
@@ -1674,6 +1679,11 @@ pub fn convert_mechrevo_tcc(
                         .ok_or_else(|| ConfigError::Validation("Missing speed".to_string()))?,
                     "Invalid speed",
                 )?;
+                if !(0..=100).contains(&speed) {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid speed: {speed} (expected 0..=100)"
+                    )));
+                }
                 let clamped = speed
                     .saturating_add(off_fan)
                     .min(max_fan)

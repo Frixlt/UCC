@@ -46,12 +46,19 @@ fn resolve_pid_file() -> PathBuf {
     PathBuf::from(format!("/run/user/{}/uccd.pid", geteuid().as_raw()))
 }
 
-fn parse_proc_starttime(stat_contents: &str) -> Option<u64> {
+fn parse_proc_state_and_starttime(stat_contents: &str) -> Option<(&str, u64)> {
     // `/proc/<pid>/stat` format: `<pid> (<comm>) <state> <ppid> ...` where `<comm>` may contain
-    // spaces or parentheses, so anchor after the final `')'`. Field 22 (`starttime`) is index 19
-    // in the whitespace-separated tail after `')'`.
+    // spaces or parentheses, so anchor after the final `')'`. Field 3 (`state`) is index 0 and
+    // field 22 (`starttime`) is index 19 in the whitespace-separated tail after `')'`.
     let tail = stat_contents.rsplit_once(')')?.1;
-    tail.split_whitespace().nth(19)?.parse::<u64>().ok()
+    let mut fields = tail.split_whitespace();
+    let state = fields.next()?;
+    let starttime = fields.nth(18)?.parse::<u64>().ok()?;
+    Some((state, starttime))
+}
+
+fn parse_proc_starttime(stat_contents: &str) -> Option<u64> {
+    parse_proc_state_and_starttime(stat_contents).map(|(_, st)| st)
 }
 
 fn parse_proc_status_uids(status_contents: &str) -> Option<(u32, u32)> {
@@ -315,7 +322,10 @@ fn stop_daemon(pid_path: &Path) -> i32 {
         }
         let same_instance = fs::read_to_string(&proc_stat_path)
             .ok()
-            .and_then(|stat| parse_proc_starttime(&stat))
+            .and_then(|stat| {
+                let (state, st) = parse_proc_state_and_starttime(&stat)?;
+                (!matches!(state, "Z" | "X")).then_some(st)
+            })
             .is_some_and(|st| st == initial_starttime);
         if !same_instance {
             println!("uccd daemon stopped (PID {pid_raw} exited).");
@@ -563,16 +573,21 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         }
         warn!("D-Bus NameLost signal stream closed unexpectedly; initiating shutdown");
     };
+    let mut lost_bus = false;
     tokio::select! {
         _ = run_stop_rx.wait_for(|&stopped| stopped) => {
             let _ = signal_watcher.await;
         }
         _ = dbus_lost => {
+            lost_bus = true;
             signal_watcher.abort();
         }
     }
 
     runtime.shutdown(Duration::from_secs(5)).await;
+    if lost_bus {
+        return Err("Lost D-Bus connection or com.uniwill.uccd bus name".into());
+    }
     info!("uccd daemon stopped");
     Ok(())
 }

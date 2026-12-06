@@ -2519,6 +2519,7 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 		uwcc_mux_backend = UWCC_MUX_BACKEND_ACPI_METHODS;
 		flags |= UWCC_FLAG_HAS_MUX;
 	} else {
+#ifdef CONFIG_X86
 		/*
 		 * Fallback when AMI BIOS omits the NvDDSN20 SSDT (MXDS/MXDM) in dGPU-only:
 		 * validate root DSDT TPNV (\TPNB, \TPNL, \VEND, \DPMF, \SDMF, \SSMP).
@@ -2560,12 +2561,19 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 					uwcc_blsc_handle = h_blsc;
 					uwcc_tpnv_phys = (phys_addr_t)tpnb;
 					uwcc_tpnv_len = (size_t)tpnl;
+					if (sdmf >= UWCC_MUX_MODE_IGPU_ONLY &&
+					    sdmf <= UWCC_MUX_MODE_DYNAMIC &&
+					    sdmf != dpmf) {
+						uwcc_mux_staged_mode = (u32)sdmf;
+						atomic_set(&uwcc_mux_cold_reboot_pending, 1);
+					}
 					flags |= UWCC_FLAG_HAS_MUX;
-					pr_info("uwcc_rs: using DSDT TPNV fallback for Display MUX (dpmf=%llu)\n",
-						dpmf);
+					pr_info("uwcc_rs: using DSDT TPNV fallback for Display MUX (dpmf=%llu, sdmf=%llu)\n",
+						dpmf, sdmf);
 				}
 			}
 		}
+#endif
 	}
 
 	if (uwcc_ec_read_locked(UWCC_EC_REG_PROJECT_ID, &proj) == 0)
@@ -2685,6 +2693,9 @@ void uwcc_acpi_exit(void)
 	}
 	cancel_delayed_work_sync(&uwcc_deadman_work);
 	cancel_work_sync(&uwcc_bounded_restore_work);
+	spin_lock(&uwcc_deadman_lock);
+	uwcc_bounded_restore_active = false;
+	spin_unlock(&uwcc_deadman_lock);
 
 	ret = uwcc_acpi_restore_fan_auto();
 	if (ret && ret != -ENODEV)

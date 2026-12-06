@@ -904,13 +904,31 @@ int main(void)
 	       observed_info.ec_version, observed_info.flags);
 	printf("  \"tests\": [\n");
 	for (i = 0; i < num_results; i++) {
+		const char *c;
 		if (!results[i].passed)
 			all_passed = 0;
-		printf("    {\"name\": \"%s\", \"passed\": %s, \"detail\": \"%s\"}%s\n",
-		       results[i].name,
-		       results[i].passed ? "true" : "false",
-		       results[i].detail,
-		       (i + 1 < num_results) ? "," : "");
+		printf("    {\"name\": \"");
+		for (c = results[i].name; *c; c++) {
+			unsigned char uc = (unsigned char)*c;
+			if (uc == '"' || uc == '\\')
+				printf("\\%c", uc);
+			else if (uc < 0x20)
+				printf("\\u%04x", uc);
+			else
+				putchar(uc);
+		}
+		printf("\", \"passed\": %s, \"detail\": \"",
+		       results[i].passed ? "true" : "false");
+		for (c = results[i].detail; *c; c++) {
+			unsigned char uc = (unsigned char)*c;
+			if (uc == '"' || uc == '\\')
+				printf("\\%c", uc);
+			else if (uc < 0x20)
+				printf("\\u%04x", uc);
+			else
+				putchar(uc);
+		}
+		printf("\"}%s\n", (i + 1 < num_results) ? "," : "");
 	}
 	printf("  ],\n");
 	printf("  \"all_passed\": %s\n", all_passed ? "true" : "false");

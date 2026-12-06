@@ -118,7 +118,12 @@ pub fn default_process_runner() -> ProcessRunner {
                         _ => 20,
                     };
                 }
-                Err(_) => return false,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
             }
         }
     })

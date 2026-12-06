@@ -349,7 +349,7 @@ impl ConfigManager {
             }
         }
         if let Some(ref ct) = settings.charge_type {
-            if !ct.is_empty() && ucc_core::ChargeType::parse(ct).is_none() {
+            if !ct.trim().is_empty() && ucc_core::ChargeType::parse(ct).is_none() {
                 return Err(ConfigError::Validation(format!(
                     "Invalid global chargeType: {ct:?}"
                 )));

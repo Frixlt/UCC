@@ -138,10 +138,16 @@ mod immutable_guard {
         pub(super) fn clear_if_set(path: &Path) -> io::Result<Self> {
             let file = open_read_nofollow(path)?;
             let mut flags: libc::c_long = 0;
-            // SAFETY: `FS_IOC_GETFLAGS` takes `*mut c_long` on an open regular-file descriptor.
-            let rc = unsafe { libc::ioctl(file.as_raw_fd(), fs_ioc_getflags(), &mut flags) };
-            if rc != 0 {
+            loop {
+                // SAFETY: `FS_IOC_GETFLAGS` takes `*mut c_long` on an open regular-file descriptor.
+                let rc = unsafe { libc::ioctl(file.as_raw_fd(), fs_ioc_getflags(), &mut flags) };
+                if rc == 0 {
+                    break;
+                }
                 let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
                 if is_unsupported_flag_ioctl(&err) {
                     return Ok(Self {
                         path: path.to_path_buf(),
@@ -161,10 +167,17 @@ mod immutable_guard {
             }
 
             let cleared = flags & !FS_IMMUTABLE_FL;
-            // SAFETY: `FS_IOC_SETFLAGS` takes `*const c_long` to update inode flags.
-            let set_rc = unsafe { libc::ioctl(file.as_raw_fd(), fs_ioc_setflags(), &cleared) };
-            if set_rc != 0 {
-                return Err(io::Error::last_os_error());
+            loop {
+                // SAFETY: `FS_IOC_SETFLAGS` takes `*const c_long` to update inode flags.
+                let set_rc = unsafe { libc::ioctl(file.as_raw_fd(), fs_ioc_setflags(), &cleared) };
+                if set_rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
 
             Ok(Self {
@@ -179,11 +192,19 @@ mod immutable_guard {
                 return Ok(());
             }
             let file = open_read_nofollow(&self.path)?;
-            // SAFETY: `FS_IOC_SETFLAGS` takes `*const c_long` to restore prior inode flags.
-            let rc =
-                unsafe { libc::ioctl(file.as_raw_fd(), fs_ioc_setflags(), &self.original_flags) };
-            if rc != 0 {
-                return Err(io::Error::last_os_error());
+            loop {
+                // SAFETY: `FS_IOC_SETFLAGS` takes `*const c_long` to restore prior inode flags.
+                let rc = unsafe {
+                    libc::ioctl(file.as_raw_fd(), fs_ioc_setflags(), &self.original_flags)
+                };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
             self.need_restore = false;
             Ok(())
@@ -235,7 +256,13 @@ pub fn try_write_uniwill_oem_mux_mode(
 
     {
         let mut file = open_write_nofollow(&path)?;
-        let written = file.write(&buf)?;
+        let written = loop {
+            match file.write(&buf) {
+                Ok(n) => break n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        };
         if written != UNIWILL_OEM_MAGIC_EFIVAR_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,

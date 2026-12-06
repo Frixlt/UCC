@@ -235,7 +235,6 @@ in
         CapabilityBoundingSet = [
           "CAP_SYS_RAWIO"
           "CAP_SYS_ADMIN"
-          "CAP_LINUX_IMMUTABLE"
         ];
         RestrictAddressFamilies = [ "AF_UNIX" ];
       };

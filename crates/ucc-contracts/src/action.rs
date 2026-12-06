@@ -543,7 +543,18 @@ impl ActionPayload {
                 ..
             } => {
                 validate_identifier(app_id, "app_id")?;
-                validate_identifier(mode, "mode")?;
+                if app_id.len() > 128 {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "RegisterPowerRequest app_id exceeds 128 bytes",
+                    ));
+                }
+                if !matches!(mode.as_str(), "" | "ac" | "type_c" | "bat") {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("RegisterPowerRequest mode '{mode}' must be '', 'ac', 'type_c', or 'bat'"),
+                    ));
+                }
                 if let Some(ttl) = ttl_ms {
                     if *ttl == 0 || *ttl > crate::lease::MAX_LEASE_TTL_MS {
                         return Err(ActionError::non_retryable(

@@ -80,10 +80,11 @@ impl<H> HandleSlotCache<H> {
                         map.remove(&k);
                     }
                     if map.len() >= MAX_OPEN_HANDLES {
+                        // Only evict idle slots; evicting an actively borrowed slot would allow
+                        // concurrent callers to open duplicate OS handles for the same device.
                         if let Some(evict_key) = map
                             .iter()
                             .find(|(_, v)| Arc::strong_count(v) == 1)
-                            .or_else(|| map.iter().next())
                             .map(|(k, _)| k.clone())
                         {
                             map.remove(&evict_key);

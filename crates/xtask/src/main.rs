@@ -1352,7 +1352,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
                 }
                 return Ok(dv);
             }
-            Ok(ver.replacen('~', "-", 1))
+            Ok(ver.replace('~', "-"))
         }
         ManifestKind::PackageNix => {
             for line in content.lines() {
@@ -1385,7 +1385,7 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
                             "Invalid Debian native version '{stripped}' in debian/changelog: must not contain '-'"
                         ));
                     }
-                    return Ok(stripped.replacen('~', "-", 1));
+                    return Ok(stripped.replace('~', "-"));
                 }
             }
             Err("Missing top version entry in debian/changelog".to_string())

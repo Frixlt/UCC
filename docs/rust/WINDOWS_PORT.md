@@ -17,7 +17,7 @@ Reference architecture: [`ADR-06: Cross-Platform Linux-First & Windows Architect
 | `M15.2` | Driverless ACPI WMI EC backend (`root\WMI` `AcpiTest_MULong`) & EV/WHQL boundary | `ucc-hardware` | Implemented + Linux contract-tested |
 | `M15.3` | `nvml.dll` resolution, Windows Power Management GUIDs, display refresh/brightness, lid events | `ucc-hardware`, `uccd` | Implemented + Linux contract-tested |
 | `M15.4` | WinRT BLE GATT cooler transport seam & Windows USB HID lighting transport | `ucc-hardware`, `ucc-lighting` | Seam + contract tests done; live WinRT async GATT methods return `E_NOTIMPL` |
-| `M15.5` | Windows tray (`Shell_NotifyIconW`), standalone `Qt6::Widgets` GUI build, CI & contract tests | `ucc-desktop`, `ucc-gui`, `.github/workflows/windows-check.yml` | CI active for `ucc-core`/`ucc-config`/`ucc-dbus`; tray/GUI pipe client post-RC1 |
+| `M15.5` | Windows tray (`Shell_NotifyIconW`), standalone `Qt6::Widgets` GUI build, CI & contract tests | `ucc-desktop`, `ucc-gui`, `.github/workflows/windows-check.yml` | CI active for 8 crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, `ucc-stand-ui`); tray/GUI pipe client post-RC1 |
 
 ## 2. `M15.1` — Named Pipe IPC & Windows Service Wrapper
 
@@ -85,7 +85,8 @@ Canonical Uniwill EC registers (`ec_reg`, shared with `uniwill_ec::reg` and `WIN
 | Capability | Driverless (`root\WMI:AcpiTest_MULong::GetSetULong`) | Signed KMDF (`UWACPIDriver.sys`, EV/WHQL) |
 |---|---|---|
 | Performance modes (`0x0752`) | Supported | Supported |
-| Manual fan duty & Fan Boost (`0x0751`, `0x1804`, `0x1809`) | Supported | Supported |
+| Manual fan duty (`0x1804`, `0x1809`, `0x0F00..=0x0F5F`) | Fail-closed (`Unsupported` in preview, `M16.WIN-PREVIEW-SAFETY`) | Required (`G-WIN-FAN`, kernel dead-man) |
+| Fan Boost (`0x0751 BIT(6)`) & `set_fans_auto()` | Supported | Supported |
 | EC CPU/GPU temperatures (`0x043E`, `0x044F`) | Supported | Supported |
 | TDP limits `PL1`/`PL2`/`PL4` (`0x0783`–`0x0785`) & cTGP/Dynamic Boost (`0x0744`, `0x0746`) | Supported (within EC register bounds) | Supported |
 | Battery charge thresholds (`0x07D0`, `0x07B9`), Fn Lock (`0x074E`), Webcam (`0x0761`), Lightbar power (`0x0748`) | Supported where firmware exposes EC R/W via `AcpiTest_MULong` | Supported |

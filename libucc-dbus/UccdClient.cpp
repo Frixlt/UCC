@@ -1167,7 +1167,13 @@ std::optional< std::vector< int > > UccdClient::getODMPowerLimits()
       QJsonObject obj = value.toObject();
       if ( obj.contains( "max" ) && obj["max"].isDouble() )
       {
-        limits.push_back( obj["max"].toInt() );
+        const double d = obj["max"].toDouble();
+        if ( std::isfinite( d ) && std::trunc( d ) == d
+             && d >= static_cast< double >( std::numeric_limits< int >::min() )
+             && d <= static_cast< double >( std::numeric_limits< int >::max() ) )
+        {
+          limits.push_back( static_cast< int >( d ) );
+        }
       }
     }
   }
@@ -1183,7 +1189,13 @@ std::optional< int > UccdClient::getNVIDIAPowerOffset()
     {
       const QJsonValue offsetVal = doc.object().value( QStringLiteral( "nvidiaCTGPOffset" ) );
       if ( offsetVal.isDouble() )
-        return offsetVal.toInt();
+      {
+        const double d = offsetVal.toDouble();
+        if ( std::isfinite( d ) && std::trunc( d ) == d
+             && d >= static_cast< double >( std::numeric_limits< int >::min() )
+             && d <= static_cast< double >( std::numeric_limits< int >::max() ) )
+          return static_cast< int >( d );
+      }
     }
   }
   return std::nullopt;
@@ -1250,7 +1262,10 @@ std::optional< int > readFanDataValue( QDBusInterface *iface, const QString &met
   // The adaptor returns QVariantMap (D-Bus a{sv}).
   // Each value in the outer map is a variant wrapping another a{sv}.
   // Demarshall the outer map first.
-  const QVariantMap outerMap = qdbus_cast< QVariantMap >( replyArgs.front().value< QDBusArgument >() );
+  const QVariant &outerVariant = replyArgs.front();
+  const QVariantMap outerMap = outerVariant.canConvert< QDBusArgument >()
+    ? qdbus_cast< QVariantMap >( outerVariant.value< QDBusArgument >() )
+    : outerVariant.toMap();
   const auto outerIt = outerMap.constFind( key );
   if ( outerIt == outerMap.constEnd() )
     return std::nullopt;
@@ -1277,9 +1292,11 @@ std::optional< int > readFanDataValue( QDBusInterface *iface, const QString &met
   // Treat entries with a zero or invalid timestamp as missing data
   if ( const auto tsIt = innerMap.constFind( QStringLiteral( "timestamp" ) ); tsIt != innerMap.constEnd() )
   {
+    if ( tsIt.value().metaType().id() == QMetaType::Bool )
+      return std::nullopt;
     bool tsOk = false;
     const qint64 ts = tsIt.value().toLongLong( &tsOk );
-    if ( !tsOk || ts == 0 )
+    if ( !tsOk || ts <= 0 )
     {
       // Silently treat as missing data - this is normal during startup
       // before fan monitoring worker has collected initial readings
@@ -1340,7 +1357,7 @@ std::optional< double > readJsonDouble( QDBusInterface *iface, const QString &me
     return std::nullopt;
 
   const double val = v.toDouble();
-  return ( val >= 0.0 ) ? std::optional< double >( val ) : std::nullopt;
+  return ( std::isfinite( val ) && val >= 0.0 ) ? std::optional< double >( val ) : std::nullopt;
 }
 
 } // namespace

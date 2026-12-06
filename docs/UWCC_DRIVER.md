@@ -174,7 +174,7 @@ sensors | grep -A 8 uwcc
     - `048d:ce00` — RGB-клавиатура ITE 8291r3 / 4-зонная (`048D:CE00`);
     - `048d:7001` — передняя полоса Lightbar 4-zone + Zone 3 логотип (`048D:7001`);
     - `048d:7000` — Lightbar + логотип крышки (`048D:7000`).
-- `kernel/uwcc-rs/modprobe/uwcc-blacklist-tuxedo.conf`: блокирует загрузку `tuxedo_io`, `uniwill_wmi`, `tuxedo_keyboard`, `tuxedo_nb02_nvidia_power_ctrl`, `ite_8291` и `ite_8291_lb`.
+- `kernel/uwcc-rs/modprobe/uwcc-blacklist-tuxedo.conf`: блокирует загрузку `tuxedo_io`, `uniwill_wmi`, `uniwill_interfaces`, `uniwill_laptop`, `tuxedo_keyboard`, `tuxedo_keyboard_ite`, `tuxedo_nb02_nvidia_power_ctrl`, `ite_8291` и `ite_8291_lb`.
 
 ## 5. Процедура чистого отката на `tuxedo-drivers-dkms` + `TuxedoIoBackend`
 

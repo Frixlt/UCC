@@ -57,7 +57,7 @@ sudo apt-get install -y --no-install-recommends \
   qt6-base-dev-tools libgl1-mesa-dev gjs nodejs python3 fonts-dejavu-core
 ```
 
-Note: `debian/control` requires `rustc (>= 1.89)`, `debhelper (>= 13)`, `cmake (>= 3.20)`, `g++ (>= 9)`, and `qt6-base-dev (>= 6.0)`. If your distribution ships an older `rustc`, use `rustup` with `rust-toolchain.toml` (`1.99.1`) or an MSRV `1.89.0` toolchain.
+Note: `debian/control` requires `rustc (>= 1.89)`, `debhelper (>= 13)`, `cmake (>= 3.20)`, `g++ (>= 10)`, and `qt6-base-dev (>= 6.0)`. If your distribution ships an older `rustc`, use `rustup` with `rust-toolchain.toml` (`1.99.1`) or an MSRV `1.89.0` toolchain.
 
 **Fedora / RHEL** (matches `ucc.spec`):
 

@@ -298,9 +298,9 @@ ucc-session-agent               # Запуск сессионного агент
 
 ## Проверка и тестирование
 
-Репозиторий включает расширенный набор Rust-тестов по **12 крейтам workspace** (**1 403** workspace-теста + **21** host-тест `no_std` в `kernel/uwcc-rs/src/`, итого **1 424** теста Rust), а также **28 целей CTest** (3 C++ unit-теста, 6 Python-тестов, 4 теста GNOME Shell, 12 Qt6 GUI-тестов включая 5 шардов `test_gui_audit_*`, `libucc_dbus_async`, `test_rust_uccd_interop` и `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`).
+Репозиторий включает расширенный набор Rust-тестов по **12 крейтам workspace** (**1 414** workspace-теста + **21** host-тест `no_std` в `kernel/uwcc-rs/src/`, итого **1 435** теста Rust), а также **28 целей CTest** (3 C++ unit-теста, 6 Python-тестов, 4 теста GNOME Shell, 12 Qt6 GUI-тестов включая 5 шардов `test_gui_audit_*`, `libucc_dbus_async`, `test_rust_uccd_interop` и `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`).
 
-В CI (на закреплённом toolchain `1.99.1` с отдельной проверкой реального MSRV `1.89.0`) также выполняются `cargo-audit`, `cargo deny --locked check` по [`deny.toml`](deny.toml), строгий контроль SPDX (`510/510`), воспроизводимый `make dist` + CycloneDX SBOM и проверки Windows L1/L2 (`windows-check.yml`).
+В CI (на закреплённом toolchain `1.99.1` с отдельной проверкой реального MSRV `1.89.0`) также выполняются `cargo-audit`, `cargo deny --locked check` по [`deny.toml`](deny.toml), строгий контроль SPDX (`513/513`), воспроизводимый `make dist` + CycloneDX SBOM и проверки Windows L1/L2 (`windows-check.yml`).
 
 ```bash
 export CARGO_TARGET_DIR=/tmp/ucc-cargo-target
@@ -328,7 +328,7 @@ dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 - **Правила udev (`kernel/uwcc-rs/udev/99-uwcc.rules`)**: `/dev/uwcc` и USB HID-устройства подсветки (`048d:600b`, `048d:ce00`, `048d:7001`, `048d:7000`) ограничены правами `OWNER="root", GROUP="root", MODE="0600"`.
 - **Авторизация Polkit**: вызовы D-Bus контролируются действиями `com.uniwill.uccd.read`, `com.uniwill.uccd.control` и `com.uniwill.uccd.manage-hardware` (с резервной проверкой `de.uniwill.uccd.*`), с единой классификацией между D-Bus и Named Pipe IPC и раздельными квотами чтения per-UID / per-sender. Активным локальным сессиям разрешено штатное управление.
 - **Завершение процессов**: `ucc-desktop-tray` и `ucc-gui` завершают только NVIDIA-процессы текущего пользователя через `pidfd` после подтверждения (с повторной проверкой `start_time` и дескрипторов NVIDIA после `pidfd_open`). Привилегированный D-Bus API для завершения процессов в `uccd` отсутствует.
-- **Ограничения `uccd.service` и `uccd-sleep.service`**: включены `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=true`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK` (`AF_UNIX` в `uccd-sleep.service`) и `CapabilityBoundingSet=CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN` (синхронизировано с `nix/nixos-module.nix`).
+- **Ограничения `uccd.service` и `uccd-sleep.service`**: включены `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=true`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK` (`AF_UNIX` в `uccd-sleep.service`) и `CapabilityBoundingSet=CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN CAP_LINUX_IMMUTABLE` (синхронизировано с `nix/nixos-module.nix`).
 
 ### Аппаратные и поведенческие инварианты
 

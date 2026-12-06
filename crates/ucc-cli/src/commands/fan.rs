@@ -287,7 +287,8 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             for &(legacy_key, modern_key, label) in FAN_CURVE_FIELDS {
                 if let Some(arr) = val
                     .get(legacy_key)
-                    .or_else(|| val.get(modern_key))
+                    .filter(|v| !v.is_null())
+                    .or_else(|| val.get(modern_key).filter(|v| !v.is_null()))
                     .and_then(Value::as_array)
                 {
                     print_curve_table(label, arr)?;
@@ -360,10 +361,9 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
 
             let mut dst = serde_json::Map::new();
             for &(legacy_key, modern_key, _) in FAN_CURVE_FIELDS {
-                if let Some(v) = src_map
-                    .remove(legacy_key)
-                    .or_else(|| src_map.remove(modern_key))
-                {
+                let legacy_val = src_map.remove(legacy_key).filter(|v| !v.is_null());
+                let modern_val = src_map.remove(modern_key).filter(|v| !v.is_null());
+                if let Some(v) = legacy_val.or(modern_val) {
                     dst.insert(modern_key.into(), v);
                 }
             }

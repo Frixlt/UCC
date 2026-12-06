@@ -889,9 +889,9 @@ impl WindowsWmiEcBackend {
     /// Writes the dGPU cTGP offset in watts (`0x0744`) and latches `0x0743` (`BIT(2)` only),
     /// rolling back `0x0744` on failure.
     pub fn set_ctgp_offset_watts(&self, watts: u8) -> Result<(), PlatformError> {
-        if watts == u8::MAX {
+        if watts > 100 {
             return Err(PlatformError::InvalidArgument(
-                "cTGP offset watts must be 0..=254",
+                "cTGP offset watts must be 0..=100",
             ));
         }
         let guard = self.lock_ec();
@@ -934,9 +934,9 @@ impl WindowsWmiEcBackend {
     /// and latches `0x0743` (`BIT(0) | BIT(1)` when enabling, clearing `BIT(1)` when `0`),
     /// rolling back on error.
     pub fn set_dynamic_boost_watts(&self, watts: u8) -> Result<(), PlatformError> {
-        if watts == u8::MAX {
+        if watts > 100 {
             return Err(PlatformError::InvalidArgument(
-                "Dynamic Boost watts must be 0..=254",
+                "Dynamic Boost watts must be 0..=100",
             ));
         }
         let guard = self.lock_ec();

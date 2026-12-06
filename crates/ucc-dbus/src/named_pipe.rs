@@ -124,15 +124,14 @@ impl PipeAclPolicy {
         }
 
         for ace in &aces {
-            if is_deny_ace_type(&ace.ace_type)
-                && REQUIRED_ALLOW_SIDS.contains(&ace.account_sid.as_str())
-            {
-                return Err(PipeAclError::MalformedAce(format!(
-                    "deny ACE not permitted for required SID {}",
-                    ace.account_sid
-                )));
-            }
-            if is_allow_ace_type(&ace.ace_type) {
+            if is_deny_ace_type(&ace.ace_type) {
+                if REQUIRED_ALLOW_SIDS.contains(&ace.account_sid.as_str()) {
+                    return Err(PipeAclError::MalformedAce(format!(
+                        "deny ACE not permitted for required SID {}",
+                        ace.account_sid
+                    )));
+                }
+            } else if is_allow_ace_type(&ace.ace_type) {
                 if !REQUIRED_ALLOW_SIDS.contains(&ace.account_sid.as_str()) {
                     return Err(PipeAclError::ForbiddenAllowSid(ace.account_sid.clone()));
                 }
@@ -141,6 +140,11 @@ impl PipeAclPolicy {
                 {
                     return Err(PipeAclError::ExcessiveInteractiveRights(ace.rights.clone()));
                 }
+            } else {
+                return Err(PipeAclError::MalformedAce(format!(
+                    "unsupported ACE type '{}'",
+                    ace.ace_type
+                )));
             }
         }
 
@@ -224,7 +228,7 @@ impl PipeAclPolicy {
 
     /// Returns `true` when `sid` represents a privileged Windows principal (`SY` or `BA`).
     pub fn is_privileged_sid(sid: &str) -> bool {
-        matches!(sid, "SY" | "BA")
+        sid.eq_ignore_ascii_case("SY") || sid.eq_ignore_ascii_case("BA")
     }
 }
 

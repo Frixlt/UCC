@@ -677,6 +677,8 @@ def main() -> int:
     parser.add_argument("--report-out", type=pathlib.Path, default=None, help="Path to write deterministic JSON report")
     parser.add_argument("--keep-workdir", action="store_true", help="Keep temporary VM build directory for debugging")
     args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be a positive integer")
 
     try:
         summary = run_driver_in_vm(args)

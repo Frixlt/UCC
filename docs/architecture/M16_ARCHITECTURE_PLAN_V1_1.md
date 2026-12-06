@@ -18,7 +18,7 @@
 | Общий объём `crates/uccd/src/` | **15 327 LOC** (16 файлов) | Логика координации, железа, политики и IPC смешана в одном крейте |
 | `crates/uccd/src/backend.rs` | **1 556 LOC**, **88 полей** в `LiveUccdBackend` | Классический God Object: **39 `Mutex`**, **8 `RwLock`**, **31 `Atomic*`**, 3 `Condvar`-пары |
 | `crates/uccd/src/backend/profile_tx.rs` | **2 564 LOC** | Императивный 3-фазный транзакционный код с 6 ручными `*_write_seq` и 4 `in_flight_*_baselines` |
-| `crates/uccd/src/backend/display_gpu.rs` | **2 296 LOC** | Смешение NVML, cTGP, зарядки батареи, PRIME, backlight, webcam, PCI sysfs и кэша SystemInfo |
+| `crates/uccd/src/backend/display_gpu.rs` (историч.; разделён на `display_mux.rs` и `nvml_cache.rs`) | **2 296 LOC** | Смешение NVML, cTGP, зарядки батареи, PRIME, backlight, webcam, PCI sysfs и кэша SystemInfo |
 | `crates/uccd/src/backend/cooling.rs` | **1 641 LOC** | `FanController` + BLE GATT СЖО + валидация кастомных профилей в одном файле |
 | `crates/uccd/src/backend/dbus_impl.rs` | **1 437 LOC** | 135 D-Bus/IPC методов и 7 сигналов (130 на базовом срезе `90c8344`; в `phase3/v1.2.0` расширено до 135 и переведено на `UccdFacade`) |
 | `crates/uccd/src/orchestrator.rs` | **1 424 LOC** | Управление 8 OS-воркерами, WMI-поллером `0x00B0` и shutdown handoff через прямой доступ к бэкенду |

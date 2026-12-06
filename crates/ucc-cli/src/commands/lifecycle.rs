@@ -208,10 +208,24 @@ fn normalize_abs_path(path: &std::path::Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(&abs) {
         return canon;
     }
-    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+        suffix.push(name.to_os_string());
         if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            return canon_parent.join(name);
+            let mut out = canon_parent;
+            for seg in suffix.into_iter().rev() {
+                if seg == "." {
+                    continue;
+                } else if seg == ".." {
+                    out.pop();
+                } else {
+                    out.push(seg);
+                }
+            }
+            return out;
         }
+        cur = parent;
     }
     let mut out = PathBuf::new();
     for comp in abs.components() {
@@ -480,16 +494,23 @@ fn resolve_downgrade_guard(
         None => 0,
     };
 
-    let target_floor = parsed_bundle
-        .get("targetRevocationFloor")
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            parsed_bundle
-                .get(ucc_config::REVOCATION_FLOOR_KEY)
-                .and_then(Value::as_u64)
-        })
-        .or_else(|| ucc_config::extract_settings_revocation_floor(imported_settings))
-        .unwrap_or(0);
+    let parse_opt_u64_field = |key: &str| -> Result<Option<u64>, ucc_config::ConfigMigrationError> {
+        match parsed_bundle.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+                ucc_config::ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(format!(
+                    "invalid non-integer or negative '{key}' field in import bundle"
+                ))
+            }),
+        }
+    };
+    let target_floor = match parse_opt_u64_field("targetRevocationFloor")? {
+        Some(n) => n,
+        None => match parse_opt_u64_field(ucc_config::REVOCATION_FLOOR_KEY)? {
+            Some(n) => n,
+            None => ucc_config::extract_settings_revocation_floor(imported_settings).unwrap_or(0),
+        },
+    };
 
     Ok(MigrationGuardState {
         has_torn_journal: false,
@@ -774,8 +795,15 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
         sig_name: &str,
     ) -> std::io::Result<std::process::ExitStatus> {
         let forwarded = if let Some(pid) = child.id() {
+            let kill_bin = if std::path::Path::new("/bin/kill").exists() {
+                "/bin/kill"
+            } else if std::path::Path::new("/usr/bin/kill").exists() {
+                "/usr/bin/kill"
+            } else {
+                "kill"
+            };
             matches!(
-                tokio::process::Command::new("kill")
+                tokio::process::Command::new(kill_bin)
                     .args(["-s", sig_name, &pid.to_string()])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())

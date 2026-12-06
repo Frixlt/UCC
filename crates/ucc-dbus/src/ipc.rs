@@ -1972,7 +1972,7 @@ fn dispatch_inner(
             };
             match backend.set_sensor_data_collection_status(status) {
                 Ok(()) => IpcResponse::success(req.id, Value::Bool(true)),
-                Err(err) => IpcResponse::failure(req.id, err),
+                Err(err) => IpcResponse::failure(req.id, truncate_error_value(&err)),
             }
         }
         "SetDGpuD0Metrics" => {
@@ -1981,7 +1981,7 @@ fn dispatch_inner(
             };
             match backend.set_dgpu_d0_metrics(status) {
                 Ok(()) => IpcResponse::success(req.id, Value::Bool(true)),
-                Err(err) => IpcResponse::failure(req.id, err),
+                Err(err) => IpcResponse::failure(req.id, truncate_error_value(&err)),
             }
         }
         "SetMonitorHistoryHorizon" => {
@@ -1996,7 +1996,7 @@ fn dispatch_inner(
             }
             match backend.set_monitor_history_horizon(seconds) {
                 Ok(()) => IpcResponse::success(req.id, Value::Bool(true)),
-                Err(err) => IpcResponse::failure(req.id, err),
+                Err(err) => IpcResponse::failure(req.id, truncate_error_value(&err)),
             }
         }
 

@@ -128,6 +128,7 @@ enum JsonVal {
     Null,
     Bool,
     Num(u64),
+    OtherNum,
     Str(String),
     Arr,
     Obj(BTreeMap<String, JsonVal>),
@@ -204,23 +205,63 @@ impl<'a> StrictJsonParser<'a> {
                     Err("invalid JSON literal".into())
                 }
             }
-            b'0'..=b'9' => self.parse_u64().map(JsonVal::Num),
+            b'-' | b'0'..=b'9' => self.parse_number(),
             _ => Err(format!("unexpected JSON token byte 0x{b:02x}")),
         }
     }
 
-    fn parse_u64(&mut self) -> Result<u64, String> {
+    fn parse_number(&mut self) -> Result<JsonVal, String> {
         let start = self.pos;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+        let mut is_neg = false;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            is_neg = true;
             self.pos += 1;
         }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid UTF-8 in JSON number".to_string())?;
-        if s.len() > 1 && s.starts_with('0') {
-            return Err("leading zero in JSON number".into());
+        let int_start = self.pos;
+        match self.bytes.get(self.pos) {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid JSON number".into()),
         }
-        s.parse::<u64>()
-            .map_err(|e| format!("invalid unsigned JSON integer '{s}': {e}"))
+        let mut is_float = false;
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            is_float = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err("invalid JSON fractional number".into());
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err("invalid JSON exponent".into());
+            }
+        }
+        if !is_neg && !is_float {
+            let s = std::str::from_utf8(&self.bytes[int_start..self.pos])
+                .map_err(|_| "invalid UTF-8 in JSON number".to_string())?;
+            if let Ok(n) = s.parse::<u64>() {
+                return Ok(JsonVal::Num(n));
+            }
+        }
+        let _ = start;
+        Ok(JsonVal::OtherNum)
     }
 
     fn parse_string(&mut self) -> Result<String, String> {

@@ -45,8 +45,9 @@ inline void readUccdAsync(QObject *consumer, const QString &method, const QVaria
     else ready(replyArgs.front());
   };
   if (watcher->isFinished()) {
-    QMetaObject::invokeMethod(context, [watcher, fn = std::move(handleFinished)]() mutable {
-      fn(watcher);
+    QPointer<QDBusPendingCallWatcher> wGuard(watcher);
+    QMetaObject::invokeMethod(context, [wGuard, fn = std::move(handleFinished)]() mutable {
+      if (wGuard) fn(wGuard.data());
     }, Qt::QueuedConnection);
   } else {
     QObject::connect(watcher, &QDBusPendingCallWatcher::finished, context, std::move(handleFinished),
@@ -73,10 +74,16 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
     qsizetype nextIndex = 0;
     qsizetype remaining = 0;
     qsizetype inFlight = 0;
+    bool pumping = false;
 
     void pump() {
+      if (pumping) return;
+      pumping = true;
       while (inFlight < kMaxBatchInFlight && nextIndex < methods.size()) {
-        if (hasConsumer && !consumer) return;
+        if (hasConsumer && !consumer) {
+          pumping = false;
+          return;
+        }
         const QString method = methods.at(nextIndex++);
         ++inFlight;
         readUccdAsync(consumer.data(), method, {}, [self = shared_from_this(), method](std::optional<QVariant> value) {
@@ -84,11 +91,12 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
           if (value) self->values.insert(method, std::move(*value));
           if (--self->remaining == 0) {
             if (self->ready) self->ready(std::move(self->values));
-          } else {
+          } else if (!self->pumping) {
             self->pump();
           }
         });
       }
+      pumping = false;
     }
   };
   auto state = std::make_shared<BatchState>();

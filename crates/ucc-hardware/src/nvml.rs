@@ -150,27 +150,31 @@ impl NvidiaPowerGuard {
     }
 
     fn read_sysfs_token<'a>(path: &Path, buf: &'a mut [u8; 64]) -> Option<&'a str> {
-        let mut file = fs::File::open(path).ok()?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let mut file = opts.open(path).ok()?;
+        let mut raw = [0u8; 256];
         let mut n = 0;
-        while n < buf.len() {
-            match file.read(&mut buf[n..]) {
+        while n < raw.len() {
+            match file.read(&mut raw[n..]) {
                 Ok(0) => break,
                 Ok(read) => n += read,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => return None,
             }
         }
-        if n == buf.len() {
-            let content = fs::read_to_string(path).ok()?;
-            let trimmed = content.trim();
-            let bytes = trimmed.as_bytes();
-            if bytes.len() <= buf.len() {
-                buf[..bytes.len()].copy_from_slice(bytes);
-                return std::str::from_utf8(&buf[..bytes.len()]).ok();
-            }
+        let trimmed = std::str::from_utf8(&raw[..n]).ok()?.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() > buf.len() {
             return None;
         }
-        std::str::from_utf8(&buf[..n]).ok().map(str::trim)
+        buf[..bytes.len()].copy_from_slice(bytes);
+        std::str::from_utf8(&buf[..bytes.len()]).ok()
     }
 
     fn is_nvidia_display_device(path: &mut PathBuf) -> bool {

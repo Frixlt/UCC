@@ -208,9 +208,6 @@ impl SleepStateStore {
         let Some(dir_file) = self.open_verified_directory(false)? else {
             return Ok(());
         };
-        if self.open_verified_file_in_dir(&dir_file)?.is_none() {
-            return Ok(());
-        }
         let name = self.file_name()?;
         match unlinkat(&dir_file, name, UnlinkatFlags::NoRemoveDir) {
             Ok(()) | Err(Errno::ENOENT) => Ok(()),
