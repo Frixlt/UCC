@@ -479,6 +479,7 @@ impl LiveUccdBackend {
                     TempProfileOp::Keep => {}
                     TempProfileOp::Clear => {
                         *self.write_rw(&self.temp_profile_name) = None;
+                        self.temp_profile_from_lease.store(false, Ordering::Release);
                     }
                     TempProfileOp::Set(id) => {
                         *self.write_rw(&self.temp_profile_name) = Some(id.clone());
@@ -1951,6 +1952,7 @@ impl LiveUccdBackend {
                 TempProfileOp::Keep => {}
                 TempProfileOp::Clear => {
                     *self.write_rw(&self.temp_profile_name) = None;
+                    self.temp_profile_from_lease.store(false, Ordering::Release);
                 }
                 TempProfileOp::Set(id) => {
                     *self.write_rw(&self.temp_profile_name) = Some(id.clone());
@@ -2813,9 +2815,17 @@ impl LiveUccdBackend {
                 })
                 .is_some();
             if deleted {
-                let mut temp = self.write_rw(&self.temp_profile_name);
-                if temp.as_deref() == Some(profile_id) {
-                    *temp = None;
+                {
+                    let mut temp = self.write_rw(&self.temp_profile_name);
+                    if temp.as_deref() == Some(profile_id) {
+                        *temp = None;
+                        self.temp_profile_from_lease.store(false, Ordering::Release);
+                    }
+                }
+                if self.base_profile_id_for_current_power_state()
+                    != self.facade.state_store().load().desired.base_profile_id
+                {
+                    *self.lock_mutex(&self.last_applied_profile_state) = None;
                 }
             }
             return deleted;

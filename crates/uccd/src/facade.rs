@@ -652,7 +652,7 @@ impl UccdFacade {
     #[must_use]
     pub fn pending_expired_temp_profile_target_lazy(
         &self,
-        force_base_check: bool,
+        lease_expired_cleanup: bool,
         base_profile_id_fn: impl FnOnce() -> String,
     ) -> Option<(String, String)> {
         let now_ns = self.clock.awake_now().as_nanos();
@@ -681,15 +681,12 @@ impl UccdFacade {
             let base_id = base_profile_id_fn();
             return Some((lease_target, base_id));
         }
-        if converged_without_reapply
-            && !force_base_check
-            && !snap.desired.base_profile_id.is_empty()
-            && *cur == snap.desired.base_profile_id
-        {
-            return None;
-        }
         let base_id = base_profile_id_fn();
-        if *cur == base_id && converged_without_reapply {
+        if !lease_expired_cleanup
+            && *cur == base_id
+            && (base_id.is_empty() || snap.desired.base_profile_id == base_id)
+            && converged_without_reapply
+        {
             return None;
         }
         Some((base_id.clone(), base_id))

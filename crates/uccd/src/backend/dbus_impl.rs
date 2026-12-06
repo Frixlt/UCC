@@ -2368,8 +2368,12 @@ impl UccdBackend for LiveUccdBackend {
 
         // #61: If SetTempProfile applied hardware but lease acquisition was subsequently rejected,
         // immediately restore the base profile so rejected leases leave no stale hardware effect.
-        if is_set_temp && applied_temp_hw && !matches!(dto.outcome, ActionOutcome::Applied { .. }) {
-            self.reconcile_expired_temp_profile_leases();
+        if is_set_temp && applied_temp_hw {
+            if matches!(dto.outcome, ActionOutcome::Applied { .. }) {
+                self.temp_profile_from_lease.store(true, Ordering::Release);
+            } else {
+                self.reconcile_expired_temp_profile_leases();
+            }
         }
 
         // #55: After ClearTempProfile or ReleaseLease, recompute the effective temporary-profile
@@ -2537,6 +2541,7 @@ impl LiveUccdBackend {
                     let committed = self.resolve_profile_with_fan_preset(&target_profile);
                     *self.write_rw(&self.active_profile) = committed.clone();
                     *self.write_rw(&self.temp_profile_name) = None;
+                    self.temp_profile_from_lease.store(false, Ordering::Release);
                     *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
                     self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
                     committed
@@ -2555,7 +2560,7 @@ impl LiveUccdBackend {
                 self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
                 return true;
             }
-            let Some((start_epoch, prev_temp, prev_applied_state)) = ({
+            let Some((start_epoch, prev_temp, prev_from_lease, prev_applied_state)) = ({
                 let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                 let still_allowed = if allow_during_resume {
                     self.facade.allows_resume_reconcile()
@@ -2571,9 +2576,11 @@ impl LiveUccdBackend {
                 } else {
                     let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
                     let prev_temp = self.write_rw(&self.temp_profile_name).take();
+                    let prev_from_lease =
+                        self.temp_profile_from_lease.swap(false, Ordering::AcqRel);
                     let prev_applied_state =
                         self.lock_mutex(&self.last_applied_profile_state).take();
-                    Some((start_epoch, prev_temp, prev_applied_state))
+                    Some((start_epoch, prev_temp, prev_from_lease, prev_applied_state))
                 }
             }) else {
                 return false;
@@ -2583,6 +2590,8 @@ impl LiveUccdBackend {
                 if self.profile_commit_epoch.load(Ordering::SeqCst) == start_epoch {
                     let had_temp = prev_temp.is_some();
                     *self.write_rw(&self.temp_profile_name) = prev_temp;
+                    self.temp_profile_from_lease
+                        .store(prev_from_lease, Ordering::Release);
                     if had_temp {
                         *self.lock_mutex(&self.last_applied_profile_state) = prev_applied_state;
                     }
