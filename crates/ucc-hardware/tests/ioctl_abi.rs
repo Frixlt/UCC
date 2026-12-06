@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#[cfg(target_pointer_width = "64")]
 use ucc_hardware::requests::*;
 
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn test_ioctl_request_codes_match_driver_abi() {
     // General
@@ -109,7 +111,7 @@ fn test_version_buffer_len_and_utf8_conversion() {
     assert_eq!(s, "1.2.3.4.5.6.7.8.9.0");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[test]
 fn cpp_header_ioctl_abi_matches_rust_byte_for_byte() {
     use std::path::PathBuf;
