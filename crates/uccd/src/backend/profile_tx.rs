@@ -118,7 +118,11 @@ impl LiveUccdBackend {
                     device_ok = false;
                     self.set_mode_reapply_pending(true);
                 } else if let Err(e) = fc.restore_auto(self.platform.as_ref()) {
-                    warn!("Failed restoring auto fan control for non-controlled profile: {e}");
+                    if !matches!(e, ucc_hardware::PlatformError::Unsupported(_)) {
+                        warn!("Failed restoring auto fan control for non-controlled profile: {e}");
+                        device_ok = false;
+                        self.set_mode_reapply_pending(true);
+                    }
                 }
             }
         }
@@ -376,6 +380,13 @@ impl LiveUccdBackend {
                     false,
                     reapply_pending,
                 );
+            } else if is_ad_hoc_apply_profile && reapply_pending {
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
             }
             if emit_signal {
                 self.emit_profile_changed(&committed_profile);

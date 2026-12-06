@@ -533,9 +533,25 @@ impl ActionExecutor {
                                 .revoke_profile_bound(&LeaseResource::TempProfile);
                             self.set_base_profile_id_locked(profile_id.clone());
                         }
-                        ActionOutcome::Applied {
-                            generation: self.state_store.load().published_revision,
-                            data,
+                        let post_snap = self.state_store.load();
+                        if matches!(
+                            cmd,
+                            CoreCommand::SetActiveProfile { .. } | CoreCommand::ApplyProfile { .. }
+                        ) && post_snap.applied.mode_reapply_pending
+                        {
+                            ActionOutcome::PartiallyApplied {
+                                details: serde_json::json!({
+                                    "generation": post_snap.published_revision,
+                                    "mode_reapply_pending": true,
+                                    "transition_status": post_snap.transition_status.as_str(),
+                                    "data": data,
+                                }),
+                            }
+                        } else {
+                            ActionOutcome::Applied {
+                                generation: post_snap.published_revision,
+                                data,
+                            }
                         }
                     }
                     Err(err) => {

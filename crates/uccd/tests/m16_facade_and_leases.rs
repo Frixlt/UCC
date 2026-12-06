@@ -3133,3 +3133,208 @@ fn issue_57_terminal_journal_failure_preserves_committed_profile_and_disk_mappin
         Some(ucc_config::PROFILE_ID_QUIET)
     );
 }
+
+#[test]
+fn issue_73_failed_set_fans_auto_reports_partial_pending_and_retries_until_confirmed() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use ucc_contracts::{ActionOutcome, PrivilegeLevel};
+    use ucc_daemon_core::TransitionStatus;
+    use ucc_hardware::{PlatformBackend, PlatformCapabilities, PlatformError};
+
+    struct FaultyAutoFanPlatform {
+        inner: Arc<MockPlatformBackend>,
+        fail_set_fans_auto: AtomicBool,
+        successful_set_fans_auto: AtomicUsize,
+    }
+
+    impl PlatformBackend for FaultyAutoFanPlatform {
+        fn kind(&self) -> ucc_hardware::PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn read_fan_rpm(&self, fan_idx: usize) -> Result<u32, PlatformError> {
+            self.inner.read_fan_rpm(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            if self.fail_set_fans_auto.load(Ordering::SeqCst) {
+                return Err(PlatformError::Io {
+                    context: "injected set_fans_auto failure",
+                    source: std::io::Error::other("injected set_fans_auto failure"),
+                });
+            }
+            self.inner.set_fans_auto()?;
+            self.successful_set_fans_auto.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn read_perf_profile(&self) -> Result<i32, PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn read_pmsc_mode(&self) -> Result<&'static str, PlatformError> {
+            self.inner.read_pmsc_mode()
+        }
+        fn read_tcc_offset(&self) -> Result<u8, PlatformError> {
+            self.inner.read_tcc_offset()
+        }
+        fn set_tcc_offset(&self, offset_c: u8) -> Result<(), PlatformError> {
+            self.inner.set_tcc_offset(offset_c)
+        }
+        fn read_webcam(&self) -> Result<bool, PlatformError> {
+            self.inner.read_webcam()
+        }
+        fn set_webcam(&self, enabled: bool) -> Result<(), PlatformError> {
+            self.inner.set_webcam(enabled)
+        }
+        fn set_pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.inner.set_pwup(enable, level)
+        }
+        fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
+            self.inner.heartbeat_deadman()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    mock.set_fan_temp(0, 62);
+    let faulty_platform = Arc::new(FaultyAutoFanPlatform {
+        inner: Arc::clone(&mock),
+        fail_set_fans_auto: AtomicBool::new(false),
+        successful_set_fans_auto: AtomicUsize::new(0),
+    });
+    let sysfs = Arc::new(MockSysfs::new());
+    let ac_dir = tmp.path().join("sys/class/power_supply/AC0");
+    sysfs.set_file(ac_dir.join("type"), "Mains\n");
+    sysfs.set_file(ac_dir.join("online"), "1\n");
+
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "issue-73-auto-fan-fail".into(),
+            platform: faulty_platform.clone(),
+            sysfs: Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new())),
+    );
+    backend.facade().mark_running(false);
+
+    // 1. Start on manually controlled fan profile and drive at least one fan tick.
+    assert!(backend.set_active_profile(ucc_config::PROFILE_ID_HIGH_PERFORMANCE));
+    let _ = backend.tick_fans_once();
+
+    // 2. Create a profile with firmware-auto fans (`fan.use_control = false`).
+    let mut auto_prof = ucc_config::default_office_profile();
+    auto_prof.id = "issue73-auto-fans".to_string();
+    auto_prof.name = "Issue 73 Auto Fans".to_string();
+    auto_prof.fan.use_control = false;
+    assert!(backend.save_custom_profile(&serde_json::to_string(&auto_prof).unwrap()));
+
+    faulty_platform
+        .successful_set_fans_auto
+        .store(0, Ordering::SeqCst);
+    faulty_platform
+        .fail_set_fans_auto
+        .store(true, Ordering::SeqCst);
+
+    let req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.profile.set_active"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "issue73-auto-fans".to_string(),
+        }),
+        lease: None,
+    })
+    .unwrap();
+    let resp: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &req,
+        ":1.73",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+
+    assert!(
+        matches!(resp.outcome, ActionOutcome::PartiallyApplied { .. }),
+        "failed set_fans_auto handoff must return PartiallyApplied instead of Applied, got {resp:?}"
+    );
+    assert_eq!(
+        faulty_platform
+            .successful_set_fans_auto
+            .load(Ordering::SeqCst),
+        0,
+        "no successful SetFansAuto must be recorded while firmware handoff fails"
+    );
+    let snap_pending = backend.facade().state_store().load();
+    assert!(snap_pending.applied.mode_reapply_pending);
+    assert_eq!(
+        snap_pending.transition_status,
+        TransitionStatus::PartialDegraded
+    );
+
+    // 3. Clear the write fault and retry via safety lifecycle reconciliation -> confirms auto handoff and converges.
+    faulty_platform
+        .fail_set_fans_auto
+        .store(false, Ordering::SeqCst);
+    backend.reconcile_expired_temp_profile_leases();
+
+    assert!(
+        faulty_platform
+            .successful_set_fans_auto
+            .load(Ordering::SeqCst)
+            >= 1,
+        "retry reconciliation must confirm SetFansAuto on hardware"
+    );
+    let snap_converged = backend.facade().state_store().load();
+    assert!(!snap_converged.applied.mode_reapply_pending);
+    assert_eq!(
+        snap_converged.transition_status,
+        TransitionStatus::Converged
+    );
+}
