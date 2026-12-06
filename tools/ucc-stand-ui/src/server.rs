@@ -817,13 +817,16 @@ fn write_all_with_deadline(
     deadline: Instant,
 ) -> io::Result<()> {
     while !buf.is_empty() {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+        let Some(rem) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|rem| !rem.is_zero())
+        else {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "overall response write deadline exceeded",
             ));
         };
-        let _ = stream.set_write_timeout(Some(rem.max(Duration::from_millis(1))));
+        let _ = stream.set_write_timeout(Some(rem));
         match stream.write(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -861,13 +864,7 @@ fn write_http_response_with_deadline(
         write_all_with_deadline(stream, &head_buf[..head_len], deadline)?;
         write_all_with_deadline(stream, body, deadline)?;
     }
-    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "overall response write deadline exceeded before flush",
-        ));
-    };
-    let _ = stream.set_write_timeout(Some(rem.max(Duration::from_millis(1))));
+    // All response bytes have already been written to the TcpStream.
     stream.flush()
 }
 
@@ -1115,23 +1112,45 @@ mod tests {
 
     #[test]
     fn write_http_response_enforces_cumulative_write_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
         let client_handle = thread::spawn(move || {
             let _client = TcpStream::connect(addr).unwrap();
-            thread::sleep(Duration::from_millis(80));
+            let hold_until = Instant::now() + Duration::from_secs(2);
+            while !stop_c.load(Ordering::Relaxed) && Instant::now() < hold_until {
+                thread::sleep(Duration::from_millis(10));
+            }
         });
         let (server_stream, _) = listener.accept().unwrap();
-        let expired = Instant::now() - Duration::from_millis(1);
+        // Large payload exceeds loopback TCP send+recv buffers, forcing backpressure + write timeout.
+        let large_body = vec![b'x'; 16 * 1024 * 1024];
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(120);
         let err = write_http_response_with_deadline(
             &server_stream,
             "200 OK",
-            "application/json",
-            b"{}",
-            expired,
+            "application/octet-stream",
+            &large_body,
+            deadline,
         )
-        .expect_err("expired write deadline must fail closed with TimedOut");
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        .expect_err("stalled reader must trigger cumulative write deadline");
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
         client_handle.join().unwrap();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "expected TimedOut/WouldBlock, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "write deadline took too long: {elapsed:?}"
+        );
     }
 }

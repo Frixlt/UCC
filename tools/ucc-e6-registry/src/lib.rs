@@ -712,11 +712,15 @@ fn take_floor_unix_io_fault(expected: FloorUnixIoFault) -> bool {
 }
 
 /// Durable anti-downgrade floor persisted atomically across cold boots (RFC §2.3, `C05`/`C10`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DurableTrustFloor {
     pub min_schema_version: u32,
     pub last_registry_epoch: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired_legacy_v2_key_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired_legacy_v2_ed25519_keys: BTreeSet<String>,
 }
 
 impl DurableTrustFloor {
@@ -731,12 +735,35 @@ impl DurableTrustFloor {
         Ok(Self {
             min_schema_version,
             last_registry_epoch,
+            retired_legacy_v2_key_ids: BTreeSet::new(),
+            retired_legacy_v2_ed25519_keys: BTreeSet::new(),
         })
+    }
+
+    fn validate_fields(&self) -> Result<(), RegistryError> {
+        if self.min_schema_version < E6_REGISTRY_SCHEMA_VERSION {
+            return Err(RegistryError::UnsupportedSchemaVersion {
+                found: self.min_schema_version,
+                expected: E6_REGISTRY_SCHEMA_VERSION,
+            });
+        }
+        for key_id in &self.retired_legacy_v2_key_ids {
+            validate_identifier_field("retired_legacy_v2_key_ids", key_id)?;
+        }
+        for pk_hex in &self.retired_legacy_v2_ed25519_keys {
+            let pk_bytes = decode_hex_fixed::<ED25519_PUBLIC_KEY_LEN>(
+                pk_hex,
+                "retired_legacy_v2_ed25519_keys",
+            )?;
+            let _ = parse_canonical_ed25519_vk(&pk_bytes, "retired_legacy_v2_ed25519_keys")?;
+        }
+        Ok(())
     }
 
     /// Atomically persists the floor to `path` (`create_new` + `write` + `sync_all` + `rename` + parent dir `sync_all`).
     pub fn save_atomic(&self, path: &Path) -> Result<(), RegistryError> {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        self.validate_fields()?;
         let json = serde_json::to_string_pretty(self).map_err(|e| RegistryError::IoError {
             reason: e.to_string(),
         })?;
@@ -748,15 +775,33 @@ impl DurableTrustFloor {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("e6_trust_floor.json");
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| RegistryError::IoError {
-                reason: e.to_string(),
-            })?;
+        let mut created: Option<(std::path::PathBuf, fs::File)> = None;
+        for _ in 0..16 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(RegistryError::IoError {
+                        reason: e.to_string(),
+                    });
+                }
+            }
+        }
+        let (tmp_path, mut f) = created.ok_or_else(|| RegistryError::IoError {
+            reason: format!(
+                "exhausted temporary file retry attempts while saving {}",
+                path.display()
+            ),
+        })?;
         let write_res: Result<(), RegistryError> = (|| {
             f.write_all(json.as_bytes())
                 .map_err(|e| RegistryError::IoError {
@@ -827,12 +872,7 @@ impl DurableTrustFloor {
             serde_json::from_str(&raw).map_err(|e| RegistryError::MalformedBundleJson {
                 reason: e.to_string(),
             })?;
-        if floor.min_schema_version < E6_REGISTRY_SCHEMA_VERSION {
-            return Err(RegistryError::UnsupportedSchemaVersion {
-                found: floor.min_schema_version,
-                expected: E6_REGISTRY_SCHEMA_VERSION,
-            });
-        }
+        floor.validate_fields()?;
         Ok(floor)
     }
 }
@@ -963,8 +1003,8 @@ impl UpgradeBundleV2ToV3 {
         let mut seen_ed_pks = BTreeSet::new();
         let mut seen_ml_pks = BTreeSet::new();
         let mut saw_v2_anchor = false;
-        let mut revoked_legacy_v2_key_ids = BTreeSet::new();
-        let mut revoked_legacy_v2_ed25519_keys = BTreeSet::new();
+        let mut retired_legacy_v2_key_ids = BTreeSet::new();
+        let mut retired_legacy_v2_ed25519_keys = BTreeSet::new();
         for (map_key, rec) in &self.keys {
             match rec {
                 VersionedKeyRecord::V2(v2) => {
@@ -1042,11 +1082,10 @@ impl UpgradeBundleV2ToV3 {
                                     });
                                 }
                             }
-                            revoked_legacy_v2_key_ids.insert(v2.key_id.clone());
-                            revoked_legacy_v2_ed25519_keys
-                                .insert(v2.ed25519_public_key_hex.clone());
                         }
                     }
+                    retired_legacy_v2_key_ids.insert(v2.key_id.clone());
+                    retired_legacy_v2_ed25519_keys.insert(v2.ed25519_public_key_hex.clone());
                     if v2.key_id == trusted_v2_key_id {
                         if v2.ed25519_public_key_hex != trusted_v2_ed25519_pk_hex {
                             return Err(RegistryError::IllegalKeyTransition {
@@ -1155,8 +1194,8 @@ impl UpgradeBundleV2ToV3 {
             min_schema_version: E6_REGISTRY_SCHEMA_VERSION,
             keys: v3_keys,
             records: BTreeMap::new(),
-            revoked_legacy_v2_key_ids,
-            revoked_legacy_v2_ed25519_keys,
+            retired_legacy_v2_key_ids,
+            retired_legacy_v2_ed25519_keys,
         })
     }
 }
@@ -1263,8 +1302,8 @@ pub struct TrustedE6Registry {
     min_schema_version: u32,
     keys: BTreeMap<String, SigningKeyRecord>,
     records: BTreeMap<String, SignedEvidenceRecord>,
-    revoked_legacy_v2_key_ids: BTreeSet<String>,
-    revoked_legacy_v2_ed25519_keys: BTreeSet<String>,
+    retired_legacy_v2_key_ids: BTreeSet<String>,
+    retired_legacy_v2_ed25519_keys: BTreeSet<String>,
 }
 
 impl Default for TrustedE6Registry {
@@ -1274,8 +1313,8 @@ impl Default for TrustedE6Registry {
             min_schema_version: E6_REGISTRY_SCHEMA_VERSION,
             keys: BTreeMap::new(),
             records: BTreeMap::new(),
-            revoked_legacy_v2_key_ids: BTreeSet::new(),
-            revoked_legacy_v2_ed25519_keys: BTreeSet::new(),
+            retired_legacy_v2_key_ids: BTreeSet::new(),
+            retired_legacy_v2_ed25519_keys: BTreeSet::new(),
         }
     }
 }
@@ -1297,12 +1336,7 @@ impl TrustedE6Registry {
         floor: DurableTrustFloor,
         anchors: BTreeMap<String, SigningKeyRecord>,
     ) -> Result<Self, RegistryError> {
-        if floor.min_schema_version < E6_REGISTRY_SCHEMA_VERSION {
-            return Err(RegistryError::UnsupportedSchemaVersion {
-                found: floor.min_schema_version,
-                expected: E6_REGISTRY_SCHEMA_VERSION,
-            });
-        }
+        floor.validate_fields()?;
         let mut seen_ed_pks = BTreeSet::new();
         let mut seen_ml_pks = BTreeSet::new();
         for (map_key, key_rec) in &anchors {
@@ -1312,7 +1346,16 @@ impl TrustedE6Registry {
                     inner_id: key_rec.key_id.clone(),
                 });
             }
-            if !seen_ed_pks.insert(key_rec.ed25519_public_key_hex.as_str()) {
+            if floor.retired_legacy_v2_key_ids.contains(&key_rec.key_id) {
+                return Err(RegistryError::DuplicateKeyId {
+                    key_id: key_rec.key_id.clone(),
+                });
+            }
+            if floor
+                .retired_legacy_v2_ed25519_keys
+                .contains(&key_rec.ed25519_public_key_hex)
+                || !seen_ed_pks.insert(key_rec.ed25519_public_key_hex.as_str())
+            {
                 return Err(RegistryError::DuplicatePublicKey {
                     public_key_hex: key_rec.ed25519_public_key_hex.clone(),
                 });
@@ -1329,8 +1372,8 @@ impl TrustedE6Registry {
             min_schema_version: floor.min_schema_version,
             keys: anchors,
             records: BTreeMap::new(),
-            revoked_legacy_v2_key_ids: BTreeSet::new(),
-            revoked_legacy_v2_ed25519_keys: BTreeSet::new(),
+            retired_legacy_v2_key_ids: floor.retired_legacy_v2_key_ids,
+            retired_legacy_v2_ed25519_keys: floor.retired_legacy_v2_ed25519_keys,
         })
     }
 
@@ -1339,6 +1382,8 @@ impl TrustedE6Registry {
         DurableTrustFloor {
             min_schema_version: self.min_schema_version,
             last_registry_epoch: self.registry_epoch,
+            retired_legacy_v2_key_ids: self.retired_legacy_v2_key_ids.clone(),
+            retired_legacy_v2_ed25519_keys: self.retired_legacy_v2_ed25519_keys.clone(),
         }
     }
 
@@ -1370,7 +1415,7 @@ impl TrustedE6Registry {
         ml_dsa_87_public_key_hex: &str,
     ) -> Result<(), RegistryError> {
         if self
-            .revoked_legacy_v2_ed25519_keys
+            .retired_legacy_v2_ed25519_keys
             .contains(ed25519_public_key_hex)
             || self
                 .keys
@@ -1415,7 +1460,7 @@ impl TrustedE6Registry {
         for prefix in &allowed_capability_prefixes {
             validate_identifier_field("allowed_capability_prefixes", prefix)?;
         }
-        if self.keys.contains_key(&key_id) || self.revoked_legacy_v2_key_ids.contains(&key_id) {
+        if self.keys.contains_key(&key_id) || self.retired_legacy_v2_key_ids.contains(&key_id) {
             return Err(RegistryError::DuplicateKeyId { key_id });
         }
         self.ensure_unique_public_keys(&ed25519_public_key_hex, &ml_dsa_87_public_key_hex)?;
@@ -1477,7 +1522,7 @@ impl TrustedE6Registry {
             validate_identifier_field("new_allowed_capability_prefixes", prefix)?;
         }
         if self.keys.contains_key(&new_key_id)
-            || self.revoked_legacy_v2_key_ids.contains(&new_key_id)
+            || self.retired_legacy_v2_key_ids.contains(&new_key_id)
         {
             return Err(RegistryError::DuplicateKeyId { key_id: new_key_id });
         }
@@ -1752,13 +1797,13 @@ impl TrustedE6Registry {
                     inner_id: key_rec.key_id.clone(),
                 });
             }
-            if self.revoked_legacy_v2_key_ids.contains(&key_rec.key_id) {
+            if self.retired_legacy_v2_key_ids.contains(&key_rec.key_id) {
                 return Err(RegistryError::DuplicateKeyId {
                     key_id: key_rec.key_id.clone(),
                 });
             }
             if self
-                .revoked_legacy_v2_ed25519_keys
+                .retired_legacy_v2_ed25519_keys
                 .contains(&key_rec.ed25519_public_key_hex)
                 || !seen_ed_pks.insert(key_rec.ed25519_public_key_hex.as_str())
             {
@@ -2968,7 +3013,7 @@ mod tests {
             "expected DurabilityUncertain, got {err:?}"
         );
         // Conservative in-memory floor retains raised epoch 7 rather than downgrading.
-        let reg = TrustedE6Registry::with_durable_floor(raised).unwrap();
+        let reg = TrustedE6Registry::with_durable_floor(raised.clone()).unwrap();
         assert_eq!(reg.registry_epoch(), 7);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2995,7 +3040,7 @@ mod tests {
             matches!(err, RegistryError::DurabilityUncertain { .. }),
             "expected DurabilityUncertain, got {err:?}"
         );
-        let reg = TrustedE6Registry::with_durable_floor(raised).unwrap();
+        let reg = TrustedE6Registry::with_durable_floor(raised.clone()).unwrap();
         assert_eq!(reg.registry_epoch(), 9);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3115,8 +3160,123 @@ mod tests {
                 vec![],
             ),
             Err(RegistryError::DuplicatePublicKey {
+                public_key_hex: v2_revoked_pk_hex.clone(),
+            })
+        );
+
+        // Reusing RotatedOut legacy v2 root key_id or Ed25519 public key must also fail.
+        assert_eq!(
+            reg.register_public_key(
+                "maint-v2-root",
+                "release-maintainer",
+                fresh_signer.ed25519_public_key_hex(),
+                fresh_signer.ml_dsa_87_public_key_hex(),
+                None,
+                vec![],
+            ),
+            Err(RegistryError::DuplicateKeyId {
+                key_id: "maint-v2-root".to_string(),
+            })
+        );
+        assert_eq!(
+            reg.register_public_key(
+                "maint-v3-reused-root-ed",
+                "release-maintainer",
+                v2_anchor_pk_hex.clone(),
+                fresh_signer.ml_dsa_87_public_key_hex(),
+                None,
+                vec![],
+            ),
+            Err(RegistryError::DuplicatePublicKey {
+                public_key_hex: v2_anchor_pk_hex,
+            })
+        );
+
+        // Persist DurableTrustFloor and verify cold-boot restoration + verify_bundle enforcement.
+        let dir = std::env::temp_dir().join(format!("ucc_e6_v2_retire_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let floor_path = dir.join("trust_floor.json");
+        reg.durable_floor().save_atomic(&floor_path).unwrap();
+        let loaded_floor = DurableTrustFloor::load(&floor_path).unwrap();
+        let cold_reg =
+            TrustedE6Registry::with_durable_floor_and_anchors(loaded_floor, reg.keys().clone())
+                .unwrap();
+
+        // Signed bundle attempting to re-register revoked legacy v2 key_id must fail verify_bundle.
+        let mut keys_reuse_id = cold_reg.keys().clone();
+        keys_reuse_id.insert(
+            "maint-v2-revoked".to_string(),
+            SigningKeyRecord {
+                key_id: "maint-v2-revoked".to_string(),
+                ed25519_public_key_hex: fresh_signer.ed25519_public_key_hex(),
+                ml_dsa_87_public_key_hex: fresh_signer.ml_dsa_87_public_key_hex(),
+                key_fingerprint_sha256: fresh_signer.key_fingerprint_sha256(),
+                owner_role: "release-maintainer".to_string(),
+                status: KeyStatus::Active,
+                created_at_epoch: 6,
+                expires_at_epoch: None,
+                allowed_capability_prefixes: vec![],
+                revocation_reason: None,
+            },
+        );
+        let bundle_reuse_id = v3_signer
+            .sign_bundle(6, keys_reuse_id, BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            cold_reg.verify_bundle(&bundle_reuse_id),
+            Err(RegistryError::DuplicateKeyId {
+                key_id: "maint-v2-revoked".to_string(),
+            })
+        );
+
+        // Signed bundle attempting to reuse revoked legacy v2 Ed25519 key under new key_id must fail verify_bundle.
+        let mut keys_reuse_ed = cold_reg.keys().clone();
+        let reused_fp = validate_and_fingerprint_public_keys(
+            "maint-v3-reused-ed",
+            &v2_revoked_pk_hex,
+            &fresh_signer.ml_dsa_87_public_key_hex(),
+        )
+        .unwrap();
+        keys_reuse_ed.insert(
+            "maint-v3-reused-ed".to_string(),
+            SigningKeyRecord {
+                key_id: "maint-v3-reused-ed".to_string(),
+                ed25519_public_key_hex: v2_revoked_pk_hex.clone(),
+                ml_dsa_87_public_key_hex: fresh_signer.ml_dsa_87_public_key_hex(),
+                key_fingerprint_sha256: reused_fp,
+                owner_role: "release-maintainer".to_string(),
+                status: KeyStatus::Active,
+                created_at_epoch: 6,
+                expires_at_epoch: None,
+                allowed_capability_prefixes: vec![],
+                revocation_reason: None,
+            },
+        );
+        let bundle_reuse_ed = v3_signer
+            .sign_bundle(6, keys_reuse_ed, BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            cold_reg.verify_bundle(&bundle_reuse_ed),
+            Err(RegistryError::DuplicatePublicKey {
                 public_key_hex: v2_revoked_pk_hex,
             })
         );
+
+        // save_atomic must refuse invalid min_schema_version < 3 constructed directly.
+        let invalid_floor = DurableTrustFloor {
+            min_schema_version: 2,
+            last_registry_epoch: 6,
+            retired_legacy_v2_key_ids: BTreeSet::new(),
+            retired_legacy_v2_ed25519_keys: BTreeSet::new(),
+        };
+        assert_eq!(
+            invalid_floor.save_atomic(&floor_path),
+            Err(RegistryError::UnsupportedSchemaVersion {
+                found: 2,
+                expected: E6_REGISTRY_SCHEMA_VERSION,
+            })
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

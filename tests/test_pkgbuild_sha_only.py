@@ -165,6 +165,20 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
                     )
                 )
 
+    def test_rejects_cr_and_non_lf_line_separator_injection(self) -> None:
+        for sep in ("\r", "\x0b", "\x0c", "\u2028", "\u2029"):
+            with self.subTest(sep=repr(sep)):
+                self.assertFalse(
+                    is_pkgbuild_sha_only_diff(
+                        "M\tPKGBUILD\n",
+                        ":100644 100644 1111111 2222222 M\tPKGBUILD\n",
+                        _make_unified(
+                            f"-_release_sha256='{SHA_A}'",
+                            f"+_release_sha256='{SHA_B}'{sep}; echo pwned",
+                        ),
+                    )
+                )
+
     def test_non_pull_request_events_return_false(self) -> None:
         for ev in ("push", "workflow_dispatch", "schedule"):
             with self.subTest(ev=ev):

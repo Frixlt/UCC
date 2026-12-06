@@ -542,7 +542,11 @@ def check_traceability_graph(
 
     def dfs(node: str, stack: list[str]) -> None:
         color[node] = GRAY
-        for dep in by_id[node].get("dependencies", []):
+        deps = by_id[node].get("dependencies", [])
+        if not isinstance(deps, list):
+            color[node] = BLACK
+            return
+        for dep in deps:
             if dep not in by_id:
                 continue
             if color[dep] == GRAY:
@@ -1144,7 +1148,36 @@ JPEG_SOF_MARKERS: frozenset[int] = frozenset(
 WEBP_ALLOWED_CHUNKS: frozenset[bytes] = frozenset(
     {b"VP8 ", b"VP8L", b"VP8X", b"ANIM", b"ANMF", b"ALPH", b"ICCP", b"EXIF", b"XMP "}
 )
-WEBP_BITSTREAM_CHUNKS: frozenset[bytes] = frozenset({b"VP8 ", b"VP8L", b"VP8X"})
+WEBP_BITSTREAM_CHUNKS: frozenset[bytes] = frozenset({b"VP8 ", b"VP8L", b"ANMF"})
+ICNS_PNG_OR_JP2_TYPES: frozenset[bytes] = frozenset(
+    {
+        b"ic04",
+        b"ic05",
+        b"ic07",
+        b"ic08",
+        b"ic09",
+        b"ic10",
+        b"ic11",
+        b"ic12",
+        b"ic13",
+        b"ic14",
+        b"icp4",
+        b"icp5",
+        b"icp6",
+    }
+)
+ICNS_LEGACY_MAX_PAYLOAD: dict[bytes, int] = {
+    b"is32": 4096,
+    b"il32": 16384,
+    b"ih32": 32768,
+    b"it32": 65536,
+    b"s8mk": 1024,
+    b"l8mk": 4096,
+    b"h8mk": 16384,
+    b"t8mk": 65536,
+    b"TOC ": 4096,
+    b"icnV": 4,
+}
 
 
 def _is_valid_jpeg_structure(data: bytes) -> bool:
@@ -1200,6 +1233,44 @@ def _is_valid_jpeg_structure(data: bytes) -> bool:
     return False
 
 
+def _is_valid_ico_dib(data: bytes, img_offset: int, size: int) -> bool:
+    """Validate BITMAPINFOHEADER fields and expected XOR+AND pixel payload size for an ICO DIB entry."""
+    if size < 40:
+        return False
+    (
+        bi_size,
+        bi_width,
+        bi_height,
+        bi_planes,
+        bi_bit_count,
+        bi_compression,
+        _bi_size_image,
+        _bi_xppm,
+        _bi_yppm,
+        bi_clr_used,
+        _bi_clr_important,
+    ) = struct.unpack_from("<IiiHHIIiiII", data, img_offset)
+    if bi_size != 40:
+        return False
+    if bi_width <= 0 or bi_width > 256 or bi_height <= 0 or bi_height > 512 or (bi_height % 2) != 0:
+        return False
+    if bi_planes != 1 or bi_bit_count not in (1, 4, 8, 16, 24, 32) or bi_compression != 0:
+        return False
+    height = bi_height // 2
+    if bi_bit_count <= 8:
+        max_colors = 1 << bi_bit_count
+        if bi_clr_used > max_colors:
+            return False
+        palette_bytes = (bi_clr_used if bi_clr_used > 0 else max_colors) * 4
+    else:
+        palette_bytes = 0
+    xor_stride = ((bi_width * bi_bit_count + 31) // 32) * 4
+    and_stride = ((bi_width + 31) // 32) * 4
+    xor_only = 40 + palette_bytes + xor_stride * height
+    full_expected = xor_only + and_stride * height
+    return (xor_only <= size <= xor_only + 16) or (full_expected <= size <= full_expected + 64)
+
+
 def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
     """Validate ICONDIR header, entry bounds, entry payloads (PNG or DIB), non-overlapping spans, and EOF coverage."""
     total = len(data)
@@ -1220,7 +1291,7 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
         if data.startswith(b"\x89PNG\r\n\x1a\n", img_offset, img_offset + size):
             if not _is_valid_png_structure(data[img_offset : img_offset + size], check_acpi=check_acpi):
                 return False
-        elif not (size >= 40 and struct.unpack_from("<I", data, img_offset)[0] == 40):
+        elif not _is_valid_ico_dib(data, img_offset, size):
             return False
         spans.append((img_offset, img_offset + size))
     spans.sort()
@@ -1235,7 +1306,7 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
 
 
 def _is_valid_webp_structure(data: bytes) -> bool:
-    """Walk WebP RIFF chunks to exact EOF, requiring allowlisted FourCCs and a bitstream chunk."""
+    """Walk WebP RIFF chunks to exact EOF, requiring allowlisted FourCCs, valid VP8X/bitstream headers."""
     total = len(data)
     if total < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
         return False
@@ -1251,17 +1322,33 @@ def _is_valid_webp_structure(data: bytes) -> bool:
         if fourcc not in WEBP_ALLOWED_CHUNKS:
             return False
         padded_size = chunk_size + (chunk_size & 1)
-        chunk_end = offset + 8 + padded_size
+        payload_start = offset + 8
+        chunk_end = payload_start + padded_size
         if chunk_end > total:
             return False
-        if fourcc in WEBP_BITSTREAM_CHUNKS:
+        if fourcc == b"VP8X":
+            if chunk_size != 10:
+                return False
+        elif fourcc == b"VP8 ":
+            # RFC 6386 keyframe start code 0x9d 0x01 0x2a at bytes 3..6 of VP8 bitstream.
+            if chunk_size < 10 or data[payload_start + 3 : payload_start + 6] != b"\x9d\x01\x2a":
+                return False
+            saw_bitstream = True
+        elif fourcc == b"VP8L":
+            # WebP lossless bitstream signature byte 0x2f at offset 0.
+            if chunk_size < 5 or data[payload_start] != 0x2F:
+                return False
+            saw_bitstream = True
+        elif fourcc in WEBP_BITSTREAM_CHUNKS:
+            if chunk_size < 16:
+                return False
             saw_bitstream = True
         offset = chunk_end
     return saw_bitstream and offset == total
 
 
 def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
-    """Walk ICNS elements to exact EOF, validating ASCII OSTypes and embedded PNG payloads."""
+    """Walk ICNS elements to exact EOF, requiring allowlisted Apple OSTypes and valid payloads."""
     total = len(data)
     if total < 8 or data[:4] != b"icns":
         return False
@@ -1273,16 +1360,27 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
         if offset + 8 > total:
             return False
         ostype = data[offset : offset + 4]
-        if not all(0x20 <= b <= 0x7E for b in ostype):
-            return False
         elem_len = struct.unpack_from(">I", data, offset + 4)[0]
         if elem_len < 8 or offset + elem_len > total:
             return False
         payload_start = offset + 8
         payload_end = offset + elem_len
-        if data.startswith(b"\x89PNG\r\n\x1a\n", payload_start, payload_end) and not _is_valid_png_structure(
-            data[payload_start:payload_end], check_acpi=check_acpi
-        ):
+        payload_len = payload_end - payload_start
+        if ostype in ICNS_PNG_OR_JP2_TYPES:
+            if data.startswith(b"\x89PNG\r\n\x1a\n", payload_start, payload_end):
+                if not _is_valid_png_structure(
+                    data[payload_start:payload_end], check_acpi=check_acpi
+                ):
+                    return False
+            elif data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n", payload_start, payload_end):
+                if payload_len < 24:
+                    return False
+            else:
+                return False
+        elif ostype in ICNS_LEGACY_MAX_PAYLOAD:
+            if payload_len == 0 or payload_len > ICNS_LEGACY_MAX_PAYLOAD[ostype]:
+                return False
+        else:
             return False
         offset = payload_end
         elem_count += 1
@@ -1291,16 +1389,18 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
 
 def _has_valid_image_magic(suffix: str, data: bytes, check_acpi: bool = True) -> bool:
     """Validate magic bytes and structural integrity for allowlisted image extensions."""
+    if check_acpi and _find_acpi_binary_signature(data) is not None:
+        return False
     if suffix == ".png":
-        return _is_valid_png_structure(data, check_acpi=check_acpi)
+        return _is_valid_png_structure(data, check_acpi=False)
     if suffix in (".jpg", ".jpeg"):
         return _is_valid_jpeg_structure(data)
     if suffix == ".webp":
         return _is_valid_webp_structure(data)
     if suffix == ".ico":
-        return _is_valid_ico_structure(data, check_acpi=check_acpi)
+        return _is_valid_ico_structure(data, check_acpi=False)
     if suffix == ".icns":
-        return _is_valid_icns_structure(data, check_acpi=check_acpi)
+        return _is_valid_icns_structure(data, check_acpi=False)
     return False
 
 

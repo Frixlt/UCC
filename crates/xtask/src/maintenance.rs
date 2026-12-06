@@ -1144,7 +1144,12 @@ pub fn prepare_deployment(
         })
         .unwrap_or_else(|| "1".to_string());
     let version = format!("{base_version}.r{revision}.g{commit_prefix}-1");
-    let full_pkgver = format!("{epoch}:{version}");
+    let epoch_prefix = if epoch == "0" {
+        String::new()
+    } else {
+        format!("{epoch}:")
+    };
+    let full_pkgver = format!("{epoch_prefix}{version}");
 
     let mut metadata = vec![
         format!("pkgname = {PACKAGE_NAME}"),
@@ -1157,8 +1162,12 @@ pub fn prepare_deployment(
         "arch = x86_64".to_string(),
         "license = GPL-3.0-or-later".to_string(),
         "backup = etc/ucc/settings".to_string(),
-        format!("provides = uniwill-control-center={epoch}:{base_version}"),
+        format!("provides = uniwill-control-center={epoch_prefix}{base_version}"),
+        format!("provides = frixit-control-center={epoch_prefix}{base_version}"),
         "conflict = uniwill-control-center".to_string(),
+        "conflict = uniwill-control-center-mechrevo".to_string(),
+        "conflict = frixit-control-center".to_string(),
+        "replaces = frixit-control-center".to_string(),
     ];
     for dep in [
         "qt6-base",
@@ -1228,7 +1237,7 @@ pub fn prepare_deployment(
 
     let manifest = json!({
         "commit": commit,
-        "version": version,
+        "version": full_pkgver,
         "package": package_name,
         "packageSha256": file_sha256(&package_path)?,
         "inputs": fingerprints,

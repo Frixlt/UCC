@@ -6,7 +6,7 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
@@ -180,10 +180,11 @@ fn main() -> ExitCode {
     match mode {
         CliMode::Tui => write_stdout_clean(render_tui_frame(&session, 80).as_bytes()),
         CliMode::TuiInteractive => {
-            let use_ansi = io::stdout().is_terminal();
+            // Stay on the primary screen (use_ansi = false) in the cooked-mode CLI REPL so
+            // SIGINT (Ctrl-C) / SIGTERM never leaves the user's terminal stranded in alt-screen.
             let stdin = io::stdin();
             let stdout = io::stdout();
-            match run_interactive_tui(&mut session, stdin.lock(), stdout.lock(), 80, use_ansi) {
+            match run_interactive_tui(&mut session, stdin.lock(), stdout.lock(), 80, false) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
                 Err(err) => {

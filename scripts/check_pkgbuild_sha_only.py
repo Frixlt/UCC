@@ -53,29 +53,49 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
     if raw_paths != set(changed_paths):
         return False
 
-    # Group +/- lines per file section when `diff --git` headers are present (multi-file
-    # or full git diff), or treat as a single file section when unified_diff is a raw hunk.
+    # Fail closed on CR or non-LF Unicode/ASCII line separators that could split a malicious
+    # payload across apparent lines when parsed by `.splitlines()` or universal newlines.
+    if any(ch in unified_diff for ch in ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")):
+        return False
+
+    # Group +/- lines per file section, requiring explicit `@@ ` hunk headers and rejecting
+    # any unexpected non-`+/-` line once inside a hunk.
     sections: list[list[str]] = []
     current: list[str] | None = None
     in_hunk = False
-    for line in unified_diff.splitlines():
+    saw_hunk = False
+    lines = unified_diff.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    for line in lines:
         if line.startswith("diff --git "):
+            if current is not None and not saw_hunk:
+                return False
             current = []
             sections.append(current)
             in_hunk = False
+            saw_hunk = False
             continue
         if line.startswith("@@ "):
-            in_hunk = True
-            continue
-        if not in_hunk and (line.startswith("+++ ") or line.startswith("--- ")):
-            continue
-        if line.startswith("\\"):
-            return False
-        if line.startswith(("+", "-")):
             if current is None:
                 current = []
                 sections.append(current)
+            in_hunk = True
+            saw_hunk = True
+            continue
+        if not in_hunk:
+            if line.startswith(("+++ ", "--- ", "index ", "old mode ", "new mode ")):
+                continue
+            return False
+        if line.startswith("\\"):
+            return False
+        if line.startswith(("+", "-")):
+            assert current is not None
             current.append(line)
+        else:
+            return False
+    if current is not None and not saw_hunk:
+        return False
 
     if len(sections) != len(changed_paths):
         return False
@@ -98,9 +118,8 @@ def _run_git(repo_root: pathlib.Path, args: list[str]) -> str:
         ["git", "-C", str(repo_root), *args],
         check=True,
         capture_output=True,
-        text=True,
     )
-    return proc.stdout
+    return proc.stdout.decode("utf-8", errors="strict")
 
 
 def detect_pkgbuild_sha_only(

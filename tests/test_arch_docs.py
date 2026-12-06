@@ -881,14 +881,30 @@ BLOCKED
         )
         self.assertFalse(check_arch_docs._is_valid_png_structure(private_chunk_png))
 
-        # 2. WebP: walk RIFF chunks to exact EOF, require allowlisted FourCCs & bitstream chunk
-        webp_body = b"WEBP" + b"VP8 " + struct.pack("<I", 4) + b"\x00\x01\x02\x03"
+        # 2. WebP: walk RIFF chunks to exact EOF, require allowlisted FourCCs & valid bitstream headers
+        vp8_payload = b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"
+        webp_body = b"WEBP" + b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload
         valid_webp = b"RIFF" + struct.pack("<I", len(webp_body)) + webp_body
         self.assertTrue(check_arch_docs._has_valid_image_magic(".webp", valid_webp))
-        # Odd-sized chunk with 1-byte RIFF pad passes
-        odd_webp_body = b"WEBP" + b"VP8L" + struct.pack("<I", 3) + b"\x01\x02\x03\x00"
+        # Odd-sized VP8L chunk with 0x2f signature and 1-byte RIFF pad passes
+        vp8l_payload = b"\x2f\x00\x00\x00\x00"
+        odd_webp_body = b"WEBP" + b"VP8L" + struct.pack("<I", len(vp8l_payload)) + vp8l_payload + b"\x00"
         valid_odd_webp = b"RIFF" + struct.pack("<I", len(odd_webp_body)) + odd_webp_body
         self.assertTrue(check_arch_docs._has_valid_image_magic(".webp", valid_odd_webp))
+        # Container-wrapping bypass: >=64 KiB raw blob wrapped in VP8X or invalid VP8/VP8L rejected
+        big_blob = b"\x55" * (65 * 1024)
+        vp8x_blob = b"WEBP" + b"VP8X" + struct.pack("<I", len(big_blob)) + big_blob
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".webp", b"RIFF" + struct.pack("<I", len(vp8x_blob)) + vp8x_blob
+            )
+        )
+        vp8_blob = b"WEBP" + b"VP8 " + struct.pack("<I", len(big_blob)) + big_blob
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".webp", b"RIFF" + struct.pack("<I", len(vp8_blob)) + vp8_blob
+            )
+        )
         self.assertFalse(check_arch_docs._has_valid_image_magic(".webp", valid_webp + b"trailing"))
         # Container-wrapping bypass: unknown FourCC rejected
         fake_chunk_body = b"WEBP" + b"VP8 " + struct.pack("<I", 4) + b"\x00" * 4 + b"FAKE" + struct.pack("<I", 4) + b"dump"
@@ -912,10 +928,23 @@ BLOCKED
             )
         )
 
-        # 3. ICNS: walk elements to exact EOF, validate ASCII OSTypes & embedded PNG payloads
-        icns_payload = b"ic07" + struct.pack(">I", 12) + b"\x00\x01\x02\x03"
+        # 3. ICNS: walk elements to exact EOF, validate allowlisted Apple OSTypes & embedded PNG payloads
+        icns_payload = b"is32" + struct.pack(">I", 12) + b"\x00\x01\x02\x03"
         valid_icns = b"icns" + struct.pack(">I", 8 + len(icns_payload)) + icns_payload
         self.assertTrue(check_arch_docs._has_valid_image_magic(".icns", valid_icns))
+        # Container-wrapping bypass: arbitrary OSType or >=64 KiB raw blob inside ic07 rejected
+        dump_elem = b"DUMP" + struct.pack(">I", 8 + len(big_blob)) + big_blob
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".icns", b"icns" + struct.pack(">I", 8 + len(dump_elem)) + dump_elem
+            )
+        )
+        raw_ic07_elem = b"ic07" + struct.pack(">I", 8 + len(big_blob)) + big_blob
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".icns", b"icns" + struct.pack(">I", 8 + len(raw_ic07_elem)) + raw_ic07_elem
+            )
+        )
         # Valid ICNS with embedded valid PNG passes
         icns_png_elem = b"ic08" + struct.pack(">I", 8 + len(valid_png)) + valid_png
         valid_icns_png = b"icns" + struct.pack(">I", 8 + len(icns_png_elem)) + icns_png_elem
@@ -979,7 +1008,8 @@ BLOCKED
 
         # 5. ICO: ICONDIR entry bounds, entry payload validation (PNG or DIB), non-overlapping spans, and EOF coverage
         entry1_data = valid_png
-        entry2_data = struct.pack("<I", 40) + b"\x22" * 36
+        # Valid 2x2 32-bpp DIB (biHeight=4 for XOR+AND): 40 + 2*2*4 (XOR) + 2*4 (AND) = 64 bytes
+        entry2_data = struct.pack("<IiiHHIIiiII", 40, 2, 4, 1, 32, 0, 24, 0, 0, 0, 0) + b"\x22" * 24
         dir_end = 6 + 2 * 16
         e1_off = dir_end
         e2_off = dir_end + len(entry1_data)
@@ -1032,6 +1062,16 @@ BLOCKED
             + b"\x00" * 32
         )
         self.assertFalse(check_arch_docs._has_valid_image_magic(".ico", oob_ico))
+        # Container-wrapping bypass: >=64 KiB raw dump wrapped behind fake biSize=40 DIB header rejected
+        fake_dib_blob = struct.pack("<I", 40) + b"\x22" * 36 + big_blob
+        fake_dib_ico = (
+            struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, len(fake_dib_blob), 22)
+            + fake_dib_blob
+        )
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".ico", fake_dib_ico))
+        # _has_valid_image_magic respects check_acpi=True uniformly for .jpg and .webp
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".webp", valid_webp + b"DSDT"))
 
     def test_leak_guard_blocks_new_archive_extensions_and_numeric_ec_operation_region(self) -> None:
         numeric_ec_0x03 = (
@@ -1244,6 +1284,94 @@ BLOCKED
             with self.assertRaises(SystemExit) as cm:
                 check_arch_docs.main(["--mode", "auto", "--release-version", "1.2.0", "--pqc-verifier", ""])
         self.assertEqual(cm.exception.code, 2)
+
+    def test_load_trust_anchors_and_release_gate_negative_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root_dir = Path(tmp)
+            ev_dir = root_dir / "evidence"
+            ev_dir.mkdir(parents=True)
+            anchors_path = ev_dir / "trust_anchors.json"
+
+            # Duplicate key_id rejected
+            fp0 = check_arch_docs.compute_hybrid_key_fingerprint("00" * 32, "00" * 2592)
+            fp1 = check_arch_docs.compute_hybrid_key_fingerprint("11" * 32, "11" * 2592)
+            dup_anchor = {
+                "schema_version": 3,
+                "signers": [
+                    {
+                        "key_id": "k1",
+                        "algorithm": "hybrid-ed25519-ml-dsa-87",
+                        "ed25519_public_key_hex": "00" * 32,
+                        "ml_dsa_87_public_key_hex": "00" * 2592,
+                        "key_fingerprint_sha256": fp0,
+                        "status": "active",
+                        "allowed_workflows": ["ci-release"],
+                    },
+                    {
+                        "key_id": "k1",
+                        "algorithm": "hybrid-ed25519-ml-dsa-87",
+                        "ed25519_public_key_hex": "11" * 32,
+                        "ml_dsa_87_public_key_hex": "11" * 2592,
+                        "key_fingerprint_sha256": fp1,
+                        "status": "active",
+                        "allowed_workflows": ["ci-release"],
+                    },
+                ],
+            }
+            anchors_path.write_text(json.dumps(dup_anchor), encoding="utf-8")
+            _, errs = check_arch_docs._load_trust_anchors(anchors_path)
+            self.assertTrue(any("duplicate" in e.lower() for e in errs), f"got {errs}")
+
+            # Fingerprint mismatch rejected
+            fp2 = check_arch_docs.compute_hybrid_key_fingerprint("aa" * 32, "bb" * 2592)
+            base_signer = {
+                "key_id": "k2",
+                "algorithm": "hybrid-ed25519-ml-dsa-87",
+                "ed25519_public_key_hex": "aa" * 32,
+                "ml_dsa_87_public_key_hex": "bb" * 2592,
+                "key_fingerprint_sha256": fp2,
+                "status": "active",
+                "allowed_workflows": ["ci-release"],
+            }
+            anchors_path.write_text(
+                json.dumps({"schema_version": 3, "signers": [{**base_signer, "key_fingerprint_sha256": "ff" * 32}]}),
+                encoding="utf-8",
+            )
+            _, errs = check_arch_docs._load_trust_anchors(anchors_path)
+            self.assertTrue(any("fingerprint" in e.lower() for e in errs), f"got {errs}")
+
+            # Invalid status rejected
+            anchors_path.write_text(
+                json.dumps({"schema_version": 3, "signers": [{**base_signer, "status": "bogus-status"}]}),
+                encoding="utf-8",
+            )
+            _, errs = check_arch_docs._load_trust_anchors(anchors_path)
+            self.assertTrue(any("status" in e.lower() for e in errs), f"got {errs}")
+
+            # Invalid allowed_workflows rejected
+            anchors_path.write_text(
+                json.dumps({"schema_version": 3, "signers": [{**base_signer, "allowed_workflows": [123]}]}),
+                encoding="utf-8",
+            )
+            _, errs = check_arch_docs._load_trust_anchors(anchors_path)
+            self.assertTrue(any("allowed_workflows" in e.lower() for e in errs), f"got {errs}")
+
+            # Non-list dependencies in traceability graph must return diagnostic error, not TypeError
+            trace_toml = '''
+[[requirement]]
+id = "REQ.BAD"
+title = "Bad deps"
+release = "1.2.0"
+status = "planned"
+mandatory = true
+owner = "agent4"
+dependencies = 123
+acceptance_tests = ["test_x"]
+'''
+            parsed = check_arch_docs.tomllib.loads(trace_toml)
+            errs = check_arch_docs.check_traceability_graph(parsed, set(), set())
+            self.assertTrue(any("dependencies" in e for e in errs))
+
 
 if __name__ == "__main__":
     unittest.main()

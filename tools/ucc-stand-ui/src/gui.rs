@@ -38,22 +38,32 @@ pub fn build_gui_frame_model(session: &StandSession) -> GuiFrameModel {
     }
 }
 
+const fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn escape_html_into(out: &mut String, s: &str) {
     let mut last = 0;
-    for (idx, b) in s.bytes().enumerate() {
-        let replacement = match b {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&#x27;",
-            _ => continue,
+    for (idx, ch) in s.char_indices() {
+        let replacement = match ch {
+            '&' => Some("&amp;"),
+            '<' => Some("&lt;"),
+            '>' => Some("&gt;"),
+            '"' => Some("&quot;"),
+            '\'' => Some("&#x27;"),
+            c if is_bidi_control(c) => Some(""),
+            _ => None,
         };
-        if last < idx {
-            out.push_str(&s[last..idx]);
+        if let Some(rep) = replacement {
+            if last < idx {
+                out.push_str(&s[last..idx]);
+            }
+            out.push_str(rep);
+            last = idx + ch.len_utf8();
         }
-        out.push_str(replacement);
-        last = idx + 1;
     }
     if last < s.len() {
         out.push_str(&s[last..]);

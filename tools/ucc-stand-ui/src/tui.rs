@@ -146,11 +146,24 @@ fn sanitize_terminal_text_into(out: &mut String, s: &str) {
                         }
                     }
                 }
-                // OSC sequence: ESC ] ... (BEL | ESC \)
+                // OSC sequence: ESC ] ... (BEL | ST)
                 Some(']') => {
                     chars.next();
                     while let Some(next) = chars.next() {
-                        if next == '\x07' {
+                        if next == '\x07' || next == '\u{009C}' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek().copied() == Some('\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // DCS / SOS / PM / APC control strings: ESC (P|X|^|_) ... ST
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{009C}' {
                             break;
                         }
                         if next == '\x1b' && chars.peek().copied() == Some('\\') {

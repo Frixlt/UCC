@@ -1098,7 +1098,14 @@ fn prepare_deployment_uses_offline_manifest_and_rust_import_check_fallback() {
 
     let pkginfo = fs::read_to_string(args.output_dir.join("stage/.PKGINFO"))
         .expect("stage/.PKGINFO must be written");
+    assert!(pkginfo.contains("pkgver = 1:"));
+    assert!(pkginfo.contains("provides = uniwill-control-center=1:"));
+    assert!(pkginfo.contains("provides = frixit-control-center=1:"));
+    assert!(pkginfo.contains("conflict = uniwill-control-center-mechrevo"));
+    assert!(pkginfo.contains("conflict = frixit-control-center"));
+    assert!(pkginfo.contains("replaces = frixit-control-center"));
     assert!(pkginfo.contains("depend = qt6-charts"));
+    assert!(pkginfo.contains("depend = qt6-svg"));
     assert!(pkginfo.contains("depend = libxcb"));
     assert!(!pkginfo.contains("depend = qt6-connectivity"));
 }

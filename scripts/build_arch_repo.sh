@@ -366,6 +366,13 @@ verify_expected_packages() {
       echo "ERROR: expected exactly 2 Arch packages (ucc-rusted and uwcc-dkms), found ${#pkgs[@]}" >&2
       exit 1
     fi
+    local expected_sums actual_sums
+    expected_sums="$(printf '%s\n' "${pkgs[@]#./}" | LC_ALL=C sort)"
+    actual_sums="$(awk '{sub(/^\.\//, "", $2); print $2}' SHA256SUMS | LC_ALL=C sort)"
+    if [[ "$(wc -l < SHA256SUMS)" -ne 2 || "$actual_sums" != "$expected_sums" ]]; then
+      echo "ERROR: SHA256SUMS entries do not exactly match the 2 expected Arch packages" >&2
+      exit 1
+    fi
 
     local seen_main=0
     local seen_dkms=0

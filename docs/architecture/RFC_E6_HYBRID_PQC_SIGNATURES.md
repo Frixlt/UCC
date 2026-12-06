@@ -21,7 +21,7 @@
 - **`SigningKeyRecord`** (v3) хранит композитный публичный ключ:
   - `ed25519_public_key_hex`: 64 строчных hex-символа (32 байта)
   - `ml_dsa_87_public_key_hex`: 5184 строчных hex-символа (2592 байта по FIPS 204)
-  - `key_fingerprint_sha256`: `SHA-256(lp("ed25519") || pk_ed25519 || lp("ml-dsa-87") || pk_mldsa87)`
+  - `key_fingerprint_sha256`: `SHA-256(lp("ed25519") || pk_ed25519 || lp("ml-dsa-87") || pk_mldsa87)`, где `lp(x) = u64_be(len(x)) || x` (8-байтный big-endian префикс длины)
   - Неизменяемые метаданные: `owner_role`, `created_at_epoch`, `expires_at_epoch`, `allowed_capability_prefixes`.
   - Монотонно изменяемое состояние жизненного цикла: `status` (`Active` → `RotatedOut` → `Revoked`), `revocation_reason`.
 - **`HybridSignature`** (v3) в `SignedEvidenceRecord` и `RegistryBundle`:
