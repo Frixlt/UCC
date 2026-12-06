@@ -145,7 +145,7 @@
 | Крейт | Внутренние зависимости workspace | Ключевые внешние зависимости | Поставляемые бинарники / назначение |
 |---|---|---|---|
 | `ucc-core` | — | `serde`, `serde_json`, `thiserror` | `#![forbid(unsafe_code)]`; доменные модели (`UccProfile`, `FanProfile`, `FanControlLogic`, `PowerPolicy`, `CpuSettings`, `ChargingProfile`, `CoolingSettings`, DTO) |
-| `ucc-contracts` | `ucc-core` | `serde`, `serde_json` | `#![forbid(unsafe_code)]`; контракты M16 (`ExecutionPorts`, `PhysicalConflictSet`, `WriteState`, типы аренды, транзакций и durable-журнала) |
+| `ucc-contracts` | `ucc-core` | `serde`, `serde_json` | `#![forbid(unsafe_code)]`; контракты M16 (`ActionPayload`, `CoreCommand`, `CommandPort`, `CapabilitySnapshot`, `PrivilegeLevel`, `WriteState`, типы аренды, транзакций и durable-журнала) |
 | `ucc-daemon-core` | `ucc-core`, `ucc-contracts` | `arc-swap`, `serde`, `serde_json`, `thiserror`, `tokio` | `#![forbid(unsafe_code)]`; арбитр очередей, `ProfileTxEngine`, `LeaseManager`, durable-журнал (`C05`) |
 | `ucc-config` | `ucc-core` | `serde`, `serde_json`, `thiserror` | `ConfigManager`, атомарное сохранение, бэкапы/миграции, восстановление повреждённых файлов, импорт legacy, `platform_paths` |
 | `ucc-hardware` | `ucc-core` | `libc`, `nix`, `tokio`, `zbus`, `libloading`, `tracing`, `thiserror` | `PlatformBackend`, `TuxedoIoBackend`, `WindowsWmiEcBackend`, `CpuController`/`CpuTopology`, `FanController`, `CoolerController`/`BluezCoolerClient`, `NvmlWrapper`/`NvidiaPowerGuard`, `PowerDeviceController`, `TelemetryCollector` |

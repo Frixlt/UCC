@@ -31,8 +31,8 @@ Reference architecture: [`ADR-06: Cross-Platform Linux-First & Windows Architect
 ### Security Boundary (SDDL ACL & Remote Rejection)
 
 - **Pipe creation & client flags (`Win32NamedPipeTransport` / `Win32NamedPipeClient`):**
-  - Server creates the pipe with `PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE` and `PIPE_REJECT_REMOTE_CLIENTS` so SMB/network clients cannot connect and no rogue process can squat the pipe name.
-  - Clients connect with `PIPE_CLIENT_ACCESS = 0x0012_019b` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION_FLAG`.
+  - Server creates the pipe with `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED` (plus `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance) and `PIPE_REJECT_REMOTE_CLIENTS` so SMB/network clients cannot connect and no rogue process can squat the pipe name.
+  - Clients connect with `PIPE_CLIENT_ACCESS = 0x0012_019b` and `FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION_FLAG`.
 - **Hardened SDDL DACL (`WINDOWS_PIPE_SDDL`):**
   ```text
   D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)

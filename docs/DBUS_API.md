@@ -74,7 +74,7 @@
 | `Misc` | 8 | Fn-Lock, сбор телеметрии, `SetMonitorHistoryHorizon`, `ConsumeModeReapplyPending`, `SetModeButtonAction`, `SetHotkeyAction` |
 
 - Таймаут ожидания слота в очереди (`UCC_OFFLOAD_QUEUE_TIMEOUT_MS`): по умолчанию `500` мс (минимум `10` мс).
-- Если ожидание в очереди превысило `25` мс, проверяется живость клиента через `org.freedesktop.DBus.NameHasOwner` (таймаут `4 с`, подключено в `offload_or_checked`, `offload_result` и `offload_fdo_result`); при отключении клиента задача отменяется.
+- Если ожидание в очереди превысило `25` мс, проверяется живость клиента через `org.freedesktop.DBus.NameHasOwner` (таймаут `4 с`, подключено в `offload_or_checked`, `offload_try` / `offload_try_with_deadline` и `offload_fdo_result`); при отключении клиента задача отменяется.
 - Большинство методов при отказе Polkit или ошибке очереди возвращают безопасное значение по умолчанию (`false`, `""`, `"{}"`, `[]`, `-1`, `0`). Методы с возвращаемым типом `zbus::fdo::Result<()>` (`SetFnLockStatus`, `SetSensorDataCollectionStatus`, `SetDGpuD0Metrics`, `SetMonitorHistoryHorizon`) и `zbus::fdo::Result<String>` (`GetCapabilitiesJSON`, `GetActiveLeasesJSON`, `GetDiagnosticsJSON`) возвращают D-Bus ошибку `org.freedesktop.DBus.Error.AccessDenied`, `InvalidArgs` или `Failed`.
 
 ---
