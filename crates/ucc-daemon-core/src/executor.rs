@@ -202,11 +202,7 @@ impl ActionExecutor {
         let (generation, mut leases) = self.lease_manager.active_leases(now_ns);
         if !is_admin {
             for lease in &mut leases {
-                if lease.principal != viewer.quota_key {
-                    lease.principal = "<redacted>".to_string();
-                    lease.session = None;
-                    lease.payload = serde_json::Value::Null;
-                }
+                *lease = lease.redacted_for(viewer);
             }
         }
         GetActiveLeasesResponseDto {

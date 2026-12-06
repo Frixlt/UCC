@@ -307,3 +307,62 @@ fn test_cpu_worker_lifecycle_clamping_and_restoration() {
         "0"
     );
 }
+
+#[test]
+fn round6_apply_cpu_profile_rolls_back_max_freq_and_online_cores_on_epp_error() {
+    let temp = tempfile::tempdir().unwrap();
+    create_cpu_fixture(temp.path());
+
+    // Set distinct pre-existing scaling_min_freq, scaling_max_freq, and cpu1 online=1.
+    fs::write(temp.path().join("cpu0/cpufreq/scaling_min_freq"), "900000").unwrap();
+    fs::write(temp.path().join("cpu0/cpufreq/scaling_max_freq"), "2400000").unwrap();
+    fs::write(temp.path().join("cpu1/online"), "1").unwrap();
+    fs::write(
+        temp.path().join("cpu1/cpufreq/scaling_governor"),
+        "schedutil",
+    )
+    .unwrap();
+
+    let mut worker = CpuWorker::new(temp.path());
+
+    // Replace energy_performance_preference on cpu0 with a directory so writing fails with EISDIR
+    // (works deterministically under both root and non-root).
+    let epp_path = temp
+        .path()
+        .join("cpu0/cpufreq/energy_performance_preference");
+    fs::remove_file(&epp_path).unwrap();
+    fs::create_dir_all(&epp_path).unwrap();
+
+    let mut profile = UccProfile::new("rollback_epp", "Rollback EPP");
+    profile.cpu.online_cores = Some(1); // offlines cpu1 in Step 1
+    profile.cpu.governor = "powersave".to_string();
+    profile.cpu.energy_performance_preference = "power".to_string();
+    profile.cpu.min_freq_khz = Some(800000);
+    profile.cpu.max_freq_khz = Some(2000000);
+
+    let err = worker.apply_cpu_profile(&profile).unwrap_err();
+    assert!(
+        err.contains("Failed to apply CPU EPP"),
+        "unexpected error: {err}"
+    );
+
+    // Step 1 (online_cores) and Step 3 (scaling_min_freq + scaling_max_freq) must be rolled back.
+    assert_eq!(
+        fs::read_to_string(temp.path().join("cpu1/online"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("cpu0/cpufreq/scaling_min_freq"))
+            .unwrap()
+            .trim(),
+        "900000"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("cpu0/cpufreq/scaling_max_freq"))
+            .unwrap()
+            .trim(),
+        "2400000"
+    );
+}

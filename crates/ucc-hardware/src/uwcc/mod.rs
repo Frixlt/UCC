@@ -515,7 +515,7 @@ pub struct UwccBackend {
     capabilities: PlatformCapabilities,
 }
 
-type EcRmwRollbackLog = ([(u16, u8, u8); 5], usize);
+type EcRmwRollbackLog = ([(u16, u8, u8); 6], usize);
 
 impl UwccBackend {
     /// Creates a new [`UwccBackend`] over `transport`, optional [`DmiInfo`], and optional
@@ -1031,7 +1031,7 @@ impl UwccBackend {
             None
         };
 
-        let mut mutated = [(0u16, 0u8, 0u8); 5];
+        let mut mutated = [(0u16, 0u8, 0u8); 6];
         let mut mutated_len = 0usize;
         let res = (|| -> Result<(), PlatformError> {
             let next_ap_oem = prev_ap_oem | uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
@@ -1104,6 +1104,7 @@ impl UwccBackend {
                 mutated_len += 1;
             }
             if !self.custom_mode_0706_unsupported.load(Ordering::Relaxed) {
+                let prev_0706 = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_0706).ok();
                 if let Err(err) = self.transport.ec_write(
                     uwcc_ec_reg::CUSTOM_MODE_0706,
                     uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE,
@@ -1126,6 +1127,11 @@ impl UwccBackend {
                             .store(true, Ordering::Relaxed);
                     }
                     tracing::debug!(%err, "Optional EC 0x0706 custom-mode latch skipped");
+                } else if let Some(prev) = prev_0706 {
+                    if prev != uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE {
+                        mutated[mutated_len] = (uwcc_ec_reg::CUSTOM_MODE_0706, 0xFF, prev);
+                        mutated_len += 1;
+                    }
                 }
             }
             Ok(())
@@ -2701,7 +2707,13 @@ impl PlatformBackend for UwccBackend {
         let end_raw = end & uwcc_ec_reg::CHARGE_CTRL_MASK;
         let end_needs_write = prev_end.map(|v| v & uwcc_ec_reg::CHARGE_CTRL_MASK) != Some(end_raw);
         let raise_end_first = prev_end
-            .map(|v| start >= (v & uwcc_ec_reg::CHARGE_CTRL_MASK))
+            .map(|v| {
+                let current_end = match v & uwcc_ec_reg::CHARGE_CTRL_MASK {
+                    0 => MAX_CHARGE_THRESHOLD_PCT,
+                    other => other,
+                };
+                start >= current_end
+            })
             .unwrap_or(false);
 
         if raise_end_first && end_needs_write {

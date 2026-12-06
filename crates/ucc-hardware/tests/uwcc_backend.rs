@@ -3224,3 +3224,33 @@ fn uwcc_backend_claims_deadman_on_manual_writes_and_sends_heartbeats() {
         "reset_deadman_lease must trigger fresh kernel-issued CLAIM token 2 on next manual write"
     );
 }
+
+#[test]
+fn round6_set_charge_thresholds_from_zero_charge_ctrl_lowers_start_before_end() {
+    use ucc_hardware::uwcc::UwccTransportWrite;
+
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let backend = UwccBackend::new(transport.clone(), None, None);
+
+    // 0x07B9 == 0 encodes stock 100%; lowering end to 80 with start=75 must write
+    // CHARGE_LIMIT_DOWN (75) BEFORE CHARGE_CTRL (80) so start < end holds at every step.
+    transport.set_reg(uwcc_ec_reg::CHARGE_CTRL, 0);
+    transport.set_reg(uwcc_ec_reg::CHARGE_LIMIT_DOWN, 90);
+    transport.clear_journal();
+
+    backend.set_charge_thresholds(75, 80).unwrap();
+
+    let journal = transport.journal();
+    let down_idx = journal
+        .iter()
+        .position(|w| matches!(w, UwccTransportWrite::EcWrite { addr, val: 75 } if *addr == uwcc_ec_reg::CHARGE_LIMIT_DOWN))
+        .expect("CHARGE_LIMIT_DOWN write expected");
+    let ctrl_idx = journal
+        .iter()
+        .position(|w| matches!(w, UwccTransportWrite::EcWrite { addr, val: 80 } if *addr == uwcc_ec_reg::CHARGE_CTRL))
+        .expect("CHARGE_CTRL write expected");
+    assert!(
+        down_idx < ctrl_idx,
+        "CHARGE_LIMIT_DOWN must be written before CHARGE_CTRL when lowering from 0 (100%)"
+    );
+}

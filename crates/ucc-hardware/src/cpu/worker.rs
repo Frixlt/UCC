@@ -163,9 +163,22 @@ impl CpuWorker {
             .filter(|(_, c)| c.read_online().unwrap_or(false))
             .filter_map(|(i, c)| c.read_scaling_min_freq().map(|v| (i, v)))
             .collect();
+        let prev_max_freqs: Vec<(usize, u32)> = self
+            .cpu_ctrl
+            .cores
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.read_online().unwrap_or(false))
+            .filter_map(|(i, c)| c.read_scaling_max_freq().map(|v| (i, v)))
+            .collect();
         let rollback_min_freqs = |ctrl: &CpuController| {
             for &(idx, freq) in &prev_min_freqs {
                 let _ = ctrl.cores[idx].write_scaling_min_freq(freq);
+            }
+        };
+        let rollback_max_freqs = |ctrl: &CpuController| {
+            for &(idx, freq) in &prev_max_freqs {
+                let _ = ctrl.cores[idx].write_scaling_max_freq(freq);
             }
         };
         let mut freq_snapshots =
@@ -190,6 +203,7 @@ impl CpuWorker {
             if self.is_governor_available(gov) {
                 if let Err(e) = self.cpu_ctrl.set_governor(Some(gov)) {
                     rollback_min_freqs(&self.cpu_ctrl);
+                    rollback_max_freqs(&self.cpu_ctrl);
                     rollback_pstate(&self.cpu_ctrl);
                     rollback_online_cores(&self.cpu_ctrl);
                     return Err(format!("Failed to apply CPU governor '{gov}': {e}"));
@@ -229,10 +243,13 @@ impl CpuWorker {
                             epp_write_ok = false;
                             debug!("CpuWorker: EPP write returned transient EBUSY; keeping EPP management enabled");
                         } else if e.kind() != std::io::ErrorKind::NotFound && is_explicit_epp {
+                            rollback_min_freqs(&self.cpu_ctrl);
+                            rollback_max_freqs(&self.cpu_ctrl);
                             if let Some(ref g) = prev_gov {
                                 let _ = self.cpu_ctrl.set_governor(Some(g));
                             }
                             rollback_pstate(&self.cpu_ctrl);
+                            rollback_online_cores(&self.cpu_ctrl);
                             return Err(format!("Failed to apply CPU EPP '{epp}': {e}"));
                         } else {
                             epp_write_ok = false;
@@ -280,6 +297,7 @@ impl CpuWorker {
             &mut freq_snapshots,
         ) {
             rollback_min_freqs(&self.cpu_ctrl);
+            rollback_max_freqs(&self.cpu_ctrl);
             if let Some(ref g) = prev_gov {
                 let _ = self.cpu_ctrl.set_governor(Some(g));
             }
@@ -295,6 +313,7 @@ impl CpuWorker {
             &mut freq_snapshots,
         ) {
             rollback_min_freqs(&self.cpu_ctrl);
+            rollback_max_freqs(&self.cpu_ctrl);
             if let Some(ref g) = prev_gov {
                 let _ = self.cpu_ctrl.set_governor(Some(g));
             }

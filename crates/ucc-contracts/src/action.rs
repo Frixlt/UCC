@@ -598,6 +598,12 @@ impl ActionPayload {
             }
             CoreCommand::UnregisterPowerRequest { app_id } => {
                 validate_identifier(app_id, "app_id")?;
+                if app_id.len() > 128 {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "UnregisterPowerRequest app_id exceeds 128 bytes",
+                    ));
+                }
             }
             CoreCommand::SetStateMap {
                 state_key,

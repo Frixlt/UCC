@@ -362,8 +362,6 @@ stderr: {}",
 
 #[test]
 fn m_sec_08_resolve_trusted_program_fails_closed_no_path_fallback() {
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     use ucc_hardware::default_process_runner;
 
     let tmp = TempDir::new().unwrap();
@@ -377,7 +375,11 @@ fn m_sec_08_resolve_trusted_program_fails_closed_no_path_fallback() {
         ),
     )
     .unwrap();
-    fs::set_permissions(&evil_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&evil_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let runner = default_process_runner();
     let ok = runner(evil_bin.to_str().unwrap(), &[]);

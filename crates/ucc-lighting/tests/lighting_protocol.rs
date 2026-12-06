@@ -264,14 +264,13 @@ fn m_lgt_06_brightness_cache_not_poisoned_on_write_error() {
 
     // Seed a 4-zone HID keyboard so detect_keyboard succeeds on 1d07126 regardless of N17.
     let base = Path::new("/sys/bus/hid/drivers/ite_8291/0003:048D:600B.0001/leds");
-    for (idx, suffix) in ["", "_1", "_2", "_3"].iter().enumerate() {
+    for suffix in ["", "_1", "_2", "_3"] {
         let led = base.join(format!("rgb:kbd_backlight{suffix}"));
         sysfs.inner.set_file(led.join("max_brightness"), "255");
         sysfs.inner.set_file(led.join("brightness"), "100");
         sysfs
             .inner
             .set_file(led.join("multi_intensity"), "10 20 30");
-        let _ = idx;
     }
 
     let transport = SysfsLedTransport::new(Arc::clone(&sysfs) as Arc<dyn Sysfs>, Path::new("/"));

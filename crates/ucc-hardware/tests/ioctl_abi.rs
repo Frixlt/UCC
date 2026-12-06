@@ -74,6 +74,7 @@ fn test_ioctl_request_codes_match_driver_abi() {
     assert_eq!(W_UW_PERF_PROF, 0x4008f018, "W_UW_PERF_PROF mismatch");
 }
 
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn test_pointer_size_encoding() {
     // Verify that all read/write ioctls encode 8 bytes (pointer size on 64-bit Linux)
@@ -108,7 +109,7 @@ fn test_version_buffer_len_and_utf8_conversion() {
     assert_eq!(s, "1.2.3.4.5.6.7.8.9.0");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn cpp_header_ioctl_abi_matches_rust_byte_for_byte() {
     use std::path::PathBuf;
