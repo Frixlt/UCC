@@ -1939,6 +1939,7 @@ impl LiveUccdBackend {
             }
 
             let mut pending_settings_save: Option<ucc_config::UccSettings> = None;
+            let mut pending_deleted_name: Option<String> = None;
             let cfg_mgr_guard = if persist_state_updates.is_some()
                 || persist_profile_update.is_some()
                 || expected_stored_profile.is_some()
@@ -1980,9 +1981,7 @@ impl LiveUccdBackend {
                                 return None;
                             }
                             let removed = candidate.profiles.remove(del_id)?;
-                            if let Some(slot) = deleted_profile_name_out.as_deref_mut() {
-                                *slot = Some(removed.name);
-                            }
+                            pending_deleted_name = Some(removed.name);
                             let fallback_id = default_office_profile().id;
                             for target in candidate.state_map.values_mut() {
                                 if target == del_id {
@@ -2116,6 +2115,9 @@ impl LiveUccdBackend {
                 }
             }
             drop(cfg_mgr_guard);
+            if let (Some(name), Some(slot)) = (pending_deleted_name, deleted_profile_name_out) {
+                *slot = Some(name);
+            }
 
             *self.write_rw(&self.active_profile) = committed_profile.clone();
             let device_ok = self.apply_fan_and_device_state_locked(committed_profile, false);
