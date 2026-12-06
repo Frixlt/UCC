@@ -113,6 +113,7 @@ signals:
   void activeFanProfileChanged( const QString &fanProfileId );
   void activeProfileIndexChanged();
   void customKeyboardProfilesChanged();
+  void refreshCompleted();
   void error( const QString &message );
 
 private:

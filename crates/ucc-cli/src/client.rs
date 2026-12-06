@@ -1069,8 +1069,18 @@ impl CliClient {
         has_hw: bool,
         has_thresholds: bool,
     ) -> ChargingMetrics {
+        self.try_get_charging_metrics_with_thresholds(has_hw, has_thresholds)
+            .await
+            .0
+    }
+
+    pub(crate) async fn try_get_charging_metrics_with_thresholds(
+        &self,
+        has_hw: bool,
+        has_thresholds: bool,
+    ) -> (ChargingMetrics, Vec<zbus::Error>) {
         if !has_hw {
-            return ChargingMetrics::default();
+            return (ChargingMetrics::default(), Vec::new());
         }
 
         let (profile_res, priority_res, charge_type_res, start_res, end_res) = tokio::join!(
@@ -1079,40 +1089,73 @@ impl CliClient {
             self.read_rpc(self.proxy.get_charge_type()),
             async {
                 if has_thresholds {
-                    self.read_rpc(self.proxy.get_charge_start_threshold())
-                        .await
-                        .ok()
-                        .filter(|&v| v >= 0)
+                    Some(self.read_rpc(self.proxy.get_charge_start_threshold()).await)
                 } else {
                     None
                 }
             },
             async {
                 if has_thresholds {
-                    self.read_rpc(self.proxy.get_charge_end_threshold())
-                        .await
-                        .ok()
-                        .filter(|&v| v >= 0)
+                    Some(self.read_rpc(self.proxy.get_charge_end_threshold()).await)
                 } else {
                     None
                 }
             },
         );
 
-        let profile = profile_res.ok().filter(|s| !s.is_empty());
-        let priority = priority_res.ok().filter(|s| !s.is_empty());
-        let charge_type = charge_type_res
-            .ok()
-            .filter(|s| !s.is_empty() && s != "Unknown" && s != "N/A");
+        let mut errs = Vec::new();
+        let profile = match profile_res {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let priority = match priority_res {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let charge_type = match charge_type_res {
+            Ok(s) if !s.is_empty() && s != "Unknown" && s != "N/A" => Some(s),
+            Ok(_) => None,
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let start_threshold = match start_res {
+            Some(Ok(v)) if v >= 0 => Some(v),
+            Some(Ok(_)) | None => None,
+            Some(Err(e)) => {
+                errs.push(e);
+                None
+            }
+        };
+        let end_threshold = match end_res {
+            Some(Ok(v)) if v >= 0 => Some(v),
+            Some(Ok(_)) | None => None,
+            Some(Err(e)) => {
+                errs.push(e);
+                None
+            }
+        };
 
-        ChargingMetrics {
-            available: true,
-            profile,
-            priority,
-            charge_type,
-            start_threshold: start_res,
-            end_threshold: end_res,
-        }
+        (
+            ChargingMetrics {
+                available: true,
+                profile,
+                priority,
+                charge_type,
+                start_threshold,
+                end_threshold,
+            },
+            errs,
+        )
     }
 
     pub async fn load_local_assignments(&self) -> LocalAssignments {

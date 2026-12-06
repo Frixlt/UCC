@@ -354,8 +354,17 @@ pub fn internal_monitors_from_config(cfg: Option<&Value>) -> Vec<String> {
 pub fn parse_policy_source_value(val: &Value) -> &str {
     val.get("effective_source")
         .and_then(Value::as_str)
-        .or_else(|| val.get("real_power_source").and_then(Value::as_str))
-        .or_else(|| val.get("current_mode").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            val.get("real_power_source")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            val.get("current_mode")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("ac")
 }
 

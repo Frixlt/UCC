@@ -117,7 +117,7 @@ fn same_connection(a: &zbus::Connection, b: &zbus::Connection) -> bool {
     a.server_guid() == b.server_guid() && a.unique_name() == b.unique_name()
 }
 
-fn invalidate_dbus_proxy(conn: &zbus::Connection) {
+pub(crate) fn invalidate_dbus_proxy(conn: &zbus::Connection) {
     if conn.unique_name().is_none() {
         return;
     }
@@ -268,7 +268,9 @@ async fn lookup_unix_user_with_deadline(
             return None;
         }
         Err(_) => {
-            invalidate_dbus_proxy(conn);
+            if proxy_timeout >= UNIX_USER_LOOKUP_TIMEOUT {
+                invalidate_dbus_proxy(conn);
+            }
             tracing::warn!(
                 "Timed out connecting to D-Bus daemon for Unix UID lookup after {:?}",
                 proxy_timeout
@@ -303,7 +305,9 @@ async fn lookup_unix_user_with_deadline(
             return None;
         }
         Err(_) => {
-            invalidate_dbus_proxy(conn);
+            if lookup_timeout >= UNIX_USER_LOOKUP_TIMEOUT {
+                invalidate_dbus_proxy(conn);
+            }
             tracing::warn!(
                 "Timed out querying Unix UID for sender '{sender}' after {:?}",
                 lookup_timeout
@@ -884,11 +888,18 @@ impl PolkitAuthorizer {
                     let authority = self.authority.clone();
                     let cancel_id = std::mem::take(&mut self.cancel_id);
                     handle.spawn(async move {
-                        let _ = tokio::time::timeout(
+                        match tokio::time::timeout(
                             Duration::from_secs(2),
                             authority.cancel_check_authorization(&cancel_id),
                         )
-                        .await;
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(zbus::Error::MethodError(..))) => {}
+                            Ok(Err(_)) | Err(_) => {
+                                invalidate_polkit_proxy(authority.inner().connection());
+                            }
+                        }
                     });
                 }
             }

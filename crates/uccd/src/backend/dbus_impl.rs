@@ -2113,14 +2113,15 @@ impl UccdBackend for LiveUccdBackend {
                 .as_ref()
                 .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound));
 
-        // R10 P1-1: Clear any stale pre-reconnect disconnect tombstone for this caller so a
-        // reconnecting client with a reused session key is never locked out, while any
-        // NameOwnerChanged disconnect arriving *during* dispatch will re-insert `caller` and be
-        // caught by the post-dispatch revocation check below.
-        if acquires_session_bound && caller.starts_with(':') {
-            let mut disconnected = self.lock_mutex(&self.disconnected_senders);
-            disconnected.0.remove(caller);
-        }
+        // R10 P1-1 / R2-10 P1: Snapshot `dbus_disconnect_epoch` before dispatch without erasing
+        // `disconnected_senders` tombstones (preserving 1-to-1 `.0`/`.1` sync and
+        // `register_power_request` protection, while allowing reconnecting clients with a reused
+        // session key and catching any `NameOwnerChanged` disconnect that races during dispatch).
+        let disconnect_epoch_before = if acquires_session_bound && caller.starts_with(':') {
+            Some(self.dbus_disconnect_epoch.load(Ordering::SeqCst))
+        } else {
+            None
+        };
 
         // R7 P3: When both a transport deadline/budget and a payload deadline_ms are provided,
         // enforce the tighter (.min) of the two for both monotonic and awake deadlines while
@@ -2265,19 +2266,21 @@ impl UccdBackend for LiveUccdBackend {
             self.reconcile_expired_temp_profile_leases();
         }
 
-        // R10 P1-1: Re-check disconnected_senders after dispatch completes so a NameOwnerChanged
-        // disconnect racing with SessionBound lease acquisition cannot leave an orphaned lease.
-        if acquires_session_bound
-            && caller.starts_with(':')
-            && matches!(dto.outcome, ActionOutcome::Applied { .. })
-            && {
-                self.lock_mutex(&self.disconnected_senders)
-                    .0
-                    .contains(caller)
+        // R10 P1-1 / R2-10 P1: Re-check `dbus_disconnect_epoch` and `disconnected_senders` after
+        // dispatch completes so a NameOwnerChanged disconnect racing with SessionBound lease
+        // acquisition cannot leave an orphaned lease.
+        if let Some(before_epoch) = disconnect_epoch_before {
+            if matches!(dto.outcome, ActionOutcome::Applied { .. })
+                && self.dbus_disconnect_epoch.load(Ordering::SeqCst) != before_epoch
+                && {
+                    self.lock_mutex(&self.disconnected_senders)
+                        .0
+                        .contains(caller)
+                }
+            {
+                let _ = self.facade.revoke_session_leases(caller);
+                self.reconcile_expired_temp_profile_leases();
             }
-        {
-            let _ = self.facade.revoke_session_leases(caller);
-            self.reconcile_expired_temp_profile_leases();
         }
 
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())

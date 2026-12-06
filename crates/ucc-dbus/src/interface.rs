@@ -308,16 +308,34 @@ async fn sender_is_alive_with_timeout(
         return SenderLiveness::Disconnected;
     };
     match tokio::time::timeout(timeout, async {
-        let Ok(proxy) = crate::auth::get_or_create_dbus_proxy(conn).await else {
-            return false;
+        let proxy = match crate::auth::get_or_create_dbus_proxy(conn).await {
+            Ok(p) => p,
+            Err(_) => {
+                crate::auth::invalidate_dbus_proxy(conn);
+                return SenderLiveness::TimedOut;
+            }
         };
-        matches!(proxy.name_has_owner(unique).await, Ok(true))
+        match proxy.name_has_owner(unique).await {
+            Ok(true) => SenderLiveness::Alive,
+            Ok(false) => SenderLiveness::Disconnected,
+            Err(e) => {
+                if matches!(e, zbus::fdo::Error::ZBus(ref ze) if !matches!(ze, zbus::Error::MethodError(..)))
+                {
+                    crate::auth::invalidate_dbus_proxy(conn);
+                }
+                SenderLiveness::TimedOut
+            }
+        }
     })
     .await
     {
-        Ok(true) => SenderLiveness::Alive,
-        Ok(false) => SenderLiveness::Disconnected,
-        Err(_) => SenderLiveness::TimedOut,
+        Ok(liveness) => liveness,
+        Err(_) => {
+            if timeout >= Duration::from_secs(4) {
+                crate::auth::invalidate_dbus_proxy(conn);
+            }
+            SenderLiveness::TimedOut
+        }
     }
 }
 
@@ -1881,7 +1899,13 @@ macro_rules! impl_uccd_methods {
                         },
                     )
                     .await;
-                if ok && !sender_is_alive(conn, &sender_owned).await {
+                if ok
+                    && matches!(
+                        sender_is_alive_with_timeout(conn, &sender_owned, Duration::from_secs(4))
+                            .await,
+                        SenderLiveness::Disconnected
+                    )
+                {
                     self.backend.revoke_disconnected_client_fast(&sender_owned);
                     return false;
                 }
@@ -4239,7 +4263,13 @@ macro_rules! impl_uccd_methods {
                         ));
                     }
                 };
-                if acquires_session_bound && !sender_is_alive(conn, sender_str).await {
+                if acquires_session_bound
+                    && matches!(
+                        sender_is_alive_with_timeout(conn, sender_str, Duration::from_secs(4))
+                            .await,
+                        SenderLiveness::Disconnected
+                    )
+                {
                     self.backend.revoke_disconnected_client_fast(sender_str);
                     return reject_json(ucc_contracts::ActionError::non_retryable(
                         ucc_contracts::ActionErrorCode::ValidationError,

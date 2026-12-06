@@ -1366,6 +1366,7 @@ impl LiveUccdBackend {
                     }
                 }
             }
+            self.dbus_disconnect_epoch.fetch_add(1, Ordering::SeqCst);
         }
         let revoked_leases = self.facade.revoke_session_leases(owner) > 0;
         let mut policy = self.write_rw(&self.power_policy);

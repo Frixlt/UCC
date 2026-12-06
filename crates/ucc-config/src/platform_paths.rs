@@ -37,8 +37,16 @@ pub struct PlatformPaths {
 }
 
 fn is_absolute_windows_path(s: &str) -> bool {
-    if s.starts_with(r"\\") {
-        return true;
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        if let Some(dev) = rest
+            .strip_prefix(r"?\")
+            .or_else(|| rest.strip_prefix(r".\"))
+        {
+            return !dev.is_empty();
+        }
+        let mut parts = rest.split(['\\', '/']);
+        return parts.next().is_some_and(|h| !h.is_empty())
+            && parts.next().is_some_and(|sh| !sh.is_empty());
     }
     let bytes = s.as_bytes();
     bytes.len() >= 3

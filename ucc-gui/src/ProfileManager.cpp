@@ -111,7 +111,6 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
     ++m_customFanProfilesGen;
     ++m_customKeyboardProfilesGen;
     ++m_refreshGen;
-    m_defaultProfilesData = QJsonArray();
     m_builtinFanProfileCache.clear();
     m_activeAutoControlWC.reset();
     m_connected = connected;
@@ -165,7 +164,7 @@ void ProfileManager::refreshAsync( bool reloadSettings )
             << QStringLiteral( "GetSettingsJSON" )
             << QStringLiteral( "GetCustomKeyboardProfilesJSON" );
   }
-  if ( m_defaultProfilesData.isEmpty() )
+  if ( reloadSettings || m_defaultProfilesData.isEmpty() )
     methods << QStringLiteral( "GetDefaultProfilesJSON" );
   methods << QStringLiteral( "GetPowerState" )
           << QStringLiteral( "GetActiveProfileJSON" );
@@ -175,13 +174,14 @@ void ProfileManager::refreshAsync( bool reloadSettings )
   const quint64 customKbGen = reloadSettings ? ++m_customKeyboardProfilesGen : m_customKeyboardProfilesGen;
   const quint64 mutationSeq = m_profileMutationSeq;
   const quint64 stateSeq = m_stateMapSeq;
+  const quint64 activeSeq = m_activeProfileRequestSeq;
 
   if ( reloadSettings )
     ++m_inFlightCustomProfilesReloads;
 
   QPointer< ProfileManager > self( this );
   readUccdBatch( this, methods,
-    [this, self, gen, reloadSettings, customProfilesGen, customFanGen, customKbGen, mutationSeq, stateSeq]( const QVariantMap &data ) {
+    [this, self, gen, reloadSettings, customProfilesGen, customFanGen, customKbGen, mutationSeq, stateSeq, activeSeq]( const QVariantMap &data ) {
       if ( !self )
         return;
       if ( reloadSettings && m_inFlightCustomProfilesReloads > 0 )
@@ -267,69 +267,73 @@ void ProfileManager::refreshAsync( bool reloadSettings )
 
       updateAllProfiles();
 
-      if ( data.contains( QStringLiteral( "GetPowerState" ) ) )
+      if ( activeSeq == m_activeProfileRequestSeq )
       {
-        const QString newState = data.value( QStringLiteral( "GetPowerState" ) ).toString();
-        if ( !newState.isEmpty() && newState != m_powerState )
-          m_powerState = newState;
-      }
-
-      bool activeProfileResolved = false;
-      if ( !m_powerState.isEmpty() )
-      {
-        if ( QString mapped = resolveStateMapToProfileId( m_powerState ); !mapped.isEmpty() )
+        if ( data.contains( QStringLiteral( "GetPowerState" ) ) )
         {
-          activeProfileResolved = true;
-          if ( m_activeProfileId != mapped )
-          {
-            m_activeProfileId = mapped;
-            emit activeProfileChanged();
-          }
+          const QString newState = data.value( QStringLiteral( "GetPowerState" ) ).toString();
+          if ( !newState.isEmpty() && newState != m_powerState )
+            m_powerState = newState;
         }
-      }
 
-      m_activeAutoControlWC.reset();
-      if ( data.contains( QStringLiteral( "GetActiveProfileJSON" ) ) )
-      {
-        QJsonParseError parseErr;
-        const QJsonDocument doc = QJsonDocument::fromJson(
-          data.value( QStringLiteral( "GetActiveProfileJSON" ) ).toString().toUtf8(), &parseErr );
-        if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
+        bool activeProfileResolved = false;
+        if ( !m_powerState.isEmpty() )
         {
-          const QJsonObject obj = doc.object();
-          if ( !activeProfileResolved )
+          if ( QString mapped = resolveStateMapToProfileId( m_powerState ); !mapped.isEmpty() )
           {
-            const QString id = obj[QStringLiteral( "id" )].toString();
-            if ( !id.isEmpty() && m_activeProfileId != id )
+            activeProfileResolved = true;
+            if ( m_activeProfileId != mapped )
             {
-              m_activeProfileId = id;
+              m_activeProfileId = mapped;
               emit activeProfileChanged();
             }
           }
+        }
 
-          const QString kbId = obj[QStringLiteral( "selectedKeyboardProfile" )].toString();
-          if ( kbId != m_activeKeyboardProfileId )
+        m_activeAutoControlWC.reset();
+        if ( data.contains( QStringLiteral( "GetActiveProfileJSON" ) ) )
+        {
+          QJsonParseError parseErr;
+          const QJsonDocument doc = QJsonDocument::fromJson(
+            data.value( QStringLiteral( "GetActiveProfileJSON" ) ).toString().toUtf8(), &parseErr );
+          if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
           {
-            m_activeKeyboardProfileId = kbId;
-            emit activeKeyboardProfileChanged( kbId );
-          }
+            const QJsonObject obj = doc.object();
+            if ( !activeProfileResolved )
+            {
+              const QString id = obj[QStringLiteral( "id" )].toString();
+              if ( !id.isEmpty() && m_activeProfileId != id )
+              {
+                m_activeProfileId = id;
+                emit activeProfileChanged();
+              }
+            }
 
-          const auto fanObj = obj[QStringLiteral( "fan" )].toObject();
-          if ( fanObj.contains( QStringLiteral( "autoControlWC" ) ) )
-            m_activeAutoControlWC = fanObj[QStringLiteral( "autoControlWC" )].toBool( true );
-          else
-            m_activeAutoControlWC.reset();
+            const QString kbId = obj[QStringLiteral( "selectedKeyboardProfile" )].toString();
+            if ( kbId != m_activeKeyboardProfileId )
+            {
+              m_activeKeyboardProfileId = kbId;
+              emit activeKeyboardProfileChanged( kbId );
+            }
 
-          const QString fpId = fanObj[QStringLiteral( "fanProfile" )].toString();
-          if ( fpId != m_activeFanProfileId )
-          {
-            m_activeFanProfileId = fpId;
-            emit activeFanProfileChanged( fpId );
+            const auto fanObj = obj[QStringLiteral( "fan" )].toObject();
+            if ( fanObj.contains( QStringLiteral( "autoControlWC" ) ) )
+              m_activeAutoControlWC = fanObj[QStringLiteral( "autoControlWC" )].toBool( true );
+            else
+              m_activeAutoControlWC.reset();
+
+            const QString fpId = fanObj[QStringLiteral( "fanProfile" )].toString();
+            if ( fpId != m_activeFanProfileId )
+            {
+              m_activeFanProfileId = fpId;
+              emit activeFanProfileChanged( fpId );
+            }
           }
         }
       }
 
       updateActiveProfileIndex();
+      emit refreshCompleted();
     } );
 }
 

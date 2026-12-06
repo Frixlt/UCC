@@ -273,7 +273,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::ENV_LOCK;
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct TempDirGuard {

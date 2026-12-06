@@ -468,7 +468,7 @@ impl LiveUccdBackend {
                 .then_with(|| a.2.cmp(&b.2))
         });
 
-        for (_, _, display_name, entry) in candidates {
+        for (not_internal, _, display_name, entry) in candidates {
             let Ok(status) = self.sysfs.read(&entry.join("status")) else {
                 continue;
             };
@@ -538,7 +538,11 @@ impl LiveUccdBackend {
                     .collect();
                 if !missing_resolutions.is_empty() {
                     if let Some(edid_bytes) = Self::read_connector_edid_bytes(&entry.join("edid")) {
-                        let mux_state = self.platform.read_mux_state().ok();
+                        let mux_state = if !not_internal {
+                            self.platform.read_mux_state().ok()
+                        } else {
+                            None
+                        };
                         let edid_rates = Self::filter_edid_refresh_rates_for_mux(
                             Self::parse_edid_refresh_rates(&edid_bytes),
                             mux_state,
@@ -902,7 +906,11 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if self.write_aborted_by_shutdown() {
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+        {
             return false;
         }
         match self.platform.set_mux_boot_mode(parsed) {

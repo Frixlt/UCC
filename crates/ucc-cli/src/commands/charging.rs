@@ -2,6 +2,7 @@
 //! Charging command implementation.
 
 use crate::cli::ChargingAction;
+use crate::client::pick_primary_rpc_error;
 use crate::client::{
     emit_rpc_error, format_access_denied_error, is_access_denied, is_transport_error,
     with_write_rpc_timeout, CliClient,
@@ -231,9 +232,20 @@ pub async fn run_charging(
             let has_hw = profiles_val.as_array().is_some_and(|a| !a.is_empty())
                 || priorities_val.as_array().is_some_and(|a| !a.is_empty())
                 || has_end_thresholds;
-            let ch = client
-                .get_charging_metrics_with_thresholds(has_hw, has_end_thresholds)
+            let (ch, ch_errs) = client
+                .try_get_charging_metrics_with_thresholds(has_hw, has_end_thresholds)
                 .await;
+            let fatal_ch_errs: Vec<&zbus::Error> = ch_errs
+                .iter()
+                .filter(|e| is_access_denied(e) || is_transport_error(e))
+                .collect();
+            if let Some(primary) = pick_primary_rpc_error(&fatal_ch_errs) {
+                return Err(emit_rpc_error(
+                    primary,
+                    "Could not retrieve charging status",
+                    json_mode,
+                ));
+            }
 
             if json_mode {
                 let out = json!({

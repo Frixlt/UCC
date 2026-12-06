@@ -3,6 +3,7 @@
 
 use crate::cli::FanAction;
 use crate::client::{emit_rpc_error, pick_primary_rpc_error, CliClient, LocalAssignments};
+use crate::client::{is_access_denied, is_transport_error};
 use crate::format::*;
 use crate::outln;
 use serde_json::Value;
@@ -28,7 +29,7 @@ pub fn is_empty_fan_profile_payload(raw: Option<&str>) -> bool {
     }
     serde_json::from_str::<Value>(trimmed)
         .ok()
-        .is_some_and(|v| v.as_object().is_some_and(|m| m.is_empty()))
+        .is_some_and(|v| matches!(v, Value::Null) || v.as_object().is_some_and(|m| m.is_empty()))
 }
 
 fn parse_fan_profile_value(raw: &str) -> Result<Option<Value>, serde_json::Error> {
@@ -156,8 +157,32 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                 }
             };
             let names_val = parse_daemon_json_mode(&names_raw, "fan profile names", json_mode)?;
+            if !names_val.is_array() {
+                return Err(err_json(
+                    "Invalid fan profile names JSON from daemon: expected JSON array",
+                    json_mode,
+                    1,
+                ));
+            }
             let customs_val = match customs_res {
-                Ok(raw) => parse_daemon_json_mode(&raw, "custom fan profiles", json_mode)?,
+                Ok(raw) => {
+                    let val = parse_daemon_json_mode(&raw, "custom fan profiles", json_mode)?;
+                    if !val.is_array() {
+                        return Err(err_json(
+                            "Invalid custom fan profiles JSON from daemon: expected JSON array",
+                            json_mode,
+                            1,
+                        ));
+                    }
+                    val
+                }
+                Err(err) if is_access_denied(&err) || is_transport_error(&err) => {
+                    return Err(emit_rpc_error(
+                        &err,
+                        "Could not retrieve custom fan profiles",
+                        json_mode,
+                    ));
+                }
                 Err(_) => Value::Array(Vec::new()),
             };
 

@@ -1429,6 +1429,17 @@ void MainWindow::connectSignals()
     if ( m_initializing ) return;
     updateFanEditorFromProfile( fpId );
   } );
+  connect( m_profileManager.get(), &ProfileManager::refreshCompleted,
+           this, [this]() {
+    if ( m_initializing || m_closing || !m_UccdClient || !m_UccdClient->isConnected() )
+      return;
+    updateConnectionStatusLabel();
+    const bool willReloadProfile = !m_currentLoadedProfile.isEmpty() && !m_profileChanged && !m_saveInProgress;
+    reloadFanProfiles( !willReloadProfile );
+    if ( willReloadProfile )
+      loadProfileDetails( m_currentLoadedProfile );
+    updateButtonStates();
+  } );
 
   connect( m_profileCombo, QOverload< int >::of( &QComboBox::currentIndexChanged ),
            this, &MainWindow::onProfileIndexChanged );
@@ -3120,7 +3131,8 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     const QString summary = QString( "Profile '%1' had missing subprofiles (%2); defaults assigned for session." )
                               .arg( m_profileCombo->currentText(), missingParts.join( QStringLiteral( ", " ) ) );
     qWarning() << summary;
-    statusBar()->showMessage( summary, 5000 );
+    if ( !m_resumingFromSleep )
+      statusBar()->showMessage( summary, 5000 );
   }
 
 }

@@ -260,7 +260,7 @@ impl ProcessTerminator {
 mod tests {
     use super::*;
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::ENV_LOCK;
 
     struct EnvVarGuard {
         key: &'static str,

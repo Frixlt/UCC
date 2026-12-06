@@ -542,6 +542,7 @@ class UccIndicator extends PanelMenu.Button {
                         this._updatingControls = false;
                     }
                 }
+                this._pollSlowState();
             }
         });
         this._brightnessValueLabel = new St.Label({
