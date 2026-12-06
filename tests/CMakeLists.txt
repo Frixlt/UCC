@@ -51,6 +51,7 @@ add_test(NAME test_sleep_install COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_S
 add_test(NAME test_contrib_packaging COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_contrib_packaging.py)
 add_test(NAME test_badge_stats COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_badge_stats.py)
 add_test(NAME test_arch_docs COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_arch_docs.py)
+add_test(NAME test_pkgbuild_sha_only COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_pkgbuild_sha_only.py)
 
 # ---------- GNOME Shell extension tests ----------
 

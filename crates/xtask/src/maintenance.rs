@@ -1134,12 +1134,22 @@ pub fn prepare_deployment(
         .map_err(|e| format!("Failed reading CMakeLists.txt: {e}"))?;
     let base_version = parse_cmake_version(&cmake_lists)?;
     let commit_prefix: String = commit.chars().take(8).collect();
+    let epoch = fs::read_to_string(repo_root.join("PKGBUILD"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|line| line.strip_prefix("epoch=").map(str::trim))
+                .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "1".to_string());
     let version = format!("{base_version}.r{revision}.g{commit_prefix}-1");
+    let full_pkgver = format!("{epoch}:{version}");
 
     let mut metadata = vec![
         format!("pkgname = {PACKAGE_NAME}"),
         format!("pkgbase = {PACKAGE_NAME}"),
-        format!("pkgver = {version}"),
+        format!("pkgver = {full_pkgver}"),
         "pkgdesc = Frixit Control Center fork with original personal configuration".to_string(),
         format!("builddate = {}", unix_secs_now()),
         "packager = Local Frixit build".to_string(),
@@ -1147,12 +1157,13 @@ pub fn prepare_deployment(
         "arch = x86_64".to_string(),
         "license = GPL-3.0-or-later".to_string(),
         "backup = etc/ucc/settings".to_string(),
-        format!("provides = uniwill-control-center={base_version}"),
+        format!("provides = uniwill-control-center={epoch}:{base_version}"),
         "conflict = uniwill-control-center".to_string(),
     ];
     for dep in [
         "qt6-base",
         "qt6-charts",
+        "qt6-svg",
         "systemd-libs",
         "dbus",
         "polkit",

@@ -150,6 +150,21 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
             is_pkgbuild_sha_only_diff(name_status, raw_diff, unified_ok + "+pkgrel=2\n")
         )
 
+    def test_rejects_triple_plus_or_minus_injection_inside_hunk(self) -> None:
+        for injected in ("+++ $(id)", "--- malicious", "+++ b/PKGBUILD", "--- a/PKGBUILD"):
+            with self.subTest(injected=injected):
+                self.assertFalse(
+                    is_pkgbuild_sha_only_diff(
+                        "M\tPKGBUILD\n",
+                        ":100644 100644 1111111 2222222 M\tPKGBUILD\n",
+                        _make_unified(
+                            f"-_release_sha256='{SHA_A}'",
+                            f"+_release_sha256='{SHA_B}'",
+                            extra_lines=[injected],
+                        ),
+                    )
+                )
+
     def test_non_pull_request_events_return_false(self) -> None:
         for ev in ("push", "workflow_dispatch", "schedule"):
             with self.subTest(ev=ev):
