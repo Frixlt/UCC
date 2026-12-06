@@ -32,6 +32,7 @@ inline QJsonObject inspectDriverHealth(const QString &root="/",std::optional<boo
           {"message",issues.isEmpty() ? QString{} : "Проблема с драйверами · ядро "+kernel+"\n"+issues.join('\n')}};
 }
 inline QJsonObject unavailableDriverHealth() {
-  return {{"healthy",false},{"message","Нет связи со службой Control Center. Состояние аппаратных драйверов проверить не удалось."}};
+  return {{"healthy",false},{"kernel",QSysInfo::kernelVersion()},{"issues",QJsonArray{}},
+          {"message","Нет связи со службой Control Center. Состояние аппаратных драйверов проверить не удалось."}};
 }
 }

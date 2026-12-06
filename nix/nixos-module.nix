@@ -3,12 +3,13 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 
 let
   cfg = config.services.uccd;
-  extraArgsString = lib.concatStringsSep " " (map lib.escapeShellArg cfg.extraArgs);
+  extraArgsString = utils.escapeSystemdExecArgs cfg.extraArgs;
   videoDrivers = config.services.xserver.videoDrivers or [ ];
   nvidiaPackage = lib.attrByPath [ "hardware" "nvidia" "package" ] null config;
   hasNvidia = lib.elem "nvidia" videoDrivers && nvidiaPackage != null;
@@ -128,6 +129,7 @@ in
         StateDirectory = "ucc";
         StateDirectoryMode = "0700";
         User = "root";
+        UMask = "0077";
         StandardOutput = "journal";
         StandardError = "journal";
         SyslogIdentifier = "uccd";

@@ -9,7 +9,7 @@
 
 ## Контекст
 
-1. В `hardening/v1.0-ga` (`kernel/uwcc-rs/src/acpi_shim.c` и `include/uapi/uwcc.h`) уже реализованы ioctl `0x01..0x08` (`UWCC_FLAG_HAS_EC`..`UWCC_FLAG_GPU_POWER_EIGHTH_WATTS`, `BIT(0)..BIT(8)`), учёт `ctx->fan_touched` / `uwcc_fan_writers`, а также возврат вентиляторов в `auto` (`0x07C6 BIT(2)` + `0x0751 BIT(7|6)`) при `uwcc_dev_release()`, `PM_SUSPEND_PREPARE`, `uwcc_reboot_notify()` и `UwccModule::drop()`.
+1. В `hardening/v1.0-ga` (`kernel/uwcc-rs/src/acpi_shim.c` и `kernel/uwcc-rs/include/uapi/uwcc.h`) уже реализованы ioctl `0x01..0x08` (`UWCC_FLAG_HAS_EC`..`UWCC_FLAG_GPU_POWER_EIGHTH_WATTS`, `BIT(0)..BIT(8)`), учёт `ctx->fan_touched` / `uwcc_fan_writers`, а также возврат вентиляторов в `auto` (`0x07C6 BIT(2)` + `0x0751 BIT(7|6)`) при `uwcc_dev_release()`, `PM_SUSPEND_PREPARE`, `uwcc_reboot_notify()` и `UwccModule::drop()`.
 2. Однако закрытие файлового дескриптора не защищает ноутбук, если `uccd` завис в бесконечном цикле, ушёл в deadlock/D-state или потерял актуальность датчиков температуры, **удерживая `/dev/uwcc` открытым**, либо передал унаследованный `fd` дочернему процессу без `O_CLOEXEC`.
 3. На Windows текущий бэкенд (`windows_wmi.rs` поверх `wmiacpi.sys` / `AcpiTest_MULong`) не имеет независимого watchdog-контура, способного гарантированно вернуть вентиляторы в `auto` при зависании/убийстве процесса или уходе в `S0ix`.
 4. Для доказательной проверки драйвера, UAPI, PM-цикла, плагинов и недоверенных прошивок требуется чёткая 5-уровневая модель OS-изоляции без утечек на хост.
@@ -18,7 +18,7 @@
 
 ### 1. Дельта Kernel Dead-Man Switch в `kernel/uwcc-rs` (`C03`)
 
-#### 1.1. Расширение UAPI (`include/uapi/uwcc.h`) и разделение `CLAIM` / `HEARTBEAT`
+#### 1.1. Расширение UAPI (`kernel/uwcc-rs/include/uapi/uwcc.h`) и разделение `CLAIM` / `HEARTBEAT`
 
 Добавляются новый capability-флаг и защищённый ioctl-контур:
 - **`UWCC_FLAG_HAS_DEADMAN`** = `(1U << 9)` (`BIT(9)`) в `struct uwcc_info.flags`.

@@ -3926,7 +3926,10 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                if !is_valid_hotkey_id(key) || !is_valid_hotkey_action(action) {
+                if !is_valid_hotkey_id(key)
+                    || !is_valid_hotkey_action(action)
+                    || (action == "firmware" && key != "mode_button")
+                {
                     tracing::debug!(
                         "Rejecting invalid hotkey mapping {:?} -> {:?} on D-Bus",
                         sanitize_log_arg(key),

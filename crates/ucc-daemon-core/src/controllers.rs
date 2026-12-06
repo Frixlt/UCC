@@ -466,7 +466,18 @@ impl CoolingController {
                     st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
                 },
             )),
-            Ok((_, Err(err))) => Err(err),
+            Ok((seq, Err(err))) => {
+                if seq > 0 {
+                    commit_sequenced(&self.state_store, &self.committed_seq, seq, |st| {
+                        st.observed.set_domain_health_preserving_poison(
+                            "ble_cooler",
+                            HardwareHealth::Degraded,
+                        );
+                        degrade_transition_status(st.transition_status);
+                    });
+                }
+                Err(err)
+            }
             Err(arb_err) => {
                 if let Some(health) =
                     arbiter_error_domain_health(&self.arbiter, HardwareDomain::BleCooler, &arb_err)

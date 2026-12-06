@@ -26,6 +26,7 @@ StateDirectoryMode=0700
 ConfigurationDirectory=ucc
 ConfigurationDirectoryMode=0755
 User=root
+UMask=0077
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=uccd

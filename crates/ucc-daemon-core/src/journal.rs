@@ -477,7 +477,7 @@ impl TxJournal {
             .unresolved_tx_ids
             .iter()
             .copied()
-            .filter(|&id| id != exclude_tx_id)
+            .filter(|&id| id > exclude_tx_id)
             .collect();
         self.compact_locked(&report, &retain)
     }

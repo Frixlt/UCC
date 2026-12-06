@@ -32,6 +32,7 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QVariantMap>
+#include <numeric>
 
 #include <algorithm>
 #include <array>
@@ -120,7 +121,7 @@ static int methodTimeoutMs( const QString &method )
 
 void UccdClient::requestMonitoringSnapshot(bool includeControls, std::function<void(QVariantMap)> ready, QObject *context)
 {
-  if (!m_connected) {
+  if (!isConnected()) {
     if (ready) ready({});
     return;
   }
@@ -1409,7 +1410,7 @@ std::optional< int > UccdClient::getGpuFanSpeedRPM()
 
   if ( gpu1 && gpu2 )
   {
-    return static_cast< int >( ( *gpu1 + *gpu2 ) / 2 );
+    return std::midpoint( *gpu1, *gpu2 );
   }
   if ( gpu1 )
   {
@@ -1435,7 +1436,7 @@ std::optional< int > UccdClient::getGpuFanSpeedPercent()
 
   if ( gpu1 && gpu2 )
   {
-    return static_cast< int >( ( *gpu1 + *gpu2 ) / 2 );
+    return std::midpoint( *gpu1, *gpu2 );
   }
   if ( gpu1 )
   {

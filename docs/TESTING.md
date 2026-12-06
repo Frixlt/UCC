@@ -351,6 +351,7 @@ The repository ships **7** GitHub Actions workflows (pinning all **17** unique a
 
 | Job | Runner / Toolchain | Scope |
 | --- | --- | --- |
+| `changes` | `ubuntu-24.04` | Path-filter gate (`dorny/paths-filter`) skipping unrelated jobs when only docs/metadata change. |
 | `docs-hygiene` | `ubuntu-24.04` | Tracked-ignored file check, JSON validation (`docs/rust/**/*.json`, `specs/**/*.json`, `ucc-gnome/metadata.json`, `ucc-gui/resources/keyboard-layout.json`), `scripts/check_arch_docs.py`, `scripts/badge_stats.py`, `tests/test_pkgbuild_sha_only.py`, `bash -n` & `shellcheck` across scripts/`PKGBUILD`/`ucc.install`, and `SPDX-License-Identifier` header check. |
 | `security-audit` | `ubuntu-24.04`, Rust `1.99.1` | `cargo audit` and `cargo deny --locked check`. |
 | `uwcc-kernel-uapi` | `ubuntu-24.04`, Rust `1.99.1` | C11 (`gnu11`) and C++20 `uwcc.h` UAPI ABI layout assertions, `rustfmt --edition 2021 --check` on `kernel/uwcc-rs/src/*.rs`, `rustc --test` on `ring_buffer.rs` and `validation.rs`, and Arch `PKGBUILD`/DKMS/udev/modprobe/`modules-load` checks. |
@@ -358,11 +359,13 @@ The repository ships **7** GitHub Actions workflows (pinning all **17** unique a
 | `rust-interop-fixtures` | `ubuntu-24.04`, Rust `1.99.1` | Builds `interop_daemon` and `ucc-import-check` (`--locked`) and uploads them as the `interop-daemon` artifact for the CMake job. |
 | `rust-msrv` | `ubuntu-24.04`, Rust `1.89.0` (`RUSTUP_TOOLCHAIN=1.89.0`) | Verifies `rustc 1.89.0` is active and runs `dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'`. |
 | `build` | `ubuntu-24.04` (`needs: [rust-interop-fixtures]`), matrix `Debug` & `RelWithDebInfo` | Builds and tests natively on `ubuntu-24.04` as unprivileged `runner` with `-DUCC_WERROR=ON -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" -DBUILD_GUI=ON -DBUILD_GNOME=ON -DBUILD_TESTS=ON`, runs `scripts/check_gui_ldd.sh` and full CTest (with `UCC_INTEROP_DAEMON_BIN` & `UCC_IMPORT_CHECK_BIN`). On `RelWithDebInfo`, additionally verifies standalone `-DUCC_PACKAGE_RUST_RUNTIME=ON` and `-DUCC_READ_ONLY_PREVIEW=ON` builds and uploads `compile_commands.json`. |
+| `publish-badges` | `ubuntu-24.04` (`main` push after all checks pass) | Generates Shields.io JSON badges via `scripts/badge_stats.py` and updates the orphan `badges` branch. |
 
 ### `.github/workflows/windows-check.yml` (`Windows Port & Cross-Platform Check`)
 
 | Job | Runner / Trigger / Toolchain | Scope |
 | --- | --- | --- |
+| `changes` | `ubuntu-24.04`, all triggers | Path-filter gate (`dorny/paths-filter`) skipping Windows checks when no relevant files changed. |
 | `linux-contract-tests` | `ubuntu-24.04`, `workflow_dispatch` only, Rust `1.99.1` | Runs Windows-seam contract tests on Linux: `ucc-dbus` (`named_pipe_ipc`, `ipc_framing`), `ucc-hardware` (`windows_wmi_backend`, `windows_power_display_lid`, `winrt_ble_cooler`), `ucc-lighting` (`windows_hid_transport`, `hid_transport`), `ucc-config` (`windows_platform_paths`), and `uccd` (`windows_service_lifecycle`). |
 | `windows-gnu-cross-check` | `ubuntu-24.04`, Rust `1.99.1` | Cross-checks portable crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, plus `tools/Cargo.toml` crates `ucc-e6-registry` and `ucc-stand-ui`) for `x86_64-pc-windows-gnu` with `--locked`. |
 | `windows-msvc-check` | `windows-2022`, Rust `1.99.1` | Native `cargo clippy --all-targets ... -- -D warnings`, `cargo test ... --no-fail-fast`, and CLI/tools builds for `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, and `ucc-stand-ui` on `x86_64-pc-windows-msvc`. |

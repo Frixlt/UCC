@@ -1,6 +1,6 @@
 # UCC-Rusted — Единый план миграции (Single Source of Truth)
 
-> **Статус:** Цикл миграции C++ → Rust (`M0`–`M15`, релиз-кандидат **`v1.0.0-rc2`**) и стабилизация **`hardening/v1.0-ga`** (срез `e46bfb7`) **завершены** в коде, упаковке и CI (**10 Rust-крейтов**, **11 доменных модулей** `uccd/src/backend/`, **130 D-Bus методов + 7 сигналов**, **1 196** Rust-тестов + **13** `no_std`-тестов ядра + **27** CTest, **401/401** SPDX `100%`, **8 версионируемых манифестов**, **6** SHA-pinned CI-воркфлоу).
+> **Статус:** Цикл миграции C++ → Rust (`M0`–`M15`, релиз-кандидат **`v1.0.0-rc2`**) и стабилизация **`hardening/v1.0-ga`** (срез `e46bfb7`) **завершены** в коде, упаковке и CI (**10 Rust-крейтов**, **11 доменных модулей** `crates/uccd/src/backend/`, **130 D-Bus методов + 7 сигналов**, **1 196** Rust-тестов + **13** `no_std`-тестов ядра + **27** CTest, **401/401** SPDX `100%`, **8 версионируемых манифестов**, **6** SHA-pinned CI-воркфлоу).
 >
 > **Нормативная иерархия развития `v1.1 → v2.0` (после архитектурного аудита ARB):**
 > - Реестр обязательных требований (`75` требований, `Locked`): [`docs/architecture/REQUIREMENTS_TRACEABILITY.toml`](../architecture/REQUIREMENTS_TRACEABILITY.toml)
@@ -33,7 +33,7 @@
 | **M2** | Доменная модель (`ucc-core`, `ucc-config`) | **Done** | Типы, валидация, атомарная `O_NOFOLLOW`-персистентность (`openat`/`renameat`), `platform_paths`, оффлайн-импорт в `0700`/`0600`. |
 | **M3** | D-Bus API (**130 методов, 7 сигналов**) и `ucc-cli` | **Done** | Двойной алиас `com/de.uniwill.uccd`, Polkit `system-bus-name` с rate-limiting, offload-линии, `ucc-cli`. |
 | **M4** | Аппаратный слой (`ucc-hardware`, `ucc-lighting`) | **Done** | `PlatformBackend`, CPU/RAPL, устройства, охлаждение, BLE LCT22002 (`PumpStabilizer`), 126-зонная RGB-клавиатура, Lightbar. |
-| **M5–M6** | Интегрированный `uccd` + `ucc-sleep` + `ucc-hardware` + `LidController` | **Done** | Полный цикл жизни, декомпозиция `uccd/src/backend/` на **11 доменных модулей**, транзакции профилей с откатом, sleep/resume, wakeup policy. |
+| **M5–M6** | Интегрированный `uccd` + `ucc-sleep` + `ucc-hardware` + `LidController` | **Done** | Полный цикл жизни, декомпозиция `crates/uccd/src/backend/` на **11 доменных модулей**, транзакции профилей с откатом, sleep/resume, wakeup policy. |
 | **M7** | Телеметрия CPU/GPU и 10-серийная история | **Done (Code/CI)** | Код, единый `NvmlPowerCache`, D3cold-безопасный NVML (`unsafe with_library_path`) и кодек готовы; живая верификация `D3cold` остаётся в аппаратной приёмке (HIL). |
 | **M8** | Расширенная валидация, fuzz/proptest/stress | **Done** | Property/fuzz/stress-сьют интегрирован и проходит в CI. |
 | **M9** | Desktop & Session (`ucc-desktop-tray`, `ucc-session-agent`) | **Done (Code/CI)** | SNI-трей (`HasTemporaryFanCurves`), Wayland/KDE/Hyprland refresh, DPMS, `pidfd`, `ActivateWithToken` готовы; `M9.5` (X11) — **Deferred**. |
@@ -61,7 +61,7 @@
 
 ## 4. План миграции `v1.0 → v1.2 → v2.0` (Strangler Fig + правила аудита ARB)
 
-Переход от `v1.0` к целевой платформе `v2.0` выполняется итеративно по паттерну **Strangler Fig** без «большого взрыва» и без ломки публичных контрактов (`130 D-Bus методов + 7 сигналов` и `settings.json` v1):
+Переход от `v1.0` к целевой платформе `v2.0` выполняется итеративно по паттерну **Strangler Fig** без «большого взрыва» и без ломки публичных контрактов (`135 D-Bus методов + 7 сигналов` — 130 базовых `v1.0` + 5 аддитивных M16/уведомлений — и `settings.json` v1):
 
 ### 4.1. Инварианты процесса и запрет усечения требований (`A01-01`, `A01-02`)
 1. **Единый реестр объёма (`REQUIREMENTS_TRACEABILITY.toml`):** все **75 обязательных требований** (`v1.2.0 GA` и `v2.0.0 GA`) зафиксированы в машиночитаемом реестре и привязаны к контрактам `C01–C13` и доказательным гейтам `F01–F20` / `G-PROCESS..G-RELEASE`.

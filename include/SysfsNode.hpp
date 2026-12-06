@@ -228,10 +228,24 @@ private:
       // Check for range (e.g., "0-7"), ignoring a leading minus sign on negative values
       size_t dashPos = token.find( '-', 1 );
 
+      auto parseStrictInt32 = []( const std::string &s ) -> std::optional< int32_t > {
+        if ( s.empty() )
+          return std::nullopt;
+        size_t consumed = 0;
+        int val = std::stoi( s, &consumed );
+        if ( consumed != s.size() )
+          return std::nullopt;
+        return static_cast< int32_t >( val );
+      };
+
       if ( dashPos != std::string::npos )
       {
-        int32_t start = std::stoi( token.substr( 0, dashPos ) );
-        int32_t end = std::stoi( token.substr( dashPos + 1 ) );
+        auto startOpt = parseStrictInt32( token.substr( 0, dashPos ) );
+        auto endOpt = parseStrictInt32( token.substr( dashPos + 1 ) );
+        if ( !startOpt || !endOpt )
+          return std::nullopt;
+        int32_t start = *startOpt;
+        int32_t end = *endOpt;
 
         if ( start > end )
           return std::nullopt;
@@ -245,7 +259,10 @@ private:
       }
       else
       {
-        result.push_back( std::stoi( token ) );
+        auto valOpt = parseStrictInt32( token );
+        if ( !valOpt )
+          return std::nullopt;
+        result.push_back( *valOpt );
       }
     }
 

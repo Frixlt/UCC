@@ -1,20 +1,22 @@
 # AGENTS.md (`ucc-rusted`)
 
-Hybrid Linux laptop control center (`hardening/v1.0-ga`, baseline commit `9164703`): 10 Rust crates (`crates/`, MSRV `1.89`, CI toolchain `1.99.1` in `rust-toolchain.toml`, Edition `2021`) + Linux kernel driver `kernel/uwcc-rs` (`no_std` Rust + `acpi_shim.c`) + transitional standalone C++20/Qt6 GUI (`ucc-gui/`, migrating to Rust/Slint per `ADR-14` by `v2.0.0 GA`). License: `GPL-3.0-or-later`.
+Hybrid Linux laptop control center (`v1.1.3` / `phase3/v1.2.0`): 12 Rust crates (`crates/`, MSRV `1.89`, CI toolchain `1.99.1` in `rust-toolchain.toml`, Edition `2021`) + Linux kernel driver `kernel/uwcc-rs` (`no_std` Rust + `acpi_shim.c`) + transitional standalone C++20/Qt6 GUI (`ucc-gui/`, migrating to Rust/Slint per `ADR-14` by `v2.0.0 GA`). License: `GPL-3.0-or-later`.
 
 ## 1. Task → File Map (jump directly, avoid repo-wide scans)
 
 | Task | Primary files to open |
 |---|---|
 | Domain types / validation / DTOs (`#![forbid(unsafe_code)]`) | `crates/ucc-core/src/{profile,fan,cooling,cpu,power,charging,dto}.rs` |
+| M16 contracts / arbiter / tx / journal / leases (`#![forbid(unsafe_code)]`) | `crates/ucc-contracts/src/`, `crates/ucc-daemon-core/src/{arbiter,executor,executor_dispatch,journal,lease,lifecycle,state,tx}.rs` |
 | Config persistence / backups / offline import | `crates/ucc-config/src/{manager,persistence,settings,import,platform_paths}.rs` |
 | EC ioctl / fans / CPU / BLE / NVML / WMI | `crates/ucc-hardware/src/{platform,ioctl,sysfs,fan_controller,cooler,bluez_cooler,nvml,windows_wmi}.rs`, `cpu/`, `devices/`, `telemetry/` |
 | Keyboard RGB & Lightbar (`048D:600B/CE00/7001/7000`) | `crates/ucc-lighting/src/{keyboard,lightbar,transport,hid_transport}.rs` |
 | D-Bus API & Windows Named Pipe IPC | `crates/ucc-dbus/src/{interface,backend,auth,proxy,ipc}.rs`, `uccd/com.uniwill.uccd.{conf,policy}` |
-| Root daemon & profile transactions | `crates/uccd/src/{main,orchestrator,lid,sleep_state}.rs`, `backend/{charging,cooling,cpu,dbus_impl,display_mux,lighting_power,nvml_cache,profile_readback,profile_rollback,profile_tx,system_info}.rs` |
+| Root daemon & profile transactions | `crates/uccd/src/{main,orchestrator,facade,backend,lid,sleep_state,windows_service}.rs`, `backend/{charging,cooling,cpu,dbus_impl,display_mux,lighting_power,nvml_cache,profile_readback,profile_rollback,profile_tx,system_info}.rs` |
 | Oneshot helpers | `crates/uccd/src/bin/{ucc-hardware,ucc-sleep,ucc-import-check}.rs` |
 | CLI / Tray / Session Agent | `crates/ucc-cli/src/`, `crates/ucc-desktop/src/`, `crates/ucc-session-agent/src/` |
-| Linux kernel driver (`uwcc-rs`, `INOU0000`) | `kernel/uwcc-rs/src/{uwcc_rs.rs,validation.rs,ring_buffer.rs,acpi_shim.c,acpi_shim.h}`, `kernel/uwcc-rs/{Kbuild,Makefile,dkms.conf}` |
+| Linux kernel driver (`uwcc-rs`, `INOU0000`) | `kernel/uwcc-rs/src/{uwcc_rs.rs,validation.rs,validation_gen.rs,ring_buffer.rs,acpi_shim.c,acpi_shim.h}`, `kernel/uwcc-rs/{Kbuild,Makefile,dkms.conf}` |
+| Simulation Stand & E6 Registry (`tools/Cargo.toml`) | `tools/{ucc-e6-registry,ucc-safety-contract,ucc-sim-runtime,ucc-sim-verify,ucc-cleanroom-sim,ucc-stand-ui,ucc-spec-gen,driver-in-vm}/` |
 | Transitional C++20 Qt6 GUI & D-Bus client | `ucc-gui/src/`, `libucc-dbus/` |
 | Packaging / versions / CI / xtask | `crates/xtask/src/{main,maintenance}.rs`, `PKGBUILD`, `CMakeLists.txt`, `debian/`, `ucc.spec`, `package.nix`, `.github/workflows/` |
 | `hardening/v1.0-ga` audit logs | `docs/hardening/v1.0-agent{1,2,3,4}.md` |
@@ -65,4 +67,4 @@ cargo run -q -p xtask --locked --offline -- check-versions
 - Deep onboarding & adding D-Bus methods: `docs/AI_AGENT_GUIDE.md`, `docs/ARCHITECTURE.md`
 - `hardening/v1.0-ga` audit logs: `docs/hardening/v1.0-agent{1,2,3,4}.md`
 - Locked v1.1 → v2.0 Master Plan & Simulation Stand (`ADR-07`–`ADR-18`): `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`
-- Architectural decisions: `docs/rust/execution/decisions/ADR-01..ADR-06`
+- Architectural decisions: `docs/rust/execution/decisions/ADR-01..ADR-06`, `ADR-15a`, `ADR-15b`, `ADR-16`

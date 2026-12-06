@@ -2,8 +2,13 @@
 
 cmake_minimum_required( VERSION 3.20 )
 
+set( _ucc_dbus_ver "${CMAKE_PROJECT_VERSION}" )
+if( NOT _ucc_dbus_ver )
+  set( _ucc_dbus_ver "1.1.3" )
+endif()
+
 project( libucc-dbus
-  VERSION ${CMAKE_PROJECT_VERSION}
+  VERSION ${_ucc_dbus_ver}
   DESCRIPTION "DBus client library for uccd daemon"
   LANGUAGES CXX
 )

@@ -2127,6 +2127,15 @@ fn dispatch_inner(
                     ),
                 );
             }
+            if action == "firmware" && key != "mode_button" {
+                return IpcResponse::failure(
+                    req.id,
+                    format!(
+                        "hotkey action 'firmware' is only valid for 'mode_button', not '{}'",
+                        truncate_error_value(key)
+                    ),
+                );
+            }
             IpcResponse::success(
                 req.id,
                 Value::Bool(backend.set_hotkey_action(key.to_string(), action.to_string())),

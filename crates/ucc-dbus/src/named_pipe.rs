@@ -37,6 +37,10 @@ pub const WINDOWS_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;
 const REQUIRED_ALLOW_SIDS: &[&str] = &["SY", "BA", "IU"];
 const ALLOWED_INTERACTIVE_RIGHTS: &[&str] = &["0X0012019B", "GR"];
 
+fn is_deny_ace_type(ace_type: &str) -> bool {
+    matches!(ace_type, "D" | "OD" | "XD" | "ZD")
+}
+
 fn is_allow_ace_type(ace_type: &str) -> bool {
     matches!(ace_type, "A" | "OA" | "XA" | "ZA")
 }
@@ -120,6 +124,14 @@ impl PipeAclPolicy {
         }
 
         for ace in &aces {
+            if is_deny_ace_type(&ace.ace_type)
+                && REQUIRED_ALLOW_SIDS.contains(&ace.account_sid.as_str())
+            {
+                return Err(PipeAclError::MalformedAce(format!(
+                    "deny ACE not permitted for required SID {}",
+                    ace.account_sid
+                )));
+            }
             if is_allow_ace_type(&ace.ace_type) {
                 if !REQUIRED_ALLOW_SIDS.contains(&ace.account_sid.as_str()) {
                     return Err(PipeAclError::ForbiddenAllowSid(ace.account_sid.clone()));
@@ -194,10 +206,9 @@ impl PipeAclPolicy {
 
     /// Returns `true` if the policy contains an Allow ACE for `sid` (and no Deny ACE).
     pub fn allows_sid(&self, sid: &str) -> bool {
-        let denied = self
-            .aces
-            .iter()
-            .any(|ace| ace.ace_type == "D" && ace.account_sid.eq_ignore_ascii_case(sid));
+        let denied = self.aces.iter().any(|ace| {
+            is_deny_ace_type(&ace.ace_type) && ace.account_sid.eq_ignore_ascii_case(sid)
+        });
         if denied {
             return false;
         }
@@ -1870,7 +1881,7 @@ mod win32 {
                         0,
                         ptr::null(),
                         OPEN_EXISTING,
-                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION_FLAG,
+                        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION_FLAG,
                         ptr::null_mut(),
                     )
                 };
@@ -1902,7 +1913,7 @@ mod win32 {
             write_all_and_flush(
                 self.handle.as_raw(),
                 &wire,
-                false,
+                true,
                 None,
                 SERVER_IO_TIMEOUT_MS,
                 &crate::clock::RealDbusClock,
@@ -1911,7 +1922,7 @@ mod win32 {
                 self.handle.as_raw(),
                 &mut self.pending,
                 MAX_IPC_FRAME_BYTES,
-                false,
+                true,
                 None,
                 SERVER_IO_TIMEOUT_MS,
                 &crate::clock::RealDbusClock,
