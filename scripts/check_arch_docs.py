@@ -475,25 +475,25 @@ def check_traceability_graph(
     # 2. Check fields, enums, contract refs, gate refs, dependency existence & cross-release ordering
     for req_id, req in by_id.items():
         release = req.get("release")
-        if release not in RELEASE_ORDER:
+        if not isinstance(release, str) or release not in RELEASE_ORDER:
             errors.append(f"{TRACEABILITY_REL}: `{req_id}` has unsupported release `{release}`.")
 
         status = req.get("status")
-        if status not in ALLOWED_REQUIREMENT_STATUSES:
+        if not isinstance(status, str) or status not in ALLOWED_REQUIREMENT_STATUSES:
             errors.append(
                 f"{TRACEABILITY_REL}: `{req_id}` has invalid `status` `{status}` "
                 f"(allowed: {sorted(ALLOWED_REQUIREMENT_STATUSES)})."
             )
 
         ev_status = req.get("evidence_status")
-        if ev_status not in ALLOWED_EVIDENCE_STATUSES:
+        if not isinstance(ev_status, str) or ev_status not in ALLOWED_EVIDENCE_STATUSES:
             errors.append(
                 f"{TRACEABILITY_REL}: `{req_id}` has invalid `evidence_status` `{ev_status}` "
                 f"(allowed: {sorted(ALLOWED_EVIDENCE_STATUSES)})."
             )
 
         gate = req.get("gate")
-        if not gate or gate not in valid_gates:
+        if not isinstance(gate, str) or not gate or gate not in valid_gates:
             errors.append(
                 f"{TRACEABILITY_REL}: `{req_id}` references unknown gate `{gate}` (not in {ROADMAP_REL})."
             )
@@ -503,7 +503,7 @@ def check_traceability_graph(
             errors.append(f"{TRACEABILITY_REL}: `{req_id}` missing non-empty `invariants`.")
         else:
             for inv in invariants:
-                if inv not in valid_contracts:
+                if not isinstance(inv, str) or inv not in valid_contracts:
                     errors.append(
                         f"{TRACEABILITY_REL}: `{req_id}` references unknown contract `{inv}` (not in {CONTRACTS_REL})."
                     )
@@ -523,18 +523,22 @@ def check_traceability_graph(
             errors.append(f"{TRACEABILITY_REL}: `{req_id}` `dependencies` must be a list.")
             continue
         for dep in deps:
-            if dep not in by_id:
+            if not isinstance(dep, str) or dep not in by_id:
                 errors.append(
                     f"{TRACEABILITY_REL}: `{req_id}` depends on unknown requirement `{dep}`."
                 )
-            elif (
-                release in RELEASE_ORDER
-                and by_id[dep].get("release") in RELEASE_ORDER
-                and RELEASE_ORDER[by_id[dep]["release"]] > RELEASE_ORDER[release]
-            ):
-                errors.append(
-                    f"{TRACEABILITY_REL}: invalid cross-release dependency `{req_id}` ({release}) -> `{dep}` ({by_id[dep]['release']})."
-                )
+            else:
+                dep_release = by_id[dep].get("release")
+                if (
+                    isinstance(release, str)
+                    and release in RELEASE_ORDER
+                    and isinstance(dep_release, str)
+                    and dep_release in RELEASE_ORDER
+                    and RELEASE_ORDER[dep_release] > RELEASE_ORDER[release]
+                ):
+                    errors.append(
+                        f"{TRACEABILITY_REL}: invalid cross-release dependency `{req_id}` ({release}) -> `{dep}` ({dep_release})."
+                    )
 
     # 3. Check DAG (zero dependency cycles)
     WHITE, GRAY, BLACK = 0, 1, 2
@@ -547,7 +551,7 @@ def check_traceability_graph(
             color[node] = BLACK
             return
         for dep in deps:
-            if dep not in by_id:
+            if not isinstance(dep, str) or dep not in by_id:
                 continue
             if color[dep] == GRAY:
                 cycle = " -> ".join(stack[stack.index(dep) :] + [dep])
@@ -1281,6 +1285,8 @@ def _is_valid_ico_dib(data: bytes, img_offset: int, size: int) -> bool:
 
 def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
     """Validate ICONDIR header, entry bounds, entry payloads (PNG or DIB), non-overlapping spans, and EOF coverage."""
+    if check_acpi and _find_acpi_binary_signature(data) is not None:
+        return False
     total = len(data)
     if total < 22 or data[:4] != b"\x00\x00\x01\x00":
         return False
@@ -1297,7 +1303,7 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
         if size == 0 or img_offset < dir_end or img_offset + size > total:
             return False
         if data.startswith(b"\x89PNG\r\n\x1a\n", img_offset, img_offset + size):
-            if not _is_valid_png_structure(data[img_offset : img_offset + size], check_acpi=check_acpi):
+            if not _is_valid_png_structure(data[img_offset : img_offset + size], check_acpi=False):
                 return False
         elif not _is_valid_ico_dib(data, img_offset, size):
             return False
@@ -1381,19 +1387,28 @@ def _is_valid_webp_structure(data: bytes) -> bool:
     return saw_bitstream and offset == total
 
 
+JP2_ALLOWED_BOXES = frozenset({b"jP  ", b"ftyp", b"jp2h", b"jp2c", b"free"})
+
+
 def _is_valid_jp2_structure(data: bytes) -> bool:
-    """Walk ISO/IEC 15444-1 JP2 boxes to exact EOF, requiring jP, ftyp, jp2h, and jp2c boxes."""
+    """Walk ISO/IEC 15444-1 JP2 boxes to exact EOF, validating allowlisted boxes, ftyp, jp2h/ihdr, and jp2c SOC+SIZ..EOC."""
     total = len(data)
-    if total < 24 or not data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n"):
+    if total < 40 or not data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n"):
         return False
     offset = 0
     seen: set[bytes] = set()
+    valid_ftyp = False
+    valid_jp2h = False
+    valid_jp2c = False
     while offset < total:
         if offset + 8 > total:
             return False
         box_len = struct.unpack_from(">I", data, offset)[0]
         box_type = data[offset + 4 : offset + 8]
+        if box_type not in JP2_ALLOWED_BOXES:
+            return False
         if box_len == 0:
+            header_len = 8
             box_end = total
         elif box_len == 1:
             if offset + 16 > total:
@@ -1401,20 +1416,72 @@ def _is_valid_jp2_structure(data: bytes) -> bool:
             ext_len = struct.unpack_from(">Q", data, offset + 8)[0]
             if ext_len < 16:
                 return False
+            header_len = 16
             box_end = offset + ext_len
         elif box_len < 8:
             return False
         else:
+            header_len = 8
             box_end = offset + box_len
         if box_end > total:
             return False
+        payload_start = offset + header_len
+        payload_len = box_end - payload_start
+        if box_type == b"ftyp":
+            if payload_len < 8 or (payload_len - 8) % 4 != 0:
+                return False
+            brand = data[payload_start : payload_start + 4]
+            compat = [
+                data[i : i + 4] for i in range(payload_start + 8, box_end, 4)
+            ]
+            if brand != b"jp2 " and b"jp2 " not in compat:
+                return False
+            valid_ftyp = True
+        elif box_type == b"jp2h":
+            sub_off = payload_start
+            saw_ihdr = False
+            while sub_off < box_end:
+                if sub_off + 8 > box_end:
+                    return False
+                sub_len = struct.unpack_from(">I", data, sub_off)[0]
+                sub_type = data[sub_off + 4 : sub_off + 8]
+                if sub_len < 8 or sub_off + sub_len > box_end:
+                    return False
+                if sub_type == b"ihdr":
+                    if sub_len != 22:
+                        return False
+                    height, width, nc = struct.unpack_from(">IIH", data, sub_off + 8)
+                    if height == 0 or width == 0 or nc == 0:
+                        return False
+                    saw_ihdr = True
+                sub_off += sub_len
+            if sub_off != box_end or not saw_ihdr:
+                return False
+            valid_jp2h = True
+        elif box_type == b"jp2c":
+            # JPEG 2000 codestream must start with SOC (0xFF4F) + SIZ (0xFF51) and end with EOC (0xFFD9).
+            if (
+                payload_len < 6
+                or data[payload_start : payload_start + 4] != b"\xff\x4f\xff\x51"
+                or data[box_end - 2 : box_end] != b"\xff\xd9"
+            ):
+                return False
+            valid_jp2c = True
         seen.add(box_type)
         offset = box_end
-    return offset == total and {b"jP  ", b"ftyp", b"jp2h", b"jp2c"}.issubset(seen)
+    return (
+        offset == total
+        and b"jP  " in seen
+        and valid_ftyp
+        and valid_jp2h
+        and valid_jp2c
+    )
 
 
 def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
     """Walk ICNS elements to exact EOF, requiring allowlisted Apple OSTypes and valid payloads."""
+    if check_acpi and _find_acpi_binary_signature(data) is not None:
+        return False
     total = len(data)
     if total < 8 or data[:4] != b"icns":
         return False
@@ -1435,7 +1502,7 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
         if ostype in ICNS_PNG_OR_JP2_TYPES:
             if data.startswith(b"\x89PNG\r\n\x1a\n", payload_start, payload_end):
                 if not _is_valid_png_structure(
-                    data[payload_start:payload_end], check_acpi=check_acpi
+                    data[payload_start:payload_end], check_acpi=False
                 ):
                     return False
             elif data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n", payload_start, payload_end):

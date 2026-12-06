@@ -317,19 +317,31 @@ BLOCKED
         )
 
     def _resolve_ucc_e6_verify_bin(self) -> Path | None:
-        for cand in (
-            os.environ.get("UCC_E6_VERIFY_BIN", "").strip(),
-            str(REPO_ROOT / "tools/target/release/ucc-e6-verify"),
-            str(REPO_ROOT / "tools/target/release/ucc-e6-verify.exe"),
-            str(REPO_ROOT / "tools/target/debug/ucc-e6-verify"),
-            str(REPO_ROOT / "tools/target/debug/ucc-e6-verify.exe"),
-            str(REPO_ROOT / "target/release/ucc-e6-verify"),
-            str(REPO_ROOT / "target/release/ucc-e6-verify.exe"),
-            str(REPO_ROOT / "target/debug/ucc-e6-verify"),
-            str(REPO_ROOT / "target/debug/ucc-e6-verify.exe"),
+        env_bin = os.environ.get("UCC_E6_VERIFY_BIN", "").strip()
+        if env_bin:
+            cand = Path(env_bin)
+            if cand.is_file():
+                return cand
+            if not cand.is_absolute():
+                rel_cand = REPO_ROOT / cand
+                if rel_cand.is_file():
+                    return rel_cand
+            return None
+        for rel in (
+            "tools/target/sim-mode-a/ucc-e6-verify",
+            "tools/target/sim-mode-a/ucc-e6-verify.exe",
+            "tools/target/release/ucc-e6-verify",
+            "tools/target/release/ucc-e6-verify.exe",
+            "tools/target/debug/ucc-e6-verify",
+            "tools/target/debug/ucc-e6-verify.exe",
+            "target/release/ucc-e6-verify",
+            "target/release/ucc-e6-verify.exe",
+            "target/debug/ucc-e6-verify",
+            "target/debug/ucc-e6-verify.exe",
         ):
-            if cand and Path(cand).is_file():
-                return Path(cand)
+            cand = REPO_ROOT / rel
+            if cand.is_file():
+                return cand
         return None
 
     def _sign_hybrid_via_cli(
@@ -1402,6 +1414,104 @@ acceptance_tests = ["test_x"]
             parsed = check_arch_docs.tomllib.loads(trace_toml)
             errs = check_arch_docs.check_traceability_graph(parsed, set(), set())
             self.assertTrue(any("dependencies" in e for e in errs))
+
+            # Unhashable nested TOML elements must return diagnostic errors, not TypeError
+            unhashable_toml = '''
+[[requirement]]
+id = "REQ.UNHASH"
+title = "Unhashable fields"
+release = {}
+status = []
+evidence_status = {}
+gate = []
+invariants = [["C01"]]
+dependencies = [["M16.CORE"], {}]
+acceptance_tests = ["test_x"]
+'''
+            parsed_unhash = check_arch_docs.tomllib.loads(unhashable_toml)
+            errs_unhash = check_arch_docs.check_traceability_graph(parsed_unhash, {"C01"}, {"G-SIM"})
+            self.assertTrue(any("depends on unknown requirement" in e for e in errs_unhash))
+
+    def test_resolve_pqc_verifier_cmd_env_and_sim_mode_a(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ucc-pqc-resolve-") as td:
+            fake_repo = Path(td)
+            sim_bin = fake_repo / "tools/target/sim-mode-a/ucc-e6-verify"
+            sim_bin.parent.mkdir(parents=True, exist_ok=True)
+            sim_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+            custom_bin = fake_repo / "bin/custom-verify"
+            custom_bin.parent.mkdir(parents=True, exist_ok=True)
+            custom_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+
+            prev = os.environ.get("UCC_E6_VERIFY_BIN")
+            try:
+                os.environ.pop("UCC_E6_VERIFY_BIN", None)
+                self.assertEqual(
+                    check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None),
+                    [str(sim_bin)],
+                )
+                os.environ["UCC_E6_VERIFY_BIN"] = "bin/custom-verify"
+                self.assertEqual(
+                    check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None),
+                    [str(custom_bin)],
+                )
+                os.environ["UCC_E6_VERIFY_BIN"] = "bin/does-not-exist"
+                self.assertIsNone(
+                    check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None)
+                )
+            finally:
+                if prev is None:
+                    os.environ.pop("UCC_E6_VERIFY_BIN", None)
+                else:
+                    os.environ["UCC_E6_VERIFY_BIN"] = prev
+
+    def test_jp2_strict_structure_and_direct_ico_icns_acpi_checks(self) -> None:
+        jp2_sig = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
+        # Fake empty boxes must be rejected
+        fake_jp2 = (
+            jp2_sig
+            + struct.pack(">I", 8) + b"ftyp"
+            + struct.pack(">I", 8) + b"jp2h"
+            + struct.pack(">I", 0) + b"jp2c"
+            + b"\x00" * 64
+        )
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(fake_jp2))
+
+        # Valid minimal JP2 box structure
+        ftyp = struct.pack(">I", 20) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + b"jp2 "
+        ihdr = struct.pack(">I", 22) + b"ihdr" + struct.pack(">IIHBBBB", 16, 16, 3, 7, 7, 0, 0)
+        jp2h = struct.pack(">I", 8 + len(ihdr)) + b"jp2h" + ihdr
+        codestream = b"\xff\x4f\xff\x51" + b"\x00" * 8 + b"\xff\xd9"
+        jp2c = struct.pack(">I", 8 + len(codestream)) + b"jp2c" + codestream
+        valid_jp2 = jp2_sig + ftyp + jp2h + jp2c
+        self.assertTrue(check_arch_docs._is_valid_jp2_structure(valid_jp2))
+
+        # Unknown box type appended to valid JP2 must be rejected
+        smuggled_jp2 = valid_jp2 + struct.pack(">I", 12) + b"DUMP" + b"ABCD"
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(smuggled_jp2))
+
+        # Direct _is_valid_ico_structure(..., check_acpi=True) catches ACPI table inside DIB entry
+        dib_pixels = bytearray(4 * 4 * 4)  # 4x4 32bpp XOR
+        acpi_hdr = bytearray(36)
+        acpi_hdr[0:4] = b"DSDT"
+        acpi_hdr[4:8] = struct.pack("<I", 36)
+        acpi_hdr[8] = 2
+        acpi_hdr[10:16] = b"OEMID "
+        acpi_hdr[16:24] = b"OEMTBLID"
+        acpi_hdr[9] = (-sum(acpi_hdr)) & 0xFF
+        dib_pixels[0:36] = acpi_hdr
+        dib = struct.pack("<IIIHHIIIIII", 40, 4, 8, 1, 32, 0, len(dib_pixels), 0, 0, 0, 0) + bytes(dib_pixels)
+        ico = struct.pack("<HHH", 0, 1, 1) + struct.pack("<BBBBHHII", 4, 4, 0, 0, 1, 32, len(dib), 22) + dib
+        self.assertTrue(check_arch_docs._is_valid_ico_structure(ico, check_acpi=False))
+        self.assertFalse(check_arch_docs._is_valid_ico_structure(ico, check_acpi=True))
+
+        # Direct _is_valid_icns_structure(..., check_acpi=True) catches ACPI table inside JP2 entry
+        codestream_acpi = b"\xff\x4f\xff\x51" + bytes(acpi_hdr) + b"\xff\xd9"
+        jp2c_acpi = struct.pack(">I", 8 + len(codestream_acpi)) + b"jp2c" + codestream_acpi
+        jp2_acpi = jp2_sig + ftyp + jp2h + jp2c_acpi
+        ic08 = b"ic08" + struct.pack(">I", 8 + len(jp2_acpi)) + jp2_acpi
+        icns = b"icns" + struct.pack(">I", 8 + len(ic08)) + ic08
+        self.assertTrue(check_arch_docs._is_valid_icns_structure(icns, check_acpi=False))
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(icns, check_acpi=True))
 
 
 if __name__ == "__main__":

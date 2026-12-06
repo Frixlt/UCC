@@ -107,9 +107,10 @@ pub fn run_arch_check(repo_root: &Path) -> ArchCheckReport {
     let (clock_hygiene, no_sim_deps_in_prod_lock) = std::thread::scope(|s| {
         let clock_handle = s.spawn(|| check_clock_hygiene(repo_root));
         let lock_report = check_no_sim_deps_in_prod_lock(repo_root);
-        let clock_report = clock_handle
-            .join()
-            .unwrap_or_else(|_| check_clock_hygiene(repo_root));
+        let clock_report = match clock_handle.join() {
+            Ok(report) => report,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
         (clock_report, lock_report)
     });
     let passed = clock_hygiene.passed && no_sim_deps_in_prod_lock.passed;

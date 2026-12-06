@@ -1734,12 +1734,16 @@ impl TrustedE6Registry {
     /// strictly increasing `bundle.registry_epoch > self.registry_epoch`, and both Ed25519 +
     /// ML-DSA-87 signatures.
     pub fn verify_bundle(&self, bundle: &RegistryBundle) -> Result<(), RegistryError> {
-        if bundle.schema_version < self.min_schema_version
-            || bundle.schema_version != E6_REGISTRY_SCHEMA_VERSION
-        {
+        if bundle.schema_version < self.min_schema_version {
             return Err(RegistryError::UnsupportedSchemaVersion {
                 found: bundle.schema_version,
                 expected: self.min_schema_version,
+            });
+        }
+        if bundle.schema_version != E6_REGISTRY_SCHEMA_VERSION {
+            return Err(RegistryError::UnsupportedSchemaVersion {
+                found: bundle.schema_version,
+                expected: E6_REGISTRY_SCHEMA_VERSION,
             });
         }
         if bundle.registry_epoch <= self.registry_epoch {
@@ -3278,5 +3282,25 @@ mod tests {
             })
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_bundle_reports_supported_schema_version_when_floor_exceeds_v3() {
+        let floor = DurableTrustFloor::new(4, 1).expect("forward-compatible floor");
+        let reg = TrustedE6Registry::with_durable_floor(floor).expect("registry from floor");
+        let signer =
+            MaintainerSigner::from_seed_bytes("schema-v4-test", [0x31u8; 32], [0x32u8; 32])
+                .expect("signer");
+        let mut bundle = signer
+            .sign_bundle(2, BTreeMap::new(), BTreeMap::new())
+            .expect("sign bundle");
+        bundle.schema_version = 4;
+        assert_eq!(
+            reg.verify_bundle(&bundle),
+            Err(RegistryError::UnsupportedSchemaVersion {
+                found: 4,
+                expected: E6_REGISTRY_SCHEMA_VERSION,
+            })
+        );
     }
 }
