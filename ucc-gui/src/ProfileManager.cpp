@@ -179,15 +179,23 @@ void ProfileManager::refreshAsync( bool reloadSettings )
   const quint64 activeSeq = m_activeProfileRequestSeq;
 
   if ( reloadSettings )
+  {
     ++m_inFlightCustomProfilesReloads;
+    ++m_inFlightFullRefreshes;
+  }
 
   QPointer< ProfileManager > self( this );
   readUccdBatch( this, methods,
     [this, self, gen, reloadSettings, customProfilesGen, customFanGen, customKbGen, mutationSeq, stateSeq, activeSeq]( const QVariantMap &data ) {
       if ( !self )
         return;
-      if ( reloadSettings && m_inFlightCustomProfilesReloads > 0 )
-        --m_inFlightCustomProfilesReloads;
+      if ( reloadSettings )
+      {
+        if ( m_inFlightCustomProfilesReloads > 0 )
+          --m_inFlightCustomProfilesReloads;
+        if ( m_inFlightFullRefreshes > 0 )
+          --m_inFlightFullRefreshes;
+      }
       if ( gen != m_refreshGen || !m_connected || !m_client || !m_client->isConnected() )
         return;
 
@@ -342,16 +350,19 @@ void ProfileManager::refreshAsync( bool reloadSettings )
         }
       }
 
-      auto finishRefresh = [this, self, gen, emitActiveChanged, emitKbChanged, kbIdToEmit, emitFpChanged, fpIdToEmit]() {
+      auto finishRefresh = [this, self, gen, activeSeq, emitActiveChanged, emitKbChanged, kbIdToEmit, emitFpChanged, fpIdToEmit]() {
         if ( !self || gen != m_refreshGen || !m_connected || !m_client || !m_client->isConnected() )
           return;
         updateAllProfiles();
-        if ( emitActiveChanged )
-          emit activeProfileChanged();
-        if ( emitKbChanged )
-          emit activeKeyboardProfileChanged( kbIdToEmit );
-        if ( emitFpChanged )
-          emit activeFanProfileChanged( fpIdToEmit );
+        if ( activeSeq == m_activeProfileRequestSeq )
+        {
+          if ( emitActiveChanged )
+            emit activeProfileChanged();
+          if ( emitKbChanged )
+            emit activeKeyboardProfileChanged( kbIdToEmit );
+          if ( emitFpChanged )
+            emit activeFanProfileChanged( fpIdToEmit );
+        }
         updateActiveProfileIndex();
         emit refreshCompleted();
       };
@@ -751,7 +762,10 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
   }
 
   if ( m_defaultProfilesData.isEmpty() )
-    refreshAsync( false );
+  {
+    if ( m_inFlightFullRefreshes == 0 )
+      refreshAsync( false );
+  }
   else
     updateActiveProfileIndex();
 

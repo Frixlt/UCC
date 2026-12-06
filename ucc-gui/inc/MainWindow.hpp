@@ -124,6 +124,7 @@ namespace ucc
                                      const QString &laptopModel = QString() );
     void refreshKeyboardLightingState();
     void connectKeyboardBacklightPageWidgets();
+    void syncKeyboardVisualizerLayout();
     void saveFanPoints();
     void connectSignals();
     void populateGovernorCombo();
@@ -277,6 +278,12 @@ namespace ucc
     QLabel *m_keyboardBrightnessValueLabel = nullptr;
     QPushButton *m_keyboardColorButton = nullptr;
     KeyboardVisualizerWidget *m_keyboardVisualizer = nullptr;
+    QVBoxLayout *m_keyboardLightingLayout = nullptr;
+    int m_keyboardZones = 0;
+    int m_keyboardMaxBrightness = 255;
+    QJsonArray m_keyboardLedIds;
+    bool m_keyboardHardwareCalibrated = false;
+    bool m_keyboardCalibrated = false;
 
     // Keyboard profile widgets
     QComboBox *m_keyboardProfileCombo = nullptr;

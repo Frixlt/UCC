@@ -169,6 +169,7 @@ private:
   quint64 m_profileMutationSeq = 0;
   int m_inFlightProfileMutations = 0;
   int m_inFlightCustomProfilesReloads = 0;
+  int m_inFlightFullRefreshes = 0;
   quint64 m_stateMapSeq = 0;
   int m_inFlightStateMapMutations = 0;
   quint64 m_customProfilesGen = 0;

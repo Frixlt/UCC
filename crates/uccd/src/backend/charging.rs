@@ -718,6 +718,8 @@ impl LiveUccdBackend {
                     }
                 } else if explicit_prof {
                     return Err(Box::new(rb));
+                } else {
+                    rb.profile_op_seq = None;
                 }
             } else if self.cooler_suspending.load(Ordering::SeqCst) {
                 return Err(Box::new(rb));
@@ -770,9 +772,13 @@ impl LiveUccdBackend {
                         }
                     } else if explicit_prof {
                         return Err(Box::new(rb));
+                    } else {
+                        rb.profile_op_seq = None;
                     }
                 } else if explicit_prof {
                     return Err(Box::new(rb));
+                } else {
+                    rb.profile_op_seq = None;
                 }
             }
         }
@@ -814,9 +820,13 @@ impl LiveUccdBackend {
                     }
                 } else if explicit_prio {
                     return Err(Box::new(rb));
+                } else {
+                    rb.priority_op_seq = None;
                 }
             } else if explicit_prio {
                 return Err(Box::new(rb));
+            } else {
+                rb.priority_op_seq = None;
             }
         }
 

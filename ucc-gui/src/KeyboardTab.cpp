@@ -37,6 +37,40 @@
 namespace ucc
 {
 
+void MainWindow::syncKeyboardVisualizerLayout()
+{
+  if ( !m_keyboardVisualizer || !m_keyboardLightingLayout || !m_profileManager )
+    return;
+  const bool desiredCalibrated = m_keyboardHardwareCalibrated
+    || ( m_profileManager->keyboardLayout() == QLatin1String( "frixit-mechrevo" ) );
+  if ( desiredCalibrated == m_keyboardCalibrated )
+    return;
+  m_keyboardCalibrated = desiredCalibrated;
+  const QJsonArray savedState = m_keyboardVisualizer->getJSONState();
+  const bool wasEnabled = m_keyboardVisualizer->isEnabled();
+  QWidget *parentWidget = m_keyboardVisualizer->parentWidget();
+  const int layoutIdx = m_keyboardLightingLayout->indexOf( m_keyboardVisualizer );
+  m_keyboardLightingLayout->removeWidget( m_keyboardVisualizer );
+  m_keyboardVisualizer->disconnect( this );
+  m_keyboardVisualizer->deleteLater();
+  m_keyboardVisualizer = new KeyboardVisualizerWidget(
+    m_keyboardZones, m_keyboardMaxBrightness, parentWidget, m_keyboardCalibrated, m_keyboardLedIds );
+  m_keyboardVisualizer->setEnabled( wasEnabled );
+  m_keyboardVisualizer->setMinimumHeight( 300 );
+  m_keyboardVisualizer->setMaximumHeight( 380 );
+  if ( !savedState.isEmpty() )
+  {
+    const QSignalBlocker blocker( m_keyboardVisualizer );
+    m_keyboardVisualizer->updateFromJSON( savedState, -1 );
+  }
+  if ( layoutIdx >= 0 )
+    m_keyboardLightingLayout->insertWidget( layoutIdx, m_keyboardVisualizer );
+  else
+    m_keyboardLightingLayout->addWidget( m_keyboardVisualizer );
+  connect( m_keyboardVisualizer, &KeyboardVisualizerWidget::colorsChanged,
+           this, &MainWindow::onKeyboardVisualizerColorsChanged );
+}
+
 void MainWindow::connectKeyboardBacklightPageWidgets()
 {
   if(m_keyboardBrightnessSlider) connect( m_keyboardBrightnessSlider, &QSlider::valueChanged,
@@ -168,12 +202,17 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs,
         // Keyboard visualizer
         if ( zones > 1 )
         {
-          const bool calibrated =
-            ( m_profileManager && m_profileManager->keyboardLayout() == QLatin1String( "frixit-mechrevo" ) )
-            || boardName == QLatin1String( "YAOSHI Series-X6AR55xY" )
+          m_keyboardLightingLayout = lightingLayout;
+          m_keyboardZones = zones;
+          m_keyboardMaxBrightness = maxBrightness;
+          m_keyboardLedIds = caps["ledIds"].toArray();
+          m_keyboardHardwareCalibrated =
+            boardName == QLatin1String( "YAOSHI Series-X6AR55xY" )
             || laptopModel.contains( QLatin1String( "MECHREVO YAOSHI Series-X6AR55xY" ) );
-          m_keyboardVisualizer = new KeyboardVisualizerWidget( zones, maxBrightness, keyboardWidget,
-                                                               calibrated, caps["ledIds"].toArray() );
+          m_keyboardCalibrated = m_keyboardHardwareCalibrated
+            || ( m_profileManager && m_profileManager->keyboardLayout() == QLatin1String( "frixit-mechrevo" ) );
+          m_keyboardVisualizer = new KeyboardVisualizerWidget( m_keyboardZones, m_keyboardMaxBrightness, keyboardWidget,
+                                                               m_keyboardCalibrated, m_keyboardLedIds );
           m_keyboardVisualizer->setEnabled( keyboardEditable );
           lightingLayout->addWidget(m_keyboardVisualizer);
           m_keyboardVisualizer->setMinimumHeight(300);m_keyboardVisualizer->setMaximumHeight(380);

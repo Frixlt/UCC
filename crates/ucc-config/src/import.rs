@@ -2170,12 +2170,38 @@ pub fn write_offline_import_bundle(
     }
 
     #[cfg(unix)]
-    if let Err(err) = parent_dir.sync_all() {
-        tracing::warn!(
-            path = %parent.display(),
-            error = %err,
-            "Failed to sync parent directory after writing offline import bundle"
-        );
+    loop {
+        match parent_dir.sync_all() {
+            Ok(()) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.raw_os_error().map(nix::errno::Errno::from_raw),
+                    Some(
+                        nix::errno::Errno::EINVAL
+                            | nix::errno::Errno::EOPNOTSUPP
+                            | nix::errno::Errno::ENOSYS
+                    )
+                ) =>
+            {
+                tracing::debug!(
+                    path = %parent.display(),
+                    "Parent directory fsync unsupported on underlying filesystem"
+                );
+                break;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %parent.display(),
+                    error = %err,
+                    "Failed to sync parent directory after writing offline import bundle"
+                );
+                return Err(ConfigError::DurabilityUncertain {
+                    path: parent.to_path_buf(),
+                    source: err,
+                });
+            }
+        }
     }
     Ok(())
 }

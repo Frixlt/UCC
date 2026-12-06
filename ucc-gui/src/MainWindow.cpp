@@ -1424,6 +1424,7 @@ void MainWindow::connectSignals()
            this, [this]() {
     if ( m_initializing || m_closing || !m_UccdClient || !m_UccdClient->isConnected() )
       return;
+    syncKeyboardVisualizerLayout();
     updateConnectionStatusLabel();
     const bool willReloadProfile = !m_currentLoadedProfile.isEmpty() && !m_profileChanged && !m_saveInProgress;
     reloadFanProfiles( !willReloadProfile );
