@@ -16,9 +16,12 @@ _ALLOWED_PKGBUILDS: frozenset[str] = frozenset(
         "kernel/uwcc-rs/packaging/arch/PKGBUILD",
     }
 )
+_DIFF_GIT_HEADER_TO_PATH: dict[str, str] = {
+    f"diff --git a/{path} b/{path}": path for path in _ALLOWED_PKGBUILDS
+}
 _OLD_SHA_RE = re.compile(r"^-_release_sha256='([0-9a-f]{64}|SKIP)'$")
 _NEW_SHA_RE = re.compile(r"^\+_release_sha256='[0-9a-f]{64}'$")
-_IN_PLACE_HUNK_RE = re.compile(r"^@@ -(\d+) \+\1 @@(?: .*)?$")
+_IN_PLACE_HUNK_RE = re.compile(r"^@@ -([0-9]+) \+\1 @@(?: .*)?$")
 _FORBIDDEN_LINE_SEPS = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 
 
@@ -71,50 +74,75 @@ def is_pkgbuild_sha_only_diff(name_status: str, raw_diff: str, unified_diff: str
             return False
         old_mode = parts[0][1:]
         new_mode = parts[1]
-        if old_mode != new_mode:
+        if parts[4] != "M" or old_mode not in {"100644", "100755"} or old_mode != new_mode:
             return False
         raw_paths.add(path_part)
     if raw_paths != set(changed_paths):
         return False
 
-    # Group +/- lines per file section, requiring exactly one in-place `@@ -N +N @@` hunk
-    # header per file and rejecting any unexpected non-`+/-` line once inside a hunk.
-    sections: list[tuple[int, list[str]]] = []
+    # Group +/- lines per file section, requiring `diff --git a/<p> b/<p>`,
+    # `--- a/<p>`, `+++ b/<p>`, and exactly one in-place `@@ -N +N @@` hunk
+    # header per file while rejecting any unexpected line.
+    sections: list[list[object]] = []
+    section_paths: set[str] = set()
     current_idx: int | None = None
     in_hunk = False
     for line in unified_lines:
         if line.startswith("diff --git "):
-            sections.append((0, []))
+            path = _DIFF_GIT_HEADER_TO_PATH.get(line)
+            if path is None or path in section_paths:
+                return False
+            section_paths.add(path)
+            # [path, has_minus_header, has_plus_header, hunk_count, change_lines]
+            sections.append([path, False, False, 0, []])
             current_idx = len(sections) - 1
             in_hunk = False
             continue
         if line.startswith("@@ "):
+            if current_idx is None:
+                return False
             if not _IN_PLACE_HUNK_RE.match(line):
                 return False
-            if current_idx is None:
-                sections.append((0, []))
-                current_idx = 0
-            hunk_count, change_lines = sections[current_idx]
-            sections[current_idx] = (hunk_count + 1, change_lines)
+            section = sections[current_idx]
+            if not (section[1] and section[2]):
+                return False
+            section[3] = int(section[3]) + 1
             in_hunk = True
             continue
         if not in_hunk:
-            if line.startswith(("+++ ", "--- ", "index ", "old mode ", "new mode ")):
+            if current_idx is None:
+                return False
+            section = sections[current_idx]
+            section_path = str(section[0])
+            if line.startswith("index "):
+                continue
+            if line == f"--- a/{section_path}" and not section[1]:
+                section[1] = True
+                continue
+            if line == f"+++ b/{section_path}" and section[1] and not section[2]:
+                section[2] = True
                 continue
             return False
         if line.startswith("\\"):
             return False
         if line.startswith(("+", "-")):
             assert current_idx is not None
-            sections[current_idx][1].append(line)
+            change_lines = sections[current_idx][4]
+            assert isinstance(change_lines, list)
+            change_lines.append(line)
         else:
             return False
 
-    if len(sections) != len(changed_paths):
+    if len(sections) != len(changed_paths) or section_paths != set(changed_paths):
         return False
 
-    for hunk_count, change_lines in sections:
-        if hunk_count != 1 or len(change_lines) != 2:
+    for section in sections:
+        has_minus = bool(section[1])
+        has_plus = bool(section[2])
+        hunk_count = int(section[3])
+        change_lines = section[4]
+        assert isinstance(change_lines, list)
+        if not (has_minus and has_plus) or hunk_count != 1 or len(change_lines) != 2:
             return False
         removed = [line for line in change_lines if line.startswith("-")]
         added = [line for line in change_lines if line.startswith("+")]
@@ -148,14 +176,17 @@ def detect_pkgbuild_sha_only(
     try:
         _run_git(repo_root, ["rev-parse", "--verify", base_ref])
         _run_git(repo_root, ["rev-parse", "--verify", head_ref])
-        name_status = _run_git(repo_root, ["diff", "--name-status", base_ref, head_ref])
+        diff_base = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+        name_status = _run_git(repo_root, [*diff_base, "--name-status", base_ref, head_ref])
         if _parse_allowed_name_status(name_status) is None:
             return False
         allowed_args = sorted(_ALLOWED_PKGBUILDS)
-        raw_diff = _run_git(repo_root, ["diff", "--raw", base_ref, head_ref, "--", *allowed_args])
+        raw_diff = _run_git(
+            repo_root, [*diff_base, "--raw", base_ref, head_ref, "--", *allowed_args]
+        )
         unified_diff = _run_git(
             repo_root,
-            ["diff", "--unified=0", "--no-color", base_ref, head_ref, "--", *allowed_args],
+            [*diff_base, "--unified=0", base_ref, head_ref, "--", *allowed_args],
         )
     except (subprocess.CalledProcessError, OSError, UnicodeDecodeError):
         return False

@@ -8,11 +8,7 @@ on:
     branches: [main, 'phase3/**']
     paths:
       - '.github/workflows/nix.yml'
-      - 'flake.nix'
       - 'flake.lock'
-      - 'package.nix'
-      - 'treefmt.nix'
-      - 'nix/**'
       - '**/*.nix'
       - 'LICENSE'
       - 'COPYING'
@@ -23,6 +19,7 @@ on:
       - 'CHANGELOG.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.cargo/**'
       - 'crates/**'
       - 'CMakeLists.txt'
       - 'packaging/**'
@@ -40,11 +37,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/nix.yml'
-      - 'flake.nix'
       - 'flake.lock'
-      - 'package.nix'
-      - 'treefmt.nix'
-      - 'nix/**'
       - '**/*.nix'
       - 'LICENSE'
       - 'COPYING'
@@ -55,6 +48,7 @@ on:
       - 'CHANGELOG.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.cargo/**'
       - 'crates/**'
       - 'CMakeLists.txt'
       - 'packaging/**'

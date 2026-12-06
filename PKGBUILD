@@ -21,6 +21,7 @@ provides=("uniwill-control-center=$epoch:$pkgver" "frixit-control-center=$epoch:
 conflicts=('uniwill-control-center' 'uniwill-control-center-mechrevo' 'frixit-control-center')
 replaces=('frixit-control-center')
 options=('!debug')
+backup=('etc/xdg/autostart/ucc-desktop-tray.desktop' 'etc/xdg/autostart/ucc-session-agent.desktop')
 install=ucc.install
 # Settings are created/imported locally, never shipped in the public package.
 # Release tarball checksum is populated by `cargo xtask release` (or overridden via UCC_TARBALL_SHA256).
@@ -29,6 +30,7 @@ install=ucc.install
 #   UCC_SOURCE_DIR=/path/to/UCC MAKEFLAGS=-j2 makepkg -sf
 #   (or set CARGO_BUILD_JOBS=2 / CMAKE_BUILD_PARALLEL_LEVEL=2)
 _release_sha256='99c96d98ea1ecd3c3f864145612ec965a20b8e648767506425975f21cf7268a6'
+[[ -z ${UCC_SOURCE_DIR:-} || $UCC_SOURCE_DIR = /* ]] || UCC_SOURCE_DIR="$startdir/$UCC_SOURCE_DIR"
 if [[ -n ${UCC_SOURCE_DIR:-} ]]; then
   source=()
   sha256sums=()

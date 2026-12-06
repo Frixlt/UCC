@@ -106,7 +106,15 @@ pub fn validate_sha256_hex(digest: &str) -> Result<String, String> {
 
 /// Computes the lowercase SHA-256 hex digest of a regular, non-empty file.
 pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
-    let file = fs::File::open(path)
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::maintenance::o_nonblock_flag());
+    }
+    let file = opts
+        .open(path)
         .map_err(|e| format!("Cannot access release tarball '{}': {e}", path.display()))?;
     let meta = file
         .metadata()

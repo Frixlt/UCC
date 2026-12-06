@@ -539,16 +539,16 @@ fn run_deploy_cli(args: &[String], runner: &SystemCommandRunner) -> Result<(), S
         return Err("Specify exactly one of --install <bundle> or --rollback <backup>".to_string());
     }
 
-    if root == Path::new("/") {
-        let euid_root = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(2))
-                .and_then(|u| u.parse::<u32>().ok())
-        }) == Some(0);
-        if !euid_root {
-            return Err("System installation requires root (use pkexec)".to_string());
-        }
+    let root = fs::canonicalize(&root)
+        .map_err(|e| format!("Failed resolving root {}: {e}", root.display()))?;
+    if root != Path::new("/") {
+        return Err(format!(
+            "Custom --root '{}' is not supported by deploy CLI (must resolve to '/')",
+            root.display()
+        ));
+    }
+    if !maintenance::current_euid_is_root() {
+        return Err("System installation requires root (use pkexec)".to_string());
     }
 
     if let Some(bundle) = install {
@@ -1119,11 +1119,15 @@ pub fn validate_semver(version: &str) -> Result<(), String> {
         }
     }
     if let Some(pre_tag) = pre {
-        if pre_tag.is_empty()
-            || !pre_tag
-                .split('.')
-                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
-        {
+        let valid_pre = !pre_tag.is_empty()
+            && pre_tag.split('.').all(|seg| {
+                if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    return false;
+                }
+                let is_numeric = seg.bytes().all(|b| b.is_ascii_digit());
+                !(is_numeric && seg.len() > 1 && seg.starts_with('0'))
+            });
+        if !valid_pre {
             return Err(format!(
                 "Invalid SemVer '{version}': invalid prerelease suffix '{pre_tag}'"
             ));
@@ -1202,12 +1206,17 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
                 if let Some(rest) = trimmed.strip_prefix("set(") {
                     let rest = rest.trim();
                     if let Some(after_key) = rest.strip_prefix("UCC_PRERELEASE") {
-                        let after_key = after_key.trim();
-                        if let Some(q1) = after_key.find('"') {
-                            if let Some(q2) = after_key[q1 + 1..].find('"') {
-                                let val = after_key[q1 + 1..q1 + 1 + q2].trim();
-                                if !val.is_empty() {
-                                    prerelease = Some(val.to_string());
+                        if after_key.is_empty()
+                            || after_key.starts_with(char::is_whitespace)
+                            || after_key.starts_with(')')
+                        {
+                            let after_key = after_key.trim();
+                            if let Some(q1) = after_key.find('"') {
+                                if let Some(q2) = after_key[q1 + 1..].find('"') {
+                                    let val = after_key[q1 + 1..q1 + 1 + q2].trim();
+                                    if !val.is_empty() {
+                                        prerelease = Some(val.to_string());
+                                    }
                                 }
                             }
                         }
@@ -1533,19 +1542,24 @@ fn rewrite_manifest_version(
         }
         ManifestKind::KernelPkgbuild => {
             let arch_ver = format_arch_pkgver(new_version);
-            let mut found_ver = false;
-            for line in &mut lines {
+            let mut found_ver_idx = None;
+            let mut found_dkms_ver = false;
+            for (idx, line) in lines.iter_mut().enumerate() {
                 if line.starts_with("pkgver=") {
                     *line = format!("pkgver={arch_ver}");
-                    found_ver = true;
+                    found_ver_idx = Some(idx);
                 } else if line.starts_with("_dkms_ver=") {
                     *line = format!("_dkms_ver={new_version}");
+                    found_dkms_ver = true;
                 } else if line.starts_with("pkgrel=") {
                     *line = "pkgrel=1".to_string();
                 }
             }
-            if !found_ver {
+            let Some(ver_idx) = found_ver_idx else {
                 return Err("Could not update pkgver= in kernel PKGBUILD".to_string());
+            };
+            if !found_dkms_ver && new_version.contains('-') {
+                lines.insert(ver_idx + 1, format!("_dkms_ver={new_version}"));
             }
         }
     }
@@ -1654,7 +1668,11 @@ pub fn bump_versions_in_root(
             }
         }
     }
-    Ok(planned.into_iter().map(|(path, _, _)| path).collect())
+    Ok(planned
+        .into_iter()
+        .filter(|(_, _, changed)| *changed)
+        .map(|(path, _, _)| path)
+        .collect())
 }
 
 fn maybe_run_git_cliff(root: &Path, version: &str) {
@@ -1688,7 +1706,13 @@ mod tests {
         assert!(validate_semver("0.3.0").is_ok());
         assert!(validate_semver("1.0.0").is_ok());
         assert!(validate_semver("0.4.0-rc.1").is_ok());
-        assert!(validate_semver("1.0.0-rc-1").is_err());
+        assert!(validate_semver("1.0.0-rc-1").is_ok());
+        assert!(validate_semver("1.2.0-rc-1").is_ok());
+        assert!(validate_semver("1.2.0-rc.0").is_ok());
+        assert!(validate_semver("1.2.0-0a").is_ok());
+        assert!(validate_semver("1.2.0-rc.01").is_err());
+        assert!(validate_semver("1.2.0-01").is_err());
+        assert!(validate_semver("1.2.0-rc..1").is_err());
         assert!(validate_semver("v0.3.0").is_err());
         assert!(validate_semver("0.3").is_err());
         assert!(validate_semver("01.2.3").is_err());
@@ -1763,12 +1787,14 @@ mod tests {
         )
         .unwrap();
 
-        // Dry run leaves 0.3.0 intact
-        bump_versions_in_root(root, "0.4.0", true).unwrap();
+        // Dry run leaves 0.3.0 intact and reports all 9 manifests that would change
+        let dry_changed = bump_versions_in_root(root, "0.4.0", true).unwrap();
+        assert_eq!(dry_changed.len(), 9);
         assert_eq!(check_versions_in_root(root).unwrap()[0].1, "0.3.0");
 
         // Actual bump updates all 9 manifests and resets pkgrel/Release
-        bump_versions_in_root(root, "0.4.0", false).unwrap();
+        let first_changed = bump_versions_in_root(root, "0.4.0", false).unwrap();
+        assert_eq!(first_changed.len(), 9);
         let bumped = check_versions_in_root(root).unwrap();
         assert_eq!(bumped.len(), 9);
         assert!(bumped.iter().all(|(_, v)| v == "0.4.0"));
@@ -1779,14 +1805,16 @@ mod tests {
             .unwrap()
             .contains("Release:        1%{?dist}"));
 
-        // Idempotent re-run does not duplicate debian/changelog entry
+        // Idempotent re-run reports 0 changed files and does not duplicate debian/changelog entry
         let changelog_once = fs::read_to_string(root.join("debian/changelog")).unwrap();
-        bump_versions_in_root(root, "0.4.0", false).unwrap();
+        let idempotent_changed = bump_versions_in_root(root, "0.4.0", false).unwrap();
+        assert!(idempotent_changed.is_empty());
         let changelog_twice = fs::read_to_string(root.join("debian/changelog")).unwrap();
         assert_eq!(changelog_once, changelog_twice);
 
         // Prerelease bump formats per-ecosystem versions cleanly and still passes check_versions
-        bump_versions_in_root(root, "1.0.0-rc1", false).unwrap();
+        let rc_changed = bump_versions_in_root(root, "1.0.0-rc1", false).unwrap();
+        assert_eq!(rc_changed.len(), 9);
         let rc_versions = check_versions_in_root(root).unwrap();
         assert_eq!(rc_versions.len(), 9);
         assert!(rc_versions.iter().all(|(_, v)| v == "1.0.0-rc1"));

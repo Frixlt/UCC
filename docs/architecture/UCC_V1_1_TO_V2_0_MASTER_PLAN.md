@@ -19,12 +19,12 @@
 | --- | ---: | ---: | ---: | --- |
 | `crates/ucc-hardware` | 74 `.rs` | 48 231 | 332 (321 + 11) | `Clock` использует `std::time::Instant` (`traits.rs:758`, `RealClock` L768, Пререквизит P1) |
 | `crates/uccd` | 46 `.rs` | 38 340 | 236 (118 + 118) | Включает 11 доменных модулей `src/backend/` (**13 980 LOC**: `profile_tx` 2 396, `cooling` 2 180, `dbus_impl` 1 909, `charging` 1 698, `lighting_power` 1 500, `cpu` 1 144, `profile_rollback` 1 052, `display_mux` 678, `system_info` 643, `nvml_cache` 574, `profile_readback` 206) + `NvmlPowerCache`; переход на `StateStore`/`HardwareArbiter` — в M16 |
-| `crates/ucc-dbus` | 20 `.rs` | 15 648 | 68 (34 + 34) | 135 D-Bus методов + 7 сигналов (130 v1.0 + 4 аддитивных M16 + TriggerLightbarNotification) + Windows Named Pipe framing |
+| `crates/ucc-dbus` | 20 `.rs` | 15 648 | 68 (34 + 34) | 135 D-Bus методов + 7 сигналов (актуализировано в phase3/v1.2.0; на 9164703 было 130/7: 130 v1.0 + 4 аддитивных M16 + TriggerLightbarNotification) + Windows Named Pipe framing |
 | `crates/ucc-config` | 26 `.rs` | 12 223 | 148 (148 + 0) | `settings.json`, бэкапы, миграции |
 | `crates/ucc-lighting` | 17 `.rs` | 10 825 | 80 (80 + 0) | HID `048D:600B/CE00/7001/7000` |
 | `crates/ucc-cli` | 33 `.rs` | 9 661 | 85 (36 + 49) | CLI-клиент |
 | `crates/ucc-core` | 23 `.rs` | 9 012 | 100 (100 + 0) | `#![forbid(unsafe_code)]` |
-| `crates/xtask` | 8 `.rs` | 7 752 | 50 (50 + 0) | Build/CI/packaging automation (синхронизирует все **9 манифестов**; `1.1.0-pre.1`/`pre.2` поддерживаются без правок `xtask`) |
+| `crates/xtask` | 8 `.rs` | 7 752 | 50 (50 + 0) | Build/CI/packaging automation (синхронизирует все **9 манифестов** (на 9164703 было 8 манифестов); `1.1.0-pre.1`/`pre.2` поддерживаются без правок `xtask`) |
 | `crates/ucc-session-agent` | 13 `.rs` | 6 954 | 47 (39 + 8) | Сессионный агент |
 | `crates/ucc-desktop` | 14 `.rs` | 5 868 | 50 (31 + 19) | Standalone Rust SNI tray (`ADR-03`) |
 | **Итого 10 Rust-крейтов** | **274 `.rs`** | **164 514** | **1 196 (957 + 239)** | Base workspace MSRV `1.89` / CI `1.99.1`; отдельные package-пороги (`A02-01`): Slint `1.19.1` → `1.95`, Wasmtime `51` / Cranelift `0.138` → `1.97` |

@@ -75,14 +75,6 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
   find_package(Qt6 REQUIRED COMPONENTS Widgets Charts)
   set(CMAKE_AUTORCC ON)
 
-  add_executable(test_fan_curve_editor test_fan_curve_editor.cpp
-    ${CMAKE_SOURCE_DIR}/ucc-gui/src/FanCurveEditorWidget.cpp
-    ${CMAKE_SOURCE_DIR}/ucc-gui/inc/FanCurveEditorWidget.hpp)
-  target_include_directories(test_fan_curve_editor PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc)
-  target_link_libraries(test_fan_curve_editor PRIVATE Qt6::Widgets Qt6::Test)
-  add_test(NAME test_fan_curve_editor COMMAND test_fan_curve_editor)
-  set_tests_properties(test_fan_curve_editor PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-
   set(UCC_GUI_AUDIT_SOURCES
     ${CMAKE_SOURCE_DIR}/ucc-gui/inc/CpuCoreSelectionWidget.hpp
     ${CMAKE_SOURCE_DIR}/ucc-gui/src/FanControlTab.cpp ${CMAKE_SOURCE_DIR}/ucc-gui/inc/FanControlTab.hpp
@@ -111,7 +103,10 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
   if(TARGET ucc-desktop-support OR TARGET ucc-desktop-tray-support)
     add_library(ucc_gui_test_objects OBJECT ${UCC_GUI_AUDIT_SOURCES})
     target_include_directories(ucc_gui_test_objects PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/libucc-dbus)
-    target_link_libraries(ucc_gui_test_objects PRIVATE ucc-desktop-support ucc-dbus Qt6::Widgets Qt6::Charts ucc-window-activation)
+    target_link_libraries(ucc_gui_test_objects PRIVATE ucc-dbus Qt6::Widgets Qt6::Charts ucc-window-activation)
+    if(TARGET ucc-desktop-support)
+      target_link_libraries(ucc_gui_test_objects PRIVATE ucc-desktop-support)
+    endif()
     if(TARGET PkgConfig::UCC_XCB)
       target_link_libraries(ucc_gui_test_objects PRIVATE PkgConfig::UCC_XCB)
       target_compile_definitions(ucc_gui_test_objects PRIVATE UCC_HAS_X11_BLUR)
@@ -219,9 +214,6 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
     ${CMAKE_SOURCE_DIR}/ucc-gui/src/GuiInstance.cpp
     ${CMAKE_SOURCE_DIR}/ucc-gui/inc/GuiInstance.hpp)
   add_dependencies(test_gui_instance ucc-gui)
-  if(UCC_READ_ONLY_PREVIEW)
-    target_compile_definitions(test_gui_instance PRIVATE UCC_READ_ONLY_PREVIEW)
-  endif()
   if(UCC_PACKAGE_RUST_RUNTIME)
     target_compile_definitions(test_gui_instance PRIVATE UCC_PACKAGE_RUST_RUNTIME)
   endif()
@@ -254,12 +246,18 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
 endif()
 
 if(BUILD_GUI)
+  find_package(Qt6 REQUIRED COMPONENTS Widgets)
+  add_executable(test_fan_curve_editor test_fan_curve_editor.cpp
+    ${CMAKE_SOURCE_DIR}/ucc-gui/src/FanCurveEditorWidget.cpp
+    ${CMAKE_SOURCE_DIR}/ucc-gui/inc/FanCurveEditorWidget.hpp)
+  target_include_directories(test_fan_curve_editor PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc)
+  target_link_libraries(test_fan_curve_editor PRIVATE Qt6::Widgets Qt6::Test)
+  add_test(NAME test_fan_curve_editor COMMAND test_fan_curve_editor)
+  set_tests_properties(test_fan_curve_editor PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
   ucc_add_test(test_app_logging test_app_logging.cpp)
   target_sources(test_app_logging PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/src/AppLogging.cpp)
   target_include_directories(test_app_logging PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/libucc-dbus)
-  if(UCC_READ_ONLY_PREVIEW)
-    target_compile_definitions(test_app_logging PRIVATE UCC_READ_ONLY_PREVIEW)
-  endif()
   if(TARGET ucc-gui)
     add_test(
       NAME test_gui_ldd_invariants

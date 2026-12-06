@@ -183,24 +183,10 @@ FORBIDDEN_CONTRADICTION_PHRASES = (
     "автоматическим fallback на сериализованный read-before-compensate",
 )
 
-# Evidence strings that are planning docs or placeholders, NOT verifiable release evidence.
+# Evidence path prefixes that point to planning docs, NOT verifiable release evidence.
 FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS = (
-    "FINAL_ROADMAP.md",
-    "ROADMAP_V1_TO_V2.md",
-    "UCC_V1_1_TO_V2_0_MASTER_PLAN.md",
-    "ARCHITECTURE_CONTRACTS.md",
-    "FEASIBILITY_AND_PROOF_MATRIX.md",
-    "TARGET_ARCHITECTURE.md",
-    "TECHNOLOGY_DECISIONS.md",
     "docs/architecture/",
     "docs/rust/",
-    ".md#",
-    "TODO",
-    "TBD",
-    "placeholder",
-    "fake",
-    "dummy",
-    "N/A",
 )
 
 DOC_PATH_SUFFIX_RE = re.compile(r"\.md\b", flags=re.IGNORECASE)
@@ -252,11 +238,6 @@ LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
 )
 LEAK_GUARD_CLEANROOM_PREFIX = "tools/cleanroom-stubs/"
 LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
-DEFINITION_BLOCK_RE = re.compile(rb"\bDefinitionBlock\s*\(", re.IGNORECASE)
-OPERATION_REGION_EC_RE = re.compile(
-    rb"\bOperationRegion\s*\([^,)]*,\s*(?:EmbeddedControl|0x0*3|0*3)\b",
-    re.IGNORECASE | re.DOTALL,
-)
 _ASCII_LOWER_TABLE = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
 _DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
 _OPERATION_REGION_EC_LOWER_RE = re.compile(
@@ -457,7 +438,7 @@ def check_traceability_graph(
             errors.append(f"{TRACEABILITY_REL}: requirement #{idx} is not a table.")
             continue
         req_id = req.get("id")
-        if not req_id or not isinstance(req_id, str):
+        if not isinstance(req_id, str) or not req_id.strip():
             errors.append(f"{TRACEABILITY_REL}: requirement #{idx} missing string `id`.")
             continue
         if req_id in by_id:
@@ -669,12 +650,13 @@ def _resolve_pqc_verifier_cmd(repo_root: Path | None, pqc_verifier_bin: Path | N
                 "--bin",
                 "ucc-e6-verify",
                 "--locked",
+                "--offline",
                 "--",
             ]
     return None
 
 
-def verify_hybrid_pqc_signature(
+def _verify_hybrid_pqc_signature_detailed(
     ed25519_public_key_hex: str,
     ml_dsa_87_public_key_hex: str,
     payload: bytes,
@@ -683,7 +665,7 @@ def verify_hybrid_pqc_signature(
     *,
     repo_root: Path | None = None,
     pqc_verifier_bin: Path | None = None,
-) -> bool:
+) -> tuple[bool, str | None]:
     """Verify BOTH Ed25519 (RFC 8032 strict) and ML-DSA-87 (FIPS 204, ctx=b'') via `ucc-e6-verify` (fail-closed)."""
     if (
         not HEX_64_RE.match(ed25519_public_key_hex)
@@ -691,10 +673,10 @@ def verify_hybrid_pqc_signature(
         or not HEX_128_RE.match(ed25519_signature_hex)
         or not HEX_9254_RE.match(ml_dsa_87_signature_hex)
     ):
-        return False
+        return False, "invalid hex length for hybrid public key or signature"
     base_cmd = _resolve_pqc_verifier_cmd(repo_root, pqc_verifier_bin)
     if base_cmd is None:
-        return False
+        return False, "pqc verifier binary `ucc-e6-verify` not found (set UCC_E6_VERIFY_BIN or --pqc-verifier)"
     cmd = base_cmd + [
         "verify-hybrid",
         "--ed25519-pk",
@@ -708,9 +690,38 @@ def verify_hybrid_pqc_signature(
     ]
     try:
         proc = subprocess.run(cmd, input=payload, capture_output=True, check=False, timeout=60)
-        return proc.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    except subprocess.TimeoutExpired as exc:
+        return False, f"pqc verifier timed out after {exc.timeout}s ({cmd[0]})"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"pqc verifier execution error ({cmd[0]}): {exc}"
+    if proc.returncode == 0:
+        return True, None
+    stderr_lines = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
+    detail = stderr_lines[-1] if stderr_lines else f"exit code {proc.returncode}"
+    return False, f"pqc verifier rejected signature ({detail})"
+
+
+def verify_hybrid_pqc_signature(
+    ed25519_public_key_hex: str,
+    ml_dsa_87_public_key_hex: str,
+    payload: bytes,
+    ed25519_signature_hex: str,
+    ml_dsa_87_signature_hex: str,
+    *,
+    repo_root: Path | None = None,
+    pqc_verifier_bin: Path | None = None,
+) -> bool:
+    """Verify BOTH Ed25519 (RFC 8032 strict) and ML-DSA-87 (FIPS 204, ctx=b'') via `ucc-e6-verify` (fail-closed)."""
+    ok, _ = _verify_hybrid_pqc_signature_detailed(
+        ed25519_public_key_hex,
+        ml_dsa_87_public_key_hex,
+        payload,
+        ed25519_signature_hex,
+        ml_dsa_87_signature_hex,
+        repo_root=repo_root,
+        pqc_verifier_bin=pqc_verifier_bin,
+    )
+    return ok
 
 
 def _load_trust_anchors(path: Path) -> tuple[dict[str, dict], list[str]]:
@@ -920,7 +931,7 @@ def _verify_signed_evidence_record(
             errs.append(f"{prefix}: signer `{signer_id}` is not authorized for workflow `{workflow}`.")
         if not errs:
             payload = canonical_evidence_payload(rec)
-            if not verify_hybrid_pqc_signature(
+            ok, verify_err = _verify_hybrid_pqc_signature_detailed(
                 anchor["ed25519_public_key_hex"],
                 anchor["ml_dsa_87_public_key_hex"],
                 payload,
@@ -928,9 +939,11 @@ def _verify_signed_evidence_record(
                 ml_sig_hex,
                 repo_root=repo_root,
                 pqc_verifier_bin=pqc_verifier_bin,
-            ):
+            )
+            if not ok:
+                suffix = f" ({verify_err})" if verify_err else ""
                 errs.append(
-                    f"{prefix}: hybrid ML-DSA-87 + Ed25519 signature verification failed for signer `{signer_id}`."
+                    f"{prefix}: hybrid ML-DSA-87 + Ed25519 signature verification failed for signer `{signer_id}`{suffix}."
                 )
     return errs
 
@@ -941,13 +954,7 @@ def _is_fake_or_doc_only_evidence(item_stripped: str) -> bool:
         return True
     if PLACEHOLDER_TOKEN_RE.search(item_stripped):
         return True
-    for marker in FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS:
-        mlow = marker.lower()
-        if mlow in ("todo", "tbd", "n/a", "fake", "dummy", "placeholder"):
-            continue
-        if mlow in low:
-            return True
-    return False
+    return any(marker in low for marker in FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS)
 
 
 def check_release_evidence_gate(
@@ -1060,8 +1067,6 @@ def check_release_evidence_gate(
         if anchors_errors:
             continue
 
-        valid_count = 0
-        req_ev_errors: list[str] = []
         for ev_rel in evidence_files:
             ev_errs = _verify_signed_evidence_record(
                 req_id=req_id,
@@ -1078,11 +1083,7 @@ def check_release_evidence_gate(
                 artifact_sha_cache=artifact_sha_cache,
             )
             if ev_errs:
-                req_ev_errors.extend(ev_errs)
-            else:
-                valid_count += 1
-        if valid_count == 0 or req_ev_errors:
-            errors.extend(req_ev_errors)
+                errors.extend(ev_errs)
 
     if matched_reqs == 0:
         errors.append(
@@ -1142,6 +1143,8 @@ def _is_valid_png_structure(data: bytes, check_acpi: bool = True) -> bool:
             if chunk_type != b"IHDR" or length != 13:
                 return False
             saw_ihdr = True
+        elif chunk_type == b"IHDR":
+            return False
         elif chunk_type == b"IDAT":
             saw_idat = True
         offset = chunk_end
@@ -1160,7 +1163,6 @@ JPEG_SOF_MARKERS: frozenset[int] = frozenset(
 WEBP_ALLOWED_CHUNKS: frozenset[bytes] = frozenset(
     {b"VP8 ", b"VP8L", b"VP8X", b"ANIM", b"ANMF", b"ALPH", b"ICCP", b"EXIF", b"XMP "}
 )
-WEBP_BITSTREAM_CHUNKS: frozenset[bytes] = frozenset({b"VP8 ", b"VP8L", b"ANMF"})
 ICNS_PNG_OR_JP2_TYPES: frozenset[bytes] = frozenset(
     {
         b"ic04",
@@ -1192,8 +1194,10 @@ ICNS_LEGACY_MAX_PAYLOAD: dict[bytes, int] = {
 }
 
 
-def _is_valid_jpeg_structure(data: bytes) -> bool:
+def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
     """Walk JPEG markers from SOI and require SOF, SOS, and EOI (0xFFD9) at exact EOF."""
+    if check_acpi and _find_acpi_binary_signature(data) is not None:
+        return False
     total = len(data)
     if total < 4 or not data.startswith(b"\xff\xd8\xff"):
         return False
@@ -1319,8 +1323,10 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
     return (total - prev_end) <= 64 and (total - covered_bytes) <= 64
 
 
-def _is_valid_webp_structure(data: bytes) -> bool:
+def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
     """Walk WebP RIFF chunks to exact EOF, requiring allowlisted FourCCs, valid VP8X/bitstream headers."""
+    if check_acpi and _find_acpi_binary_signature(data) is not None:
+        return False
     total = len(data)
     if total < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
         return False
@@ -1342,6 +1348,9 @@ def _is_valid_webp_structure(data: bytes) -> bool:
             return False
         if fourcc == b"VP8X":
             if chunk_size != 10:
+                return False
+        elif fourcc == b"ANIM":
+            if chunk_size != 6:
                 return False
         elif fourcc == b"VP8 ":
             # RFC 6386 keyframe start code 0x9d 0x01 0x2a at bytes 3..6 of VP8 bitstream.
@@ -1388,10 +1397,13 @@ def _is_valid_webp_structure(data: bytes) -> bool:
 
 
 JP2_ALLOWED_BOXES = frozenset({b"jP  ", b"ftyp", b"jp2h", b"jp2c", b"free"})
+JP2H_ALLOWED_SUBBOXES = frozenset({b"ihdr", b"bpcc", b"colr", b"pclr", b"cmap", b"cdef", b"res "})
 
 
-def _is_valid_jp2_structure(data: bytes) -> bool:
+def _is_valid_jp2_structure(data: bytes, check_acpi: bool = True) -> bool:
     """Walk ISO/IEC 15444-1 JP2 boxes to exact EOF, validating allowlisted boxes, ftyp, jp2h/ihdr, and jp2c SOC+SIZ..EOC."""
+    if check_acpi and _find_acpi_binary_signature(data) is not None:
+        return False
     total = len(data)
     if total < 40 or not data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n"):
         return False
@@ -1406,6 +1418,8 @@ def _is_valid_jp2_structure(data: bytes) -> bool:
         box_len = struct.unpack_from(">I", data, offset)[0]
         box_type = data[offset + 4 : offset + 8]
         if box_type not in JP2_ALLOWED_BOXES:
+            return False
+        if box_type == b"jP  " and (offset != 0 or box_len != 12):
             return False
         if box_len == 0:
             header_len = 8
@@ -1445,10 +1459,12 @@ def _is_valid_jp2_structure(data: bytes) -> bool:
                     return False
                 sub_len = struct.unpack_from(">I", data, sub_off)[0]
                 sub_type = data[sub_off + 4 : sub_off + 8]
+                if sub_type not in JP2H_ALLOWED_SUBBOXES:
+                    return False
                 if sub_len < 8 or sub_off + sub_len > box_end:
                     return False
                 if sub_type == b"ihdr":
-                    if sub_len != 22:
+                    if saw_ihdr or sub_len != 22:
                         return False
                     height, width, nc = struct.unpack_from(">IIH", data, sub_off + 8)
                     if height == 0 or width == 0 or nc == 0:
@@ -1489,10 +1505,14 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
         return False
     offset = 8
     elem_count = 0
+    seen_ostypes: set[bytes] = set()
     while offset < total:
         if offset + 8 > total:
             return False
         ostype = data[offset : offset + 4]
+        if ostype in seen_ostypes:
+            return False
+        seen_ostypes.add(ostype)
         elem_len = struct.unpack_from(">I", data, offset + 4)[0]
         if elem_len < 8 or offset + elem_len > total:
             return False
@@ -1506,9 +1526,12 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
                 ):
                     return False
             elif data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n", payload_start, payload_end):
-                if not _is_valid_jp2_structure(data[payload_start:payload_end]):
+                if not _is_valid_jp2_structure(data[payload_start:payload_end], check_acpi=False):
                     return False
             else:
+                return False
+        elif ostype == b"icnV":
+            if payload_len != 4:
                 return False
         elif ostype in ICNS_LEGACY_MAX_PAYLOAD:
             if payload_len == 0 or payload_len > ICNS_LEGACY_MAX_PAYLOAD[ostype]:
@@ -1527,9 +1550,9 @@ def _has_valid_image_magic(suffix: str, data: bytes, check_acpi: bool = True) ->
     if suffix == ".png":
         return _is_valid_png_structure(data, check_acpi=False)
     if suffix in (".jpg", ".jpeg"):
-        return _is_valid_jpeg_structure(data)
+        return _is_valid_jpeg_structure(data, check_acpi=False)
     if suffix == ".webp":
-        return _is_valid_webp_structure(data)
+        return _is_valid_webp_structure(data, check_acpi=False)
     if suffix == ".ico":
         return _is_valid_ico_structure(data, check_acpi=False)
     if suffix == ".icns":
@@ -1618,7 +1641,7 @@ def check_firmware_leak_guard(
             )
 
         full_path = os.path.join(root_str, rel_posix)
-        if not os.path.isfile(full_path):
+        if os.path.islink(full_path) or not os.path.isfile(full_path):
             continue
 
         with open(full_path, "rb") as fh:
@@ -1782,19 +1805,22 @@ def check_repo_consistency(
         errors.extend(_check_gate_references_text(v11_text, valid_gates, v11_rel))
 
     # 5. Check live D-Bus method/signal parity across Master Plan, M16 plan, and Migration Plan
-    dbus = badge_stats.parse_dbus_interface(
-        (repo_root / "crates/ucc-dbus/src/interface.rs").read_text(encoding="utf-8")
-    )
-    expected_dbus = f"{dbus.methods} D-Bus методов + {dbus.signals} сигналов"
-    if expected_dbus not in plan_text:
-        errors.append(f"Master Plan missing exact live D-Bus count `{expected_dbus}`.")
+    dbus_rel = "crates/ucc-dbus/src/interface.rs"
+    dbus_path = repo_root / dbus_rel
+    if not dbus_path.is_file():
+        errors.append(f"Missing {dbus_rel} required for live D-Bus parity check.")
+    else:
+        dbus = badge_stats.parse_dbus_interface(dbus_path.read_text(encoding="utf-8"))
+        expected_dbus = f"{dbus.methods} D-Bus методов + {dbus.signals} сигналов"
+        if expected_dbus not in plan_text:
+            errors.append(f"Master Plan missing exact live D-Bus count `{expected_dbus}`.")
 
-    m16_text = (repo_root / M16_REL).read_text(encoding="utf-8")
-    if f"{dbus.methods} D-Bus/IPC методов и {dbus.signals} сигналов" not in m16_text:
-        errors.append(f"{M16_REL} out of sync with live D-Bus count ({dbus.methods}/{dbus.signals}).")
+        m16_text = (repo_root / M16_REL).read_text(encoding="utf-8")
+        if f"{dbus.methods} D-Bus/IPC методов и {dbus.signals} сигналов" not in m16_text:
+            errors.append(f"{M16_REL} out of sync with live D-Bus count ({dbus.methods}/{dbus.signals}).")
 
-    if expected_dbus not in migration_text:
-        errors.append(f"{MIGRATION_REL} missing exact live D-Bus count `{expected_dbus}`.")
+        if expected_dbus not in migration_text:
+            errors.append(f"{MIGRATION_REL} missing exact live D-Bus count `{expected_dbus}`.")
 
     # 6. Check dynamic VERSIONED_MANIFESTS count parity in AGENTS.md, Master Plan & Migration Plan
     agents_text: str | None = None

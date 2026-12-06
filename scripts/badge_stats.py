@@ -16,7 +16,8 @@ import xml.etree.ElementTree as ET
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 RUST_SUMMARY_RE = re.compile(
-    r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored"
+    r"^test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored",
+    re.MULTILINE,
 )
 DBUS_SIGNAL_RE = re.compile(r"#\[zbus\(signal\)\]")
 DBUS_METHOD_RE = re.compile(r'#\[zbus\(name\s*=\s*"([^"]+)"\)\]')
@@ -260,6 +261,7 @@ def is_stale_publish(
     commit_sha: str,
     run_number: int,
     existing_is_descendant: bool = False,
+    candidate_is_descendant: bool = False,
 ) -> tuple[bool, str]:
     """Return `(is_stale, reason)` to prevent older CI runs from overwriting newer badges."""
     if not existing_meta:
@@ -271,6 +273,9 @@ def is_stale_publish(
 
     if prev_sha and prev_sha != commit_sha and existing_is_descendant:
         return True, f"existing commit {prev_sha[:12]} is a descendant of {commit_sha[:12]}"
+
+    if prev_sha and prev_sha != commit_sha and candidate_is_descendant:
+        return False, f"candidate commit {commit_sha[:12]} is a descendant of {prev_sha[:12]}"
 
     if commit_timestamp < prev_ts:
         return (
@@ -344,6 +349,7 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
         existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
     existing_is_descendant = False
+    candidate_is_descendant = False
     if existing_meta and args.repo_root:
         prev_sha = str(existing_meta.get("commit_sha") or "")
         if (
@@ -352,11 +358,12 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
             and re.fullmatch(r"[0-9a-fA-F]{7,40}", args.commit_sha)
             and re.fullmatch(r"[0-9a-fA-F]{7,40}", prev_sha)
         ):
+            repo_dir = str(Path(args.repo_root).resolve())
             proc = subprocess.run(
                 [
                     "git",
                     "-C",
-                    str(Path(args.repo_root).resolve()),
+                    repo_dir,
                     "merge-base",
                     "--is-ancestor",
                     args.commit_sha,
@@ -367,6 +374,22 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
                 stderr=subprocess.DEVNULL,
             )
             existing_is_descendant = proc.returncode == 0
+            if not existing_is_descendant:
+                proc_cand = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        repo_dir,
+                        "merge-base",
+                        "--is-ancestor",
+                        prev_sha,
+                        args.commit_sha,
+                    ],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                candidate_is_descendant = proc_cand.returncode == 0
 
     stale, reason = is_stale_publish(
         existing_meta,
@@ -374,6 +397,7 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
         commit_sha=args.commit_sha,
         run_number=args.run_number,
         existing_is_descendant=existing_is_descendant,
+        candidate_is_descendant=candidate_is_descendant,
     )
     print(f"freshness: stale={stale} ({reason})")
     return EXIT_STALE if stale else 0
@@ -397,6 +421,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
         raise ValueError(f"Refusing to publish failing/empty Rust stats: {rust}")
     if ctest.failed > 0 or ctest.passed <= 0:
         raise ValueError(f"Refusing to publish failing/empty CTest stats: {ctest}")
+    if dbus.methods <= 0 or dbus.signals <= 0:
+        raise ValueError(f"Refusing to publish invalid D-Bus stats: {dbus}")
+    if spdx.total <= 0 or not (0 <= spdx.covered <= spdx.total):
+        raise ValueError(f"Refusing to publish invalid SPDX stats: {spdx}")
 
     out_dir = Path(args.out_dir)
     _write_json(out_dir / "tests.json", build_tests_badge(rust, ctest))

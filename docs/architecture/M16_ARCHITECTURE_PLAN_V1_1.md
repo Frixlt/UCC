@@ -69,7 +69,7 @@
 ```mermaid
 flowchart TB
     subgraph Transport["Transport & OS Auth (ucc-dbus)"]
-        DBus["zbus D-Bus Interface<br/>(130 v1.0 + 4 v1.1 methods + 7 signals, Polkit, OffloadLanes)"]
+        DBus["zbus D-Bus Interface<br/>(130 v1.0 + 4 M16 + TriggerLightbarNotification = 135 methods + 7 signals, Polkit, OffloadLanes)"]
         Pipe["Windows Named Pipe<br/>(SDDL 0x0012019b, JSON-RPC)"]
     end
 

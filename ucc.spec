@@ -86,17 +86,14 @@ CARGO_ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}" \
 %cmake_install
 target/rpm/release/xtask install-runtime "%{buildroot}%{_prefix}" target/rpm/release
 
-# Install user systemd units and ensure legacy uccd-pre-sleep.service symlink exists
-install -Dm644 packaging/systemd/ucc-desktop-tray.service %{buildroot}%{_userunitdir}/ucc-desktop-tray.service
-install -Dm644 packaging/systemd/ucc-session-agent.service %{buildroot}%{_userunitdir}/ucc-session-agent.service
-install -dm755 %{buildroot}%{_unitdir}
-ln -sfn uccd-sleep.service %{buildroot}%{_unitdir}/uccd-pre-sleep.service
-
 # Create configuration directory
 mkdir -p %{buildroot}%{_sysconfdir}/ucc
 
 # Set permissions
 chmod 755 %{buildroot}%{_sysconfdir}/ucc
+
+%check
+bash scripts/check_gui_ldd.sh "%{buildroot}%{_bindir}/ucc-gui"
 
 %post
 if [ -d /run/systemd/system ]; then

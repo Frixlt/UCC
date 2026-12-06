@@ -16,7 +16,7 @@ use xtask::maintenance::{
     capture_gallery, find_duplicate_json_keys, prepare_deployment, verify_cyclonedx_sbom_json,
     verify_gallery_output, CaptureGalleryArgs, CmdOutput, CommandRunner, DeploymentManager,
     DesktopTransition, PrepareDeploymentArgs, DESKTOP_ACTIVATE_UNITS, DESKTOP_STOP_UNITS,
-    GALLERY_PAGES,
+    GALLERY_PAGES, NEW_UNITS, OLD_UNITS, PACKAGE_NAME,
 };
 use xtask::sha256_hex;
 
@@ -293,6 +293,14 @@ fn prepare_deployment_stages_package_and_validates_junit() {
     assert!(bundle_dir.join(pkg_name).is_file());
     assert!(bundle_dir.join("deployment.json").is_file());
     assert!(!bundle_dir.join("deploy-system.py").exists());
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(bundle_dir.join("deployment.json")).unwrap())
+            .unwrap();
+    let expected_caps_sha = sha256_hex(&fs::read(bundle_dir.join("capabilities.json")).unwrap());
+    assert_eq!(
+        manifest["capabilitiesSha256"].as_str(),
+        Some(expected_caps_sha.as_str())
+    );
 
     // Failing test in JUnit XML blocks prepare-deployment unless explicitly allowed for audit only.
     let failing_xml = tmp.path().join("failing.xml");
@@ -340,6 +348,7 @@ fn deployment_install_rollback_and_checksum_verification() {
         serde_json::to_string_pretty(&json!({
             "package": pkg_name,
             "packageSha256": sha256_hex(pkg_bytes),
+            "capabilitiesSha256": sha256_hex(b"{}"),
             "inputs": [{ "path": "/home/user/config.json", "sha256": input_sha }]
         }))
         .unwrap(),
@@ -397,11 +406,52 @@ fn deployment_install_rollback_and_checksum_verification() {
         );
     }
 
-    // Now test explicit rollback from backup directory.
+    // Now test explicit rollback from backup directory, including /etc/ucc retirement.
+    fs::create_dir_all(root.join("etc/ucc")).unwrap();
+    fs::write(root.join("etc/ucc/settings"), b"new-ucc-settings").unwrap();
     let rb_runner = RecordingRunner::default();
     let mut rb_mgr = DeploymentManager::from_backup(&backup, &root, &rb_runner).unwrap();
     rb_mgr.rollback().unwrap();
     assert_eq!(rb_mgr.state.as_ref().unwrap().phase, "rolled-back");
+    assert!(
+        !root.join("etc/ucc").exists(),
+        "rollback must retire /etc/ucc when no previous /etc/ucc existed"
+    );
+    assert_eq!(
+        fs::read(backup.join("retired-ucc-settings/settings")).unwrap(),
+        b"new-ucc-settings"
+    );
+    let rb_calls = rb_runner.calls();
+    let has_rb_call = |prog: &str, expected_args: &[&str]| {
+        rb_calls.iter().any(|(p, a, _)| {
+            p == prog
+                && a.len() == expected_args.len()
+                && a.iter().zip(expected_args).all(|(x, y)| x == y)
+        })
+    };
+    assert!(has_rb_call("systemctl", &["stop", "uccd-sleep.service"]));
+    assert!(has_rb_call("systemctl", &["stop", "uccd.service"]));
+    assert!(has_rb_call(
+        "systemctl",
+        &["disable", NEW_UNITS[0], NEW_UNITS[1]]
+    ));
+    assert!(has_rb_call("pacman", &["-R", "--noconfirm", PACKAGE_NAME]));
+    assert!(has_rb_call(
+        "systemctl",
+        &["unmask", "--runtime", "tccd.service", "tccd-sleep.service"]
+    ));
+    assert!(has_rb_call("systemctl", &["daemon-reload"]));
+    assert!(has_rb_call("systemctl", &["reload", "dbus.service"]));
+    for unit in OLD_UNITS {
+        assert!(
+            has_rb_call("systemctl", &["enable", unit]),
+            "rollback must re-enable {unit}: {rb_calls:?}"
+        );
+        assert!(
+            has_rb_call("systemctl", &["start", unit]),
+            "rollback must restart {unit}: {rb_calls:?}"
+        );
+    }
     // Re-running rollback on already rolled-back deployment fails cleanly.
     assert!(DeploymentManager::from_backup(&backup, &root, &rb_runner).is_err());
 
@@ -516,11 +566,13 @@ fn deployment_install_rollback_and_checksum_verification() {
         b"corrupted-pkg",
     )
     .unwrap();
+    fs::write(bad_pkg_bundle.join("capabilities.json"), b"{}").unwrap();
     fs::write(
         bad_pkg_bundle.join("deployment.json"),
         serde_json::to_string(&serde_json::json!({
             "package": "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst",
             "packageSha256": "0".repeat(64),
+            "capabilitiesSha256": sha256_hex(b"{}"),
             "inputs": [],
         }))
         .unwrap(),
@@ -544,6 +596,44 @@ fn deployment_install_rollback_and_checksum_verification() {
         .iter()
         .any(|(c, a, _)| c == "pacman" && a.iter().any(|x| x == "-U")));
     assert!(!bad_pkg_calls.iter().any(|(c, _, _)| c == "systemctl"));
+
+    // 6) Tampered capabilities.json fails both verify_bundle() and install() cleanly.
+    let bad_caps_bundle = tmp.path().join("bundle-bad-caps");
+    fs::create_dir_all(&bad_caps_bundle).unwrap();
+    fs::write(bad_caps_bundle.join(pkg_name), pkg_bytes).unwrap();
+    fs::write(
+        bad_caps_bundle.join("capabilities.json"),
+        br#"{"tampered":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        bad_caps_bundle.join("deployment.json"),
+        serde_json::to_string(&serde_json::json!({
+            "package": pkg_name,
+            "packageSha256": sha256_hex(pkg_bytes),
+            "capabilitiesSha256": sha256_hex(b"{}"),
+            "inputs": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_caps_root = tmp.path().join("sysroot-bad-caps");
+    fs::create_dir_all(&bad_caps_root).unwrap();
+    let bad_caps_runner = RecordingRunner::default();
+    bad_caps_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+    let mut bad_caps_mgr =
+        DeploymentManager::new(&bad_caps_bundle, &bad_caps_root, &bad_caps_runner);
+    assert!(bad_caps_mgr
+        .verify_bundle()
+        .unwrap_err()
+        .contains("capabilities.json checksum mismatch"));
+    let err = bad_caps_mgr.install().unwrap_err();
+    assert!(
+        err.contains("capabilities.json checksum mismatch"),
+        "got {err}"
+    );
+    assert!(bad_caps_mgr.state.is_none());
+    assert!(bad_caps_mgr.backup.is_none());
 }
 
 #[test]
@@ -727,13 +817,6 @@ fn parser_check_rejects_duplicate_json_keys_and_passes_on_repo() {
     assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"purl":"pkg:cargo/foo@0.1.0"}]}"#).is_ok());
     assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"wrong"}},"components":[]}"#).is_err());
 
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let _ = &repo_root;
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
         .arg("parser-check")
         .output()
@@ -769,11 +852,13 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
     let traversal_bundle = tmp.path().join("bundle-traversal");
     fs::create_dir_all(&traversal_bundle).unwrap();
     fs::write(traversal_bundle.join(pkg_name), pkg_bytes).unwrap();
+    fs::write(traversal_bundle.join("capabilities.json"), b"{}").unwrap();
     fs::write(
         traversal_bundle.join("deployment.json"),
         serde_json::to_string_pretty(&json!({
             "package": pkg_name,
             "packageSha256": sha256_hex(pkg_bytes),
+            "capabilitiesSha256": sha256_hex(b"{}"),
             "inputs": [{ "path": "/../outside-secret.json", "sha256": outside_sha }]
         }))
         .unwrap(),
@@ -799,11 +884,13 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
         let sym_bundle = tmp.path().join("bundle-symlink-file");
         fs::create_dir_all(&sym_bundle).unwrap();
         fs::write(sym_bundle.join(pkg_name), pkg_bytes).unwrap();
+        fs::write(sym_bundle.join("capabilities.json"), b"{}").unwrap();
         fs::write(
             sym_bundle.join("deployment.json"),
             serde_json::to_string_pretty(&json!({
                 "package": pkg_name,
                 "packageSha256": sha256_hex(pkg_bytes),
+                "capabilitiesSha256": sha256_hex(b"{}"),
                 "inputs": [{ "path": "/home/user/linked.json", "sha256": outside_sha }]
             }))
             .unwrap(),
@@ -824,11 +911,13 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
         let dir_sym_bundle = tmp.path().join("bundle-symlink-dir");
         fs::create_dir_all(&dir_sym_bundle).unwrap();
         fs::write(dir_sym_bundle.join(pkg_name), pkg_bytes).unwrap();
+        fs::write(dir_sym_bundle.join("capabilities.json"), b"{}").unwrap();
         fs::write(
             dir_sym_bundle.join("deployment.json"),
             serde_json::to_string_pretty(&json!({
                 "package": pkg_name,
                 "packageSha256": sha256_hex(pkg_bytes),
+                "capabilitiesSha256": sha256_hex(b"{}"),
                 "inputs": [{ "path": "/home/escape/cfg.json", "sha256": outside_sha }]
             }))
             .unwrap(),
@@ -857,6 +946,7 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
         serde_json::to_string_pretty(&json!({
             "package": pkg_name,
             "packageSha256": sha256_hex(pkg_bytes),
+            "capabilitiesSha256": sha256_hex(b"{}"),
             "inputs": [{ "path": "/home/user/valid.json", "sha256": valid_sha }]
         }))
         .unwrap(),
@@ -984,6 +1074,7 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
             serde_json::to_string_pretty(&json!({
                 "package": pkg_name,
                 "packageSha256": xtask::sha256_hex(pkg_bytes),
+                "capabilitiesSha256": xtask::sha256_hex(b"{}"),
                 "inputs": [],
             }))
             .unwrap(),
@@ -1212,6 +1303,7 @@ fn deployment_skips_absent_legacy_units_and_retries_partial_rollback_idempotentl
         serde_json::to_string_pretty(&json!({
             "package": pkg_name,
             "packageSha256": sha256_hex(pkg_bytes),
+            "capabilitiesSha256": sha256_hex(b"{}"),
             "inputs": [{ "path": "/home/user/config.json", "sha256": sha256_hex(b"{\"ok\":true}") }]
         }))
         .unwrap(),
@@ -1314,12 +1406,14 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
     fs::create_dir_all(&bundle).unwrap();
     let pkg_path = bundle.join("ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst");
     fs::write(&pkg_path, b"pkg-bytes").unwrap();
+    fs::write(bundle.join("capabilities.json"), b"{}").unwrap();
     let pkg_sha = xtask::sha256_hex(b"pkg-bytes");
     fs::write(
         bundle.join("deployment.json"),
         serde_json::to_string_pretty(&json!({
             "package": "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst",
             "packageSha256": pkg_sha,
+            "capabilitiesSha256": xtask::sha256_hex(b"{}"),
             "inputs": [{
                 "path": "/home/user/evil.fifo",
                 "sha256": "0".repeat(64),
@@ -1332,7 +1426,7 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
     let (tx, rx) = mpsc::channel();
     let bundle_clone = bundle.clone();
     let sysroot_clone = sysroot.clone();
-    std::thread::spawn(move || {
+    let verify_handle = std::thread::spawn(move || {
         let runner = RecordingRunner::default();
         let mgr = DeploymentManager::new(&bundle_clone, &sysroot_clone, &runner);
         let res = mgr.verify_bundle();
@@ -1343,6 +1437,7 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
         .recv_timeout(Duration::from_secs(2))
         .expect("verify_bundle blocked on FIFO (O_NONBLOCK regression)")
         .expect_err("FIFO input must be rejected");
+    verify_handle.join().unwrap();
     assert!(
         err.contains("non-regular"),
         "expected non-regular file rejection for FIFO, got: {err}"
@@ -1377,7 +1472,7 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
     let (tx2, rx2) = mpsc::channel();
     let state_dir_clone = state_dir.clone();
     let home_clone = home.clone();
-    std::thread::spawn(move || {
+    let restore_handle = std::thread::spawn(move || {
         let runner = RecordingRunner::default();
         let transition =
             DesktopTransition::new(&state_dir_clone, &home_clone, &runner).without_user_unit_dir();
@@ -1388,6 +1483,7 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
         .recv_timeout(Duration::from_secs(2))
         .expect("DesktopTransition::restore blocked on FIFO (O_NONBLOCK regression)")
         .expect_err("FIFO in restore state must be rejected");
+    restore_handle.join().unwrap();
     assert!(
         restore_err.contains("non-regular"),
         "expected non-regular file rejection from restore(), got: {restore_err}"

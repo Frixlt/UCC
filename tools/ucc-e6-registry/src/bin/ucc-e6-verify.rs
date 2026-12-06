@@ -8,17 +8,19 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use serde::Serialize;
 use ucc_e6_registry::{
-    decode_hex_fixed, verify_hybrid_detached, HybridSignature, MaintainerSigner,
-    ED25519_PUBLIC_KEY_LEN,
+    decode_hex_fixed_zeroizing, verify_hybrid_detached, HybridSignature, MaintainerSigner,
 };
 use zeroize::Zeroizing;
 
+const SEED_LEN: usize = 32;
+
 #[derive(Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 struct SignedOutput {
     ed25519_public_key_hex: String,
     ml_dsa_87_public_key_hex: String,
@@ -27,9 +29,9 @@ struct SignedOutput {
     ml_dsa_87_signature_hex: String,
 }
 
-fn read_stdin_all() -> Result<Vec<u8>, String> {
+fn read_all<R: Read>(input: &mut R) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    io::stdin()
+    input
         .read_to_end(&mut buf)
         .map_err(|e| format!("failed to read stdin: {e}"))?;
     Ok(buf)
@@ -65,25 +67,34 @@ fn read_seed_secret(
     flags: &BTreeMap<String, String>,
     file_flag: &str,
     env_var: &str,
-) -> Result<Zeroizing<[u8; 32]>, String> {
-    let raw = if let Some(path) = flags.get(file_flag) {
-        Zeroizing::new(
-            fs::read_to_string(path)
-                .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?,
-        )
-    } else if let Ok(val) = env::var(env_var) {
-        Zeroizing::new(val)
+) -> Result<Zeroizing<[u8; SEED_LEN]>, String> {
+    let (raw, source) = if let Some(path) = flags.get(file_flag) {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?;
+        (Zeroizing::new(content), file_flag)
     } else {
-        return Err(format!(
-            "missing seed: provide {file_flag} <path> or env {env_var}"
-        ));
+        match env::var(env_var) {
+            Ok(val) => (Zeroizing::new(val), env_var),
+            Err(env::VarError::NotPresent) => {
+                return Err(format!(
+                    "missing seed: provide {file_flag} <path> or env {env_var}"
+                ));
+            }
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err(format!(
+                    "invalid seed in env {env_var}: value is not valid UTF-8"
+                ));
+            }
+        }
     };
-    let bytes = decode_hex_fixed::<ED25519_PUBLIC_KEY_LEN>(raw.trim(), env_var)
-        .map_err(|e| e.to_string())?;
-    Ok(Zeroizing::new(bytes))
+    decode_hex_fixed_zeroizing::<SEED_LEN>(raw.trim(), source).map_err(|e| e.to_string())
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+fn run_with_io<R: Read, W: Write>(
+    args: &[String],
+    input: &mut R,
+    output: &mut W,
+) -> Result<(), String> {
     let sub = args.get(1).map(String::as_str).unwrap_or("");
     match sub {
         "verify-hybrid" => {
@@ -100,7 +111,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let ml_pk = require_flag(&flags, "--mldsa87-pk")?;
             let ed_sig = require_flag(&flags, "--ed25519-sig")?;
             let ml_sig = require_flag(&flags, "--mldsa87-sig")?;
-            let payload = read_stdin_all()?;
+            let payload = read_all(input)?;
             let sig = HybridSignature {
                 ed25519_signature_hex: ed_sig.to_string(),
                 ml_dsa_87_signature_hex: ml_sig.to_string(),
@@ -114,8 +125,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 read_seed_secret(&flags, "--ed25519-seed-file", "UCC_E6_ED25519_SEED_HEX")?;
             let ml_seed =
                 read_seed_secret(&flags, "--mldsa87-seed-file", "UCC_E6_MLDSA87_SEED_HEX")?;
-            let payload = read_stdin_all()?;
-            let signer = MaintainerSigner::from_seed_bytes("cli-signer", *ed_seed, *ml_seed)
+            let payload = read_all(input)?;
+            let signer = MaintainerSigner::from_seed_refs("cli-signer", &ed_seed, &ml_seed)
                 .map_err(|e| e.to_string())?;
             let sig = signer
                 .sign_payload_hybrid(&payload)
@@ -128,18 +139,28 @@ fn run(args: &[String]) -> Result<(), String> {
                 ml_dsa_87_signature_hex: sig.ml_dsa_87_signature_hex,
             };
             let json = serde_json::to_string(&out).map_err(|e| e.to_string())?;
-            println!("{json}");
+            writeln!(output, "{json}").map_err(|e| format!("failed to write stdout: {e}"))?;
             Ok(())
         }
         "--help" | "-h" => {
             if args.len() > 2 {
                 return Err(format!("unexpected argument: {}", args[2]));
             }
-            println!("Usage: ucc-e6-verify <verify-hybrid|sign-hybrid> [flags]");
+            writeln!(
+                output,
+                "Usage: ucc-e6-verify <verify-hybrid|sign-hybrid> [flags]"
+            )
+            .map_err(|e| format!("failed to write stdout: {e}"))?;
             Ok(())
         }
         _ => Err("usage: ucc-e6-verify <verify-hybrid|sign-hybrid> [flags]".to_string()),
     }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let mut stdin = io::stdin();
+    let mut stdout = io::stdout();
+    run_with_io(args, &mut stdin, &mut stdout)
 }
 
 fn main() -> ExitCode {
@@ -150,5 +171,201 @@ fn main() -> ExitCode {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn flip_first_hex_char(s: &str) -> String {
+        let mut out = s.to_string();
+        let replacement = if out.starts_with('0') { "1" } else { "0" };
+        out.replace_range(0..1, replacement);
+        out
+    }
+
+    #[test]
+    fn parse_flags_handles_valid_unknown_missing_and_duplicate() {
+        let allowed = ["--ed25519-pk", "--mldsa87-pk"];
+        let parsed = parse_flags(
+            &strings(&["--ed25519-pk", "aa", "--mldsa87-pk", "bb"]),
+            &allowed,
+        )
+        .expect("valid flags");
+        assert_eq!(parsed.get("--ed25519-pk").map(String::as_str), Some("aa"));
+        assert_eq!(parsed.get("--mldsa87-pk").map(String::as_str), Some("bb"));
+
+        let err_unknown =
+            parse_flags(&strings(&["--bogus", "1"]), &allowed).expect_err("unknown flag must fail");
+        assert!(err_unknown.contains("unknown or unexpected argument"));
+
+        let err_missing = parse_flags(&strings(&["--ed25519-pk"]), &allowed)
+            .expect_err("missing flag value must fail");
+        assert!(err_missing.contains("missing value"));
+
+        let err_dup = parse_flags(
+            &strings(&["--ed25519-pk", "aa", "--ed25519-pk", "cc"]),
+            &allowed,
+        )
+        .expect_err("duplicate flag must fail");
+        assert!(err_dup.contains("duplicate flag"));
+    }
+
+    #[test]
+    fn read_seed_secret_prioritizes_file_over_env_and_diagnoses_errors() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = env::temp_dir().join(format!("ucc_e6_cli_seed_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let seed_file = dir.join("ed.seed");
+        fs::write(&seed_file, format!("{}\n", "22".repeat(SEED_LEN))).unwrap();
+
+        let env_var = "UCC_E6_TEST_SEED_SECRET_HEX";
+        env::set_var(env_var, "11".repeat(SEED_LEN));
+
+        // --ed25519-seed-file takes precedence over env var.
+        let mut flags = BTreeMap::new();
+        flags.insert(
+            "--ed25519-seed-file".to_string(),
+            seed_file.to_string_lossy().into_owned(),
+        );
+        let from_file = read_seed_secret(&flags, "--ed25519-seed-file", env_var)
+            .expect("seed from file must succeed");
+        assert_eq!(*from_file, [0x22u8; SEED_LEN]);
+
+        // Falls back to env var when file flag is absent.
+        let empty_flags = BTreeMap::new();
+        let from_env = read_seed_secret(&empty_flags, "--ed25519-seed-file", env_var)
+            .expect("seed from env must succeed");
+        assert_eq!(*from_env, [0x11u8; SEED_LEN]);
+
+        // Invalid hex in file reports the file flag as source.
+        fs::write(&seed_file, "zzzz").unwrap();
+        let err_file_hex = read_seed_secret(&flags, "--ed25519-seed-file", env_var)
+            .expect_err("invalid hex in file must fail");
+        assert!(
+            err_file_hex.contains("--ed25519-seed-file"),
+            "expected file flag in error, got: {err_file_hex}"
+        );
+
+        // Invalid hex in env reports the env var as source.
+        env::set_var(env_var, "not-valid-hex");
+        let err_env_hex = read_seed_secret(&empty_flags, "--ed25519-seed-file", env_var)
+            .expect_err("invalid hex in env must fail");
+        assert!(
+            err_env_hex.contains(env_var),
+            "expected env var in error, got: {err_env_hex}"
+        );
+
+        // VarError::NotPresent produces missing seed error.
+        env::remove_var(env_var);
+        let err_missing = read_seed_secret(&empty_flags, "--ed25519-seed-file", env_var)
+            .expect_err("missing env and file must fail");
+        assert!(
+            err_missing.contains("missing seed"),
+            "expected missing seed error, got: {err_missing}"
+        );
+
+        // VarError::NotUnicode produces distinct UTF-8 diagnostic.
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            env::set_var(env_var, OsString::from_vec(vec![0xff, 0xfe]));
+            let err_utf8 = read_seed_secret(&empty_flags, "--ed25519-seed-file", env_var)
+                .expect_err("non-UTF-8 env var must fail");
+            env::remove_var(env_var);
+            assert!(
+                err_utf8.contains("not valid UTF-8"),
+                "expected UTF-8 error, got: {err_utf8}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_hybrid_and_verify_hybrid_round_trip() {
+        let dir = env::temp_dir().join(format!("ucc_e6_cli_roundtrip_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ed_seed_path = dir.join("ed25519.seed");
+        let ml_seed_path = dir.join("mldsa87.seed");
+        fs::write(&ed_seed_path, "31".repeat(SEED_LEN)).unwrap();
+        fs::write(&ml_seed_path, "c1".repeat(SEED_LEN)).unwrap();
+
+        let payload = b"UCC v1.2.0 release-evidence payload";
+        let sign_args = vec![
+            "ucc-e6-verify".to_string(),
+            "sign-hybrid".to_string(),
+            "--ed25519-seed-file".to_string(),
+            ed_seed_path.to_string_lossy().into_owned(),
+            "--mldsa87-seed-file".to_string(),
+            ml_seed_path.to_string_lossy().into_owned(),
+        ];
+        let mut sign_out = Vec::new();
+        run_with_io(&sign_args, &mut Cursor::new(payload), &mut sign_out)
+            .expect("sign-hybrid must succeed");
+
+        let signed: SignedOutput =
+            serde_json::from_slice(&sign_out).expect("valid JSON SignedOutput");
+        assert_eq!(signed.key_fingerprint_sha256.len(), 64);
+
+        // Positive verify-hybrid round-trip.
+        let verify_args = vec![
+            "ucc-e6-verify".to_string(),
+            "verify-hybrid".to_string(),
+            "--ed25519-pk".to_string(),
+            signed.ed25519_public_key_hex.clone(),
+            "--mldsa87-pk".to_string(),
+            signed.ml_dsa_87_public_key_hex.clone(),
+            "--ed25519-sig".to_string(),
+            signed.ed25519_signature_hex.clone(),
+            "--mldsa87-sig".to_string(),
+            signed.ml_dsa_87_signature_hex.clone(),
+        ];
+        let mut verify_out = Vec::new();
+        run_with_io(&verify_args, &mut Cursor::new(payload), &mut verify_out)
+            .expect("verify-hybrid must accept valid signature");
+
+        // Negative: corrupted Ed25519 signature must fail.
+        let mut bad_ed_args = verify_args.clone();
+        bad_ed_args[7] = flip_first_hex_char(&signed.ed25519_signature_hex);
+        assert!(
+            run_with_io(&bad_ed_args, &mut Cursor::new(payload), &mut Vec::new()).is_err(),
+            "corrupted Ed25519 signature must be rejected"
+        );
+
+        // Negative: corrupted ML-DSA-87 signature must fail.
+        let mut bad_ml_args = verify_args.clone();
+        bad_ml_args[9] = flip_first_hex_char(&signed.ml_dsa_87_signature_hex);
+        assert!(
+            run_with_io(&bad_ml_args, &mut Cursor::new(payload), &mut Vec::new()).is_err(),
+            "corrupted ML-DSA-87 signature must be rejected"
+        );
+
+        // Negative: tampered payload must fail.
+        assert!(
+            run_with_io(
+                &verify_args,
+                &mut Cursor::new(b"tampered payload"),
+                &mut Vec::new()
+            )
+            .is_err(),
+            "tampered payload must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

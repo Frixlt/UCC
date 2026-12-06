@@ -281,34 +281,203 @@ fn is_cfg_test_attribute(attr_body: &str) -> bool {
 }
 
 fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_rust_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
+    let s = if start + 2 < bytes.len()
+        && bytes[start] == b'r'
+        && bytes[start + 1] == b'#'
+        && is_ident_start(bytes[start + 2])
+    {
+        start + 2
+    } else {
+        start
+    };
+    read_ident(bytes, s)
+}
+
+fn collect_instant_aliases(preprocessed: &str) -> std::collections::BTreeSet<String> {
+    let bytes = preprocessed.as_bytes();
     let len = bytes.len();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut i = 0usize;
+
     while i < len {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-        } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
+        if is_ident_start(bytes[i]) {
+            let start = i;
+            let Some((ident, end)) = read_ident(bytes, start) else {
                 i += 1;
+                continue;
+            };
+            let prev_is_ident = start > 0 && is_ident_continue(bytes[start - 1]);
+            i = end;
+            if prev_is_ident {
+                continue;
             }
-        } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1usize;
-            while i + 1 < len && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
+            if ident == "type" {
+                let p_name = skip_ws_and_comments(bytes, end);
+                let Some((alias_name, after_name)) = read_rust_ident(bytes, p_name) else {
+                    continue;
+                };
+                let mut j = after_name;
+                let mut angle = 0usize;
+                let mut paren = 0usize;
+                let mut bracket = 0usize;
+                let mut eq_pos = None;
+                while j < len {
+                    let b = bytes[j];
+                    if b == b'-' && j + 1 < len && bytes[j + 1] == b'>' {
+                        j += 2;
+                        continue;
+                    }
+                    match b {
+                        b'<' => angle += 1,
+                        b'>' => angle = angle.saturating_sub(1),
+                        b'(' => paren += 1,
+                        b')' => paren = paren.saturating_sub(1),
+                        b'[' => bracket += 1,
+                        b']' => bracket = bracket.saturating_sub(1),
+                        b'=' if angle == 0 && paren == 0 && bracket == 0 => {
+                            eq_pos = Some(j);
+                            break;
+                        }
+                        b';' | b'{' if angle == 0 && paren == 0 && bracket == 0 => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let Some(eq_idx) = eq_pos else {
+                    continue;
+                };
+                let rhs_start = eq_idx + 1;
+                let mut k = rhs_start;
+                let mut r_angle = 0usize;
+                let mut r_paren = 0usize;
+                let mut r_bracket = 0usize;
+                let mut r_brace = 0usize;
+                let mut semi_pos = None;
+                while k < len {
+                    let b = bytes[k];
+                    if b == b'-' && k + 1 < len && bytes[k + 1] == b'>' {
+                        k += 2;
+                        continue;
+                    }
+                    match b {
+                        b'<' => r_angle += 1,
+                        b'>' => r_angle = r_angle.saturating_sub(1),
+                        b'(' => r_paren += 1,
+                        b')' => r_paren = r_paren.saturating_sub(1),
+                        b'[' => r_bracket += 1,
+                        b']' => r_bracket = r_bracket.saturating_sub(1),
+                        b'{' => r_brace += 1,
+                        b'}' => r_brace = r_brace.saturating_sub(1),
+                        b';' if r_angle == 0 && r_paren == 0 && r_bracket == 0 && r_brace == 0 => {
+                            semi_pos = Some(k);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if let Some(semi) = semi_pos {
+                    let rhs = preprocessed[rhs_start..semi].trim();
+                    if !rhs.contains('<') && !rhs.contains('(') && !rhs.contains('[') {
+                        let last_seg = rhs.rsplit("::").next().unwrap_or("").trim();
+                        let target = last_seg.strip_prefix("r#").unwrap_or(last_seg);
+                        if !target.is_empty()
+                            && target.bytes().all(is_ident_continue)
+                            && alias_name != "_"
+                        {
+                            pairs.push((alias_name.to_string(), target.to_string()));
+                        }
+                    }
+                    i = semi + 1;
+                }
+            } else if ident == "use" {
+                let p_tree = skip_ws_and_comments(bytes, end);
+                if p_tree >= len || bytes[p_tree] == b'<' {
+                    continue;
+                }
+                let mut j = p_tree;
+                let mut brace = 0usize;
+                let mut semi_pos = None;
+                while j < len {
+                    match bytes[j] {
+                        b'{' => brace += 1,
+                        b'}' => {
+                            if brace == 0 {
+                                break;
+                            }
+                            brace -= 1;
+                        }
+                        b';' if brace == 0 => {
+                            semi_pos = Some(j);
+                            break;
+                        }
+                        b'(' | b'=' if brace == 0 => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if let Some(semi) = semi_pos {
+                    let tree = &bytes[p_tree..semi];
+                    let mut ti = 0usize;
+                    let mut prev_ident: Option<&str> = None;
+                    while ti < tree.len() {
+                        if is_ident_start(tree[ti]) {
+                            let is_raw = ti + 2 < tree.len()
+                                && tree[ti] == b'r'
+                                && tree[ti + 1] == b'#'
+                                && is_ident_start(tree[ti + 2]);
+                            if let Some((tok, tend)) = read_rust_ident(tree, ti) {
+                                if !is_raw && tok == "as" {
+                                    let p_alias = skip_ws_and_comments(tree, tend);
+                                    if let Some((alias, after_alias)) =
+                                        read_rust_ident(tree, p_alias)
+                                    {
+                                        if let Some(orig) = prev_ident {
+                                            if orig != "self" && alias != "_" {
+                                                pairs.push((alias.to_string(), orig.to_string()));
+                                            }
+                                        }
+                                        prev_ident = None;
+                                        ti = after_alias;
+                                        continue;
+                                    }
+                                } else {
+                                    prev_ident = Some(tok);
+                                }
+                                ti = tend;
+                                continue;
+                            }
+                        } else if matches!(tree[ti], b',' | b'{' | b'}' | b'*') {
+                            prev_ident = None;
+                        }
+                        ti += 1;
+                    }
+                    i = semi + 1;
                 }
             }
         } else {
-            break;
+            i += 1;
         }
     }
-    i
+
+    let mut aliases = std::collections::BTreeSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (alias, target) in &pairs {
+            if (target == "Instant" || aliases.contains(target)) && aliases.insert(alias.clone()) {
+                changed = true;
+            }
+        }
+    }
+    aliases
 }
 
 fn read_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
@@ -335,6 +504,7 @@ fn scan_rust_source_for_instant_now(
     }
     let mut lines: Option<Vec<&str>> = None;
     let preprocessed = preprocess_rust_source(content, true, true);
+    let instant_aliases = collect_instant_aliases(&preprocessed);
     let bytes = preprocessed.as_bytes();
     let len = bytes.len();
     let is_traits_rs = rel_path == REAL_CLOCK_TRAITS_REL_PATH;
@@ -445,7 +615,7 @@ fn scan_rust_source_for_instant_now(
                     }
                 }
 
-                if ident == "Instant" {
+                if ident == "Instant" || instant_aliases.contains(ident) {
                     let p1 = skip_ws_and_comments(bytes, end);
                     if p1 + 1 < len && bytes[p1] == b':' && bytes[p1 + 1] == b':' {
                         let mut p2 = skip_ws_and_comments(bytes, p1 + 2);
@@ -629,9 +799,19 @@ fn glob_segment_matches(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn expand_workspace_member_pattern(base: &Path, segments: &[&str], out: &mut Vec<PathBuf>) {
+fn is_non_symlink_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+}
+
+pub(crate) fn expand_workspace_member_pattern(
+    base: &Path,
+    segments: &[&str],
+    out: &mut Vec<PathBuf>,
+) {
     if segments.is_empty() {
-        if base.is_dir() && base.join("Cargo.toml").is_file() {
+        if is_non_symlink_dir(base) && base.join("Cargo.toml").is_file() {
             out.push(base.to_path_buf());
         }
         return;
@@ -647,7 +827,7 @@ fn expand_workspace_member_pattern(base: &Path, segments: &[&str], out: &mut Vec
                 .filter_map(Result::ok)
                 .map(|e| e.path())
                 .filter(|p| {
-                    p.is_dir()
+                    is_non_symlink_dir(p)
                         && !matches!(
                             p.file_name().and_then(|n| n.to_str()),
                             Some("target" | ".git")
@@ -665,10 +845,10 @@ fn expand_workspace_member_pattern(base: &Path, segments: &[&str], out: &mut Vec
                 .filter_map(Result::ok)
                 .map(|e| e.path())
                 .filter(|p| {
-                    p.is_dir()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|name| name != "target" && glob_segment_matches(seg, name))
+                    is_non_symlink_dir(p)
+                        && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                            name != "target" && name != ".git" && glob_segment_matches(seg, name)
+                        })
                 })
                 .collect();
             subdirs.sort();
@@ -677,8 +857,11 @@ fn expand_workspace_member_pattern(base: &Path, segments: &[&str], out: &mut Vec
             }
         }
     } else {
+        if seg == ".git" {
+            return;
+        }
         let next = base.join(seg);
-        if next.is_dir() {
+        if is_non_symlink_dir(&next) {
             expand_workspace_member_pattern(&next, rest, out);
         }
     }
@@ -1003,66 +1186,7 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
 fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
     let raw = fs::read_to_string(cargo_toml_path)
         .map_err(|e| format!("Failed reading {}: {e}", cargo_toml_path.display()))?;
-    let mut in_workspace = false;
-    let mut in_members = false;
-    let mut members = Vec::new();
-
-    for raw_line in raw.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_workspace = line == "[workspace]";
-            in_members = false;
-            continue;
-        }
-        if !in_workspace {
-            continue;
-        }
-        if !in_members {
-            if let Some(rest) = line.strip_prefix("members") {
-                if let Some(after_eq) = rest.trim_start().strip_prefix('=') {
-                    let after_eq = after_eq.trim();
-                    if let Some(after_bracket) = after_eq.strip_prefix('[') {
-                        in_members = true;
-                        collect_quoted_strings(after_bracket, &mut members);
-                        if after_bracket.contains(']') {
-                            in_members = false;
-                        }
-                    }
-                }
-            }
-        } else {
-            collect_quoted_strings(line, &mut members);
-            if line.contains(']') {
-                in_members = false;
-            }
-        }
-    }
-
-    Ok(members.len())
-}
-
-fn collect_quoted_strings(segment: &str, out: &mut Vec<String>) {
-    let mut chars = segment.chars();
-    while let Some(c) = chars.next() {
-        if c == ']' {
-            break;
-        }
-        if c == '"' {
-            let mut val = String::new();
-            for ch in chars.by_ref() {
-                if ch == '"' {
-                    break;
-                }
-                val.push(ch);
-            }
-            if !val.is_empty() {
-                out.push(val);
-            }
-        }
-    }
+    Ok(parse_workspace_members_from_toml(&raw).len())
 }
 
 /// Validates all required fields of `specs/perf-baseline-v1.0.json`.
@@ -1309,7 +1433,7 @@ pub fn run_phase2_check(repo_root: &Path) -> Phase2CheckReport {
     }
 }
 
-/// Collects all `.rs` files recursively under `dir` (skipping only `target/`).
+/// Collects all `.rs` files recursively under `dir`, skipping only `skip_dir` when provided.
 /// Unlike `collect_prod_rs_files`, this does NOT skip `tests/` subdirectories so Phase 2
 /// gates cannot be bypassed via `src/tests/mod.rs` or `tests/tests/*.rs`.
 pub(crate) fn collect_all_rs_files(
@@ -1907,7 +2031,7 @@ fn preprocess_rust_source_impl(
                     br -= 1;
                     j += 1;
                 }
-                b'{' | b'}' | b';' => {
+                b'{' | b'}' | b';' | b'.' => {
                     if p == 0 && br == 0 {
                         return false;
                     }
@@ -1920,6 +2044,61 @@ fn preprocess_rust_source_impl(
                 b'>' if p == 0 && br == 0 => {
                     ang -= 1;
                     if ang == 0 {
+                        let mut k = j + 1;
+                        while k < len {
+                            if bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            } else if k + 1 < len && bytes[k] == b'/' && bytes[k + 1] == b'/' {
+                                k += 2;
+                                while k < len && bytes[k] != b'\n' {
+                                    k += 1;
+                                }
+                            } else if k + 1 < len && bytes[k] == b'/' && bytes[k + 1] == b'*' {
+                                k += 2;
+                                let mut cdepth = 1usize;
+                                while k < len && cdepth > 0 {
+                                    if k + 1 < len && bytes[k] == b'/' && bytes[k + 1] == b'*' {
+                                        cdepth += 1;
+                                        k += 2;
+                                    } else if k + 1 < len
+                                        && bytes[k] == b'*'
+                                        && bytes[k + 1] == b'/'
+                                    {
+                                        cdepth -= 1;
+                                        k += 2;
+                                    } else {
+                                        k += 1;
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        if k < len {
+                            let next = bytes[k];
+                            if next.is_ascii_digit()
+                                || next == b'"'
+                                || next == b'\''
+                                || try_raw_str(k).is_some()
+                                || try_char_lit(k).is_some()
+                                || (k + 1 < len
+                                    && (next == b'b' || next == b'c')
+                                    && bytes[k + 1] == b'"')
+                            {
+                                return false;
+                            }
+                            if is_ident_start(next) {
+                                if let Some((ident, _)) = read_ident(bytes, k) {
+                                    let is_post_generic_kw = matches!(
+                                        ident,
+                                        "where" | "for" | "as" | "in" | "if" | "else" | "match"
+                                    );
+                                    if !is_post_generic_kw {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
                         return true;
                     }
                     j += 1;
@@ -2248,8 +2427,8 @@ fn preprocess_rust_source_impl(
                 let prev = ref_out[p - 1];
                 matches!(
                     prev,
-                    b'=' | b'(' | b'[' | b'{' | b',' | b';' | b'>' | b':' | b'&'
-                ) || ["move", "return", "break", "async", "static"]
+                    b'=' | b'(' | b'[' | b']' | b'{' | b',' | b';' | b'>' | b':' | b'&'
+                ) || ["move", "return", "break", "async", "static", "mut"]
                     .iter()
                     .any(|kw| {
                         let kw_bytes = kw.as_bytes();
@@ -3286,12 +3465,18 @@ fn strip_balanced_angle_brackets(s: &str) -> Option<&str> {
 
 fn is_string_type_name(s: &str) -> bool {
     let t = s.trim_start();
-    for exact_ty in ["str", "String"] {
+    let t = t.strip_prefix("::").unwrap_or(t);
+    for exact_ty in [
+        "str",
+        "String",
+        "std::string::String",
+        "alloc::string::String",
+    ] {
         if let Some(rest) = t.strip_prefix(exact_ty) {
             return is_type_terminator(rest);
         }
     }
-    for generic_ty in ["Cow", "Option"] {
+    for generic_ty in ["Cow", "std::borrow::Cow", "alloc::borrow::Cow", "Option"] {
         if let Some(after) = t.strip_prefix(generic_ty) {
             if let Some(rest) = strip_balanced_angle_brackets(after.trim_start()) {
                 return is_type_terminator(rest);
@@ -6547,6 +6732,59 @@ version = "0.1.0"
             found,
             vec![2, 3, 4, 5, 6],
             "unexpected clock hygiene violations: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_handles_mut_and_attr_prefixed_closures_and_trailing_gt_comparison() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/closure_and_cmp.rs",
+            concat!(
+                "pub fn f(x: u8, y: u8) {\n",
+                "    let _a = &mut |#[cfg(test)] _x: u8| { Instant::now(); };\n",
+                "    let _b = #[allow(unused)] |#[cfg(test)] _x: u8| { Instant::now(); };\n",
+                "    foo(#[cfg(test)] x < 1, std::time::Instant::now(), y > 0);\n",
+                "}\n",
+            ),
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            found,
+            vec![2, 3, 4],
+            "unexpected clock hygiene violations: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn clock_hygiene_detects_use_and_type_aliases_for_instant() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/instant_alias.rs",
+            concat!(
+                "use std::time::Instant as MonoClock;\n",
+                "type WallAlias = std::time::Instant;\n",
+                "pub fn f() {\n",
+                "    let _a = MonoClock::now();\n",
+                "    let _b = WallAlias::now();\n",
+                "}\n",
+            ),
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<usize> = report.violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            found,
+            vec![4, 5],
+            "expected aliased Instant::now() calls to be caught, got: {:?}",
             report.violations
         );
     }

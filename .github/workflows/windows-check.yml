@@ -23,7 +23,6 @@ jobs:
       pkgbuild_sha_only: ${{ steps.detect.outputs.pkgbuild_sha_only }}
     steps:
       - name: Checkout PR merge commit for diff inspection
-        if: github.event_name == 'pull_request'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 2
@@ -31,10 +30,6 @@ jobs:
       - name: Detect PKGBUILD _release_sha256-only PR
         id: detect
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "pkgbuild_sha_only=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           if git cat-file -e HEAD^1:scripts/check_pkgbuild_sha_only.py 2>/dev/null; then
             git show HEAD^1:scripts/check_pkgbuild_sha_only.py | python3 - \
               --event-name "${{ github.event_name }}" \
@@ -163,7 +158,7 @@ jobs:
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
         run: |
-          cargo run -p ucc-cli --locked -- --help | grep -qi 'usage'
+          HELP_OUT="$(cargo run -p ucc-cli --locked -- --help)" && grep -qi 'usage' <<< "$HELP_OUT"
       - name: Clippy & test stand UI and E6 registry on Windows MSVC
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash

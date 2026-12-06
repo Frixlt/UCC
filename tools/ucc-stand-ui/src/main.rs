@@ -12,7 +12,8 @@ use std::process::ExitCode;
 
 use ucc_stand_ui::{
     build_gui_frame_model, render_gui_html, render_tui_frame, run_interactive_tui,
-    InteractiveGuiController, InteractiveGuiServer, StandSession, DEFAULT_MAX_FRAMES_PER_BRANCH,
+    InteractiveGuiController, InteractiveGuiServer, StandFixturePreset, StandSession,
+    DEFAULT_MAX_FRAMES_PER_BRANCH,
 };
 
 const MAX_CLI_STEPS: usize = DEFAULT_MAX_FRAMES_PER_BRANCH - 1;
@@ -114,6 +115,11 @@ where
     if bind_explicit && mode != CliMode::GuiServe {
         return Err("--bind is only valid with --mode gui-serve".to_owned());
     }
+    if mode == CliMode::GuiServe && !bind.ip().is_loopback() {
+        return Err(format!(
+            "--bind only permits loopback addresses for --mode gui-serve, refused `{bind}`"
+        ));
+    }
     Ok(CliAction::Run {
         mode,
         steps,
@@ -171,7 +177,14 @@ fn main() -> ExitCode {
         } => (mode, steps, seed, bind),
     };
 
-    let mut session = StandSession::new(seed, "stand-cli-session");
+    let scenario_name = if mode == CliMode::GuiServe {
+        StandFixturePreset::from_seed(seed)
+            .map(StandFixturePreset::label)
+            .unwrap_or("stand-cli-session")
+    } else {
+        "stand-cli-session"
+    };
+    let mut session = StandSession::new(seed, scenario_name);
     if let Err(err) = session.run_steps(steps) {
         let _ = writeln!(io::stderr(), "Simulation error: {err}");
         return ExitCode::FAILURE;
@@ -255,6 +268,8 @@ mod tests {
         assert!(parse_cli_args(["--unknown"]).is_err());
         assert!(parse_cli_args(["--bind"]).is_err());
         assert!(parse_cli_args(["--mode", "gui-serve", "--bind", "not-an-addr"]).is_err());
+        assert!(parse_cli_args(["--mode", "gui-serve", "--bind", "0.0.0.0:8787"]).is_err());
+        assert!(parse_cli_args(["--mode", "gui-serve", "--bind", "192.168.1.10:8787"]).is_err());
         assert!(parse_cli_args(["--mode", "tui", "--bind", "127.0.0.1:9000"]).is_err());
     }
 
@@ -277,6 +292,23 @@ mod tests {
                 steps: MAX_CLI_STEPS,
                 seed: 1,
                 bind: "127.0.0.1:8787".parse().unwrap(),
+            }
+        );
+        assert_eq!(
+            parse_cli_args([
+                "--mode",
+                "gui-serve",
+                "--bind",
+                "[::1]:9000",
+                "--seed",
+                "99"
+            ])
+            .unwrap(),
+            CliAction::Run {
+                mode: CliMode::GuiServe,
+                steps: 5,
+                seed: 99,
+                bind: "[::1]:9000".parse().unwrap(),
             }
         );
         assert_eq!(

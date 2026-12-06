@@ -13,7 +13,7 @@
 ### 2.1. Идентификатор алгоритма и защита от downgrade
 
 - `E6_REGISTRY_SCHEMA_VERSION = 3`
-- Доменные разделители: `UCC-E6-RECORD-V3` и `UCC-E6-BUNDLE-V3`
+- Доменные разделители: `UCC-E6-RECORD-V3`, `UCC-E6-BUNDLE-V3`, `UCC-E6-UPGRADE-V2-TO-V3` и `UCC-RELEASE-EVIDENCE-V3`
 - Поле `signature_algorithm` фиксируется значением `"hybrid-ed25519-ml-dsa-87"` и включается в начало length-prefixed канонического байтового payload **обеих** подписей (algorithm binding). Это исключает подмену алгоритма (algorithm substitution) и отбрасывание одной из подписей (stripping attack).
 
 ### 2.2. Формат публичного ключа и подписей

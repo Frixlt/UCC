@@ -128,6 +128,38 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
+fn consume_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for next in chars.by_ref() {
+        if ('@'..='~').contains(&next) {
+            break;
+        }
+    }
+}
+
+fn consume_osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(next) = chars.next() {
+        if next == '\x07' || next == '\u{009C}' {
+            break;
+        }
+        if next == '\x1b' && chars.peek().copied() == Some('\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
+fn consume_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(next) = chars.next() {
+        if next == '\u{009C}' {
+            break;
+        }
+        if next == '\x1b' && chars.peek().copied() == Some('\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
 fn sanitize_terminal_text_into(out: &mut String, s: &str) {
     if s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
         out.push_str(s);
@@ -135,41 +167,30 @@ fn sanitize_terminal_text_into(out: &mut String, s: &str) {
     }
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek().copied() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
                 // CSI sequence: ESC [ ... <0x40..=0x7E>
                 Some('[') => {
                     chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
+                    consume_csi(&mut chars);
                 }
                 // OSC sequence: ESC ] ... (BEL | ST)
                 Some(']') => {
                     chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\x07' || next == '\u{009C}' {
-                            break;
-                        }
-                        if next == '\x1b' && chars.peek().copied() == Some('\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
+                    consume_osc(&mut chars);
                 }
                 // DCS / SOS / PM / APC control strings: ESC (P|X|^|_) ... ST
                 Some('P' | 'X' | '^' | '_') => {
                     chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\u{009C}' {
-                            break;
-                        }
-                        if next == '\x1b' && chars.peek().copied() == Some('\\') {
-                            chars.next();
-                            break;
-                        }
+                    consume_control_string(&mut chars);
+                }
+                // ISO-2022 sequences: ESC + intermediate bytes (0x20..=0x2F) + final byte (0x30..=0x7E)
+                Some(' '..='/') => {
+                    while matches!(chars.peek().copied(), Some(' '..='/')) {
+                        chars.next();
+                    }
+                    if matches!(chars.peek().copied(), Some('0'..='~')) {
+                        chars.next();
                     }
                 }
                 // Leave a subsequent ESC unconsumed so the next iteration parses its sequence.
@@ -179,13 +200,18 @@ fn sanitize_terminal_text_into(out: &mut String, s: &str) {
                     chars.next();
                 }
                 None => {}
+            },
+            // 8-bit C1 CSI introducer
+            '\u{009B}' => consume_csi(&mut chars),
+            // 8-bit C1 OSC introducer
+            '\u{009D}' => consume_osc(&mut chars),
+            // 8-bit C1 DCS / SOS / PM / APC introducers
+            '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => {
+                consume_control_string(&mut chars);
             }
-            continue;
+            _ if c.is_control() || is_bidi_control(c) => {}
+            _ => out.push(c),
         }
-        if c.is_control() || is_bidi_control(c) {
-            continue;
-        }
-        out.push(c);
     }
 }
 
@@ -331,6 +357,7 @@ pub fn render_tui_frame(session: &StandSession, width: usize) -> String {
     push_rule(&mut out, '-', w);
 
     push_truncated_line(&mut out, " Controls: [n] Step  [p] Back  [seek N] Seek", w);
+    push_truncated_line(&mut out, "           [play N] [pause] [replay]", w);
     push_truncated_line(
         &mut out,
         "           [branch NAME] Fork  [switch NAME] Switch",
@@ -403,7 +430,15 @@ impl<W: Write> Drop for TerminalGuard<'_, W> {
     }
 }
 
-fn read_bounded_tui_line<R: BufRead>(input: &mut R) -> io::Result<Option<Result<String, ()>>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TuiLineError {
+    TooLong,
+    InvalidUtf8,
+}
+
+fn read_bounded_tui_line<R: BufRead>(
+    input: &mut R,
+) -> io::Result<Option<Result<String, TuiLineError>>> {
     let mut buf = Vec::new();
     let n = input
         .by_ref()
@@ -422,13 +457,12 @@ fn read_bounded_tui_line<R: BufRead>(input: &mut R) -> io::Result<Option<Result<
                 break;
             }
         }
-        return Ok(Some(Err(())));
+        return Ok(Some(Err(TuiLineError::TooLong)));
     }
-    let line = match String::from_utf8(buf) {
-        Ok(valid) => valid,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    };
-    Ok(Some(Ok(line)))
+    match String::from_utf8(buf) {
+        Ok(valid) => Ok(Some(Ok(valid))),
+        Err(_) => Ok(Some(Err(TuiLineError::InvalidUtf8))),
+    }
 }
 
 /// Runs an interactive TUI command/render loop over `input` and `output`,
@@ -492,9 +526,14 @@ pub fn run_interactive_tui<R: BufRead, W: Write>(
                 playing = false;
                 break;
             }
-            Some(Err(())) => {
+            Some(Err(TuiLineError::TooLong)) => {
                 commands_processed += 1;
                 status_msg = format!("ERR: command exceeds {MAX_TUI_LINE_BYTES} bytes");
+                continue;
+            }
+            Some(Err(TuiLineError::InvalidUtf8)) => {
+                commands_processed += 1;
+                status_msg = "ERR: invalid UTF-8 input".to_string();
                 continue;
             }
             Some(Ok(s)) => s,
@@ -567,6 +606,9 @@ mod tests {
                 "[n] Step",
                 "[p] Back",
                 "[seek N] Seek",
+                "[play N]",
+                "[pause]",
+                "[replay]",
                 "[branch NAME] Fork",
                 "[switch NAME] Switch",
                 "[fault-clear]",
@@ -690,5 +732,53 @@ mod tests {
             !summary.terminal_restored,
             "failed restore write must report terminal_restored = false"
         );
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_c1_8bit_and_iso2022_sequences() {
+        // 8-bit C1 CSI
+        assert_eq!(sanitize_terminal_text("\u{009B}31mRED\u{009B}0m"), "RED");
+        // 8-bit C1 OSC terminated by BEL, 7-bit ST, and 8-bit ST
+        assert_eq!(
+            sanitize_terminal_text("\u{009D}0;title\x07A\u{009D}2;t\x1b\\B\u{009D}2;t\u{009C}C"),
+            "ABC"
+        );
+        // 8-bit C1 DCS / SOS / PM / APC terminated by 7-bit or 8-bit ST
+        assert_eq!(
+            sanitize_terminal_text(
+                "\u{0090}dcs\x1b\\\u{0098}sos\u{009C}\u{009E}pm\x1b\\\u{009F}apc\u{009C}OK"
+            ),
+            "OK"
+        );
+        // 3-byte and multi-intermediate ISO-2022 sequences
+        assert_eq!(
+            sanitize_terminal_text("\x1b(Bhello\x1b)0\x1b#8\x1b$(Bworld"),
+            "helloworld"
+        );
+        // Truncated ISO-2022 followed by another ESC sequence must not swallow the next ESC
+        assert_eq!(sanitize_terminal_text("\x1b(\x1b[31mSAFE\x1b[0m"), "SAFE");
+    }
+
+    #[test]
+    fn interactive_tui_rejects_invalid_utf8_fail_closed_without_executing() {
+        let mut raw_slice: &[u8] = b"branch bad\xffname\n";
+        assert_eq!(
+            read_bounded_tui_line(&mut raw_slice).unwrap(),
+            Some(Err(TuiLineError::InvalidUtf8))
+        );
+
+        let mut session = StandSession::new(6, "tui-invalid-utf8-test");
+        let cmds = b"branch bad\xffname\nn\nq\n";
+        let mut out = Vec::new();
+        let summary = run_interactive_tui(&mut session, &cmds[..], &mut out, 80, false).unwrap();
+        assert_eq!(summary.commands_processed, 3);
+        assert_eq!(summary.final_step, 1);
+        assert_eq!(
+            session.inspector_view().branch_names,
+            vec!["main".to_string()],
+            "invalid UTF-8 line must not execute branch creation"
+        );
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("ERR: invalid UTF-8 input"));
     }
 }

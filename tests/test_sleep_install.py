@@ -75,6 +75,7 @@ class SleepInstallTest(unittest.TestCase):
         self.assertEqual(res['BEFORE'], 'enabled')
         self.assertEqual(res['AFTER'], 'enabled')
         self.assertTrue((self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/suspend.target.wants/uccd-sleep.service'))
 
     def test_legacy_pre_sleep_only_is_migrated(self):
         self.unit_link('etc/systemd/system/hibernate.target.wants/uccd-pre-sleep.service',
@@ -108,48 +109,92 @@ class SleepInstallTest(unittest.TestCase):
     def test_runtime_legacy_pre_sleep_migrates_as_runtime_only(self):
         self.unit_link('run/systemd/system/suspend.target.wants/uccd-pre-sleep.service',
                        '/usr/lib/systemd/system/uccd-pre-sleep.service')
-        res = self._run_sleep_sequence(check_enabled=False, migrate=True)
+        res = self._run_sleep_sequence(check_enabled=True, migrate=True)
+        self.assertEqual(res['ENABLED'], '0')
         self.assertEqual(res['BEFORE'], 'enabled-runtime')
         self.assertEqual(res['AFTER'], 'enabled-runtime')
         self.assertTrue((self.root / 'run/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
         self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
+        self.assertFalse(os.path.lexists(self.root / 'run/systemd/system/suspend.target.wants/uccd-pre-sleep.service'))
 
 
+@unittest.skipUnless(shutil.which('bash'), 'bash required')
 class PackageSettingsUpgradeTest(unittest.TestCase):
     def test_upgrade_from_private_package_retains_live_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings = root / 'etc/ucc/settings'
+            pacsave = root / 'etc/ucc/settings.pacsave'
+            preserved = root / 'var/lib/ucc/package-upgrade/settings'
+            pending = root / 'var/lib/ucc/package-upgrade/pending'
             settings.parent.mkdir(parents=True)
             original = '{"profiles":{"personal":{"name":"My profile"}}}\n'
             settings.write_text(original)
-            script = r'''source "$1"
-ucc_preserve_settings "$2"
-# Simulate pacman's retirement of the old backup-marked package file.
-mv "$2/etc/ucc/settings" "$2/etc/ucc/settings.pacsave"
-ucc_restore_settings "$2"
-'''
-            subprocess.run(['bash', '-c', script, 'test', str(SOURCE / 'ucc.install'), str(root)], check=True)
+            subprocess.run(
+                ['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"',
+                 'test', str(SOURCE / 'ucc.install'), str(root)],
+                check=True,
+            )
+            self.assertTrue(preserved.is_file())
+            self.assertEqual(preserved.read_text(), original)
+            self.assertTrue(pending.is_file())
+            # Simulate pacman's retirement of the old backup-marked package file.
+            settings.rename(pacsave)
+            subprocess.run(
+                ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
+                 'test', str(SOURCE / 'ucc.install'), str(root)],
+                check=True,
+            )
             self.assertEqual(settings.read_text(), original)
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(os.path.lexists(pacsave))
+            self.assertFalse(os.path.lexists(pending))
             # A later daemon write must not be replaced with the old saved copy.
             settings.write_text('{"profiles":{"new":{}}}')
-            subprocess.run(['bash', '-c', 'source "$1"; ucc_restore_settings "$2"',
+            subprocess.run(['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
                             'test', str(SOURCE / 'ucc.install'), str(root)], check=True)
             self.assertEqual(settings.read_text(), '{"profiles":{"new":{}}}')
             # Deleting a configuration intentionally must not resurrect stale data.
             settings.unlink()
-            subprocess.run(['bash', '-c', 'source "$1"; ucc_preserve_settings "$2"; ucc_restore_settings "$2"',
+            subprocess.run(['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"; ucc_restore_settings "$2"',
                             'test', str(SOURCE / 'ucc.install'), str(root)], check=True)
             self.assertFalse(settings.exists())
 
+    def test_restore_from_preserved_settings_without_pacsave(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = root / 'etc/ucc/settings'
+            preserved = root / 'var/lib/ucc/package-upgrade/settings'
+            pending = root / 'var/lib/ucc/package-upgrade/pending'
+            settings.parent.mkdir(parents=True)
+            original = '{"profiles":{"personal":{"name":"No pacsave"}}}\n'
+            settings.write_text(original)
+            subprocess.run(
+                ['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"',
+                 'test', str(SOURCE / 'ucc.install'), str(root)],
+                check=True,
+            )
+            self.assertTrue(preserved.is_file())
+            self.assertTrue(pending.is_file())
+            settings.unlink()
+            subprocess.run(
+                ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
+                 'test', str(SOURCE / 'ucc.install'), str(root)],
+                check=True,
+            )
+            self.assertEqual(settings.read_text(), original)
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(os.path.lexists(pending))
 
+
+@unittest.skipUnless(shutil.which('bash'), 'bash required')
 class PkgbuildParallelismTest(unittest.TestCase):
     def _resolve_jobs_batch(self, cases: list[dict[str, str]]) -> list[tuple[str, str]]:
         import shlex
 
         env = {k: v for k, v in os.environ.items() if k not in {
-            'CMAKE_BUILD_PARALLEL_LEVEL', 'MAKEFLAGS', 'CARGO_BUILD_JOBS'
+            'CMAKE_BUILD_PARALLEL_LEVEL', 'MAKEFLAGS', 'CARGO_BUILD_JOBS',
+            'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT',
         }}
         lines = ['set -e', 'source "$1"']
         for overrides in cases:
@@ -158,7 +203,7 @@ class PkgbuildParallelismTest(unittest.TestCase):
             )
             prefix = f'export {exports}; ' if exports else ''
             lines.append(
-                f'( unset CMAKE_BUILD_PARALLEL_LEVEL MAKEFLAGS CARGO_BUILD_JOBS; '
+                f'( unset CMAKE_BUILD_PARALLEL_LEVEL MAKEFLAGS CARGO_BUILD_JOBS OMP_NUM_THREADS OMP_THREAD_LIMIT; '
                 f'{prefix}printf "%s %s\\n" "$(_cargo_build_jobs)" "$(_cmake_build_jobs)" )'
             )
         res = subprocess.run(

@@ -18,6 +18,16 @@ pub const DEFAULT_MAX_FRAMES_PER_BRANCH: usize = 10_000;
 /// Default maximum number of concurrent Time-Travel branches (`STAND.TIME-TRAVEL`).
 pub const DEFAULT_MAX_BRANCHES: usize = 64;
 
+/// Maximum allowed length (in Unicode scalar values) of a Time-Travel branch name.
+const MAX_BRANCH_NAME_CHARS: usize = 128;
+
+const fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Errors produced by interactive Stand UI session operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum StandUiError {
@@ -45,6 +55,8 @@ pub enum StandUiError {
     InvalidFaultRule(String),
     #[error("unknown fault rule id {0}")]
     UnknownFaultId(u64),
+    #[error("invalid action parameter: {0}")]
+    InvalidActionParameter(String),
 }
 
 /// Captured immutable frame in a branch timeline.
@@ -97,6 +109,7 @@ struct BranchHistory {
 /// Interactive Simulation Stand session supporting Replay/Seek, Time-Travel branching,
 /// fault injection, and Inspector readouts on Linux and Windows.
 pub struct StandSession {
+    seed: u64,
     scenario_name: String,
     runtime: SimRuntime,
     step_dt_ns: u64,
@@ -123,6 +136,7 @@ impl StandSession {
             },
         );
         Self {
+            seed,
             scenario_name,
             runtime,
             step_dt_ns: 500_000_000, // 500 ms per interactive step
@@ -149,6 +163,16 @@ impl StandSession {
     /// Updates the deterministic step duration in nanoseconds (minimum 1 ns).
     pub fn set_step_dt_ns(&mut self, step_dt_ns: u64) {
         self.step_dt_ns = step_dt_ns.max(1);
+    }
+
+    /// Deterministic PRNG seed used to initialize this session.
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// Scenario name associated with this session.
+    pub fn scenario_name(&self) -> &str {
+        &self.scenario_name
     }
 
     /// Read-only access to the live `SimRuntime` for inspection and verification.
@@ -311,7 +335,9 @@ impl StandSession {
         let report = self
             .runtime
             .execute_profile_tx(steps, OpDeadline::Awake(AwakeInstant(deadline_ns)));
-        self.commit_live_mutation_to_cursor();
+        if !steps.is_empty() {
+            self.commit_live_mutation_to_cursor();
+        }
         Ok(report)
     }
 
@@ -420,6 +446,25 @@ impl StandSession {
         Ok(branch.frames[next_idx].as_ref())
     }
 
+    /// Verifies that advancing `steps` forward from the current cursor will not exceed
+    /// `max_frames_per_branch` on the active branch.
+    pub(crate) fn ensure_frame_capacity_for_steps(&self, steps: usize) -> Result<(), StandUiError> {
+        let branch = self
+            .branches
+            .get(&self.active_branch)
+            .expect("active branch must exist");
+        let recorded_len = branch.frames.len();
+        let remaining_recorded = recorded_len.saturating_sub(1).saturating_sub(branch.cursor);
+        let new_frames_needed = steps.saturating_sub(remaining_recorded);
+        if recorded_len.saturating_add(new_frames_needed) > self.max_frames_per_branch {
+            return Err(StandUiError::FrameLimitExceeded {
+                branch: self.active_branch.clone(),
+                max_frames: self.max_frames_per_branch,
+            });
+        }
+        Ok(())
+    }
+
     /// Runs `count` consecutive forward steps on the active branch.
     pub fn run_steps(&mut self, count: usize) -> Result<(), StandUiError> {
         if count == 0 {
@@ -474,7 +519,12 @@ impl StandSession {
     /// Forks a new Time-Travel branch starting from the current cursor position (O(1) per frame via `Arc`).
     pub fn create_branch(&mut self, name: impl Into<String>) -> Result<(), StandUiError> {
         let name = name.into();
-        if name.trim().is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        if name.trim().is_empty()
+            || name.chars().count() > MAX_BRANCH_NAME_CHARS
+            || name
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || is_bidi_control(c))
+        {
             return Err(StandUiError::InvalidBranchName(name));
         }
         if self.branches.contains_key(&name) {

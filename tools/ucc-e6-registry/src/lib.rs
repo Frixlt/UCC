@@ -332,6 +332,26 @@ impl fmt::Debug for MaintainerSigner {
 }
 
 impl MaintainerSigner {
+    /// Constructs an offline hybrid maintainer signer from references to independent 32-byte
+    /// Ed25519 and 32-byte FIPS 204 ML-DSA-87 seeds without copying caller-owned seed buffers
+    /// by value across the API boundary.
+    pub fn from_seed_refs(
+        key_id: impl Into<String>,
+        ed25519_seed: &[u8; 32],
+        ml_dsa_87_seed: &[u8; 32],
+    ) -> Result<Self, RegistryError> {
+        let key_id = key_id.into();
+        validate_identifier_field("key_id", &key_id)?;
+        let ed25519_signing_key = Ed25519SigningKey::from_bytes(ed25519_seed);
+        let ml_seed = Zeroizing::new(MlDsaSeed::from(*ml_dsa_87_seed));
+        let ml_dsa_87_signing_key = Box::new(MlDsaSigningKey::<MlDsa87>::from_seed(&ml_seed));
+        Ok(Self {
+            key_id,
+            ed25519_signing_key,
+            ml_dsa_87_signing_key,
+        })
+    }
+
     /// Constructs an offline hybrid maintainer signer from independent 32-byte Ed25519 and
     /// 32-byte FIPS 204 ML-DSA-87 seeds.
     pub fn from_seed_bytes(
@@ -341,16 +361,7 @@ impl MaintainerSigner {
     ) -> Result<Self, RegistryError> {
         let ed25519_seed = Zeroizing::new(ed25519_seed);
         let ml_dsa_87_seed = Zeroizing::new(ml_dsa_87_seed);
-        let key_id = key_id.into();
-        validate_identifier_field("key_id", &key_id)?;
-        let ed25519_signing_key = Ed25519SigningKey::from_bytes(&ed25519_seed);
-        let ml_seed = Zeroizing::new(MlDsaSeed::from(*ml_dsa_87_seed));
-        let ml_dsa_87_signing_key = Box::new(MlDsaSigningKey::<MlDsa87>::from_seed(&ml_seed));
-        Ok(Self {
-            key_id,
-            ed25519_signing_key,
-            ml_dsa_87_signing_key,
-        })
+        Self::from_seed_refs(key_id, &ed25519_seed, &ml_dsa_87_seed)
     }
 
     pub fn key_id(&self) -> &str {
@@ -760,10 +771,55 @@ impl DurableTrustFloor {
         Ok(())
     }
 
+    fn ensure_monotonic_over_existing(&self, path: &Path) -> Result<(), RegistryError> {
+        match fs::read_to_string(path) {
+            Ok(existing_raw) => {
+                let existing: Self = serde_json::from_str(&existing_raw).map_err(|e| {
+                    RegistryError::MalformedBundleJson {
+                        reason: e.to_string(),
+                    }
+                })?;
+                existing.validate_fields()?;
+                if self.min_schema_version < existing.min_schema_version {
+                    return Err(RegistryError::UnsupportedSchemaVersion {
+                        found: self.min_schema_version,
+                        expected: existing.min_schema_version,
+                    });
+                }
+                if self.last_registry_epoch < existing.last_registry_epoch {
+                    return Err(RegistryError::RollbackDetected {
+                        bundle_epoch: self.last_registry_epoch,
+                        current_epoch: existing.last_registry_epoch,
+                    });
+                }
+                if !self
+                    .retired_legacy_v2_key_ids
+                    .is_superset(&existing.retired_legacy_v2_key_ids)
+                    || !self
+                        .retired_legacy_v2_ed25519_keys
+                        .is_superset(&existing.retired_legacy_v2_ed25519_keys)
+                {
+                    return Err(RegistryError::RollbackDetected {
+                        bundle_epoch: self.last_registry_epoch,
+                        current_epoch: existing.last_registry_epoch,
+                    });
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(RegistryError::IoError {
+                reason: e.to_string(),
+            }),
+        }
+    }
+
     /// Atomically persists the floor to `path` (`create_new` + `write` + `sync_all` + `rename` + parent dir `sync_all`).
     pub fn save_atomic(&self, path: &Path) -> Result<(), RegistryError> {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.validate_fields()?;
+        self.ensure_monotonic_over_existing(path)?;
         let json = serde_json::to_string_pretty(self).map_err(|e| RegistryError::IoError {
             reason: e.to_string(),
         })?;
@@ -814,6 +870,10 @@ impl DurableTrustFloor {
         })();
         drop(f);
         if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = self.ensure_monotonic_over_existing(path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -963,6 +1023,28 @@ impl UpgradeBundleV2ToV3 {
         trusted_v2_ed25519_pk_hex: &str,
         current_v2_epoch: u64,
     ) -> Result<TrustedE6Registry, RegistryError> {
+        let empty = BTreeMap::new();
+        self.verify_and_upgrade_with_known_v2(
+            trusted_v2_key_id,
+            trusted_v2_ed25519_pk_hex,
+            current_v2_epoch,
+            &empty,
+        )
+    }
+
+    /// Verifies a `v2 -> v3` upgrade envelope while enforcing continuity against all previously
+    /// known legacy v2 key records in `known_v2_keys` so no known or revoked v2 key can be
+    /// stripped from `self.keys` or downgraded from `Revoked`.
+    pub fn verify_and_upgrade_with_known_v2(
+        &self,
+        expected_v2_anchor_key_id: &str,
+        expected_v2_anchor_ed25519_pk_hex: &str,
+        expected_v2_epoch: u64,
+        known_v2_keys: &BTreeMap<String, LegacySigningKeyRecordV2>,
+    ) -> Result<TrustedE6Registry, RegistryError> {
+        let trusted_v2_key_id = expected_v2_anchor_key_id;
+        let trusted_v2_ed25519_pk_hex = expected_v2_anchor_ed25519_pk_hex;
+        let current_v2_epoch = expected_v2_epoch;
         if self.target_schema_version != E6_REGISTRY_SCHEMA_VERSION {
             return Err(RegistryError::UnsupportedSchemaVersion {
                 found: self.target_schema_version,
@@ -1152,6 +1234,82 @@ impl UpgradeBundleV2ToV3 {
                 key_id: trusted_v2_key_id.to_string(),
                 reason: "upgrade envelope must retain historical v2 anchor status".to_string(),
             });
+        }
+
+        // Verify that no previously known/revoked legacy v2 key was stripped or downgraded.
+        for (known_map_key, known_rec) in known_v2_keys {
+            if known_map_key != &known_rec.key_id {
+                return Err(RegistryError::MapKeyMismatch {
+                    map_key: known_map_key.clone(),
+                    inner_id: known_rec.key_id.clone(),
+                });
+            }
+            match self.keys.get(known_map_key) {
+                None => {
+                    return Err(RegistryError::IllegalKeyTransition {
+                        key_id: known_rec.key_id.clone(),
+                        reason: "known legacy v2 key omitted from upgrade envelope".to_string(),
+                    });
+                }
+                Some(VersionedKeyRecord::V3(_)) => {
+                    return Err(RegistryError::IllegalKeyTransition {
+                        key_id: known_rec.key_id.clone(),
+                        reason: "known legacy v2 key replaced by v3 record in upgrade envelope"
+                            .to_string(),
+                    });
+                }
+                Some(VersionedKeyRecord::V2(incoming)) => {
+                    if incoming.key_id != known_rec.key_id
+                        || incoming.ed25519_public_key_hex != known_rec.ed25519_public_key_hex
+                        || incoming.created_at_epoch != known_rec.created_at_epoch
+                    {
+                        return Err(RegistryError::IllegalKeyTransition {
+                            key_id: known_rec.key_id.clone(),
+                            reason:
+                                "known legacy v2 key immutable metadata mutated in upgrade envelope"
+                                    .to_string(),
+                        });
+                    }
+                    match (known_rec.status, incoming.status) {
+                        (
+                            KeyStatus::Active,
+                            KeyStatus::RotatedOut { .. } | KeyStatus::Revoked { .. },
+                        ) => {}
+                        (
+                            KeyStatus::RotatedOut {
+                                rotated_at_epoch: old_r,
+                            },
+                            KeyStatus::RotatedOut {
+                                rotated_at_epoch: new_r,
+                            },
+                        ) if old_r == new_r => {}
+                        (
+                            KeyStatus::RotatedOut {
+                                rotated_at_epoch: old_r,
+                            },
+                            KeyStatus::Revoked { revoked_at_epoch },
+                        ) if revoked_at_epoch >= old_r => {}
+                        (
+                            KeyStatus::Revoked {
+                                revoked_at_epoch: old_r,
+                            },
+                            KeyStatus::Revoked {
+                                revoked_at_epoch: new_r,
+                            },
+                        ) if old_r == new_r
+                            && known_rec.revocation_reason == incoming.revocation_reason => {}
+                        _ => {
+                            return Err(RegistryError::IllegalKeyTransition {
+                                key_id: known_rec.key_id.clone(),
+                                reason: format!(
+                                    "forbidden legacy v2 status transition {:?} -> {:?}",
+                                    known_rec.status, incoming.status
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
         }
 
         // 3. Verify v3 hybrid self-attestation signature from the new active unrestricted v3 key.
@@ -2261,6 +2419,33 @@ pub fn decode_hex_fixed<const N: usize>(hex: &str, field: &str) -> Result<[u8; N
     Ok(out)
 }
 
+/// Decodes `N` bytes of lowercase hex directly into a [`Zeroizing`] fixed-size array so
+/// secret material is never held in an unzeroized stack buffer on success or error.
+pub fn decode_hex_fixed_zeroizing<const N: usize>(
+    hex: &str,
+    field: &str,
+) -> Result<Zeroizing<[u8; N]>, RegistryError> {
+    let expected_len = N * 2;
+    let bytes = hex.as_bytes();
+    if bytes.len() != expected_len {
+        return Err(RegistryError::InvalidField {
+            field: field.to_string(),
+            reason: format!("expected {expected_len} lowercase hex characters"),
+        });
+    }
+    let mut out = Zeroizing::new([0u8; N]);
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let (Some(hi), Some(lo)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
+            return Err(RegistryError::InvalidField {
+                field: field.to_string(),
+                reason: format!("expected {expected_len} lowercase hex characters"),
+            });
+        };
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
 fn decode_ed25519_signature(hex: &str, target: &str) -> Result<Ed25519Signature, RegistryError> {
     let raw =
         decode_hex_fixed::<ED25519_SIGNATURE_LEN>(hex, "ed25519_signature_hex").map_err(|_| {
@@ -2591,6 +2776,17 @@ mod tests {
                 current_epoch: 6
             })
         ));
+        // Boundary equality (bundle_epoch == current_epoch == 6) MUST also fail with RollbackDetected.
+        let equal_epoch_bundle = k1
+            .sign_bundle(6, verifier.keys().clone(), verifier.records().clone())
+            .unwrap();
+        assert!(matches!(
+            verifier.verify_bundle(&equal_epoch_bundle),
+            Err(RegistryError::RollbackDetected {
+                bundle_epoch: 6,
+                current_epoch: 6
+            })
+        ));
 
         // Verify explicit UCC-E6-UPGRADE-V2-TO-V3 continuity envelope.
         let legacy_v2_sk = Ed25519SigningKey::from_bytes(&[0x77; 32]);
@@ -2908,11 +3104,51 @@ mod tests {
         let mut cold_boot =
             TrustedE6Registry::with_durable_floor_and_anchors(floor, client.keys().clone())
                 .unwrap();
+        // Before applying next_bundle: epoch == 1 (boundary equality bundle_epoch == current_epoch) rejected.
+        let rollback_epoch_1 = k1
+            .sign_bundle(1, client.keys().clone(), BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            cold_boot.verify_bundle(&rollback_epoch_1),
+            Err(RegistryError::RollbackDetected {
+                bundle_epoch: 1,
+                current_epoch: 1
+            })
+        );
+        assert_eq!(
+            cold_boot.apply_verified_bundle(rollback_epoch_1),
+            Err(RegistryError::RollbackDetected {
+                bundle_epoch: 1,
+                current_epoch: 1
+            })
+        );
+
         let next_bundle = k1
             .sign_bundle(2, client.keys().clone(), BTreeMap::new())
             .unwrap();
-        cold_boot.apply_verified_bundle(next_bundle).unwrap();
+        cold_boot
+            .apply_verified_bundle(next_bundle.clone())
+            .unwrap();
         assert_eq!(cold_boot.registry_epoch(), 2);
+
+        // After applying next_bundle: epoch == 2 (boundary equality) and epoch == 1 (stale) rejected.
+        assert_eq!(
+            cold_boot.apply_verified_bundle(next_bundle),
+            Err(RegistryError::RollbackDetected {
+                bundle_epoch: 2,
+                current_epoch: 2
+            })
+        );
+        let stale_epoch_1 = k1
+            .sign_bundle(1, client.keys().clone(), BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            cold_boot.apply_verified_bundle(stale_epoch_1),
+            Err(RegistryError::RollbackDetected {
+                bundle_epoch: 1,
+                current_epoch: 2
+            })
+        );
         let before_epoch = client.registry_epoch();
 
         // 1. Removing existing trust anchor rejected & client state unchanged.
@@ -3300,6 +3536,424 @@ mod tests {
             Err(RegistryError::UnsupportedSchemaVersion {
                 found: 4,
                 expected: E6_REGISTRY_SCHEMA_VERSION,
+            })
+        );
+    }
+
+    #[test]
+    fn upgrade_v2_to_v3_with_known_v2_rejects_stripping_or_downgrading_revoked_key() {
+        let v2_anchor_sk = Ed25519SigningKey::from_bytes(&[0x91u8; 32]);
+        let v2_anchor_pk_hex = encode_hex(&v2_anchor_sk.verifying_key().to_bytes());
+        let v2_revoked_sk = Ed25519SigningKey::from_bytes(&[0x92u8; 32]);
+        let v2_revoked_pk_hex = encode_hex(&v2_revoked_sk.verifying_key().to_bytes());
+        let v3_signer =
+            MaintainerSigner::from_seed_refs("maint-v3-known", &[0x93u8; 32], &[0x94u8; 32])
+                .unwrap();
+
+        let known_revoked = LegacySigningKeyRecordV2 {
+            key_id: "maint-v2-revoked".to_string(),
+            ed25519_public_key_hex: v2_revoked_pk_hex.clone(),
+            status: KeyStatus::Revoked {
+                revoked_at_epoch: 3,
+            },
+            created_at_epoch: 1,
+            revocation_reason: Some("compromised legacy v2 key".to_string()),
+        };
+        let mut known_v2_keys = BTreeMap::new();
+        known_v2_keys.insert("maint-v2-revoked".to_string(), known_revoked.clone());
+
+        let build_upgrade = |include_revoked: Option<LegacySigningKeyRecordV2>| {
+            let mut keys = BTreeMap::new();
+            keys.insert(
+                "maint-v2-root".to_string(),
+                VersionedKeyRecord::V2(LegacySigningKeyRecordV2 {
+                    key_id: "maint-v2-root".to_string(),
+                    ed25519_public_key_hex: v2_anchor_pk_hex.clone(),
+                    status: KeyStatus::RotatedOut {
+                        rotated_at_epoch: 4,
+                    },
+                    created_at_epoch: 1,
+                    revocation_reason: None,
+                }),
+            );
+            if let Some(rec) = include_revoked {
+                keys.insert(rec.key_id.clone(), VersionedKeyRecord::V2(rec));
+            }
+            keys.insert(
+                v3_signer.key_id().to_string(),
+                VersionedKeyRecord::V3(SigningKeyRecord {
+                    key_id: v3_signer.key_id().to_string(),
+                    ed25519_public_key_hex: v3_signer.ed25519_public_key_hex(),
+                    ml_dsa_87_public_key_hex: v3_signer.ml_dsa_87_public_key_hex(),
+                    key_fingerprint_sha256: v3_signer.key_fingerprint_sha256(),
+                    owner_role: "release-maintainer".to_string(),
+                    status: KeyStatus::Active,
+                    created_at_epoch: 5,
+                    expires_at_epoch: None,
+                    allowed_capability_prefixes: vec![],
+                    revocation_reason: None,
+                }),
+            );
+            let mut upgrade = UpgradeBundleV2ToV3 {
+                target_schema_version: E6_REGISTRY_SCHEMA_VERSION,
+                registry_epoch: 5,
+                signature_algorithm: SignatureAlgorithm::HybridEd25519MlDsa87,
+                keys,
+                v2_continuity_signer_key_id: "maint-v2-root".to_string(),
+                v2_continuity_ed25519_signature_hex: String::new(),
+                v3_self_attestation_key_id: v3_signer.key_id().to_string(),
+                v3_self_attestation_signature: HybridSignature {
+                    ed25519_signature_hex: String::new(),
+                    ml_dsa_87_signature_hex: String::new(),
+                },
+            };
+            let payload = upgrade.canonical_signing_payload();
+            upgrade.v2_continuity_ed25519_signature_hex =
+                encode_hex(&v2_anchor_sk.sign(&payload).to_bytes());
+            upgrade.v3_self_attestation_signature =
+                v3_signer.sign_payload_hybrid(&payload).unwrap();
+            upgrade
+        };
+
+        // 1. Stripping a previously known revoked v2 key MUST fail.
+        let stripped = build_upgrade(None);
+        assert!(matches!(
+            stripped.verify_and_upgrade_with_known_v2(
+                "maint-v2-root",
+                &v2_anchor_pk_hex,
+                4,
+                &known_v2_keys,
+            ),
+            Err(RegistryError::IllegalKeyTransition { key_id, .. }) if key_id == "maint-v2-revoked"
+        ));
+
+        // 2. Downgrading a known Revoked v2 key to RotatedOut MUST fail.
+        let downgraded = build_upgrade(Some(LegacySigningKeyRecordV2 {
+            key_id: "maint-v2-revoked".to_string(),
+            ed25519_public_key_hex: v2_revoked_pk_hex,
+            status: KeyStatus::RotatedOut {
+                rotated_at_epoch: 3,
+            },
+            created_at_epoch: 1,
+            revocation_reason: None,
+        }));
+        assert!(matches!(
+            downgraded.verify_and_upgrade_with_known_v2(
+                "maint-v2-root",
+                &v2_anchor_pk_hex,
+                4,
+                &known_v2_keys,
+            ),
+            Err(RegistryError::IllegalKeyTransition { key_id, .. }) if key_id == "maint-v2-revoked"
+        ));
+
+        // 3. Preserving the known revoked v2 key unchanged MUST succeed.
+        let valid = build_upgrade(Some(known_revoked));
+        let upgraded = valid
+            .verify_and_upgrade_with_known_v2("maint-v2-root", &v2_anchor_pk_hex, 4, &known_v2_keys)
+            .expect("upgrade preserving known revoked v2 key must succeed");
+        assert_eq!(upgraded.registry_epoch(), 5);
+        assert!(upgraded
+            .durable_floor()
+            .retired_legacy_v2_key_ids
+            .contains("maint-v2-revoked"));
+    }
+
+    #[test]
+    fn save_atomic_rejects_floor_rollback_on_epoch_schema_or_retired_sets() {
+        let dir =
+            std::env::temp_dir().join(format!("ucc_e6_floor_rollback_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let floor_path = dir.join("trust_floor.json");
+
+        let v2_sk = Ed25519SigningKey::from_bytes(&[0x66u8; 32]);
+        let v2_pk_hex = encode_hex(&v2_sk.verifying_key().to_bytes());
+        let mut initial = DurableTrustFloor::new(4, 10).unwrap();
+        initial
+            .retired_legacy_v2_key_ids
+            .insert("v2-old".to_string());
+        initial
+            .retired_legacy_v2_ed25519_keys
+            .insert(v2_pk_hex.clone());
+        initial.save_atomic(&floor_path).unwrap();
+
+        // 1. Lower min_schema_version (3 < 4) rejected with UnsupportedSchemaVersion.
+        let mut lower_schema = initial.clone();
+        lower_schema.min_schema_version = 3;
+        assert_eq!(
+            lower_schema.save_atomic(&floor_path),
+            Err(RegistryError::UnsupportedSchemaVersion {
+                found: 3,
+                expected: 4,
+            })
+        );
+
+        // 2. Lower last_registry_epoch (9 < 10) rejected with RollbackDetected.
+        let mut lower_epoch = initial.clone();
+        lower_epoch.last_registry_epoch = 9;
+        assert_eq!(
+            lower_epoch.save_atomic(&floor_path),
+            Err(RegistryError::RollbackDetected {
+                bundle_epoch: 9,
+                current_epoch: 10,
+            })
+        );
+
+        // 3. Dropping retired_legacy_v2_key_ids entry rejected with RollbackDetected.
+        let mut dropped_id = initial.clone();
+        dropped_id.last_registry_epoch = 11;
+        dropped_id.retired_legacy_v2_key_ids.clear();
+        assert_eq!(
+            dropped_id.save_atomic(&floor_path),
+            Err(RegistryError::RollbackDetected {
+                bundle_epoch: 11,
+                current_epoch: 10,
+            })
+        );
+
+        // 4. Dropping retired_legacy_v2_ed25519_keys entry rejected with RollbackDetected.
+        let mut dropped_pk = initial.clone();
+        dropped_pk.last_registry_epoch = 11;
+        dropped_pk.retired_legacy_v2_ed25519_keys.clear();
+        assert_eq!(
+            dropped_pk.save_atomic(&floor_path),
+            Err(RegistryError::RollbackDetected {
+                bundle_epoch: 11,
+                current_epoch: 10,
+            })
+        );
+
+        // On-disk floor remains completely unchanged after all rejected rollbacks.
+        assert_eq!(DurableTrustFloor::load(&floor_path).unwrap(), initial);
+
+        // 5. Monotonic advancement (higher epoch, superset retired sets) succeeds.
+        let mut advanced = initial.clone();
+        advanced.last_registry_epoch = 11;
+        advanced
+            .retired_legacy_v2_key_ids
+            .insert("v2-older".to_string());
+        advanced.save_atomic(&floor_path).unwrap();
+        assert_eq!(DurableTrustFloor::load(&floor_path).unwrap(), advanced);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_expiry_enforces_inclusive_boundary_and_rejects_past_expiry() {
+        let exp_signer =
+            MaintainerSigner::from_seed_refs("exp-key", &[0x81u8; 32], &[0x91u8; 32]).unwrap();
+        let mut reg = TrustedE6Registry::new();
+        reg.register_public_key(
+            exp_signer.key_id(),
+            "release-maintainer",
+            exp_signer.ed25519_public_key_hex(),
+            exp_signer.ml_dsa_87_public_key_hex(),
+            Some(2),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(reg.registry_epoch(), 1);
+
+        // Bundle at epoch == exp (2) is accepted; bundle at epoch == exp + 1 (3) -> KeyExpired.
+        let bundle_at_exp = exp_signer
+            .sign_bundle(2, reg.keys().clone(), BTreeMap::new())
+            .unwrap();
+        reg.verify_bundle(&bundle_at_exp).unwrap();
+
+        let bundle_past_exp = exp_signer
+            .sign_bundle(3, reg.keys().clone(), BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            reg.verify_bundle(&bundle_past_exp),
+            Err(RegistryError::KeyExpired {
+                key_id: "exp-key".to_string(),
+                expires_at_epoch: 2,
+                target_epoch: 3,
+            })
+        );
+
+        reg.apply_verified_bundle(bundle_at_exp).unwrap();
+        assert_eq!(reg.registry_epoch(), 2);
+
+        // Record at epoch == exp (2) succeeds and advances registry_epoch to 3 (exp + 1).
+        let rec_at_exp = exp_signer
+            .sign_record(
+                "rec-exp-ok",
+                "core.thermal.limit",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                2,
+                "signed at expiry boundary",
+            )
+            .unwrap();
+        reg.verify_record(&rec_at_exp).unwrap();
+        reg.insert_verified_record(rec_at_exp).unwrap();
+        assert_eq!(reg.registry_epoch(), 3);
+
+        // Record at epoch == exp + 1 (3) fails with KeyExpired.
+        let rec_past_exp = exp_signer
+            .sign_record(
+                "rec-exp-fail",
+                "core.thermal.limit",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                3,
+                "signed past expiry",
+            )
+            .unwrap();
+        assert_eq!(
+            reg.verify_record(&rec_past_exp),
+            Err(RegistryError::KeyExpired {
+                key_id: "exp-key".to_string(),
+                expires_at_epoch: 2,
+                target_epoch: 3,
+            })
+        );
+        assert_eq!(
+            reg.insert_verified_record(rec_past_exp),
+            Err(RegistryError::KeyExpired {
+                key_id: "exp-key".to_string(),
+                expires_at_epoch: 2,
+                target_epoch: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn allows_capability_and_key_scope_violation_enforce_dot_boundary() {
+        let scoped =
+            MaintainerSigner::from_seed_refs("scoped-thermal", &[0x82u8; 32], &[0x92u8; 32])
+                .unwrap();
+        let mut reg = TrustedE6Registry::new();
+        let key_rec = reg
+            .register_public_key(
+                scoped.key_id(),
+                "thermal-ci",
+                scoped.ed25519_public_key_hex(),
+                scoped.ml_dsa_87_public_key_hex(),
+                None,
+                vec!["core.thermal".to_string()],
+            )
+            .unwrap();
+
+        assert!(key_rec.allows_capability("core.thermal"));
+        assert!(key_rec.allows_capability("core.thermal.limit"));
+        assert!(!key_rec.allows_capability("core.thermal2"));
+        assert!(!key_rec.allows_capability("core.fan.set_duty"));
+
+        let epoch = reg.registry_epoch();
+        let rec_exact = scoped
+            .sign_record(
+                "rec-scope-exact",
+                "core.thermal",
+                EvidenceLevel::E5,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                epoch,
+                "exact prefix match",
+            )
+            .unwrap();
+        reg.verify_record(&rec_exact).unwrap();
+
+        let rec_child = scoped
+            .sign_record(
+                "rec-scope-child",
+                "core.thermal.limit",
+                EvidenceLevel::E5,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                epoch,
+                "dot-delimited child match",
+            )
+            .unwrap();
+        reg.verify_record(&rec_child).unwrap();
+
+        let rec_sibling = scoped
+            .sign_record(
+                "rec-scope-sibling",
+                "core.thermal2",
+                EvidenceLevel::E5,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                epoch,
+                "must fail dot boundary",
+            )
+            .unwrap();
+        assert_eq!(
+            reg.verify_record(&rec_sibling),
+            Err(RegistryError::KeyScopeViolation {
+                key_id: "scoped-thermal".to_string(),
+                capability_id: "core.thermal2".to_string(),
+            })
+        );
+        assert_eq!(
+            reg.insert_verified_record(rec_sibling),
+            Err(RegistryError::KeyScopeViolation {
+                key_id: "scoped-thermal".to_string(),
+                capability_id: "core.thermal2".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn verify_hybrid_detached_accepts_valid_and_rejects_tampered_or_invalid_keys() {
+        let signer =
+            MaintainerSigner::from_seed_refs("detached-test", &[0x85u8; 32], &[0x95u8; 32])
+                .unwrap();
+        let ed_pk = signer.ed25519_public_key_hex();
+        let ml_pk = signer.ml_dsa_87_public_key_hex();
+        let payload = b"detached release evidence payload";
+        let sig = signer.sign_payload_hybrid(payload).unwrap();
+
+        verify_hybrid_detached(&ed_pk, &ml_pk, payload, &sig, "release-evidence").unwrap();
+
+        // Tampered payload fails.
+        assert_eq!(
+            verify_hybrid_detached(
+                &ed_pk,
+                &ml_pk,
+                b"tampered payload",
+                &sig,
+                "release-evidence"
+            ),
+            Err(RegistryError::InvalidSignature {
+                target: "release-evidence".to_string(),
+            })
+        );
+
+        // Tampered Ed25519 signature fails.
+        let mut bad_ed = sig.clone();
+        bad_ed.ed25519_signature_hex = flip_first_hex_char(&bad_ed.ed25519_signature_hex);
+        assert_eq!(
+            verify_hybrid_detached(&ed_pk, &ml_pk, payload, &bad_ed, "release-evidence"),
+            Err(RegistryError::InvalidSignature {
+                target: "release-evidence".to_string(),
+            })
+        );
+
+        // Tampered ML-DSA-87 signature fails.
+        let mut bad_ml = sig.clone();
+        bad_ml.ml_dsa_87_signature_hex = flip_first_hex_char(&bad_ml.ml_dsa_87_signature_hex);
+        assert_eq!(
+            verify_hybrid_detached(&ed_pk, &ml_pk, payload, &bad_ml, "release-evidence"),
+            Err(RegistryError::InvalidSignature {
+                target: "release-evidence".to_string(),
+            })
+        );
+
+        // Weak Ed25519 public key fails fail-closed.
+        assert_eq!(
+            verify_hybrid_detached(&"0".repeat(64), &ml_pk, payload, &sig, "release-evidence"),
+            Err(RegistryError::InvalidPublicKey {
+                key_id: "release-evidence".to_string(),
             })
         );
     }

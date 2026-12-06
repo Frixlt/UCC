@@ -260,7 +260,7 @@ run_build_only() {
   printf -v q_ucc_dir '%q' "${WORK_DIR}/ucc-rusted"
   printf -v q_ucc_pkgdest '%q' "${WORK_DIR}/pkgs/ucc-rusted"
   su -s /bin/bash builder -c \
-    "cd ${q_ucc_dir} && unset PKGDEST DESTDIR && PKGDEST=${q_ucc_pkgdest} makepkg ${makepkg_flags[*]}"
+    "cd ${q_ucc_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_ucc_pkgdest} makepkg ${makepkg_flags[*]}"
 
   if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
     local built_gui="${WORK_DIR}/ucc-rusted/src/build/bin/ucc-gui"
@@ -286,7 +286,7 @@ run_build_only() {
   printf -v q_dkms_dir '%q' "$dkms_dir"
   printf -v q_dkms_pkgdest '%q' "${WORK_DIR}/pkgs/uwcc-dkms"
   su -s /bin/bash builder -c \
-    "cd ${q_dkms_dir} && unset PKGDEST DESTDIR && PKGDEST=${q_dkms_pkgdest} makepkg --noconfirm --nodeps"
+    "cd ${q_dkms_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_dkms_pkgdest} makepkg --noconfirm --nodeps"
 
   mkdir -p "$ARCH_OUT_DIR"
   rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig \
@@ -499,7 +499,11 @@ run_index_db() {
       fi
     done
 
-    sha256sum ./*.pkg.tar.zst > SHA256SUMS
+    if [[ -s SHA256SUMS ]]; then
+      sha256sum -c SHA256SUMS
+    else
+      sha256sum ./*.pkg.tar.zst > SHA256SUMS
+    fi
   )
   chmod -R a+rX "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
@@ -609,9 +613,12 @@ EOF
 }
 
 verify_pacman_db_contents() {
-  local desc_list_raw
+  local desc_list_raw files_tar_listing files_desc_raw files_list_raw
   local -a desc_entries=()
+  local -a files_desc_entries=()
+  local -a files_list_entries=()
   local entry desc_content db_file db_sha expected_sha
+  local files_desc_content files_db_file files_db_sha files_entry files_entry_content
   local -A seen_files=()
 
   if ! cmp -s ucc-rusted.db ucc-rusted.db.tar.gz; then
@@ -637,6 +644,31 @@ verify_pacman_db_contents() {
     exit 1
   fi
 
+  if ! files_tar_listing="$(tar -tzf ucc-rusted.files.tar.gz)"; then
+    echo "ERROR: ucc-rusted.files.tar.gz is not a valid gzip tar archive" >&2
+    exit 1
+  fi
+  files_desc_raw="$(grep '/desc$' <<<"$files_tar_listing" || true)"
+  if [[ -n "$files_desc_raw" ]]; then
+    mapfile -t files_desc_entries <<<"$files_desc_raw"
+  fi
+  if [[ "${#files_desc_entries[@]}" -ne 2 ]]; then
+    echo "ERROR: expected exactly 2 package desc entries in ucc-rusted.files.tar.gz, found ${#files_desc_entries[@]}" >&2
+    exit 1
+  fi
+  if [[ "$(printf '%s\n' "${desc_entries[@]}" | LC_ALL=C sort)" != "$(printf '%s\n' "${files_desc_entries[@]}" | LC_ALL=C sort)" ]]; then
+    echo "ERROR: ucc-rusted.files.tar.gz desc entries do not match ucc-rusted.db.tar.gz" >&2
+    exit 1
+  fi
+  files_list_raw="$(grep '/files$' <<<"$files_tar_listing" || true)"
+  if [[ -n "$files_list_raw" ]]; then
+    mapfile -t files_list_entries <<<"$files_list_raw"
+  fi
+  if [[ "${#files_list_entries[@]}" -ne 2 ]]; then
+    echo "ERROR: expected exactly 2 package files entries in ucc-rusted.files.tar.gz, found ${#files_list_entries[@]}" >&2
+    exit 1
+  fi
+
   for entry in "${desc_entries[@]}"; do
     desc_content="$(tar -xOzf ucc-rusted.db.tar.gz -- "$entry")"
     db_file="$(awk '$0=="%FILENAME%"{getline; print; exit}' <<<"$desc_content")"
@@ -654,6 +686,26 @@ verify_pacman_db_contents() {
       echo "ERROR: db entry '${entry}' (${db_file}) SHA256 '${db_sha}' does not match verified SHA256SUMS ('${expected_sha}')" >&2
       exit 1
     fi
+
+    files_desc_content="$(tar -xOzf ucc-rusted.files.tar.gz -- "$entry")"
+    files_db_file="$(awk '$0=="%FILENAME%"{getline; print; exit}' <<<"$files_desc_content")"
+    files_db_sha="$(awk '$0=="%SHA256SUM%"{getline; print; exit}' <<<"$files_desc_content")"
+    if [[ "$files_db_file" != "$db_file" || "$files_db_sha" != "$db_sha" ]]; then
+      echo "ERROR: files db entry '${entry}' (%FILENAME%='${files_db_file}', %SHA256SUM%='${files_db_sha}') does not match ucc-rusted.db.tar.gz ('${db_file}', '${db_sha}')" >&2
+      exit 1
+    fi
+
+    files_entry="${entry%/desc}/files"
+    if ! grep -Fxq "$files_entry" <<<"$files_tar_listing"; then
+      echo "ERROR: missing '${files_entry}' in ucc-rusted.files.tar.gz" >&2
+      exit 1
+    fi
+    files_entry_content="$(tar -xOzf ucc-rusted.files.tar.gz -- "$files_entry")"
+    if [[ -z "$files_entry_content" ]]; then
+      echo "ERROR: empty '${files_entry}' in ucc-rusted.files.tar.gz" >&2
+      exit 1
+    fi
+
     seen_files["$db_file"]=1
   done
 

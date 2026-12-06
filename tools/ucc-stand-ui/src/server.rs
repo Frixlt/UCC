@@ -48,12 +48,23 @@ impl StandFixturePreset {
             Self::ModeBContention => "mode-b-contention",
         }
     }
+
+    pub const fn from_seed(seed: u64) -> Option<Self> {
+        match seed {
+            1 => Some(Self::ModeABaseline),
+            7 => Some(Self::ModeAThermalStress),
+            42 => Some(Self::ModeBContention),
+            _ => None,
+        }
+    }
 }
 
 /// Interactive GUI state payload returned by `GET /api/state` and `POST /api/action`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InteractiveGuiState {
     pub fixture: StandFixturePreset,
+    pub seed: u64,
+    pub custom_session: bool,
     pub playing: bool,
     pub model: GuiFrameModel,
 }
@@ -93,6 +104,7 @@ fn default_play_steps() -> usize {
 /// Stateful controller behind the localhost interactive GUI server.
 pub struct InteractiveGuiController {
     fixture: StandFixturePreset,
+    custom_session: bool,
     playing: bool,
     session: StandSession,
 }
@@ -101,14 +113,18 @@ impl InteractiveGuiController {
     pub fn new(fixture: StandFixturePreset) -> Self {
         Self {
             fixture,
+            custom_session: false,
             playing: false,
             session: StandSession::new(fixture.seed(), fixture.label()),
         }
     }
 
     pub fn from_session(session: StandSession) -> Self {
+        let matched = StandFixturePreset::from_seed(session.seed())
+            .filter(|preset| preset.label() == session.scenario_name());
         Self {
-            fixture: StandFixturePreset::ModeABaseline,
+            fixture: matched.unwrap_or(StandFixturePreset::ModeABaseline),
+            custom_session: matched.is_none(),
             playing: false,
             session,
         }
@@ -117,54 +133,79 @@ impl InteractiveGuiController {
     pub fn snapshot(&self) -> InteractiveGuiState {
         InteractiveGuiState {
             fixture: self.fixture,
+            seed: self.session.seed(),
+            custom_session: self.custom_session,
             playing: self.playing,
             model: build_gui_frame_model(&self.session),
         }
     }
 
-    /// Applies an interactive GUI action atomically (only updates `playing` after session succeeds).
+    /// Applies an interactive GUI action atomically (pre-validating frame capacity for `Play`
+    /// and resetting `playing` to `false` on any error).
     pub fn apply(&mut self, req: GuiActionRequest) -> Result<InteractiveGuiState, StandUiError> {
-        match req {
+        let res: Result<(), StandUiError> = (|| match req {
             GuiActionRequest::Step => {
                 self.session.step_forward()?;
+                Ok(())
             }
             GuiActionRequest::Back => {
                 self.session.step_back()?;
                 self.playing = false;
+                Ok(())
             }
             GuiActionRequest::Play { steps } => {
-                let bounded = steps.clamp(1, MAX_PLAY_BURST_STEPS);
+                if steps == 0 {
+                    return Err(StandUiError::InvalidActionParameter(
+                        "play steps must be >= 1".to_owned(),
+                    ));
+                }
+                let bounded = steps.min(MAX_PLAY_BURST_STEPS);
+                self.session.ensure_frame_capacity_for_steps(bounded)?;
                 self.session.run_steps(bounded)?;
                 self.playing = true;
+                Ok(())
             }
             GuiActionRequest::Pause => {
                 self.playing = false;
+                Ok(())
             }
             GuiActionRequest::Replay => {
                 self.session.seek_to_step(0)?;
                 self.playing = false;
+                Ok(())
             }
             GuiActionRequest::Seek { step } => {
                 self.session.seek_to_step(step)?;
                 self.playing = false;
+                Ok(())
             }
             GuiActionRequest::Branch { name } => {
                 self.session.create_branch(name)?;
+                Ok(())
             }
             GuiActionRequest::Switch { name } => {
                 self.session.switch_branch(&name)?;
+                Ok(())
             }
             GuiActionRequest::FaultClear => {
                 self.session.clear_faults();
+                Ok(())
             }
             GuiActionRequest::ProfileReset => {
                 self.session.reset_profiles();
+                Ok(())
             }
             GuiActionRequest::SelectFixture { fixture } => {
                 self.session = StandSession::new(fixture.seed(), fixture.label());
                 self.fixture = fixture;
+                self.custom_session = false;
                 self.playing = false;
+                Ok(())
             }
+        })();
+        if let Err(err) = res {
+            self.playing = false;
+            return Err(err);
         }
         Ok(self.snapshot())
     }
@@ -196,7 +237,7 @@ pub const INTERACTIVE_GUI_HTML: &str = r#"<!DOCTYPE html>
     <option value="mode-a-thermal-stress">Mode A — Thermal Stress (seed 7)</option>
     <option value="mode-b-contention">Mode B — Multi-Actor Contention (seed 42)</option>
   </select>
-  <button onclick="act({action:'select_fixture',fixture:document.getElementById('fixture').value})">Load Fixture</button>
+  <button onclick="const f=document.getElementById('fixture').value;if(f!=='custom')act({action:'select_fixture',fixture:f})">Load Fixture</button>
   <button onclick="act({action:'play',steps:5})">Play (+5)</button>
   <button onclick="act({action:'pause'})">Pause</button>
   <button onclick="act({action:'step'})">Step</button>
@@ -204,6 +245,10 @@ pub const INTERACTIVE_GUI_HTML: &str = r#"<!DOCTYPE html>
   <button onclick="act({action:'replay'})">Replay (0)</button>
   <input id="seekStep" type="number" min="0" value="0" style="width:4.5rem"/>
   <button onclick="act({action:'seek',step:Number(document.getElementById('seekStep').value)||0})">Seek</button>
+  <input id="branchName" type="text" placeholder="branch name" maxlength="128" style="width:8.5rem"/>
+  <button onclick="act({action:'branch',name:document.getElementById('branchName').value})">Branch</button>
+  <select id="branchSelect" aria-label="Branch"></select>
+  <button onclick="act({action:'switch',name:document.getElementById('branchSelect').value})">Switch</button>
   <button onclick="act({action:'fault_clear'})">Clear Faults</button>
   <button onclick="act({action:'profile_reset'})">Reset Profiles</button>
 </div>
@@ -211,6 +256,9 @@ pub const INTERACTIVE_GUI_HTML: &str = r#"<!DOCTYPE html>
 <div class="grid" id="kpis"></div>
 <pre id="inspector">Loading...</pre>
 <script>
+function stripBidi(s) {
+  return String(s).replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '');
+}
 async function refresh() {
   const res = await fetch('/api/state');
   render(await res.json());
@@ -224,7 +272,7 @@ async function act(payload) {
   });
   const data = await res.json();
   if (!res.ok) {
-    document.getElementById('err').textContent = data.error || 'Action failed';
+    document.getElementById('err').textContent = stripBidi(data.error || 'Action failed');
     return;
   }
   render(data);
@@ -233,25 +281,49 @@ function makeCard(title, value) {
   const card = document.createElement('div');
   card.className = 'card';
   const b = document.createElement('b');
-  b.textContent = title;
+  b.textContent = stripBidi(title);
   const v = document.createElement('div');
-  v.textContent = String(value);
+  v.textContent = stripBidi(value);
   card.appendChild(b);
   card.appendChild(v);
   return card;
 }
 function render(state) {
-  document.getElementById('fixture').value = state.fixture;
+  const fixtureSel = document.getElementById('fixture');
+  let customOpt = document.getElementById('customFixtureOpt');
+  if (state.custom_session) {
+    if (!customOpt) {
+      customOpt = document.createElement('option');
+      customOpt.id = 'customFixtureOpt';
+      customOpt.value = 'custom';
+      customOpt.disabled = true;
+      fixtureSel.insertBefore(customOpt, fixtureSel.firstChild);
+    }
+    customOpt.textContent = stripBidi(`Custom (seed ${state.seed})`);
+    fixtureSel.value = 'custom';
+  } else {
+    if (customOpt) customOpt.remove();
+    fixtureSel.value = state.fixture;
+  }
   const insp = state.model.inspector;
   document.getElementById('seekStep').value = insp.current_step;
+  const branchSelect = document.getElementById('branchSelect');
+  branchSelect.replaceChildren(...(insp.branch_names || []).map((name) => {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = stripBidi(name);
+    return opt;
+  }));
+  branchSelect.value = insp.active_branch;
   const kpis = document.getElementById('kpis');
   kpis.replaceChildren(
+    makeCard('Fixture / Seed', state.custom_session ? `custom (seed ${state.seed})` : `${state.fixture} (seed ${state.seed})`),
     makeCard('Branch', insp.active_branch),
-    makeCard('Step / Total', `${insp.current_step} / ${insp.total_steps}`),
+    makeCard('Step / Total', `${insp.current_step} / ${Math.max(0, insp.total_steps - 1)}`),
     makeCard('Playing', state.playing ? 'RUNNING' : 'PAUSED'),
     makeCard('Oracle', typeof insp.verdict === 'string' ? insp.verdict : Object.keys(insp.verdict || {})[0] || JSON.stringify(insp.verdict))
   );
-  document.getElementById('inspector').textContent = JSON.stringify(state.model, null, 2);
+  document.getElementById('inspector').textContent = stripBidi(JSON.stringify(state.model, null, 2));
 }
 refresh();
 </script>
@@ -401,20 +473,32 @@ fn read_exact_with_deadline(
     Ok(())
 }
 
+fn trim_http_ows(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
+}
+
+fn has_forbidden_header_ctl(s: &str) -> bool {
+    s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
+}
+
 fn is_allowed_host(host: &str, bound_addr: SocketAddr) -> bool {
     let port = bound_addr.port();
-    let host_lc = host.trim().to_ascii_lowercase();
-    host_lc == format!("127.0.0.1:{port}")
+    let host_lc = trim_http_ows(host).to_ascii_lowercase();
+    if host_lc == format!("127.0.0.1:{port}")
         || host_lc == format!("localhost:{port}")
         || host_lc == format!("[::1]:{port}")
-        || host_lc == "localhost"
-        || host_lc == "127.0.0.1"
-        || host_lc == "[::1]"
+    {
+        return true;
+    }
+    if port == 80 {
+        return host_lc == "127.0.0.1" || host_lc == "localhost" || host_lc == "[::1]";
+    }
+    false
 }
 
 fn is_allowed_origin(origin: &str, bound_addr: SocketAddr) -> bool {
     let port = bound_addr.port();
-    let orig_lc = origin.trim().to_ascii_lowercase();
+    let orig_lc = trim_http_ows(origin).to_ascii_lowercase();
     if orig_lc == format!("http://127.0.0.1:{port}")
         || orig_lc == format!("http://localhost:{port}")
         || orig_lc == format!("http://[::1]:{port}")
@@ -631,7 +715,14 @@ fn handle_http_connection_with_timeout(
                 br#"{"error":"invalid header name"}"#,
             );
         }
-        let val_trimmed = val.trim();
+        if has_forbidden_header_ctl(val) {
+            return write_resp(
+                "400 Bad Request",
+                "application/json",
+                br#"{"error":"invalid control character in header value"}"#,
+            );
+        }
+        let val_trimmed = trim_http_ows(val);
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return write_resp(
                 "501 Not Implemented",
@@ -644,6 +735,13 @@ fn handle_http_connection_with_timeout(
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"duplicate Content-Length header"}"#,
+                );
+            }
+            if val_trimmed.is_empty() || !val_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return write_resp(
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"invalid Content-Length header"}"#,
                 );
             }
             match val_trimmed.parse::<usize>() {
@@ -744,7 +842,7 @@ fn handle_http_connection_with_timeout(
             let ct_ok = content_type
                 .as_deref()
                 .and_then(|ct| ct.split(';').next())
-                .map(str::trim)
+                .map(trim_http_ows)
                 == Some("application/json");
             if !ct_ok {
                 return write_resp(
@@ -918,7 +1016,73 @@ fn write_http_response_with_deadline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::thread;
+
+    struct TestServerGuard {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl TestServerGuard {
+        fn spawn(mut server: InteractiveGuiServer) -> Self {
+            let addr = server.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    let _ = server.serve_one();
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn spawn_with_timeout(
+            listener: TcpListener,
+            mut ctrl: InteractiveGuiController,
+            timeout: Duration,
+        ) -> Self {
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = handle_http_connection_with_timeout(stream, addr, &mut ctrl, timeout);
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn addr(&self) -> SocketAddr {
+            self.addr
+        }
+    }
+
+    impl Drop for TestServerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 
     fn http_request(addr: SocketAddr, req: &str) -> (String, String) {
         let mut s = TcpStream::connect(addr).unwrap();
@@ -934,14 +1098,9 @@ mod tests {
     #[test]
     fn gui_server_supports_mode_a_b_fixture_selection_play_step_seek_and_inspect() {
         let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
-        let mut server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
-        let addr = server.local_addr().unwrap();
-
-        let handle = thread::spawn(move || {
-            for _ in 0..8 {
-                server.serve_one().unwrap();
-            }
-        });
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
 
         // 1. GET / serves interactive HTML with security headers and zero innerHTML
         let (h1, b1) = http_request(
@@ -1045,8 +1204,6 @@ mod tests {
             h8.starts_with("HTTP/1.1 415 Unsupported Media Type"),
             "expected 415, got: {h8}"
         );
-
-        handle.join().unwrap();
     }
 
     #[test]
@@ -1058,25 +1215,10 @@ mod tests {
 
     #[test]
     fn gui_server_returns_408_on_slow_drip_head_and_body() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
-
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv_handle = thread::spawn(move || {
-            let mut ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
-            for _ in 0..2 {
-                let (stream, _) = listener.accept().unwrap();
-                let _ = handle_http_connection_with_timeout(
-                    stream,
-                    addr,
-                    &mut ctrl,
-                    Duration::from_millis(160),
-                );
-            }
-        });
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let guard = TestServerGuard::spawn_with_timeout(listener, ctrl, Duration::from_millis(160));
+        let addr = guard.addr();
 
         // 1. Real slow-drip request-line (1 byte every 30ms < 160ms timeout) MUST still hit
         // the overall 160ms deadline well before the 900ms drip stream finishes.
@@ -1153,8 +1295,6 @@ mod tests {
             elapsed2 < Duration::from_millis(700),
             "slow-drip body bypassed overall deadline: elapsed={elapsed2:?}"
         );
-
-        srv_handle.join().unwrap();
     }
 
     #[test]
@@ -1198,6 +1338,242 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(700),
             "write deadline took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn interactive_gui_html_strips_bidi_exposes_branch_switch_and_uses_max_step_index() {
+        assert!(!INTERACTIVE_GUI_HTML.contains("innerHTML"));
+        assert!(INTERACTIVE_GUI_HTML.contains("function stripBidi"));
+        assert!(
+            INTERACTIVE_GUI_HTML.contains("\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069")
+        );
+        assert!(INTERACTIVE_GUI_HTML.contains("stripBidi(JSON.stringify(state.model, null, 2))"));
+        assert!(INTERACTIVE_GUI_HTML.contains("Math.max(0, insp.total_steps - 1)"));
+        assert!(INTERACTIVE_GUI_HTML.contains("action:'branch'"));
+        assert!(INTERACTIVE_GUI_HTML.contains("action:'switch'"));
+    }
+
+    #[test]
+    fn controller_play_prechecks_frame_limit_atomically_and_resets_playing_on_error() {
+        let session = StandSession::new(1, "mode-a-baseline").with_limits(4, 4);
+        let mut ctrl = InteractiveGuiController::from_session(session);
+        let st = ctrl.apply(GuiActionRequest::Play { steps: 2 }).unwrap();
+        assert!(st.playing);
+        assert_eq!(st.model.inspector.current_step, 2);
+        assert_eq!(st.model.inspector.total_steps, 3);
+
+        // Requesting 3 more steps would require 6 frames (> limit 4): must fail without partial mutation
+        // and must reset `playing` back to false.
+        let err = ctrl.apply(GuiActionRequest::Play { steps: 3 }).unwrap_err();
+        assert!(matches!(
+            err,
+            StandUiError::FrameLimitExceeded { max_frames: 4, .. }
+        ));
+        let after = ctrl.snapshot();
+        assert!(!after.playing, "error in apply must reset playing to false");
+        assert_eq!(
+            after.model.inspector.current_step, 2,
+            "failed Play must not partially advance cursor"
+        );
+        assert_eq!(
+            after.model.inspector.total_steps, 3,
+            "failed Play must not partially append frames"
+        );
+
+        // Verify any other error while playing also resets `playing` to false.
+        let st2 = ctrl.apply(GuiActionRequest::Play { steps: 1 }).unwrap();
+        assert!(st2.playing);
+        assert!(ctrl
+            .apply(GuiActionRequest::Switch {
+                name: "nonexistent".to_string()
+            })
+            .is_err());
+        assert!(!ctrl.snapshot().playing);
+
+        // Play with steps == 0 is rejected and clears playing.
+        let mut ctrl2 = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        assert!(
+            ctrl2
+                .apply(GuiActionRequest::Play { steps: 1 })
+                .unwrap()
+                .playing
+        );
+        assert!(matches!(
+            ctrl2.apply(GuiActionRequest::Play { steps: 0 }),
+            Err(StandUiError::InvalidActionParameter(_))
+        ));
+        assert!(!ctrl2.snapshot().playing);
+    }
+
+    #[test]
+    fn controller_from_session_synchronizes_custom_seed_and_preset_display() {
+        let custom =
+            InteractiveGuiController::from_session(StandSession::new(999, "stand-cli-session"));
+        let st_custom = custom.snapshot();
+        assert!(st_custom.custom_session);
+        assert_eq!(st_custom.seed, 999);
+
+        let preset = InteractiveGuiController::from_session(StandSession::new(
+            StandFixturePreset::ModeBContention.seed(),
+            StandFixturePreset::ModeBContention.label(),
+        ));
+        let st_preset = preset.snapshot();
+        assert!(!st_preset.custom_session);
+        assert_eq!(st_preset.fixture, StandFixturePreset::ModeBContention);
+        assert_eq!(st_preset.seed, 42);
+    }
+
+    #[test]
+    fn is_allowed_host_only_permits_portless_loopback_on_port_80() {
+        let non80: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        assert!(is_allowed_host("127.0.0.1:8787", non80));
+        assert!(is_allowed_host("localhost:8787", non80));
+        assert!(is_allowed_host("[::1]:8787", non80));
+        assert!(!is_allowed_host("127.0.0.1", non80));
+        assert!(!is_allowed_host("localhost", non80));
+        assert!(!is_allowed_host("[::1]", non80));
+        assert!(!is_allowed_host("127.0.0.1:8080", non80));
+
+        let port80: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        assert!(is_allowed_host("127.0.0.1:80", port80));
+        assert!(is_allowed_host("localhost:80", port80));
+        assert!(is_allowed_host("[::1]:80", port80));
+        assert!(is_allowed_host("127.0.0.1", port80));
+        assert!(is_allowed_host("localhost", port80));
+        assert!(is_allowed_host("[::1]", port80));
+        assert!(!is_allowed_host("evil.example", port80));
+    }
+
+    #[test]
+    fn gui_server_handles_branch_switch_play_zero_and_strict_http_errors() {
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        // 1. Create branch and switch back to main
+        let payload = r#"{"action":"branch","name":"exp1"}"#;
+        let (h_br, b_br) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: \t 127.0.0.1:{port} \t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert!(h_br.starts_with("HTTP/1.1 200 OK"), "got: {h_br}");
+        let st_br: InteractiveGuiState = serde_json::from_str(&b_br).unwrap();
+        assert_eq!(st_br.model.inspector.active_branch, "exp1");
+
+        let payload = r#"{"action":"switch","name":"main"}"#;
+        let (h_sw, b_sw) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert!(h_sw.starts_with("HTTP/1.1 200 OK"), "got: {h_sw}");
+        let st_sw: InteractiveGuiState = serde_json::from_str(&b_sw).unwrap();
+        assert_eq!(st_sw.model.inspector.active_branch, "main");
+
+        // 2. Play with steps=0 returns 400 Bad Request
+        let payload = r#"{"action":"play","steps":0}"#;
+        let (h_p0, _) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert!(h_p0.starts_with("HTTP/1.1 400 Bad Request"), "got: {h_p0}");
+
+        // 3. Portless Host on non-80 port rejected with 403 Forbidden
+        let (h_host, _) = http_request(addr, "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            h_host.starts_with("HTTP/1.1 403 Forbidden"),
+            "got: {h_host}"
+        );
+
+        // 4. Control character in header value rejected with 400 Bad Request
+        let (h_ctl, _) = http_request(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Test: a\x0bb\r\n\r\n"),
+        );
+        assert!(
+            h_ctl.starts_with("HTTP/1.1 400 Bad Request"),
+            "got: {h_ctl}"
+        );
+
+        // 5. Non-digit Content-Length (+2) rejected with 400 Bad Request
+        let (h_cl, _) = http_request(
+            addr,
+            &format!("POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: +2\r\n\r\n{{}}"),
+        );
+        assert!(h_cl.starts_with("HTTP/1.1 400 Bad Request"), "got: {h_cl}");
+
+        // 6. 413 Payload Too Large
+        let (h_413, _) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                MAX_HTTP_BODY_BYTES + 1
+            ),
+        );
+        assert!(
+            h_413.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "got: {h_413}"
+        );
+
+        // 7. 431 Request Header Fields Too Large (> MAX_HTTP_HEADERS)
+        let mut many_headers = format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+        for idx in 0..MAX_HTTP_HEADERS {
+            many_headers.push_str(&format!("X-H-{idx}: 1\r\n"));
+        }
+        many_headers.push_str("\r\n");
+        let (h_431, _) = http_request(addr, &many_headers);
+        assert!(
+            h_431.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "got: {h_431}"
+        );
+
+        // 8. 501 Not Implemented on Transfer-Encoding
+        let (h_501, _) = http_request(
+            addr,
+            &format!("POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n"),
+        );
+        assert!(
+            h_501.starts_with("HTTP/1.1 501 Not Implemented"),
+            "got: {h_501}"
+        );
+
+        // 9. Duplicate Host, Content-Length, and Origin rejected with 400 Bad Request
+        let (h_dup_host, _) = http_request(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(
+            h_dup_host.starts_with("HTTP/1.1 400 Bad Request"),
+            "got: {h_dup_host}"
+        );
+
+        let (h_dup_cl, _) = http_request(
+            addr,
+            &format!("POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}"),
+        );
+        assert!(
+            h_dup_cl.starts_with("HTTP/1.1 400 Bad Request"),
+            "got: {h_dup_cl}"
+        );
+
+        let (h_dup_orig, _) = http_request(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(
+            h_dup_orig.starts_with("HTTP/1.1 400 Bad Request"),
+            "got: {h_dup_orig}"
         );
     }
 }

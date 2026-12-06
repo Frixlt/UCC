@@ -234,18 +234,55 @@ fn r23_build_verification_checks_all_workspace_members_including_session_agent()
     let bv_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/build_verification.rs");
     let bv_src = fs::read_to_string(&bv_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", bv_path.display()));
+    assert!(
+        bv_src.contains("verify_workspace_msrv_and_members"),
+        "R23: build_verification.rs must invoke the shared verify_workspace_msrv_and_members helper"
+    );
 
-    // Either dynamically parses `members = [` from root Cargo.toml, or lists every member explicitly.
-    let dynamically_reads_members = bv_src.contains("members = [");
-    if !dynamically_reads_members {
-        for member in &workspace_members {
-            let quoted = format!("\"{member}\"");
-            assert!(
-                bv_src.contains(&quoted),
-                "R23: crates/xtask/tests/build_verification.rs omits workspace member {quoted}"
-            );
-        }
-    }
+    // Exercise the real discovery helper against the live workspace and confirm all 12 members
+    // (including `ucc-session-agent`) are discovered and verified.
+    let (_msrv, discovered) = xtask::verify_workspace_msrv_and_members(&root, "Root")
+        .expect("R23: live workspace MSRV and member verification must pass");
+    let discovered_names: Vec<String> = discovered
+        .iter()
+        .map(|m| m.trim_start_matches("crates/").to_string())
+        .collect();
+    assert_eq!(
+        discovered_names, workspace_members,
+        "R23: helper must discover every member declared in root Cargo.toml"
+    );
+    assert!(
+        discovered_names.iter().any(|m| m == "ucc-session-agent"),
+        "R23: discovered workspace members must include ucc-session-agent"
+    );
+
+    // Negative fixture: omitting `rust-version.workspace = true` in `ucc-session-agent` must fail.
+    let neg_tmp = tempfile::tempdir().expect("create negative fixture tempdir");
+    fs::write(
+        neg_tmp.path().join("Cargo.toml"),
+        concat!(
+            "[workspace]\n",
+            "members = [\n",
+            "    \"crates/ucc-session-agent\",\n",
+            "]\n\n",
+            "[workspace.package]\n",
+            "rust-version = \"1.89\"\n",
+        ),
+    )
+    .expect("write negative workspace Cargo.toml");
+    let neg_member_dir = neg_tmp.path().join("crates/ucc-session-agent");
+    fs::create_dir_all(&neg_member_dir).expect("mkdir negative member");
+    fs::write(
+        neg_member_dir.join("Cargo.toml"),
+        "[package]\nname = \"ucc-session-agent\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write negative member Cargo.toml");
+    let neg_err = xtask::verify_workspace_msrv_and_members(neg_tmp.path(), "Negative")
+        .expect_err("R23: helper must reject member missing rust-version.workspace = true");
+    assert!(
+        neg_err.contains("ucc-session-agent") && neg_err.contains("rust-version.workspace = true"),
+        "R23: unexpected error for missing rust-version.workspace: {neg_err}"
+    );
 }
 
 /// CI MSRV job must override `rust-toolchain.toml` via `RUSTUP_TOOLCHAIN`,

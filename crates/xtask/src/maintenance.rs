@@ -372,7 +372,7 @@ const fn o_nofollow_flag() -> i32 {
 }
 
 #[cfg(unix)]
-const fn o_nonblock_flag() -> i32 {
+pub(crate) const fn o_nonblock_flag() -> i32 {
     #[cfg(target_os = "linux")]
     {
         0o4000
@@ -400,7 +400,7 @@ const fn o_nonblock_flag() -> i32 {
     }
 }
 
-fn set_dir_mode(path: &Path, mode: u32) -> Result<(), String> {
+fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -480,7 +480,7 @@ fn create_private_dir(path: &Path, ctx: &str) -> Result<(), String> {
     builder
         .create(path)
         .map_err(|e| format!("{ctx} {}: {e}", path.display()))?;
-    set_dir_mode(path, 0o700)?;
+    set_path_mode(path, 0o700)?;
     Ok(())
 }
 
@@ -556,7 +556,7 @@ fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<Strin
 }
 
 #[cfg(unix)]
-fn current_euid_is_root() -> bool {
+pub fn current_euid_is_root() -> bool {
     fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
@@ -570,7 +570,7 @@ fn current_euid_is_root() -> bool {
 }
 
 #[cfg(not(unix))]
-fn current_euid_is_root() -> bool {
+pub fn current_euid_is_root() -> bool {
     false
 }
 
@@ -747,6 +747,52 @@ pub struct JUnitSummary {
     pub failed_names: Vec<String>,
 }
 
+fn find_xml_tag_end(xml: &str, tag_start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = tag_start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_close_tag_skipping_special(
+    xml: &str,
+    start: usize,
+    close_tag: &str,
+    path: &Path,
+) -> Result<Option<usize>, String> {
+    let mut pos = start;
+    while let Some(rel) = xml[pos..].find('<') {
+        let lt = pos + rel;
+        if xml[lt..].starts_with("<![CDATA[") {
+            let end = xml[lt + 9..]
+                .find("]]>")
+                .ok_or_else(|| format!("Unterminated CDATA section in {}", path.display()))?;
+            pos = lt + 9 + end + 3;
+        } else if xml[lt..].starts_with("<!--") {
+            let end = xml[lt + 4..]
+                .find("-->")
+                .ok_or_else(|| format!("Unterminated XML comment in {}", path.display()))?;
+            pos = lt + 4 + end + 3;
+        } else if xml[lt..].starts_with(close_tag) {
+            return Ok(Some(lt));
+        } else {
+            pos = lt + 1;
+        }
+    }
+    Ok(None)
+}
+
 /// Parses JUnit XML `<testcase>` elements without external XML dependencies.
 pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
     let xml =
@@ -758,30 +804,45 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
     let mut total = 0_usize;
     let mut failed_names = Vec::new();
     let mut pos = 0_usize;
-    while let Some(rel) = xml[pos..].find("<testcase") {
+    while let Some(rel) = xml[pos..].find('<') {
         let tag_start = pos + rel;
+        if xml[tag_start..].starts_with("<![CDATA[") {
+            let end = xml[tag_start + 9..]
+                .find("]]>")
+                .ok_or_else(|| format!("Unterminated CDATA section in {}", path.display()))?;
+            pos = tag_start + 9 + end + 3;
+            continue;
+        }
+        if xml[tag_start..].starts_with("<!--") {
+            let end = xml[tag_start + 4..]
+                .find("-->")
+                .ok_or_else(|| format!("Unterminated XML comment in {}", path.display()))?;
+            pos = tag_start + 4 + end + 3;
+            continue;
+        }
+        if !xml[tag_start..].starts_with("<testcase") {
+            pos = tag_start + 1;
+            continue;
+        }
         let after_kw = tag_start + "<testcase".len();
         let next_b = xml.as_bytes().get(after_kw).copied().unwrap_or(0);
         if !(next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/') {
             pos = after_kw;
             continue;
         }
-        let open_end = xml[tag_start..]
-            .find('>')
-            .map(|r| tag_start + r)
+        let open_end = find_xml_tag_end(&xml, tag_start)
             .ok_or_else(|| format!("Unterminated <testcase> tag in {}", path.display()))?;
         let open_tag = &xml[tag_start..=open_end];
-        let self_closing = open_tag.trim_end().ends_with("/>");
+        let self_closing = open_tag.ends_with("/>");
         let name = extract_xml_attr(open_tag, "name").unwrap_or_else(|| "unnamed".to_string());
         total += 1;
 
         if self_closing {
             pos = open_end + 1;
         } else {
-            let close_start = xml[open_end + 1..]
-                .find("</testcase>")
-                .map(|r| open_end + 1 + r)
-                .ok_or_else(|| format!("Missing </testcase> in {}", path.display()))?;
+            let close_start =
+                find_close_tag_skipping_special(&xml, open_end + 1, "</testcase>", path)?
+                    .ok_or_else(|| format!("Missing </testcase> in {}", path.display()))?;
             let body = &xml[open_end + 1..close_start];
             if has_child_tag(body, "failure") || has_child_tag(body, "error") {
                 failed_names.push(name);
@@ -799,13 +860,28 @@ pub fn parse_junit_xml(path: &Path) -> Result<JUnitSummary, String> {
 fn has_child_tag(body: &str, tag: &str) -> bool {
     let pat = format!("<{tag}");
     let mut pos = 0;
-    while let Some(rel) = body[pos..].find(&pat) {
-        let after = pos + rel + pat.len();
-        let next_b = body.as_bytes().get(after).copied().unwrap_or(0);
-        if next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/' {
-            return true;
+    while let Some(rel) = body[pos..].find('<') {
+        let lt = pos + rel;
+        if body[lt..].starts_with("<![CDATA[") {
+            match body[lt + 9..].find("]]>") {
+                Some(end) => pos = lt + 9 + end + 3,
+                None => return false,
+            }
+        } else if body[lt..].starts_with("<!--") {
+            match body[lt + 4..].find("-->") {
+                Some(end) => pos = lt + 4 + end + 3,
+                None => return false,
+            }
+        } else if body[lt..].starts_with(&pat) {
+            let after = lt + pat.len();
+            let next_b = body.as_bytes().get(after).copied().unwrap_or(0);
+            if next_b.is_ascii_whitespace() || next_b == b'>' || next_b == b'/' {
+                return true;
+            }
+            pos = after;
+        } else {
+            pos = lt + 1;
         }
-        pos = after;
     }
     false
 }
@@ -933,16 +1009,96 @@ fn dir_files_total_size(root: &Path) -> Result<u64, String> {
 }
 
 fn parse_cmake_version(cmake_lists: &str) -> Result<String, String> {
-    for line in cmake_lists.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("VERSION") {
-            let tok = rest.split_whitespace().next().unwrap_or("");
-            if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                return Ok(tok.to_string());
+    let mut in_project = false;
+    let mut base: Option<String> = None;
+    let mut prerelease: Option<String> = None;
+
+    for raw_line in cmake_lists.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !in_project && line.starts_with("project(") {
+            in_project = true;
+            let inner = &line["project(".len()..];
+            let closes = inner.contains(')');
+            let segment = inner.split(')').next().unwrap_or(inner);
+            if base.is_none() {
+                let mut tokens = segment.split_whitespace();
+                while let Some(tok) = tokens.next() {
+                    if tok == "VERSION" {
+                        if let Some(ver) = tokens.next() {
+                            if !ver.is_empty()
+                                && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
+                            {
+                                base = Some(ver.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if closes {
+                in_project = false;
+            }
+            continue;
+        }
+        if in_project {
+            let closes = line.contains(')');
+            let segment = line.split(')').next().unwrap_or(line);
+            if base.is_none() {
+                let mut tokens = segment.split_whitespace();
+                while let Some(tok) = tokens.next() {
+                    if tok == "VERSION" {
+                        if let Some(ver) = tokens.next() {
+                            if !ver.is_empty()
+                                && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
+                            {
+                                base = Some(ver.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if closes {
+                in_project = false;
+            }
+            continue;
+        }
+        if prerelease.is_none() {
+            if let Some(rest) = line.strip_prefix("set(") {
+                let rest = rest.trim_start();
+                if let Some(after_key) = rest.strip_prefix("UCC_PRERELEASE") {
+                    if after_key.is_empty()
+                        || after_key.starts_with(char::is_whitespace)
+                        || after_key.starts_with(')')
+                    {
+                        let after_key = after_key.trim();
+                        if let Some(q1) = after_key.find('"') {
+                            if let Some(q2) = after_key[q1 + 1..].find('"') {
+                                let val = after_key[q1 + 1..q1 + 1 + q2].trim();
+                                if !val.is_empty() {
+                                    prerelease = Some(val.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    Err("Could not determine VERSION in CMakeLists.txt".to_string())
+
+    let base = base.ok_or_else(|| "Could not determine VERSION in CMakeLists.txt".to_string())?;
+    Ok(match prerelease {
+        Some(pre) => {
+            let pre_sanitized: String = pre.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            if pre_sanitized.is_empty() {
+                base
+            } else {
+                format!("{base}{pre_sanitized}")
+            }
+        }
+        None => base,
+    })
 }
 
 pub fn prepare_deployment(
@@ -1111,7 +1267,7 @@ pub fn prepare_deployment(
 
     let etc_ucc = stage.join("etc/ucc");
     fs::create_dir_all(&etc_ucc).map_err(|e| format!("mkdir etc/ucc failed: {e}"))?;
-    set_dir_mode(&etc_ucc, 0o755)?;
+    set_path_mode(&etc_ucc, 0o755)?;
     let staged_settings = etc_ucc.join("settings");
     copy_private_regular_file(&import_dir.join("settings"), &staged_settings)
         .map_err(|e| format!("Copy settings failed: {e}"))?;
@@ -1223,9 +1379,7 @@ pub fn prepare_deployment(
     if tar_res.status != 0 {
         return Err(format!("bsdtar failed: {}", tar_res.stderr));
     }
-    if package_path.exists() {
-        set_dir_mode(&package_path, 0o600)?;
-    }
+    set_path_mode(&package_path, 0o600)?;
 
     let qip = run_checked(runner, "pacman", &["-Qip", &package_str], &[])?;
     write_private_file(&bundle.join("package-info.txt"), &qip.stdout, 0o600)?;
@@ -1240,6 +1394,7 @@ pub fn prepare_deployment(
         "version": full_pkgver,
         "package": package_name,
         "packageSha256": file_sha256(&package_path)?,
+        "capabilitiesSha256": file_sha256(&bundle.join("capabilities.json"))?,
         "inputs": fingerprints,
         "tests": {
             "normal": normal_summary.total,
@@ -1397,7 +1552,7 @@ impl<'a> DeploymentManager<'a> {
         write_private_file(&target, &content, 0o600)
     }
 
-    fn verify_bundle_preflight(&self) -> Result<(Value, PathBuf, String), String> {
+    fn verify_bundle_preflight(&self) -> Result<(Value, PathBuf, String, String), String> {
         let manifest: Value = read_regular_json(
             &self.bundle.join("deployment.json"),
             "reading deployment.json",
@@ -1432,6 +1587,24 @@ impl<'a> DeploymentManager<'a> {
             return Err("Package checksum mismatch".to_string());
         }
 
+        let expected_caps_sha = manifest
+            .get("capabilitiesSha256")
+            .and_then(Value::as_str)
+            .ok_or("Missing capabilitiesSha256 in deployment.json")?
+            .to_string();
+        if !is_hex64(&expected_caps_sha) {
+            return Err("Invalid capabilitiesSha256 in deployment.json".to_string());
+        }
+        let caps_path = self.bundle.join("capabilities.json");
+        let caps_meta = fs::symlink_metadata(&caps_path)
+            .map_err(|e| format!("Missing capabilities.json {}: {e}", caps_path.display()))?;
+        if caps_meta.file_type().is_symlink() || !caps_meta.is_file() {
+            return Err(format!(
+                "Refusing symlink or non-regular capabilities.json: {}",
+                caps_path.display()
+            ));
+        }
+
         let inputs = manifest
             .get("inputs")
             .and_then(Value::as_array)
@@ -1458,7 +1631,7 @@ impl<'a> DeploymentManager<'a> {
             }
         }
 
-        Ok((manifest, package, expected_sha))
+        Ok((manifest, package, expected_sha, expected_caps_sha))
     }
 
     fn verify_host_clean_for_first_install(&self) -> Result<(), String> {
@@ -1477,9 +1650,13 @@ impl<'a> DeploymentManager<'a> {
     }
 
     pub fn verify_bundle(&self) -> Result<(Value, PathBuf), String> {
-        let (manifest, package, expected_sha) = self.verify_bundle_preflight()?;
+        let (manifest, package, expected_sha, expected_caps_sha) =
+            self.verify_bundle_preflight()?;
         if file_sha256(&package)? != expected_sha {
             return Err("Package checksum mismatch".to_string());
+        }
+        if file_sha256(&self.bundle.join("capabilities.json"))? != expected_caps_sha {
+            return Err("capabilities.json checksum mismatch".to_string());
         }
         if let Some(inputs) = manifest.get("inputs").and_then(Value::as_array) {
             for item in inputs {
@@ -1502,7 +1679,8 @@ impl<'a> DeploymentManager<'a> {
     }
 
     pub fn install(&mut self) -> Result<PathBuf, String> {
-        let (manifest, package, expected_pkg_sha) = self.verify_bundle_preflight()?;
+        let (manifest, package, expected_pkg_sha, expected_caps_sha) =
+            self.verify_bundle_preflight()?;
         self.verify_host_clean_for_first_install()?;
         let pkg_filename = package.file_name().ok_or("Invalid package filename")?;
         let stamp = format_utc_stamp(unix_secs_now());
@@ -1518,8 +1696,14 @@ impl<'a> DeploymentManager<'a> {
             if copied_sha != expected_pkg_sha {
                 return Err("Package checksum mismatch".to_string());
             }
-            copy_private_regular_file(&self.bundle.join("capabilities.json"), &private_caps)
-                .map_err(|e| format!("Failed staging capabilities.json: {e}"))?;
+            let copied_caps_sha = copy_private_regular_file_with_sha256(
+                &self.bundle.join("capabilities.json"),
+                &private_caps,
+            )
+            .map_err(|e| format!("Failed staging capabilities.json: {e}"))?;
+            if copied_caps_sha != expected_caps_sha {
+                return Err("capabilities.json checksum mismatch".to_string());
+            }
 
             for dir_abs in ["/etc/tcc", "/etc/ucc"] {
                 let source = self.path(dir_abs)?;
@@ -2150,14 +2334,6 @@ impl<'a> DesktopTransition<'a> {
                     "warning: systemctl --user disable exited with {}: {}",
                     disable_out.status,
                     disable_out.stderr.trim()
-                );
-            }
-            let reload_out = run_unchecked(self.runner, "systemctl", &["--user", "daemon-reload"])?;
-            if reload_out.status != 0 && !reload_out.stderr.trim().is_empty() {
-                eprintln!(
-                    "warning: systemctl --user daemon-reload exited with {}: {}",
-                    reload_out.status,
-                    reload_out.stderr.trim()
                 );
             }
         }
@@ -2938,5 +3114,44 @@ mod tests {
                 ]
             )
         );
+    }
+
+    #[test]
+    fn parse_cmake_version_scoped_to_project_and_sanitizes_prerelease() {
+        let cmake = concat!(
+            "find_package(Qt6\n  VERSION 9.9.9\n)\n",
+            "project( ucc\n  VERSION 1.2.0\n  LANGUAGES CXX\n)\n",
+            "set( UCC_PRERELEASE_EXTRA \"ignored\" )\n",
+            "set( UCC_PRERELEASE \"rc.1\" )\n",
+        );
+        assert_eq!(parse_cmake_version(cmake).unwrap(), "1.2.0rc1");
+
+        let stable = "project(ucc VERSION 1.2.0 LANGUAGES CXX)\nset( UCC_PRERELEASE \"\" )\n";
+        assert_eq!(parse_cmake_version(stable).unwrap(), "1.2.0");
+
+        let missing = "find_package(Qt6\n  VERSION 6.7.0\n)\nproject(ucc LANGUAGES CXX)\n";
+        assert!(parse_cmake_version(missing).is_err());
+    }
+
+    #[test]
+    fn parse_junit_xml_skips_cdata_comments_and_quoted_gt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xml_path = tmp.path().join("junit.xml");
+        fs::write(
+            &xml_path,
+            concat!(
+                "<testsuite>",
+                "<!-- <testcase name=\"commented_out\"><failure/></testcase> -->",
+                "<testcase name=\"a > b\" />",
+                "<testcase name=\"cdata_ok\"><system-out><![CDATA[<failure/> </testcase>]]></system-out></testcase>",
+                "<testcase name=\"comment_ok\"><!-- <error/> --></testcase>",
+                "<testcase name=\"real_fail\"><failure message=\"x > y\"/></testcase>",
+                "</testsuite>",
+            ),
+        )
+        .unwrap();
+        let summary = parse_junit_xml(&xml_path).unwrap();
+        assert_eq!(summary.total, 4);
+        assert_eq!(summary.failed_names, vec!["real_fail"]);
     }
 }

@@ -363,8 +363,14 @@ BLOCKED
     def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
         verifier_bin = self._resolve_ucc_e6_verify_bin()
         if verifier_bin is None:
-            if os.environ.get("CI") and os.environ.get("UCC_E6_VERIFY_BIN"):
-                self.fail("UCC_E6_VERIFY_BIN set in CI but binary not found")
+            if os.environ.get("CI"):
+                if os.environ.get("UCC_E6_VERIFY_BIN"):
+                    self.fail("UCC_E6_VERIFY_BIN set in CI but binary not found")
+                if os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
+                    self.fail(
+                        "ucc-e6-verify binary not found in CI "
+                        "(set UCC_E6_VERIFY_BIN or explicit opt-out UCC_ALLOW_SKIP_E6_VERIFY=1)"
+                    )
             self.skipTest("ucc-e6-verify binary not prebuilt (set UCC_E6_VERIFY_BIN)")
 
         ed_seed = "42" * 32
@@ -1512,6 +1518,154 @@ acceptance_tests = ["test_x"]
         icns = b"icns" + struct.pack(">I", 8 + len(ic08)) + ic08
         self.assertTrue(check_arch_docs._is_valid_icns_structure(icns, check_acpi=False))
         self.assertFalse(check_arch_docs._is_valid_icns_structure(icns, check_acpi=True))
+
+
+    def test_missing_dbus_interface_file_returns_error_not_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            _copy_minimal_repo_fixture(copy_root)
+            (copy_root / "crates/ucc-dbus/src/interface.rs").unlink()
+            errors = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("crates/ucc-dbus/src/interface.rs" in e for e in errors),
+                f"Expected missing D-Bus interface error, got: {errors}",
+            )
+
+    def test_r6_hardening_icns_jp2_png_webp_and_direct_acpi_checks(self) -> None:
+        # 1. ICNS: duplicate it32 OSType rejected; icnV requires payload_len == 4
+        it32_elem = b"it32" + struct.pack(">I", 12) + b"\x01\x02\x03\x04"
+        dup_it32_icns = b"icns" + struct.pack(">I", 8 + 2 * len(it32_elem)) + it32_elem + it32_elem
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(dup_it32_icns))
+
+        bad_icnv_elem = b"icnV" + struct.pack(">I", 10) + b"\x00\x01"
+        bad_icnv_icns = b"icns" + struct.pack(">I", 8 + len(bad_icnv_elem)) + bad_icnv_elem
+        self.assertFalse(check_arch_docs._is_valid_icns_structure(bad_icnv_icns))
+
+        good_icnv_elem = b"icnV" + struct.pack(">I", 12) + b"\x00\x00\x00\x01"
+        good_icnv_icns = b"icns" + struct.pack(">I", 8 + len(good_icnv_elem)) + good_icnv_elem
+        self.assertTrue(check_arch_docs._is_valid_icns_structure(good_icnv_icns))
+
+        # 3. JP2: jp2h subbox allowlist, no duplicate ihdr, jP only at offset==0 & box_len==12, direct check_acpi
+        jp2_sig = b"\x00\x00\x00\x0cjP  \r\n\x87\n"
+        ftyp = struct.pack(">I", 20) + b"ftyp" + b"jp2 " + struct.pack(">I", 0) + b"jp2 "
+        ihdr = struct.pack(">I", 22) + b"ihdr" + struct.pack(">IIHBBBB", 16, 16, 3, 7, 7, 0, 0)
+        colr = struct.pack(">I", 15) + b"colr" + b"\x01\x00\x00\x00\x00\x00\x10"
+        codestream = b"\xff\x4f\xff\x51" + b"\x00" * 8 + b"\xff\xd9"
+        jp2c = struct.pack(">I", 8 + len(codestream)) + b"jp2c" + codestream
+
+        jp2h_with_colr = struct.pack(">I", 8 + len(ihdr) + len(colr)) + b"jp2h" + ihdr + colr
+        self.assertTrue(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_with_colr + jp2c))
+
+        bad_sub = struct.pack(">I", 12) + b"DUMP" + b"ABCD"
+        jp2h_bad_sub = struct.pack(">I", 8 + len(ihdr) + len(bad_sub)) + b"jp2h" + ihdr + bad_sub
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_bad_sub + jp2c))
+
+        jp2h_dup_ihdr = struct.pack(">I", 8 + 2 * len(ihdr)) + b"jp2h" + ihdr + ihdr
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_dup_ihdr + jp2c))
+
+        jp2h_ok = struct.pack(">I", 8 + len(ihdr)) + b"jp2h" + ihdr
+        second_jp_sig = struct.pack(">I", 12) + b"jP  " + b"\r\n\x87\n"
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_ok + second_jp_sig + jp2c))
+
+        acpi_hdr = b"DSDT" + struct.pack("<I", 36) + b"\x00" * 28
+        jp2c_acpi = struct.pack(">I", 8 + len(b"\xff\x4f\xff\x51" + acpi_hdr + b"\xff\xd9")) + b"jp2c" + b"\xff\x4f\xff\x51" + acpi_hdr + b"\xff\xd9"
+        jp2_with_acpi = jp2_sig + ftyp + jp2h_ok + jp2c_acpi
+        self.assertTrue(check_arch_docs._is_valid_jp2_structure(jp2_with_acpi, check_acpi=False))
+        self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_with_acpi, check_acpi=True))
+
+        # 4. PNG: duplicate IHDR chunk rejected
+        png_ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        dup_ihdr_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", png_ihdr)
+            + _png_chunk(b"IHDR", png_ihdr)
+            + _png_chunk(b"IDAT", zlib.compress(b"\x00\x10\x20\x30"))
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertFalse(check_arch_docs._is_valid_png_structure(dup_ihdr_png))
+
+        # 5. WebP: ANIM chunk requires chunk_size == 6; direct check_acpi works on JPEG and WebP
+        vp8_payload = b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"
+        bad_anim_body = b"WEBP" + b"ANIM" + struct.pack("<I", 8) + b"\x00" * 8 + b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload
+        self.assertFalse(
+            check_arch_docs._is_valid_webp_structure(b"RIFF" + struct.pack("<I", len(bad_anim_body)) + bad_anim_body)
+        )
+        good_anim_body = b"WEBP" + b"ANIM" + struct.pack("<I", 6) + b"\x00" * 6 + b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload
+        self.assertTrue(
+            check_arch_docs._is_valid_webp_structure(b"RIFF" + struct.pack("<I", len(good_anim_body)) + good_anim_body)
+        )
+
+        webp_acpi_body = b"WEBP" + b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload + b"EXIF" + struct.pack("<I", len(acpi_hdr)) + acpi_hdr
+        webp_acpi = b"RIFF" + struct.pack("<I", len(webp_acpi_body)) + webp_acpi_body
+        self.assertTrue(check_arch_docs._is_valid_webp_structure(webp_acpi, check_acpi=False))
+        self.assertFalse(check_arch_docs._is_valid_webp_structure(webp_acpi, check_acpi=True))
+
+        jpg_acpi = (
+            b"\xff\xd8"
+            + b"\xff\xfe" + struct.pack(">H", 2 + len(acpi_hdr)) + acpi_hdr
+            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\x11\x22"
+            + b"\xff\xd9"
+        )
+        self.assertTrue(check_arch_docs._is_valid_jpeg_structure(jpg_acpi, check_acpi=False))
+        self.assertFalse(check_arch_docs._is_valid_jpeg_structure(jpg_acpi, check_acpi=True))
+
+    def test_r10_pqc_offline_fallback_diagnostics_and_symlink_skip(self) -> None:
+        # 8a. Fallback cargo run includes --offline
+        with tempfile.TemporaryDirectory(prefix="ucc-pqc-offline-") as td:
+            fake_repo = Path(td)
+            manifest = fake_repo / "tools" / "Cargo.toml"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text("[workspace]\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("UCC_E6_VERIFY_BIN", None)
+                cmd = check_arch_docs._resolve_pqc_verifier_cmd(fake_repo, None)
+            self.assertIsNotNone(cmd)
+            self.assertIn("--offline", cmd)
+            self.assertIn("--locked", cmd)
+
+        # 8b. TimeoutExpired and OSError produce diagnostic messages instead of silent False
+        fake_ed_pk = "00" * 32
+        fake_ml_pk = "11" * 2592
+        fake_ed_sig = "22" * 64
+        fake_ml_sig = "33" * 4627
+        with mock.patch.object(check_arch_docs, "_resolve_pqc_verifier_cmd", return_value=["ucc-e6-verify"]):
+            with mock.patch.object(
+                check_arch_docs.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["ucc-e6-verify"], timeout=60),
+            ):
+                ok, err = check_arch_docs._verify_hybrid_pqc_signature_detailed(
+                    fake_ed_pk, fake_ml_pk, b"payload", fake_ed_sig, fake_ml_sig
+                )
+            self.assertFalse(ok)
+            self.assertIsNotNone(err)
+            self.assertIn("timed out", err)
+
+            with mock.patch.object(
+                check_arch_docs.subprocess,
+                "run",
+                side_effect=OSError("exec format error"),
+            ):
+                ok2, err2 = check_arch_docs._verify_hybrid_pqc_signature_detailed(
+                    fake_ed_pk, fake_ml_pk, b"payload", fake_ed_sig, fake_ml_sig
+                )
+            self.assertFalse(ok2)
+            self.assertIsNotNone(err2)
+            self.assertIn("exec format error", err2)
+
+        # 9. Symlinks skipped by check_firmware_leak_guard
+        with tempfile.TemporaryDirectory(prefix="ucc-symlink-") as td:
+            outside = Path(td) / "outside_secret.txt"
+            outside.write_bytes(b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "LEAK", 1) {}\n')
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            link = repo / "docs" / "link.txt"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(outside)
+            errors = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["docs/link.txt"])
+            self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

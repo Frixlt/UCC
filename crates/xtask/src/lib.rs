@@ -156,3 +156,73 @@ pub fn sha256_reader<R: io::Read>(mut reader: R) -> io::Result<(u64, String)> {
     let total = hasher.total_len;
     Ok((total, hasher.finalize_hex()))
 }
+
+/// Verifies that `<workspace_root>/Cargo.toml` declares a workspace `rust-version >= 1.89`,
+/// discovers every member listed in `[workspace] members = [...]`, and confirms each member's
+/// `Cargo.toml` inherits `rust-version.workspace = true`.
+///
+/// Returns `((major, minor), discovered_members)` on success.
+pub fn verify_workspace_msrv_and_members(
+    workspace_root: &std::path::Path,
+    label: &str,
+) -> Result<((u32, u32), Vec<String>), String> {
+    let root_cargo = std::fs::read_to_string(workspace_root.join("Cargo.toml"))
+        .map_err(|e| format!("{label} Cargo.toml must exist: {e}"))?;
+    let msrv_line = root_cargo
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("rust-version = \""))
+        .ok_or_else(|| {
+            format!("{label} Cargo.toml [workspace.package] must declare rust-version")
+        })?;
+    let ver_str = msrv_line
+        .strip_prefix("rust-version = \"")
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(|| format!("{label} rust-version must be a quoted string"))?;
+    let mut parts = ver_str.split('.');
+    let major: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let minor: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if (major, minor) < (1, 89) {
+        return Err(format!(
+            "{label} workspace rust-version ({ver_str}) must be at least 1.89 for dependencies"
+        ));
+    }
+
+    let members_start = root_cargo
+        .find("members = [")
+        .ok_or_else(|| format!("{label} Cargo.toml must define [workspace] members = [...]"))?;
+    let after = &root_cargo[members_start + "members = [".len()..];
+    let members_end = after
+        .find(']')
+        .ok_or_else(|| format!("{label} closing bracket for workspace members missing"))?;
+    let members: Vec<String> = after[..members_end]
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim().trim_end_matches(',').trim();
+            Some(trimmed.strip_prefix('"')?.strip_suffix('"')?.to_string())
+        })
+        .collect();
+    if members.is_empty() {
+        return Err(format!(
+            "{label} workspace members = [...] must list workspace crates"
+        ));
+    }
+
+    for unquoted in &members {
+        let manifest = workspace_root.join(unquoted).join("Cargo.toml");
+        let content = std::fs::read_to_string(&manifest)
+            .map_err(|e| format!("Failed to read {}: {e}", manifest.display()))?;
+        if !content
+            .lines()
+            .map(str::trim)
+            .any(|l| l == "rust-version.workspace = true")
+        {
+            return Err(format!(
+                "{} must inherit rust-version.workspace = true",
+                manifest.display()
+            ));
+        }
+    }
+
+    Ok(((major, minor), members))
+}

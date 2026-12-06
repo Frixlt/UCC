@@ -13,15 +13,14 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::arch_check::{
-    self, collect_all_rs_files, decode_toml_statements, parse_toml_string_field,
-    preprocess_rust_source,
+    self, collect_all_rs_files, decode_toml_statements, expand_workspace_member_pattern,
+    parse_toml_string_field, preprocess_rust_source,
 };
 
 const MAX_DAEMON_CORE_NON_TEST_LOC: usize = 800;
@@ -61,12 +60,22 @@ fn collect_tools_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Stri
     }
     paths.sort();
     for path in paths {
-        if path.is_dir() {
-            if path.file_name() == Some(OsStr::new("target")) {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("target" | ".git")
+            ) {
                 continue;
             }
             collect_tools_rs_files(&path, out)?;
-        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
     }
@@ -104,6 +113,19 @@ fn read_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
         .map(|s| (s, end))
 }
 
+fn read_rust_ident(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
+    let s = if start + 2 < bytes.len()
+        && bytes[start] == b'r'
+        && bytes[start + 1] == b'#'
+        && is_ident_start(bytes[start + 2])
+    {
+        start + 2
+    } else {
+        start
+    };
+    read_ident(bytes, s)
+}
+
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
@@ -120,10 +142,14 @@ fn extract_use_tree_aliases(tree: &str, aliases: &mut BTreeMap<String, Vec<Strin
 
     while i < len {
         if is_ident_start(bytes[i]) {
-            if let Some((ident, end)) = read_ident(bytes, i) {
-                if ident == "as" {
+            let is_raw = i + 2 < len
+                && bytes[i] == b'r'
+                && bytes[i + 1] == b'#'
+                && is_ident_start(bytes[i + 2]);
+            if let Some((ident, end)) = read_rust_ident(bytes, i) {
+                if !is_raw && ident == "as" {
                     let p_alias = skip_ws(bytes, end);
-                    if let Some((alias, after_alias)) = read_ident(bytes, p_alias) {
+                    if let Some((alias, after_alias)) = read_rust_ident(bytes, p_alias) {
                         if let Some(orig) = prev_ident {
                             if orig != "self" && alias != "_" {
                                 aliases
@@ -170,7 +196,7 @@ fn collect_type_and_use_aliases(cleaned: &str, aliases: &mut BTreeMap<String, Ve
             }
             if ident == "type" {
                 let p_name = skip_ws(bytes, end);
-                let Some((alias_name, after_name)) = read_ident(bytes, p_name) else {
+                let Some((alias_name, after_name)) = read_rust_ident(bytes, p_name) else {
                     continue;
                 };
                 // Scan forward to `=` at balanced `<>`/`()`/`[]` depth, aborting on `;` or `{`
@@ -290,7 +316,7 @@ fn type_contains_lock(
     let mut i = 0usize;
     while i < len {
         if is_ident_start(bytes[i]) {
-            if let Some((ident, end)) = read_ident(bytes, i) {
+            if let Some((ident, end)) = read_rust_ident(bytes, i) {
                 if ident == "Mutex" || ident == "RwLock" {
                     return true;
                 }
@@ -470,7 +496,7 @@ fn check_uccd_facade_struct_with_aliases(
                 continue;
             }
             let p_name = skip_ws(bytes, end);
-            let Some((name, after_name)) = read_ident(bytes, p_name) else {
+            let Some((name, after_name)) = read_rust_ident(bytes, p_name) else {
                 continue;
             };
             if name != "UccdFacade" {
@@ -838,7 +864,7 @@ fn scan_tools_hygiene_tokens(cleaned: &str) -> (bool, bool) {
     while i < len {
         if is_ident_start(bytes[i]) {
             let start = i;
-            if let Some((ident, end)) = read_ident(bytes, start) {
+            if let Some((ident, end)) = read_rust_ident(bytes, start) {
                 match ident {
                     "HashMap" | "HashSet" => {
                         has_hash_collection = true;
@@ -871,16 +897,20 @@ fn scan_tools_hygiene_tokens(cleaned: &str) -> (bool, bool) {
                                     k += 1;
                                 }
                                 let args_raw = &cleaned[p_open + 1..close];
-                                let args: Cow<'_, str> = if args_raw
-                                    .bytes()
-                                    .any(|b| b.is_ascii_whitespace())
-                                {
-                                    Cow::Owned(
-                                        args_raw.chars().filter(|c| !c.is_whitespace()).collect(),
-                                    )
-                                } else {
-                                    Cow::Borrowed(args_raw)
-                                };
+                                let args: Cow<'_, str> =
+                                    if args_raw.bytes().any(|b| b.is_ascii_whitespace())
+                                        || args_raw.contains("r#")
+                                    {
+                                        Cow::Owned(
+                                            args_raw
+                                                .chars()
+                                                .filter(|c| !c.is_whitespace())
+                                                .collect::<String>()
+                                                .replace("r#", ""),
+                                        )
+                                    } else {
+                                        Cow::Borrowed(args_raw)
+                                    };
                                 let targets = if ident == "warn" {
                                     WARN_TARGETS
                                 } else {
@@ -981,9 +1011,19 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
                 if val == "deny" {
                     has_deny = true;
                 }
-            } else if stmt.starts_with("disallowed_types") && stmt.contains("level") {
-                let compact: String = stmt.chars().filter(|c| !c.is_whitespace()).collect();
-                if compact.contains("level=\"deny\"") || compact.contains("level='deny'") {
+            } else if let Some(inline_body) = stmt
+                .strip_prefix("disallowed_types")
+                .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace() || c == '='))
+                .and_then(|r| r.trim_start().strip_prefix('='))
+                .map(str::trim)
+                .and_then(|v| v.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+            {
+                if split_toml_top_level_commas(inline_body)
+                    .into_iter()
+                    .any(|field| {
+                        parse_toml_string_field(field.trim(), "level").as_deref() == Some("deny")
+                    })
+                {
                     has_deny = true;
                 }
             }
@@ -1348,51 +1388,76 @@ fn resolve_workspace_member_dirs(
             ));
             continue;
         }
-        if rel_member == "*" || rel_member.ends_with("/*") {
-            let prefix = rel_member.trim_end_matches('*').trim_end_matches('/');
-            let base = if prefix.is_empty() {
-                tools_dir.to_path_buf()
-            } else {
-                tools_dir.join(prefix)
-            };
-            match fs::read_dir(&base) {
-                Ok(entries) => {
-                    for entry in entries {
-                        match entry {
-                            Ok(e) => {
-                                let p = e.path();
-                                if p.file_name().and_then(|n| n.to_str()) == Some("target") {
-                                    continue;
-                                }
-                                if p.is_dir() && p.join("Cargo.toml").is_file() {
-                                    crate_dirs.push(p);
-                                }
-                            }
-                            Err(err) => violations.push(format!(
-                                "tools/: dir entry error in {}: {err}",
-                                base.display()
-                            )),
-                        }
-                    }
-                }
-                Err(err) => violations.push(format!(
-                    "tools/Cargo.toml: failed expanding workspace member glob `{rel_member}`: {err}"
-                )),
-            }
-        } else {
-            let p = tools_dir.join(rel_member);
-            if p.is_dir() && p.join("Cargo.toml").is_file() {
-                crate_dirs.push(p);
+        let segments: Vec<&str> = rel_member.split('/').filter(|s| !s.is_empty()).collect();
+        let mut matched = Vec::new();
+        expand_workspace_member_pattern(tools_dir, &segments, &mut matched);
+        if matched.is_empty() {
+            if rel_member.contains('*') || rel_member.contains('?') {
+                violations.push(format!(
+                    "tools/Cargo.toml: workspace member glob `{rel_member}` matched no crates"
+                ));
             } else {
                 violations.push(format!(
                     "tools/Cargo.toml: workspace member `{rel_member}` missing directory or `Cargo.toml`"
                 ));
             }
+        } else {
+            crate_dirs.extend(matched);
         }
     }
     crate_dirs.sort();
     crate_dirs.dedup();
     crate_dirs
+}
+
+fn check_tools_rs_file(
+    repo_root: &Path,
+    file: &Path,
+    is_root_target: bool,
+    violations: &mut Vec<String>,
+) {
+    let rel = file
+        .strip_prefix(repo_root)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/");
+    match fs::read_to_string(file) {
+        Ok(content) => {
+            let first = content.lines().next().unwrap_or("");
+            if first != "// SPDX-License-Identifier: GPL-3.0-or-later" {
+                violations.push(format!(
+                    "{rel}: line 1 must be `// SPDX-License-Identifier: GPL-3.0-or-later`"
+                ));
+            }
+            let needs_hygiene_scan = ["HashMap", "HashSet", "clippy", "warnings"]
+                .iter()
+                .any(|kw| content.contains(kw));
+            if !is_root_target && !needs_hygiene_scan {
+                return;
+            }
+            let cleaned = preprocess_rust_source(&content, false, true);
+            if is_root_target && !has_forbid_unsafe_code(&cleaned) {
+                violations.push(format!(
+                    "{rel}: missing crate-level `#![forbid(unsafe_code)]`"
+                ));
+            }
+            if !needs_hygiene_scan {
+                return;
+            }
+            let (has_hash_collection, has_allow_override) = scan_tools_hygiene_tokens(&cleaned);
+            if has_hash_collection {
+                violations.push(format!(
+                    "{rel}: forbidden non-deterministic `HashMap`/`HashSet` usage in tools workspace"
+                ));
+            }
+            if has_allow_override {
+                violations.push(format!(
+                    "{rel}: forbidden `allow`/`expect(clippy::disallowed_types)` override in tools workspace"
+                ));
+            }
+        }
+        Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
+    }
 }
 
 fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
@@ -1475,67 +1540,12 @@ fn check_tools_workspace_hygiene(repo_root: &Path) -> Phase3GateReport {
     for file in all_tools_rs {
         checked += 1;
         let is_root_target = root_targets.remove(&file);
-        let rel = file
-            .strip_prefix(repo_root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        match fs::read_to_string(&file) {
-            Ok(content) => {
-                let first = content.lines().next().unwrap_or("");
-                if first != "// SPDX-License-Identifier: GPL-3.0-or-later" {
-                    violations.push(format!(
-                        "{rel}: line 1 must be `// SPDX-License-Identifier: GPL-3.0-or-later`"
-                    ));
-                }
-                let needs_hygiene_scan = ["HashMap", "HashSet", "clippy", "warnings"]
-                    .iter()
-                    .any(|kw| content.contains(kw));
-                if !is_root_target && !needs_hygiene_scan {
-                    continue;
-                }
-                let cleaned = preprocess_rust_source(&content, false, true);
-                if is_root_target && !has_forbid_unsafe_code(&cleaned) {
-                    violations.push(format!(
-                        "{rel}: missing crate-level `#![forbid(unsafe_code)]`"
-                    ));
-                }
-                if !needs_hygiene_scan {
-                    continue;
-                }
-                let (has_hash_collection, has_allow_override) = scan_tools_hygiene_tokens(&cleaned);
-                if has_hash_collection {
-                    violations.push(format!(
-                        "{rel}: forbidden non-deterministic `HashMap`/`HashSet` usage in tools workspace"
-                    ));
-                }
-                if has_allow_override {
-                    violations.push(format!(
-                        "{rel}: forbidden `allow`/`expect(clippy::disallowed_types)` override in tools workspace"
-                    ));
-                }
-            }
-            Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
-        }
+        check_tools_rs_file(repo_root, &file, is_root_target, &mut violations);
     }
 
     for target in root_targets {
-        let rel = target
-            .strip_prefix(repo_root)
-            .unwrap_or(&target)
-            .to_string_lossy()
-            .replace('\\', "/");
-        match fs::read_to_string(&target) {
-            Ok(content) => {
-                let cleaned = preprocess_rust_source(&content, false, true);
-                if !has_forbid_unsafe_code(&cleaned) {
-                    violations.push(format!(
-                        "{rel}: missing crate-level `#![forbid(unsafe_code)]`"
-                    ));
-                }
-            }
-            Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
-        }
+        checked += 1;
+        check_tools_rs_file(repo_root, &target, true, &mut violations);
     }
 
     Phase3GateReport {
@@ -2311,6 +2321,87 @@ path = "src/custom_bin.rs"
         assert_eq!(
             rels,
             vec!["custom_build.rs", "src/custom_bin.rs", "src/custom_lib.rs"]
+        );
+    }
+
+    #[test]
+    fn uccd_facade_checker_handles_raw_identifiers_in_aliases_and_struct() {
+        let raw_alias = r#"
+type r#HiddenLock<T> = std::sync::Mutex<T>;
+pub struct UccdFacade {
+    lock: r#HiddenLock<u8>,
+}
+"#;
+        let v_alias = check_uccd_facade_struct("facade.rs", raw_alias).unwrap();
+        assert_eq!(
+            v_alias.len(),
+            1,
+            "expected lock violation through r#HiddenLock alias, got: {v_alias:?}"
+        );
+        assert!(v_alias[0].contains("forbidden business lock"));
+
+        let raw_struct = "pub struct r#UccdFacade { lock: std::sync::Mutex<u8> }\n";
+        let v_struct = check_uccd_facade_struct("facade.rs", raw_struct).unwrap();
+        assert_eq!(
+            v_struct.len(),
+            1,
+            "expected lock violation on r#UccdFacade, got: {v_struct:?}"
+        );
+        assert!(v_struct[0].contains("forbidden business lock"));
+    }
+
+    #[test]
+    fn has_allow_disallowed_types_detects_raw_identifier_lint_args() {
+        assert!(has_allow_disallowed_types(&preprocess_rust_source(
+            "#[allow(clippy::r#disallowed_types)]\nfn f() {}",
+            false,
+            true
+        )));
+        assert!(has_allow_disallowed_types(&preprocess_rust_source(
+            "#[expect(r#warnings)]\nfn f() {}",
+            false,
+            true
+        )));
+    }
+
+    #[test]
+    fn check_tools_workspace_cargo_toml_rejects_prefix_and_note_decoys() {
+        let tmp = TempDir::new().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            r#"[workspace]
+members = ["a"]
+
+[workspace.lints.clippy]
+disallowed_types_other = { level = "deny" }
+"#,
+        )
+        .unwrap();
+        let mut v1 = Vec::new();
+        check_tools_workspace_cargo_toml(&tools_dir, &mut v1);
+        assert!(
+            !v1.is_empty(),
+            "disallowed_types_other must not satisfy disallowed_types = deny"
+        );
+
+        fs::write(
+            tools_dir.join("Cargo.toml"),
+            r#"[workspace]
+members = ["a"]
+
+[workspace.lints.clippy]
+disallowed_types = { level = "allow", note = "level='deny'" }
+"#,
+        )
+        .unwrap();
+        let mut v2 = Vec::new();
+        check_tools_workspace_cargo_toml(&tools_dir, &mut v2);
+        assert!(
+            !v2.is_empty(),
+            "note decoy must not satisfy disallowed_types level = deny"
         );
     }
 }

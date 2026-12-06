@@ -238,6 +238,26 @@ mod tests {
             session.create_branch("bad\nname"),
             Err(StandUiError::InvalidBranchName(_))
         ));
+        for bidi_name in [
+            "bad\u{061C}name",
+            "bad\u{200E}name",
+            "bad\u{200F}name",
+            "bad\u{202E}name",
+            "bad\u{2066}name",
+            "bad\u{2069}name",
+        ] {
+            assert!(
+                matches!(
+                    session.create_branch(bidi_name),
+                    Err(StandUiError::InvalidBranchName(_))
+                ),
+                "expected InvalidBranchName for BiDi name"
+            );
+        }
+        assert!(matches!(
+            session.create_branch("a".repeat(129)),
+            Err(StandUiError::InvalidBranchName(_))
+        ));
 
         // Duplicate branch and branch cap.
         assert_eq!(
@@ -701,5 +721,23 @@ mod tests {
         assert_eq!(session.current_step(), 2);
         assert_eq!(session.inspector_view().snapshot_sha256, sha_step_2);
         assert_eq!(session.seek_to_step(4).unwrap().snapshot_sha256, sha_step_4);
+    }
+
+    #[test]
+    fn empty_execute_profile_tx_while_rewound_preserves_future_frames() {
+        let mut session = StandSession::new(67, "empty-tx-noop");
+        session.run_steps(4).unwrap();
+        assert_eq!(session.active_frames().len(), 5);
+        let sha_step_4 = session.active_frames()[4].snapshot_sha256.clone();
+
+        session.seek_to_step(1).unwrap();
+        let report = session.execute_profile_tx(&[]).unwrap();
+        assert!(report.entries.is_empty());
+        assert_eq!(session.active_frames().len(), 5);
+        assert_eq!(session.current_step(), 1);
+        assert_eq!(session.seek_to_step(4).unwrap().snapshot_sha256, sha_step_4);
+
+        // Also verify a 128-char branch name is accepted (boundary check).
+        session.create_branch("b".repeat(128)).unwrap();
     }
 }

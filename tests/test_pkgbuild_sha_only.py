@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -22,14 +24,27 @@ from check_pkgbuild_sha_only import (  # noqa: E402
 SHA_A = "a" * 64
 SHA_B = "0123456789abcdef" * 4
 
+_GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
 
-def _make_unified(old_line: str, new_line: str, extra_lines: list[str] | None = None) -> str:
+
+def _make_unified(
+    old_line: str,
+    new_line: str,
+    extra_lines: list[str] | None = None,
+    hunk_header: str = "@@ -28 +28 @@",
+) -> str:
     lines = [
         "diff --git a/PKGBUILD b/PKGBUILD",
         "index 1111111..2222222 100644",
         "--- a/PKGBUILD",
         "+++ b/PKGBUILD",
-        "@@ -28 +28 @@",
+        hunk_header,
         old_line,
         new_line,
     ]
@@ -54,6 +69,120 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
                 "M\tPKGBUILD\n",
                 ":100644 100644 1111111 2222222 M\tPKGBUILD\n",
                 _make_unified("-_release_sha256='SKIP'", f"+_release_sha256='{SHA_B}'"),
+            )
+        )
+
+    def test_rejects_empty_diff(self) -> None:
+        self.assertFalse(is_pkgbuild_sha_only_diff("", "", ""))
+        self.assertFalse(
+            is_pkgbuild_sha_only_diff(
+                "M\tPKGBUILD\n",
+                ":100644 100644 1111111 2222222 M\tPKGBUILD\n",
+                "",
+            )
+        )
+
+    def test_rejects_non_modify_statuses(self) -> None:
+        unified = _make_unified(f"-_release_sha256='{SHA_A}'", f"+_release_sha256='{SHA_B}'")
+        for status in ("A", "D", "R100", "T"):
+            with self.subTest(where="name_status", status=status):
+                name_status = (
+                    f"{status}\tPKGBUILD\tPKGBUILD\n" if status == "R100" else f"{status}\tPKGBUILD\n"
+                )
+                self.assertFalse(
+                    is_pkgbuild_sha_only_diff(
+                        name_status,
+                        f":100644 100644 1111111 2222222 {status}\tPKGBUILD\n",
+                        unified,
+                    )
+                )
+            with self.subTest(where="raw_diff", status=status):
+                self.assertFalse(
+                    is_pkgbuild_sha_only_diff(
+                        "M\tPKGBUILD\n",
+                        f":100644 100644 1111111 2222222 {status}\tPKGBUILD\n",
+                        unified,
+                    )
+                )
+
+    def test_rejects_multiple_hunks_in_single_file(self) -> None:
+        unified = _make_unified(
+            f"-_release_sha256='{SHA_A}'",
+            f"+_release_sha256='{SHA_B}'",
+            extra_lines=[
+                "@@ -35 +35 @@",
+                f"-_release_sha256='{SHA_A}'",
+                f"+_release_sha256='{SHA_B}'",
+            ],
+        )
+        self.assertFalse(
+            is_pkgbuild_sha_only_diff(
+                "M\tPKGBUILD\n",
+                ":100644 100644 1111111 2222222 M\tPKGBUILD\n",
+                unified,
+            )
+        )
+
+    def test_rejects_non_in_place_hunks(self) -> None:
+        for hunk in ("@@ -28,0 +29 @@", "@@ -28,2 +28,2 @@", "@@ -28 +29 @@"):
+            with self.subTest(hunk=hunk):
+                self.assertFalse(
+                    is_pkgbuild_sha_only_diff(
+                        "M\tPKGBUILD\n",
+                        ":100644 100644 1111111 2222222 M\tPKGBUILD\n",
+                        _make_unified(
+                            f"-_release_sha256='{SHA_A}'",
+                            f"+_release_sha256='{SHA_B}'",
+                            hunk_header=hunk,
+                        ),
+                    )
+                )
+
+    def test_rejects_section_without_diff_git_or_foreign_path(self) -> None:
+        raw = ":100644 100644 1111111 2222222 M\tPKGBUILD\n"
+        no_diff_git = (
+            "--- a/PKGBUILD\n"
+            "+++ b/PKGBUILD\n"
+            "@@ -28 +28 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+        )
+        hunk_only = (
+            "@@ -28 +28 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+        )
+        foreign_path = (
+            "diff --git a/README.md b/README.md\n"
+            "--- a/README.md\n"
+            "+++ b/README.md\n"
+            "@@ -28 +28 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+        )
+        mismatched_plus_path = (
+            "diff --git a/PKGBUILD b/PKGBUILD\n"
+            "--- a/PKGBUILD\n"
+            "+++ b/README.md\n"
+            "@@ -28 +28 @@\n"
+            f"-_release_sha256='{SHA_A}'\n"
+            f"+_release_sha256='{SHA_B}'\n"
+        )
+        for name, unified in (
+            ("no_diff_git", no_diff_git),
+            ("hunk_only", hunk_only),
+            ("foreign_path", foreign_path),
+            ("mismatched_plus_path", mismatched_plus_path),
+        ):
+            with self.subTest(case=name):
+                self.assertFalse(is_pkgbuild_sha_only_diff("M\tPKGBUILD\n", raw, unified))
+
+    def test_rejects_symlink_mode_in_raw_diff(self) -> None:
+        self.assertFalse(
+            is_pkgbuild_sha_only_diff(
+                "M\tPKGBUILD\n",
+                ":120000 120000 1111111 2222222 M\tPKGBUILD\n",
+                _make_unified(f"-_release_sha256='{SHA_A}'", f"+_release_sha256='{SHA_B}'"),
             )
         )
 
@@ -186,14 +315,39 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
 
 
 class TestGitMergeCommitIntegration(unittest.TestCase):
+    def setUp(self) -> None:
+        clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+        clean_env["GIT_CONFIG_GLOBAL"] = os.devnull
+        clean_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        patcher = mock.patch.dict(os.environ, clean_env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _git(self, repo: pathlib.Path, *args: str) -> str:
         proc = subprocess.run(
             ["git", "-C", str(repo), *args],
             check=True,
             capture_output=True,
             text=True,
+            env=os.environ,
         )
         return proc.stdout.strip()
+
+    def test_root_commit_without_head_parent_returns_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.com")
+
+            (repo / "PKGBUILD").write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_A}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "commit", "-m", "root commit")
+
+            self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
 
     def test_temp_repo_merge_commit_sha_only_vs_other_edit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -238,6 +392,21 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(out_file.read_text(encoding="utf-8"), "pkgbuild_sha_only=true\n")
 
+            # Non-PR event on the valid sha-only commit must still report false.
+            out_file_push = repo / "github_output_push.txt"
+            rc_push = main(
+                [
+                    "--event-name",
+                    "push",
+                    "--repo-root",
+                    str(repo),
+                    "--github-output",
+                    str(out_file_push),
+                ]
+            )
+            self.assertEqual(rc_push, 0)
+            self.assertEqual(out_file_push.read_text(encoding="utf-8"), "pkgbuild_sha_only=false\n")
+
             # Branch 2: also modifies another field in PKGBUILD -> False
             self._git(repo, "checkout", "-b", "pr-pkgver")
             pkgbuild.write_text(
@@ -255,7 +424,7 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
             rc2 = main(
                 [
                     "--event-name",
-                    "push",
+                    "pull_request",
                     "--repo-root",
                     str(repo),
                     "--github-output",
