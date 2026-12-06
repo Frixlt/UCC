@@ -191,8 +191,15 @@ impl LiveUccdBackend {
         };
         if changed {
             if let Err(err) = mgr.save(&candidate) {
-                tracing::warn!("update_settings: ConfigManager::save failed: {err}");
-                return None;
+                if err.is_durability_uncertain() {
+                    tracing::warn!(
+                        "update_settings: ConfigManager::save durability uncertain after rename: {err}"
+                    );
+                    self.facade.mark_journal_durability_unknown();
+                } else {
+                    tracing::warn!("update_settings: ConfigManager::save failed: {err}");
+                    return None;
+                }
             }
             self.has_persisted_config.store(true, Ordering::Release);
             *self.write_rw(&self.settings) = candidate;

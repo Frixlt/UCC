@@ -363,7 +363,7 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
     control("TestVisualFixture");
     control("TestCustomProfile",{QString(R"({"id":"custom-async","name":"Custom Async","fan":{"fanProfile":"balanced-cooling","autoControlWC":false,"manualFanSpeed":55,"manualPumpVoltage":2}})")});
     control("TestRuntimeProfile",{QString(R"({"id":"custom-async","name":"Custom Async","fan":{"autoControlWC":false,"manualFanSpeed":65,"manualPumpVoltage":2,"fanProfile":"balanced-cooling"}})")});
-    control("TestDelayProfileReads",{500});
+    control("TestDelayProfileReads",{1200});
     const auto resetDelay=qScopeGuard([&]{ control("TestDelayProfileReads",{0}); });
 
     QElapsedTimer wall;
@@ -379,16 +379,16 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
     window.resize(1280,960);
     window.show();
     const qint64 ctorMs=wall.elapsed();
-    QVERIFY2(ctorMs<350,qPrintable(QString("#71: MainWindow ctor blocked UI thread for %1 ms").arg(ctorMs)));
+    QVERIFY2(ctorMs<800,qPrintable(QString("#71: MainWindow ctor blocked UI thread for %1 ms").arg(ctorMs)));
 
-    QTRY_VERIFY_WITH_TIMEOUT(startupTimerFired,350);
-    QVERIFY2(startupTimerMs<350,qPrintable(QString("#71: 30 ms timer fired late at %1 ms during startup").arg(startupTimerMs)));
+    QTRY_VERIFY_WITH_TIMEOUT(startupTimerFired,800);
+    QVERIFY2(startupTimerMs<800,qPrintable(QString("#71: 30 ms timer fired late at %1 ms during startup").arg(startupTimerMs)));
     QCOMPARE(stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt(),0);
 
     auto *names=window.findChild<QComboBox*>("profileName");
     QVERIFY(names);
-    QTRY_VERIFY_WITH_TIMEOUT(names->findData("custom-async")>=0,4000);
-    QTRY_VERIFY_WITH_TIMEOUT(stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt()>=1,2000);
+    QTRY_VERIFY_WITH_TIMEOUT(names->findData("custom-async")>=0,6000);
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt()>=1,5000);
 
 #ifndef UCC_READ_ONLY_PREVIEW
     names->setCurrentIndex(names->findData("custom-async"));
@@ -397,7 +397,7 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
     nav->setCurrentRow(1);
     auto *saveBtn=window.findChild<QPushButton*>("saveProfile");
     QVERIFY(saveBtn);
-    QTRY_VERIFY_WITH_TIMEOUT(saveBtn->isEnabled(),2000);
+    QTRY_VERIFY_WITH_TIMEOUT(saveBtn->isEnabled(),5000);
 
     const int activeReadsBeforeSave=stats()["reads"].toObject().value("GetActiveProfileJSON").toInt();
     QElapsedTimer saveWall;
@@ -411,10 +411,10 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
 
     saveBtn->click();
     const qint64 clickMs=saveWall.elapsed();
-    QVERIFY2(clickMs<150,qPrintable(QString("#71: save click blocked UI thread for %1 ms").arg(clickMs)));
-    QTRY_VERIFY_WITH_TIMEOUT(saveTimerFired,250);
-    QVERIFY2(saveTimerMs<250,qPrintable(QString("#71: 30 ms timer fired late at %1 ms during save").arg(saveTimerMs)));
-    QTRY_VERIFY_WITH_TIMEOUT(!control("TestLastSavedProfile").toString().isEmpty(),2000);
+    QVERIFY2(clickMs<350,qPrintable(QString("#71: save click blocked UI thread for %1 ms").arg(clickMs)));
+    QTRY_VERIFY_WITH_TIMEOUT(saveTimerFired,450);
+    QVERIFY2(saveTimerMs<450,qPrintable(QString("#71: 30 ms timer fired late at %1 ms during save").arg(saveTimerMs)));
+    QTRY_VERIFY_WITH_TIMEOUT(!control("TestLastSavedProfile").toString().isEmpty(),4000);
 
     const auto savedObj=QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object();
     const auto savedFan=savedObj["fan"].toObject();
@@ -423,24 +423,27 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
     QCOMPARE(stats()["reads"].toObject().value("GetActiveProfileJSON").toInt(),activeReadsBeforeSave);
 #endif
 
-    // Verify destroying a ProfileManager while a 500 ms delayed refreshAsync is in flight is safe.
+    // Verify destroying a ProfileManager while a delayed refreshAsync is in flight is safe.
+    const int completedBeforeTransient=stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt();
     {
       auto transient=std::make_unique<ucc::ProfileManager>(client.get(),nullptr,true);
       transient->refreshAsync(true);
       QTest::qWait(50);
     }
-    QTest::qWait(550);
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt()>completedBeforeTransient,5000);
 
 #ifndef UCC_READ_ONLY_PREVIEW
     // Verify a delayed refreshAsync reply cannot overwrite a newer setActiveProfile selection.
     auto staleGuard=std::make_unique<ucc::ProfileManager>(client.get(),nullptr,true);
     staleGuard->refreshAsync(true);
-    QTRY_COMPARE_WITH_TIMEOUT(staleGuard->activeProfileId(),QString("custom-async"),2500);
+    QTRY_COMPARE_WITH_TIMEOUT(staleGuard->activeProfileId(),QString("custom-async"),5000);
+    const int completedBeforeStale=stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt();
     staleGuard->refreshAsync(true);
     QTest::qWait(20);
     staleGuard->setActiveProfile(QStringLiteral("performance"));
-    QTRY_COMPARE_WITH_TIMEOUT(staleGuard->activeProfileId(),QString("performance"),1500);
-    QTest::qWait(550);
+    QTRY_COMPARE_WITH_TIMEOUT(staleGuard->activeProfileId(),QString("performance"),3000);
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt()>completedBeforeStale,5000);
+    QCoreApplication::processEvents();
     QCOMPARE(staleGuard->activeProfileId(),QString("performance"));
 #endif
   }

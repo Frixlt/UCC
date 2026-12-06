@@ -1429,7 +1429,21 @@ void MainWindow::connectSignals()
     const bool willReloadProfile = !m_currentLoadedProfile.isEmpty() && !m_profileChanged && !m_saveInProgress;
     reloadFanProfiles( !willReloadProfile );
     if ( willReloadProfile )
+    {
       loadProfileDetails( m_currentLoadedProfile );
+      if ( m_currentLoadedProfile == m_profileManager->activeProfileId() )
+      {
+        const QString liveKbId = m_profileManager->activeKeyboardProfileId();
+        const QString liveFpId = m_profileManager->activeFanProfileId();
+        const QString currentKbId = m_keyboardProfileCombo ? m_keyboardProfileCombo->currentData().toString() : QString();
+        const QString profileKbId = m_profileKeyboardProfileCombo ? m_profileKeyboardProfileCombo->currentData().toString() : QString();
+        if ( !liveKbId.isEmpty() && ( liveKbId != currentKbId || liveKbId != profileKbId ) )
+          updateKeyboardEditorFromProfile( liveKbId );
+        const QString profileFpId = m_profileFanProfileCombo ? m_profileFanProfileCombo->currentData().toString() : QString();
+        if ( !liveFpId.isEmpty() && ( liveFpId != m_currentFanProfile || liveFpId != profileFpId ) )
+          updateFanEditorFromProfile( liveFpId );
+      }
+    }
     if ( m_currentFanProfile.isEmpty()
          && m_fanControlTab
          && m_fanControlTab->fanProfileCombo()

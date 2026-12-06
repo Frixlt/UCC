@@ -1646,17 +1646,15 @@ mod win32 {
         }
 
         /// Creates a transport for [`WINDOWS_NAMED_PIPE_PATH`] with [`WINDOWS_PIPE_SDDL`].
-        pub fn default_secure() -> Self {
-            let shutdown_event = Arc::new(
-                create_manual_reset_event().expect("Win32 CreateEventW failed for pipe shutdown"),
-            );
-            Self {
+        pub fn default_secure() -> Result<Self, NamedPipeError> {
+            let shutdown_event = Arc::new(create_manual_reset_event()?);
+            Ok(Self {
                 pipe_path: WINDOWS_NAMED_PIPE_PATH.to_string(),
                 acl_policy: PipeAclPolicy::default_policy(),
                 first_instance: AtomicBool::new(true),
                 next_handle: Mutex::new(None),
                 shutdown_event,
-            }
+            })
         }
 
         fn create_pipe_instance(&self, first: bool) -> Result<Win32Handle, NamedPipeError> {

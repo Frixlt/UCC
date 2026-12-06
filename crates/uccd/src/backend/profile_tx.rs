@@ -1439,7 +1439,7 @@ impl LiveUccdBackend {
             }
             if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
                 *rollback_failed = true;
-                self.set_mode_reapply_pending(true);
+                self.mark_rollback_dirty_if_live_abort();
                 return ApplyOutcome::Failed;
             }
             if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
@@ -2330,11 +2330,12 @@ impl LiveUccdBackend {
 
         let mut applied_profile_now = false;
         if let Some(ref lease_profile_id) = surviving_lease_target {
-            if state_changed
-                || effective_profile_changed
-                || force_apply
-                || self.read_rw(&self.temp_profile_name).is_none()
-            {
+            let resolved_lease_id = self.resolve_temp_profile_alias(lease_profile_id);
+            let temp_matches_lease = matches!(
+                self.read_rw(&self.temp_profile_name).as_ref(),
+                Some((id, from_lease)) if *from_lease && id == &resolved_lease_id
+            );
+            if state_changed || effective_profile_changed || force_apply || !temp_matches_lease {
                 let base_id = self.base_profile_id_for_decision(&policy_state_dec);
                 applied_profile_now =
                     self.apply_reconciled_lease_profile(lease_profile_id, &base_id, force_apply);
@@ -2832,6 +2833,7 @@ impl LiveUccdBackend {
                     TempProfileOp::Clear,
                 ) {
                     ApplyOutcome::Committed => {
+                        let revoked_leases = self.facade.revoke_temp_profile_leases_for(profile_id);
                         if !prev_active.odm_power_limits.is_empty()
                             && fallback_profile.odm_power_limits.is_empty()
                             && self.platform.is_available()
@@ -2917,6 +2919,9 @@ impl LiveUccdBackend {
                                 }
                             }
                         }
+                        if revoked_leases > 0 {
+                            self.reconcile_expired_temp_profile_leases();
+                        }
                         return true;
                     }
                     ApplyOutcome::StaleRevision | ApplyOutcome::SupersededReconciled => continue,
@@ -2953,6 +2958,11 @@ impl LiveUccdBackend {
                     != self.facade.state_store().load().desired.base_profile_id
                 {
                     *self.lock_mutex(&self.last_applied_profile_state) = None;
+                }
+                let revoked_leases = self.facade.revoke_temp_profile_leases_for(profile_id);
+                drop(_guard);
+                if revoked_leases > 0 {
+                    self.reconcile_expired_temp_profile_leases();
                 }
             }
             return deleted;

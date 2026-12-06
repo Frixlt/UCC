@@ -2397,6 +2397,24 @@ impl UccdBackend for LiveUccdBackend {
         {
             self.reconcile_expired_temp_profile_leases();
         }
+        // Reconcile hardware immediately when AcquireLease(TempProfile) or a no-hw SetTempProfile
+        // succeeds over a stale legacy temporary profile (or without matching lease state).
+        if is_temp_lease_cmd
+            && !applied_temp_hw
+            && matches!(dto.outcome, ActionOutcome::Applied { .. })
+        {
+            if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+                let resolved_lease_id = self.resolve_temp_profile_alias(&lease_target);
+                let temp_matches_lease = matches!(
+                    self.read_rw(&self.temp_profile_name).as_ref(),
+                    Some((id, from_lease)) if *from_lease && id == &resolved_lease_id
+                );
+                if !temp_matches_lease {
+                    let base_id = self.base_profile_id_for_current_power_state();
+                    let _ = self.apply_reconciled_lease_profile(&lease_target, &base_id, false);
+                }
+            }
+        }
 
         // #55: After ClearTempProfile or ReleaseLease, recompute the effective temporary-profile
         // lease and restore the next eligible lease or base profile into StateStore + hardware.

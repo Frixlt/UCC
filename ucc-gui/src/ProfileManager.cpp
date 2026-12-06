@@ -764,7 +764,7 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
   if ( m_defaultProfilesData.isEmpty() )
   {
     if ( m_inFlightFullRefreshes == 0 )
-      refreshAsync( false );
+      refreshAsync( true );
   }
   else
     updateActiveProfileIndex();

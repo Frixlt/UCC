@@ -622,6 +622,35 @@ impl UccdFacade {
         }
     }
 
+    /// Revokes all active `TempProfile` leases (including `SessionBound` and `TtlBounded`) whose
+    /// `payload["profile_id"]` matches `profile_id` when that custom profile is deleted.
+    #[must_use]
+    pub fn revoke_temp_profile_leases_for(&self, profile_id: &str) -> usize {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let core_auth = AuthContext {
+            principal: CallerPrincipal::unix_uid(0, None),
+            granted: PrivilegeLevel::ManageHardware,
+            trust_zone: TrustZone::Zone1Core,
+        };
+        let (_, active) = self.lease_manager.active_leases(now_ns);
+        let mut revoked = 0usize;
+        for h in active {
+            if h.resource == LeaseResource::TempProfile
+                && h.payload
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(profile_id)
+                && self
+                    .lease_manager
+                    .release_authorized(h.lease_id, &core_auth, now_ns)
+                    .is_ok()
+            {
+                revoked += 1;
+            }
+        }
+        revoked
+    }
+
     /// Returns the effective `profile_id` of any currently active (non-expired) `TempProfile`
     /// lease, or `None` if no temporary-profile lease is active (`#55`).
     #[must_use]
@@ -669,7 +698,7 @@ impl UccdFacade {
             });
         let snap = self.state_store.load();
         let cur = &snap.desired.active_profile_id;
-        if cur.is_empty() && active_lease_target.is_none() {
+        if cur.is_empty() && active_lease_target.is_none() && !lease_expired_cleanup {
             return None;
         }
         let converged_without_reapply =
@@ -785,6 +814,7 @@ impl UccdFacade {
                 return Ok(None);
             }
             st.desired.active_profile_id = target_id.to_string();
+            st.applied.committed_profile_id = Some(target_id.to_string());
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);

@@ -446,7 +446,7 @@ impl LiveUccdBackend {
             || self.is_ec_poisoned()
     }
 
-    fn mark_rollback_dirty_if_live_abort(&self) {
+    pub(super) fn mark_rollback_dirty_if_live_abort(&self) {
         if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
             *self.lock_mutex(&self.last_applied_profile_state) = None;
             *self.lock_mutex(&self.cpu_policy_applied_rev) = None;

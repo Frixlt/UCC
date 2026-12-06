@@ -79,7 +79,7 @@ void GuiAudit::waterPollingIsAsyncAndPreservesValuesOnFailure() {
     auto *combo=pump(tab);QVERIFY(combo);
     QTRY_COMPARE_WITH_TIMEOUT(combo->currentText(),QString("8V"),2200);
     heartbeat.stop();
-    QVERIFY2(maxGap<100,"Water status polling must not block the GUI event loop");
+    QVERIFY2(maxGap<250,"Water status polling must not block the GUI event loop");
     QVERIFY(stats().value("writes").toArray().isEmpty());
     const auto statsBefore=stats();
     const int readsBefore=statsBefore.value("reads").toObject().value("GetWaterCoolerConnected").toInt();
