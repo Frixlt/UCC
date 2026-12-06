@@ -420,8 +420,7 @@ impl LightbarNotifyConfig {
     }
 
     fn enabled_for_mode_with_dnd(&self, mode: &str, inhibited: bool) -> bool {
-        let front_ok = !inhibited
-            && self.managed
+        let front_active = self.managed
             && !self.silent_mode
             && match mode {
                 "ac" => self.ac_enabled,
@@ -429,8 +428,7 @@ impl LightbarNotifyConfig {
                 "type_c" => self.type_c_enabled,
                 _ => false,
             };
-        let logo_ok = (!inhibited || !self.lid_logo_respect_dnd)
-            && self.lid_logo_notify_enabled
+        let logo_active = self.lid_logo_notify_enabled
             && !self.lid_logo_silent_mode
             && match mode {
                 "ac" => self.lid_logo_ac_enabled,
@@ -438,7 +436,14 @@ impl LightbarNotifyConfig {
                 "type_c" => self.lid_logo_type_c_enabled,
                 _ => false,
             };
-        front_ok || logo_ok
+        if inhibited {
+            // `TriggerLightbarAnimation(false)` does not carry a DND flag to `uccd`, so only
+            // bypass DND for `lid_logo` (`respect_dnd == false`) when the front lightbar is
+            // inactive for this power mode and cannot flash during Do Not Disturb.
+            !front_active && logo_active && !self.lid_logo_respect_dnd
+        } else {
+            front_active || logo_active
+        }
     }
 }
 

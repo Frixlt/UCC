@@ -55,6 +55,7 @@ private:
   QPushButton *m_colorButton = nullptr;
   QPushButton *m_save = nullptr;
   QLabel *m_status = nullptr;
+  QJsonObject m_logoSettings;
   QColor m_rgb = Qt::white;
   quint64 m_generation = 0;
   bool m_saving = false;

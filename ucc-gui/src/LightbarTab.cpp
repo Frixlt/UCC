@@ -378,13 +378,14 @@ void LogoTab::reload() {
       }
       const QJsonObject root=doc.object();
       if(root[QStringLiteral("lid_logo")].isObject()) {
-        const auto logo=root[QStringLiteral("lid_logo")].toObject();
-        m_enabled->setChecked(logo[QStringLiteral("enabled")].toBool(false));
-        m_brightness->setValue(qBound(0,logo[QStringLiteral("brightness")].toInt(255),255));
-        const auto rgb=logo[QStringLiteral("color")].toArray();
+        m_logoSettings=root[QStringLiteral("lid_logo")].toObject();
+        m_enabled->setChecked(m_logoSettings[QStringLiteral("enabled")].toBool(false));
+        m_brightness->setValue(qBound(0,m_logoSettings[QStringLiteral("brightness")].toInt(255),255));
+        const auto rgb=m_logoSettings[QStringLiteral("color")].toArray();
         if(rgb.size()==3) m_rgb=QColor(qBound(0,rgb[0].toInt(255),255),qBound(0,rgb[1].toInt(255),255),qBound(0,rgb[2].toInt(255),255));
         else m_rgb=Qt::white;
       } else {
+        m_logoSettings=QJsonObject();
         m_enabled->setChecked(false);
         m_brightness->setValue(255);
         m_rgb=Qt::white;
@@ -402,7 +403,7 @@ void LogoTab::reload() {
 
 void LogoTab::save() {
   if(readOnlyPreview || m_saving || !m_hasLidLogo || !m_client || !m_client->isConnected()) return;
-  QJsonObject logo;
+  QJsonObject logo=m_logoSettings;
   logo[QStringLiteral("enabled")]=m_enabled->isChecked();
   logo[QStringLiteral("brightness")]=m_brightness->value();
   logo[QStringLiteral("color")]=QJsonArray{m_rgb.red(),m_rgb.green(),m_rgb.blue()};
@@ -413,13 +414,14 @@ void LogoTab::save() {
   setControlsEnabled(false);
   setStatusText(QStringLiteral("Saving lid logo settings..."));
   const auto payload=QJsonDocument(logoOnly).toJson(QJsonDocument::Compact).toStdString();
-  m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen](bool ok,const QString &errMsg) {
+  m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen,logo](bool ok,const QString &errMsg) {
     if(gen!=m_generation) return;
-    readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg](std::optional<QVariant> val) {
+    readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg,logo](std::optional<QVariant> val) {
       if(gen!=m_generation) return;
       m_saving=false;
       const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
       if(ok) {
+        m_logoSettings=logo;
         applyStatusObject(status);
         if(!status.isEmpty() && !status[QStringLiteral("ok")].toBool(true) && status[QStringLiteral("hasLidLogo")].toBool(true)) {
           const QString err=status[QStringLiteral("error")].toString();

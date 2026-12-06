@@ -450,7 +450,10 @@ impl LiveUccdBackend {
         };
         if ok && !blanked_under_lid {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if !self.write_aborted_by_shutdown() && !self.cooler_suspending.load(Ordering::SeqCst) {
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+            {
                 lb.keyboard_changed();
             }
         }
@@ -603,7 +606,10 @@ impl LiveUccdBackend {
         }
         if !blanked_under_lid {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if !self.write_aborted_by_shutdown() && !self.cooler_suspending.load(Ordering::SeqCst) {
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+            {
                 lb.keyboard_changed();
             }
         }
@@ -714,7 +720,7 @@ impl LiveUccdBackend {
                 ac_online,
                 false,
             );
-            {
+            if !self.is_ec_poisoned() {
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                 if let Err(err) = lb.set_lid_closed(false) {
                     tracing::warn!("Failed to restore lid-logo lighting on lid open: {err}");
@@ -725,7 +731,7 @@ impl LiveUccdBackend {
             return true;
         }
 
-        {
+        if !self.is_ec_poisoned() {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if let Err(err) = lb.set_lid_closed(true) {
                 tracing::warn!("Failed to blank lid-logo lighting on lid close: {err}");
@@ -978,6 +984,7 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
         {
             return false;
@@ -998,6 +1005,7 @@ impl LiveUccdBackend {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
                 || !self.facade.allows_mutation()
             {
                 return false;
@@ -1093,6 +1101,7 @@ impl LiveUccdBackend {
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                 if !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
                     && self.facade.allows_mutation()
                 {
                     lb.keyboard_changed();
@@ -1203,6 +1212,7 @@ impl LiveUccdBackend {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
                 && self.facade.allows_mutation()
             {
                 lb.keyboard_changed();
@@ -1364,6 +1374,7 @@ impl LiveUccdBackend {
             if !persisted {
                 if !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
                     && self.facade.allows_mutation()
                 {
                     let persisted_json = self.read_rw(&self.settings).lightbar.clone();
@@ -1399,6 +1410,7 @@ impl LiveUccdBackend {
     pub fn tick_lightbar_animation(&self, started_at: &mut Option<std::time::Instant>) {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
             || ucc_config::is_read_only_preview()
         {
