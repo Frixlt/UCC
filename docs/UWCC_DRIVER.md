@@ -108,7 +108,7 @@
 - Включённая опция `CONFIG_RUST=y` (проверка: `zgrep '^CONFIG_RUST=y' /proc/config.gz` или `grep '^CONFIG_RUST=y' /lib/modules/$(uname -r)/build/.config`); в `kernel/uwcc-rs/dkms.conf` задано `BUILD_EXCLUSIVE_CONFIG="CONFIG_RUST"`.
 - Присутствие ACPI-устройства `/sys/bus/acpi/devices/INOU0000:00`.
 - Инструментарий сборки ядра: `dkms`, `make`, компилятор C (поддерживается `LLVM=1`) и `rustc`/`bindgen`, соответствующие сборке ядра.
-- Параметры `kernel/uwcc-rs/dkms.conf`: `PACKAGE_NAME="uwcc-rs"`, `PACKAGE_VERSION="1.0.0"`, `AUTOINSTALL="yes"`, `BUILT_MODULE_NAME[0]="uwcc_rs"`, `DEST_MODULE_LOCATION[0]="/updates/dkms"`.
+- Параметры `kernel/uwcc-rs/dkms.conf`: `PACKAGE_NAME="uwcc-rs"`, `PACKAGE_VERSION="1.1.3"`, `AUTOINSTALL="yes"`, `BUILT_MODULE_NAME[0]="uwcc_rs"`, `DEST_MODULE_LOCATION[0]="/updates/dkms"`.
 
 ### 4.2. Локальная сборка модуля
 
@@ -120,7 +120,7 @@ sudo make KDIR=/lib/modules/$(uname -r)/build install
 
 ### 4.3. Установка через Arch Linux `PKGBUILD` (`uwcc-dkms`)
 
-Пакет `uwcc-dkms` (`pkgver=1.0.0`, `_dkms_ver=1.0.0`, `pkgrel=1`, `provides=('uwcc-driver')`, `depends=('dkms')`) конфликтует с `tuxedo-drivers`, `tuxedo-drivers-dkms`, `tuxedo-drivers-mechrevo-dkms` и `tuxedo-drivers-mechrevo-cachyos`, устанавливает исходники DKMS в `/usr/src/uwcc-rs-1.0.0/`, UAPI-заголовок в `/usr/include/uwcc/uwcc.h`, правила udev в `/usr/lib/udev/rules.d/99-uwcc.rules`, blacklist модулей `tuxedo-drivers` в `/usr/lib/modprobe.d/uwcc-blacklist-tuxedo.conf` и автозагрузку в `/usr/lib/modules-load.d/uwcc_rs.conf`. Скрипт `uwcc-dkms.install` автоматически выполняет `udevadm control --reload-rules` и `udevadm trigger` для `misc/uwcc` и `hidraw` на этапах `post_install`, `post_upgrade` и `post_remove` (при активном systemd):
+Пакет `uwcc-dkms` (`pkgver=1.1.3`, `_dkms_ver=1.1.3`, `pkgrel=1`, `provides=('uwcc-driver')`, `depends=('dkms' 'rust' 'rust-bindgen')`) конфликтует с `tuxedo-drivers`, `tuxedo-drivers-dkms`, `tuxedo-drivers-mechrevo-dkms` и `tuxedo-drivers-mechrevo-cachyos`, устанавливает исходники DKMS в `/usr/src/uwcc-rs-1.1.3/`, UAPI-заголовок в `/usr/include/uwcc/uwcc.h`, правила udev в `/usr/lib/udev/rules.d/99-uwcc.rules`, blacklist модулей `tuxedo-drivers` в `/usr/lib/modprobe.d/uwcc-blacklist-tuxedo.conf` и автозагрузку в `/usr/lib/modules-load.d/uwcc_rs.conf`. Скрипт `uwcc-dkms.install` автоматически выполняет `udevadm control --reload-rules` и `udevadm trigger` для `misc/uwcc` и `hidraw` на этапах `post_install`, `post_upgrade` и `post_remove` (при активном systemd):
 
 ```bash
 cd kernel/uwcc-rs/packaging/arch
@@ -178,7 +178,7 @@ sudo systemctl start uccd.service
 
 | # | Проверка | Критерий приёмки |
 |---|---|---|
-| 1 | Сборка DKMS и загрузка модуля | `dkms status` показывает `uwcc-rs/1.0.0, installed`; `dmesg` содержит строку инициализации `project_id=0x1a` без `BUG`/`WARNING` |
+| 1 | Сборка DKMS и загрузка модуля | `dkms status` показывает `uwcc-rs/1.1.3, installed`; `dmesg` содержит строку инициализации `project_id=0x1a` без `BUG`/`WARNING` |
 | 2 | Устройство `/dev/uwcc` и `UWCC_IOC_GET_INFO` | Права `0660 root:root`; `api_version == 1`, `project_id == 0x1A`, выставлены флаги `HAS_EC` и `HAS_HWMON` |
 | 3 | Валидация границ и прав | Непривилегированный `EC_WRITE`/`PWUP`/`GPU_POWER`/`MUX_SET` возвращает `EPERM`; запись в `0x043E`/`0x044F`/`0x0464` возвращает `EACCES`; `SMRW` с `len=0`/`len=65` и `PWUP(1, 0)` возвращают `EINVAL` |
 | 4 | Нативный `hwmon` (`sensors` / `btop`) | Присутствуют `fan1_input`, `fan2_input` (реальные RPM), `pwm1`, `pwm2`, `temp1_input`, `temp2_input` |
