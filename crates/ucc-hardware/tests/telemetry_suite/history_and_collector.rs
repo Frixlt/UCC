@@ -1,19 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#![allow(unused_imports)]
-
-use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ucc_hardware::{
-    decode_history_binary, dgpu_to_legacy_json, find_intel_gpu_rapl_path, igpu_to_legacy_json,
-    nvidia_telemetry_due, read_amd_gpu_hwmon, read_intel_igpu_sysfs, CpuTelemetryReader, GpuVendor,
-    HistoryCodecError, MetricId, MetricsHistoryStore, MockSysfs, NvidiaPowerGuard, NvmlWrapper,
-    RaplEnergyCounter, TelemetryCollector, TelemetryConfig, MAX_POINTS_PER_SERIES,
+    decode_history_binary, HistoryCodecError, MetricId, MetricsHistoryStore, NvidiaPowerGuard,
+    NvmlWrapper, TelemetryCollector, TelemetryConfig, MAX_POINTS_PER_SERIES,
 };
 
-#[allow(unused_imports)]
 use super::common::*;
 
 #[test]

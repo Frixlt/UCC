@@ -548,7 +548,9 @@ impl LifecycleCoordinator {
                     TransitionStatus::Unknown | TransitionStatus::PartialDegraded
                 ) && (st.applied.durability_unknown
                     || st.applied.mode_reapply_pending);
-                if !keep_degraded || ts == TransitionStatus::Unknown {
+                if ts == TransitionStatus::Unknown {
+                    st.mark_unknown_outcome();
+                } else if !keep_degraded {
                     *st.transition_status = ts;
                 }
             }

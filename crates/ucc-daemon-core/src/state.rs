@@ -464,6 +464,17 @@ pub struct StateTransition<'a> {
     pub applied: &'a mut AppliedState,
     pub observed: &'a mut ObservedState,
     pub transition_status: &'a mut TransitionStatus,
+    unknown_outcome_marked: bool,
+}
+
+impl StateTransition<'_> {
+    /// Marks `transition_status = Unknown` and records an explicit unknown-outcome
+    /// event so `unknown_outcome_epoch` advances even when `transition_status` was
+    /// already `Unknown`.
+    pub fn mark_unknown_outcome(&mut self) {
+        *self.transition_status = TransitionStatus::Unknown;
+        self.unknown_outcome_marked = true;
+    }
 }
 
 /// Outcome of a P4 telemetry observation patch (`M16 §1.3`).
@@ -560,14 +571,16 @@ impl StateStore {
         let mut transition_status = current.transition_status;
         drop(current);
 
-        let res = {
+        let (res, tx_marked_unknown) = {
             let mut tx = StateTransition {
                 desired: &mut desired,
                 applied: &mut applied,
                 observed: &mut observed,
                 transition_status: &mut transition_status,
+                unknown_outcome_marked: false,
             };
-            mutate(&mut tx)
+            let out = mutate(&mut tx);
+            (out, tx.unknown_outcome_marked)
         };
         let out = match res {
             Ok(v) => v,
@@ -586,8 +599,8 @@ impl StateStore {
         let next_rev = prev_rev
             .checked_add(1)
             .expect("StateStore published_revision overflow");
-        let entered_unknown = (!prev_transition_unknown
-            && transition_status == TransitionStatus::Unknown)
+        let entered_unknown = tx_marked_unknown
+            || (!prev_transition_unknown && transition_status == TransitionStatus::Unknown)
             || (!prev_durability_unknown && applied.durability_unknown);
         let unknown_outcome_epoch = if entered_unknown {
             prev_unknown_epoch.saturating_add(1)

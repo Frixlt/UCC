@@ -1228,3 +1228,29 @@ fn handoff_lease_manager_revoke_matching_atomic_and_preserves_safety() {
     assert_eq!(revoked_core, 1);
     assert!(lm.active_leases(2_000).1.is_empty());
 }
+
+#[test]
+fn round4_unknown_outcome_epoch_advances_when_already_unknown() {
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    // Default transition_status is already Unknown.
+    assert_eq!(store.load().transition_status, TransitionStatus::Unknown);
+    let epoch0 = store.load().unknown_outcome_epoch;
+
+    store.commit_transition(|st| {
+        st.mark_unknown_outcome();
+    });
+    let epoch1 = store.load().unknown_outcome_epoch;
+    assert_eq!(epoch1, epoch0 + 1);
+
+    // Repeating mark_unknown_outcome while already Unknown must still advance the epoch.
+    store.commit_transition(|st| {
+        st.mark_unknown_outcome();
+    });
+    assert_eq!(store.load().unknown_outcome_epoch, epoch1 + 1);
+
+    // A normal transition that does not touch transition_status must NOT advance the epoch.
+    store.commit_transition(|st| {
+        st.desired.base_profile_id = "quiet".to_string();
+    });
+    assert_eq!(store.load().unknown_outcome_epoch, epoch1 + 1);
+}

@@ -123,7 +123,7 @@ impl ProfileTxEngine {
                             HardwareHealth::Unknown,
                         );
                     }
-                    *st.transition_status = TransitionStatus::Unknown;
+                    st.mark_unknown_outcome();
                 } else if (prior_comp_failure || has_reconcile_work)
                     && matches!(
                         *st.transition_status,

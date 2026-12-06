@@ -292,7 +292,7 @@ impl ActionExecutor {
                                             st.desired.base_profile_id = base;
                                         }
                                     }
-                                    *st.transition_status = TransitionStatus::Unknown;
+                                    st.mark_unknown_outcome();
                                 });
                                 return ActionOutcome::OutcomeUnknown {
                                     correlation_id: env.correlation_id,
@@ -491,7 +491,7 @@ impl ActionExecutor {
                                                         st.desired.base_profile_id = base;
                                                     }
                                                 }
-                                                *st.transition_status = TransitionStatus::Unknown;
+                                                st.mark_unknown_outcome();
                                             });
                                             return ActionOutcome::OutcomeUnknown {
                                                 correlation_id: env.correlation_id,

@@ -1101,9 +1101,8 @@ impl UniwillHidTransport {
                     hook(false, RgbColor::BLACK, 0)?;
                 }
                 state.lid_logo_active = false;
-                if eff_brightness.unwrap_or(0) == 0 || !was_z2_powered {
-                    self.set_lightbar_ec_power_locked(state, false)?;
-                } else if was_z2_powered {
+                let mut restored_z2 = false;
+                if eff_brightness.unwrap_or(0) > 0 && was_z2_powered {
                     if let Some(z2_colors) = z2_colors_opt {
                         if z2_colors.iter().any(|&c| c != RgbColor::BLACK) {
                             let lb_level = eff_brightness
@@ -1122,9 +1121,13 @@ impl UniwillHidTransport {
                                 if state.cached_brightness.is_none() {
                                     state.cached_brightness = saved_brightness;
                                 }
+                                restored_z2 = true;
                             }
                         }
                     }
+                }
+                if !restored_z2 {
+                    self.set_lightbar_ec_power_locked(state, false)?;
                 }
             }
             Ok(())

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::json;
-use std::{fs, os::unix::fs::symlink};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use ucc_core::UccProfile;
 use ucc_hardware::{
     requests, set_clevo_fan_speed, set_uniwill_fan_speed, set_uniwill_tdp, CpuWorker, HardwareIo,
@@ -84,6 +86,7 @@ fn short_device_path_is_rejected_without_panicking() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn sysfs_root_rejects_symlink_escape() {
     let dir = tempfile::tempdir().unwrap();

@@ -86,11 +86,16 @@ fn test_packet_validation_errors() {
 #[test]
 fn test_ble_write_limiter() {
     let mut limiter = BleWriteLimiter::new(Duration::from_millis(50));
-    assert_eq!(limiter.required_delay(), Duration::ZERO);
+    let t0 = std::time::Instant::now();
+    assert_eq!(limiter.required_delay_at(t0), Duration::ZERO);
 
-    limiter.record_write();
-    let delay = limiter.required_delay();
-    assert!(delay > Duration::ZERO && delay <= Duration::from_millis(50));
+    limiter.record_write_at(t0);
+    let delay = limiter.required_delay_at(t0 + Duration::from_millis(10));
+    assert_eq!(delay, Duration::from_millis(40));
+    assert_eq!(
+        limiter.required_delay_at(t0 + Duration::from_millis(50)),
+        Duration::ZERO
+    );
 }
 
 #[test]

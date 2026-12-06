@@ -1652,10 +1652,7 @@ fn uwcc_backend_charging_profile_rmw_ctgp_and_lid_logo_ec_sequence() {
 
 #[test]
 fn uwcc_backend_api_version_and_capability_flags_enforcement() {
-    use ucc_hardware::{
-        UWCC_API_VERSION, UWCC_FLAG_HAS_EC, UWCC_FLAG_HAS_PWUP, UWCC_FLAG_HAS_SMRW,
-        UWCC_FLAG_HAS_WMI_EVENTS,
-    };
+    use ucc_hardware::{UWCC_API_VERSION, UWCC_FLAG_HAS_EC, UWCC_FLAG_HAS_SMRW};
 
     // 1. API version mismatch disables availability, capabilities, and operations.
     let bad_ver = Arc::new(MockUwccTransport::chassis_0x1a_default());
@@ -1721,8 +1718,6 @@ fn uwcc_backend_api_version_and_capability_flags_enforcement() {
         ec_only_backend.poll_wmi_event(),
         Err(PlatformError::Unsupported(_))
     ));
-
-    let _ = (UWCC_FLAG_HAS_PWUP, UWCC_FLAG_HAS_WMI_EVENTS);
 }
 
 #[test]

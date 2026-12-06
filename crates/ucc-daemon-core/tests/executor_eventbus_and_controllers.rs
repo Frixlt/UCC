@@ -357,7 +357,6 @@ fn action_executor_ingress_fifo_idempotency_read_only_cas_and_event_bus() {
         session: Some(session.clone()),
     };
     let ro_cached = executor.execute(cached_env);
-    let _ = env;
     assert!(matches!(
         ro_cached.outcome,
         ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::ReadOnlyPreview

@@ -552,7 +552,10 @@ impl ActionPayload {
                 if !matches!(mode.as_str(), "" | "ac" | "type_c" | "bat") {
                     return Err(ActionError::non_retryable(
                         ActionErrorCode::ValidationError,
-                        format!("RegisterPowerRequest mode '{mode}' must be '', 'ac', 'type_c', or 'bat'"),
+                        format!(
+                            "RegisterPowerRequest mode '{}' must be '', 'ac', 'type_c', or 'bat'",
+                            truncate_for_error(mode, 64)
+                        ),
                     ));
                 }
                 if let Some(ttl) = ttl_ms {

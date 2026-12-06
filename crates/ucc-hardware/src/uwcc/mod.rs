@@ -1961,12 +1961,12 @@ impl PlatformBackend for UwccBackend {
         };
         let raw = u8::try_from(encoded)
             .map_err(|_| PlatformError::InvalidArgument("Power limit out of byte range"))?;
-        let deadman_gen = self.current_deadman_gen();
         let ec_guard = self.lock_ec_rmw();
         if self.is_chassis_0x1a() {
             // On Uniwill 0x1A, custom PL1/PL2/PL4 only take effect in Custom mode (CUME + 0x0726
             // BIT(7) + AP_OEM BIT(0) + UFME); otherwise EC caps CPU at 45 W or zeroes 0x0783..=0x0785.
             let (entries, len) = self.enable_custom_mode_0x1a_locked_with_rollback(&ec_guard)?;
+            let deadman_gen = self.current_deadman_gen();
             if let Err(err) = self.transport.ec_write(reg, raw) {
                 if Self::is_deadman_lease_lost(&err) {
                     if let Some(gen) = deadman_gen {

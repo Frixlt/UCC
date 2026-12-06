@@ -387,5 +387,4 @@ fn m_lgt_11_disco_animation_no_overflow_on_u64_max_and_hue_edge() {
         LightbarAnimation::Rainbow.frame(u64::MAX, base),
         RgbColor::new(255, 0, 0)
     );
-    let _ = LightbarAnimation::Disco.frame(u64::MAX, base);
 }

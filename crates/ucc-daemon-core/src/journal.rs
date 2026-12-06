@@ -526,7 +526,9 @@ impl TxJournal {
             }
             if !matches!(
                 e.state,
-                WriteState::ConfirmedApplied | WriteState::Compensated
+                WriteState::ConfirmedApplied
+                    | WriteState::ConfirmedNotApplied
+                    | WriteState::Compensated
             ) {
                 unresolved_by_tx
                     .entry(*tx_id)

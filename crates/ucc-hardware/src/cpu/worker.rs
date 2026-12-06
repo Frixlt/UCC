@@ -249,11 +249,11 @@ impl CpuWorker {
             cpu.min_freq_khz.map(|f| f as i64),
             &mut freq_snapshots,
         ) {
-            if let Some(ref epp) = prev_epp {
-                let _ = self.cpu_ctrl.set_energy_performance_preference(Some(epp));
-            }
             if let Some(ref g) = prev_gov {
                 let _ = self.cpu_ctrl.set_governor(Some(g));
+            }
+            if let Some(ref epp) = prev_epp {
+                let _ = self.cpu_ctrl.set_energy_performance_preference(Some(epp));
             }
             rollback_pstate(&self.cpu_ctrl);
             return Err(format!("Failed to set scaling min frequency: {e}"));
@@ -262,11 +262,11 @@ impl CpuWorker {
             cpu.max_freq_khz.map(|f| f as i64),
             &mut freq_snapshots,
         ) {
-            if let Some(ref epp) = prev_epp {
-                let _ = self.cpu_ctrl.set_energy_performance_preference(Some(epp));
-            }
             if let Some(ref g) = prev_gov {
                 let _ = self.cpu_ctrl.set_governor(Some(g));
+            }
+            if let Some(ref epp) = prev_epp {
+                let _ = self.cpu_ctrl.set_energy_performance_preference(Some(epp));
             }
             rollback_pstate(&self.cpu_ctrl);
             return Err(format!("Failed to set scaling max frequency: {e}"));

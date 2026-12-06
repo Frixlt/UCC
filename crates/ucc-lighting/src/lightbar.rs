@@ -1698,9 +1698,11 @@ impl LightbarController {
                 self.last_written_color = None;
             }
         }
-        if front_off && (!shared_zone_logo || !matches!(lid_logo_idle, Some((false, _, _)))) {
-            self.write_brightness_result(0)?;
-        } else if !front_off && idle_color == RgbColor::BLACK {
+        if front_off {
+            if !shared_zone_logo {
+                self.write_brightness_result(0)?;
+            }
+        } else if idle_color == RgbColor::BLACK {
             // Clear Flash/PulseOff or disabled idle color before restoring front lightbar brightness.
             self.write_color_result(RgbColor::BLACK)?;
             self.write_brightness_result(prof.brightness_val)?;
@@ -2313,6 +2315,35 @@ mod tests {
         assert_eq!(
             transport.color_writes.lock().unwrap().last().copied(),
             Some(green_idle)
+        );
+    }
+
+    #[test]
+    fn round4_shared_zone_front_off_with_lid_logo_off_stays_off() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let clock = Arc::new(ucc_hardware::MockClock::new());
+        let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
+        ctrl.set_power_mode(LightbarPowerMode::Bat);
+
+        // On 048D:7000 (shared_zone_logo = true), bat has enabled=false, brightness_val=50.
+        // With lid_logo also disabled, front lightbar must stay at brightness 0 (not turn back on to 50).
+        let cfg = json!({
+            "managed": true,
+            "power_settings": {
+                "bat": {
+                    "enabled": false,
+                    "brightness_val": 50
+                }
+            },
+            "lid_logo": {
+                "enabled": false
+            }
+        });
+        ctrl.configure(&cfg).unwrap();
+        assert_eq!(ctrl.last_written_brightness, Some(0));
+        assert!(
+            transport.color_writes.lock().unwrap().is_empty(),
+            "front lightbar must not write idle color when enabled=false"
         );
     }
 }
