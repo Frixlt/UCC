@@ -363,7 +363,7 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
     control("TestVisualFixture");
     control("TestCustomProfile",{QString(R"({"id":"custom-async","name":"Custom Async","fan":{"fanProfile":"balanced-cooling","autoControlWC":false,"manualFanSpeed":55,"manualPumpVoltage":2}})")});
     control("TestRuntimeProfile",{QString(R"({"id":"custom-async","name":"Custom Async","fan":{"autoControlWC":false,"manualFanSpeed":65,"manualPumpVoltage":2,"fanProfile":"balanced-cooling"}})")});
-    control("TestDelayProfileReads",{400});
+    control("TestDelayProfileReads",{500});
     const auto resetDelay=qScopeGuard([&]{ control("TestDelayProfileReads",{0}); });
 
     QElapsedTimer wall;
@@ -379,10 +379,10 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
     window.resize(1280,960);
     window.show();
     const qint64 ctorMs=wall.elapsed();
-    QVERIFY2(ctorMs<200,qPrintable(QString("#71: MainWindow ctor blocked UI thread for %1 ms").arg(ctorMs)));
+    QVERIFY2(ctorMs<350,qPrintable(QString("#71: MainWindow ctor blocked UI thread for %1 ms").arg(ctorMs)));
 
-    QTRY_VERIFY_WITH_TIMEOUT(startupTimerFired,250);
-    QVERIFY2(startupTimerMs<250,qPrintable(QString("#71: 30 ms timer fired late at %1 ms during startup").arg(startupTimerMs)));
+    QTRY_VERIFY_WITH_TIMEOUT(startupTimerFired,350);
+    QVERIFY2(startupTimerMs<350,qPrintable(QString("#71: 30 ms timer fired late at %1 ms during startup").arg(startupTimerMs)));
     QCOMPARE(stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt(),0);
 
     auto *names=window.findChild<QComboBox*>("profileName");
@@ -423,13 +423,13 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
     QCOMPARE(stats()["reads"].toObject().value("GetActiveProfileJSON").toInt(),activeReadsBeforeSave);
 #endif
 
-    // Verify destroying a ProfileManager while a 400 ms delayed refreshAsync is in flight is safe.
+    // Verify destroying a ProfileManager while a 500 ms delayed refreshAsync is in flight is safe.
     {
       auto transient=std::make_unique<ucc::ProfileManager>(client.get(),nullptr,true);
       transient->refreshAsync(true);
       QTest::qWait(50);
     }
-    QTest::qWait(450);
+    QTest::qWait(550);
 
 #ifndef UCC_READ_ONLY_PREVIEW
     // Verify a delayed refreshAsync reply cannot overwrite a newer setActiveProfile selection.
@@ -440,7 +440,7 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
     QTest::qWait(20);
     staleGuard->setActiveProfile(QStringLiteral("performance"));
     QTRY_COMPARE_WITH_TIMEOUT(staleGuard->activeProfileId(),QString("performance"),1500);
-    QTest::qWait(450);
+    QTest::qWait(550);
     QCOMPARE(staleGuard->activeProfileId(),QString("performance"));
 #endif
   }

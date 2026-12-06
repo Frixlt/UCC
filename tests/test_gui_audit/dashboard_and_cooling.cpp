@@ -70,7 +70,10 @@ void GuiAudit::displayingManualControlsMustNotStopCooling() {
   }
 void GuiAudit::waterPollingIsAsyncAndPreservesValuesOnFailure() {
     ucc::FanControlTab tab(client.get(),profiles.get(),true);
-    tab.setWaterCoolerEnabled(true);tab.setWaterCoolerAutoControl(false);tab.show();
+    tab.setWaterCoolerEnabled(true);tab.setWaterCoolerAutoControl(false);
+    if (auto *coolingPages=tab.findChild<QTabWidget*>("coolingPages"))
+      coolingPages->setCurrentIndex(1);
+    tab.show();
     qint64 maxGap=0;QElapsedTimer elapsed;elapsed.start();qint64 previous=0;
     QTimer heartbeat;connect(&heartbeat,&QTimer::timeout,this,[&]{auto now=elapsed.elapsed();maxGap=std::max(maxGap,now-previous);previous=now;});heartbeat.start(10);
     auto *combo=pump(tab);QVERIFY(combo);
