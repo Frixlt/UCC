@@ -517,6 +517,13 @@ impl ConfigManager {
                 )));
             }
         }
+        fn parse_curve_coord(v: &serde_json::Value) -> Option<i64> {
+            v.as_i64().or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && (-1_000_000.0..=1_000_000.0).contains(f))
+                    .map(|f| f.round() as i64)
+            })
+        }
         for pump_key in ["tablePump", "pump"] {
             if let Some(v) = obj.get(pump_key).filter(|v| !v.is_null()) {
                 let arr = v.as_array().ok_or_else(|| {
@@ -532,7 +539,7 @@ impl ConfigManager {
                             "Invalid customFanProfiles.{fan_id}.{pump_key} point"
                         ))
                     })?;
-                    let temp = pt.get("temp").and_then(|t| t.as_i64()).ok_or_else(|| {
+                    let temp = pt.get("temp").and_then(parse_curve_coord).ok_or_else(|| {
                         ConfigError::Validation(format!(
                             "Invalid customFanProfiles.{fan_id}.{pump_key} temp"
                         ))
@@ -550,7 +557,7 @@ impl ConfigManager {
                         }
                     }
                     prev_temp = Some(temp);
-                    let speed = pt.get("speed").and_then(|s| s.as_i64()).ok_or_else(|| {
+                    let speed = pt.get("speed").and_then(parse_curve_coord).ok_or_else(|| {
                         ConfigError::Validation(format!(
                             "Invalid customFanProfiles.{fan_id}.{pump_key} speed"
                         ))
@@ -593,7 +600,7 @@ impl ConfigManager {
                             "Invalid customFanProfiles.{fan_id}.{fan_key} point"
                         ))
                     })?;
-                    let temp = pt.get("temp").and_then(|t| t.as_i64()).ok_or_else(|| {
+                    let temp = pt.get("temp").and_then(parse_curve_coord).ok_or_else(|| {
                         ConfigError::Validation(format!(
                             "Invalid customFanProfiles.{fan_id}.{fan_key} temp"
                         ))
@@ -611,7 +618,7 @@ impl ConfigManager {
                         }
                     }
                     prev_temp = Some(temp);
-                    let speed = pt.get("speed").and_then(|s| s.as_i64()).ok_or_else(|| {
+                    let speed = pt.get("speed").and_then(parse_curve_coord).ok_or_else(|| {
                         ConfigError::Validation(format!(
                             "Invalid customFanProfiles.{fan_id}.{fan_key} speed"
                         ))

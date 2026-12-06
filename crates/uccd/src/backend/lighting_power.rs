@@ -1144,11 +1144,15 @@ impl LiveUccdBackend {
             Superseded,
         }
 
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -1385,7 +1389,7 @@ impl LiveUccdBackend {
         if let Some(updated) = updated_profile {
             self.emit_profile_changed(&updated);
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn save_custom_keyboard_profile_impl(
@@ -1403,9 +1407,6 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
         let trimmed_id = id.trim();
         if trimmed_id.is_empty() {
             return false;

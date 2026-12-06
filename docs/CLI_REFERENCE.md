@@ -491,7 +491,7 @@ ucc-session-agent [-h|--help] [-V|--version]
 ```
 
 - **Блокировка единственного экземпляра**: `flock` на `$XDG_RUNTIME_DIR/ucc-session-agent.lock` (fallback `/tmp/ucc-session-agent-<euid>/ucc-session-agent.lock` в приватном каталоге с `O_NOFOLLOW | O_NONBLOCK` и правами `0600`).
-- **Переменные окружения**: `UCCD_DBUS_SERVICE`, `UCCD_DBUS_SESSION`, `UCC_LID_BUS_SESSION` (переключает подписку `login1`/`UPower` на сессионную шину для тестов).
+- **Переменные окружения**: `UCCD_DBUS_SERVICE`, `UCCD_DBUS_SESSION`, `UCC_DBUS_TIMEOUT_MS`, `UCC_DBUS_WRITE_TIMEOUT_MS`, `UCC_HEALTH_POLL_MS`, `UCC_LID_BUS_SESSION` (переключает подписку `login1`/`UPower` на сессионную шину для тестов).
 - **Коды возврата**: `0` — нормальное завершение (сигнал остановки, `--help`/`--version`, уже запущенный экземпляр или режим read-only preview), `1` — ошибка захвата lock-файла единственного экземпляра. При отказе подключения к D-Bus `uccd` (или сессионной/системной шины) агент **не** завершается с ошибкой: он логирует предупреждение и остаётся работать, автоматически переподключаясь с экспоненциальным backoff.
 
 ---

@@ -594,11 +594,12 @@ void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states, in
   }
   if ( overrideBrightness >= 0 )
   {
+    const int clampedOverride = ( m_maxBrightness > 0 ) ? qBound( 0, overrideBrightness, m_maxBrightness ) : qMax( 0, overrideBrightness );
     for ( int i = limit; i < static_cast< int >( m_keys.size() ); ++i )
     {
-      if ( m_keys[i].brightness != overrideBrightness )
+      if ( m_keys[i].brightness != clampedOverride )
       {
-        m_keys[i].brightness = overrideBrightness;
+        m_keys[i].brightness = clampedOverride;
         changed[i] = true;
         anyChanged = true;
       }
@@ -650,12 +651,13 @@ std::optional<QColor> ucc::KeyboardVisualizerWidget::uniformColor() const
 
 void ucc::KeyboardVisualizerWidget::setGlobalBrightness( int brightness )
 {
+  const int clamped = ( m_maxBrightness > 0 ) ? qBound( 0, brightness, m_maxBrightness ) : qMax( 0, brightness );
   bool anyChanged = false;
   for ( auto &key : m_keys )
   {
-    if ( key.brightness != brightness )
+    if ( key.brightness != clamped )
     {
-      key.brightness = brightness;
+      key.brightness = clamped;
       anyChanged = true;
     }
   }
@@ -667,7 +669,7 @@ void ucc::KeyboardVisualizerWidget::setGlobalBrightness( int brightness )
       if ( !button ) continue;
       const int zoneId = button->property( "zoneId" ).toInt();
       if ( zoneId >= 0 && zoneId < static_cast< int >( m_keys.size() ) )
-        updateKeyAppearance( button, m_keys[zoneId].color, brightness );
+        updateKeyAppearance( button, m_keys[zoneId].color, clamped );
     }
     setUpdatesEnabled( true );
   }

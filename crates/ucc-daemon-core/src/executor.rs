@@ -305,7 +305,12 @@ impl ActionExecutor {
         let now_ns = self.clock.awake_now().as_nanos();
         let revoked = self.lease_manager.revoke_power_state_bound_at(now_ns);
         let revoked_count = revoked.len();
-        let _ = self.reconcile_temp_profile_locked(now_ns, true)?;
+        if revoked
+            .iter()
+            .any(|h| h.resource == LeaseResource::TempProfile)
+        {
+            let _ = self.reconcile_temp_profile_locked(now_ns, true)?;
+        }
         Ok(revoked_count)
     }
 

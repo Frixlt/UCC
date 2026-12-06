@@ -949,6 +949,9 @@ impl LiveUccdBackend {
     where
         F: FnOnce(&mut ucc_hardware::CoolerController) -> bool,
     {
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let (prev_fan, was_auto) = {
             let active = self.read_rw(&self.active_profile);
             (active.fan.clone(), active.fan.auto_control_wc)
@@ -1000,7 +1003,7 @@ impl LiveUccdBackend {
                 status: "manual".to_string(),
             });
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     fn current_wc_control_temp_c(&self) -> i32 {
@@ -1373,10 +1376,14 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -1412,7 +1419,7 @@ impl LiveUccdBackend {
                 status: if enabled { "auto" } else { "manual" }.to_string(),
             });
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn set_fan_profile_cpu_impl(&self, points_json: &str) -> bool {
@@ -1695,6 +1702,7 @@ impl LiveUccdBackend {
         };
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
+            || self.facade.is_profile_journal_blocked()
             || json_str.len() > 1024 * 1024
         {
             return false;
@@ -1828,7 +1836,7 @@ impl LiveUccdBackend {
         if should_tick {
             let _ = self.tick_fans_once();
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn delete_custom_fan_profile_impl(&self, id: &str) -> bool {

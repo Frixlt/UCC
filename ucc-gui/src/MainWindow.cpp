@@ -354,7 +354,7 @@ void MainWindow::setupUI()
     });
   connect(powerMode, QOverload<int>::of(&QComboBox::activated), this,
     [this, powerModeGuard, refreshPowerPolicy](int index) {
-      if (m_closing || !m_UccdClient || !powerModeGuard) return;
+      if (m_closing || readOnlyPreview || !m_UccdClient || !powerModeGuard) return;
       powerModeGuard->setEnabled(false);
       m_UccdClient->setManualPowerModeAsync(powerModeGuard->itemData(index).toString().toStdString(), this,
         [this, powerModeGuard, refreshPowerPolicy](bool ok, const QString &) {

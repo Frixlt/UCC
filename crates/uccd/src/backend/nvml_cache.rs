@@ -289,11 +289,15 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -355,7 +359,7 @@ impl LiveUccdBackend {
         }
         drop(_reconcile_guard);
         self.emit_profile_changed(&updated);
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     pub(super) fn set_nvidia_power_offset_internal(&self, offset: i32) -> bool {

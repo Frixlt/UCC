@@ -675,17 +675,20 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
   // Update brightness slider and visualizer
   if ( effectiveBrightness >= 0 )
   {
-    qDebug() << "[KBD PROFILE] applying brightness:" << effectiveBrightness
+    const int clampedBrightness = ( m_keyboardMaxBrightness > 0 )
+        ? qBound( 0, effectiveBrightness, m_keyboardMaxBrightness )
+        : qMax( 0, effectiveBrightness );
+    qDebug() << "[KBD PROFILE] applying brightness:" << clampedBrightness
              << "slider max:" << ( m_keyboardBrightnessSlider ? m_keyboardBrightnessSlider->maximum() : -1 );
     if ( m_keyboardBrightnessSlider && !m_keyboardBrightnessSlider->isSliderDown() )
     {
       const QSignalBlocker blocker( m_keyboardBrightnessSlider );
-      m_keyboardBrightnessSlider->setValue( effectiveBrightness );
+      m_keyboardBrightnessSlider->setValue( clampedBrightness );
     }
     if ( m_keyboardVisualizer && !visualizerUpdated )
     {
       const QSignalBlocker blocker( m_keyboardVisualizer );
-      m_keyboardVisualizer->setGlobalBrightness( effectiveBrightness );
+      m_keyboardVisualizer->setGlobalBrightness( clampedBrightness );
     }
   }
   updateKeyboardAppearanceLabels( true );

@@ -2086,6 +2086,7 @@ impl LiveUccdBackend {
             // W-R3 P2-3 / W2-R3 P2-7: Clear PartialDegraded back to Converged only if no newer pair superseded us.
             self.facade.state_store().commit_transition(|st| {
                 if !st.applied.mode_reapply_pending
+                    && !st.applied.durability_unknown
                     && *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded
                 {
                     *st.transition_status = ucc_daemon_core::TransitionStatus::Converged;
@@ -2146,7 +2147,9 @@ impl LiveUccdBackend {
     ) -> ucc_contracts::ActionError {
         if !rollback_confirmed {
             self.facade.state_store().commit_transition(|st| {
-                *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                    *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                }
             });
             ucc_contracts::ActionError::retryable(
                 ucc_contracts::ActionErrorCode::HardwareUnavailable,

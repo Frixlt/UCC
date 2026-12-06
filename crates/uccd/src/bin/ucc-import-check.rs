@@ -140,14 +140,32 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
 
     if let Some(custom_kbd) = parsed_settings.custom_keyboard_profiles.as_ref() {
         for (id, entry) in custom_kbd {
-            let Some(states_val) = entry.json.get("states") else {
+            let arr = if let Some(flat) = entry.json.as_array() {
+                flat
+            } else if let Some(obj) = entry.json.as_object() {
+                if let Some(b_val) = obj.get("brightness") {
+                    let b = b_val.as_i64().ok_or_else(|| {
+                        format!("Invalid 'brightness' in customKeyboardProfiles.{id}")
+                    })?;
+                    if b < 0 || b > max_brightness {
+                        return Err(format!(
+                            "Brightness {b} out of range 0..={max_brightness} in customKeyboardProfiles.{id}"
+                        ));
+                    }
+                }
+                let Some(states_val) = obj.get("states") else {
+                    return Err(format!(
+                        "Missing 'states' array in customKeyboardProfiles.{id}"
+                    ));
+                };
+                states_val.as_array().ok_or_else(|| {
+                    format!("Invalid 'states' (expected array) in customKeyboardProfiles.{id}")
+                })?
+            } else {
                 return Err(format!(
-                    "Missing 'states' array in customKeyboardProfiles.{id}"
+                    "Invalid customKeyboardProfiles.{id} (expected array or object with 'states')"
                 ));
             };
-            let arr = states_val.as_array().ok_or_else(|| {
-                format!("Invalid 'states' (expected array) in customKeyboardProfiles.{id}")
-            })?;
             if arr.len() as u64 != zones {
                 return Err(format!(
                     "Keyboard zone count mismatch in customKeyboardProfiles.{id}: got {}, expected {zones}",
