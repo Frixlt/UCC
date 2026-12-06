@@ -769,6 +769,7 @@ impl UccdBackend for LiveUccdBackend {
         let started = if force {
             lb.trigger(true)
         } else {
+            lb.set_dnd_active(false);
             match lb.trigger_notification() {
                 Ok(started) => started,
                 Err(err) => {
@@ -803,8 +804,15 @@ impl UccdBackend for LiveUccdBackend {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             return false;
         }
+        struct DndResetGuard<'a>(&'a mut ucc_lighting::LightbarController);
+        impl Drop for DndResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_dnd_active(false);
+            }
+        }
         lb.set_dnd_active(dnd_active);
-        let started = match lb.trigger_notification() {
+        let dnd_guard = DndResetGuard(&mut lb);
+        let started = match dnd_guard.0.trigger_notification() {
             Ok(started) => started,
             Err(err) => {
                 tracing::warn!(
@@ -814,7 +822,7 @@ impl UccdBackend for LiveUccdBackend {
                 false
             }
         };
-        lb.set_dnd_active(false);
+        drop(dnd_guard);
         self.set_lightbar_animating(lb.is_animating());
         started
     }
@@ -2460,6 +2468,26 @@ impl UccdBackend for LiveUccdBackend {
             })
         });
 
+        // R10 P1-1 / R3-6 P1-1: Re-check this caller's per-sender disconnect sequence BEFORE
+        // no-hw lease reconciliation so an already-disconnected caller's SessionBound lease is
+        // revoked first and cannot spuriously apply hardware or clobber a legacy temp profile.
+        let mut revoked_disconnected_caller = false;
+        if let Some(before_seq) = sender_disconnect_seq_before {
+            if matches!(dto.outcome, ActionOutcome::Applied { .. })
+                && self
+                    .lock_mutex(&self.disconnected_senders)
+                    .0
+                    .get(caller)
+                    .copied()
+                    .unwrap_or(0)
+                    > before_seq
+            {
+                let _ = self.facade.revoke_session_leases(caller);
+                self.reconcile_expired_temp_profile_leases();
+                revoked_disconnected_caller = true;
+            }
+        }
+
         // #61: If SetTempProfile applied hardware but lease acquisition was subsequently rejected,
         // immediately restore the base profile so rejected leases leave no stale hardware effect.
         if is_temp_lease_cmd
@@ -2470,7 +2498,8 @@ impl UccdBackend for LiveUccdBackend {
         }
         // Reconcile hardware immediately when AcquireLease(TempProfile) or a no-hw SetTempProfile
         // succeeds over a stale legacy temporary profile (or without matching lease state).
-        if is_temp_lease_cmd
+        if !revoked_disconnected_caller
+            && is_temp_lease_cmd
             && !applied_temp_hw
             && matches!(dto.outcome, ActionOutcome::Applied { .. })
         {
@@ -2491,24 +2520,6 @@ impl UccdBackend for LiveUccdBackend {
         // lease and restore the next eligible lease or base profile into StateStore + hardware.
         if is_clear_or_release && matches!(dto.outcome, ActionOutcome::Applied { .. }) {
             self.reconcile_expired_temp_profile_leases();
-        }
-
-        // R10 P1-1 / R3-6 P1-1: Re-check this caller's per-sender disconnect sequence after
-        // dispatch completes so a concurrent NameOwnerChanged disconnect cannot leave an orphaned
-        // SessionBound lease without false-revoking on unrelated client disconnects or evictions.
-        if let Some(before_seq) = sender_disconnect_seq_before {
-            if matches!(dto.outcome, ActionOutcome::Applied { .. })
-                && self
-                    .lock_mutex(&self.disconnected_senders)
-                    .0
-                    .get(caller)
-                    .copied()
-                    .unwrap_or(0)
-                    > before_seq
-            {
-                let _ = self.facade.revoke_session_leases(caller);
-                self.reconcile_expired_temp_profile_leases();
-            }
         }
 
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
@@ -2807,25 +2818,26 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn resolve_temp_profile_alias(&self, profile_id: &str) -> String {
+        let trimmed = profile_id.trim();
         let s = self.read_rw(&self.settings);
-        if let Some(p) = s.get_profile(profile_id) {
-            p.id.clone()
-        } else if let Some(p) = s
+        if let Some(p) = s.get_profile(trimmed) {
+            return p.id.clone();
+        }
+        if let Some(p) = s
             .profiles
             .values()
-            .find(|p| p.name.eq_ignore_ascii_case(profile_id))
+            .find(|p| p.name.eq_ignore_ascii_case(trimmed))
         {
-            p.id.clone()
-        } else {
-            match profile_id.to_ascii_lowercase().as_str() {
-                "performance" | "high_performance" => {
-                    ucc_config::PROFILE_ID_HIGH_PERFORMANCE.to_string()
-                }
-                "quiet" => ucc_config::PROFILE_ID_QUIET.to_string(),
-                "powersave" => ucc_config::PROFILE_ID_MAX_ENERGY_SAVE.to_string(),
-                "balanced" | "office" => ucc_config::PROFILE_ID_OFFICE.to_string(),
-                _ => profile_id.to_string(),
+            return p.id.clone();
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "performance" | "high_performance" => {
+                ucc_config::PROFILE_ID_HIGH_PERFORMANCE.to_string()
             }
+            "quiet" => ucc_config::PROFILE_ID_QUIET.to_string(),
+            "powersave" => ucc_config::PROFILE_ID_MAX_ENERGY_SAVE.to_string(),
+            "balanced" | "office" => ucc_config::PROFILE_ID_OFFICE.to_string(),
+            _ => trimmed.to_string(),
         }
     }
 

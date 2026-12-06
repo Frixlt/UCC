@@ -627,42 +627,52 @@ impl UccdFacade {
         }
     }
 
-    /// Revokes all active `TempProfile` leases (including `SessionBound` and `TtlBounded`) whose
-    /// `payload["profile_id"]` matches `profile_id` when that custom profile is deleted.
+    /// Revokes all active non-`Safety` `TempProfile` leases (including `SessionBound` and
+    /// `TtlBounded`) whose `payload["profile_id"]` matches `profile_id` (trimmed, ASCII
+    /// case-insensitive) when that custom profile is deleted.
     #[must_use]
     pub fn revoke_temp_profile_leases_for(&self, profile_id: &str) -> usize {
         self.revoke_temp_profile_leases_for_profile(profile_id, None)
     }
 
-    /// Revokes active `TempProfile` leases targeting `profile_id` (case-insensitive) or its
-    /// display `profile_name` when a custom profile is deleted.
+    /// Revokes all active non-`Safety` `TempProfile` leases (including `SessionBound` and
+    /// `TtlBounded`) whose `payload["profile_id"]` matches `profile_id` or `profile_name`
+    /// (trimmed, ASCII case-insensitive) when that custom profile is deleted.
+    #[must_use]
     pub fn revoke_temp_profile_leases_for_profile(
         &self,
         profile_id: &str,
         profile_name: Option<&str>,
     ) -> usize {
+        let target_id = profile_id.trim();
+        let target_name = profile_name.map(str::trim).filter(|s| !s.is_empty());
         let now_ns = self.clock.awake_now().as_nanos();
-        let core_auth = AuthContext {
+        let service_auth = AuthContext {
             principal: CallerPrincipal::unix_uid(0, None),
             granted: PrivilegeLevel::ManageHardware,
-            trust_zone: TrustZone::Zone1Core,
+            trust_zone: TrustZone::Zone2Extension,
         };
         let (_, active) = self.lease_manager.active_leases(now_ns);
         let mut revoked = 0usize;
         for h in active {
-            let matches_target = h
+            if h.resource != LeaseResource::TempProfile
+                || h.priority == ucc_contracts::LeasePriority::Safety
+            {
+                continue;
+            }
+            let matches_profile = h
                 .payload
                 .get("profile_id")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|t| {
-                    t.eq_ignore_ascii_case(profile_id)
-                        || profile_name.is_some_and(|n| !n.is_empty() && t.eq_ignore_ascii_case(n))
+                .map(str::trim)
+                .is_some_and(|raw| {
+                    raw.eq_ignore_ascii_case(target_id)
+                        || target_name.is_some_and(|n| raw.eq_ignore_ascii_case(n))
                 });
-            if h.resource == LeaseResource::TempProfile
-                && matches_target
+            if matches_profile
                 && self
                     .lease_manager
-                    .release_authorized(h.lease_id, &core_auth, now_ns)
+                    .release_authorized(h.lease_id, &service_auth, now_ns)
                     .is_ok()
             {
                 revoked += 1;
@@ -794,12 +804,15 @@ impl UccdFacade {
         base_profile_id: &str,
         mode_reapply_pending: bool,
     ) -> bool {
+        let expected_committed = (!target_id.is_empty()).then_some(target_id);
         let snap = self.state_store.load();
         let base_stale =
             !base_profile_id.is_empty() && snap.desired.base_profile_id != base_profile_id;
+        let committed_stale = snap.applied.committed_profile_id.as_deref() != expected_committed;
         if snap.desired.active_profile_id == target_id
             && snap.applied.mode_reapply_pending == mode_reapply_pending
             && !base_stale
+            && !committed_stale
         {
             return false;
         }
@@ -810,7 +823,9 @@ impl UccdFacade {
                 || st.applied.mode_reapply_pending != mode_reapply_pending;
             let base_changed =
                 !base_profile_id.is_empty() && st.desired.base_profile_id != base_profile_id;
-            if !active_changed && !base_changed {
+            let committed_changed =
+                st.applied.committed_profile_id.as_deref() != expected_committed;
+            if !active_changed && !base_changed && !committed_changed {
                 return Err(());
             }
             let active_lease_target = self
@@ -830,11 +845,13 @@ impl UccdFacade {
             if base_changed {
                 st.desired.base_profile_id = base_profile_id.to_string();
             }
+            if committed_changed {
+                st.applied.committed_profile_id = expected_committed.map(str::to_owned);
+            }
             if !active_changed {
                 return Ok(None);
             }
             st.desired.active_profile_id = target_id.to_string();
-            st.applied.committed_profile_id = Some(target_id.to_string());
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);

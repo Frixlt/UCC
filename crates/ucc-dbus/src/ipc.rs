@@ -1830,7 +1830,9 @@ fn dispatch_inner(
             )
         }
         "TriggerLightbarNotification" => {
-            let Some(dnd_active) = bool_param(p, "dnd_active") else {
+            let Some(dnd_active) =
+                bool_param(p, "dndActive").or_else(|| bool_param(p, "dnd_active"))
+            else {
                 return IpcResponse::failure(req.id, "missing bool param 'dnd_active'");
             };
             IpcResponse::success(

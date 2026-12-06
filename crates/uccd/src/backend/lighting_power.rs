@@ -1352,14 +1352,16 @@ impl LiveUccdBackend {
             }
             let prev_cfg = lb.settings().clone();
             let mut merged_cfg = prev_cfg.clone();
-            let merge_res = if is_logo_only {
+            let merge_res = if has_front_fields && has_lid_logo {
+                merged_cfg
+                    .merge_front_from_json(&val)
+                    .and_then(|()| merged_cfg.merge_lid_logo_from_json(&val))
+            } else if is_logo_only {
                 merged_cfg.merge_lid_logo_from_json(&val)
             } else if is_front_only {
                 merged_cfg.merge_front_from_json(&val)
             } else {
-                merged_cfg
-                    .merge_front_from_json(&val)
-                    .and_then(|()| merged_cfg.merge_lid_logo_from_json(&val))
+                Ok(())
             };
             if merge_res.is_err() {
                 return false;

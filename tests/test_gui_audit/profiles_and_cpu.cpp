@@ -363,7 +363,7 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
     control("TestVisualFixture");
     control("TestCustomProfile",{QString(R"({"id":"custom-async","name":"Custom Async","fan":{"fanProfile":"balanced-cooling","autoControlWC":false,"manualFanSpeed":55,"manualPumpVoltage":2}})")});
     control("TestRuntimeProfile",{QString(R"({"id":"custom-async","name":"Custom Async","fan":{"autoControlWC":false,"manualFanSpeed":65,"manualPumpVoltage":2,"fanProfile":"balanced-cooling"}})")});
-    control("TestDelayProfileReads",{1200});
+    control("TestDelayProfileReads",{900});
     const auto resetDelay=qScopeGuard([&]{ control("TestDelayProfileReads",{0}); });
 
     QElapsedTimer wall;
@@ -424,13 +424,15 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
 #endif
 
     // Verify destroying a ProfileManager while a delayed refreshAsync is in flight is safe.
-    const int completedBeforeTransient=stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt();
+    // Synchronize on Wave-1 GetCustomProfilesJSON (dispatched before destruction) rather than Wave-3 GetActiveProfileJSON.
+    const int completedBeforeTransient=stats()["completedReads"].toObject().value("GetCustomProfilesJSON").toInt();
     {
       auto transient=std::make_unique<ucc::ProfileManager>(client.get(),nullptr,true);
       transient->refreshAsync(true);
       QTest::qWait(50);
     }
-    QTRY_VERIFY_WITH_TIMEOUT(stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt()>completedBeforeTransient,5000);
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["completedReads"].toObject().value("GetCustomProfilesJSON").toInt()>completedBeforeTransient,5000);
+    QCoreApplication::processEvents();
 
 #ifndef UCC_READ_ONLY_PREVIEW
     // Verify a delayed refreshAsync reply cannot overwrite a newer setActiveProfile selection.

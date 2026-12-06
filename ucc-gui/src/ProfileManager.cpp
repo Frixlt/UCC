@@ -761,7 +761,8 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
     qDebug() << "Active profile updated from signal:" << qId;
   }
 
-  if ( m_defaultProfilesData.isEmpty() )
+  const bool needsFullRefresh = m_defaultProfilesData.isEmpty();
+  if ( needsFullRefresh )
   {
     if ( m_inFlightFullRefreshes == 0 )
       refreshAsync( true );
@@ -772,7 +773,10 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
   if ( activeIdChanged )
     emit activeProfileChanged();
 
-  if ( !qId.isEmpty() && !profileObjectById( qId ).has_value() )
+  if ( !needsFullRefresh
+       && m_inFlightFullRefreshes == 0
+       && !qId.isEmpty()
+       && !profileObjectById( qId ).has_value() )
   {
     QPointer< ProfileManager > self( this );
     reloadCustomProfilesAsync( [this, self, qId]() {

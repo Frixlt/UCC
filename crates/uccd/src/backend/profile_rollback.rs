@@ -447,7 +447,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn mark_rollback_dirty_if_live_abort(&self) {
-        if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+        if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
             *self.lock_mutex(&self.last_applied_profile_state) = None;
             *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
             self.set_mode_reapply_pending(true);

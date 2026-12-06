@@ -2006,6 +2006,13 @@ impl LiveUccdBackend {
                 None
             };
 
+            // C05 (#57 / #76): Re-check latched journal durability fence under `hw_reconcile_lock`
+            // so a concurrent in-flight transaction cannot commit after another transaction already
+            // latched `journal_recovery_blocked` / `durability_unknown`.
+            if self.facade.is_profile_journal_blocked() {
+                drop(cfg_mgr_guard);
+                return ApplyOutcome::OutcomeUnknown;
+            }
             // C05 (#57 / #76): Gate `settings.json` replacement on a durable unresolved
             // `Dispatched` journal fence, and only record terminal `ConfirmedApplied` AFTER both
             // `renameat` and parent-directory `fsync` succeed. If replacement/fsync fails after
@@ -2850,94 +2857,98 @@ impl LiveUccdBackend {
                     ApplyOutcome::Committed => {
                         let revoked_leases = self.facade.revoke_temp_profile_leases_for_profile(
                             profile_id,
-                            Some(&prev_active.name),
+                            Some(prev_active.name.as_str()),
                         );
-                        if !prev_active.odm_power_limits.is_empty()
-                            && fallback_profile.odm_power_limits.is_empty()
-                            && self.platform.is_available()
-                        {
-                            let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                            if self.write_aborted_by_shutdown()
-                                || self.cooler_suspending.load(Ordering::SeqCst)
-                                || self.is_ec_poisoned()
+                        'tdp_restore: {
+                            if !prev_active.odm_power_limits.is_empty()
+                                && fallback_profile.odm_power_limits.is_empty()
+                                && self.platform.is_available()
                             {
-                                if !self.write_aborted_by_shutdown() {
-                                    self.set_mode_reapply_pending(true);
+                                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                                if self.write_aborted_by_shutdown()
+                                    || self.cooler_suspending.load(Ordering::SeqCst)
+                                    || self.is_ec_poisoned()
+                                {
+                                    if !self.write_aborted_by_shutdown() {
+                                        self.set_mode_reapply_pending(true);
+                                    }
+                                    break 'tdp_restore;
                                 }
-                                return true;
-                            }
-                            let active_now = self.read_rw(&self.active_profile).clone();
-                            if active_now.id == fallback_profile.id
-                                && active_now.odm_power_limits.is_empty()
-                            {
-                                let init_tdps = self.lock_mutex(&self.initial_tdp_defaults).clone();
-                                let channels = prev_active
-                                    .odm_power_limits
-                                    .len()
-                                    .min(self.capabilities.tdp_channels);
-                                let mut updated_any = false;
-                                for idx in 0..channels {
-                                    if self.write_aborted_by_shutdown()
-                                        || self.cooler_suspending.load(Ordering::SeqCst)
-                                        || self.is_ec_poisoned()
-                                    {
-                                        if !self.write_aborted_by_shutdown() {
-                                            self.set_mode_reapply_pending(true);
+                                let active_now = self.read_rw(&self.active_profile).clone();
+                                if active_now.id == fallback_profile.id
+                                    && active_now.odm_power_limits.is_empty()
+                                {
+                                    let init_tdps =
+                                        self.lock_mutex(&self.initial_tdp_defaults).clone();
+                                    let channels = prev_active
+                                        .odm_power_limits
+                                        .len()
+                                        .min(self.capabilities.tdp_channels);
+                                    let mut updated_any = false;
+                                    for idx in 0..channels {
+                                        if self.write_aborted_by_shutdown()
+                                            || self.cooler_suspending.load(Ordering::SeqCst)
+                                            || self.is_ec_poisoned()
+                                        {
+                                            if !self.write_aborted_by_shutdown() {
+                                                self.set_mode_reapply_pending(true);
+                                            }
+                                            break 'tdp_restore;
                                         }
-                                        return true;
-                                    }
-                                    // If fallback applied an ODM profile and the EC already reset
-                                    // this channel away from the deleted profile's custom wattage,
-                                    // preserve the ODM firmware default instead of clobbering it.
-                                    if fallback_profile.odm_profile_name.is_some() {
-                                        let prev_w =
-                                            i32::try_from(prev_active.odm_power_limits[idx]).ok();
-                                        if matches!(
-                                            (self.platform.read_tdp(idx).ok(), prev_w),
-                                            (Some(actual), Some(old_w)) if actual != old_w
-                                        ) {
-                                            continue;
+                                        // If fallback applied an ODM profile and the EC already reset
+                                        // this channel away from the deleted profile's custom wattage,
+                                        // preserve the ODM firmware default instead of clobbering it.
+                                        if fallback_profile.odm_profile_name.is_some() {
+                                            let prev_w =
+                                                i32::try_from(prev_active.odm_power_limits[idx])
+                                                    .ok();
+                                            if matches!(
+                                                (self.platform.read_tdp(idx).ok(), prev_w),
+                                                (Some(actual), Some(old_w)) if actual != old_w
+                                            ) {
+                                                continue;
+                                            }
                                         }
-                                    }
-                                    let fallback_w = init_tdps
-                                        .as_ref()
-                                        .and_then(|v| v.get(idx).copied().flatten())
-                                        .or_else(|| {
-                                            self.platform
-                                                .read_tdp_limits(idx)
-                                                .ok()
-                                                .map(|(_, max)| max)
-                                        });
-                                    if let Some(default_w) = fallback_w {
-                                        if self.write_tdp_verified(idx, default_w) {
-                                            updated_any = true;
-                                        } else {
-                                            warn!(
+                                        let fallback_w = init_tdps
+                                            .as_ref()
+                                            .and_then(|v| v.get(idx).copied().flatten())
+                                            .or_else(|| {
+                                                self.platform
+                                                    .read_tdp_limits(idx)
+                                                    .ok()
+                                                    .map(|(_, max)| max)
+                                            });
+                                        if let Some(default_w) = fallback_w {
+                                            if self.write_tdp_verified(idx, default_w) {
+                                                updated_any = true;
+                                            } else {
+                                                warn!(
                                                 channel = idx,
                                                 default_w,
                                                 "delete_custom_profile_impl: failed restoring default TDP"
                                             );
+                                            }
                                         }
                                     }
-                                }
-                                if updated_any {
-                                    let refreshed_tdps: Vec<Option<i32>> =
-                                        (0..self.capabilities.tdp_channels)
-                                            .map(|idx| self.platform.read_tdp(idx).ok())
-                                            .collect();
-                                    let mut latest =
-                                        self.lock_mutex(&self.latest_committed_profile);
-                                    if let Some(ref mut rec) = *latest {
-                                        if rec.profile.id == fallback_profile.id
-                                            && rec.profile.odm_power_limits.is_empty()
-                                        {
-                                            rec.hw_tdps = refreshed_tdps;
+                                    if updated_any {
+                                        let refreshed_tdps: Vec<Option<i32>> =
+                                            (0..self.capabilities.tdp_channels)
+                                                .map(|idx| self.platform.read_tdp(idx).ok())
+                                                .collect();
+                                        let mut latest =
+                                            self.lock_mutex(&self.latest_committed_profile);
+                                        if let Some(ref mut rec) = *latest {
+                                            if rec.profile.id == fallback_profile.id
+                                                && rec.profile.odm_power_limits.is_empty()
+                                            {
+                                                rec.hw_tdps = refreshed_tdps;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                        if revoked_leases > 0 {
+                        if revoked_leases > 0 && !self.write_aborted_by_shutdown() {
                             self.reconcile_expired_temp_profile_leases();
                         }
                         return true;
@@ -2954,23 +2965,16 @@ impl LiveUccdBackend {
             if self.read_rw(&self.active_profile).id == profile_id {
                 continue;
             }
-            let deleted_name = self
-                .read_rw(&self.settings)
-                .profiles
-                .get(profile_id)
-                .map(|p| p.name.clone());
-            let deleted = self
-                .update_settings(|s| {
-                    s.profiles.remove(profile_id)?;
-                    for target in s.state_map.values_mut() {
-                        if target == profile_id {
-                            *target = fallback_id.clone();
-                        }
+            let removed_name = self.update_settings(|s| {
+                let removed = s.profiles.remove(profile_id)?;
+                for target in s.state_map.values_mut() {
+                    if target == profile_id {
+                        *target = fallback_id.clone();
                     }
-                    Some(())
-                })
-                .is_some();
-            if deleted {
+                }
+                Some(removed.name)
+            });
+            if let Some(removed_name) = removed_name {
                 {
                     let mut temp = self.write_rw(&self.temp_profile_name);
                     if temp.as_ref().map(|(id, _)| id.as_str()) == Some(profile_id) {
@@ -2982,15 +2986,17 @@ impl LiveUccdBackend {
                 {
                     *self.lock_mutex(&self.last_applied_profile_state) = None;
                 }
-                let revoked_leases = self
-                    .facade
-                    .revoke_temp_profile_leases_for_profile(profile_id, deleted_name.as_deref());
+                let revoked_leases = self.facade.revoke_temp_profile_leases_for_profile(
+                    profile_id,
+                    Some(removed_name.as_str()),
+                );
                 drop(_guard);
                 if revoked_leases > 0 {
                     self.reconcile_expired_temp_profile_leases();
                 }
+                return true;
             }
-            return deleted;
+            return false;
         }
         false
     }
@@ -3012,6 +3018,9 @@ impl DurableProfileJournalGuard<'_> {
     fn record_in_flight(&mut self) -> bool {
         if self.finished {
             return true;
+        }
+        if self.facade.is_profile_journal_blocked() {
+            return false;
         }
         self.entry.state = ucc_contracts::WriteState::Dispatched;
         let mut io_state = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());

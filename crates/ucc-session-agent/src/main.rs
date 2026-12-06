@@ -415,19 +415,23 @@ impl LightbarNotifyConfig {
         }
     }
 
-    fn enabled_for_mode(&self, mode: &str) -> bool {
-        self.enabled_for_mode_with_dnd(mode, false)
-    }
-
-    fn enabled_for_mode_with_dnd(&self, mode: &str, inhibited: bool) -> bool {
-        let front_active = self.managed
+    fn front_enabled_for_mode(&self, mode: &str) -> bool {
+        self.managed
             && !self.silent_mode
             && match mode {
                 "ac" => self.ac_enabled,
                 "bat" => self.bat_enabled,
                 "type_c" => self.type_c_enabled,
                 _ => false,
-            };
+            }
+    }
+
+    fn enabled_for_mode(&self, mode: &str) -> bool {
+        self.enabled_for_mode_with_dnd(mode, false)
+    }
+
+    fn enabled_for_mode_with_dnd(&self, mode: &str, inhibited: bool) -> bool {
+        let front_active = self.front_enabled_for_mode(mode);
         let logo_active = self.lid_logo_notify_enabled
             && !self.lid_logo_silent_mode
             && match mode {
@@ -794,6 +798,18 @@ impl RpcCallError<zbus::Error> {
             }
             Self::Call(zbus::Error::FDO(err)) => {
                 matches!(err.as_ref(), zbus::fdo::Error::AccessDenied(_))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_unknown_method(&self) -> bool {
+        match self {
+            Self::Call(zbus::Error::MethodError(name, _, _)) => {
+                name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+            }
+            Self::Call(zbus::Error::FDO(err)) => {
+                matches!(err.as_ref(), zbus::fdo::Error::UnknownMethod(_))
             }
             _ => false,
         }
@@ -2621,16 +2637,34 @@ async fn main() {
                                         );
                                         return;
                                     }
-                                    if matches!(
-                                        run_rpc_with_timeout_or_shutdown(
-                                            &lightbar_shutdown,
-                                            write_rpc_timeout_duration(),
-                                            lightbar_proxy.trigger_lightbar_notification(inhibited),
-                                        )
-                                        .await,
-                                        Some(Err(_))
-                                    ) {
-                                        warn!("Failed or timed out triggering lightbar notification animation");
+                                    match run_rpc_with_timeout_or_shutdown(
+                                        &lightbar_shutdown,
+                                        write_rpc_timeout_duration(),
+                                        lightbar_proxy.trigger_lightbar_notification(inhibited),
+                                    )
+                                    .await
+                                    {
+                                        Some(Err(ref err))
+                                            if err.is_unknown_method()
+                                                && (!inhibited
+                                                    || !cfg.front_enabled_for_mode(&mode)) =>
+                                        {
+                                            if matches!(
+                                                run_rpc_with_timeout_or_shutdown(
+                                                    &lightbar_shutdown,
+                                                    write_rpc_timeout_duration(),
+                                                    lightbar_proxy.trigger_lightbar_animation(false),
+                                                )
+                                                .await,
+                                                Some(Err(_))
+                                            ) {
+                                                warn!("Failed or timed out triggering legacy lightbar notification animation");
+                                            }
+                                        }
+                                        Some(Err(_)) => {
+                                            warn!("Failed or timed out triggering lightbar notification animation");
+                                        }
+                                        _ => {}
                                     }
                                 }));
                             } else {
@@ -2673,16 +2707,34 @@ async fn main() {
                                         }
                                         return;
                                     }
-                                    if matches!(
-                                        run_rpc_with_timeout_or_shutdown(
-                                            &lightbar_shutdown,
-                                            write_rpc_timeout_duration(),
-                                            lightbar_proxy.trigger_lightbar_notification(inhibited),
-                                        )
-                                        .await,
-                                        Some(Err(_))
-                                    ) {
-                                        warn!("Failed or timed out triggering lightbar notification animation");
+                                    match run_rpc_with_timeout_or_shutdown(
+                                        &lightbar_shutdown,
+                                        write_rpc_timeout_duration(),
+                                        lightbar_proxy.trigger_lightbar_notification(inhibited),
+                                    )
+                                    .await
+                                    {
+                                        Some(Err(ref err))
+                                            if err.is_unknown_method()
+                                                && (!inhibited
+                                                    || !cfg.front_enabled_for_mode(&mode)) =>
+                                        {
+                                            if matches!(
+                                                run_rpc_with_timeout_or_shutdown(
+                                                    &lightbar_shutdown,
+                                                    write_rpc_timeout_duration(),
+                                                    lightbar_proxy.trigger_lightbar_animation(false),
+                                                )
+                                                .await,
+                                                Some(Err(_))
+                                            ) {
+                                                warn!("Failed or timed out triggering legacy lightbar notification animation");
+                                            }
+                                        }
+                                        Some(Err(_)) => {
+                                            warn!("Failed or timed out triggering lightbar notification animation");
+                                        }
+                                        _ => {}
                                     }
                                 }));
                             }
