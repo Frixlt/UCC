@@ -450,11 +450,12 @@ impl PowerPolicy {
             }
         }
 
-        let profile_state = if !manual_overridden && water_cooler_connected {
-            ProfileState::Wc
-        } else {
-            effective
-        };
+        let profile_state =
+            if !manual_overridden && water_cooler_connected && effective != ProfileState::Bat {
+                ProfileState::Wc
+            } else {
+                effective
+            };
 
         PolicyStateDecision {
             source,

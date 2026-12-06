@@ -412,6 +412,10 @@ impl TxJournal {
                         || matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied)
                     {
                         unresolved_tx_ids.push(prev_tx);
+                    } else if outcome == TxOutcome::Committed {
+                        // A later cleanly ConfirmedApplied transaction supersedes historical
+                        // rollback/compensation anomalies so restarts are not permanently locked (#80).
+                        unresolved_tx_ids.clear();
                     }
                     scratch.clear();
                     cur_has_uncompensated_superseded = false;
@@ -436,6 +440,8 @@ impl TxJournal {
                 || matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied)
             {
                 unresolved_tx_ids.push(prev_tx);
+            } else if outcome == TxOutcome::Committed {
+                unresolved_tx_ids.clear();
             }
         }
 

@@ -141,6 +141,7 @@ impl ProfileTxEngine {
                 if !report.unresolved_tx_ids.is_empty() {
                     state_store.commit_transition(|st| {
                         st.applied.mode_reapply_pending = true;
+                        st.applied.durability_unknown = true;
                         *st.transition_status = TransitionStatus::Unknown;
                     });
                 }

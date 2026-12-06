@@ -402,6 +402,56 @@ impl LeaseManager {
         })
     }
 
+    /// Atomically revokes all active (non-expired) leases matching `predicate` for which
+    /// `caller` is authorized (`owner / privileged admin / Zone1Core`; `Safety` leases require
+    /// `TrustZone::Zone1Core`), under a single internal mutex acquisition.
+    ///
+    /// Eliminates the TOCTOU window between `active_leases()` snapshot and per-ID release.
+    #[must_use]
+    pub fn revoke_matching<F>(
+        &self,
+        caller: &AuthContext,
+        now_awake_ns: u64,
+        mut predicate: F,
+    ) -> usize
+    where
+        F: FnMut(&LeaseHandle) -> bool,
+    {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked(&mut st, now_awake_ns);
+        let is_core_zone = caller.trust_zone == TrustZone::Zone1Core;
+        let is_admin = is_core_zone || caller.principal.is_privileged_admin();
+        let to_remove: Vec<u64> = st
+            .leases
+            .iter()
+            .filter_map(|(&lease_id, existing)| {
+                if !predicate(existing) {
+                    return None;
+                }
+                if existing.priority == LeasePriority::Safety && !is_core_zone {
+                    return None;
+                }
+                let is_owner = existing.principal == caller.principal.quota_key;
+                if !is_owner && !is_admin {
+                    return None;
+                }
+                Some(lease_id)
+            })
+            .collect();
+        let revoked = to_remove.len();
+        if revoked > 0 {
+            for lease_id in to_remove {
+                st.leases.remove(&lease_id);
+                st.core_lease_ids.remove(&lease_id);
+            }
+            if st.leases.is_empty() {
+                st.min_expiry_awake_ns = u64::MAX;
+            }
+            st.generation = st.generation.saturating_add(1);
+        }
+        revoked
+    }
+
     /// Renews TTL of an active lease (`M16 §4.4`).
     pub fn renew(
         &self,

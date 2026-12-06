@@ -1084,3 +1084,126 @@ fn round3_lease_restore_snapshot_does_not_resurrect_revoked_session() {
     lm.restore_snapshot(snap);
     assert_eq!(lm.active_count(3_000), 0);
 }
+
+#[test]
+fn issue_80_historical_compensation_failed_superseded_by_later_committed_tx_and_unrecovered_sets_durability_unknown(
+) {
+    use ucc_contracts::{JournalEntry, OpId, ResourceKey, ResourceValue, WriteState};
+    let dir = tempfile::tempdir().unwrap();
+    let jpath = dir.path().join("tx_journal.json");
+    let journal = Arc::new(TxJournal::new(&jpath));
+
+    // Scenario A: tx_id=2 ends in CompensationFailed, followed by clean tx_id=3 ConfirmedApplied.
+    let mut e2 = JournalEntry {
+        op_id: OpId(1),
+        resource: ResourceKey("profile.tdp".into()),
+        expected_resource_rev: 1,
+        baseline_value: ResourceValue::I64(45),
+        target_value: ResourceValue::I64(210),
+        state: WriteState::Dispatched,
+    };
+    journal.append_durable(2, &e2).unwrap();
+    e2.state = WriteState::CompensationFailed;
+    journal.append_durable(2, &e2).unwrap();
+
+    let e3 = JournalEntry {
+        op_id: OpId(1),
+        resource: ResourceKey("profile.tdp".into()),
+        expected_resource_rev: 2,
+        baseline_value: ResourceValue::I64(45),
+        target_value: ResourceValue::I64(65),
+        state: WriteState::ConfirmedApplied,
+    };
+    journal.append_durable(3, &e3).unwrap();
+
+    let replay_a = journal.replay_and_recover().unwrap();
+    assert!(
+        replay_a.unresolved_tx_ids.is_empty(),
+        "historical CompensationFailed superseded by later ConfirmedApplied must not lock out restarts: {:?}",
+        replay_a.unresolved_tx_ids
+    );
+    let store_a = Arc::new(StateStore::new(StateSnapshot::default()));
+    let _engine_a = ProfileTxEngine::new(Arc::clone(&store_a), Arc::clone(&journal));
+    assert!(!store_a.load().applied.durability_unknown);
+    assert!(!store_a.load().applied.mode_reapply_pending);
+
+    // Scenario B: a subsequent unrecovered CompensationFailed (tx_id=4) with no later Committed tx
+    // MUST stay unresolved and surface durability_unknown=true + TransitionStatus::Unknown.
+    let mut e4 = e2;
+    e4.state = WriteState::CompensationFailed;
+    journal.append_durable(4, &e4).unwrap();
+
+    let replay_b = journal.replay_and_recover().unwrap();
+    assert_eq!(replay_b.unresolved_tx_ids, vec![4]);
+    let store_b = Arc::new(StateStore::new(StateSnapshot::default()));
+    let _engine_b = ProfileTxEngine::new(Arc::clone(&store_b), Arc::clone(&journal));
+    let snap_b = store_b.load();
+    assert!(snap_b.applied.durability_unknown);
+    assert!(snap_b.applied.mode_reapply_pending);
+    assert_eq!(snap_b.transition_status, TransitionStatus::Unknown);
+}
+
+#[test]
+fn handoff_lease_manager_revoke_matching_atomic_and_preserves_safety() {
+    let lm = LeaseManager::new(LeaseQuotas::default());
+    let root_ext = AuthContext {
+        principal: CallerPrincipal::unix_uid(0, None),
+        granted: PrivilegeLevel::ManageHardware,
+        trust_zone: TrustZone::Zone2Extension,
+    };
+    let core = AuthContext {
+        principal: CallerPrincipal::unix_uid(0, None),
+        granted: PrivilegeLevel::ManageHardware,
+        trust_zone: TrustZone::Zone1Core,
+    };
+
+    let _ = lm
+        .acquire(
+            ucc_contracts::LeaseRequest {
+                resource: ucc_contracts::LeaseResource::TempProfile,
+                priority: ucc_contracts::LeasePriority::User,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                principal: CallerPrincipal::unix_uid(1000, Some(":1.42".into())),
+                session: None,
+                ttl_ms: Some(60_000),
+                revoke_on_power_state_change: true,
+                is_active_console: false,
+                payload: json!({ "profile_id": "custom-1" }),
+            },
+            1_000,
+        )
+        .unwrap();
+    let _ = lm
+        .acquire(
+            ucc_contracts::LeaseRequest {
+                resource: ucc_contracts::LeaseResource::TempProfile,
+                priority: ucc_contracts::LeasePriority::Safety,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                principal: CallerPrincipal::internal("thermal"),
+                session: None,
+                ttl_ms: Some(60_000),
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({ "profile_id": "custom-1" }),
+            },
+            1_000,
+        )
+        .unwrap();
+
+    // Zone2Extension root admin revokes User matching lease but MUST NOT touch Safety lease.
+    let revoked_ext = lm.revoke_matching(&root_ext, 2_000, |h| {
+        h.resource == ucc_contracts::LeaseResource::TempProfile
+            && h.payload.get("profile_id").and_then(|v| v.as_str()) == Some("custom-1")
+    });
+    assert_eq!(revoked_ext, 1);
+    let (_, remaining) = lm.active_leases(2_000);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].priority, ucc_contracts::LeasePriority::Safety);
+
+    // Zone1Core can revoke Safety lease.
+    let revoked_core = lm.revoke_matching(&core, 2_000, |h| {
+        h.resource == ucc_contracts::LeaseResource::TempProfile
+    });
+    assert_eq!(revoked_core, 1);
+    assert!(lm.active_leases(2_000).1.is_empty());
+}
