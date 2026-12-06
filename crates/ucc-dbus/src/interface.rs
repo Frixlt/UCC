@@ -37,7 +37,19 @@ pub enum OffloadLane {
 pub(crate) fn effective_required_privilege(
     payload: &ucc_contracts::ActionPayload,
 ) -> ucc_contracts::PrivilegeLevel {
-    payload.required_privilege()
+    use ucc_contracts::{ActionPayload, CoreCommand, PrivilegeLevel};
+    match payload {
+        ActionPayload::Core(
+            CoreCommand::ApplyProfile { profile_json, .. }
+            | CoreCommand::AddCustomProfile { profile_json, .. }
+            | CoreCommand::SaveCustomProfile { profile_json, .. }
+            | CoreCommand::UpdateCustomProfile { profile_json, .. },
+        ) => match validate_and_classify_profile_json(profile_json) {
+            Ok((_, true)) | Err(_) => PrivilegeLevel::ManageHardware,
+            Ok((_, false)) => PrivilegeLevel::Control,
+        },
+        _ => payload.required_privilege(),
+    }
 }
 
 /// Maps typed M16 `ActionPayload` to its isolated `OffloadLane` (`DEEP-02`).

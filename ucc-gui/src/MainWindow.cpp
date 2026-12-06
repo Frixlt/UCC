@@ -277,8 +277,8 @@ void MainWindow::setupUI()
   auto *sideLayout=new QVBoxLayout(sidebar);sideLayout->setContentsMargins(12,28,12,20);
   auto *brand=new QLabel("ucc-rusted",sidebar);brand->setObjectName("brand");
   sideLayout->addWidget(brand);sideLayout->addSpacing(12);
-  auto *device=new QLabel("ucc-rusted",sidebar);device->setWordWrap(true);device->setObjectName("muted");
-  sideLayout->addWidget(device);sideLayout->addSpacing(20);
+  m_sidebarDeviceLabel=new QLabel("ucc-rusted",sidebar);m_sidebarDeviceLabel->setWordWrap(true);m_sidebarDeviceLabel->setObjectName("muted");
+  sideLayout->addWidget(m_sidebarDeviceLabel);sideLayout->addSpacing(20);
   auto *navigation=new QListWidget(sidebar);navigation->setObjectName("navigation");
   navigation->setIconSize(QSize(24,24));
   const QStringList labels={"Overview","Profiles","Cooler Settings","Watercool Settings","Monitor","Lighting","Power & Devices","Battery & Processes","Experimental"};
@@ -489,32 +489,8 @@ void MainWindow::setupUI()
   // Connect tab changes to control monitoring
   connect( m_tabs, &QTabWidget::currentChanged, this, &MainWindow::onTabChanged );
 
-  // Fetch system hardware info from daemon and pass to DashboardTab
+  // System hardware info is fetched asynchronously in fetchStartupCapabilities() (#71).
   QString laptopModel, boardName, cpuModel, dGpuModel, iGpuModel;
-  if ( auto sysInfoJson = m_UccdClient->getSystemInfoJSON() )
-  {
-    QJsonDocument doc = QJsonDocument::fromJson(
-      QByteArray::fromRawData( sysInfoJson->data(), static_cast< qsizetype >( sysInfoJson->size() ) ) );
-    if ( doc.isObject() )
-    {
-      m_systemInfoLoaded = true;
-      const QJsonObject obj = doc.object();
-      laptopModel = obj.value( "laptopModel" ).toString();
-      boardName   = obj.value( "boardName" ).toString();
-      if (!laptopModel.isEmpty()) device->setText(laptopModel);
-      cpuModel    = obj.value( "cpuModel" ).toString();
-      dGpuModel   = obj.value( "dGpuModel" ).toString();
-      iGpuModel   = obj.value( "iGpuModel" ).toString();
-      m_tccSupported = obj.value( "tccSupported" ).toBool( false );
-      const int minC = obj.value( "tccMinC" ).toInt( 80 );
-      const int maxC = obj.value( "tccMaxC" ).toInt( 105 );
-      if ( minC > 0 && maxC >= minC )
-      {
-        m_tccMinC = minC;
-        m_tccMaxC = maxC;
-      }
-    }
-  }
 
   // Now create DashboardTab (daemon-backed water cooler; no controller pointer)
   m_dashboardTab = new DashboardTab( m_systemMonitor.get(), m_profileManager.get(), m_waterCoolerSupported,
@@ -1193,7 +1169,7 @@ void MainWindow::setupProfilesPage()
 
   QLabel *coresLabel = new QLabel( "Number of logical cores" );
   QHBoxLayout *coresLayout = new QHBoxLayout();
-  const int nCores = m_UccdClient->getCpuCoreCount().value_or( 1 );
+  const int nCores = 1; // Updated asynchronously from GetCpuCoreCount in fetchStartupCapabilities() (#71).
   m_cpuCoresSlider = new QSlider( Qt::Horizontal );
   m_cpuCoresSlider->setMinimum( 1 );
   m_cpuCoresSlider->setMaximum( nCores > 0 ? nCores : 1 );
@@ -1734,48 +1710,62 @@ void MainWindow::connectSignals()
 
 void MainWindow::populateGovernorCombo()
 {
-  if ( !m_governorCombo )
+  if ( !m_governorCombo || !m_UccdClient || !m_UccdClient->isConnected() )
     return;
 
-  const QString previous = m_governorCombo->currentData().toString();
-  const QSignalBlocker blocker( m_governorCombo );
-  m_governorCombo->clear();
-
-  if ( auto governors = m_UccdClient->getAvailableCpuGovernors(); governors && !governors->empty() )
-  {
-    for ( const auto &gov : *governors )
-      m_governorCombo->addItem( QString::fromStdString( gov ), QString::fromStdString( gov ) );
-  }
-
-  if ( !previous.isEmpty() )
-  {
-    const int idx = m_governorCombo->findData( previous );
-    if ( idx >= 0 )
-      m_governorCombo->setCurrentIndex( idx );
-  }
+  const quint64 gen = ++m_governorReadGen;
+  readUccdAsync( this, QStringLiteral( "GetAvailableCpuGovernors" ), {},
+    [this, gen]( std::optional< QVariant > val ) {
+      if ( m_closing || gen != m_governorReadGen || !m_governorCombo || !val )
+        return;
+      QString previous = m_governorCombo->currentData().toString();
+      if ( previous.isEmpty() && m_profileManager && !m_currentLoadedProfile.isEmpty() )
+      {
+        if ( const auto profObj = m_profileManager->profileObjectById( m_currentLoadedProfile ) )
+          previous = profObj->value( QStringLiteral( "cpu" ) ).toObject().value( QStringLiteral( "governor" ) ).toString();
+      }
+      const QSignalBlocker blocker( m_governorCombo );
+      m_governorCombo->clear();
+      const QStringList governors = val->toStringList();
+      for ( const QString &gov : governors )
+        m_governorCombo->addItem( gov, gov );
+      if ( !previous.isEmpty() )
+      {
+        const int idx = m_governorCombo->findData( previous );
+        if ( idx >= 0 )
+          m_governorCombo->setCurrentIndex( idx );
+      }
+    } );
 }
 
 void MainWindow::populateEppCombo()
 {
-  if ( !m_eppCombo )
+  if ( !m_eppCombo || !m_UccdClient || !m_UccdClient->isConnected() )
     return;
 
-  const QString previous = m_eppCombo->currentData().toString();
-  const QSignalBlocker blocker( m_eppCombo );
-  m_eppCombo->clear();
-
-  if ( auto epps = m_UccdClient->getAvailableEPPs(); epps && !epps->empty() )
-  {
-    for ( const auto &epp : *epps )
-      m_eppCombo->addItem( QString::fromStdString( epp ), QString::fromStdString( epp ) );
-  }
-
-  if ( !previous.isEmpty() )
-  {
-    const int idx = m_eppCombo->findData( previous );
-    if ( idx >= 0 )
-      m_eppCombo->setCurrentIndex( idx );
-  }
+  const quint64 gen = ++m_eppReadGen;
+  readUccdAsync( this, QStringLiteral( "GetAvailableEPPs" ), {},
+    [this, gen]( std::optional< QVariant > val ) {
+      if ( m_closing || gen != m_eppReadGen || !m_eppCombo || !val )
+        return;
+      QString previous = m_eppCombo->currentData().toString();
+      if ( previous.isEmpty() && m_profileManager && !m_currentLoadedProfile.isEmpty() )
+      {
+        if ( const auto profObj = m_profileManager->profileObjectById( m_currentLoadedProfile ) )
+          previous = profObj->value( QStringLiteral( "cpu" ) ).toObject().value( QStringLiteral( "energyPerformancePreference" ) ).toString();
+      }
+      const QSignalBlocker blocker( m_eppCombo );
+      m_eppCombo->clear();
+      const QStringList epps = val->toStringList();
+      for ( const QString &epp : epps )
+        m_eppCombo->addItem( epp, epp );
+      if ( !previous.isEmpty() )
+      {
+        const int idx = m_eppCombo->findData( previous );
+        if ( idx >= 0 )
+          m_eppCombo->setCurrentIndex( idx );
+      }
+    } );
 }
 
 std::optional< double > MainWindow::parseMonitorValue( const QString &str )
@@ -3402,6 +3392,7 @@ void MainWindow::fetchStartupCapabilities()
     QStringLiteral( "GetNVIDIAPowerCTRLMaxPowerLimit" ),
     QStringLiteral( "GetDisplayModesJSON" ),
     QStringLiteral( "GetCpuFrequencyLimitsJSON" ),
+    QStringLiteral( "GetCpuCoreCount" ),
     QStringLiteral( "GetPowerDeviceSettingsJSON" )
   };
   if ( !m_systemInfoLoaded )
@@ -3436,10 +3427,46 @@ void MainWindow::fetchStartupCapabilities()
       {
         m_systemInfoLoaded = true;
         const QJsonObject sysObj = sysDoc.object();
+        m_laptopModel = sysObj.value( "laptopModel" ).toString();
+        m_boardName   = sysObj.value( "boardName" ).toString();
+        if ( m_sidebarDeviceLabel && !m_laptopModel.isEmpty() )
+          m_sidebarDeviceLabel->setText( m_laptopModel );
+        if ( m_dashboardTab )
+        {
+          m_dashboardTab->setSystemInfo(
+            sysObj.value( "cpuModel" ).toString(),
+            sysObj.value( "dGpuModel" ).toString(),
+            sysObj.value( "iGpuModel" ).toString() );
+        }
+        const bool hwCalibrated =
+          m_boardName == QLatin1String( "YAOSHI Series-X6AR55xY" )
+          || m_laptopModel.contains( QLatin1String( "MECHREVO YAOSHI Series-X6AR55xY" ) );
+        if ( hwCalibrated != m_keyboardHardwareCalibrated )
+        {
+          m_keyboardHardwareCalibrated = hwCalibrated;
+          syncKeyboardVisualizerLayout();
+        }
         applyTccCapabilities(
           sysObj.value( "tccSupported" ).toBool( false ),
           sysObj.value( "tccMinC" ).toInt( 80 ),
           sysObj.value( "tccMaxC" ).toInt( 105 ) );
+      }
+    }
+
+    if ( values.contains( QStringLiteral( "GetCpuCoreCount" ) ) && m_cpuCoresSlider )
+    {
+      const int nCores = values.value( QStringLiteral( "GetCpuCoreCount" ) ).toInt();
+      if ( nCores >= 1 )
+      {
+        const QSignalBlocker blocker( m_cpuCoresSlider );
+        const bool wasDefaultMax = ( m_cpuCoresSlider->value() == m_cpuCoresSlider->maximum() );
+        m_cpuCoresSlider->setMaximum( nCores );
+        if ( wasDefaultMax && !m_profileChanged )
+        {
+          m_cpuCoresSlider->setValue( nCores );
+          if ( m_cpuCoresValue )
+            m_cpuCoresValue->setText( QString::number( nCores ) );
+        }
       }
     }
 
@@ -4494,15 +4521,8 @@ void MainWindow::onUccdConnectionChanged( bool connected )
 
   updateCtgpVisibility();
 
-  if ( !m_initializing && m_cpuCoresSlider && m_UccdClient )
-  {
-    const int nCores = m_UccdClient->getCpuCoreCount().value_or( 0 );
-    if ( nCores >= 1 )
-    {
-      const QSignalBlocker blocker( m_cpuCoresSlider );
-      m_cpuCoresSlider->setMaximum( nCores );
-    }
-  }
+  if ( !m_keyboardBacklightInitialized )
+    refreshKeyboardBacklightCapabilitiesAsync();
   if ( m_cpuCoreSelection && !m_cpuCoreSelection->isAvailable() )
     m_cpuCoreSelection->reloadTopology();
 
@@ -4542,26 +4562,28 @@ void MainWindow::onCopyFanProfileClicked()
   if ( currentName.endsWith(" [Built-in]") )
     currentName = currentName.left( currentName.size() - 11 ); // 11 is length of " [Built-in]"
 
-  // Get the current profile data
-  QString json = m_profileManager->getFanProfile( currentProfileId );
-  if ( json.isEmpty() ) {
-    QMessageBox::warning(this, "Error", "Failed to get fan profile data.");
-    return;
-  }
+  auto copyWithJson = [this, currentName]( const QString &json ) {
+    if ( m_closing || !m_fanControlTab || !m_fanControlTab->fanProfileCombo() )
+      return;
+    const QString trimmed = json.trimmed();
+    if ( trimmed.isEmpty() || trimmed == QLatin1String( "{}" ) ) {
+      QMessageBox::warning( this, "Error", "Failed to get fan profile data." );
+      return;
+    }
 
-  // Generate new name: "New {name}" with optional incrementing number
-  QString baseName = QString("New %1").arg(currentName);
-  QString profileName = baseName;
-  int counter = 1;
-  while ( m_fanControlTab->fanProfileCombo()->findText( profileName ) != -1 ) {
-    profileName = QString("%1 %2").arg(baseName).arg(counter);
-    counter++;
-  }
+    // Generate new name: "New {name}" with optional incrementing number
+    QString baseName = QString( "New %1" ).arg( currentName );
+    QString profileName = baseName;
+    int counter = 1;
+    while ( m_fanControlTab->fanProfileCombo()->findText( profileName ) != -1 ) {
+      profileName = QString( "%1 %2" ).arg( baseName ).arg( counter );
+      counter++;
+    }
 
-  // Save it under the new name with a new ID
-  QString newId = QUuid::createUuid().toString( QUuid::WithoutBraces );
-  m_profileManager->setFanProfileAsync( newId, profileName, json, this,
-    [this, newId, profileName]( bool ok, const QString & ) {
+    // Save it under the new name with a new ID
+    QString newId = QUuid::createUuid().toString( QUuid::WithoutBraces );
+    m_profileManager->setFanProfileAsync( newId, profileName, trimmed, this,
+      [this, newId, profileName]( bool ok, const QString & ) {
       if ( m_closing ) return;
       if ( ok ) {
         if ( m_fanControlTab && m_fanControlTab->fanProfileCombo() ) {
@@ -4578,6 +4600,16 @@ void MainWindow::onCopyFanProfileClicked()
         QMessageBox::warning(this, "Error", "Failed to copy profile to new custom profile.");
       }
     } );
+  };
+
+  if ( const auto cached = m_profileManager->cachedFanProfile( currentProfileId );
+       cached && !cached->trimmed().isEmpty() && cached->trimmed() != QLatin1String( "{}" ) )
+  {
+    copyWithJson( *cached );
+    return;
+  }
+
+  m_profileManager->fetchBuiltinFanProfileAsync( currentProfileId, this, copyWithJson );
 }
 
 void MainWindow::onApplyFanProfilesClicked()

@@ -1210,13 +1210,26 @@ void ProfileManager::prefetchBuiltinFanProfilesAsync( quint64 refreshGen, std::f
     return;
   }
 
-  auto remaining = std::make_shared< int >( static_cast< int >( pendingIds.size() ) );
-  auto finish = std::make_shared< std::function< void() > >( std::move( done ) );
+  struct PrefetchState {
+    QStringList ids;
+    int nextIndex = 0;
+    int remaining = 0;
+    std::function< void() > finish;
+    std::function< void() > launchNext;
+  };
+  auto state = std::make_shared< PrefetchState >();
+  state->ids = std::move( pendingIds );
+  state->remaining = static_cast< int >( state->ids.size() );
+  state->finish = std::move( done );
   QPointer< ProfileManager > self( this );
-  for ( const QString &id : pendingIds )
-  {
+  state->launchNext = [this, self, refreshGen, state]() {
+    if ( !self || refreshGen != m_refreshGen )
+      return;
+    if ( state->nextIndex >= state->ids.size() )
+      return;
+    const QString id = state->ids.at( state->nextIndex++ );
     readUccdAsync( this, QStringLiteral( "GetFanProfile" ), { id },
-      [this, self, refreshGen, id, remaining, finish]( std::optional< QVariant > val ) {
+      [this, self, refreshGen, id, state]( std::optional< QVariant > val ) {
         if ( !self || refreshGen != m_refreshGen )
           return;
         if ( val )
@@ -1225,10 +1238,23 @@ void ProfileManager::prefetchBuiltinFanProfilesAsync( quint64 refreshGen, std::f
           if ( !s.isEmpty() && s != QLatin1String( "{}" ) )
             m_builtinFanProfileCache.insert( id, s );
         }
-        if ( --(*remaining) == 0 && *finish )
-          (*finish)();
+        if ( --state->remaining == 0 )
+        {
+          auto cb = std::move( state->finish );
+          state->launchNext = nullptr;
+          if ( cb )
+            cb();
+        }
+        else if ( state->launchNext )
+        {
+          state->launchNext();
+        }
       } );
-  }
+  };
+  constexpr int kMaxPrefetchInFlight = 4;
+  const int initialBatch = std::min( kMaxPrefetchInFlight, static_cast< int >( state->ids.size() ) );
+  for ( int i = 0; i < initialBatch; ++i )
+    state->launchNext();
 }
 
 QString ProfileManager::getFanProfile( const QString &fanProfileId )

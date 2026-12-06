@@ -931,22 +931,26 @@ impl LiveUccdBackend {
                     if guard.is_some_and(|p| p.mode == mux.boot_mode) {
                         *guard = None;
                     }
-                    if guard.is_none() {
-                        if let Some(oem_mode) =
-                            ucc_hardware::read_uniwill_oem_mux_mode(&self.sys_root)
-                        {
-                            if !ucc_hardware::oem_mux_mode_matches_boot_mode(
-                                oem_mode,
-                                mux.boot_mode,
-                            ) {
-                                *guard = Some(super::PendingMuxChange {
-                                    mode: oem_mode,
-                                    cold_reboot_required: false,
-                                });
-                            }
-                        }
-                    }
-                    *guard
+                    let tracked = *guard;
+                    drop(guard);
+                    // Keep GetMuxStateJSON read-only with respect to `pending_mux_boot_mode` so an
+                    // unverified OEM byte never poisons `prev_pending` in `set_mux_boot_mode_impl`.
+                    tracked.or_else(|| {
+                        ucc_hardware::read_uniwill_oem_mux_mode(&self.sys_root).and_then(
+                            |oem_mode| {
+                                (!ucc_hardware::oem_mux_mode_matches_boot_mode(
+                                    oem_mode,
+                                    mux.boot_mode,
+                                ))
+                                .then_some(
+                                    super::PendingMuxChange {
+                                        mode: oem_mode,
+                                        cold_reboot_required: false,
+                                    },
+                                )
+                            },
+                        )
+                    })
                 };
                 serde_json::json!({
                     "available": true,

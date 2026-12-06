@@ -2161,6 +2161,7 @@ impl LiveUccdBackend {
                 drop(cfg_mgr_guard);
                 return ApplyOutcome::OutcomeUnknown;
             }
+
             // C05 (#57 / #76): Gate `settings.json` replacement on a durable unresolved
             // `Dispatched` journal fence, and only record terminal `ConfirmedApplied` AFTER both
             // `renameat` and parent-directory `fsync` succeed. If replacement/fsync fails after
@@ -2407,6 +2408,7 @@ impl LiveUccdBackend {
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || !lifecycle_ok
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -3297,7 +3299,7 @@ impl LiveUccdBackend {
         let prev_profile_id = self.read_rw(&self.active_profile).id.clone();
         let entry = ucc_contracts::JournalEntry {
             op_id: ucc_contracts::OpId(1),
-            resource: ucc_contracts::ResourceKey::new(format!("profile:{target_profile_id}")),
+            resource: ucc_contracts::ResourceKey::new("profile:active"),
             expected_resource_rev: self.facade.state_store().load().published_revision,
             baseline_value: ucc_contracts::ResourceValue::Text(prev_profile_id),
             target_value: ucc_contracts::ResourceValue::Text(target_profile_id.to_string()),

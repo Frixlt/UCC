@@ -63,6 +63,7 @@ override_dh_auto_install:
 override_dh_installsystemd:
 	dh_installsystemd uccd.service
 	dh_installsystemd --no-start uccd-sleep.service
+	dh_installsystemd --no-enable --no-start uccd-pre-sleep.service
 
 override_dh_installsystemduser:
 	dh_installsystemduser --no-enable --no-start

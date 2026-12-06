@@ -122,6 +122,9 @@ namespace ucc
     void setupKeyboardBacklightPage( QTabWidget *targetTabs = nullptr,
                                      const QString &boardName = QString(),
                                      const QString &laptopModel = QString() );
+    void refreshKeyboardBacklightCapabilitiesAsync();
+    void applyKeyboardBacklightInfo( const QString &infoJson );
+    void connectKeyboardHardwareSignals();
     void refreshKeyboardLightingState();
     void connectKeyboardBacklightPageWidgets();
     void syncKeyboardVisualizerLayout();
@@ -273,7 +276,19 @@ namespace ucc
     QSlider *m_odmPowerLimit3Slider = nullptr;
     QLabel *m_odmPowerLimit3Value = nullptr;
 
+    // Sidebar device label & async system info cache
+    QLabel *m_sidebarDeviceLabel = nullptr;
+    QString m_boardName;
+    QString m_laptopModel;
+
     // Keyboard backlight widgets
+    QWidget *m_keyboardWidget = nullptr;
+    QLabel *m_keyboardStatusLabel = nullptr;
+    bool m_keyboardBacklightInitialized = false;
+    bool m_keyboardHardwareSignalsConnected = false;
+    quint64 m_kbInfoReadGen = 0;
+    quint64 m_governorReadGen = 0;
+    quint64 m_eppReadGen = 0;
     QSlider *m_keyboardBrightnessSlider = nullptr;
     QLabel *m_keyboardBrightnessValueLabel = nullptr;
     QPushButton *m_keyboardColorButton = nullptr;

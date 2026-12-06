@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -e
+
+if [ "$1" = "purge" ]; then
+    if command -v deb-systemd-helper >/dev/null 2>&1; then
+        deb-systemd-helper purge uccd-pre-sleep.service >/dev/null 2>&1 || true
+    fi
+    for _ucc_t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
+        rm -f "/etc/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service"               "/run/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service"
+    done
+fi
+
+#DEBHELPER#

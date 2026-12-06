@@ -71,8 +71,14 @@ void MainWindow::syncKeyboardVisualizerLayout()
            this, &MainWindow::onKeyboardVisualizerColorsChanged );
 }
 
-void MainWindow::connectKeyboardBacklightPageWidgets()
+void MainWindow::connectKeyboardHardwareSignals()
 {
+  if ( m_keyboardHardwareSignalsConnected )
+    return;
+  if ( !m_keyboardBrightnessSlider && !m_keyboardColorButton && !m_keyboardVisualizer )
+    return;
+  m_keyboardHardwareSignalsConnected = true;
+
   if(m_keyboardBrightnessSlider) connect( m_keyboardBrightnessSlider, &QSlider::valueChanged,
            this, &MainWindow::onKeyboardBrightnessChanged );
   if (m_keyboardBrightnessSlider) connect(m_keyboardBrightnessSlider, &QSlider::sliderReleased,
@@ -83,6 +89,11 @@ void MainWindow::connectKeyboardBacklightPageWidgets()
 
   if(m_keyboardVisualizer) connect( m_keyboardVisualizer, &KeyboardVisualizerWidget::colorsChanged,
            this, &MainWindow::onKeyboardVisualizerColorsChanged );
+}
+
+void MainWindow::connectKeyboardBacklightPageWidgets()
+{
+  connectKeyboardHardwareSignals();
 
   connect( m_keyboardProfileCombo, QOverload< int >::of( &QComboBox::currentIndexChanged ),
            this, [this]( int index ) {
@@ -154,84 +165,16 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs,
   auto *lightingTitle=new QLabel("Keyboard backlight");lightingTitle->setObjectName("cardTitle");lightingLayout->addWidget(lightingTitle);
   mainLayout->addWidget(lightingCard);
 
-  // Check if keyboard backlight is supported
-  if ( auto info = m_UccdClient->getKeyboardBacklightInfo() )
-  {
-    // Parse the JSON to get capabilities
-    if ( QJsonDocument doc = QJsonDocument::fromJson( QString::fromStdString( *info ).toUtf8() ); doc.isObject() )
-    {
-      QJsonObject caps = doc.object();
-      int zones = caps["zones"].toInt();
-      int maxBrightness = caps["maxBrightness"].toInt();
-      int maxRed = caps["maxRed"].toInt();
-      int maxGreen = caps["maxGreen"].toInt();
-      int maxBlue = caps["maxBlue"].toInt();
+  if ( !boardName.isEmpty() )
+    m_boardName = boardName;
+  if ( !laptopModel.isEmpty() )
+    m_laptopModel = laptopModel;
+  m_keyboardWidget = keyboardWidget;
+  m_keyboardLightingLayout = lightingLayout;
+  m_keyboardStatusLabel = new QLabel( "Keyboard backlight not available." );
+  lightingLayout->addWidget( m_keyboardStatusLabel );
 
-      if ( zones > 0 )
-      {
-        QHBoxLayout *brightnessLayout = new QHBoxLayout();
-        brightnessLayout->setContentsMargins(0,16,0,0);
-        brightnessLayout->setSpacing(12);
-
-        QLabel *brightnessLabel = new QLabel( "Brightness:" );
-        m_keyboardBrightnessSlider = new QSlider( Qt::Horizontal );
-        m_keyboardBrightnessSlider->setMinimum( 0 );
-        m_keyboardBrightnessSlider->setMaximum( maxBrightness );
-        const bool keyboardEditable = m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview;
-        m_keyboardBrightnessSlider->setValue( maxBrightness );
-        m_keyboardBrightnessSlider->setEnabled( keyboardEditable );
-        m_keyboardBrightnessValueLabel = new QLabel( QString::number( maxBrightness ) );
-        m_keyboardBrightnessValueLabel->setMinimumWidth( 40 );
-
-        brightnessLayout->addWidget( brightnessLabel );
-        brightnessLayout->addWidget( m_keyboardBrightnessSlider, 1 );
-        brightnessLayout->addWidget( m_keyboardBrightnessValueLabel );
-        FluentTheme::styleSliderRow(brightnessLayout,m_keyboardBrightnessValueLabel);
-
-        // Global color controls for RGB keyboards
-        if ( maxRed > 0 && maxGreen > 0 && maxBlue > 0 )
-        {
-          m_keyboardColorLabel = new QLabel( "Color:" );
-          m_keyboardColorLabel->setObjectName("muted");
-          m_keyboardColorButton = new QPushButton( "Choose Color" );
-          m_keyboardColorButton->setEnabled( keyboardEditable );
-          brightnessLayout->addWidget( m_keyboardColorLabel );
-          brightnessLayout->addWidget( m_keyboardColorButton );
-        }
-
-        // Keyboard visualizer
-        if ( zones > 1 )
-        {
-          m_keyboardLightingLayout = lightingLayout;
-          m_keyboardZones = zones;
-          m_keyboardMaxBrightness = maxBrightness;
-          m_keyboardLedIds = caps["ledIds"].toArray();
-          m_keyboardHardwareCalibrated =
-            boardName == QLatin1String( "YAOSHI Series-X6AR55xY" )
-            || laptopModel.contains( QLatin1String( "MECHREVO YAOSHI Series-X6AR55xY" ) );
-          m_keyboardCalibrated = m_keyboardHardwareCalibrated
-            || ( m_profileManager && m_profileManager->keyboardLayout() == QLatin1String( "frixit-mechrevo" ) );
-          m_keyboardVisualizer = new KeyboardVisualizerWidget( m_keyboardZones, m_keyboardMaxBrightness, keyboardWidget,
-                                                               m_keyboardCalibrated, m_keyboardLedIds );
-          m_keyboardVisualizer->setEnabled( keyboardEditable );
-          lightingLayout->addWidget(m_keyboardVisualizer);
-          m_keyboardVisualizer->setMinimumHeight(300);m_keyboardVisualizer->setMaximumHeight(380);
-        }
-        lightingLayout->addLayout(brightnessLayout);
-      }
-      else
-      {
-        QLabel *noSupportLabel = new QLabel( "Keyboard backlight not supported on this device." );
-        lightingLayout->addWidget(noSupportLabel);
-      }
-    }
-  }
-  else
-  {
-    QLabel *noSupportLabel = new QLabel( "Keyboard backlight not available." );
-    lightingLayout->addWidget(noSupportLabel);
-  }
-
+  refreshKeyboardBacklightCapabilitiesAsync();
   updateKeyboardProfileButtonStates();
 
   mainLayout->addStretch();
@@ -239,6 +182,116 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs,
     targetTabs->addTab( page, "Keyboard" );
   else
     m_tabs->addTab( page, "Keyboard and Hardware" );
+}
+
+void MainWindow::refreshKeyboardBacklightCapabilitiesAsync()
+{
+  if ( m_keyboardBacklightInitialized || !m_UccdClient || !m_UccdClient->isConnected() )
+    return;
+  const quint64 gen = ++m_kbInfoReadGen;
+  readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightCapabilitiesJSON" ), {},
+    [this, gen]( std::optional< QVariant > val ) {
+      if ( m_closing || gen != m_kbInfoReadGen || m_keyboardBacklightInitialized )
+        return;
+      if ( !val )
+      {
+        if ( m_keyboardStatusLabel )
+          m_keyboardStatusLabel->setText( QStringLiteral( "Keyboard backlight not available." ) );
+        return;
+      }
+      applyKeyboardBacklightInfo( val->toString() );
+    } );
+}
+
+void MainWindow::applyKeyboardBacklightInfo( const QString &infoJson )
+{
+  if ( m_keyboardBacklightInitialized || !m_keyboardLightingLayout )
+    return;
+
+  const QJsonDocument doc = QJsonDocument::fromJson( infoJson.toUtf8() );
+  if ( !doc.isObject() )
+  {
+    if ( m_keyboardStatusLabel )
+      m_keyboardStatusLabel->setText( QStringLiteral( "Keyboard backlight not available." ) );
+    return;
+  }
+
+  const QJsonObject caps = doc.object();
+  const int zones = caps["zones"].toInt();
+  const int maxBrightness = caps["maxBrightness"].toInt();
+  const int maxRed = caps["maxRed"].toInt();
+  const int maxGreen = caps["maxGreen"].toInt();
+  const int maxBlue = caps["maxBlue"].toInt();
+
+  m_keyboardBacklightInitialized = true;
+
+  if ( zones <= 0 )
+  {
+    if ( m_keyboardStatusLabel )
+      m_keyboardStatusLabel->setText( QStringLiteral( "Keyboard backlight not supported on this device." ) );
+    updateKeyboardProfileButtonStates();
+    return;
+  }
+
+  if ( m_keyboardStatusLabel )
+  {
+    m_keyboardLightingLayout->removeWidget( m_keyboardStatusLabel );
+    m_keyboardStatusLabel->deleteLater();
+    m_keyboardStatusLabel = nullptr;
+  }
+
+  QHBoxLayout *brightnessLayout = new QHBoxLayout();
+  brightnessLayout->setContentsMargins( 0, 16, 0, 0 );
+  brightnessLayout->setSpacing( 12 );
+
+  QLabel *brightnessLabel = new QLabel( "Brightness:" );
+  m_keyboardBrightnessSlider = new QSlider( Qt::Horizontal );
+  m_keyboardBrightnessSlider->setMinimum( 0 );
+  m_keyboardBrightnessSlider->setMaximum( maxBrightness );
+  const bool keyboardEditable = m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview;
+  m_keyboardBrightnessSlider->setValue( maxBrightness );
+  m_keyboardBrightnessSlider->setEnabled( keyboardEditable );
+  m_keyboardBrightnessValueLabel = new QLabel( QString::number( maxBrightness ) );
+  m_keyboardBrightnessValueLabel->setMinimumWidth( 40 );
+
+  brightnessLayout->addWidget( brightnessLabel );
+  brightnessLayout->addWidget( m_keyboardBrightnessSlider, 1 );
+  brightnessLayout->addWidget( m_keyboardBrightnessValueLabel );
+  FluentTheme::styleSliderRow( brightnessLayout, m_keyboardBrightnessValueLabel );
+
+  if ( maxRed > 0 && maxGreen > 0 && maxBlue > 0 )
+  {
+    m_keyboardColorLabel = new QLabel( "Color:" );
+    m_keyboardColorLabel->setObjectName( "muted" );
+    m_keyboardColorButton = new QPushButton( "Choose Color" );
+    m_keyboardColorButton->setEnabled( keyboardEditable );
+    brightnessLayout->addWidget( m_keyboardColorLabel );
+    brightnessLayout->addWidget( m_keyboardColorButton );
+  }
+
+  if ( zones > 1 )
+  {
+    m_keyboardZones = zones;
+    m_keyboardMaxBrightness = maxBrightness;
+    m_keyboardLedIds = caps["ledIds"].toArray();
+    m_keyboardHardwareCalibrated =
+      m_boardName == QLatin1String( "YAOSHI Series-X6AR55xY" )
+      || m_laptopModel.contains( QLatin1String( "MECHREVO YAOSHI Series-X6AR55xY" ) );
+    m_keyboardCalibrated = m_keyboardHardwareCalibrated
+      || ( m_profileManager && m_profileManager->keyboardLayout() == QLatin1String( "frixit-mechrevo" ) );
+    m_keyboardVisualizer = new KeyboardVisualizerWidget(
+      m_keyboardZones, m_keyboardMaxBrightness, m_keyboardWidget,
+      m_keyboardCalibrated, m_keyboardLedIds );
+    m_keyboardVisualizer->setEnabled( keyboardEditable );
+    m_keyboardLightingLayout->addWidget( m_keyboardVisualizer );
+    m_keyboardVisualizer->setMinimumHeight( 300 );
+    m_keyboardVisualizer->setMaximumHeight( 380 );
+  }
+  m_keyboardLightingLayout->addLayout( brightnessLayout );
+
+  connectKeyboardHardwareSignals();
+  updateKeyboardProfileButtonStates();
+  refreshKeyboardLightingState();
 }
 
 void MainWindow::reloadKeyboardProfiles()

@@ -3,6 +3,49 @@
 set -e
 
 if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
+    # Migrate legacy uccd-pre-sleep.service wants symlinks to uccd-sleep.service on upgrade.
+    if [ -n "$2" ]; then
+        _ucc_sleep_state="$(systemctl is-enabled uccd-sleep.service 2>/dev/null || true)"
+        case "${_ucc_sleep_state}" in
+            masked|masked-runtime)
+                ;;
+            enabled)
+                systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+                systemctl enable --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+                ;;
+            enabled-runtime)
+                systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+                systemctl enable --runtime --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+                ;;
+            *)
+                _ucc_sleep_mig=""
+                for _ucc_t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
+                    if [ -L "/etc/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service" ]; then
+                        _ucc_sleep_mig="enabled"
+                        break
+                    fi
+                done
+                if [ -z "${_ucc_sleep_mig}" ]; then
+                    for _ucc_t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
+                        if [ -L "/run/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service" ]; then
+                            _ucc_sleep_mig="enabled-runtime"
+                            break
+                        fi
+                    done
+                fi
+                case "${_ucc_sleep_mig}" in
+                    enabled)
+                        systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+                        systemctl enable --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+                        ;;
+                    enabled-runtime)
+                        systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service >/dev/null 2>&1 || true
+                        systemctl enable --runtime --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+                        ;;
+                esac
+                ;;
+        esac
+    fi
     # Reload D-Bus policy before dh_installsystemd starts uccd.service so
     # /usr/share/dbus-1/system.d/com.uniwill.uccd.conf is active immediately.
     systemctl reload dbus.service >/dev/null 2>&1 || true

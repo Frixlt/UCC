@@ -195,6 +195,28 @@ impl LiveUccdBackend {
                     tracing::warn!(
                         "update_settings: ConfigManager::save durability uncertain after rename: {err}"
                     );
+                    let tx_id = self.next_journal_tx_id.fetch_add(1, Ordering::AcqRel);
+                    let entry = ucc_contracts::JournalEntry {
+                        op_id: ucc_contracts::OpId(1),
+                        resource: ucc_contracts::ResourceKey::new("settings:config"),
+                        expected_resource_rev: self.facade.state_store().load().published_revision,
+                        baseline_value: ucc_contracts::ResourceValue::Text(
+                            "settings.json".to_string(),
+                        ),
+                        target_value: ucc_contracts::ResourceValue::Text(
+                            "settings.json".to_string(),
+                        ),
+                        state: ucc_contracts::WriteState::OutcomeUnknown,
+                    };
+                    let mut io_state = self.lock_mutex(&self.tx_journal_io_lock);
+                    if let Some(parent) = self.tx_journal.path().parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = self
+                        .tx_journal
+                        .append_durable_batch(tx_id, std::slice::from_ref(&entry));
+                    io_state.0 = io_state.0.saturating_add(1);
+                    drop(io_state);
                     self.facade.mark_journal_durability_unknown();
                 } else {
                     tracing::warn!("update_settings: ConfigManager::save failed: {err}");
@@ -1347,6 +1369,9 @@ impl LiveUccdBackend {
         name: &str,
         json_str: &str,
     ) -> bool {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
         if ucc_config::is_read_only_preview()
             || self.shutting_down.load(Ordering::SeqCst)
             || json_str.len() > 1024 * 1024

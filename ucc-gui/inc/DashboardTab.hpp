@@ -62,6 +62,7 @@ namespace ucc
     void refreshDriverHealth();
     void setWaterCoolerSupported( bool supported );
     void setDriverHealth(const QJsonObject &status);
+    void setSystemInfo( const QString &cpuModel, const QString &dGpuModel, const QString &iGpuModel );
 
     static QString formatCpuLimitsSummary( int pl1W, int pl2W, int pl4W, int tccLimitC, const QString &pmscMode );
     static QString formatDGpuLimitsSummary( int ctgpW, int dynamicBoostW );
@@ -175,6 +176,7 @@ private slots:
     bool m_waterCoolerSupported = false;
 
     // System hardware info strings
+    QLabel *m_cpuModelLabel = nullptr;
     QString m_cpuModel;
     QString m_dGpuModel;
     QString m_iGpuModel;

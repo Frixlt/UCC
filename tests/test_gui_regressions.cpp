@@ -525,12 +525,16 @@ private slots:
     auto *lightingTabs = window.findChild<QTabWidget *>(QStringLiteral("lightingTabs"));
     QVERIFY(lightingTabs != nullptr);
     QSlider *brightnessSlider = nullptr;
-    for (auto *slider : lightingTabs->findChildren<QSlider *>()) {
-      if (slider->maximum() == 50) {
-        brightnessSlider = slider;
-        break;
+    auto findBrightnessSlider = [&]() -> bool {
+      for (auto *slider : lightingTabs->findChildren<QSlider *>()) {
+        if (slider->maximum() == 50) {
+          brightnessSlider = slider;
+          return true;
+        }
       }
-    }
+      return false;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(findBrightnessSlider(), 3000);
     QVERIFY2(brightnessSlider != nullptr, "Expected single-zone keyboard brightness slider (max=50)");
 
     brightnessSlider->setValue(25);

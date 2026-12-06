@@ -2517,31 +2517,49 @@ impl LiveUccdBackend {
             if active_target_now != cur_target {
                 return false;
             }
-            let ok = if active_lease.is_none() && (cur_target.is_empty() || cur_target == base_id) {
-                self.set_temp_profile_with_resume("", allow_during_resume)
-            } else {
-                let resolved = self.resolve_temp_profile_alias(&cur_target);
-                if resolved.trim().is_empty() {
+            let (expected_active_id, ok) =
+                if active_lease.is_none() && (cur_target.is_empty() || cur_target == base_id) {
+                    (
+                        base_id.to_string(),
+                        self.set_temp_profile_with_resume("", allow_during_resume),
+                    )
+                } else {
+                    let resolved = self.resolve_temp_profile_alias(&cur_target);
+                    if resolved.trim().is_empty() {
+                        return false;
+                    }
+                    let applied = self.set_temp_profile_with_resume_and_lease(
+                        &resolved,
+                        allow_during_resume,
+                        active_lease.is_some(),
+                    );
+                    (resolved, applied)
+                };
+            if ok {
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                let current_active_id = self.read_rw(&self.active_profile).id.clone();
+                if !expected_active_id.is_empty() && current_active_id != expected_active_id {
+                    // A newer profile transaction committed after our hardware write finished;
+                    // do not overwrite M16 StateStore with a stale target (#70).
                     return false;
                 }
-                self.set_temp_profile_with_resume_and_lease(
-                    &resolved,
-                    allow_during_resume,
-                    active_lease.is_some(),
-                )
-            };
-            if ok {
+                let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
                 if self.is_vendor_unsupported() && !self.cooler_suspending.load(Ordering::SeqCst) {
                     self.set_mode_reapply_pending(false);
                 }
                 let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned();
-                if self.facade.commit_reconciled_temp_profile_with_pending(
-                    &cur_target,
-                    base_id,
-                    reapply_pending,
-                ) {
+                let committed = self
+                    .facade
+                    .commit_reconciled_temp_profile_with_pending_at_epoch(
+                        &cur_target,
+                        base_id,
+                        reapply_pending,
+                        Some((&self.profile_commit_epoch, commit_epoch)),
+                    );
+                drop(_reconcile_guard);
+                if committed {
                     return true;
                 }
                 // If a concurrent M16 action changed the effective lease while we were writing
@@ -2910,7 +2928,12 @@ impl LiveUccdBackend {
                         self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                     }
                 }
-                if !self.is_lid_closed() {
+                if !self.is_lid_closed()
+                    && !self.write_aborted_by_shutdown()
+                    && !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                {
                     self.restore_lid_lighting();
                 }
             }

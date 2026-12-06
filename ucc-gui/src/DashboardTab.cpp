@@ -198,6 +198,22 @@ void DashboardTab::refreshDriverHealth()
     setDriverHealth(status.contains("healthy") ? status : unavailableDriverHealth());
   });
 }
+void DashboardTab::setSystemInfo( const QString &cpuModel, const QString &dGpuModel, const QString &iGpuModel )
+{
+  m_cpuModel = cpuModel;
+  m_dGpuModel = dGpuModel;
+  m_iGpuModel = iGpuModel;
+  if ( m_cpuModelLabel )
+    m_cpuModelLabel->setText( m_cpuModel.isEmpty() ? QStringLiteral( "Processor" ) : m_cpuModel );
+  if ( m_gpuHeaderLabel )
+  {
+    if ( m_showingIGpu )
+      m_gpuHeaderLabel->setText( m_iGpuModel.isEmpty() ? QStringLiteral( "Integrated GPU" ) : m_iGpuModel );
+    else
+      m_gpuHeaderLabel->setText( !m_dGpuModel.isEmpty() ? m_dGpuModel : ( m_iGpuModel.isEmpty() ? QStringLiteral( "Graphics processor" ) : m_iGpuModel ) );
+  }
+}
+
 void DashboardTab::setDriverHealth(const QJsonObject &status)
 {
   const bool healthy = status.value(QStringLiteral("healthy")).toBool();
@@ -288,7 +304,7 @@ void DashboardTab::setupUI()
   };
   auto *cpu=FluentTheme::createCard();auto *cpuLayout=new QVBoxLayout(cpu);cpuLayout->setContentsMargins(16,16,16,16);cpuLayout->setSpacing(0);
   auto *cpuHead=title("CPU");cpuHead->setMinimumHeight(24);cpuLayout->addWidget(cpuHead);cpuLayout->addSpacing(4);
-  auto *cpuModel=muted(m_cpuModel.isEmpty() ? "Processor" : m_cpuModel);cpuModel->setMinimumHeight(28);cpuModel->setAlignment(Qt::AlignLeft|Qt::AlignTop);cpuLayout->addWidget(cpuModel);
+  m_cpuModelLabel=muted(m_cpuModel.isEmpty() ? "Processor" : m_cpuModel);m_cpuModelLabel->setMinimumHeight(28);m_cpuModelLabel->setAlignment(Qt::AlignLeft|Qt::AlignTop);cpuLayout->addWidget(m_cpuModelLabel);
   addMetrics(cpuLayout,m_cpuTempLabel,m_fanSpeedLabel,m_cpuFrequencyLabel,m_cpuPowerLabel,&m_fanRpmLabel,"cpuFanRpmLabel");
   m_cpuLimitsSpacer=new QWidget;m_cpuLimitsSpacer->setFixedHeight(12);m_cpuLimitsSpacer->hide();
   m_cpuLimitsRow=new QWidget;m_cpuLimitsRow->setObjectName("cpuLimitsRow");m_cpuLimitsRow->setAttribute(Qt::WA_StyledBackground);
@@ -461,11 +477,14 @@ void DashboardTab::connectSignals()
   onCpuLimitsChanged();
   onDGpuLimitsChanged();
 
-  // Connect to profile manager for active profile changes
+  // Connect to profile manager for active profile changes and renames
+  auto updateActiveProfileLabel = [this]() {
+    m_activeProfileLabel->setText( m_profileManager->activeProfileName() );
+  };
   connect( m_profileManager, &ProfileManager::activeProfileIndexChanged,
-           this, [this]() {
-             m_activeProfileLabel->setText( m_profileManager->activeProfileName() );
-           } );
+           this, updateActiveProfileLabel );
+  connect( m_profileManager, &ProfileManager::allProfilesChanged,
+           this, updateActiveProfileLabel );
 
 
   // Water cooler enable switch -> emit signal for cross-tab sync and update status

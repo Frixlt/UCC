@@ -655,33 +655,22 @@ impl UccdFacade {
             granted: PrivilegeLevel::ManageHardware,
             trust_zone: TrustZone::Zone2Extension,
         };
-        let (_, active) = self.lease_manager.active_leases(now_ns);
-        let mut revoked = 0usize;
-        for h in active {
-            if h.resource != LeaseResource::TempProfile
-                || h.priority == ucc_contracts::LeasePriority::Safety
-            {
-                continue;
-            }
-            let matches_profile = h
-                .payload
-                .get("profile_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .is_some_and(|raw| {
-                    target_id.is_some_and(|id| raw.eq_ignore_ascii_case(id))
-                        || target_name.is_some_and(|n| raw.eq_ignore_ascii_case(n))
-                });
-            if matches_profile
-                && self
-                    .lease_manager
-                    .release_authorized(h.lease_id, &service_auth, now_ns)
-                    .is_ok()
-            {
-                revoked += 1;
-            }
-        }
-        revoked
+        self.lease_manager
+            .revoke_matching(&service_auth, now_ns, |h| {
+                if h.resource != LeaseResource::TempProfile
+                    || h.priority == ucc_contracts::LeasePriority::Safety
+                {
+                    return false;
+                }
+                h.payload
+                    .get("profile_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|raw| {
+                        target_id.is_some_and(|id| raw.eq_ignore_ascii_case(id))
+                            || target_name.is_some_and(|n| raw.eq_ignore_ascii_case(n))
+                    })
+            })
     }
 
     /// Returns the effective `profile_id` of any currently active (non-expired) `TempProfile`
@@ -807,6 +796,28 @@ impl UccdFacade {
         base_profile_id: &str,
         mode_reapply_pending: bool,
     ) -> bool {
+        self.commit_reconciled_temp_profile_with_pending_at_epoch(
+            target_id,
+            base_profile_id,
+            mode_reapply_pending,
+            None,
+        )
+    }
+
+    /// Epoch-guarded variant of `commit_reconciled_temp_profile_with_pending` (`#70`): rejects
+    /// stale delayed publications whose originating `profile_commit_epoch` has been superseded.
+    pub fn commit_reconciled_temp_profile_with_pending_at_epoch(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+    ) -> bool {
+        if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
+            if epoch_src.load(Ordering::SeqCst) != expected_epoch {
+                return false;
+            }
+        }
         let expected_committed = (!target_id.is_empty()).then_some(target_id);
         let snap = self.state_store.load();
         let base_stale =
@@ -822,6 +833,11 @@ impl UccdFacade {
         drop(snap);
         let now_ns = self.clock.awake_now().as_nanos();
         let commit_res = self.state_store.try_commit_transition_result(None, |st| {
+            if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
+                if epoch_src.load(Ordering::SeqCst) != expected_epoch {
+                    return Err(());
+                }
+            }
             let active_changed = st.desired.active_profile_id != target_id
                 || st.applied.mode_reapply_pending != mode_reapply_pending;
             let base_changed =
