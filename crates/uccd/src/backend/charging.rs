@@ -1332,7 +1332,10 @@ impl LiveUccdBackend {
         target: u8,
         prev_hw: u8,
     ) -> bool {
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
             return false;
         }
         let field_seq = self.charging_u8_seq(is_start);
@@ -1352,6 +1355,12 @@ impl LiveUccdBackend {
         };
         let write_ok = self.write_charging_u8_checked(path, target, false);
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
+            return false;
+        }
         if !write_ok {
             if field_seq.seq.load(Ordering::SeqCst) == my_seq {
                 let _ = self.write_charging_u8_checked(path, restore_target(), true);
@@ -1438,7 +1447,10 @@ impl LiveUccdBackend {
         target: &str,
         prev_hw: &str,
     ) -> bool {
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
             return false;
         }
         let field_seq = self.charging_token_seq(kind);
@@ -1459,6 +1471,12 @@ impl LiveUccdBackend {
         };
         let write_ok = self.write_charging_token_checked(path, target, false);
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
+            return false;
+        }
         if !write_ok {
             if field_seq.seq.load(Ordering::SeqCst) == my_seq {
                 let _ = self.write_charging_token_checked(path, &restore_target(), true);
@@ -1554,7 +1572,10 @@ impl LiveUccdBackend {
     fn reconcile_platform_charging_profile(&self, fallback: &str) {
         let field_seq = &self.charging_op_seq.charging_profile;
         for _ in 0..4 {
-            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+            {
                 return;
             }
             let seq = field_seq.seq.load(Ordering::SeqCst);
@@ -1580,7 +1601,10 @@ impl LiveUccdBackend {
     fn restore_platform_charging_or_reconcile(&self, my_seq: u64, prev_hw: &str) {
         let field_seq = &self.charging_op_seq.charging_profile;
         if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+            {
                 let restore = self
                     .lock_mutex(&self.charging_commit_state)
                     .charging_profile
@@ -1599,7 +1623,11 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn commit_platform_charging_profile(&self, desc: &str, prev_hw: &str) -> bool {
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
+        {
             return false;
         }
         let field_seq = &self.charging_op_seq.charging_profile;
@@ -1611,11 +1639,18 @@ impl LiveUccdBackend {
             prev_hw,
         );
         let prev_hw = prev_hw_owned.as_str();
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
+        {
+            return false;
+        }
         let pre_write_seq = self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
         let write_ok = self.platform.set_charging_profile(desc).is_ok()
             && self.platform.read_charging_profile().ok().as_deref() == Some(desc);
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let expected_post_write_seq = pre_write_seq.wrapping_add(2);
         if !write_ok || field_seq.seq.load(Ordering::SeqCst) != my_seq {
             self.restore_platform_charging_or_reconcile(my_seq, prev_hw);
@@ -1646,6 +1681,8 @@ impl LiveUccdBackend {
         if self.charging_write_seq.load(Ordering::SeqCst) != expected_post_write_seq
             && field_seq.seq.load(Ordering::SeqCst) == my_seq
             && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.is_ec_poisoned()
         {
             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
             let _ = self.platform.set_charging_profile(desc);
@@ -1760,10 +1797,13 @@ impl LiveUccdBackend {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             let my_start_seq = start_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
             let my_end_seq = end_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let res = if self.write_aborted_by_shutdown() {
+            let res = if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.facade.allows_mutation()
+            {
                 Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
-                    "charge threshold update aborted by shutdown",
+                    "charge threshold update aborted by shutdown or lifecycle state",
                 ))
             } else {
                 let (inflight_start, live_start) =

@@ -467,7 +467,11 @@ impl LiveUccdBackend {
             "perfProfilesAvailable": self.capabilities.perf_profiles_available,
         });
         if let Some(obj) = payload.as_object_mut() {
-            let tcc_offset_res = self.platform.read_tcc_offset();
+            let tcc_offset_res = if self.is_ec_poisoned() {
+                Err(ucc_hardware::PlatformError::Unavailable)
+            } else {
+                self.platform.read_tcc_offset()
+            };
             let tcc_supported = !matches!(
                 tcc_offset_res,
                 Err(ucc_hardware::PlatformError::Unsupported(_)
@@ -494,15 +498,17 @@ impl LiveUccdBackend {
             if rpms.iter().any(Option::is_some) {
                 obj.insert("realRpm".to_string(), json!(rpms));
             }
-            if let Ok(mux) = self.platform.read_mux_state() {
-                obj.insert(
-                    "mux".to_string(),
-                    json!({
-                        "supported": true,
-                        "activeGpu": mux.active_gpu.as_str(),
-                        "bootMode": mux.boot_mode.as_str(),
-                    }),
-                );
+            if !self.is_ec_poisoned() {
+                if let Ok(mux) = self.platform.read_mux_state() {
+                    obj.insert(
+                        "mux".to_string(),
+                        json!({
+                            "supported": true,
+                            "activeGpu": mux.active_gpu.as_str(),
+                            "bootMode": mux.boot_mode.as_str(),
+                        }),
+                    );
+                }
             }
         }
         payload.to_string()
@@ -886,7 +892,7 @@ impl LiveUccdBackend {
             })
         };
         if let Some(obj) = val.as_object_mut() {
-            if self.platform.is_available() {
+            if self.platform.is_available() && !self.is_ec_poisoned() {
                 if let Ok(ctgp_w) = self.platform.read_ctgp_watts() {
                     obj.insert("ctgpW".to_string(), json!(ctgp_w));
                 }

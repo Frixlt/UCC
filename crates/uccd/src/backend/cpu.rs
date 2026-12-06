@@ -986,6 +986,8 @@ impl LiveUccdBackend {
     /// Periodic 10s CPU drift validator & re-applier bounded by `MAX_REAPPLY_ATTEMPTS` (`ISSUE-07`).
     pub fn validate_and_reapply_cpu_once(&self) {
         if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
             || self.is_vendor_unsupported()
             || ucc_config::is_read_only_preview()
             || !self.hardware_activated.load(Ordering::SeqCst)
@@ -995,7 +997,10 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return;
         };
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
             return;
         }
         let enabled = self
@@ -1129,7 +1134,10 @@ impl LiveUccdBackend {
 
         if drifted {
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.facade.allows_mutation()
+                || self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch
                 || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
             {
                 return;

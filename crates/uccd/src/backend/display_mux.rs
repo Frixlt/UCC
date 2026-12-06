@@ -538,7 +538,7 @@ impl LiveUccdBackend {
                     .collect();
                 if !missing_resolutions.is_empty() {
                     if let Some(edid_bytes) = Self::read_connector_edid_bytes(&entry.join("edid")) {
-                        let mux_state = if !not_internal {
+                        let mux_state = if !not_internal && !self.is_ec_poisoned() {
                             self.platform.read_mux_state().ok()
                         } else {
                             None
@@ -860,8 +860,14 @@ impl LiveUccdBackend {
         };
         let writable = !ucc_config::is_read_only_preview()
             && !self.is_vendor_unsupported()
+            && !self.is_ec_poisoned()
             && self.platform.is_available();
-        match self.platform.read_mux_state() {
+        let mux_res = if self.is_ec_poisoned() {
+            Err(ucc_hardware::PlatformError::Unavailable)
+        } else {
+            self.platform.read_mux_state()
+        };
+        match mux_res {
             Ok(mux) => serde_json::json!({
                 "available": true,
                 "activeGpu": mux.active_gpu.as_str(),

@@ -240,6 +240,7 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.shutdown_wait_expired.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
             || ucc_config::is_read_only_preview()
             || !lifecycle_ok
         {
@@ -2033,8 +2034,9 @@ impl LiveUccdBackend {
         } else {
             self.facade.allows_mutation()
         };
-        if self.shutting_down.load(Ordering::SeqCst)
+        if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
             || !lifecycle_ok
@@ -2151,7 +2153,10 @@ impl LiveUccdBackend {
                 TempProfileOp::Keep
             };
             for attempt in 0..3 {
-                if self.shutting_down.load(Ordering::SeqCst) {
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                {
                     break;
                 }
                 let src = if attempt == 0 {

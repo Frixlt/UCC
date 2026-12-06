@@ -131,6 +131,9 @@ impl LiveUccdBackend {
             || snap.and_then(|s| s.dgpu.as_ref()).is_some_and(|d| {
                 d.default_power_limit_w.is_some() || d.max_power_limit_w.is_some()
             });
+        if self.is_ec_poisoned() {
+            return;
+        }
         if !(has_dgpu_bdf && has_baseline)
             && self.nvidia_ctgp_sysfs_path().is_none()
             && self.platform.read_ctgp_limits().is_none()
@@ -265,7 +268,9 @@ impl LiveUccdBackend {
         if !self.capabilities.device.ctgp_supported {
             return false;
         }
-        if self.nvidia_ctgp_sysfs_path().is_some() || self.platform.read_ctgp_limits().is_some() {
+        if self.nvidia_ctgp_sysfs_path().is_some()
+            || (!self.is_ec_poisoned() && self.platform.read_ctgp_limits().is_some())
+        {
             return true;
         }
         if self.nvml_wrapper().is_some() {

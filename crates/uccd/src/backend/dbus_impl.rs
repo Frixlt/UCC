@@ -683,7 +683,10 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             return false;
         }
@@ -1822,6 +1825,12 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
+            return false;
+        }
         let persisted = self.persist_active_profile_and_settings(
             |s| {
                 s.water_cooler_enabled = Some(enable);
@@ -2401,6 +2410,17 @@ impl LiveUccdBackend {
                 let phys_src = self.detect_physical_power_source();
                 let committed_profile = {
                     let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                    let still_allowed = if allow_during_resume {
+                        self.facade.allows_resume_reconcile()
+                    } else {
+                        self.facade.allows_mutation()
+                    };
+                    if self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || !still_allowed
+                    {
+                        return false;
+                    }
                     let dec = self.current_decision_state_for(phys_src);
                     let apply_state = dec.profile_state.as_str().to_string();
                     let phys_fallback = dec.effective.as_str().to_string();

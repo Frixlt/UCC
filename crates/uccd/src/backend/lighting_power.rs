@@ -930,7 +930,10 @@ impl LiveUccdBackend {
         }
 
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
             return false;
         }
         let passive_mode = self.is_vendor_unsupported();
@@ -947,7 +950,10 @@ impl LiveUccdBackend {
         } else {
             let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy();
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if self.write_aborted_by_shutdown() {
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.facade.allows_mutation()
+            {
                 return false;
             }
             if !ctrl.is_available() {
@@ -1257,7 +1263,10 @@ impl LiveUccdBackend {
         // never observe an unpersisted failed state, and preserve all omitted fields.
         let (actual_json, my_seq) = {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if self.write_aborted_by_shutdown() {
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.facade.allows_mutation()
+            {
                 return false;
             }
             let prev_cfg = lb.settings().clone();
@@ -1329,12 +1338,20 @@ impl LiveUccdBackend {
 
     /// Advances an active lightbar animation deterministically on periodic daemon ticks (`M8-REVIEW-18`).
     pub fn tick_lightbar_animation(&self, started_at: &mut Option<std::time::Instant>) {
-        if self.shutting_down.load(Ordering::SeqCst) || ucc_config::is_read_only_preview() {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+            || ucc_config::is_read_only_preview()
+        {
             self.lightbar_animating.store(false, Ordering::SeqCst);
+            *started_at = None;
             return;
         }
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.facade.allows_mutation()
+        {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             *started_at = None;
             return;
@@ -1452,6 +1469,8 @@ impl LiveUccdBackend {
         let effective_mode = self.current_decision().effective;
         if !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && self.facade.allows_mutation()
             && self.power_devices.revision() == committed_pd_rev
         {
             self.power_devices.apply(effective_mode.mode_name());
@@ -1467,7 +1486,10 @@ impl LiveUccdBackend {
         }
         if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0 {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.facade.allows_mutation()
+                && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
                 && self.power_devices.revision() == committed_pd_rev
             {
                 let active = self.read_rw(&self.active_profile).clone();

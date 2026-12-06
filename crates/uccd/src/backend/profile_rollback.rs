@@ -719,10 +719,14 @@ impl LiveUccdBackend {
         ApplyOutcome::Failed
     }
 
+    fn reconcile_aborted(&self) -> bool {
+        self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+    }
+
     pub(super) fn reconcile_to_latest_committed(&self, mut undo: TxUndo) -> ApplyOutcome {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.shutdown_wait_expired.load(Ordering::SeqCst)
-        {
+        if self.reconcile_aborted() {
             return ApplyOutcome::Failed;
         }
         let guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -734,9 +738,7 @@ impl LiveUccdBackend {
         undo: &mut TxUndo,
         _guard: &std::sync::MutexGuard<'_, ()>,
     ) -> ApplyOutcome {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.shutdown_wait_expired.load(Ordering::SeqCst)
-        {
+        if self.reconcile_aborted() {
             return ApplyOutcome::Failed;
         }
         let latest = self.lock_mutex(&self.latest_committed_profile).clone();
@@ -750,17 +752,13 @@ impl LiveUccdBackend {
         if !self.rollback_cpu_writes(cpu_rb) {
             repair_ok = false;
         }
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.shutdown_wait_expired.load(Ordering::SeqCst)
-        {
+        if self.reconcile_aborted() {
             return ApplyOutcome::Failed;
         }
         if self.apply_cpu_settings(&latest.profile).is_err() {
             repair_ok = false;
         }
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.shutdown_wait_expired.load(Ordering::SeqCst)
-        {
+        if self.reconcile_aborted() {
             return ApplyOutcome::Failed;
         }
 
@@ -806,9 +804,7 @@ impl LiveUccdBackend {
                 repair_ok = false;
             }
         }
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.shutdown_wait_expired.load(Ordering::SeqCst)
-        {
+        if self.reconcile_aborted() {
             return ApplyOutcome::Failed;
         }
 
@@ -819,9 +815,7 @@ impl LiveUccdBackend {
         };
         if self.platform.is_available() && self.capabilities.tdp_channels > 0 {
             for (idx, &watts) in latest.profile.odm_power_limits.iter().enumerate() {
-                if self.shutting_down.load(Ordering::SeqCst)
-                    || self.shutdown_wait_expired.load(Ordering::SeqCst)
-                {
+                if self.reconcile_aborted() {
                     return ApplyOutcome::Failed;
                 }
                 let Ok(w_i32) = i32::try_from(watts) else {
@@ -839,9 +833,7 @@ impl LiveUccdBackend {
                 undo_tdp_count
             };
             for idx in latest.profile.odm_power_limits.len()..unmanaged_tdp_count {
-                if self.shutting_down.load(Ordering::SeqCst)
-                    || self.shutdown_wait_expired.load(Ordering::SeqCst)
-                {
+                if self.reconcile_aborted() {
                     return ApplyOutcome::Failed;
                 }
                 let expected = latest
@@ -862,9 +854,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.shutdown_wait_expired.load(Ordering::SeqCst)
-        {
+        if self.reconcile_aborted() {
             return ApplyOutcome::Failed;
         }
 
@@ -918,7 +908,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.write_aborted_by_shutdown() {
+        if self.reconcile_aborted() {
             return ApplyOutcome::Failed;
         }
 
@@ -973,7 +963,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.write_aborted_by_shutdown() {
+        if self.reconcile_aborted() {
             return ApplyOutcome::Failed;
         }
 
@@ -1000,7 +990,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.write_aborted_by_shutdown() {
+        if self.reconcile_aborted() {
             return ApplyOutcome::Failed;
         }
 
@@ -1031,7 +1021,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if self.write_aborted_by_shutdown() {
+        if self.reconcile_aborted() {
             return ApplyOutcome::Failed;
         }
 
