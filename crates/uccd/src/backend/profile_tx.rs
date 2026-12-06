@@ -1911,7 +1911,7 @@ impl LiveUccdBackend {
             }
 
             *self.write_rw(&self.active_profile) = committed_profile.clone();
-            self.apply_fan_and_device_state_locked(&committed_profile, false);
+            let device_ok = self.apply_fan_and_device_state_locked(&committed_profile, false);
 
             // Atomically update `temp_profile_name` under `hw_reconcile_lock`.
             match &temp_profile_op {
@@ -2045,7 +2045,12 @@ impl LiveUccdBackend {
                         Some(decision.profile_state.as_str().to_string());
                 }
             }
-            self.set_mode_reapply_pending(false);
+            if device_ok && !self.cooler_suspending.load(Ordering::SeqCst) && !self.is_ec_poisoned()
+            {
+                self.set_mode_reapply_pending(false);
+            } else {
+                self.set_mode_reapply_pending(true);
+            }
             drop(_tx_guard);
         }
         let _ = self.tick_fans_once();

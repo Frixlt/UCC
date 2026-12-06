@@ -212,7 +212,7 @@ impl LiveUccdBackend {
             self.shutdown_wait_expired.load(Ordering::SeqCst)
         } else {
             self.write_aborted_by_shutdown()
-        };
+        } || self.cooler_suspending.load(Ordering::SeqCst);
         if aborted {
             return false;
         }
@@ -260,7 +260,7 @@ impl LiveUccdBackend {
             self.shutdown_wait_expired.load(Ordering::SeqCst)
         } else {
             self.write_aborted_by_shutdown()
-        };
+        } || self.cooler_suspending.load(Ordering::SeqCst);
         if aborted {
             return false;
         }
@@ -284,7 +284,10 @@ impl LiveUccdBackend {
     ) -> bool {
         let superseded =
             || start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded() {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || superseded()
+        {
             return false;
         }
         let committed = self.lock_mutex(&self.charging_commit_state).clone();
@@ -405,6 +408,9 @@ impl LiveUccdBackend {
         let mut rb = ChargingRollback::default();
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return Ok(rb);
+        }
+        if self.cooler_suspending.load(Ordering::SeqCst) {
+            return Err(Box::new(rb));
         }
         let (cfg_start, cfg_end, cfg_type, cfg_prof, cfg_prio) = {
             let s = self.read_rw(&self.settings);
@@ -713,10 +719,13 @@ impl LiveUccdBackend {
                 } else if explicit_prof {
                     return Err(Box::new(rb));
                 }
-            } else if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+            } else if self.cooler_suspending.load(Ordering::SeqCst) {
+                return Err(Box::new(rb));
+            } else if self.is_ec_poisoned() {
                 if explicit_prof {
                     return Err(Box::new(rb));
                 }
+                rb.profile_op_seq = None;
             } else {
                 let avail = self.platform.charging_profiles_available();
                 if !avail.is_empty() {
@@ -889,10 +898,10 @@ impl LiveUccdBackend {
                 .find(|(k, _)| Some(*k) != self_key)
                 .map(|(_, v)| v.clone())
         };
-        if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
-            return (lookup_inflight(), None);
-        }
         for _ in 0..4 {
+            if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+                return (lookup_inflight(), None);
+            }
             let seq_before = self.charging_write_seq.load(Ordering::SeqCst);
             let inflight_before = lookup_inflight();
             let live = self.platform.read_charging_profile().ok();
@@ -903,6 +912,9 @@ impl LiveUccdBackend {
             if self.charging_write_seq.load(Ordering::SeqCst) == seq_before {
                 return (None, live);
             }
+        }
+        if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+            return (lookup_inflight(), None);
         }
         (
             lookup_inflight(),
@@ -919,6 +931,9 @@ impl LiveUccdBackend {
     ) -> bool {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return true;
+        }
+        if self.cooler_suspending.load(Ordering::SeqCst) {
+            return false;
         }
         let tx_key = tx_id | (1u64 << 63);
         let (cfg_start, cfg_end, cfg_type, cfg_prof, cfg_prio) = {
@@ -2013,6 +2028,9 @@ impl LiveUccdBackend {
         prev_end: u8,
         restore_end_first: bool,
     ) -> bool {
+        if self.cooler_suspending.load(Ordering::SeqCst) {
+            return false;
+        }
         let cur_end = self
             .sysfs
             .read(end_path)

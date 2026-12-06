@@ -922,6 +922,10 @@ impl LiveUccdBackend {
             }
         }
 
+        if self.reconcile_aborted() {
+            return self.abort_reconcile();
+        }
+
         // Reconcile display brightness & webcam if overwritten and unmanaged by latest
         if undo.wrote_webcam && !latest.profile.webcam.use_status {
             if let Some(prev) = latest.hw_webcam.or(undo.prev_webcam) {
@@ -931,6 +935,9 @@ impl LiveUccdBackend {
             } else {
                 repair_ok = false;
             }
+        }
+        if self.reconcile_aborted() {
+            return self.abort_reconcile();
         }
         if undo.wrote_brightness && !latest.profile.display.use_brightness {
             if let Some(prev) = latest.hw_brightness.or(undo.prev_brightness) {
@@ -954,6 +961,9 @@ impl LiveUccdBackend {
                 repair_ok = false;
             }
         }
+        if self.reconcile_aborted() {
+            return self.abort_reconcile();
+        }
         let skip = {
             let committed = self.lock_mutex(&self.charging_commit_state);
             super::charging::ChargingSkipMask {
@@ -969,6 +979,9 @@ impl LiveUccdBackend {
             .is_err()
         {
             repair_ok = false;
+        }
+        if self.reconcile_aborted() {
+            return self.abort_reconcile();
         }
 
         // Reconcile cTGP (no swallowed errors)

@@ -1182,16 +1182,23 @@ impl LiveUccdBackend {
             _ => 0,
         };
         let blank_wc = self.effective_lid_lighting_policy().1;
+        let desired_led = serde_json::json!({
+            "red": r,
+            "green": g,
+            "blue": b,
+            "ledMode": persisted_mode,
+        });
         let mut ok = false;
         let Some(prev_led) = self.update_settings_with_commit(
             |s| {
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.facade.allows_mutation()
+                {
+                    return None;
+                }
                 let prev = s.water_cooler_led.clone();
-                s.water_cooler_led = Some(serde_json::json!({
-                    "red": r,
-                    "green": g,
-                    "blue": b,
-                    "ledMode": persisted_mode,
-                }));
+                s.water_cooler_led = Some(desired_led.clone());
                 Some(prev)
             },
             || {
@@ -1227,9 +1234,16 @@ impl LiveUccdBackend {
             warn!("Failed to persist water_cooler_led color preference to settings");
             return false;
         };
-        if !ok {
+        if !ok
+            && !self.write_aborted_by_shutdown()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && self.facade.allows_mutation()
+        {
             let _ = self.update_settings(|s| {
-                s.water_cooler_led = prev_led;
+                if s.water_cooler_led.as_ref() != Some(&desired_led) {
+                    return None;
+                }
+                s.water_cooler_led = prev_led.clone();
                 Some(())
             });
         }
@@ -1240,11 +1254,18 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        let desired_led = serde_json::json!({ "off": true });
         let mut ok = false;
         let Some(prev_led) = self.update_settings_with_commit(
             |s| {
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.facade.allows_mutation()
+                {
+                    return None;
+                }
                 let prev = s.water_cooler_led.clone();
-                s.water_cooler_led = Some(serde_json::json!({ "off": true }));
+                s.water_cooler_led = Some(desired_led.clone());
                 Some(prev)
             },
             || {
@@ -1266,9 +1287,16 @@ impl LiveUccdBackend {
             warn!("Failed to persist water_cooler_led off preference to settings");
             return false;
         };
-        if !ok {
+        if !ok
+            && !self.write_aborted_by_shutdown()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && self.facade.allows_mutation()
+        {
             let _ = self.update_settings(|s| {
-                s.water_cooler_led = prev_led;
+                if s.water_cooler_led.as_ref() != Some(&desired_led) {
+                    return None;
+                }
+                s.water_cooler_led = prev_led.clone();
                 Some(())
             });
         }

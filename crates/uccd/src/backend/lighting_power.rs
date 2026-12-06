@@ -430,13 +430,17 @@ impl LiveUccdBackend {
     ) -> bool {
         let superseded =
             start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || superseded
+        {
             return false;
         }
         let blank_kb = self.effective_lid_lighting_policy().0;
         let (ok, blanked_under_lid) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
                 || expected_seq
                     .is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq)
             {
@@ -1023,7 +1027,10 @@ impl LiveUccdBackend {
                 )
             } else {
                 let mut rb_notify_lightbar = false;
-                if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.facade.allows_mutation()
+                {
                     if let Some(ref snap) = prev_kb {
                         let (rb_ok, rb_blanked) = self.apply_keyboard_rollback_locked(
                             &mut ctrl,
@@ -1341,6 +1348,7 @@ impl LiveUccdBackend {
                     }
                     self.set_lightbar_animating(lb.is_animating());
                 } else {
+                    lb.restore_config_preserving_error(prev_cfg);
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                 }
                 return false;
