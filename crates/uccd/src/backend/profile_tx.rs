@@ -319,7 +319,7 @@ impl LiveUccdBackend {
             persist_profile_update,
             expected_stored_profile,
             delete_profile_id,
-            temp_profile_op,
+            &temp_profile_op,
             &mut rollback_failed,
         );
         let final_outcome = if let Some(ref mut guard) = journal_tx_guard {
@@ -354,8 +354,21 @@ impl LiveUccdBackend {
         } else {
             outcome
         };
-        if final_outcome == ApplyOutcome::Committed && emit_signal {
-            self.emit_profile_changed(&committed_profile);
+        if final_outcome == ApplyOutcome::Committed {
+            if matches!(temp_profile_op, TempProfileOp::Clear) {
+                self.facade.sync_committed_base_profile(
+                    &committed_profile.id,
+                    persist_state_updates.is_some() || target_state_key.is_some(),
+                );
+            } else if matches!(temp_profile_op, TempProfileOp::Keep)
+                && self.read_rw(&self.temp_profile_name).is_none()
+            {
+                self.facade
+                    .sync_committed_base_profile(&committed_profile.id, false);
+            }
+            if emit_signal {
+                self.emit_profile_changed(&committed_profile);
+            }
         }
         final_outcome
     }
@@ -369,7 +382,7 @@ impl LiveUccdBackend {
         persist_profile_update: Option<(&UccProfile, bool)>,
         expected_stored_profile: Option<&UccProfile>,
         delete_profile_id: Option<&str>,
-        temp_profile_op: TempProfileOp,
+        temp_profile_op: &TempProfileOp,
         rollback_failed: &mut bool,
     ) -> ApplyOutcome {
         let profile = committed_profile;
@@ -452,7 +465,7 @@ impl LiveUccdBackend {
                     }
                 }
                 *self.write_rw(&self.active_profile) = committed_profile.clone();
-                match &temp_profile_op {
+                match temp_profile_op {
                     TempProfileOp::Keep => {}
                     TempProfileOp::Clear => {
                         *self.write_rw(&self.temp_profile_name) = None;

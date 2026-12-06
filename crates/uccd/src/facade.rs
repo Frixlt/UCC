@@ -794,6 +794,59 @@ impl UccdFacade {
         false
     }
 
+    /// Synchronizes `StateStore` (`desired.base_profile_id` and `desired.active_profile_id` when
+    /// no active `TempProfile` lease overrides it) after a committed base profile transaction so
+    /// subsequent `reconcile_expired_temp_profile_leases()` ticks do not re-apply the same
+    /// profile or emit a duplicate `ProfileChanged` signal (`#67`).
+    pub fn sync_committed_base_profile(&self, profile_id: &str, revoke_profile_bound_leases: bool) {
+        if revoke_profile_bound_leases {
+            let _ = self
+                .lease_manager
+                .revoke_profile_bound(&LeaseResource::TempProfile);
+        }
+        let now_ns = self.clock.awake_now().as_nanos();
+        let commit_res = self.state_store.try_commit_transition_result(None, |st| {
+            let active_lease_target = self
+                .lease_manager
+                .effective_lease(&LeaseResource::TempProfile, now_ns)
+                .and_then(|h| {
+                    h.payload
+                        .get("profile_id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                });
+            let base_changed = st.desired.base_profile_id != profile_id;
+            let active_changed =
+                active_lease_target.is_none() && st.desired.active_profile_id != profile_id;
+            let clear_pending = active_lease_target.is_none() && st.applied.mode_reapply_pending;
+            if !base_changed && !active_changed && !clear_pending {
+                return Err(());
+            }
+            st.desired.base_profile_id = profile_id.to_string();
+            if active_lease_target.is_none() {
+                st.desired.active_profile_id = profile_id.to_string();
+                st.applied.committed_profile_id = Some(profile_id.to_string());
+                st.applied.mode_reapply_pending = false;
+                if *st.transition_status == TransitionStatus::PartialDegraded {
+                    *st.transition_status = TransitionStatus::Converged;
+                }
+            }
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+            Ok(active_changed.then(|| profile_id.to_string()))
+        });
+        if let Ok((rev, _, Some(applied_profile_id))) = commit_res {
+            self.event_bus.emit_state(SystemEvent::ProfileApplied {
+                profile_id: applied_profile_id,
+                keyboard_profile_id: String::new(),
+                fan_profile_id: String::new(),
+                generation: rev,
+            });
+        }
+    }
+
     /// Commits a state revision bump after a production hardware controller confirms execution.
     #[must_use]
     pub fn record_hardware_applied(&self, correlation_id: u64) -> ExecuteActionResponseDto {

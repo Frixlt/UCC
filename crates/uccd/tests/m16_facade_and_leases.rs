@@ -2798,3 +2798,74 @@ fn issue_57_terminal_journal_failure_after_hw_write_suppresses_commit_and_blocks
         );
     }
 }
+
+#[test]
+fn issue_67_legacy_set_active_profile_syncs_facade_without_duplicate_reapply() {
+    use ucc_hardware::PlatformWrite;
+    use uccd::backend::DbusSignalEvent;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockPlatformBackend::uniwill_default());
+    let sysfs = Arc::new(MockSysfs::new());
+    let ac_dir = tmp.path().join("sys/class/power_supply/AC0");
+    sysfs.set_file(ac_dir.join("type"), "Mains\n");
+    sysfs.set_file(ac_dir.join("online"), "1\n");
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&mock),
+        Arc::clone(&sysfs),
+        Arc::new(MockClock::new()),
+    );
+    backend.facade().mark_running(false);
+    backend.reconcile_power_state(true);
+
+    let mut sig_rx = backend.subscribe_signals();
+    while sig_rx.try_recv().is_ok() {}
+    mock.clear_journal();
+
+    assert!(backend.set_active_profile(ucc_config::PROFILE_ID_OFFICE));
+
+    let snap = backend.facade().state_store().load();
+    assert_eq!(
+        snap.desired.active_profile_id,
+        ucc_config::PROFILE_ID_OFFICE
+    );
+    assert_eq!(snap.desired.base_profile_id, ucc_config::PROFILE_ID_OFFICE);
+    assert!(!snap.applied.mode_reapply_pending);
+
+    mock.clear_journal();
+    backend.reconcile_expired_temp_profile_leases();
+    backend.reconcile_power_state(false);
+    let _ = backend.poll_telemetry_once();
+
+    let post_reconcile_profile_writes: Vec<PlatformWrite> = mock
+        .journal()
+        .into_iter()
+        .filter(|w| {
+            matches!(
+                w,
+                PlatformWrite::SetTdp { .. }
+                    | PlatformWrite::SetPerfProfile(_)
+                    | PlatformWrite::SetTccOffset(_)
+                    | PlatformWrite::SetModeEnable(_)
+                    | PlatformWrite::SetMode(_)
+            )
+        })
+        .collect();
+    assert!(
+        post_reconcile_profile_writes.is_empty(),
+        "reconcile after SetActiveProfile must not re-apply profile to hardware: {post_reconcile_profile_writes:?}"
+    );
+
+    let mut profile_changed_ids = Vec::new();
+    while let Ok(ev) = sig_rx.try_recv() {
+        if let DbusSignalEvent::ProfileChanged { profile_id, .. } = ev {
+            profile_changed_ids.push(profile_id);
+        }
+    }
+    assert_eq!(
+        profile_changed_ids,
+        vec![ucc_config::PROFILE_ID_OFFICE.to_string()],
+        "one SetActiveProfile call must emit exactly one ProfileChanged signal even after lease/power reconcile"
+    );
+}
