@@ -339,7 +339,7 @@ shellcheck -s bash -S warning PKGBUILD
 test -z "$(git ls-files -ci --exclude-standard)"
 ```
 
-CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/` plus `ucc-gnome/metadata.json`, and checks that all tracked source files (excluding `uccd/3rdparty/`, `target/`, and `docs/`) include an `SPDX-License-Identifier:` header within the first 10 lines.
+CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/`, `specs/**/*.json`, `ucc-gnome/metadata.json`, and `ucc-gui/resources/keyboard-layout.json`, and checks that all tracked source files (excluding `uccd/3rdparty/`, `target/`, and `docs/`) include an `SPDX-License-Identifier:` header within the first 10 lines.
 
 ---
 

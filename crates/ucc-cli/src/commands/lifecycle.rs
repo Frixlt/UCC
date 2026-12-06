@@ -349,8 +349,16 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
         }
         let mut has_unresolved = false;
         for latest_ops in by_tx.values() {
-            let latest_entries: Vec<ucc_contracts::JournalEntry> =
-                latest_ops.values().map(|(e, _)| e.clone()).collect();
+            let latest_entries: Vec<ucc_contracts::JournalEntry> = latest_ops
+                .values()
+                .map(|(e, mutated)| {
+                    let mut entry = e.clone();
+                    if entry.state == ucc_contracts::WriteState::Superseded && !*mutated {
+                        entry.state = ucc_contracts::WriteState::ConfirmedNotApplied;
+                    }
+                    entry
+                })
+                .collect();
             let has_uncompensated_superseded = latest_ops
                 .values()
                 .any(|(e, m)| *m && e.state == ucc_contracts::WriteState::Superseded);

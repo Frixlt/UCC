@@ -32,6 +32,8 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QVariantMap>
+#include <cmath>
+#include <limits>
 #include <numeric>
 
 #include <algorithm>
@@ -1234,7 +1236,7 @@ namespace
 {
 std::optional< int > readFanDataValue( QDBusInterface *iface, const QString &method, const QString &key )
 {
-  if ( !iface )
+  if ( !iface || !iface->isValid() || !mayDispatchUccdMethod( method ) )
     return std::nullopt;
 
   const int prevTimeout = iface->timeout();
@@ -1290,7 +1292,7 @@ std::optional< int > readFanDataValue( QDBusInterface *iface, const QString &met
 
 std::optional< QJsonObject > readJsonObject( QDBusInterface *iface, const QString &method )
 {
-  if ( !iface )
+  if ( !iface || !iface->isValid() || !mayDispatchUccdMethod( method ) )
     return std::nullopt;
 
   const int prevTimeout = iface->timeout();
@@ -1317,7 +1319,13 @@ std::optional< int > readJsonInt( QDBusInterface *iface, const QString &method, 
   if ( !v.isDouble() )
     return std::nullopt;
 
-  const int val = v.toInt();
+  const double d = v.toDouble();
+  if ( !std::isfinite( d ) || std::trunc( d ) != d
+       || d < static_cast< double >( std::numeric_limits< int >::min() )
+       || d > static_cast< double >( std::numeric_limits< int >::max() ) )
+    return std::nullopt;
+
+  const int val = static_cast< int >( d );
   return ( allowNegative || val >= 0 ) ? std::optional< int >( val ) : std::nullopt;
 }
 
@@ -1361,8 +1369,11 @@ std::optional< int > UccdClient::getGpuFrequency()
     const QJsonValue v = obj->value( key );
     if ( !v.isDouble() )
       return std::nullopt;
-    const int val = v.toInt();
-    return ( val >= 0 ) ? std::optional< int >( val ) : std::nullopt;
+    const double d = v.toDouble();
+    if ( !std::isfinite( d ) || std::trunc( d ) != d
+         || d < 0.0 || d > static_cast< double >( std::numeric_limits< int >::max() ) )
+      return std::nullopt;
+    return static_cast< int >( d );
   };
 
   if ( auto freq = readNonNegative( QLatin1String( "coreFrequency" ) ) )

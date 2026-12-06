@@ -682,7 +682,7 @@ fn degrade_transition_status(status: &mut TransitionStatus) {
 fn commit_arbiter_error<F>(
     arbiter: &HardwareArbiter,
     state_store: &StateStore,
-    hw_seq: &AtomicU64,
+    _hw_seq: &AtomicU64,
     committed_seq: &AtomicU64,
     pre_seq: u64,
     domain: HardwareDomain,
@@ -707,7 +707,7 @@ fn commit_arbiter_error<F>(
         let floor = if health == HardwareHealth::Poisoned {
             u64::MAX
         } else {
-            hw_seq.load(Ordering::Acquire).max(pre_seq)
+            pre_seq
         };
         committed_seq.fetch_max(floor, Ordering::AcqRel);
         Ok(())

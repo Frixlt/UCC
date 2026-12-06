@@ -638,17 +638,18 @@ jobs:
 
           BASIC_AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::${BASIC_AUTH}"
-          export GIT_CONFIG_COUNT=1
-          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
-          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${BASIC_AUTH}"
+          GIT_AUTH_KEY="http.https://github.com/.extraheader"
+          GIT_AUTH_VAL="AUTHORIZATION: basic ${BASIC_AUTH}"
 
           set +e
-          git -C "$BADGES_DIR" ls-remote --exit-code --heads origin badges >/dev/null
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="$GIT_AUTH_KEY" GIT_CONFIG_VALUE_0="$GIT_AUTH_VAL" \
+            git -C "$BADGES_DIR" ls-remote --exit-code --heads origin badges >/dev/null
           LS_RC=$?
           set -e
 
           if [ "$LS_RC" -eq 0 ]; then
-            git -C "$BADGES_DIR" fetch --depth=1 origin badges && git -C "$BADGES_DIR" checkout -B badges FETCH_HEAD
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="$GIT_AUTH_KEY" GIT_CONFIG_VALUE_0="$GIT_AUTH_VAL" \
+              git -C "$BADGES_DIR" fetch --depth=1 origin badges && git -C "$BADGES_DIR" checkout -B badges FETCH_HEAD
           elif [ "$LS_RC" -ne 2 ]; then
             echo "::error::Failed to query remote badges branch (git ls-remote exited with ${LS_RC})."
             exit "$LS_RC"
@@ -688,4 +689,5 @@ jobs:
           fi
 
           git -C "$BADGES_DIR" commit -m "chore(badges): update CI metrics for ${GITHUB_SHA:0:12}"
-          git -C "$BADGES_DIR" push origin HEAD:refs/heads/badges
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="$GIT_AUTH_KEY" GIT_CONFIG_VALUE_0="$GIT_AUTH_VAL" \
+            git -C "$BADGES_DIR" push origin HEAD:refs/heads/badges

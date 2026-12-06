@@ -235,7 +235,7 @@ For quick local execution, `./run-preview.sh` configures `build-preview/` with `
 | `cargo run -p xtask -- dist-cli` (alias `assets`) | Generates both shell completions (`<target-dir>/completions`) and man pages (`<target-dir>/man`) |
 | `cargo run -p xtask -- build-fixtures` (alias `fixtures`) | Compiles `LD_PRELOAD` C fixtures (`stand-fixtures/`, `extra-fixtures/`) into `$UCC_FIXTURES_DIR` or `<target-dir>/fixtures` |
 | `cargo run -p xtask -- import-offline ...` | Offline conversion of user `Data/` and TCC configurations without touching system paths |
-| `cargo run -p xtask -- maintenance <prepare-deployment\|deploy\|desktop-transition>` | Deployment bundle preparation, install/rollback (`--install`/`--rollback`), and user-session transition (`quiesce`/`activate`/`restore`); `prepare-deployment`, `deploy`, and `desktop-transition` are also accepted directly as top-level `xtask` subcommands |
+| `cargo run -p xtask -- maintenance <prepare-deployment\|deploy\|desktop-transition>` | Deployment bundle preparation, install/rollback (`--install`/`--rollback`), and user-session transition (`quiesce`/`activate`/`restore`) |
 | `cargo run -p xtask -- capture-gallery --build <dir> [--output <dir>]` | Captures and verifies the GUI screenshot gallery on an isolated D-Bus session (default output `screenshots/current`) |
 | `cargo run -p xtask -- arch-check` | Runs architecture/contract compliance checks across workspace crates |
 | `cargo run -p xtask -- baseline-check` | Verifies baseline parity and invariant checks |

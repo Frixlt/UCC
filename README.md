@@ -62,7 +62,7 @@ The deprecated Plasma C++/QML applet (`ucc-tray`) is excluded from packaged buil
 | `ucc-cli` | Lib + Bin | `ucc-cli`, shell completion and man-page generation |
 | `ucc-desktop` | Lib + Bin | Desktop utilities + `ucc-desktop-tray` |
 | `ucc-session-agent` | Lib + Bin | Session integration + `ucc-session-agent` |
-| `xtask` | Tooling | Workspace build/staging/release automation (`install-runtime`, `check-versions`, `parser-check`, `release`, `dist`, `dist-cli`, `build-fixtures`, `capture-gallery`) |
+| `xtask` | Tooling | Workspace build/staging/release automation (`install-runtime`, `check-versions`, `parser-check`, `arch-check`, `baseline-check`, `phase2-check`, `phase3-check`, `release`, `dist`, `dist-cli`, `build-fixtures`, `capture-gallery`) |
 
 ---
 

@@ -161,7 +161,7 @@ fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "panic payload".to_string())
 }
 
-async fn run_detached_blocking_value<F, T>(thread_name: &'static str, f: F) -> Result<T, String>
+pub async fn run_detached_blocking_value<F, T>(thread_name: &'static str, f: F) -> Result<T, String>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -181,7 +181,7 @@ where
     }
 }
 
-async fn run_detached_blocking<F>(thread_name: &'static str, f: F) -> Result<(), String>
+pub(crate) async fn run_detached_blocking<F>(thread_name: &'static str, f: F) -> Result<(), String>
 where
     F: FnOnce() + Send + 'static,
 {

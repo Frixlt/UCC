@@ -1925,7 +1925,7 @@ impl LiveUccdBackend {
 
 async fn sync_wc_power_and_targets(backend: &Arc<LiveUccdBackend>, replay_targets: bool) {
     let b = Arc::clone(backend);
-    if let Err(err) = tokio::task::spawn_blocking(move || {
+    if let Err(err) = crate::orchestrator::run_detached_blocking("uccd-wc-sync", move || {
         if let Some(_g) = b.enter_worker_hw_op() {
             if !b.cooler_suspending.load(Ordering::SeqCst) {
                 b.reconcile_power_state(false);
@@ -1943,7 +1943,7 @@ async fn sync_wc_power_and_targets(backend: &Arc<LiveUccdBackend>, replay_target
 
 async fn sync_wc_pwup_blocking(backend: &Arc<LiveUccdBackend>, enabled: bool) {
     let b = Arc::clone(backend);
-    if let Err(err) = tokio::task::spawn_blocking(move || {
+    if let Err(err) = crate::orchestrator::run_detached_blocking("uccd-wc-pwup", move || {
         if let Some(_guard) = b.enter_worker_hw_op() {
             if !enabled || !b.cooler_suspending.load(Ordering::SeqCst) {
                 b.sync_water_cooler_pwup(enabled);
@@ -2047,7 +2047,7 @@ pub async fn run_water_cooler_ble_loop(
                 had_activity = true;
             }
         } else if active_session.is_none() {
-            let saved = tokio::task::spawn_blocking(|| {
+            let saved = crate::orchestrator::run_detached_blocking_value("uccd-wc-cfg", || {
                 load_saved_cooler_identity(Path::new(AQUARIS_CONFIG_PATH))
             })
             .await
@@ -2289,7 +2289,8 @@ pub async fn run_water_cooler_ble_loop(
                 }
                 sig = sig_rx.recv(), if !sig_closed => {
                     match sig {
-                        Ok(DbusSignalEvent::ProfileChanged { .. })
+                        Ok(DbusSignalEvent::ProfileChanged { .. }
+                        | DbusSignalEvent::WaterCoolerStatusChanged { .. })
                         | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             backoff_idx = 0;
                             break;

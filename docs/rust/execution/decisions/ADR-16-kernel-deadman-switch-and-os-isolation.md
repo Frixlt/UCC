@@ -21,8 +21,8 @@
 #### 1.1. Расширение UAPI (`kernel/uwcc-rs/include/uapi/uwcc.h`) и разделение `CLAIM` / `HEARTBEAT`
 
 Добавляются новый capability-флаг и защищённый ioctl-контур:
-- **`UWCC_FLAG_HAS_DEADMAN`** = `(1U << 9)` (`BIT(9)`) в `struct uwcc_info.flags`.
-- **`UWCC_IOC_HEARTBEAT`** = `_IOW(UWCC_IOCTL_MAGIC, 0x09, struct uwcc_heartbeat)` (Phase 0a-Kernel preview UAPI, размер `24` байта, выравнивание `8`) с полями:
+- **`UWCC_FLAG_HAS_DEADMAN`** = `(1U << 9)` (`BIT(9)`) и **`UWCC_FLAG_HAS_DEADMAN_TOKEN`** = `(1U << 10)` (`BIT(10)`) в `struct uwcc_info.flags`.
+- **`UWCC_IOC_HEARTBEAT`** = `_IOWR(UWCC_IOCTL_MAGIC, 0x09, struct uwcc_heartbeat)` (Phase 0a-Kernel preview UAPI, размер `24` байта, выравнивание `8`) с полями:
   - `seq: __u64` — строго монотонный номер подтверждённого цикла контроля (`tick_fans_once`, включая свежесть датчиков температуры в пределах age budget и отсутствие unresolved опасной записи);
   - `owner_generation: __u64` — строго монотонный идентификатор владения (в Phase 0a-Kernel preview передаётся клиентом с проверкой ядром `> current`, `!= 0`, `!= U64_MAX` и анти-DoS лимитом скачка `<= 1_000_000`; привязан ядром к конкретному open file description `ctx`; в Target `C03` GA / Phase 3A может быть расширен до `_IOWR` kernel-issued opaque cookie);
   - `timeout_ms: __u32` — запрашиваемый бюджет lease (`0` → `15_000` мс по умолчанию, допустимый диапазон `5_000..=30_000` мс);
@@ -31,7 +31,7 @@
   1. **`CLAIM`** (явный `CLAIM` handshake с `flags == BIT(0)`) допустим **только** на open file description с правами `FMODE_WRITE + CAP_SYS_ADMIN` при отсутствии `restore_pending`/`suspending`/`shutting_down`, не занятом активном владельце и строго растущем `owner_generation` (в пределах анти-DoS лимита `+1_000_000`). Повторный `CLAIM` на уже занятом домене или при `restore_pending` отклоняется (`-EBUSY` / `-EAGAIN`).
   2. **`HEARTBEAT`** (`flags == 0`) валиден **исключительно** на активном open file description при точном совпадении `owner_generation`, неистёкшем дедлайне, сброшенном `tripped` и строго возрастающем `seq > last_seq`; `HEARTBEAT` никогда не выполняет неявный захват владения и никогда не сбрасывает `tripped`.
   3. Каждая опасная запись в регистры ручного управления вентиляторами авторизуется в последней проверяемой точке по активному `owner_generation` и неистёкшему lease.
-- **Отложенный `UWCC_IOC_EC_CAS`:** ioctl **`UWCC_IOC_EC_CAS` (`0x0A`)** и флаг **`UWCC_FLAG_HAS_CAS` (`BIT(10)`)** **отложены в Phase 3A** (`v1.1.6`) и не входят в дельту Phase 0a-Kernel. В соответствии с `C04` compare-write против firmware допустим только при подтверждённой семантике примитива, без универсального fallback на сериализованный read-before-compensate для firmware-shared ресурсов.
+- **Отложенный `UWCC_IOC_EC_CAS`:** ioctl **`UWCC_IOC_EC_CAS` (`0x0A`)** и флаг **`UWCC_FLAG_HAS_CAS` (`BIT(11)`)** (`BIT(10)` занят `UWCC_FLAG_HAS_DEADMAN_TOKEN`) **отложены в Phase 3A** (`v1.1.6`) и не входят в дельту Phase 0a-Kernel. В соответствии с `C04` compare-write против firmware допустим только при подтверждённой семантике примитива, без универсального fallback на сериализованный read-before-compensate для firmware-shared ресурсов.
 
 #### 1.2. Границы legacy UAPI и fail-closed при старом DKMS (`C03`)
 

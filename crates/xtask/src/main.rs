@@ -1402,7 +1402,7 @@ fn format_arch_pkgver(semver: &str) -> String {
 fn format_tilde_version(semver: &str) -> String {
     let (base, pre) = split_semver_prerelease(semver);
     match pre {
-        Some(p) => format!("{base}~{p}"),
+        Some(p) => format!("{base}~{}", p.replace('-', "~")),
         None => base.to_string(),
     }
 }

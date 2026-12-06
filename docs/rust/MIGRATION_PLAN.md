@@ -10,7 +10,7 @@
 > - Целевая архитектура и технологические решения: [`docs/architecture/TARGET_ARCHITECTURE.md`](../architecture/TARGET_ARCHITECTURE.md), [`docs/architecture/TECHNOLOGY_DECISIONS.md`](../architecture/TECHNOLOGY_DECISIONS.md)
 > - Операционный мастер-план (`v4.4`, ARB Audit-Aligned): [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](../architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md)
 > - Историческая спецификация M16 (`Historical / Superseded where conflicting`): [`docs/architecture/M16_ARCHITECTURE_PLAN_V1_1.md`](../architecture/M16_ARCHITECTURE_PLAN_V1_1.md)
-> - Смежные технические документы: [`docs/UWCC_DRIVER.md`](../UWCC_DRIVER.md) (`M14`), [`docs/rust/WINDOWS_PORT.md`](WINDOWS_PORT.md) (`M15`), runbook перехода и отката: [`docs/MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md), журналы hardening: [`docs/hardening/`](../hardening/), решения `ADR-01..06`: [`docs/rust/execution/decisions/`](execution/decisions/).
+> - Смежные технические документы: [`docs/UWCC_DRIVER.md`](../UWCC_DRIVER.md) (`M14`), [`docs/rust/WINDOWS_PORT.md`](WINDOWS_PORT.md) (`M15`), runbook перехода и отката: [`docs/MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md), журналы hardening: [`docs/hardening/`](../hardening/), решения `ADR-01..06`, `ADR-15a`, `ADR-15b`, `ADR-16`: [`docs/rust/execution/decisions/`](execution/decisions/).
 
 ## 1. Текущая архитектура (`v1.0.0-rc2`) и целевой переход (`v1.2 → v2.0`)
 
