@@ -1353,13 +1353,12 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
                 Value::Null => false,
                 Value::Bool(b) => !b,
                 _ => true,
-            }) || obj.get("enableWaterCooler").is_some_and(|v| match v {
-                Value::Null => false,
-                Value::Bool(b) => !b,
-                _ => true,
             }) || obj
-                .get("manualFanSpeed")
-                .is_some_and(manual_fan_speed_requires_manage_hardware)
+                .get("enableWaterCooler")
+                .is_some_and(|v| !v.is_null() && !v.is_boolean())
+                || obj
+                    .get("manualFanSpeed")
+                    .is_some_and(manual_fan_speed_requires_manage_hardware)
                 || obj.get("manualPumpVoltage").is_some_and(|v| match v {
                     Value::Null => false,
                     Value::Number(n) => n.as_i64().is_none_or(|c| c != -1),

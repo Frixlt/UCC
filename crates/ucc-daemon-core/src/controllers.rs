@@ -99,10 +99,13 @@ impl LightingController {
         hid_write: FH,
     ) -> Result<u64, String> {
         if self.arbiter.domain_health(HardwareDomain::HidLighting) == HardwareHealth::Poisoned {
-            return Err(ArbiterError::DomainPoisoned {
+            let err = ArbiterError::DomainPoisoned {
                 domain: HardwareDomain::HidLighting.as_str(),
-            }
-            .to_string());
+            };
+            let pre_seq = self.hw_seq.load(Ordering::Acquire);
+            let no_seq = AtomicU64::new(0);
+            self.mark_lighting_arbiter_error(HardwareDomain::HidLighting, pre_seq, &no_seq, &err);
+            return Err(err.to_string());
         }
         let pre_seq = self.hw_seq.load(Ordering::Acquire);
         let ec_seq_counter = Arc::clone(&self.hw_seq);

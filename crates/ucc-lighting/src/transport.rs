@@ -464,10 +464,10 @@ impl LightingTransport for SysfsLedTransport {
         for p in paths.iter() {
             self.sysfs.write(&p.brightness, &val)?;
         }
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_kbd_brightness = Some(brightness);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::ptr_eq(&cache.kbd_led_paths, &paths) {
+            cache.last_kbd_brightness = Some(brightness);
+        }
         Ok(())
     }
 
@@ -661,10 +661,14 @@ impl LightingTransport for SysfsLedTransport {
             .clone()
             .ok_or(LightingError::Unavailable)?;
         self.sysfs.write(&lb.brightness, &brightness.to_string())?;
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_lightbar_brightness = Some(brightness);
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache
+            .lightbar
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &lb))
+        {
+            cache.last_lightbar_brightness = Some(brightness);
+        }
         Ok(())
     }
 
