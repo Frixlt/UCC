@@ -782,10 +782,38 @@ impl LiveUccdBackend {
                     if let Err(err) = lb.set_lid_closed(false) {
                         tracing::warn!("Failed to restore lid-logo lighting on lid open: {err}");
                     }
+                    if self.lightbar_resume_pending.swap(false, Ordering::SeqCst)
+                        && !ucc_config::is_read_only_preview()
+                        && !self.is_vendor_unsupported()
+                    {
+                        let _ = lb.on_resume();
+                    }
                     self.set_lightbar_animating(lb.is_animating());
                 }
             }
             self.restore_lid_lighting_inner(true);
+            if self.keyboard_resume_pending.load(Ordering::SeqCst)
+                && !ucc_config::is_read_only_preview()
+                && !self.is_vendor_unsupported()
+                && !self.write_aborted_by_shutdown()
+                && !self.is_ec_poisoned()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.facade.allows_mutation()
+                && !self.is_lid_closed()
+            {
+                let mut kb = self.lock_mutex(&self.keyboard_ctrl);
+                if !self.write_aborted_by_shutdown()
+                    && !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.facade.allows_mutation()
+                    && !self.is_lid_closed()
+                    && self.keyboard_resume_pending.swap(false, Ordering::SeqCst)
+                {
+                    self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                    let _ = kb.on_resume();
+                    self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                }
+            }
             return true;
         }
 

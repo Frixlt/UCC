@@ -559,7 +559,7 @@ impl UccdBackend for LiveUccdBackend {
         if changed {
             self.emit_profile_changed(&updated);
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     fn get_display_brightness(&self) -> i32 {
@@ -719,14 +719,14 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_power_device_settings_json(&self, json_str: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.set_power_device_settings_json_impl(json_str)
     }
 
     fn scan_power_devices(&self) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.scan_power_devices_impl()
@@ -745,7 +745,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_lightbar_settings_json(&self, json_str: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.set_lightbar_settings_json_impl(json_str)
@@ -832,7 +832,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_manual_power_mode(&self, mode_val: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -864,7 +864,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn unregister_power_request_with_sender(&self, sender: &str, name: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -975,28 +975,28 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_fan_profile_cpu(&self, points_json: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.set_fan_profile_cpu_impl(points_json)
     }
 
     fn set_fan_profile_dgpu(&self, points_json: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.set_fan_profile_dgpu_impl(points_json)
     }
 
     fn apply_fan_profiles(&self, fan_profiles_json: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.apply_fan_profiles_impl(fan_profiles_json)
     }
 
     fn revert_fan_profiles(&self) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.revert_fan_profiles_impl()
@@ -1169,6 +1169,9 @@ impl UccdBackend for LiveUccdBackend {
         if profile_id.trim().is_empty() {
             let cleared = self
                 .update_settings(|s| {
+                    if self.facade.is_profile_journal_blocked() || !self.facade.allows_mutation() {
+                        return None;
+                    }
                     s.state_map.remove(&key);
                     Some(())
                 })
@@ -1217,7 +1220,10 @@ impl UccdBackend for LiveUccdBackend {
             } else {
                 let updated = self
                     .update_settings(|s| {
-                        if !s.profiles.contains_key(&prof.id) {
+                        if self.facade.is_profile_journal_blocked()
+                            || !self.facade.allows_mutation()
+                            || !s.profiles.contains_key(&prof.id)
+                        {
                             return None;
                         }
                         s.state_map.insert(key.clone(), prof.id.clone());
@@ -1329,9 +1335,12 @@ impl UccdBackend for LiveUccdBackend {
             } else {
                 let updated = self
                     .update_settings(|s| {
-                        if updates.iter().any(|(_, prof_id)| {
-                            !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
-                        }) {
+                        if self.facade.is_profile_journal_blocked()
+                            || !self.facade.allows_mutation()
+                            || updates.iter().any(|(_, prof_id)| {
+                                !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
+                            })
+                        {
                             return None;
                         }
                         for (k, prof_id) in &updates {
@@ -1416,7 +1425,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_keyboard_backlight_states_json(&self, keyboard_backlight_states_json: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.set_keyboard_backlight_states_json_impl(keyboard_backlight_states_json)
@@ -2044,7 +2053,7 @@ impl UccdBackend for LiveUccdBackend {
                 status: if enable { "enabled" } else { "disabled" }.to_string(),
             });
         }
-        true
+        !self.facade.is_profile_journal_blocked()
     }
 
     fn is_water_cooler_enabled(&self) -> bool {
@@ -2052,42 +2061,42 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_water_cooler_fan_speed(&self, duty_cycle_percent: i32) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.set_water_cooler_fan_speed_impl(duty_cycle_percent)
     }
 
     fn set_water_cooler_pump_voltage(&self, voltage: i32) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.set_water_cooler_pump_voltage_impl(voltage)
     }
 
     fn set_water_cooler_led_color(&self, red: i32, green: i32, blue: i32, mode_val: i32) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.set_water_cooler_led_color_impl(red, green, blue, mode_val)
     }
 
     fn turn_off_water_cooler_led(&self) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.turn_off_water_cooler_led_impl()
     }
 
     fn turn_off_water_cooler_fan(&self) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.turn_off_water_cooler_fan_impl()
     }
 
     fn turn_off_water_cooler_pump(&self) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.turn_off_water_cooler_pump_impl()
@@ -2098,7 +2107,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_water_cooler_auto_control(&self, enabled: bool) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         self.set_water_cooler_auto_control_impl(enabled)
@@ -2802,7 +2811,7 @@ impl LiveUccdBackend {
         mode_val: &str,
         ttl_ms: Option<u64>,
     ) -> bool {
-        if !self.facade.allows_mutation() {
+        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {

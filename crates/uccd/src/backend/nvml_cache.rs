@@ -78,6 +78,7 @@ impl LiveUccdBackend {
             || self.hardware_activation_pending.load(Ordering::SeqCst)
             || self.write_aborted_by_shutdown()
             || ucc_config::is_read_only_preview()
+            || !self.facade.allows_mutation()
         {
             return;
         }
@@ -144,6 +145,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
             || !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
             || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
         {

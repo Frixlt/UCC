@@ -627,6 +627,8 @@ pub struct LiveUccdBackend {
     pub(super) lightbar_commit_seq: AtomicU64,
     pub(super) in_flight_profile_txs: AtomicUsize,
     pub(super) sleep_state_pending_clear: AtomicBool,
+    pub(super) lightbar_resume_pending: AtomicBool,
+    pub(super) keyboard_resume_pending: AtomicBool,
     pub(super) cpu_reapply_attempts: AtomicU32,
     pub(super) in_flight_tdp_baselines: Mutex<Vec<(u64, usize, i32)>>,
     pub(super) in_flight_odm_baselines: Mutex<Vec<(u64, i32)>>,
@@ -976,6 +978,8 @@ impl LiveUccdBackend {
             lightbar_commit_seq: AtomicU64::new(0),
             in_flight_profile_txs: AtomicUsize::new(0),
             sleep_state_pending_clear: AtomicBool::new(false),
+            lightbar_resume_pending: AtomicBool::new(false),
+            keyboard_resume_pending: AtomicBool::new(false),
             cpu_reapply_attempts: AtomicU32::new(0),
             in_flight_tdp_baselines: Mutex::new(Vec::new()),
             in_flight_odm_baselines: Mutex::new(Vec::new()),
@@ -2761,7 +2765,8 @@ impl LiveUccdBackend {
         if self.water_cooler_enabled.load(Ordering::SeqCst) {
             self.replay_active_cooler_profile();
         }
-        let mut resumed_lb = false;
+        self.lightbar_resume_pending.store(false, Ordering::SeqCst);
+        self.keyboard_resume_pending.store(false, Ordering::SeqCst);
         if !ucc_config::is_read_only_preview()
             && !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
@@ -2781,33 +2786,39 @@ impl LiveUccdBackend {
                 let _ = lb.set_lid_closed(lid_closed);
                 if !lid_closed {
                     let _ = lb.on_resume();
-                    resumed_lb = true;
+                } else {
+                    self.lightbar_resume_pending.store(true, Ordering::SeqCst);
                 }
                 self.set_lightbar_animating(lb.is_animating());
             }
         }
-        let mut resumed_kb = false;
-        if !self.is_lid_closed() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
-            self.restore_lid_lighting();
-            if !ucc_config::is_read_only_preview()
-                && !self.is_vendor_unsupported()
-                && !self.write_aborted_by_shutdown()
-                && !self.is_ec_poisoned()
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-            {
-                let mut kb = self.lock_mutex(&self.keyboard_ctrl);
-                if !self.write_aborted_by_shutdown()
+        if self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+            if !self.is_lid_closed() {
+                self.restore_lid_lighting();
+                if !ucc_config::is_read_only_preview()
+                    && !self.is_vendor_unsupported()
+                    && !self.write_aborted_by_shutdown()
                     && !self.is_ec_poisoned()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-                    && !self.is_lid_closed()
                 {
-                    self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-                    let _ = kb.on_resume();
-                    self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-                    resumed_kb = true;
+                    let mut kb = self.lock_mutex(&self.keyboard_ctrl);
+                    if !self.write_aborted_by_shutdown()
+                        && !self.is_ec_poisoned()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+                    {
+                        if !self.is_lid_closed() {
+                            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                            let _ = kb.on_resume();
+                            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            self.keyboard_resume_pending.store(true, Ordering::SeqCst);
+                        }
+                    }
                 }
+            } else if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
+                self.keyboard_resume_pending.store(true, Ordering::SeqCst);
             }
         }
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
@@ -2855,7 +2866,7 @@ impl LiveUccdBackend {
             self.set_activation_pending(false);
             self.facade.mark_running(self.is_vendor_unsupported());
             if !self.is_lid_closed() {
-                if !resumed_lb
+                if self.lightbar_resume_pending.load(Ordering::SeqCst)
                     && !ucc_config::is_read_only_preview()
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
@@ -2869,6 +2880,7 @@ impl LiveUccdBackend {
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                         && !self.is_lid_closed()
+                        && self.lightbar_resume_pending.swap(false, Ordering::SeqCst)
                     {
                         let _ = lb.set_lid_closed(false);
                         let _ = lb.on_resume();
@@ -2876,7 +2888,7 @@ impl LiveUccdBackend {
                     }
                 }
                 self.restore_lid_lighting();
-                if !resumed_kb
+                if self.keyboard_resume_pending.load(Ordering::SeqCst)
                     && !ucc_config::is_read_only_preview()
                     && !self.is_vendor_unsupported()
                     && !self.write_aborted_by_shutdown()
@@ -2890,6 +2902,7 @@ impl LiveUccdBackend {
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                         && !self.is_lid_closed()
+                        && self.keyboard_resume_pending.swap(false, Ordering::SeqCst)
                     {
                         self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                         let _ = kb.on_resume();
