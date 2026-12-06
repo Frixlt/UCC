@@ -75,9 +75,9 @@ When modifying `kernel/uwcc-rs/`, also run the `uwcc-rs` formatting check and `n
 
 Versioning follows **Semantic Versioning 2.0.0**:
 
-- **`1.0.0-rcN` -> `1.0.0+`**: release candidates use `-rcN` in SemVer manifests (`Cargo.toml`, `CMakeLists.txt`, `package.nix`, `kernel/uwcc-rs/dkms.conf`), `1.0.0rcN` in Arch `PKGBUILD` `pkgver`, and `1.0.0~rcN` in RPM `ucc.spec` and `debian/changelog` so prereleases sort before `1.0.0`.
-- Nine repository manifests share the authoritative version string (verified by `cargo xtask check-versions`):
-  `Cargo.toml`, `tools/Cargo.toml`, `CMakeLists.txt`, `PKGBUILD`, `ucc.spec`, `package.nix`, `debian/changelog`, `kernel/uwcc-rs/dkms.conf`, and `kernel/uwcc-rs/packaging/arch/PKGBUILD`.
+- **`1.0.0-rcN` -> `1.0.0+`**: release candidates use `-rcN` in SemVer manifests (`Cargo.toml`, `tools/Cargo.toml`, `CMakeLists.txt`, `libucc-dbus/CMakeLists.txt`, `package.nix`, `kernel/uwcc-rs/dkms.conf`), `1.0.0rcN` in Arch `PKGBUILD` `pkgver`, and `1.0.0~rcN` in RPM `ucc.spec` and `debian/changelog` so prereleases sort before `1.0.0`.
+- Ten repository manifests share the authoritative version string (verified by `cargo xtask check-versions`):
+  `Cargo.toml`, `tools/Cargo.toml`, `CMakeLists.txt`, `libucc-dbus/CMakeLists.txt`, `PKGBUILD`, `ucc.spec`, `package.nix`, `debian/changelog`, `kernel/uwcc-rs/dkms.conf`, and `kernel/uwcc-rs/packaging/arch/PKGBUILD`.
 
 ### Preparing a Release
 
@@ -99,7 +99,7 @@ Versioning follows **Semantic Versioning 2.0.0**:
 4. Refresh `Cargo.lock` workspace version entries if needed, run the full Rust + security audit (`cargo audit`, `cargo deny --locked check`) + CMake/CTest verification gates, commit, and tag:
    ```bash
    cargo update --workspace --offline && cargo update --manifest-path tools/Cargo.toml --workspace --offline
-   git add Cargo.toml Cargo.lock tools/Cargo.toml tools/Cargo.lock CMakeLists.txt PKGBUILD ucc.spec package.nix \
+   git add Cargo.toml Cargo.lock tools/Cargo.toml tools/Cargo.lock CMakeLists.txt libucc-dbus/CMakeLists.txt PKGBUILD ucc.spec package.nix \
      debian/changelog kernel/uwcc-rs/dkms.conf kernel/uwcc-rs/packaging/arch/PKGBUILD CHANGELOG.md
    git commit -m "chore(release): v<X.Y.Z>"
    git tag -a v<X.Y.Z> -m "v<X.Y.Z>"

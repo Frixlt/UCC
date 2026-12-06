@@ -184,7 +184,7 @@ impl SimRuntime {
                         t_next_s,
                         self.ports.hardware.cpu_temp_c,
                         self.ports.hardware.ambient_temp_c,
-                        if *power_w < 0.0 {
+                        if !power_w.is_finite() || *power_w < 0.0 {
                             *power_w
                         } else {
                             (*power_w + noise).max(0.0)

@@ -113,7 +113,7 @@ cargo xtask import-offline \
 - разбор `UccSettings::from_json` и доменную валидацию каждого профиля (`profiles`);
 - валидность секций `powerDevices` (`PowerDeviceController::validate`) и `lightbar` (`LightbarSettings::normalize_json`);
 - соответствие `keyboardBacklightStates` и `customKeyboardProfiles.*.json.states` аппаратным возможностям (`zones` в `1..=1024`, `maxBrightness > 0`, опциональный массив уникальных неотрицательных `ledIds` длины `zones`, каналы RGB `0..=255`);
-- диапазоны кривых вентиляторов `tableCPU`, `tableGPU`, `tablePump`, `tableWaterCoolerFan` (`temp` в `0..=150`, `speed` в `0..=100`);
+- диапазоны и монотонность (`temp > prev_temp`, `speed >= prev_speed`) кривых вентиляторов и помпы `tableCPU`, `tableGPU`, `tableWaterCoolerFan` (`temp` в `-20..=150`, `speed` в `0..=100`) и `tablePump` (`temp` в `-20..=150`, `speed` в `0..=3`);
 - ссылки `selectedKeyboardProfile` на существующие ключи `customKeyboardProfiles` (кроме встроенных `__*`);
 - наличие и корректность всех трёх записей `stateMap`: `power_ac`, `power_type_c`, `power_bat`.
 

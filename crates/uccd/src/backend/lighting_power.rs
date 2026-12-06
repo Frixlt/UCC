@@ -1627,6 +1627,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || self.is_vendor_unsupported()
+            || self.facade.is_profile_journal_blocked()
             || ucc_config::is_read_only_preview()
         {
             self.lightbar_animating.store(false, Ordering::SeqCst);

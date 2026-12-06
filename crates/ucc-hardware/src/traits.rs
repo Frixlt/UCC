@@ -687,6 +687,7 @@ pub struct RealProcessRunner;
 const REAL_PROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const REAL_PROCESS_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
+#[cfg(not(unix))]
 fn read_bounded_stream<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
@@ -721,8 +722,56 @@ fn terminate_child_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+#[cfg(unix)]
+fn set_nonblocking_fd(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fcntl(F_GETFL)` and `fcntl(F_SETFL)` operate on a valid pipe descriptor owned by
+    // `ChildStdout`/`ChildStderr`.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn drain_nonblocking_pipe<R: std::io::Read>(pipe: &mut Option<R>, out: &mut Vec<u8>, cap: usize) {
+    let Some(reader) = pipe.as_mut() else {
+        return;
+    };
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                *pipe = None;
+                break;
+            }
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = n.min(cap - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                *pipe = None;
+                break;
+            }
+        }
+    }
+}
+
 impl ProcessRunner for RealProcessRunner {
+    #[cfg(unix)]
     fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutput, std::io::Error> {
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
         if !std::path::Path::new(program).is_absolute() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -734,20 +783,146 @@ impl ProcessRunner for RealProcessRunner {
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+            .stderr(std::process::Stdio::piped())
+            .process_group(0);
         let mut child = cmd.spawn()?;
 
-        let stdout_handle = child.stdout.take().map(|r| {
-            std::thread::spawn(move || read_bounded_stream(r, REAL_PROCESS_MAX_OUTPUT_BYTES))
-        });
-        let stderr_handle = child.stderr.take().map(|r| {
-            std::thread::spawn(move || read_bounded_stream(r, REAL_PROCESS_MAX_OUTPUT_BYTES))
-        });
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        if let Some(ref p) = stdout_pipe {
+            set_nonblocking_fd(p.as_raw_fd())?;
+        }
+        if let Some(ref p) = stderr_pipe {
+            set_nonblocking_fd(p.as_raw_fd())?;
+        }
+
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
+        let mut status = None;
+        let deadline = Instant::now() + REAL_PROCESS_TIMEOUT;
+
+        loop {
+            drain_nonblocking_pipe(
+                &mut stdout_pipe,
+                &mut stdout_bytes,
+                REAL_PROCESS_MAX_OUTPUT_BYTES,
+            );
+            drain_nonblocking_pipe(
+                &mut stderr_pipe,
+                &mut stderr_bytes,
+                REAL_PROCESS_MAX_OUTPUT_BYTES,
+            );
+
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(st)) => status = Some(st),
+                    Ok(None) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        drop(stdout_pipe);
+                        drop(stderr_pipe);
+                        terminate_child_tree(&mut child);
+                        return Err(e);
+                    }
+                }
+            }
+
+            if status.is_some() && stdout_pipe.is_none() && stderr_pipe.is_none() {
+                break;
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                if status.is_none() {
+                    terminate_child_tree(&mut child);
+                } else {
+                    let pid = child.id();
+                    if pid > 0 && pid <= i32::MAX as u32 {
+                        let _ = nix::sys::signal::killpg(
+                            nix::unistd::Pid::from_raw(pid as libc::pid_t),
+                            nix::sys::signal::Signal::SIGKILL,
+                        );
+                    }
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "process timed out after {}s: {program}",
+                        REAL_PROCESS_TIMEOUT.as_secs()
+                    ),
+                ));
+            }
+
+            let remaining_ms = (deadline - now).as_millis().min(20) as libc::c_int;
+            let mut fds = [
+                libc::pollfd {
+                    fd: stdout_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stderr_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let poll_rc =
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, remaining_ms) };
+            if poll_rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    drop(stdout_pipe);
+                    drop(stderr_pipe);
+                    if status.is_none() {
+                        terminate_child_tree(&mut child);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let status = status.ok_or_else(|| {
+            std::io::Error::other(format!("process exited without status: {program}"))
+        })?;
+        Ok(ProcessOutput {
+            status_code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8(stdout_bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            stderr: String::from_utf8(stderr_bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutput, std::io::Error> {
+        if !std::path::Path::new(program).is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("program path must be absolute: {program}"),
+            ));
+        }
+        let mut child = std::process::Command::new(program)
+            .env_clear()
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+
+        let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+        if let Some(r) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let _ = stdout_tx.send(read_bounded_stream(r, REAL_PROCESS_MAX_OUTPUT_BYTES));
+            });
+        }
+        let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+        if let Some(r) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let _ = stderr_tx.send(read_bounded_stream(r, REAL_PROCESS_MAX_OUTPUT_BYTES));
+            });
+        }
 
         let deadline = Instant::now() + REAL_PROCESS_TIMEOUT;
         let status = loop {
@@ -755,10 +930,6 @@ impl ProcessRunner for RealProcessRunner {
                 Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() >= deadline => {
                     terminate_child_tree(&mut child);
-                    // Do not block indefinitely on reader threads if a grandchild escaped the
-                    // process group and still holds a pipe write end open.
-                    drop(stdout_handle);
-                    drop(stderr_handle);
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         format!(
@@ -771,19 +942,31 @@ impl ProcessRunner for RealProcessRunner {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     terminate_child_tree(&mut child);
-                    drop(stdout_handle);
-                    drop(stderr_handle);
                     return Err(e);
                 }
             }
         };
 
-        let stdout_bytes = stdout_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let stderr_bytes = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let stdout_bytes = stdout_rx.recv_timeout(rem).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "stdout drain timed out after {}s: {program}",
+                    REAL_PROCESS_TIMEOUT.as_secs()
+                ),
+            )
+        })?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let stderr_bytes = stderr_rx.recv_timeout(rem).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "stderr drain timed out after {}s: {program}",
+                    REAL_PROCESS_TIMEOUT.as_secs()
+                ),
+            )
+        })?;
 
         Ok(ProcessOutput {
             status_code: status.code().unwrap_or(-1),

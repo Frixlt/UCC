@@ -619,6 +619,14 @@ impl ProfileTxController {
                 "cannot exit Degraded via resume-verify: dead-man watchdog is tripped".to_owned(),
             );
         }
+        let fan_auto = ports
+            .read_resource(&ResourceKey::FanMode)
+            .is_some_and(|slot| slot.value == ResourceValue::Text("auto".to_owned()));
+        if !fan_auto {
+            return Err(
+                "cannot exit Degraded via resume-verify: FanMode is not verified auto".to_owned(),
+            );
+        }
         // Probe live EC snapshot and clear stale thermal override latches if live state is safe.
         for (key, slot) in &mut ports.hardware.resources {
             slot.thermal_override_active = false;
@@ -823,6 +831,8 @@ impl FanSafetyController {
         });
 
         // P0 readback of every resource in OutcomeUnknown / CompensationUnknown.
+        // Preserves C04 closed WriteState FSM: OutcomeUnknown -> Superseded on reconciliation,
+        // and terminal CompensationUnknown is never mutated.
         let mut readback_resources = 0usize;
         for entry in &mut controller.state.last_tx_entries {
             if matches!(
@@ -835,25 +845,17 @@ impl FanSafetyController {
                         .state
                         .desired_state
                         .insert(entry.resource.clone(), slot.value.clone());
-                    entry.state = match entry.state {
-                        WriteState::OutcomeUnknown => {
-                            if slot.value == entry.target_value {
-                                WriteState::ConfirmedApplied
-                            } else if slot.value == entry.baseline_value {
-                                WriteState::ConfirmedNotApplied
-                            } else {
-                                WriteState::Superseded
-                            }
-                        }
-                        WriteState::CompensationUnknown => {
-                            if slot.value == entry.baseline_value {
-                                WriteState::Compensated
-                            } else {
-                                WriteState::CompensationConflict
-                            }
-                        }
-                        other => other,
-                    };
+                    if entry.state == WriteState::OutcomeUnknown {
+                        entry.state = WriteState::Superseded;
+                    } else if entry.state == WriteState::CompensationUnknown
+                        && slot.value != entry.baseline_value
+                        && controller.state.health != ControllerHealth::Poisoned
+                    {
+                        controller.state.health = ControllerHealth::Degraded {
+                            mode_reapply_pending: true,
+                            has_compensation_conflict: true,
+                        };
+                    }
                 }
             }
         }
@@ -883,14 +885,11 @@ impl FanSafetyController {
             true
         };
 
-        let next_gen = old_gen.checked_add(1);
-        let new_generation = if controller.state.health == ControllerHealth::Poisoned
-            || !degraded_exit_ok
-            || next_gen.is_none()
+        let safe_to_run = controller.state.health != ControllerHealth::Poisoned
+            && degraded_exit_ok
+            && controller.state.thermal_state == ThermalSafetyState::AutoVerified;
+        let new_generation = if let Some(fresh_gen) = old_gen.checked_add(1).filter(|_| safe_to_run)
         {
-            ports.execution.ownership = OwnershipState::Fenced(old_gen);
-            old_gen
-        } else if let Some(fresh_gen) = next_gen {
             ports.execution.ownership = OwnershipState::Claimed(fresh_gen);
             ports.execution.lifecycle = LifecycleState::Running;
             fresh_gen
