@@ -2100,23 +2100,57 @@ impl UccdBackend for LiveUccdBackend {
             &env.request.payload,
             ActionPayload::Core(CoreCommand::SetTempProfile { .. })
         );
-        let effective_deadline = deadline.or_else(|| {
-            env.request.deadline_ms.and_then(|ms| {
-                let anchor = now_mono.unwrap_or_else(|| self.clock.now());
-                anchor.checked_add(std::time::Duration::from_millis(ms))
+        let acquires_session_bound = matches!(
+            &env.request.payload,
+            ActionPayload::Core(CoreCommand::AcquireLease {
+                scope: ucc_contracts::LeaseScope::SessionBound,
+                ..
             })
+        ) || (is_set_temp
+            && env
+                .request
+                .lease
+                .as_ref()
+                .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound));
+
+        // R10 P1-1: Clear any stale pre-reconnect disconnect tombstone for this caller so a
+        // reconnecting client with a reused session key is never locked out, while any
+        // NameOwnerChanged disconnect arriving *during* dispatch will re-insert `caller` and be
+        // caught by the post-dispatch revocation check below.
+        if acquires_session_bound && caller.starts_with(':') {
+            let mut disconnected = self.lock_mutex(&self.disconnected_senders);
+            disconnected.0.remove(caller);
+        }
+
+        // R7 P3: When both a transport deadline/budget and a payload deadline_ms are provided,
+        // enforce the tighter (.min) of the two for both monotonic and awake deadlines while
+        // preserving exact ingress non-re-anchoring when transport `deadline` is already tighter.
+        let payload_deadline = env.request.deadline_ms.and_then(|ms| {
+            let anchor = now_mono.unwrap_or_else(|| self.clock.now());
+            anchor.checked_add(std::time::Duration::from_millis(ms))
         });
-        let deadline_awake_ns = if let Some(rem) = effective_remaining {
+        let effective_deadline = match (deadline, payload_deadline) {
+            (Some(t), Some(p)) => Some(t.min(p)),
+            (Some(t), None) => Some(t),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        };
+        let transport_awake_ns = effective_remaining.map(|rem| {
             let rem_ns = rem.as_nanos().min(u64::MAX as u128) as u64;
             let awake =
                 entry_awake_ns.unwrap_or_else(|| self.facade.clock().awake_now().as_nanos());
-            Some(awake.saturating_add(rem_ns))
-        } else {
-            env.request.deadline_ms.map(|ms| {
-                let awake =
-                    entry_awake_ns.unwrap_or_else(|| self.facade.clock().awake_now().as_nanos());
-                awake.saturating_add(ms.saturating_mul(1_000_000))
-            })
+            awake.saturating_add(rem_ns)
+        });
+        let payload_awake_ns = env.request.deadline_ms.map(|ms| {
+            let awake =
+                entry_awake_ns.unwrap_or_else(|| self.facade.clock().awake_now().as_nanos());
+            awake.saturating_add(ms.saturating_mul(1_000_000))
+        });
+        let deadline_awake_ns = match (transport_awake_ns, payload_awake_ns) {
+            (Some(t), Some(p)) => Some(t.min(p)),
+            (Some(t), None) => Some(t),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
         };
 
         // #61: Route ALL M16 commands through the single `ActionExecutor` pipeline so pre-auth,
@@ -2228,6 +2262,21 @@ impl UccdBackend for LiveUccdBackend {
         // #55: After ClearTempProfile or ReleaseLease, recompute the effective temporary-profile
         // lease and restore the next eligible lease or base profile into StateStore + hardware.
         if is_clear_or_release && matches!(dto.outcome, ActionOutcome::Applied { .. }) {
+            self.reconcile_expired_temp_profile_leases();
+        }
+
+        // R10 P1-1: Re-check disconnected_senders after dispatch completes so a NameOwnerChanged
+        // disconnect racing with SessionBound lease acquisition cannot leave an orphaned lease.
+        if acquires_session_bound
+            && caller.starts_with(':')
+            && matches!(dto.outcome, ActionOutcome::Applied { .. })
+            && {
+                self.lock_mutex(&self.disconnected_senders)
+                    .0
+                    .contains(caller)
+            }
+        {
+            let _ = self.facade.revoke_session_leases(caller);
             self.reconcile_expired_temp_profile_leases();
         }
 

@@ -164,7 +164,10 @@ export class UccdClient {
                 state.next = {args, signature, resolve};
                 return;
             }
-            state?.next?.resolve(false);
+            if (state?.next) {
+                state.next.resolve(false);
+                state.next = null;
+            }
             state = {generation: this._generation, next: {args, signature, resolve}};
             this._pendingWrites.set(method, state);
             const drain = async () => {
@@ -343,7 +346,7 @@ export class UccdClient {
     async getDisplayBrightness()  { return await this._call('GetDisplayBrightness'); }
 
     async getWaterCoolerSupported()           { return await this._call('GetWaterCoolerSupported'); }
-    async getWaterCoolerConnected()           { return await this._call('GetWaterCoolerConnected') ?? false; }
+    async getWaterCoolerConnected()           { return await this._call('GetWaterCoolerConnected'); }
     async isWaterCoolerEnabled()              { return await this._call('IsWaterCoolerEnabled'); }
     async isDeviceSupported()                 { return await this._call('IsDeviceSupported'); }
     async getSystemInfoJSON()                 { return await this._call('GetSystemInfoJSON'); }
@@ -409,6 +412,14 @@ export class UccdClient {
             Gio.bus_unwatch_name(this._watchId);
             this._watchId = 0;
         }
+        for (const state of this._pendingWrites.values()) {
+            if (state?.next) {
+                state.next.resolve(false);
+                state.next = null;
+            }
+        }
+        this._pendingWrites.clear();
+        this._pendingReads.clear();
         this._bus = null;
         this._connected = false;
     }

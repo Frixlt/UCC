@@ -37,6 +37,7 @@ fn parse_fan_profile_value(raw: &str) -> Result<Option<Value>, serde_json::Error
         return Ok(None);
     }
     match serde_json::from_str::<Value>(trimmed)? {
+        Value::Null => Ok(None),
         Value::Object(m) if m.is_empty() => Ok(None),
         val => Ok(Some(val)),
     }
@@ -217,7 +218,14 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             }
 
             let val = match prof_val {
-                Ok(Some(v)) => v,
+                Ok(Some(v @ Value::Object(_))) => v,
+                Ok(Some(_)) => {
+                    return Err(err_json(
+                        "Invalid fan profile JSON: expected object",
+                        json_mode,
+                        1,
+                    ));
+                }
                 Ok(None) => {
                     return Err(emit_fan_lookup_error(
                         id,
@@ -381,6 +389,17 @@ mod tests {
             Some(detail.to_string()),
             msg,
         )
+    }
+
+    #[test]
+    fn test_parse_fan_profile_value_handles_null_and_empty() {
+        assert!(matches!(parse_fan_profile_value(""), Ok(None)));
+        assert!(matches!(parse_fan_profile_value("{}"), Ok(None)));
+        assert!(matches!(parse_fan_profile_value("null"), Ok(None)));
+        assert!(matches!(
+            parse_fan_profile_value(r#"{"tableCPU":[]}"#),
+            Ok(Some(Value::Object(_)))
+        ));
     }
 
     #[test]

@@ -46,7 +46,11 @@ fn resolve_profile_lookup(
                         return Ok(item);
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    parse_err = Some(format!(
+                        "Invalid {label} JSON from daemon: expected JSON array"
+                    ));
+                }
                 Err(err) => {
                     parse_err = Some(format!("Invalid {label} JSON from daemon: {err}"));
                 }

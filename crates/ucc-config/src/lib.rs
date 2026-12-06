@@ -4,8 +4,8 @@
 //! Configuration crate for Frixit Control Center.
 //!
 //! Handles:
-//! - Loading and atomic saving of settings (`/etc/ucc/settings.json`, `~/.config/ucc/settings.json`).
-//! - Standard Built-in profiles (Quiet, Balanced, Performance) with canonical IDs.
+//! - Loading and atomic saving of settings (`/etc/ucc/settings`, `~/.config/ucc/settings`, with `.json` alternates).
+//! - Standard built-in profiles (`Max Energy Save`, `Quiet`, `Office`, `High Performance`) with canonical IDs.
 //! - Device-specific default profile catalogs.
 //! - Safe atomic file writes with `.bak` backup creation and permissions checking.
 //! - Read-only preview mode enforcement (`UCC_READ_ONLY_PREVIEW`).

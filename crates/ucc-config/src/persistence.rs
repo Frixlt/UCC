@@ -239,7 +239,7 @@ mod unix_io {
     }
 
     /// Reads up to `MAX_CONFIG_FILE_BYTES` from a regular file inside `dir_fd` via `openat(..., O_NOFOLLOW)`.
-    /// Returns `Ok(None)` if the entry does not exist or is a symlink/non-regular file.
+    /// Returns `Ok(None)` if the entry does not exist (`ENOENT`), and `Err(ConfigError::PermissionDenied)` if it is a symlink or non-regular file.
     pub(crate) fn read_bounded_in_dir(
         dir_fd: BorrowedFd<'_>,
         name: &OsStr,
@@ -318,9 +318,10 @@ mod unix_io {
     }
 
     /// Reads a regular file via directory-anchored `openat(..., O_NOFOLLOW | O_NOCTTY | O_NONBLOCK | O_CLOEXEC)`
-    /// and returns `(bytes, mode_bits)`. Rejects symlinks and non-regular files with `PermissionDenied`.
-    pub(crate) fn read_bounded_nofollow_unix(
+    /// up to `max_bytes` and returns `(bytes, mode_bits)`. Rejects symlinks and non-regular files with `PermissionDenied`.
+    pub(crate) fn read_bounded_nofollow_unix_with_limit(
         path: &Path,
+        max_bytes: usize,
     ) -> Result<(Vec<u8>, Option<u32>), ConfigError> {
         let parent = path
             .parent()
@@ -370,30 +371,30 @@ mod unix_io {
                 path.display()
             )));
         }
-        if st.st_size > MAX_CONFIG_FILE_BYTES as i64 {
+        if st.st_size > max_bytes.min(i64::MAX as usize) as i64 {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
                     "Configuration file {} exceeds maximum allowed size of {} bytes",
                     path.display(),
-                    MAX_CONFIG_FILE_BYTES
+                    max_bytes
                 ),
             )));
         }
 
-        let mut buf = Vec::with_capacity((st.st_size.max(0) as usize).min(MAX_CONFIG_FILE_BYTES));
+        let mut buf = Vec::with_capacity((st.st_size.max(0) as usize).min(max_bytes));
         let mut chunk = [0_u8; 32 * 1024];
         loop {
             match read(&owned_fd, &mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if buf.len().saturating_add(n) > MAX_CONFIG_FILE_BYTES {
+                    if buf.len().saturating_add(n) > max_bytes {
                         return Err(ConfigError::Io(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             format!(
                                 "Configuration file {} exceeds maximum allowed size of {} bytes",
                                 path.display(),
-                                MAX_CONFIG_FILE_BYTES
+                                max_bytes
                             ),
                         )));
                     }
@@ -531,12 +532,15 @@ pub fn is_read_only_preview() -> bool {
     }
 }
 
-/// Reads up to `MAX_CONFIG_FILE_BYTES` from a regular file without following symlinks.
+/// Reads up to `max_bytes` from a regular file without following symlinks.
 /// Returns `(bytes, optional_unix_mode_bits)`.
-pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>), ConfigError> {
+pub(crate) fn read_bounded_nofollow_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Option<u32>), ConfigError> {
     #[cfg(unix)]
     {
-        unix_io::read_bounded_nofollow_unix(path)
+        unix_io::read_bounded_nofollow_unix_with_limit(path, max_bytes)
     }
 
     #[cfg(not(unix))]
@@ -580,7 +584,7 @@ pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>
                 path.display()
             )));
         }
-        let limit = MAX_CONFIG_FILE_BYTES as u64;
+        let limit = max_bytes as u64;
         if meta.len() > limit {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -591,8 +595,8 @@ pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>
                 ),
             )));
         }
-        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CONFIG_FILE_BYTES));
-        file.take(limit + 1).read_to_end(&mut buf)?;
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+        file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
         if buf.len() as u64 > limit {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -605,6 +609,12 @@ pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>
         }
         Ok((buf, None))
     }
+}
+
+/// Reads up to `MAX_CONFIG_FILE_BYTES` from a regular file without following symlinks.
+/// Returns `(bytes, optional_unix_mode_bits)`.
+pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>), ConfigError> {
+    read_bounded_nofollow_with_limit(path, MAX_CONFIG_FILE_BYTES)
 }
 
 /// Atomically writes content to `target_path`.

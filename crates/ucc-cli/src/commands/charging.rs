@@ -205,12 +205,24 @@ pub async fn run_charging(
 
             let priorities_val = match priorities_res {
                 Ok(raw) => parse_daemon_json_mode(&raw, "charging priorities", json_mode)?,
+                Err(err) if is_access_denied(&err) || is_transport_error(&err) => {
+                    return Err(emit_rpc_error(
+                        &err,
+                        "Could not retrieve charging priorities",
+                        json_mode,
+                    ));
+                }
                 Err(_) => Value::Array(Vec::new()),
             };
 
             let end_avail_val = match end_avail_res {
-                Ok(raw) => {
-                    serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| Value::Array(Vec::new()))
+                Ok(raw) => parse_daemon_json_mode(&raw, "charging thresholds", json_mode)?,
+                Err(err) if is_access_denied(&err) || is_transport_error(&err) => {
+                    return Err(emit_rpc_error(
+                        &err,
+                        "Could not retrieve charging thresholds",
+                        json_mode,
+                    ));
                 }
                 Err(_) => Value::Array(Vec::new()),
             };

@@ -190,6 +190,32 @@ pub async fn close_notify(
     }
 }
 
+/// Queries the desktop notification daemon's `Inhibited` DND property on
+/// `org.freedesktop.Notifications` via `org.freedesktop.DBus.Properties.Get`.
+///
+/// Defaults to `false` when no proxy is available, the daemon does not expose
+/// `Inhibited`, the call errors or times out, or shutdown is triggered.
+pub async fn notifications_inhibited(
+    proxy: Option<&NotificationsProxy<'_>>,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> bool {
+    if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+        return false;
+    }
+    let Some(proxy) = proxy else {
+        return false;
+    };
+    let res = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown_rx) => return false,
+        res = tokio::time::timeout(
+            Duration::from_millis(500),
+            proxy.inner().get_property::<bool>("Inhibited"),
+        ) => res,
+    };
+    matches!(res, Ok(Ok(true)))
+}
+
 fn compositor_cmd_timeout() -> std::time::Duration {
     let ms = std::env::var("UCC_COMPOSITOR_CMD_TIMEOUT_MS")
         .ok()

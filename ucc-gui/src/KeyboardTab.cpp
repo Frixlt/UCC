@@ -301,10 +301,15 @@ void MainWindow::onKeyboardBrightnessChanged( int value )
     QJsonArray statesArray = m_keyboardVisualizer->getJSONState();
     if ( !statesArray.empty() )
     {
+      if ( !m_UccdClient || !m_UccdClient->isConnected() )
+        return;
       QJsonDocument doc( statesArray );
+      const quint64 gen = ++m_keyboardLightingGen;
       m_UccdClient->setKeyboardBacklightAsync( doc.toJson( QJsonDocument::Compact ).toStdString(), this,
-        [this]( bool ok, const QString &err ) {
-          if ( !ok && !m_closing )
+        [this, gen]( bool ok, const QString &err ) {
+          if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
+            return;
+          if ( !ok )
           {
             statusBar()->showMessage(
               err.isEmpty() ? QStringLiteral( "Failed to set keyboard backlight" )
@@ -328,18 +333,25 @@ void MainWindow::onKeyboardBrightnessChanged( int value )
     state["blue"] = m_singleZoneKeyboardColor.blue();
     statesArray.append( state );
 
+    if ( !m_UccdClient || !m_UccdClient->isConnected() )
+      return;
     QJsonDocument doc( statesArray );
+    const quint64 gen = ++m_keyboardLightingGen;
     m_UccdClient->setKeyboardBacklightAsync( doc.toJson( QJsonDocument::Compact ).toStdString(), this,
-      [this]( bool ok, const QString &err ) {
-        if ( !ok && !m_closing )
+      [this, gen]( bool ok, const QString &err ) {
+        if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
+          return;
+        if ( !ok )
         {
           statusBar()->showMessage(
             err.isEmpty() ? QStringLiteral( "Failed to set keyboard backlight" )
                           : QStringLiteral( "Failed to set keyboard backlight: %1" ).arg( err ),
             4000 );
           readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
-            [this]( std::optional< QVariant > val ) {
-              if ( m_closing || !val )
+            [this, gen]( std::optional< QVariant > val ) {
+              if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
+                return;
+              if ( !val )
                 return;
               const QJsonDocument statesDoc = QJsonDocument::fromJson( val->toString().toUtf8() );
               if ( statesDoc.isArray() && !statesDoc.array().isEmpty() )
@@ -347,8 +359,11 @@ void MainWindow::onKeyboardBrightnessChanged( int value )
                 const QJsonObject first = statesDoc.array().first().toObject();
                 const int hwBrightness = first["brightness"].toInt( -1 );
                 if ( first.contains( "red" ) && first.contains( "green" ) && first.contains( "blue" ) )
-                  m_singleZoneKeyboardColor = QColor( first["red"].toInt(), first["green"].toInt(), first["blue"].toInt() );
-                if ( hwBrightness >= 0 && m_keyboardBrightnessSlider )
+                  m_singleZoneKeyboardColor = QColor(
+                    qBound( 0, first["red"].toInt(), 255 ),
+                    qBound( 0, first["green"].toInt(), 255 ),
+                    qBound( 0, first["blue"].toInt(), 255 ) );
+                if ( hwBrightness >= 0 && m_keyboardBrightnessSlider && !m_keyboardBrightnessSlider->isSliderDown() )
                 {
                   const QSignalBlocker sliderBlocker( m_keyboardBrightnessSlider );
                   m_keyboardBrightnessSlider->setValue( hwBrightness );
@@ -379,10 +394,12 @@ void MainWindow::onKeyboardColorClicked()
     else
     {
       // Fallback for single zone keyboards
+      if ( !m_UccdClient || !m_UccdClient->isConnected() )
+        return;
       const QColor previousColor = m_singleZoneKeyboardColor;
       m_singleZoneKeyboardColor = color;
       updateKeyboardAppearanceLabels();
-      int brightness = m_keyboardBrightnessSlider->value();
+      int brightness = m_keyboardBrightnessSlider ? m_keyboardBrightnessSlider->value() : 0;
 
       QJsonArray statesArray;
       QJsonObject state;
@@ -396,9 +413,12 @@ void MainWindow::onKeyboardColorClicked()
       QJsonDocument doc( statesArray );
       QString json = doc.toJson( QJsonDocument::Compact );
 
+      const quint64 gen = ++m_keyboardLightingGen;
       m_UccdClient->setKeyboardBacklightAsync( json.toStdString(), this,
-        [this, previousColor]( bool ok, const QString &err ) {
-          if ( !ok && !m_closing )
+        [this, gen, previousColor]( bool ok, const QString &err ) {
+          if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
+            return;
+          if ( !ok )
           {
             m_singleZoneKeyboardColor = previousColor;
             updateKeyboardAppearanceLabels();
@@ -429,12 +449,18 @@ void MainWindow::onKeyboardVisualizerColorsChanged()
   if ( statesArray.empty() )
     return;
 
+  if ( !m_UccdClient || !m_UccdClient->isConnected() )
+    return;
+
   QJsonDocument doc( statesArray );
   QString json = doc.toJson( QJsonDocument::Compact );
 
+  const quint64 gen = ++m_keyboardLightingGen;
   m_UccdClient->setKeyboardBacklightAsync( json.toStdString(), this,
-    [this]( bool ok, const QString &err ) {
-      if ( !ok && !m_closing )
+    [this, gen]( bool ok, const QString &err ) {
+      if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
+        return;
+      if ( !ok )
       {
         statusBar()->showMessage(
           err.isEmpty() ? QStringLiteral( "Failed to set keyboard backlight" )
@@ -513,9 +539,14 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
     {
       const QJsonObject first = statesArray.first().toObject();
       if ( first.contains( "red" ) && first.contains( "green" ) && first.contains( "blue" ) )
-        m_singleZoneKeyboardColor = QColor( first["red"].toInt(), first["green"].toInt(), first["blue"].toInt() );
+        m_singleZoneKeyboardColor = QColor(
+          qBound( 0, first["red"].toInt(), 255 ),
+          qBound( 0, first["green"].toInt(), 255 ),
+          qBound( 0, first["blue"].toInt(), 255 ) );
     }
   }
+
+  const quint64 gen = ++m_keyboardLightingGen;
 
   // Apply colors to keyboard visualizer using per-key brightness (matching uccd hardware state)
   const bool visualizerUpdated = !statesArray.isEmpty() && m_keyboardVisualizer;
@@ -536,8 +567,10 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
     wrapper[ "states" ] = statesArray;
     QJsonDocument wrapperDoc( wrapper );
     m_UccdClient->setKeyboardBacklightAsync( wrapperDoc.toJson( QJsonDocument::Compact ).toStdString(), this,
-      [this]( bool ok, const QString &err ) {
-        if ( !ok && !m_closing )
+      [this, gen]( bool ok, const QString &err ) {
+        if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
+          return;
+        if ( !ok )
         {
           statusBar()->showMessage(
             err.isEmpty() ? QStringLiteral( "Failed to apply keyboard profile" )
@@ -553,7 +586,7 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
   {
     qDebug() << "[KBD PROFILE] applying brightness:" << effectiveBrightness
              << "slider max:" << ( m_keyboardBrightnessSlider ? m_keyboardBrightnessSlider->maximum() : -1 );
-    if ( m_keyboardBrightnessSlider )
+    if ( m_keyboardBrightnessSlider && !m_keyboardBrightnessSlider->isSliderDown() )
     {
       const QSignalBlocker blocker( m_keyboardBrightnessSlider );
       m_keyboardBrightnessSlider->setValue( effectiveBrightness );
@@ -635,9 +668,10 @@ void MainWindow::onCopyKeyboardProfileClicked()
     }
     else
     {
+      const quint64 gen = m_keyboardLightingGen;
       readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
-        [this, finishCopy]( std::optional< QVariant > states ) {
-          if ( m_closing )
+        [this, gen, finishCopy]( std::optional< QVariant > states ) {
+          if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
             return;
           QString json;
           if ( states )
@@ -722,10 +756,16 @@ void MainWindow::onSaveKeyboardProfileClicked()
         const QJsonArray states = wrapper[ QStringLiteral( "states" ) ].toArray();
         if ( !states.isEmpty() )
         {
+          if ( !m_UccdClient || !m_UccdClient->isConnected() )
+          {
+            statusBar()->showMessage( QString("Keyboard profile '%1' saved").arg(currentName) );
+            return;
+          }
           const std::string applyPayload = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact ).toStdString();
+          const quint64 gen = ++m_keyboardLightingGen;
           m_UccdClient->setKeyboardBacklightAsync( applyPayload, this,
-            [this, currentName]( bool applyOk, const QString &applyErr ) {
-              if ( m_closing )
+            [this, gen, currentName]( bool applyOk, const QString &applyErr ) {
+              if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
                 return;
               if ( applyOk )
               {
@@ -760,9 +800,10 @@ void MainWindow::onSaveKeyboardProfileClicked()
   }
   else
   {
+    const quint64 gen = m_keyboardLightingGen;
     readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
-      [this, finishSave]( std::optional< QVariant > states ) {
-        if ( m_closing )
+      [this, gen, finishSave]( std::optional< QVariant > states ) {
+        if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
           return;
         QString json;
         if ( states )

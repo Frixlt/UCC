@@ -6,9 +6,21 @@ use super::LiveUccdBackend;
 use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 static HOST_KERNEL_RELEASE: OnceLock<String> = OnceLock::new();
+
+struct ModinfoCacheEntry {
+    cached_at_ns: u64,
+    kernel: String,
+    module: &'static str,
+    srcversion: Option<String>,
+}
+
+static MODINFO_CACHE: OnceLock<Mutex<Option<ModinfoCacheEntry>>> = OnceLock::new();
+const MODINFO_CACHE_TTL_NS: u64 = 60 * 1_000_000_000;
+const MODINFO_TIMEOUT: Duration = Duration::from_secs(2);
 use ucc_hardware::{classify_manufacturer, dgpu_to_legacy_json, igpu_to_legacy_json};
 
 impl LiveUccdBackend {
@@ -496,6 +508,78 @@ impl LiveUccdBackend {
         payload.to_string()
     }
 
+    fn query_modinfo_srcversion_cached(
+        &self,
+        kernel: &str,
+        module_name: &'static str,
+    ) -> Option<String> {
+        const MODINFO_BINS: [&str; 3] = ["/usr/sbin/modinfo", "/sbin/modinfo", "/usr/bin/modinfo"];
+
+        let now_ns = self.facade.clock().awake_now().as_nanos();
+        let cache = MODINFO_CACHE.get_or_init(|| Mutex::new(None));
+        {
+            let guard = self.lock_mutex(cache);
+            if let Some(ref entry) = *guard {
+                if entry.kernel == kernel
+                    && entry.module == module_name
+                    && now_ns >= entry.cached_at_ns
+                    && now_ns.saturating_sub(entry.cached_at_ns) < MODINFO_CACHE_TTL_NS
+                {
+                    return entry.srcversion.clone();
+                }
+            }
+        }
+
+        let mut result = None;
+        if let Some(bin) = MODINFO_BINS.into_iter().find(|p| Path::new(p).is_file()) {
+            if let Ok(mut child) = std::process::Command::new(bin)
+                .args(["-k", kernel, "-F", "srcversion", module_name])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                let deadline = self.clock.now() + MODINFO_TIMEOUT;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            if let Ok(output) = child.wait_with_output() {
+                                if output.status.success() {
+                                    result = String::from_utf8(output.stdout)
+                                        .ok()
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty());
+                                }
+                            }
+                            break;
+                        }
+                        Ok(None) => {
+                            if self.clock.now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let cached_at_ns = self.facade.clock().awake_now().as_nanos();
+        *self.lock_mutex(cache) = Some(ModinfoCacheEntry {
+            cached_at_ns,
+            kernel: kernel.to_string(),
+            module: module_name,
+            srcversion: result.clone(),
+        });
+        result
+    }
+
     pub(super) fn get_driver_health_json_impl(&self) -> String {
         let mut issues = Vec::<String>::new();
         let kind = self.platform.kind();
@@ -510,7 +594,7 @@ impl LiveUccdBackend {
         };
         let is_windows_wmi = kind == ucc_hardware::PlatformBackendKind::WindowsWmi
             || (cfg!(windows) && kind == ucc_hardware::PlatformBackendKind::Unsupported);
-        let (is_uwcc, uwcc_module_exists, uwcc_dev_exists) = if !is_windows_wmi
+        let (is_uwcc, uwcc_module_exists, uwcc_dev_exists, uwcc_module_name) = if !is_windows_wmi
             && matches!(
                 kind,
                 ucc_hardware::PlatformBackendKind::Uwcc
@@ -518,10 +602,12 @@ impl LiveUccdBackend {
             ) {
             let uwcc_rs_dir = self.sys_root.join("sys/module/uwcc_rs");
             let uwcc_dir = self.sys_root.join("sys/module/uwcc");
-            let module_exists = self.sysfs.exists(&uwcc_rs_dir)
-                || self.sysfs.read_dir(&uwcc_rs_dir).is_ok()
+            let uwcc_rs_exists =
+                self.sysfs.exists(&uwcc_rs_dir) || self.sysfs.read_dir(&uwcc_rs_dir).is_ok();
+            let module_exists = uwcc_rs_exists
                 || self.sysfs.exists(&uwcc_dir)
                 || self.sysfs.read_dir(&uwcc_dir).is_ok();
+            let module_name = if uwcc_rs_exists { "uwcc_rs" } else { "uwcc" };
             let dev_exists = dev_node_exists("dev/uwcc");
             let uwcc_active = if kind == ucc_hardware::PlatformBackendKind::Uwcc {
                 true
@@ -535,9 +621,9 @@ impl LiveUccdBackend {
                     ) == ucc_hardware::PlatformBackendSelection::Uwcc
                 }
             };
-            (uwcc_active, module_exists, dev_exists)
+            (uwcc_active, module_exists, dev_exists, module_name)
         } else {
-            (false, false, false)
+            (false, false, false, "uwcc_rs")
         };
         if is_windows_wmi {
             if !self.platform.is_available() {
@@ -679,7 +765,11 @@ impl LiveUccdBackend {
 
         let loaded_driver_srcversion = if is_uwcc {
             self.sysfs
-                .read(&self.sys_root.join("sys/module/uwcc_rs/srcversion"))
+                .read(
+                    &self
+                        .sys_root
+                        .join(format!("sys/module/{uwcc_module_name}/srcversion")),
+                )
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -694,18 +784,7 @@ impl LiveUccdBackend {
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
                     if is_host_root && uwcc_module_exists && !kernel.is_empty() {
-                        ["/usr/sbin/modinfo", "/sbin/modinfo", "modinfo"]
-                            .into_iter()
-                            .find_map(|bin| {
-                                std::process::Command::new(bin)
-                                    .args(["-k", kernel, "-F", "srcversion", "uwcc_rs"])
-                                    .output()
-                                    .ok()
-                                    .filter(|o| o.status.success())
-                                    .and_then(|o| String::from_utf8(o.stdout).ok())
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty())
-                            })
+                        self.query_modinfo_srcversion_cached(kernel, uwcc_module_name)
                     } else {
                         None
                     }
@@ -718,10 +797,9 @@ impl LiveUccdBackend {
             (Some(loaded), Some(installed)) if loaded != installed
         );
         if pending_reboot {
-            issues.push(
-                "Загруженный модуль ядра uwcc_rs отличается от установленной версии пакета. Перезагрузите систему или перезагрузите модуль."
-                    .to_string(),
-            );
+            issues.push(format!(
+                "Загруженный модуль ядра {uwcc_module_name} отличается от установленной версии пакета. Перезагрузите систему или перезагрузите модуль."
+            ));
         }
 
         let healthy = issues.is_empty();

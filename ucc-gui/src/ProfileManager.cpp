@@ -107,21 +107,18 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
     ++m_activeProfileRequestSeq;
     ++m_profileMutationSeq;
     ++m_stateMapSeq;
+    ++m_customProfilesGen;
     ++m_customFanProfilesGen;
     ++m_customKeyboardProfilesGen;
+    ++m_refreshGen;
+    m_defaultProfilesData = QJsonArray();
     m_builtinFanProfileCache.clear();
     m_activeAutoControlWC.reset();
     m_connected = connected;
     if ( connected )
     {
       qInfo() << "[ProfileManager] uccd connected/restarted — reloading data";
-      m_hardwarePowerLimits = m_client->getODMPowerLimits().value_or( std::vector< int >() );
-      loadBuiltinFanProfiles();
-      loadCustomFanProfilesFromSettings();
-      loadCustomProfilesFromSettings();
-      loadCustomKeyboardProfilesFromSettings();
-      emit customKeyboardProfilesChanged();
-      updateProfiles( true );
+      refreshAsync( true );
     }
   } );
 
@@ -150,6 +147,190 @@ void ProfileManager::refresh( bool reloadSettings )
     loadCustomKeyboardProfilesFromSettings();
   }
   updateProfiles( true );
+}
+
+void ProfileManager::refreshAsync( bool reloadSettings )
+{
+  const quint64 gen = ++m_refreshGen;
+  if ( !m_connected || !m_client || !m_client->isConnected() )
+    return;
+
+  QStringList methods;
+  if ( reloadSettings )
+  {
+    methods << QStringLiteral( "ODMPowerLimitsJSON" )
+            << QStringLiteral( "GetFanProfileNames" )
+            << QStringLiteral( "GetCustomFanProfilesJSON" )
+            << QStringLiteral( "GetCustomProfilesJSON" )
+            << QStringLiteral( "GetSettingsJSON" )
+            << QStringLiteral( "GetCustomKeyboardProfilesJSON" );
+  }
+  if ( m_defaultProfilesData.isEmpty() )
+    methods << QStringLiteral( "GetDefaultProfilesJSON" );
+  methods << QStringLiteral( "GetPowerState" )
+          << QStringLiteral( "GetActiveProfileJSON" );
+
+  const quint64 customProfilesGen = reloadSettings ? ++m_customProfilesGen : m_customProfilesGen;
+  const quint64 customFanGen = reloadSettings ? ++m_customFanProfilesGen : m_customFanProfilesGen;
+  const quint64 customKbGen = reloadSettings ? ++m_customKeyboardProfilesGen : m_customKeyboardProfilesGen;
+  const quint64 mutationSeq = m_profileMutationSeq;
+  const quint64 stateSeq = m_stateMapSeq;
+
+  if ( reloadSettings )
+    ++m_inFlightCustomProfilesReloads;
+
+  QPointer< ProfileManager > self( this );
+  readUccdBatch( this, methods,
+    [this, self, gen, reloadSettings, customProfilesGen, customFanGen, customKbGen, mutationSeq, stateSeq]( const QVariantMap &data ) {
+      if ( !self )
+        return;
+      if ( reloadSettings && m_inFlightCustomProfilesReloads > 0 )
+        --m_inFlightCustomProfilesReloads;
+      if ( gen != m_refreshGen || !m_connected || !m_client || !m_client->isConnected() )
+        return;
+
+      if ( reloadSettings )
+      {
+        if ( data.contains( QStringLiteral( "ODMPowerLimitsJSON" ) ) )
+        {
+          const QJsonDocument doc = QJsonDocument::fromJson(
+            data.value( QStringLiteral( "ODMPowerLimitsJSON" ) ).toString().toUtf8() );
+          if ( doc.isArray() )
+          {
+            std::vector< int > limits;
+            for ( const QJsonValue &value : doc.array() )
+            {
+              if ( value.isObject() )
+              {
+                const QJsonObject obj = value.toObject();
+                if ( obj.contains( QStringLiteral( "max" ) ) && obj[QStringLiteral( "max" )].isDouble() )
+                  limits.push_back( obj[QStringLiteral( "max" )].toInt() );
+              }
+            }
+            m_hardwarePowerLimits = std::move( limits );
+          }
+        }
+
+        if ( data.contains( QStringLiteral( "GetFanProfileNames" ) ) )
+        {
+          m_builtinFanProfileCache.clear();
+          parseNamedJsonArray(
+            data.value( QStringLiteral( "GetFanProfileNames" ) ).toString().toUtf8(),
+            m_builtinFanProfilesData );
+        }
+
+        if ( customFanGen == m_customFanProfilesGen && data.contains( QStringLiteral( "GetCustomFanProfilesJSON" ) ) )
+        {
+          parseNamedJsonArray(
+            data.value( QStringLiteral( "GetCustomFanProfilesJSON" ) ).toString().toUtf8(),
+            m_customFanProfilesData );
+        }
+
+        if ( customProfilesGen == m_customProfilesGen && mutationSeq == m_profileMutationSeq
+             && data.contains( QStringLiteral( "GetCustomProfilesJSON" ) ) )
+        {
+          parseNamedJsonArray(
+            data.value( QStringLiteral( "GetCustomProfilesJSON" ) ).toString().toUtf8(),
+            m_customProfilesData );
+        }
+
+        if ( stateSeq == m_stateMapSeq && data.contains( QStringLiteral( "GetSettingsJSON" ) ) )
+        {
+          QJsonParseError parseErr;
+          const QJsonDocument doc = QJsonDocument::fromJson(
+            data.value( QStringLiteral( "GetSettingsJSON" ) ).toString().toUtf8(), &parseErr );
+          if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
+          {
+            const QJsonObject settingsObj = doc.object();
+            const QJsonValue sm = settingsObj.value( QStringLiteral( "stateMap" ) );
+            if ( sm.isObject() )
+              m_stateMap = sm.toObject();
+            m_keyboardLayout = settingsObj.value( QStringLiteral( "keyboardLayout" ) ).toString();
+          }
+        }
+
+        if ( customKbGen == m_customKeyboardProfilesGen && data.contains( QStringLiteral( "GetCustomKeyboardProfilesJSON" ) ) )
+        {
+          parseNamedJsonArray(
+            data.value( QStringLiteral( "GetCustomKeyboardProfilesJSON" ) ).toString().toUtf8(),
+            m_customKeyboardProfilesData, &m_customKeyboardProfiles );
+          emit customKeyboardProfilesChanged();
+        }
+      }
+
+      if ( m_defaultProfilesData.isEmpty() && data.contains( QStringLiteral( "GetDefaultProfilesJSON" ) ) )
+      {
+        parseNamedJsonArray(
+          data.value( QStringLiteral( "GetDefaultProfilesJSON" ) ).toString().toUtf8(),
+          m_defaultProfilesData );
+      }
+
+      updateAllProfiles();
+
+      if ( data.contains( QStringLiteral( "GetPowerState" ) ) )
+      {
+        const QString newState = data.value( QStringLiteral( "GetPowerState" ) ).toString();
+        if ( !newState.isEmpty() && newState != m_powerState )
+          m_powerState = newState;
+      }
+
+      bool activeProfileResolved = false;
+      if ( !m_powerState.isEmpty() )
+      {
+        if ( QString mapped = resolveStateMapToProfileId( m_powerState ); !mapped.isEmpty() )
+        {
+          activeProfileResolved = true;
+          if ( m_activeProfileId != mapped )
+          {
+            m_activeProfileId = mapped;
+            emit activeProfileChanged();
+          }
+        }
+      }
+
+      m_activeAutoControlWC.reset();
+      if ( data.contains( QStringLiteral( "GetActiveProfileJSON" ) ) )
+      {
+        QJsonParseError parseErr;
+        const QJsonDocument doc = QJsonDocument::fromJson(
+          data.value( QStringLiteral( "GetActiveProfileJSON" ) ).toString().toUtf8(), &parseErr );
+        if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
+        {
+          const QJsonObject obj = doc.object();
+          if ( !activeProfileResolved )
+          {
+            const QString id = obj[QStringLiteral( "id" )].toString();
+            if ( !id.isEmpty() && m_activeProfileId != id )
+            {
+              m_activeProfileId = id;
+              emit activeProfileChanged();
+            }
+          }
+
+          const QString kbId = obj[QStringLiteral( "selectedKeyboardProfile" )].toString();
+          if ( kbId != m_activeKeyboardProfileId )
+          {
+            m_activeKeyboardProfileId = kbId;
+            emit activeKeyboardProfileChanged( kbId );
+          }
+
+          const auto fanObj = obj[QStringLiteral( "fan" )].toObject();
+          if ( fanObj.contains( QStringLiteral( "autoControlWC" ) ) )
+            m_activeAutoControlWC = fanObj[QStringLiteral( "autoControlWC" )].toBool( true );
+          else
+            m_activeAutoControlWC.reset();
+
+          const QString fpId = fanObj[QStringLiteral( "fanProfile" )].toString();
+          if ( fpId != m_activeFanProfileId )
+          {
+            m_activeFanProfileId = fpId;
+            emit activeFanProfileChanged( fpId );
+          }
+        }
+      }
+
+      updateActiveProfileIndex();
+    } );
 }
 
 void ProfileManager::updateProfiles( bool forceRefresh )
@@ -531,6 +712,17 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
 
   if ( activeIdChanged )
     emit activeProfileChanged();
+
+  if ( !qId.isEmpty() && !profileObjectById( qId ).has_value() )
+  {
+    QPointer< ProfileManager > self( this );
+    reloadCustomProfilesAsync( [this, self, qId]() {
+      if ( !self || m_activeProfileId != qId )
+        return;
+      updateActiveProfileIndex();
+      emit activeProfileChanged();
+    } );
+  }
 
   // Propagate keyboard / fan sub-profile changes regardless of whether the
   // top-level profile ID changed. Clients that only care about sub-profiles

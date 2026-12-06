@@ -101,9 +101,14 @@ fn offload_lane_for_action(payload: &ucc_contracts::ActionPayload) -> OffloadLan
 }
 
 /// Best-effort lookup of the caller's Unix UID from `org.freedesktop.DBus`.
-async fn resolve_caller_unix_uid(conn: &zbus::Connection, sender: Option<&str>) -> Option<u32> {
+async fn resolve_caller_unix_uid(
+    conn: &zbus::Connection,
+    sender: Option<&str>,
+    deadline: Option<std::time::Instant>,
+    clock: &dyn MonotonicClock,
+) -> Option<u32> {
     let sender = sender?;
-    crate::auth::resolve_and_cache_unix_user(conn, sender).await
+    crate::auth::resolve_and_cache_unix_user(conn, sender, deadline, clock).await
 }
 
 fn offload_queue_timeout() -> Duration {
@@ -166,6 +171,11 @@ async fn acquire_lane_permit(
     live_check: Option<(&zbus::Connection, Option<&str>)>,
     deadline: Option<std::time::Instant>,
 ) -> Result<OwnedSemaphorePermit, String> {
+    if let Some(dl) = deadline {
+        if lanes.clock.now() >= dl {
+            return Err(format!("{label} offload lane {lane:?} busy after deadline"));
+        }
+    }
     if let Ok(permit) = lanes.semaphore(lane).try_acquire_owned() {
         return Ok(permit);
     }
@@ -217,12 +227,20 @@ async fn acquire_lane_permit(
             }
         }
     } else if let Some((conn, Some(sender))) = live_check {
-        if lanes.clock.elapsed_since(wait_start) > Duration::from_millis(25)
-            && !sender_is_alive(conn, sender).await
-        {
-            return Err(format!(
-                "{label} caller {sender} disconnected before {lane:?} execution"
-            ));
+        if lanes.clock.elapsed_since(wait_start) > Duration::from_millis(25) {
+            match sender_is_alive_with_timeout(conn, sender, Duration::from_secs(4)).await {
+                SenderLiveness::Alive => {}
+                SenderLiveness::TimedOut => {
+                    return Err(format!(
+                        "{label} offload lane {lane:?} busy (liveness check timed out)"
+                    ));
+                }
+                SenderLiveness::Disconnected => {
+                    return Err(format!(
+                        "{label} caller {sender} disconnected before {lane:?} execution"
+                    ));
+                }
+            }
         }
     }
     Ok(permit)
@@ -3811,6 +3829,11 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 seconds: i32,
             ) -> zbus::fdo::Result<()> {
+                if !(1..=86_400).contains(&seconds) {
+                    return Err(zbus::fdo::Error::InvalidArgs(format!(
+                        "monitor history horizon {seconds} out of range 1..=86400"
+                    )));
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -3820,11 +3843,6 @@ macro_rules! impl_uccd_methods {
                     return Err(zbus::fdo::Error::AccessDenied(
                         "Polkit authorization denied".into(),
                     ));
-                }
-                if !(1..=86_400).contains(&seconds) {
-                    return Err(zbus::fdo::Error::InvalidArgs(format!(
-                        "monitor history horizon {seconds} out of range 1..=86400"
-                    )));
                 }
                 self.offload_result(OffloadLane::Misc, conn, sender, move |b| {
                     b.set_monitor_history_horizon(seconds)
@@ -4073,13 +4091,36 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied for ExecuteActionJSON",
                     ));
                 }
+                if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
+                    let dto = ucc_contracts::ExecuteActionResponseDto {
+                        contract_version: ucc_contracts::CONTRACT_VERSION,
+                        correlation_id: 0,
+                        outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                    };
+                    return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                }
                 let Some(sender_str) = sender else {
                     return reject_json(ucc_contracts::ActionError::non_retryable(
                         ucc_contracts::ActionErrorCode::AuthDenied,
                         "Missing D-Bus sender identity for ExecuteActionJSON",
                     ));
                 };
-                let Some(caller_uid) = resolve_caller_unix_uid(conn, Some(sender_str)).await else {
+                let Some(caller_uid) = resolve_caller_unix_uid(
+                    conn,
+                    Some(sender_str),
+                    deadline,
+                    self.lanes.clock.as_ref(),
+                )
+                .await
+                else {
+                    if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
+                        let dto = ucc_contracts::ExecuteActionResponseDto {
+                            contract_version: ucc_contracts::CONTRACT_VERSION,
+                            correlation_id: 0,
+                            outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                        };
+                        return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                    }
                     return reject_json(ucc_contracts::ActionError::non_retryable(
                         ucc_contracts::ActionErrorCode::AuthDenied,
                         "Failed to resolve D-Bus caller Unix UID for ExecuteActionJSON",
@@ -4095,11 +4136,47 @@ macro_rules! impl_uccd_methods {
                     .lease
                     .as_ref()
                     .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound);
-                if acquires_session_bound && !sender_is_alive(conn, sender_str).await {
-                    return reject_json(ucc_contracts::ActionError::non_retryable(
-                        ucc_contracts::ActionErrorCode::ValidationError,
-                        "D-Bus caller disconnected before SessionBound lease acquisition",
-                    ));
+                if acquires_session_bound {
+                    let liveness_timeout = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(self.lanes.clock.now());
+                            if rem.is_zero() {
+                                let dto = ucc_contracts::ExecuteActionResponseDto {
+                                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                                    correlation_id: 0,
+                                    outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                                };
+                                return serde_json::to_string(&dto)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                            }
+                            Duration::from_secs(4).min(rem)
+                        }
+                        None => Duration::from_secs(4),
+                    };
+                    match sender_is_alive_with_timeout(conn, sender_str, liveness_timeout).await {
+                        SenderLiveness::Alive => {}
+                        SenderLiveness::Disconnected => {
+                            return reject_json(ucc_contracts::ActionError::non_retryable(
+                                ucc_contracts::ActionErrorCode::ValidationError,
+                                "D-Bus caller disconnected before SessionBound lease acquisition",
+                            ));
+                        }
+                        SenderLiveness::TimedOut => {
+                            if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
+                                let dto = ucc_contracts::ExecuteActionResponseDto {
+                                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                                    correlation_id: 0,
+                                    outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                                };
+                                return serde_json::to_string(&dto)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                            }
+                            return reject_json(ucc_contracts::ActionError::retryable(
+                                ucc_contracts::ActionErrorCode::QueueFull,
+                                "D-Bus caller liveness check timed out before SessionBound lease acquisition",
+                            ));
+                        }
+                    }
                 }
                 if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
                     let dto = ucc_contracts::ExecuteActionResponseDto {
@@ -4193,7 +4270,14 @@ macro_rules! impl_uccd_methods {
                         "Missing D-Bus sender identity for GetActiveLeasesJSON".to_string(),
                     ));
                 };
-                let Some(viewer_uid) = resolve_caller_unix_uid(conn, Some(sender_str)).await else {
+                let Some(viewer_uid) = resolve_caller_unix_uid(
+                    conn,
+                    Some(sender_str),
+                    None,
+                    self.lanes.clock.as_ref(),
+                )
+                .await
+                else {
                     return Err(zbus::fdo::Error::AccessDenied(
                         "Failed to resolve D-Bus caller Unix UID for GetActiveLeasesJSON"
                             .to_string(),

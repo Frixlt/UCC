@@ -127,8 +127,10 @@ where
                     "-n" | "-i"
                         | "-p"
                         | "-o"
-                        | "--bus-name"
-                        | "--interface"
+                        | "--count"
+                        | "--interval"
+                        | "--platform"
+                        | "--schema"
                         | "--profile"
                         | "--output"
                         | "--config"
@@ -156,6 +158,15 @@ where
         Ok(c) => c,
         Err(err) => {
             let rendered = err.to_string();
+            if err.kind() == ErrorKind::DisplayVersion && json_requested {
+                return format::write_stdout_line(concat!(
+                    r#"{"version":""#,
+                    env!("CARGO_PKG_VERSION"),
+                    r#""}"#
+                ))
+                .err()
+                .unwrap_or(0);
+            }
             if err.kind() == ErrorKind::DisplayHelp || err.kind() == ErrorKind::DisplayVersion {
                 return format::write_stdout_str(&rendered).err().unwrap_or(0);
             }
@@ -252,10 +263,45 @@ where
         }
     }
 
+    if let Commands::Hotkeys {
+        action: cli::HotkeysAction::Set { key, action },
+    } = &command
+    {
+        if *action == cli::HotkeyActionArg::Firmware && *key != cli::HotkeyKeyArg::ModeButton {
+            return format::err_json(
+                &format!(
+                    "Action 'firmware' is only valid for 'mode_button' (use 'default' for '{}').",
+                    key.as_str()
+                ),
+                cli.json,
+                1,
+            );
+        }
+    }
+
     // Block write commands early when UCC_READ_ONLY_PREVIEW is active.
     if is_write_command(&command) {
         if let Err(code) = client::ensure_writable(cli.json) {
             return code;
+        }
+    }
+
+    if let Commands::Cpu { action } = &command {
+        if let Some(kind) = match action {
+            Some(cli::CpuAction::Governor { name: Some(_) }) => Some("governor"),
+            Some(cli::CpuAction::Epp {
+                preference: Some(_),
+            }) => Some("EPP"),
+            Some(cli::CpuAction::Frequency { .. }) => Some("frequency"),
+            _ => None,
+        } {
+            return format::err_json(
+                &format!(
+                    "Setting CPU {kind} directly via D-Bus is unsupported; configure via profile"
+                ),
+                cli.json,
+                1,
+            );
         }
     }
 

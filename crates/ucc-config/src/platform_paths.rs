@@ -36,13 +36,22 @@ pub struct PlatformPaths {
     pub sleep_state_file: PathBuf,
 }
 
+fn is_absolute_windows_path(s: &str) -> bool {
+    if s.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 /// Resolves platform paths using injected environment lookup (for deterministic testing on any OS).
 pub fn resolve_platform_paths<F>(platform: PathPlatform, get_env: F) -> PlatformPaths
 where
     F: Fn(&str) -> Option<String>,
 {
-    let non_empty = |key: &str| get_env(key).filter(|v| !v.trim().is_empty());
-
     match platform {
         PathPlatform::Unix => {
             let abs_env = |key: &str| {
@@ -65,10 +74,15 @@ where
             }
         }
         PathPlatform::Windows => {
+            let abs_win_env = |key: &str| {
+                get_env(key)
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| is_absolute_windows_path(v))
+            };
             let program_data =
-                non_empty("PROGRAMDATA").unwrap_or_else(|| r"C:\ProgramData".to_string());
-            let app_data = non_empty("APPDATA")
-                .or_else(|| non_empty("USERPROFILE").map(|p| format!(r"{p}\AppData\Roaming")))
+                abs_win_env("PROGRAMDATA").unwrap_or_else(|| r"C:\ProgramData".to_string());
+            let app_data = abs_win_env("APPDATA")
+                .or_else(|| abs_win_env("USERPROFILE").map(|p| format!(r"{p}\AppData\Roaming")))
                 .unwrap_or_else(|| program_data.clone());
             let system_config_dir = Path::new(&program_data).join("ucc-rusted");
             let runtime_dir = system_config_dir.join("run");

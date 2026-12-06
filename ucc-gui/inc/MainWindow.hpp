@@ -317,6 +317,7 @@ namespace ucc
     bool m_cachedDefaultLidOffWcLed = false;
     quint64 m_profileLoadGen = 0;
     quint64 m_capabilitiesGen = 0;
+    quint64 m_keyboardLightingGen = 0;
 
     // Statusbar connection indicator
     QLabel *m_connectionLabel = nullptr;

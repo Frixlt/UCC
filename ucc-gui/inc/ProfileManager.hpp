@@ -87,6 +87,7 @@ public:
 
 public slots:
   void refresh( bool reloadSettings = true );
+  void refreshAsync( bool reloadSettings = true );
   void setActiveProfile( const QString &profileId );
   bool saveProfile( const QString &profileJSON );
   void deleteProfile( const QString &profileId );
@@ -166,6 +167,7 @@ private:
   quint64 m_customProfilesGen = 0;
   quint64 m_customFanProfilesGen = 0;
   quint64 m_customKeyboardProfilesGen = 0;
+  quint64 m_refreshGen = 0;
 };
 
 } // namespace ucc

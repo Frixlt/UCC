@@ -118,22 +118,25 @@ void FanControlTab::setupUI()
   m_fanProfileCombo->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
   m_fanProfileCombo->setMinimumContentsLength( 10 );
 
-  for ( const auto &v : m_profileManager->builtinFanProfilesData() )
+  if ( m_profileManager )
   {
-    QJsonObject o = v.toObject();
-    QString id = o["id"].toString();
-    QString name = o["name"].toString();
-    m_fanProfileCombo->addItem( name, id );
-    m_builtinFanProfiles.append( id );
-  }
-
-  for ( const auto &v : m_profileManager->customFanProfilesData() )
-  {
-    QJsonObject o = v.toObject();
-    QString id = o["id"].toString();
-    QString name = o["name"].toString();
-    if ( !m_builtinFanProfiles.contains( id ) )
+    for ( const auto &v : m_profileManager->builtinFanProfilesData() )
+    {
+      QJsonObject o = v.toObject();
+      QString id = o["id"].toString();
+      QString name = o["name"].toString();
       m_fanProfileCombo->addItem( name, id );
+      m_builtinFanProfiles.append( id );
+    }
+
+    for ( const auto &v : m_profileManager->customFanProfilesData() )
+    {
+      QJsonObject o = v.toObject();
+      QString id = o["id"].toString();
+      QString name = o["name"].toString();
+      if ( !m_builtinFanProfiles.contains( id ) )
+        m_fanProfileCombo->addItem( name, id );
+    }
   }
 
   m_applyFanProfilesButton = new QPushButton( "Apply" );
@@ -408,9 +411,12 @@ void FanControlTab::setWaterCoolerMode( bool wcMode )
 
 void FanControlTab::reloadFanProfiles()
 {
+  if ( !m_profileManager || !m_fanProfileCombo )
+    return;
+
   const QSignalBlocker comboBlocker( m_fanProfileCombo );
-  QString prevId = m_fanProfileCombo ? m_fanProfileCombo->currentData().toString() : QString();
-  if ( m_fanProfileCombo ) m_fanProfileCombo->clear();
+  QString prevId = m_fanProfileCombo->currentData().toString();
+  m_fanProfileCombo->clear();
   m_builtinFanProfiles.clear();
 
   const auto builtins = m_profileManager->builtinFanProfilesData();
@@ -496,7 +502,7 @@ void FanControlTab::setEditorsEditable( bool editable )
 
 void FanControlTab::onFanProfileComboRenamed()
 {
-  if ( !m_fanProfileCombo || !m_fanProfileCombo->lineEdit() ) return;
+  if ( !m_profileManager || !m_fanProfileCombo || !m_fanProfileCombo->lineEdit() ) return;
 
   int idx = m_fanProfileCombo->currentIndex();
   if ( idx < 0 ) return;
@@ -766,11 +772,11 @@ void FanControlTab::onDisconnected()
 void FanControlTab::onPumpVoltageChanged( int index )
 {
   if ( readOnlyPreview ) return;
-  if ( index < 0 ) return;
+  if ( index < 0 || !m_pumpVoltageCombo ) return;
   const int prevIndex = m_lastAppliedPumpIndex;
   if ( !m_uccdClient )
   {
-    if ( m_pumpVoltageCombo && prevIndex >= 0 && prevIndex < m_pumpVoltageCombo->count() )
+    if ( prevIndex >= 0 && prevIndex < m_pumpVoltageCombo->count() )
     {
       const QSignalBlocker blocked( m_pumpVoltageCombo );
       m_pumpVoltageCombo->setCurrentIndex( prevIndex );
@@ -873,7 +879,9 @@ void FanControlTab::onLEDOnOffChanged( bool enabled )
 
   if ( enabled )
   {
-    RGBState mode = static_cast< RGBState >( m_ledModeCombo->currentData().toInt() );
+    RGBState mode = m_ledModeCombo
+      ? static_cast< RGBState >( m_ledModeCombo->currentData().toInt() )
+      : RGBState::Static;
     m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
       { m_currentRed, m_currentGreen, m_currentBlue, static_cast< int >( mode ) }, this, std::move( onDone ) );
   }
@@ -890,7 +898,7 @@ void FanControlTab::onLEDModeChanged( int index )
     updateColorButtonState();
     return;
   }
-  if ( index < 0 ) return;
+  if ( index < 0 || !m_ledModeCombo ) return;
   const int prevIndex = m_lastAppliedLedModeIndex;
   if ( !m_ledOnOffCheckBox || !m_ledOnOffCheckBox->isChecked() )
   {
@@ -945,7 +953,9 @@ void FanControlTab::onColorPickerClicked()
       m_colorPickerButton->setStyleSheet(
         QString( "QPushButton { border-left: 4px solid rgb(%1, %2, %3); }" ).arg( cr ).arg( cg ).arg( cb ) );
   };
-  RGBState mode = static_cast< RGBState >( m_ledModeCombo->currentData().toInt() );
+  RGBState mode = m_ledModeCombo
+    ? static_cast< RGBState >( m_ledModeCombo->currentData().toInt() )
+    : RGBState::Static;
   if ( m_ledOnOffCheckBox && m_ledOnOffCheckBox->isChecked() && m_uccdClient )
   {
     const int modeInt = static_cast< int >( mode );

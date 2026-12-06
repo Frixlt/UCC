@@ -451,10 +451,23 @@ impl UccSettings {
 
         let trimmed = id_or_name.trim();
 
-        // Exact ID or Name match (case-insensitive, zero-alloc)
-        if let Some(p) = self.profiles.values().find(|p| {
-            Self::eq_ignore_case(&p.id, trimmed) || Self::eq_ignore_case(&p.name, trimmed)
-        }) {
+        // First pass: exact ID match (case-insensitive, deterministic tie-breaking by map key)
+        if let Some((_, p)) = self
+            .profiles
+            .iter()
+            .filter(|(_, p)| Self::eq_ignore_case(&p.id, trimmed))
+            .min_by_key(|(k, _)| k.as_str())
+        {
+            return Some(p);
+        }
+
+        // Second pass: exact Name match (case-insensitive, deterministic tie-breaking by map key)
+        if let Some((_, p)) = self
+            .profiles
+            .iter()
+            .filter(|(_, p)| Self::eq_ignore_case(&p.name, trimmed))
+            .min_by_key(|(k, _)| k.as_str())
+        {
             return Some(p);
         }
 

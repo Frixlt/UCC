@@ -306,7 +306,6 @@ enum WriteCategory {
 
 enum WriteRpcOutcome {
     SelectProfile {
-        idx: usize,
         id: String,
         res: Option<Result<bool, String>>,
     },
@@ -1457,6 +1456,7 @@ async fn main() {
         warn!("Tray handle closed while applying initial live fan_auto state");
     }
     let mut write_tasks = WriteTaskTracker::new();
+    let mut open_gui_task: Option<tokio::task::JoinHandle<()>> = None;
 
     macro_rules! mark_disconnected {
         ($reason:expr) => {{
@@ -1617,28 +1617,32 @@ async fn main() {
                     continue;
                 }
                 match outcome {
-                    WriteRpcOutcome::SelectProfile { idx, id, res } => {
+                    WriteRpcOutcome::SelectProfile { id, res } => {
                         if !id.is_empty() {
                             match res {
                                 None => break,
                                 Some(Ok(true)) => {
-                                    let resolved_idx = state
-                                        .profile_ids
-                                        .iter()
-                                        .position(|pid| pid == &id)
-                                        .unwrap_or(idx);
-                                    state.active_id = Some(id);
-                                    state.active_idx = Some(resolved_idx);
-                                    fan_auto = true;
-                                    if handle
-                                        .update(move |tray| {
-                                            tray.set_active_profile(resolved_idx);
-                                            tray.set_fan_auto(true);
-                                        })
-                                        .await
-                                        .is_none()
+                                    if let Some(resolved_idx) =
+                                        state.profile_ids.iter().position(|pid| pid == &id)
                                     {
-                                        warn!("Tray handle closed after SelectProfile");
+                                        state.active_id = Some(id);
+                                        state.active_idx = Some(resolved_idx);
+                                        fan_auto = true;
+                                        if handle
+                                            .update(move |tray| {
+                                                tray.set_active_profile(resolved_idx);
+                                                tray.set_fan_auto(true);
+                                            })
+                                            .await
+                                            .is_none()
+                                        {
+                                            warn!("Tray handle closed after SelectProfile");
+                                        }
+                                    } else {
+                                        warn!(
+                                            "Selected profile {id} no longer in cached profile list; resyncing"
+                                        );
+                                        refresh_from_proxy!();
                                     }
                                 }
                                 Some(Ok(false)) => {
@@ -1658,6 +1662,18 @@ async fn main() {
                                 }
                                 Some(Err(err)) => {
                                     warn!("Failed to switch profile to {id}: {err}");
+                                    let current_idx = state.active_idx.unwrap_or(0);
+                                    if handle
+                                        .update(move |tray| {
+                                            tray.set_active_profile(current_idx);
+                                        })
+                                        .await
+                                        .is_none()
+                                    {
+                                        warn!(
+                                            "Tray handle closed while resyncing profile after error"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1675,6 +1691,7 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle fan Auto/Max: {err}");
+                                update_fan_auto(&handle, fan_auto).await;
                             }
                         }
                     }
@@ -1699,6 +1716,12 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle EnableWaterCooler({target}): {err}");
+                                update_water_cooler_state(
+                                    &handle,
+                                    state.wc_enabled.unwrap_or(false),
+                                    state.wc_connected.unwrap_or(false),
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1767,24 +1790,29 @@ async fn main() {
                 };
                 match action {
                     TrayAction::OpenGui(token) => {
-                        let mut open_stop_rx = shutdown_rx.clone();
-                        let res = tokio::select! {
-                            biased;
-                            _ = open_stop_rx.wait_for(|&stop| stop) => break,
-                            r = tokio::time::timeout(
-                                rpc_timeout_duration() + Duration::from_secs(2),
-                                activate_or_launch_gui(token.as_deref(), preview),
-                            ) => r,
-                        };
-                        match res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
-                                warn!("Failed to activate or launch ucc-gui: {err}");
-                            }
-                            Err(_) => {
-                                warn!("Timed out activating or launching ucc-gui");
-                            }
+                        if let Some(prev) = open_gui_task.take() {
+                            prev.abort();
                         }
+                        let mut open_stop_rx = shutdown_rx.clone();
+                        open_gui_task = Some(tokio::spawn(async move {
+                            let res = tokio::select! {
+                                biased;
+                                _ = open_stop_rx.wait_for(|&stop| stop) => return,
+                                r = tokio::time::timeout(
+                                    rpc_timeout_duration() + Duration::from_secs(2),
+                                    activate_or_launch_gui(token.as_deref(), preview),
+                                ) => r,
+                            };
+                            match res {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    warn!("Failed to activate or launch ucc-gui: {err}");
+                                }
+                                Err(_) => {
+                                    warn!("Timed out activating or launching ucc-gui");
+                                }
+                            }
+                        }));
                     }
                     TrayAction::SelectProfile(idx) => {
                         if preview {
@@ -1804,7 +1832,7 @@ async fn main() {
                                     task_proxy.set_active_profile(&id),
                                 )
                                 .await;
-                                WriteRpcOutcome::SelectProfile { idx, id, res }
+                                WriteRpcOutcome::SelectProfile { id, res }
                             });
                         }
                     }
@@ -1928,6 +1956,10 @@ async fn main() {
         }
     }
 
+    if let Some(task) = open_gui_task.take() {
+        task.abort();
+        let _ = task.await;
+    }
     write_tasks.abort_all().await;
     if tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
         .await
@@ -2140,7 +2172,6 @@ mod tests {
         });
         let gen2 = tracker.spawn_category(WriteCategory::Profile, async {
             WriteRpcOutcome::SelectProfile {
-                idx: 1,
                 id: "gaming".into(),
                 res: Some(Ok(true)),
             }
@@ -2705,12 +2736,20 @@ mod tests {
                     r#"{"id":"custom-1","name":"Custom Work"}"#.to_string()
                 }
             }
-            #[zbus(name = "IsWaterCoolerSupported")]
-            fn is_water_cooler_supported(&self) -> bool {
+            #[zbus(name = "GetWaterCoolerSupported")]
+            fn get_water_cooler_supported(&self) -> bool {
                 false
             }
             #[zbus(name = "GetWaterCoolerAvailable")]
             fn get_water_cooler_available(&self) -> bool {
+                false
+            }
+            #[zbus(name = "IsWaterCoolerEnabled")]
+            fn is_water_cooler_enabled(&self) -> bool {
+                false
+            }
+            #[zbus(name = "GetWaterCoolerConnected")]
+            fn get_water_cooler_connected(&self) -> bool {
                 false
             }
             #[zbus(name = "HasTemporaryFanCurves")]

@@ -1006,8 +1006,10 @@ pub fn convert_offline_import(
         } else {
             None
         };
-    let full_by_physical_index =
-        !old_states.is_empty() && leds.iter().all(|&led| (led as usize) < old_states.len());
+    let full_by_physical_index = !old_states.is_empty()
+        && leds
+            .iter()
+            .all(|&led| usize::try_from(led).is_ok_and(|idx| idx < old_states.len()));
     if !old_states.is_empty()
         && states_by_led.is_none()
         && old_states.len() != zones as usize
@@ -1035,8 +1037,9 @@ pub fn convert_offline_import(
                     .cloned()
                     .unwrap_or_else(blank_zone)
             } else {
-                old_states
-                    .get(led as usize)
+                usize::try_from(led)
+                    .ok()
+                    .and_then(|idx| old_states.get(idx))
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_else(blank_zone)

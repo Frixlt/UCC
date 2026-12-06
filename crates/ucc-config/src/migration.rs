@@ -176,38 +176,44 @@ pub fn extract_settings_revocation_floor(settings: &UccSettings) -> Option<u64> 
     }
 }
 
+/// Validates that any optional non-null `revocationFloor` in `settings.extra` is a non-negative integer.
+pub fn validate_settings_revocation_floor(
+    settings: &UccSettings,
+) -> Result<(), ConfigMigrationError> {
+    if let Some(val) = settings.extra.get(REVOCATION_FLOOR_KEY) {
+        if !val.is_null() && val.as_u64().is_none() {
+            return Err(ConfigMigrationError::InvalidJson(format!(
+                "{REVOCATION_FLOOR_KEY} must be a non-negative integer, got {val}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Reads a durable revocation floor from a JSON sidecar file (`#54`, `C05`).
 ///
-/// Returns `Ok(None)` only when the file does not exist (`NotFound`).
-/// Returns `Err(DowngradeBlockedUnavailableTrustFloor)` on permission errors, oversized files,
-/// malformed JSON, or missing/non-integer floor fields so callers fail closed.
+/// Uses directory-anchored `O_NOFOLLOW` regular-file reads on Unix (`read_bounded_nofollow_with_limit`).
+/// Returns `Ok(None)` only when the file does not exist (`NotFound` / `ENOENT`).
+/// Returns `Err(DowngradeBlockedUnavailableTrustFloor)` on permission errors, symlinks,
+/// non-regular files, oversized files, malformed JSON, or missing/non-integer floor fields so
+/// callers fail closed.
 pub fn read_durable_revocation_floor(
     path: &std::path::Path,
 ) -> Result<Option<u64>, ConfigMigrationError> {
-    use std::io::Read;
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let (buf, _) = match crate::persistence::read_bounded_nofollow_with_limit(
+        path,
+        MAX_REVOCATION_FLOOR_BYTES,
+    ) {
+        Ok(res) => res,
+        Err(crate::error::ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
         Err(err) => {
             return Err(ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(
-                format!("cannot open '{}': {err}", path.display()),
+                format!("cannot read '{}': {err}", path.display()),
             ));
         }
     };
-    let mut buf = Vec::new();
-    file.take((MAX_REVOCATION_FLOOR_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|err| {
-            ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(format!(
-                "cannot read '{}': {err}",
-                path.display()
-            ))
-        })?;
-    if buf.len() > MAX_REVOCATION_FLOOR_BYTES {
-        return Err(ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(
-            format!("'{}' exceeds maximum trust-floor file size", path.display()),
-        ));
-    }
     let val: Value = serde_json::from_slice(&buf).map_err(|err| {
         ConfigMigrationError::DowngradeBlockedUnavailableTrustFloor(format!(
             "invalid JSON in '{}': {err}",
@@ -277,8 +283,19 @@ pub fn upgrade_settings_v1_0_to_v1_2(
     settings: &UccSettings,
 ) -> Result<(UccSettings, MigrationReport), ConfigMigrationError> {
     let current = detect_settings_schema_version(settings)?;
+    validate_settings_revocation_floor(settings)?;
+    if let Some(meta) = settings.extra.get(CONFIG_V1_2_META_KEY) {
+        validate_v1_2_migration_meta(meta)?;
+    }
     let mut upgraded = settings.clone();
     let raw_schema = settings.extra.get(CONFIG_SCHEMA_VERSION_KEY).cloned();
+    let existing_meta_floor = settings
+        .extra
+        .get(CONFIG_V1_2_META_KEY)
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(REVOCATION_FLOOR_KEY))
+        .filter(|v| !v.is_null())
+        .cloned();
     let needs_v1_2_normalization = current == ConfigSchemaVersion::V1_2
         && raw_schema.as_ref().and_then(Value::as_str) != Some(ConfigSchemaVersion::V1_2.as_str());
     let changed = current != ConfigSchemaVersion::V1_2 || needs_v1_2_normalization;
@@ -291,6 +308,9 @@ pub fn upgrade_settings_v1_0_to_v1_2(
         );
         if let Some(orig) = raw_schema {
             meta.insert("originalSchemaVersion".to_string(), orig);
+        }
+        if let Some(floor) = existing_meta_floor {
+            meta.insert(REVOCATION_FLOOR_KEY.to_string(), floor);
         }
         upgraded.extra.insert(
             CONFIG_SCHEMA_VERSION_KEY.to_string(),
@@ -323,7 +343,7 @@ pub fn upgrade_settings_v1_0_to_v1_2(
     ))
 }
 
-/// Validates the optional `v12MigrationMeta` object and its `originalSchemaVersion` field.
+/// Validates the optional `v12MigrationMeta` object, including `originalSchemaVersion` and `revocationFloor`.
 pub fn validate_v1_2_migration_meta(meta: &Value) -> Result<(), ConfigMigrationError> {
     let obj = meta.as_object().ok_or_else(|| {
         ConfigMigrationError::InvalidJson("v12MigrationMeta must be a JSON object".to_string())
@@ -345,6 +365,13 @@ pub fn validate_v1_2_migration_meta(meta: &Value) -> Result<(), ConfigMigrationE
             }
         }
     }
+    if let Some(floor) = obj.get(REVOCATION_FLOOR_KEY) {
+        if !floor.is_null() && floor.as_u64().is_none() {
+            return Err(ConfigMigrationError::InvalidJson(format!(
+                "{CONFIG_V1_2_META_KEY}.{REVOCATION_FLOOR_KEY} must be a non-negative integer, got {floor}"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -358,14 +385,45 @@ pub fn downgrade_settings_v1_2_to_v1_0(
 ) -> Result<(UccSettings, MigrationReport), ConfigMigrationError> {
     let current = detect_settings_schema_version(settings)?;
     guard.validate_downgrade()?;
+    validate_settings_revocation_floor(settings)?;
     if let Some(meta) = settings.extra.get(CONFIG_V1_2_META_KEY) {
         validate_v1_2_migration_meta(meta)?;
+    }
+    if let Some(embedded) = extract_settings_revocation_floor(settings) {
+        if embedded < guard.durable_revocation_floor {
+            return Err(
+                ConfigMigrationError::DowngradeBlockedRevocationFloorRollback {
+                    durable_floor: guard.durable_revocation_floor,
+                    target_floor: embedded,
+                },
+            );
+        }
     }
 
     let mut downgraded = settings.clone();
     let has_meta = downgraded.extra.contains_key(CONFIG_V1_2_META_KEY);
     let changed = if current == ConfigSchemaVersion::V1_0 && !has_meta {
         false
+    } else if current == ConfigSchemaVersion::V1_0 {
+        let preserved_meta_floor = downgraded
+            .extra
+            .get(CONFIG_V1_2_META_KEY)
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(REVOCATION_FLOOR_KEY))
+            .and_then(Value::as_u64);
+        let removed_meta = downgraded.extra.remove(CONFIG_V1_2_META_KEY).is_some();
+        if let Some(meta_floor) = preserved_meta_floor {
+            let cur_floor = downgraded
+                .extra
+                .get(REVOCATION_FLOOR_KEY)
+                .and_then(Value::as_u64);
+            if cur_floor.is_none_or(|c| meta_floor > c) {
+                downgraded
+                    .extra
+                    .insert(REVOCATION_FLOOR_KEY.to_string(), Value::from(meta_floor));
+            }
+        }
+        removed_meta
     } else {
         let original_schema = downgraded
             .extra
@@ -380,15 +438,14 @@ pub fn downgrade_settings_v1_2_to_v1_0(
             .and_then(Value::as_object)
             .and_then(|m| m.get(REVOCATION_FLOOR_KEY))
             .and_then(Value::as_u64);
-        let had_v1_2_fields = downgraded.extra.remove(CONFIG_SCHEMA_VERSION_KEY).is_some()
-            | downgraded.extra.remove(CONFIG_V1_2_META_KEY).is_some();
+        let _ = downgraded.extra.remove(CONFIG_SCHEMA_VERSION_KEY);
+        let _ = downgraded.extra.remove(CONFIG_V1_2_META_KEY);
         if let Some(meta_floor) = preserved_meta_floor {
             let cur_floor = downgraded
                 .extra
                 .get(REVOCATION_FLOOR_KEY)
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if meta_floor > cur_floor {
+                .and_then(Value::as_u64);
+            if cur_floor.is_none_or(|c| meta_floor > c) {
                 downgraded
                     .extra
                     .insert(REVOCATION_FLOOR_KEY.to_string(), Value::from(meta_floor));
@@ -399,7 +456,7 @@ pub fn downgrade_settings_v1_2_to_v1_0(
                 .extra
                 .insert(CONFIG_SCHEMA_VERSION_KEY.to_string(), orig);
         }
-        current != ConfigSchemaVersion::V1_0 || had_v1_2_fields
+        true
     };
 
     let preserved_extra_keys = downgraded

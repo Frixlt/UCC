@@ -227,19 +227,15 @@ fn normalize_abs_path(path: &std::path::Path) -> PathBuf {
 }
 
 fn is_live_system_config_target(custom_config: Option<&PathBuf>) -> bool {
-    let Some(cfg) = custom_config else {
-        return true;
-    };
-    let norm_cfg = normalize_abs_path(cfg);
-    let norm_default = normalize_abs_path(&ConfigManager::new().resolve_write_path());
-    if norm_cfg == norm_default {
-        return true;
-    }
+    let target = custom_config
+        .cloned()
+        .unwrap_or_else(|| ConfigManager::new().resolve_write_path());
+    let norm_target = normalize_abs_path(&target);
     #[cfg(unix)]
     {
         let etc_ucc = normalize_abs_path(std::path::Path::new("/etc/ucc"));
         let var_ucc = normalize_abs_path(std::path::Path::new("/var/lib/ucc"));
-        if norm_cfg.starts_with(&etc_ucc) || norm_cfg.starts_with(&var_ucc) {
+        if norm_target.starts_with(&etc_ucc) || norm_target.starts_with(&var_ucc) {
             return true;
         }
     }
@@ -254,14 +250,10 @@ fn is_live_system_config_target(custom_config: Option<&PathBuf>) -> bool {
                 .unwrap_or_else(|| s.into_owned());
             stripped.replace('/', r"\").to_ascii_lowercase()
         };
-        let cfg_s = norm_win(&norm_cfg);
-        let default_s = norm_win(&norm_default);
-        if cfg_s == default_s {
-            return true;
-        }
+        let target_s = norm_win(&norm_target);
         let norm_sys = normalize_abs_path(&ucc_config::default_system_settings_path());
         let sys_s = norm_win(&norm_sys);
-        if cfg_s == sys_s {
+        if target_s == sys_s {
             return true;
         }
         if let Some(dir) = norm_sys.parent() {
@@ -269,7 +261,7 @@ fn is_live_system_config_target(custom_config: Option<&PathBuf>) -> bool {
             if !dir_s.ends_with('\\') {
                 dir_s.push('\\');
             }
-            if cfg_s.starts_with(&dir_s) || cfg_s == dir_s.trim_end_matches('\\') {
+            if target_s.starts_with(&dir_s) || target_s == dir_s.trim_end_matches('\\') {
                 return true;
             }
         }
@@ -922,4 +914,43 @@ fn exit_status_code(exit: std::process::ExitStatus) -> i32 {
 #[cfg(not(unix))]
 fn exit_status_code(exit: std::process::ExitStatus) -> i32 {
     exit.code().unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_live_system_config_target_classification() {
+        #[cfg(unix)]
+        {
+            assert!(is_live_system_config_target(Some(&PathBuf::from(
+                "/etc/ucc/settings.json"
+            ))));
+            assert!(is_live_system_config_target(Some(&PathBuf::from(
+                "/var/lib/ucc/settings.json"
+            ))));
+            assert!(!is_live_system_config_target(Some(&PathBuf::from(
+                "/etc/ucc-other/settings.json"
+            ))));
+            assert!(!is_live_system_config_target(Some(&PathBuf::from(
+                "/tmp/ucc-user-settings.json"
+            ))));
+        }
+        #[cfg(windows)]
+        {
+            let sys_path = ucc_config::default_system_settings_path();
+            assert!(is_live_system_config_target(Some(&sys_path)));
+            assert!(!is_live_system_config_target(Some(&PathBuf::from(
+                r"C:\Users\test\AppData\Local\ucc\settings.json"
+            ))));
+        }
+
+        // `None` must classify identically to passing `ConfigManager::new().resolve_write_path()`.
+        let resolved = ConfigManager::new().resolve_write_path();
+        assert_eq!(
+            is_live_system_config_target(None),
+            is_live_system_config_target(Some(&resolved))
+        );
+    }
 }

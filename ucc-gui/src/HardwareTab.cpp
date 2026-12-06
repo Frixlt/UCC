@@ -16,6 +16,7 @@
 
 #include "HardwareTab.hpp"
 #include "AsyncRead.hpp"
+#include "DbusConstants.hpp"
 #include "FluentTheme.hpp"
 #include "FluentToggle.hpp"
 #include "PreviewMode.hpp"
@@ -92,7 +93,7 @@ void HardwareTab::connectSignals()
   }
 
   m_serviceWatcher = new QDBusServiceWatcher(
-      QStringLiteral( "com.uniwill.uccd" ),
+      dbusService(),
       QDBusConnection::systemBus(),
       QDBusServiceWatcher::WatchForRegistration
         | QDBusServiceWatcher::WatchForUnregistration
@@ -121,7 +122,7 @@ void HardwareTab::connectSignals()
     }
   } );
   if ( auto *busIface = QDBusConnection::systemBus().interface() )
-    m_daemonConnected = busIface->isServiceRegistered( QStringLiteral( "com.uniwill.uccd" ) ).value();
+    m_daemonConnected = busIface->isServiceRegistered( dbusService() ).value();
   else
     m_daemonConnected = false;
 }

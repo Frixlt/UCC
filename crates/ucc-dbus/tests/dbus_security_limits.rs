@@ -869,3 +869,55 @@ async fn offload_lane_isolation_across_independent_lanes() {
         let _ = handle.await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_monitor_history_horizon_out_of_range_rejected_before_auth() {
+    let daemon = PrivateDbusDaemon::spawn();
+    let auth = Arc::new(TrackingAuthorizer::new(true));
+
+    let server_conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .name("com.uniwill.uccd")
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    register_uccd_service(&server_conn, Arc::new(DefaultUccdBackend), auth.clone())
+        .await
+        .unwrap();
+
+    let client_conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let proxy = UccdProxy::builder(&client_conn)
+        .destination("com.uniwill.uccd")
+        .unwrap()
+        .path(DBUS_PATH)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    for invalid_seconds in [-10, 0, 86_401, i32::MAX] {
+        let err = proxy
+            .set_monitor_history_horizon(invalid_seconds)
+            .await
+            .expect_err("out-of-range SetMonitorHistoryHorizon must fail");
+        assert!(
+            matches!(
+                &err,
+                zbus::Error::MethodError(name, _, _)
+                    if name.as_str() == "org.freedesktop.DBus.Error.InvalidArgs"
+            ),
+            "expected InvalidArgs for seconds={invalid_seconds}, got: {err:?}"
+        );
+    }
+
+    assert!(
+        auth.recorded_actions().is_empty(),
+        "out-of-range SetMonitorHistoryHorizon must not invoke authorizer, got: {:?}",
+        auth.recorded_actions()
+    );
+}

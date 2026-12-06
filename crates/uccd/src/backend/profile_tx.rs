@@ -2740,6 +2740,7 @@ impl DurableProfileJournalGuard<'_> {
             .append_durable_batch(self.tx_id, std::slice::from_ref(&self.entry))
         {
             io_state.1 = false;
+            drop(io_state);
             warn!(
                 tx_id = self.tx_id,
                 error = %err,

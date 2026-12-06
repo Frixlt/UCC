@@ -207,26 +207,124 @@ fn store_cached_unix_user(server_guid: &str, sender: &str, uid: u32, clock: &dyn
     }
 }
 
+async fn lookup_unix_user_with_deadline(
+    conn: &zbus::Connection,
+    sender: &str,
+    deadline: Option<Instant>,
+    clock: &dyn MonotonicClock,
+) -> Option<u32> {
+    let bus_name = match zbus::names::BusName::try_from(sender) {
+        Ok(name) => name,
+        Err(e) => {
+            let truncated: String = sender.chars().take(64).collect();
+            tracing::warn!("Invalid bus name {:?}: {e}", truncated);
+            return None;
+        }
+    };
+
+    let server_guid = conn.server_guid().as_str();
+    if let Some(cached_uid) = cached_unix_user(server_guid, sender, clock) {
+        return Some(cached_uid);
+    }
+
+    let permit_timeout = match deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(clock.now());
+            if rem.is_zero() {
+                return None;
+            }
+            PER_SENDER_READ_WAIT_TIMEOUT.min(rem)
+        }
+        None => PER_SENDER_READ_WAIT_TIMEOUT,
+    };
+    let Ok(Ok(_lookup_permit)) =
+        tokio::time::timeout(permit_timeout, unix_user_lookup_semaphore().acquire()).await
+    else {
+        tracing::warn!(
+            "Rejecting Unix UID lookup for sender '{sender}': concurrent GetConnectionUnixUser limit exceeded"
+        );
+        return None;
+    };
+
+    if let Some(cached_uid) = cached_unix_user(server_guid, sender, clock) {
+        return Some(cached_uid);
+    }
+
+    let proxy_timeout = match deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(clock.now());
+            if rem.is_zero() {
+                return None;
+            }
+            UNIX_USER_LOOKUP_TIMEOUT.min(rem)
+        }
+        None => UNIX_USER_LOOKUP_TIMEOUT,
+    };
+    let dbus_proxy = match tokio::time::timeout(proxy_timeout, get_or_create_dbus_proxy(conn)).await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            tracing::warn!("Failed to connect to D-Bus daemon for Unix UID lookup: {e}");
+            return None;
+        }
+        Err(_) => {
+            invalidate_dbus_proxy(conn);
+            tracing::warn!(
+                "Timed out connecting to D-Bus daemon for Unix UID lookup after {:?}",
+                proxy_timeout
+            );
+            return None;
+        }
+    };
+
+    let lookup_timeout = match deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(clock.now());
+            if rem.is_zero() {
+                return None;
+            }
+            UNIX_USER_LOOKUP_TIMEOUT.min(rem)
+        }
+        None => UNIX_USER_LOOKUP_TIMEOUT,
+    };
+    let uid = match tokio::time::timeout(
+        lookup_timeout,
+        dbus_proxy.get_connection_unix_user(bus_name),
+    )
+    .await
+    {
+        Ok(Ok(u)) => u,
+        Ok(Err(e)) => {
+            if matches!(e, zbus::fdo::Error::ZBus(ref ze) if !matches!(ze, zbus::Error::MethodError(..)))
+            {
+                invalidate_dbus_proxy(conn);
+            }
+            tracing::warn!("Failed to query Unix UID for sender '{sender}': {e}");
+            return None;
+        }
+        Err(_) => {
+            invalidate_dbus_proxy(conn);
+            tracing::warn!(
+                "Timed out querying Unix UID for sender '{sender}' after {:?}",
+                lookup_timeout
+            );
+            return None;
+        }
+    };
+    store_cached_unix_user(server_guid, sender, uid, clock);
+    Some(uid)
+}
+
 /// Resolves a D-Bus sender's Unix UID using the shared `unix_user_cache` first, falling back
-/// to a 250 ms bounded `GetConnectionUnixUser` RPC and populating the cache on success.
+/// to a semaphore-bounded `GetConnectionUnixUser` RPC (capped by `UNIX_USER_LOOKUP_TIMEOUT` and
+/// any remaining `deadline`) and populating the cache on success.
 pub(crate) async fn resolve_and_cache_unix_user(
     conn: &zbus::Connection,
     sender: &str,
+    deadline: Option<Instant>,
+    clock: &dyn MonotonicClock,
 ) -> Option<u32> {
-    let server_guid = conn.server_guid().to_string();
-    let clock = RealDbusClock;
-    if let Some(uid) = cached_unix_user(&server_guid, sender, &clock) {
-        return Some(uid);
-    }
-    let bus_name = zbus::names::BusName::try_from(sender).ok()?;
-    let uid = tokio::time::timeout(Duration::from_millis(250), async {
-        let proxy = get_or_create_dbus_proxy(conn).await.ok()?;
-        proxy.get_connection_unix_user(bus_name).await.ok()
-    })
-    .await
-    .ok()??;
-    store_cached_unix_user(&server_guid, sender, uid, &clock);
-    Some(uid)
+    lookup_unix_user_with_deadline(conn, sender, deadline, clock).await
 }
 
 pub(crate) async fn get_or_create_dbus_proxy(
@@ -673,69 +771,10 @@ impl PolkitAuthorizer {
             _ => return false,
         };
 
-        let bus_name = match zbus::names::BusName::try_from(sender) {
-            Ok(name) => name,
-            Err(e) => {
-                let truncated: String = sender.chars().take(64).collect();
-                tracing::warn!("Invalid bus name {:?}: {e}", truncated);
-                return false;
-            }
-        };
-
         let server_guid = conn.server_guid().as_str();
         let clock = RealDbusClock;
-        let uid = if let Some(cached_uid) = cached_unix_user(server_guid, sender, &clock) {
-            cached_uid
-        } else {
-            let Ok(Ok(_lookup_permit)) = tokio::time::timeout(
-                PER_SENDER_READ_WAIT_TIMEOUT,
-                unix_user_lookup_semaphore().acquire(),
-            )
-            .await
-            else {
-                tracing::warn!(
-                    "Rejecting auth for sender '{sender}': concurrent GetConnectionUnixUser limit exceeded"
-                );
-                return false;
-            };
-            if let Some(cached_uid) = cached_unix_user(server_guid, sender, &clock) {
-                cached_uid
-            } else {
-                let dbus_proxy = match get_or_create_dbus_proxy(conn).await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!("Failed to connect to D-Bus daemon for auth: {e}");
-                        return false;
-                    }
-                };
-
-                let uid = match tokio::time::timeout(
-                    UNIX_USER_LOOKUP_TIMEOUT,
-                    dbus_proxy.get_connection_unix_user(bus_name),
-                )
-                .await
-                {
-                    Ok(Ok(u)) => u,
-                    Ok(Err(e)) => {
-                        if matches!(e, zbus::fdo::Error::ZBus(ref ze) if !matches!(ze, zbus::Error::MethodError(..)))
-                        {
-                            invalidate_dbus_proxy(conn);
-                        }
-                        tracing::warn!("Failed to query Unix UID for sender '{sender}': {e}");
-                        return false;
-                    }
-                    Err(_) => {
-                        invalidate_dbus_proxy(conn);
-                        tracing::warn!(
-                            "Timed out querying Unix UID for sender '{sender}' after {:?}",
-                            UNIX_USER_LOOKUP_TIMEOUT
-                        );
-                        return false;
-                    }
-                };
-                store_cached_unix_user(server_guid, sender, uid, &clock);
-                uid
-            }
+        let Some(uid) = lookup_unix_user_with_deadline(conn, sender, None, &clock).await else {
+            return false;
         };
 
         // Root is always authorized
@@ -901,13 +940,18 @@ impl PolkitAuthorizer {
                     "Polkit primary check timed out for '{}'",
                     action.action_id()
                 );
-                if let Ok(Err(e)) = tokio::time::timeout(
+                match tokio::time::timeout(
                     Duration::from_secs(2),
                     authority.cancel_check_authorization(&primary_guard.cancel_id),
                 )
                 .await
                 {
-                    if !matches!(e, zbus::Error::MethodError(..)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if !matches!(e, zbus::Error::MethodError(..)) => {
+                        invalidate_polkit_proxy(conn);
+                    }
+                    Ok(Err(_)) => {}
+                    Err(_) => {
                         invalidate_polkit_proxy(conn);
                     }
                 }
@@ -954,13 +998,18 @@ impl PolkitAuthorizer {
                     "Polkit fallback check timed out for '{}'",
                     action.legacy_action_id()
                 );
-                if let Ok(Err(e)) = tokio::time::timeout(
+                match tokio::time::timeout(
                     Duration::from_secs(2),
                     authority.cancel_check_authorization(&fallback_guard.cancel_id),
                 )
                 .await
                 {
-                    if !matches!(e, zbus::Error::MethodError(..)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if !matches!(e, zbus::Error::MethodError(..)) => {
+                        invalidate_polkit_proxy(conn);
+                    }
+                    Ok(Err(_)) => {}
+                    Err(_) => {
                         invalidate_polkit_proxy(conn);
                     }
                 }

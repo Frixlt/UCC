@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Configuration manager orchestrating path resolution, loading, and persistence.
 //!
-//! Supports system-wide (`/etc/ucc/settings.json`) and per-user
-//! (`~/.config/ucc/settings.json`) configuration paths.
+//! Supports system-wide (`/etc/ucc/settings`, with `/etc/ucc/settings.json` alternate) and per-user
+//! (`~/.config/ucc/settings`, with `~/.config/ucc/settings.json` alternate) configuration paths.
 
 use crate::error::ConfigError;
 use crate::persistence::{append_suffix, is_read_only_preview, write_atomic, write_atomic_restore};
@@ -355,6 +355,8 @@ impl ConfigManager {
         }
         crate::migration::detect_settings_schema_version(settings)
             .map_err(|err| ConfigError::Validation(format!("Invalid schemaVersion: {err}")))?;
+        crate::migration::validate_settings_revocation_floor(settings)
+            .map_err(|err| ConfigError::Validation(format!("Invalid revocationFloor: {err}")))?;
         if let Some(meta) = settings.extra.get(crate::migration::CONFIG_V1_2_META_KEY) {
             crate::migration::validate_v1_2_migration_meta(meta).map_err(|err| {
                 ConfigError::Validation(format!("Invalid v12MigrationMeta: {err}"))

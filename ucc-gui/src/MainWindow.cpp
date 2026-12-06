@@ -2235,11 +2235,14 @@ void MainWindow::applyHotkeyAction( const QString &key )
 
 void MainWindow::refreshKeyboardLightingState()
 {
+  const quint64 gen = ++m_keyboardLightingGen;
   if ( m_keyboardVisualizer || m_keyboardBrightnessSlider )
   {
     readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
-      [this]( std::optional< QVariant > val ) {
-        if ( m_closing || !val || ( !m_keyboardVisualizer && !m_keyboardBrightnessSlider ) )
+      [this, gen]( std::optional< QVariant > val ) {
+        if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
+          return;
+        if ( !val || ( !m_keyboardVisualizer && !m_keyboardBrightnessSlider ) )
           return;
         const QJsonDocument statesDoc = QJsonDocument::fromJson( val->toString().toUtf8() );
         if ( !statesDoc.isArray() )
@@ -2266,7 +2269,7 @@ void MainWindow::refreshKeyboardLightingState()
             labelsNeedUpdate = true;
           }
           const int hwBrightness = first["brightness"].toInt( -1 );
-          if ( hwBrightness >= 0 && m_keyboardBrightnessSlider )
+          if ( hwBrightness >= 0 && m_keyboardBrightnessSlider && !m_keyboardBrightnessSlider->isSliderDown() )
           {
             const QSignalBlocker sliderBlocker( m_keyboardBrightnessSlider );
             m_keyboardBrightnessSlider->setValue( hwBrightness );
@@ -2470,8 +2473,8 @@ void MainWindow::onPrepareForSleep( bool goingToSleep )
     updateConnectionStatusLabel();
   }
   if ( connected && m_profileManager )
-    m_profileManager->refresh();
-  // Set status bar message after refresh() so profile-load signals cannot overwrite it (#47).
+    m_profileManager->refreshAsync();
+  // Set status bar message after refreshAsync() so profile-load signals cannot overwrite it (#47).
   statusBar()->showMessage( QStringLiteral( "Resuming from sleep…" ), 5000 );
 }
 
@@ -2538,6 +2541,8 @@ void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfile
     return;
   }
 
+  ++m_keyboardLightingGen;
+
   if ( !statesArray.isEmpty() && m_keyboardVisualizer )
   {
     m_keyboardVisualizer->blockSignals( true );
@@ -2545,7 +2550,7 @@ void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfile
     m_keyboardVisualizer->blockSignals( false );
   }
 
-  if ( brightness >= 0 && m_keyboardBrightnessSlider )
+  if ( brightness >= 0 && m_keyboardBrightnessSlider && !m_keyboardBrightnessSlider->isSliderDown() )
   {
     m_keyboardBrightnessSlider->blockSignals( true );
     m_keyboardBrightnessSlider->setValue( brightness );
@@ -4303,10 +4308,9 @@ void MainWindow::onUccdConnectionChanged( bool connected )
 
   if ( !connected )
   {
-    // Display disconnected status unless waiting on post-sleep reconnect
-    if ( m_connectionLabel && !m_resumingFromSleep )
+    if ( m_connectionLabel )
       m_connectionLabel->setText(
-        QStringLiteral("Profile: —") );
+        m_resumingFromSleep ? QStringLiteral( "Resuming from sleep…" ) : QStringLiteral( "Profile: —" ) );
   }
   else
   {
@@ -4325,6 +4329,7 @@ void MainWindow::onUccdConnectionChanged( bool connected )
   if ( !connected )
   {
     ++m_capabilitiesGen;
+    ++m_keyboardLightingGen;
     m_capabilitiesInFlight = false;
     m_systemInfoLoaded = false;
     ++m_muxGen;

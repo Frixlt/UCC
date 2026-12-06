@@ -279,17 +279,21 @@ pub async fn run_keyboard(
                 emit_rpc_error(&err, "Could not retrieve keyboard profiles", json_mode)
             })?;
             let val = parse_daemon_json_mode(&raw, "keyboard profiles", json_mode)?;
+            let Some(arr) = val.as_array() else {
+                return Err(err_json(
+                    "Invalid keyboard profiles JSON from daemon: expected JSON array",
+                    json_mode,
+                    1,
+                ));
+            };
 
             if json_mode {
                 return print_json(&val);
             }
 
-            let arr = match val.as_array() {
-                Some(a) if !a.is_empty() => a,
-                _ => {
-                    return outln!("No custom keyboard profiles found.");
-                }
-            };
+            if arr.is_empty() {
+                return outln!("No custom keyboard profiles found.");
+            }
 
             outln!("Keyboard profiles:")?;
             for v in arr {
@@ -311,22 +315,26 @@ pub async fn run_keyboard(
                     emit_rpc_error(&err, "Could not retrieve keyboard profiles", json_mode)
                 })?;
             let val = parse_daemon_json_mode(&raw, "keyboard profiles", json_mode)?;
-            if let Some(arr) = val.as_array() {
-                for item in arr {
-                    if item.get("id").and_then(Value::as_str) == Some(id)
-                        || item.get("name").and_then(Value::as_str) == Some(id)
-                    {
-                        if let Some(json_content) = item.get("json").and_then(json_field_to_string)
-                        {
-                            return client
-                                .run_write_rpc(
-                                    client
-                                        .proxy()
-                                        .set_keyboard_backlight_states_json(&json_content),
-                                    json_mode,
-                                )
-                                .await;
-                        }
+            let Some(arr) = val.as_array() else {
+                return Err(err_json(
+                    "Invalid keyboard profiles JSON from daemon: expected JSON array",
+                    json_mode,
+                    1,
+                ));
+            };
+            for item in arr {
+                if item.get("id").and_then(Value::as_str) == Some(id)
+                    || item.get("name").and_then(Value::as_str) == Some(id)
+                {
+                    if let Some(json_content) = item.get("json").and_then(json_field_to_string) {
+                        return client
+                            .run_write_rpc(
+                                client
+                                    .proxy()
+                                    .set_keyboard_backlight_states_json(&json_content),
+                                json_mode,
+                            )
+                            .await;
                     }
                 }
             }

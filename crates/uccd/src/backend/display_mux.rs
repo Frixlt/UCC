@@ -13,6 +13,9 @@ const BACKLIGHT_RAMP_MAX_WAIT_MS: usize = 250;
 const BACKLIGHT_RAMP_POLL_STEP: Duration = Duration::from_millis(5);
 const BACKLIGHT_RAMP_MAX_STEP: Duration = Duration::from_millis(40);
 const PRIME_SELECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum internal eDP refresh rate exposed during raw EDID fallback when the Display MUX
+/// routes the panel through the iGPU / MSHybrid path (`#65`).
+const IGPU_EDID_MAX_REFRESH_HZ: i32 = 240;
 const EMPTY_DISPLAY_MODES_JSON: &str = r#"{"activeMode":{"refreshRates":[],"xResolution":0,"yResolution":0},"displayModes":[],"displayName":""}"#;
 
 impl LiveUccdBackend {
@@ -535,8 +538,13 @@ impl LiveUccdBackend {
                     .collect();
                 if !missing_resolutions.is_empty() {
                     if let Some(edid_bytes) = Self::read_connector_edid_bytes(&entry.join("edid")) {
+                        let mux_state = self.platform.read_mux_state().ok();
+                        let edid_rates = Self::filter_edid_refresh_rates_for_mux(
+                            Self::parse_edid_refresh_rates(&edid_bytes),
+                            mux_state,
+                        );
                         let mut used_edid = false;
-                        for (ew, eh, ehz) in Self::parse_edid_refresh_rates(&edid_bytes) {
+                        for (ew, eh, ehz) in edid_rates {
                             if missing_resolutions.contains(&(ew, eh)) {
                                 if let Some(rates) = grouped.get_mut(&(ew, eh)) {
                                     if !rates.contains(&ehz) {
@@ -650,6 +658,36 @@ impl LiveUccdBackend {
             return Some((active, grouped));
         }
         None
+    }
+
+    /// Returns the maximum EDID fallback refresh rate allowed for the active Display MUX route,
+    /// filtering dGPU-only high refresh rates (e.g., 300 Hz) while iGPU / MSHybrid is active (`#65`).
+    fn edid_max_refresh_hz_for_mux(mux: Option<ucc_hardware::MuxState>) -> Option<i32> {
+        let mux = mux?;
+        let igpu_limited = mux.active_gpu == ucc_hardware::MuxActiveGpu::Igpu
+            || (mux.active_gpu != ucc_hardware::MuxActiveGpu::Dgpu
+                && matches!(
+                    mux.boot_mode,
+                    ucc_hardware::MuxBootMode::MsHybrid | ucc_hardware::MuxBootMode::IgpuOnly
+                ));
+        if igpu_limited {
+            Some(IGPU_EDID_MAX_REFRESH_HZ)
+        } else {
+            None
+        }
+    }
+
+    fn filter_edid_refresh_rates_for_mux(
+        rates: Vec<(i32, i32, i32)>,
+        mux: Option<ucc_hardware::MuxState>,
+    ) -> Vec<(i32, i32, i32)> {
+        let Some(max_hz) = Self::edid_max_refresh_hz_for_mux(mux) else {
+            return rates;
+        };
+        rates
+            .into_iter()
+            .filter(|&(_, _, hz)| hz <= max_hz)
+            .collect()
     }
 
     #[allow(clippy::type_complexity)]
@@ -936,7 +974,11 @@ impl LiveUccdBackend {
                             }
                             std::thread::sleep(Duration::from_millis(15));
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
                     }
                 }
             }
@@ -998,5 +1040,72 @@ mod edid_tests {
         let parsed = LiveUccdBackend::parse_edid_refresh_rates(&edid);
         assert!(parsed.contains(&(2560, 1600, 60)), "got {parsed:?}");
         assert!(parsed.contains(&(2560, 1600, 240)), "got {parsed:?}");
+    }
+
+    #[test]
+    fn filters_edid_300hz_when_mux_is_mshybrid_or_igpu_active_and_keeps_in_dgpu_only() {
+        let mut edid = vec![0u8; 256];
+        edid[126] = 1;
+        let blk = &mut edid[128..256];
+        blk[0] = 0x70;
+        blk[1] = 0x12;
+        blk[2] = 63;
+        blk[5] = 0x03;
+        blk[7] = 60;
+        let encode_dtd = |dst: &mut [u8], hz: u32| {
+            let pclk_10khz = (4_356_000u64 * u64::from(hz) / 10_000) as u32;
+            let pclk_raw = pclk_10khz - 1;
+            dst[0] = (pclk_raw & 0xff) as u8;
+            dst[1] = ((pclk_raw >> 8) & 0xff) as u8;
+            dst[2] = ((pclk_raw >> 16) & 0xff) as u8;
+            dst[4..6].copy_from_slice(&(2560u16 - 1).to_le_bytes());
+            dst[6..8].copy_from_slice(&(80u16 - 1).to_le_bytes());
+            dst[12..14].copy_from_slice(&(1600u16 - 1).to_le_bytes());
+            dst[14..16].copy_from_slice(&(50u16 - 1).to_le_bytes());
+        };
+        encode_dtd(&mut blk[8..28], 300);
+        encode_dtd(&mut blk[28..48], 240);
+        encode_dtd(&mut blk[48..68], 60);
+
+        let parsed = LiveUccdBackend::parse_edid_refresh_rates(&edid);
+        assert!(parsed.contains(&(2560, 1600, 300)), "got {parsed:?}");
+        assert!(parsed.contains(&(2560, 1600, 240)), "got {parsed:?}");
+        assert!(parsed.contains(&(2560, 1600, 60)), "got {parsed:?}");
+
+        let mshybrid_rates = LiveUccdBackend::filter_edid_refresh_rates_for_mux(
+            parsed.clone(),
+            Some(ucc_hardware::MuxState {
+                active_gpu: ucc_hardware::MuxActiveGpu::Igpu,
+                boot_mode: ucc_hardware::MuxBootMode::MsHybrid,
+            }),
+        );
+        assert!(!mshybrid_rates.contains(&(2560, 1600, 300)));
+        assert!(mshybrid_rates.contains(&(2560, 1600, 240)));
+        assert!(mshybrid_rates.contains(&(2560, 1600, 60)));
+
+        let igpu_only_rates = LiveUccdBackend::filter_edid_refresh_rates_for_mux(
+            parsed.clone(),
+            Some(ucc_hardware::MuxState {
+                active_gpu: ucc_hardware::MuxActiveGpu::Unknown,
+                boot_mode: ucc_hardware::MuxBootMode::IgpuOnly,
+            }),
+        );
+        assert!(!igpu_only_rates.contains(&(2560, 1600, 300)));
+        assert!(igpu_only_rates.contains(&(2560, 1600, 240)));
+        assert!(igpu_only_rates.contains(&(2560, 1600, 60)));
+
+        let dgpu_only_rates = LiveUccdBackend::filter_edid_refresh_rates_for_mux(
+            parsed.clone(),
+            Some(ucc_hardware::MuxState {
+                active_gpu: ucc_hardware::MuxActiveGpu::Dgpu,
+                boot_mode: ucc_hardware::MuxBootMode::DgpuOnly,
+            }),
+        );
+        assert!(dgpu_only_rates.contains(&(2560, 1600, 300)));
+        assert!(dgpu_only_rates.contains(&(2560, 1600, 240)));
+        assert!(dgpu_only_rates.contains(&(2560, 1600, 60)));
+
+        let no_mux_rates = LiveUccdBackend::filter_edid_refresh_rates_for_mux(parsed, None);
+        assert!(no_mux_rates.contains(&(2560, 1600, 300)));
     }
 }

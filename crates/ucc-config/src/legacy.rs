@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Configuration management, persistence, and legacy DTO mapping for UCC.
 //!
-//! Handles `/etc/ucc/settings.json`, atomic writing with backup/recovery,
+//! Handles `/etc/ucc/settings` (with `/etc/ucc/settings.json` alternate), atomic writing with backup/recovery,
 //! startup profile resolution, and round-trip parsing compatible with legacy C++ UCC.
 
 use std::collections::BTreeMap;

@@ -522,26 +522,42 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    fn mk_temp_root(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "ucc_desk_telem_{tag}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ucc_desk_telem_{tag}_{}_{}",
+                std::process::id(),
+                nanos
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 
     #[test]
     fn snapshot_reads_multi_battery_pci_d3cold_and_nvidia_fds() {
-        let root = mk_temp_root("basic");
-        let supplies = root.join("power_supply");
-        let pci = root.join("pci");
-        let proc_dir = root.join("proc");
+        let root = TempDirGuard::new("basic");
+        let supplies = root.path().join("power_supply");
+        let pci = root.path().join("pci");
+        let proc_dir = root.path().join("proc");
         fs::create_dir_all(supplies.join("BAT0")).unwrap();
         fs::create_dir_all(supplies.join("BAT1")).unwrap();
         fs::create_dir_all(supplies.join("hidpp_battery_0")).unwrap();
@@ -608,7 +624,5 @@ mod tests {
         let summary = battery_summary(&active_snap);
         assert!(summary.contains("BAT0: 85%"));
         assert!(summary.contains("BAT1: 90%"));
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

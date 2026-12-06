@@ -88,10 +88,17 @@ pub fn is_access_denied(err: &zbus::Error) -> bool {
         zbus::Error::MethodError(name, _, _) => {
             let s = name.as_str();
             s == "org.freedesktop.DBus.Error.AccessDenied"
+                || s == "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
+                || s == "org.freedesktop.DBus.Error.AuthFailed"
                 || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
                 || s.ends_with(".AccessDenied")
         }
-        zbus::Error::FDO(fdo) => matches!(**fdo, zbus::fdo::Error::AccessDenied(_)),
+        zbus::Error::FDO(fdo) => matches!(
+            **fdo,
+            zbus::fdo::Error::AccessDenied(_)
+                | zbus::fdo::Error::InteractiveAuthorizationRequired(_)
+                | zbus::fdo::Error::AuthFailed(_)
+        ),
         _ => false,
     }
 }
@@ -1289,6 +1296,28 @@ mod tests {
         );
         assert!(is_access_denied(&denied));
         assert!(!is_transport_error(&denied));
+
+        let interactive = zbus::Error::MethodError(
+            OwnedErrorName::try_from("org.freedesktop.DBus.Error.InteractiveAuthorizationRequired")
+                .unwrap(),
+            Some("Interactive authorization required".to_string()),
+            dummy_msg.clone(),
+        );
+        assert!(is_access_denied(&interactive));
+
+        let auth_failed = zbus::Error::MethodError(
+            OwnedErrorName::try_from("org.freedesktop.DBus.Error.AuthFailed").unwrap(),
+            Some("Authentication failed".to_string()),
+            dummy_msg.clone(),
+        );
+        assert!(is_access_denied(&auth_failed));
+
+        assert!(is_access_denied(&zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::InteractiveAuthorizationRequired("prompt".to_string())
+        ))));
+        assert!(is_access_denied(&zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::AuthFailed("failed".to_string())
+        ))));
 
         let (conn_code, conn_msg) = classify_connect_error(&denied, "com.uniwill.uccd", false);
         assert_eq!(conn_code, 1);

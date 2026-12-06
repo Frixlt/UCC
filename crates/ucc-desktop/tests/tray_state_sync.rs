@@ -71,7 +71,7 @@ async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
     impl HungUccd {
         #[zbus(name = "GetDefaultProfilesJSON")]
         async fn get_default_profiles_json(&self) -> String {
-            self.entered.notify_waiters();
+            self.entered.notify_one();
             tokio::time::sleep(Duration::from_secs(30)).await;
             "[]".to_string()
         }
@@ -94,9 +94,12 @@ async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
         .unwrap();
 
     let notified = call_entered.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
     let mut tray_proc = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
         .env("DBUS_SESSION_BUS_ADDRESS", &dbus.address)
         .env("UCCD_DBUS_SERVICE", svc)
+        .env("UCCD_DBUS_SESSION", "1")
         .env("UCC_DBUS_TIMEOUT_MS", "5000")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
