@@ -2089,6 +2089,7 @@ impl LiveUccdBackend {
         if !self.platform.is_available()
             || self.capabilities.tdp_channels == 0
             || self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
         {
             return;
         }
@@ -2165,7 +2166,10 @@ impl LiveUccdBackend {
             let _ = self.poll_telemetry_once();
         }
 
-        if self.read_rw(&self.latest_fans).is_none() {
+        if self.read_rw(&self.latest_fans).is_none()
+            && !self.is_ec_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+        {
             let num_fans = self.capabilities.device.number_of_fans;
             let mut temps = Vec::with_capacity(num_fans);
             let mut speeds = Vec::with_capacity(num_fans);

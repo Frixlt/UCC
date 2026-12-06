@@ -1261,15 +1261,13 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn odm_power_limits_json(&self) -> String {
+        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return "[]".to_string();
+        }
         let mut entries = Vec::new();
-        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
         for idx in 0..self.capabilities.tdp_channels {
             if let Ok((min_w, max_w)) = self.platform.read_tdp_limits(idx) {
-                let cur = if ec_blocked {
-                    -1
-                } else {
-                    self.platform.read_tdp(idx).unwrap_or(-1)
-                };
+                let cur = self.platform.read_tdp(idx).unwrap_or(-1);
                 entries.push(json!({
                     "index": idx,
                     "min": min_w,

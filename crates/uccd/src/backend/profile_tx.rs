@@ -358,10 +358,12 @@ impl LiveUccdBackend {
             let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned();
-            if matches!(temp_profile_op, TempProfileOp::Clear) {
+            let is_ad_hoc_apply_profile =
+                persist_state_updates.is_none() && target_state_key.is_some();
+            if matches!(temp_profile_op, TempProfileOp::Clear) && !is_ad_hoc_apply_profile {
                 self.facade.sync_committed_base_profile(
                     &committed_profile.id,
-                    persist_state_updates.is_some() || target_state_key.is_some(),
+                    persist_state_updates.is_some(),
                     reapply_pending,
                 );
             } else if matches!(temp_profile_op, TempProfileOp::Keep)

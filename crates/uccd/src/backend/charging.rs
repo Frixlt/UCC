@@ -2012,7 +2012,9 @@ impl LiveUccdBackend {
         if result.is_ok() && is_latest_pair {
             // W-R3 P2-3 / W2-R3 P2-7: Clear PartialDegraded back to Converged only if no newer pair superseded us.
             self.facade.state_store().commit_transition(|st| {
-                if *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded {
+                if !st.applied.mode_reapply_pending
+                    && *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded
+                {
                     *st.transition_status = ucc_daemon_core::TransitionStatus::Converged;
                 }
             });
