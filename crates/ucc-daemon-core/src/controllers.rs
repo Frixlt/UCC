@@ -496,13 +496,18 @@ pub struct PowerThermalController {
 }
 
 impl PowerThermalController {
+    /// Minimum arbiter timeout enforced by [`Self::with_timeout`] to prevent immediate
+    /// self-poisoning of a healthy `Ec` domain (matching `LifecycleCoordinator::MIN_P0_TIMEOUT`).
+    pub const MIN_ARBITER_TIMEOUT: Duration = Duration::from_millis(10);
+
     /// Creates a new `PowerThermalController` with the default 500 ms arbiter timeout.
     #[must_use]
     pub fn new(arbiter: Arc<HardwareArbiter>, state_store: Arc<StateStore>) -> Self {
         Self::with_timeout(arbiter, state_store, Duration::from_millis(500))
     }
 
-    /// Creates a new `PowerThermalController` with a custom arbiter timeout.
+    /// Creates a new `PowerThermalController` with a custom arbiter timeout (clamped to at least
+    /// [`Self::MIN_ARBITER_TIMEOUT`]).
     #[must_use]
     pub fn with_timeout(
         arbiter: Arc<HardwareArbiter>,
@@ -514,7 +519,7 @@ impl PowerThermalController {
             state_store,
             hw_seq: Arc::new(AtomicU64::new(0)),
             committed_seq: AtomicU64::new(0),
-            arbiter_timeout,
+            arbiter_timeout: arbiter_timeout.max(Self::MIN_ARBITER_TIMEOUT),
         }
     }
 

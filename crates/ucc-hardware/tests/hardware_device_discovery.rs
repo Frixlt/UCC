@@ -76,9 +76,9 @@ fn gpu(root: &Path, id: &str, status: &str) -> std::path::PathBuf {
 
 #[test]
 fn nvml_index_order_is_not_an_environment_override() {
+    let _lock = TEST_MUTEX.lock().unwrap();
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_stand_nvml(lib_dir.path());
-    let _lock = TEST_MUTEX.lock().unwrap();
     let lib = unsafe { Library::new(&so_path).unwrap() };
     let count = unsafe {
         lib.get::<unsafe extern "C" fn() -> u32>(b"nvmlAuditSleepingProbes")
@@ -100,9 +100,9 @@ fn nvml_index_order_is_not_an_environment_override() {
 
 #[test]
 fn concurrent_first_queries_leave_no_nvml_initialization_reference() {
+    let _lock = TEST_MUTEX.lock().unwrap();
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_stand_nvml(lib_dir.path());
-    let _lock = TEST_MUTEX.lock().unwrap();
     let lib = unsafe { Library::new(&so_path).unwrap() };
     let refs = unsafe {
         lib.get::<unsafe extern "C" fn() -> u32>(b"nvmlAuditRefCount")
@@ -153,6 +153,7 @@ fn caller_tdp_range_does_not_bypass_unavailable_hardware_limits() {
 
 #[test]
 fn ancestor_replacement_cannot_truncate_an_external_file() {
+    let _lock = TEST_MUTEX.lock().unwrap();
     if std::env::var_os("UCC_PRELOAD_CHILD").is_none() {
         let preload_dir = tempfile::tempdir().unwrap();
         let so_path = compile_open_ancestor(preload_dir.path());
@@ -176,7 +177,6 @@ fn ancestor_replacement_cannot_truncate_an_external_file() {
         );
         return;
     }
-    let _lock = TEST_MUTEX.lock().unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");

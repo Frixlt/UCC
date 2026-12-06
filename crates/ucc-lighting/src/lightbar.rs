@@ -722,7 +722,10 @@ impl LightbarController {
     pub fn restore_config_preserving_error(&mut self, prev: LightbarSettings) {
         if prev.lid_logo.is_some() {
             self.pending_lid_logo_off = false;
-        } else if self.config.lid_logo.is_some() && self.lid_logo_last_written_color.is_some() {
+        } else if self.config.lid_logo.is_some()
+            && self.has_lid_logo
+            && (self.lid_logo_last_written_color.is_some() || !self.last_ok)
+        {
             self.pending_lid_logo_off = true;
         }
         self.animating = false;
@@ -742,11 +745,29 @@ impl LightbarController {
         self.config = prev;
     }
 
+    fn write_lid_logo_raw(
+        &mut self,
+        enabled: bool,
+        rgb: RgbColor,
+        brightness: u8,
+    ) -> Result<(), LightingError> {
+        match self.transport.write_lid_logo(enabled, rgb, brightness) {
+            Ok(()) => {
+                self.lid_logo_last_written_color = if enabled { Some(rgb) } else { None };
+                Ok(())
+            }
+            Err(err) => {
+                self.lid_logo_last_written_color = None;
+                Err(err)
+            }
+        }
+    }
+
     fn flush_pending_lid_logo_off(&mut self) -> Result<(), LightingError> {
         if !self.pending_lid_logo_off || !self.has_lid_logo || self.config.lid_logo.is_some() {
             return Ok(());
         }
-        if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+        if let Err(e) = self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
             self.last_ok = false;
             self.last_error = e.to_string();
             return Err(e);
@@ -833,12 +854,11 @@ impl LightbarController {
             return Ok(());
         }
         let (on, rgb, br) = self.resolve_lid_logo_idle(&logo);
-        if let Err(e) = self.transport.write_lid_logo(on, rgb, br) {
+        if let Err(e) = self.write_lid_logo_raw(on, rgb, br) {
             self.last_ok = false;
             self.last_error = e.to_string();
             return Err(e);
         }
-        self.lid_logo_last_written_color = if on { Some(rgb) } else { None };
         self.pending_lid_logo_off = false;
         self.last_ok = true;
         self.last_error.clear();
@@ -849,6 +869,7 @@ impl LightbarController {
     pub fn apply_current(&mut self) -> Result<(), LightingError> {
         self.last_written_brightness = None;
         self.last_written_color = None;
+        self.lid_logo_last_written_color = None;
         if self.config.managed {
             self.discover();
             self.flush_pending_lid_logo_off()?;
@@ -894,7 +915,7 @@ impl LightbarController {
         self.consecutive_anim_errors = 0;
         let mut logo_err = None;
         if (self.config.lid_logo.is_some() || self.pending_lid_logo_off) && self.has_lid_logo {
-            match self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+            match self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
                 Ok(()) => self.pending_lid_logo_off = false,
                 Err(e) => {
                     self.last_ok = false;
@@ -927,7 +948,7 @@ impl LightbarController {
         }
         if closed {
             if self.has_lid_logo && self.config.lid_logo.is_some() {
-                if let Err(err) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                if let Err(err) = self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
                     self.last_ok = false;
                     self.last_error = err.to_string();
                     return Err(err);
@@ -1009,10 +1030,7 @@ impl LightbarController {
             LightbarColorMode::Auto => self.resolve_keyboard_majority_color(),
         };
         let frame0 = prof.mode.frame(0, base);
-        if let Err(err) = self
-            .transport
-            .write_lid_logo(true, frame0, prof.brightness_val)
-        {
+        if let Err(err) = self.write_lid_logo_raw(true, frame0, prof.brightness_val) {
             self.last_ok = false;
             self.last_error = err.to_string();
             return Err(err);
@@ -1022,7 +1040,6 @@ impl LightbarController {
         self.lid_logo_anim_brightness = prof.brightness_val;
         self.lid_logo_animating = true;
         self.lid_logo_anim_started = Some(self.clock.now());
-        self.lid_logo_last_written_color = Some(frame0);
         self.lid_logo_consecutive_anim_errors = 0;
         self.last_ok = true;
         self.last_error.clear();
@@ -1138,11 +1155,8 @@ impl LightbarController {
             if let Some(logo) = self.config.lid_logo {
                 if logo.effective_profile(self.power_mode).color_mode == LightbarColorMode::Auto {
                     let (on, rgb, br) = self.resolve_lid_logo_idle_with_kbd(&logo, kbd_majority);
-                    if on
-                        && self.lid_logo_last_written_color != Some(rgb)
-                        && self.transport.write_lid_logo(true, rgb, br).is_ok()
-                    {
-                        self.lid_logo_last_written_color = Some(rgb);
+                    if on && self.lid_logo_last_written_color != Some(rgb) {
+                        let _ = self.write_lid_logo_raw(true, rgb, br);
                     }
                 }
             }
@@ -1283,9 +1297,8 @@ impl LightbarController {
                     logo_idle_target = Some(target);
                     if !target.0 && !shared_zone_logo {
                         logo_turn_off_handled = true;
-                        match self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                        match self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
                             Ok(()) => {
-                                self.lid_logo_last_written_color = None;
                                 self.last_written_brightness = None;
                                 self.last_written_color = None;
                             }
@@ -1300,9 +1313,8 @@ impl LightbarController {
             } else if self.has_lid_logo {
                 // Config removed lid_logo while animating: turn it off cleanly.
                 logo_turn_off_handled = true;
-                match self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                match self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
                     Ok(()) => {
-                        self.lid_logo_last_written_color = None;
                         if !shared_zone_logo {
                             self.last_written_brightness = None;
                             self.last_written_color = None;
@@ -1439,17 +1451,15 @@ impl LightbarController {
             if !logo_turn_off_handled {
                 if let Some((logo_on, logo_rgb, logo_br)) = logo_idle_target {
                     let logo_res = if logo_on {
-                        self.transport.write_lid_logo(true, logo_rgb, logo_br)
+                        self.write_lid_logo_raw(true, logo_rgb, logo_br)
                     } else if shared_zone_logo {
-                        self.transport.write_lid_logo(false, RgbColor::BLACK, 0)
+                        self.write_lid_logo_raw(false, RgbColor::BLACK, 0)
                     } else {
+                        self.lid_logo_last_written_color = None;
                         Ok(())
                     };
                     match logo_res {
-                        Ok(()) => {
-                            self.lid_logo_last_written_color =
-                                if logo_on { Some(logo_rgb) } else { None };
-                        }
+                        Ok(()) => {}
                         Err(err) => {
                             self.last_ok = false;
                             self.last_error = err.to_string();
@@ -1470,17 +1480,11 @@ impl LightbarController {
                     .lid_logo_active_anim
                     .frame(elapsed_ms, self.lid_logo_base_color);
                 if self.lid_logo_last_written_color != Some(logo_rgb) {
-                    match self.transport.write_lid_logo(
-                        true,
-                        logo_rgb,
-                        self.lid_logo_anim_brightness,
-                    ) {
+                    match self.write_lid_logo_raw(true, logo_rgb, self.lid_logo_anim_brightness) {
                         Ok(()) => {
                             self.lid_logo_consecutive_anim_errors = 0;
-                            self.lid_logo_last_written_color = Some(logo_rgb);
                         }
                         Err(err) => {
-                            self.lid_logo_last_written_color = None;
                             self.last_ok = false;
                             self.last_error = err.to_string();
                             self.lid_logo_consecutive_anim_errors =
@@ -1506,15 +1510,12 @@ impl LightbarController {
             if let Some(logo) = self.config.lid_logo {
                 let (logo_on, logo_rgb, logo_br) = self.resolve_lid_logo_idle(&logo);
                 let logo_res = if logo_on {
-                    self.transport.write_lid_logo(true, logo_rgb, logo_br)
+                    self.write_lid_logo_raw(true, logo_rgb, logo_br)
                 } else {
-                    self.transport.write_lid_logo(false, RgbColor::BLACK, 0)
+                    self.write_lid_logo_raw(false, RgbColor::BLACK, 0)
                 };
                 match logo_res {
-                    Ok(()) => {
-                        self.lid_logo_last_written_color =
-                            if logo_on { Some(logo_rgb) } else { None };
-                    }
+                    Ok(()) => {}
                     Err(err) => {
                         self.last_ok = false;
                         self.last_error = err.to_string();
@@ -1631,7 +1632,7 @@ impl LightbarController {
         // never extinguishes the front bar.
         if let Some((false, _, _)) = lid_logo_idle {
             if !shared_zone_logo {
-                if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                if let Err(e) = self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
                     self.last_ok = false;
                     self.last_error = e.to_string();
                     return Err(e);
@@ -1656,21 +1657,17 @@ impl LightbarController {
         // so 048D:7000 zone 5 is not overwritten by write_lightbar_color.
         if let Some((logo_on, logo_rgb, logo_br)) = lid_logo_idle {
             if logo_on {
-                if let Err(e) = self.transport.write_lid_logo(true, logo_rgb, logo_br) {
+                if let Err(e) = self.write_lid_logo_raw(true, logo_rgb, logo_br) {
                     self.last_ok = false;
                     self.last_error = e.to_string();
                     return Err(e);
                 }
-                self.lid_logo_last_written_color = Some(logo_rgb);
             } else if shared_zone_logo {
-                if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                if let Err(e) = self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
                     self.last_ok = false;
                     self.last_error = e.to_string();
                     return Err(e);
                 }
-                self.lid_logo_last_written_color = None;
-            } else {
-                self.lid_logo_last_written_color = None;
             }
             self.pending_lid_logo_off = false;
         }
