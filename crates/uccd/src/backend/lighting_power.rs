@@ -698,8 +698,10 @@ impl LiveUccdBackend {
         }
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
         if self.write_aborted_by_shutdown()
-            || self.is_ec_poisoned()
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.is_ec_poisoned()
         {
             self.set_lightbar_animating(false);
             return;
@@ -1388,14 +1390,20 @@ impl LiveUccdBackend {
                 return false;
             }
             let normalized_json = merged_cfg.to_json();
-            let res = lb.configure(&normalized_json);
-            if let Err(ref err) = res {
-                if !matches!(err, ucc_lighting::LightingError::Unavailable) {
-                    lb.restore_config_preserving_error(prev_cfg);
-                    return false;
+            let passive_mode = self.is_vendor_unsupported();
+            if passive_mode {
+                lb.seed_settings(&normalized_json);
+                self.set_lightbar_animating(false);
+            } else {
+                let res = lb.configure(&normalized_json);
+                if let Err(ref err) = res {
+                    if !matches!(err, ucc_lighting::LightingError::Unavailable) {
+                        lb.restore_config_preserving_error(prev_cfg);
+                        return false;
+                    }
                 }
+                self.set_lightbar_animating(lb.is_animating());
             }
-            self.set_lightbar_animating(lb.is_animating());
             let mut my_seq = 0u64;
             let persisted = self
                 .update_settings_with_commit(
@@ -1409,7 +1417,8 @@ impl LiveUccdBackend {
                 )
                 .is_some();
             if !persisted {
-                if !self.write_aborted_by_shutdown()
+                if !passive_mode
+                    && !self.write_aborted_by_shutdown()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
                     && self.facade.allows_mutation()
@@ -1448,6 +1457,7 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.is_vendor_unsupported()
             || !self.facade.allows_mutation()
             || ucc_config::is_read_only_preview()
         {
@@ -1459,6 +1469,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.is_vendor_unsupported()
             || !self.facade.allows_mutation()
         {
             self.lightbar_animating.store(false, Ordering::SeqCst);

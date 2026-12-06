@@ -516,8 +516,9 @@ impl LiveUccdBackend {
                 ApplyOutcome::Failed
             ) {
                 warn!("Superseded rollback reconciliation to latest committed profile failed");
+                return false;
             }
-            return false;
+            return true;
         }
 
         let mut ok = true;

@@ -135,6 +135,7 @@ private:
   void reloadCustomProfilesAsync( std::function< void() > done = {} );
   void reloadCustomFanProfilesAsync( std::function< void() > done = {} );
   void reloadCustomKeyboardProfilesAsync( std::function< void() > done = {} );
+  void drainPendingUnknownProfile();
 
   std::unique_ptr< UccdClient > m_ownedClient;
   UccdClient *m_client = nullptr;

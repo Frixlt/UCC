@@ -753,6 +753,7 @@ class UccIndicator extends PanelMenu.Button {
         ledRow.add_child(this._wcLedSwitch);
         box.add_child(ledRow);
 
+        this._updatePumpVoltageUI();
         this._updateWaterCoolerControlsEnabled();
         this._tabs['watercooler'] = box;
     }
@@ -1334,6 +1335,8 @@ class UccIndicator extends PanelMenu.Button {
         const startFnLockSeq = this._fnLockReqSeq ?? 0;
         const startBrightnessSeq = this._brightnessReqSeq ?? 0;
         const startWcEnableSeq = this._wcEnableReqSeq ?? 0;
+        const startWcFanSeq = this._wcFanReqSeq ?? 0;
+        const startWcPumpSeq = this._wcPumpReqSeq ?? 0;
         const wcSupported = this._state.waterCoolerSupported !== false;
         const hardwareVisible = !this._activeTab || this._activeTab === 'hardware';
         const profileVisible = !this._activeTab || this._activeTab === 'profile';
@@ -1347,7 +1350,9 @@ class UccIndicator extends PanelMenu.Button {
             hardwareVisible ? this._client.getDisplayBrightness() : Promise.resolve(null),
             wcVisible ? this._client.isWaterCoolerEnabled() : Promise.resolve(null),
             wcVisible ? this._client.getWaterCoolerConnected() : Promise.resolve(null),
-        ]), ([ap, ps, webcam, fn, br, wcEn, wcConn]) => {
+            wcVisible ? this._client.getWaterCoolerFanSpeed() : Promise.resolve(null),
+            wcVisible ? this._client.getWaterCoolerPumpLevel() : Promise.resolve(null),
+        ]), ([ap, ps, webcam, fn, br, wcEn, wcConn, wcFan, wcPump]) => {
             const s = this._state;
 
             // Active profile and sub-profiles (compare independently so post-switch refreshes always apply)
@@ -1446,6 +1451,24 @@ class UccIndicator extends PanelMenu.Button {
                     s.wcEnabled = wcEn;
                     this._wcEnableSwitch.checked = wcEn;
                     this._wcEnableSwitch.label = wcEn ? 'ON' : 'OFF';
+                }
+                if (wcFan !== null && wcFan >= 0 &&
+                    startWcFanSeq === (this._wcFanReqSeq ?? 0) &&
+                    !(this._inFlightWrites?.get('wcFan') > 0)) {
+                    const clamped = Math.max(0, Math.min(100, Math.round(wcFan)));
+                    if (clamped !== s.wcFanPercent) {
+                        s.wcFanPercent = clamped;
+                        this._lastWcFanSent = clamped;
+                        if (this._wcFanSlider) this._wcFanSlider.value = clamped / 100;
+                        setLabelText(this._wcFanValueLabel, `${clamped}%`);
+                    }
+                }
+                if (wcPump !== null && wcPump >= 0 && wcPump < PUMP_LABELS.length &&
+                    startWcPumpSeq === (this._wcPumpReqSeq ?? 0) &&
+                    !(this._inFlightWrites?.get('wcPump') > 0) &&
+                    wcPump !== s.wcPumpVoltageCode) {
+                    s.wcPumpVoltageCode = wcPump;
+                    if (this._pumpVoltageButtons) this._updatePumpVoltageUI();
                 }
             }
         });

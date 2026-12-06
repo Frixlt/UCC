@@ -469,6 +469,7 @@ impl LiveUccdBackend {
                     || delete_profile_id.is_some()
                 {
                     let mut stale_err = false;
+                    let mut deleted_name: Option<String> = None;
                     let updated = self.update_settings(|s| {
                         if let Some(expected) = expected_stored_profile {
                             match s.profiles.get(&expected.id) {
@@ -496,9 +497,7 @@ impl LiveUccdBackend {
                                 return None;
                             }
                             let removed = s.profiles.remove(del_id)?;
-                            if let Some(slot) = deleted_profile_name_out.as_deref_mut() {
-                                *slot = Some(removed.name);
-                            }
+                            deleted_name = Some(removed.name);
                             let fallback_id = default_office_profile().id;
                             for target in s.state_map.values_mut() {
                                 if target == del_id {
@@ -529,6 +528,9 @@ impl LiveUccdBackend {
                         } else {
                             ApplyOutcome::Failed
                         };
+                    }
+                    if let Some(slot) = deleted_profile_name_out.as_deref_mut() {
+                        *slot = deleted_name;
                     }
                 } else if let Some(expected) = expected_stored_profile {
                     let _cfg_guard = self.lock_mutex(&self.config_manager);
