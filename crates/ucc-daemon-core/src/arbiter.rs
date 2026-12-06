@@ -191,6 +191,11 @@ pub struct HardwareArbiter {
 
 impl HardwareArbiter {
     /// Creates a new `HardwareArbiter` and spawns the 6 dedicated Single-Writer OS worker threads.
+    ///
+    /// Prefer [`Self::try_new`] in production call sites that need fallible startup handling.
+    ///
+    /// # Panics
+    /// Panics if the OS refuses to spawn any of the 6 domain worker threads.
     #[must_use]
     pub fn new(limits: ArbiterLimits) -> Self {
         Self::try_new(limits).expect("failed to spawn HardwareArbiter worker thread")

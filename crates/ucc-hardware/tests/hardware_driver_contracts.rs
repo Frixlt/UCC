@@ -335,7 +335,7 @@ fn cooler_auto_and_manual_modes_keep_separate_targets_and_follow_curves_in_auto(
 }
 
 #[test]
-fn entering_auto_never_drains_pending_manual_commands() {
+fn entering_auto_drops_pending_manual_fan_commands_and_preserves_rgb() {
     let mut cooler = CoolerController::new();
     cooler.on_connected();
     cooler.set_mode(CoolerMode::Manual);

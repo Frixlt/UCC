@@ -1453,6 +1453,7 @@ mod win32_wmi {
         data4: [0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24],
     };
 
+    #[allow(dead_code)]
     #[repr(C)]
     struct Variant {
         vt: u16,
@@ -1503,6 +1504,7 @@ mod win32_wmi {
         release: unsafe extern "system" fn(*mut c_void) -> u32,
     }
 
+    #[allow(dead_code)]
     #[repr(C)]
     struct IWbemLocatorVtbl {
         base: IUnknownVtbl,
@@ -1524,6 +1526,7 @@ mod win32_wmi {
         vtbl: *const IWbemLocatorVtbl,
     }
 
+    #[allow(dead_code)]
     #[repr(C)]
     struct IWbemServicesVtbl {
         base: IUnknownVtbl,
@@ -1578,6 +1581,7 @@ mod win32_wmi {
         vtbl: *const IWbemServicesVtbl,
     }
 
+    #[allow(dead_code)]
     #[repr(C)]
     struct IEnumWbemClassObjectVtbl {
         base: IUnknownVtbl,
@@ -1596,6 +1600,7 @@ mod win32_wmi {
         vtbl: *const IEnumWbemClassObjectVtbl,
     }
 
+    #[allow(dead_code)]
     #[repr(C)]
     struct IWbemClassObjectVtbl {
         base: IUnknownVtbl,

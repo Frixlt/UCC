@@ -33,7 +33,18 @@ fn uapi_structs_and_ioctl_abi_match_contract() {
     assert_eq!(size_of::<UwccWmiEvent>(), 16);
     assert_eq!(align_of::<UwccWmiEvent>(), align_of::<u64>());
 
-    // Verify Linux ioctl encoding bitfields: (dir << 30) | (size << 16) | (type << 8) | nr
+    // Verify ioctl encoding bitfields: (dir << 30) | (size << 16) | (type << 8) | nr.
+    // Linux/fallback uses _IOW=1, _IOR=2, _IOWR=3; BSD/macOS uses IOC_OUT=1, IOC_IN=2, IOC_INOUT=3.
+    #[cfg(any(target_os = "linux", not(unix)))]
+    const DIR_WRITE: u64 = 1;
+    #[cfg(any(target_os = "linux", not(unix)))]
+    const DIR_READ: u64 = 2;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    const DIR_WRITE: u64 = 2;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    const DIR_READ: u64 = 1;
+    const DIR_RW: u64 = 3;
+
     let decode = |ioc: u64| -> (u64, u64, u64, u64) {
         let nr = ioc & 0xFF;
         let ty = (ioc >> 8) & 0xFF;
@@ -44,23 +55,33 @@ fn uapi_structs_and_ioctl_abi_match_contract() {
 
     assert_eq!(
         decode(UWCC_IOC_GET_INFO),
-        (2, u64::from(UWCC_MAGIC), u64::from(UWCC_NR_GET_INFO), 16)
+        (
+            DIR_READ,
+            u64::from(UWCC_MAGIC),
+            u64::from(UWCC_NR_GET_INFO),
+            16
+        )
     );
     assert_eq!(
         decode(UWCC_IOC_EC_READ),
-        (3, u64::from(UWCC_MAGIC), u64::from(UWCC_NR_EC_READ), 4)
+        (DIR_RW, u64::from(UWCC_MAGIC), u64::from(UWCC_NR_EC_READ), 4)
     );
     assert_eq!(
         decode(UWCC_IOC_EC_WRITE),
-        (1, u64::from(UWCC_MAGIC), u64::from(UWCC_NR_EC_WRITE), 4)
+        (
+            DIR_WRITE,
+            u64::from(UWCC_MAGIC),
+            u64::from(UWCC_NR_EC_WRITE),
+            4
+        )
     );
     assert_eq!(
         decode(UWCC_IOC_SMRW),
-        (3, u64::from(UWCC_MAGIC), u64::from(UWCC_NR_SMRW), 68)
+        (DIR_RW, u64::from(UWCC_MAGIC), u64::from(UWCC_NR_SMRW), 68)
     );
     assert_eq!(
         decode(UWCC_IOC_PWUP),
-        (1, u64::from(UWCC_MAGIC), u64::from(UWCC_NR_PWUP), 8)
+        (DIR_WRITE, u64::from(UWCC_MAGIC), u64::from(UWCC_NR_PWUP), 8)
     );
 }
 
@@ -925,17 +946,41 @@ fn uapi_gpu_power_and_mux_ioctl_abi_match_kernel_header() {
         (dir, ty, nr, sz)
     };
 
+    #[cfg(any(target_os = "linux", not(unix)))]
+    const DIR_WRITE: u64 = 1;
+    #[cfg(any(target_os = "linux", not(unix)))]
+    const DIR_READ: u64 = 2;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    const DIR_WRITE: u64 = 2;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    const DIR_READ: u64 = 1;
+
     assert_eq!(
         decode(UWCC_IOC_GPU_POWER),
-        (1, u64::from(UWCC_MAGIC), u64::from(UWCC_NR_GPU_POWER), 8)
+        (
+            DIR_WRITE,
+            u64::from(UWCC_MAGIC),
+            u64::from(UWCC_NR_GPU_POWER),
+            8
+        )
     );
     assert_eq!(
         decode(UWCC_IOC_MUX_GET),
-        (2, u64::from(UWCC_MAGIC), u64::from(UWCC_NR_MUX_GET), 8)
+        (
+            DIR_READ,
+            u64::from(UWCC_MAGIC),
+            u64::from(UWCC_NR_MUX_GET),
+            8
+        )
     );
     assert_eq!(
         decode(UWCC_IOC_MUX_SET),
-        (1, u64::from(UWCC_MAGIC), u64::from(UWCC_NR_MUX_SET), 8)
+        (
+            DIR_WRITE,
+            u64::from(UWCC_MAGIC),
+            u64::from(UWCC_NR_MUX_SET),
+            8
+        )
     );
 }
 
@@ -2895,12 +2940,13 @@ fn regression_webcam_toctou_ramfan_gpu_zero_verify_tcc_sentinels_and_pl4_fallbac
 
 #[cfg(target_os = "linux")]
 #[test]
-fn c_uapi_header_structs_offsets_and_all_8_ioctls_match_rust_byte_for_byte() {
+fn c_uapi_header_structs_offsets_and_all_9_ioctls_match_rust_byte_for_byte() {
     use std::mem::{offset_of, size_of};
     use std::path::PathBuf;
     use std::process::Command;
     use ucc_hardware::{
-        UwccGpuPower, UwccMuxState, UWCC_IOC_GPU_POWER, UWCC_IOC_MUX_GET, UWCC_IOC_MUX_SET,
+        UwccGpuPower, UwccHeartbeat, UwccMuxState, UWCC_IOC_GPU_POWER, UWCC_IOC_HEARTBEAT,
+        UWCC_IOC_MUX_GET, UWCC_IOC_MUX_SET,
     };
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -2918,6 +2964,7 @@ fn c_uapi_header_structs_offsets_and_all_8_ioctls_match_rust_byte_for_byte() {
         ("SIZE_uwcc_wmi_event", size_of::<UwccWmiEvent>()),
         ("SIZE_uwcc_gpu_power", size_of::<UwccGpuPower>()),
         ("SIZE_uwcc_mux_state", size_of::<UwccMuxState>()),
+        ("SIZE_uwcc_heartbeat", size_of::<UwccHeartbeat>()),
     ];
 
     let rust_offsets: &[(&str, usize)] = &[
@@ -2955,6 +3002,16 @@ fn c_uapi_header_structs_offsets_and_all_8_ioctls_match_rust_byte_for_byte() {
             "OFF_uwcc_mux_state_boot_mode",
             offset_of!(UwccMuxState, boot_mode),
         ),
+        ("OFF_uwcc_heartbeat_seq", offset_of!(UwccHeartbeat, seq)),
+        (
+            "OFF_uwcc_heartbeat_owner_generation",
+            offset_of!(UwccHeartbeat, owner_generation),
+        ),
+        (
+            "OFF_uwcc_heartbeat_timeout_ms",
+            offset_of!(UwccHeartbeat, timeout_ms),
+        ),
+        ("OFF_uwcc_heartbeat_flags", offset_of!(UwccHeartbeat, flags)),
     ];
 
     let rust_ioctls: &[(&str, u64)] = &[
@@ -2966,6 +3023,7 @@ fn c_uapi_header_structs_offsets_and_all_8_ioctls_match_rust_byte_for_byte() {
         ("UWCC_IOC_GPU_POWER", UWCC_IOC_GPU_POWER),
         ("UWCC_IOC_MUX_GET", UWCC_IOC_MUX_GET),
         ("UWCC_IOC_MUX_SET", UWCC_IOC_MUX_SET),
+        ("UWCC_IOC_HEARTBEAT", UWCC_IOC_HEARTBEAT),
     ];
 
     let c_src = r#"
@@ -2982,6 +3040,7 @@ int main(void) {
     printf("SIZE_uwcc_wmi_event=%zu\n", sizeof(struct uwcc_wmi_event));
     printf("SIZE_uwcc_gpu_power=%zu\n", sizeof(struct uwcc_gpu_power));
     printf("SIZE_uwcc_mux_state=%zu\n", sizeof(struct uwcc_mux_state));
+    printf("SIZE_uwcc_heartbeat=%zu\n", sizeof(struct uwcc_heartbeat));
 
     printf("OFF_uwcc_ec_reg_addr=%zu\n", offsetof(struct uwcc_ec_reg, addr));
     printf("OFF_uwcc_ec_reg_val=%zu\n", offsetof(struct uwcc_ec_reg, val));
@@ -3002,6 +3061,10 @@ int main(void) {
     printf("OFF_uwcc_gpu_power_value=%zu\n", offsetof(struct uwcc_gpu_power, value));
     printf("OFF_uwcc_mux_state_active_gpu=%zu\n", offsetof(struct uwcc_mux_state, active_gpu));
     printf("OFF_uwcc_mux_state_boot_mode=%zu\n", offsetof(struct uwcc_mux_state, boot_mode));
+    printf("OFF_uwcc_heartbeat_seq=%zu\n", offsetof(struct uwcc_heartbeat, seq));
+    printf("OFF_uwcc_heartbeat_owner_generation=%zu\n", offsetof(struct uwcc_heartbeat, owner_generation));
+    printf("OFF_uwcc_heartbeat_timeout_ms=%zu\n", offsetof(struct uwcc_heartbeat, timeout_ms));
+    printf("OFF_uwcc_heartbeat_flags=%zu\n", offsetof(struct uwcc_heartbeat, flags));
 
     printf("UWCC_IOC_GET_INFO=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_GET_INFO);
     printf("UWCC_IOC_EC_READ=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_EC_READ);
@@ -3011,6 +3074,7 @@ int main(void) {
     printf("UWCC_IOC_GPU_POWER=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_GPU_POWER);
     printf("UWCC_IOC_MUX_GET=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_MUX_GET);
     printf("UWCC_IOC_MUX_SET=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_MUX_SET);
+    printf("UWCC_IOC_HEARTBEAT=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_HEARTBEAT);
     return 0;
 }
 "#;

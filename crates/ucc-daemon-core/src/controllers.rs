@@ -11,9 +11,11 @@ use std::time::Duration;
 use ucc_contracts::validate_pump_voltage_code;
 
 use crate::arbiter::{ArbiterError, ArbiterPriority, HardwareArbiter, HardwareDomain};
+use crate::controllers_helpers::{
+    arbiter_error_domain_health, commit_arbiter_error, commit_sequenced, degrade_transition_status,
+};
 use crate::state::{
     AppliedDomainStatus, HardwareHealth, Observation, StateStore, ThermalSafetyState,
-    TransitionStatus,
 };
 pub use crate::telemetry::{
     is_valid_temperature_c, CapabilityRegistry, TelemetrySampleInput, TelemetryStore,
@@ -142,15 +144,15 @@ impl LightingController {
                     Some("lightbar_hid".to_string()),
                     Duration::from_millis(500),
                     move |_| {
-                        let seq = hid_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
-                        hid_task_seq_w.store(seq, Ordering::Release);
                         if ec_phase_check.load(Ordering::Acquire) != ec_phase {
                             return (
-                                seq,
+                                0,
                                 Err("stale lightbar HID phase superseded by newer EC phase"
                                     .to_string()),
                             );
                         }
+                        let seq = hid_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                        hid_task_seq_w.store(seq, Ordering::Release);
                         (seq, hid_write())
                     },
                 )
@@ -710,94 +712,5 @@ impl PowerThermalController {
                 Err(arb_err.to_string())
             }
         }
-    }
-}
-
-fn arbiter_error_domain_health(
-    arbiter: &HardwareArbiter,
-    domain: HardwareDomain,
-    err: &ArbiterError,
-) -> Option<HardwareHealth> {
-    match err {
-        ArbiterError::DomainPoisoned { .. } => Some(HardwareHealth::Poisoned),
-        ArbiterError::TimedOut { .. } => Some(match arbiter.domain_health(domain) {
-            HardwareHealth::Poisoned => HardwareHealth::Poisoned,
-            _ => HardwareHealth::Degraded,
-        }),
-        ArbiterError::TaskPanicked { .. } => Some(HardwareHealth::Degraded),
-        _ => None,
-    }
-}
-
-fn degrade_transition_status(status: &mut TransitionStatus) {
-    if matches!(
-        *status,
-        TransitionStatus::Converged | TransitionStatus::InProgress
-    ) {
-        *status = TransitionStatus::PartialDegraded;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn commit_arbiter_error<F>(
-    arbiter: &HardwareArbiter,
-    state_store: &StateStore,
-    hw_seq: &AtomicU64,
-    committed_seq: &AtomicU64,
-    pre_seq: u64,
-    task_seq: &AtomicU64,
-    domain: HardwareDomain,
-    health: HardwareHealth,
-    mark_failed: F,
-) where
-    F: FnOnce(&mut crate::state::StateTransition<'_>),
-{
-    let _ = state_store.try_commit_transition_result(None, |st| {
-        let ran_seq = task_seq.load(Ordering::Acquire);
-        let effective_seq = if ran_seq > 0 { ran_seq } else { pre_seq };
-        if health != HardwareHealth::Poisoned
-            && (hw_seq.load(Ordering::Acquire) > effective_seq
-                || committed_seq.load(Ordering::Acquire) > effective_seq)
-        {
-            return Err(());
-        }
-        mark_failed(st);
-        st.observed
-            .set_domain_health_preserving_poison(domain.as_str(), health);
-        if domain == HardwareDomain::Ec && health == HardwareHealth::Poisoned {
-            let (own, epoch) = arbiter.ownership_and_epoch();
-            st.observed.ownership = own;
-            st.observed.arbiter_epoch = st.observed.arbiter_epoch.max(epoch);
-        }
-        degrade_transition_status(st.transition_status);
-        let floor = if health == HardwareHealth::Poisoned {
-            u64::MAX
-        } else {
-            effective_seq
-        };
-        committed_seq.fetch_max(floor, Ordering::AcqRel);
-        Ok(())
-    });
-}
-
-fn commit_sequenced<F>(
-    state_store: &StateStore,
-    committed_seq: &AtomicU64,
-    seq: u64,
-    mutate: F,
-) -> u64
-where
-    F: FnOnce(&mut crate::state::StateTransition<'_>),
-{
-    match state_store.try_commit_transition_result(None, |st| {
-        if seq <= committed_seq.load(Ordering::Acquire) {
-            return Err(());
-        }
-        mutate(st);
-        committed_seq.store(seq, Ordering::Release);
-        Ok(())
-    }) {
-        Ok((rev, _, ())) => rev,
-        Err(_) => state_store.load().published_revision,
     }
 }
