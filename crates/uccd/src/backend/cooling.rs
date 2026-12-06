@@ -747,28 +747,45 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn fan_profile_from_ucc_profile(&self, p: &UccProfile) -> FanProfile {
-        let fp_key = p.fan.fan_profile.trim();
-        let mut fp = FanProfile::new(&p.fan.fan_profile, &p.fan.fan_profile);
-        fp.table_cpu = p.fan.table_cpu.clone();
-        fp.table_gpu = p.fan.table_gpu.clone();
-        fp.table_pump = p.fan.table_pump.clone();
-        fp.table_water_cooler_fan = p.fan.table_water_cooler_fan.clone();
-        if fp_key.is_empty() {
-            return fp;
+        self.fan_profile_from_fan_control(&p.fan)
+    }
+
+    pub(super) fn fan_profile_from_fan_control(
+        &self,
+        fan: &ucc_core::ProfileFanControl,
+    ) -> FanProfile {
+        let fp_key = fan.fan_profile.trim();
+        let mut fp = FanProfile::new(&fan.fan_profile, &fan.fan_profile);
+        if !fp_key.is_empty() {
+            if let Some(custom) = self.resolve_custom_fan_profile(fp_key) {
+                fp.table_cpu = if custom.table_cpu.is_empty() {
+                    fan.table_cpu.clone()
+                } else {
+                    custom.table_cpu
+                };
+                fp.table_gpu = if custom.table_gpu.is_empty() {
+                    fan.table_gpu.clone()
+                } else {
+                    custom.table_gpu
+                };
+                fp.table_water_cooler_fan = if custom.table_water_cooler_fan.is_empty() {
+                    fan.table_water_cooler_fan.clone()
+                } else {
+                    custom.table_water_cooler_fan
+                };
+                fp.table_pump = if custom.table_pump.is_empty() {
+                    fan.table_pump.clone()
+                } else {
+                    custom.table_pump
+                };
+                return fp;
+            }
         }
-        if let Some(custom) = self.resolve_custom_fan_profile(fp_key) {
-            if !custom.table_cpu.is_empty() {
-                fp.table_cpu = custom.table_cpu;
-            }
-            if !custom.table_gpu.is_empty() {
-                fp.table_gpu = custom.table_gpu;
-            }
-            if !custom.table_water_cooler_fan.is_empty() {
-                fp.table_water_cooler_fan = custom.table_water_cooler_fan;
-            }
-            if !custom.table_pump.is_empty() {
-                fp.table_pump = custom.table_pump;
-            }
+        fp.table_cpu = fan.table_cpu.clone();
+        fp.table_gpu = fan.table_gpu.clone();
+        fp.table_pump = fan.table_pump.clone();
+        fp.table_water_cooler_fan = fan.table_water_cooler_fan.clone();
+        if fp_key.is_empty() {
             return fp;
         }
         if fp.table_cpu.is_empty()
@@ -911,8 +928,8 @@ impl LiveUccdBackend {
                     .or_else(|| (self.capabilities.device.number_of_fans > 0).then_some(0))
             };
             if let Some(max_temp) = max_temp {
-                let active_prof = self.read_rw(&self.active_profile).clone();
-                let fan_profile = self.effective_fan_profile_for_ucc_profile(&active_prof);
+                let active_fan = self.read_rw(&self.active_profile).fan.clone();
+                let fan_profile = self.effective_fan_profile_for_fan_control(&active_fan);
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 if !self.shutting_down.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -1066,7 +1083,14 @@ impl LiveUccdBackend {
     }
 
     fn effective_fan_profile_for_ucc_profile(&self, profile: &UccProfile) -> FanProfile {
-        let mut fan_profile = self.fan_profile_from_ucc_profile(profile);
+        self.effective_fan_profile_for_fan_control(&profile.fan)
+    }
+
+    fn effective_fan_profile_for_fan_control(
+        &self,
+        fan: &ucc_core::ProfileFanControl,
+    ) -> FanProfile {
+        let mut fan_profile = self.fan_profile_from_fan_control(fan);
         if let Some(ref curves) = *self.lock_mutex(&self.temporary_fan_curves) {
             if !curves.cpu.is_empty() {
                 fan_profile.table_cpu = curves.cpu.clone();

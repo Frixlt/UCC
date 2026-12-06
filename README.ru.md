@@ -16,7 +16,7 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17366/badge)](https://www.bestpractices.dev/projects/17366)
 [![Лицензия: GPL-3.0-or-later | Kernel GPL-2.0-only](https://img.shields.io/badge/license-GPL--3.0--or--later%20%7C%20Kernel%20GPL--2.0--only-blue.svg)](COPYING)
 
-**ucc-rusted `1.1.3`** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO (Linux-first `x86_64`, плюс порт Windows уровня L1/L2 в CI), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Workspace из **12 крейтов Rust** (`MSRV 1.89`, закреплённый CI toolchain `1.99.1` в [`rust-toolchain.toml`](rust-toolchain.toml), edition `2021`) включает системный демон, аппаратные бэкенды (`/dev/uwcc`, `tuxedo-drivers`, sysfs, BlueZ, NVML), прямой USB HID-движок подсветки, CLI, SNI-трей, сессионный агент и утилиты сна/восстановления, а также встроенный драйвер ядра Rust-for-Linux (`kernel/uwcc-rs`, `GPL-2.0-only`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`.
+**ucc-rusted `1.1.3`** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO (Linux-first `x86_64`, плюс порт Windows уровня L1/L2 в CI), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Workspace из **12 крейтов Rust** (`MSRV 1.89`, закреплённый CI toolchain `1.99.1` в [`rust-toolchain.toml`](rust-toolchain.toml), edition `2021`) включает системный демон, аппаратные бэкенды (`/dev/uwcc`, `tuxedo-drivers`, sysfs, BlueZ, NVML), прямой USB HID-движок подсветки, CLI, SNI-трей, сессионный агент и утилиты сна/восстановления, а также встроенный драйвер ядра Rust-for-Linux (`kernel/uwcc-rs`, `GPL-2.0-only`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`. Журналы предрелизного аудита безопасности и оптимизаций находятся в [`docs/hardening/`](docs/hardening/), а план развития после GA — в [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md).
 
 <p align="center">
   <picture>
@@ -25,24 +25,6 @@
     <img alt="ucc-rusted — Overview" src="screenshots/current/dark/overview.png" width="100%">
   </picture>
 </p>
-
----
-
-## Статус hardening `v1.0.0` (GA)
-
-Релиз **`v1.0.0` GA** прошёл четырёхпоточный аудит безопасности, надёжности, упаковки и производительности (см. журналы аудита в [`docs/hardening/`](docs/hardening/) и долгосрочный план развития в [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md)):
-
-- **Суммарный итог аудита**: закрыто **351** замечание (**19 `P0` / 113 `P1` / 219 `P2`**) при **0** новых Cargo-зависимостях и полной обратной совместимости схемы `settings.json` (`v1`) и исходного D-Bus API.
-  - [Agent 1 — Kernel, Hardware, Cooling, Water Cooler, Lighting](docs/hardening/v1.0-agent1.md): 83 закрытых дефекта (`10 P0 / 21 P1 / 52 P2`), 9 волн оптимизаций Phase B, **`10/10 VERIFIED CLEAN`**.
-  - [Agent 2 — Core, Config, D-Bus, Daemon](docs/hardening/v1.0-agent2.md): 127 закрытых дефектов (`4 P0 / 45 P1 / 78 P2`) + кросс-агентная интеграция `HasTemporaryFanCurves` (`#1/#2` по сбросу RAPL-баз и `nvml.rs` закрыты).
-  - [Agent 3 — CLI, Desktop Tray, Session Agent, Qt6 GUI](docs/hardening/v1.0-agent3.md): 54 закрытых дефекта (`1 P0 / 19 P1 / 34 P2`), **`10/10 VERIFIED CLEAN`** и **`10/10 NO FURTHER OPTIMIZATIONS`**.
-  - [Agent 4 — Build, `deny.toml`, Packaging, CI, `xtask`](docs/hardening/v1.0-agent4.md): 87 закрытых дефектов (`4 P0 / 28 P1 / 55 P2`), **`10/10 VERIFIED CLEAN`** и **`10/10 NO FURTHER OPTIMIZATIONS`**.
-- **Расширение D-Bus/IPC (`HasTemporaryFanCurves`)**: добавлен аддитивный read-only метод `HasTemporaryFanCurves() -> bool` (`AuthAction::Read`, итого **130 методов и 7 сигналов** на `com.uniwill.uccd` и `de.uniwill.uccd` с 1-в-1 паритетом в Named Pipe IPC). `ucc-desktop-tray` синхронизирует состояние `fan_auto` по живому значению `HasTemporaryFanCurves` при подключении, переподключении и обновлении снимка (с безопасным fallback на `UnknownMethod` для старых демонов).
-- **Ключевые улучшения безопасности и упаковки**:
-  - **`deny.toml`**: конфигурация `cargo-deny` v2 покрывает 4 целевых платформы (`x86_64`/`aarch64` Linux GNU и `x86_64` Windows MSVC/GNU), строгий SPDX-белый список (совместимый с `GPL-3.0-or-later`), запрет `yanked`-крейтов и явные обоснованные исключения для информационных уведомлений `zbus 5.x` (`RUSTSEC-2026-0370/0371/0372`) до миграции на `zbus 6`.
-  - **`O_NOFOLLOW` и dirfd-pinned I/O**: чтение/запись конфигов в `ucc-config` (`#![forbid(unsafe_code)]`), `PidLock` / `sleep_state` в `uccd`, single-instance lock в `ucc-session-agent`, staging развёртывания в `xtask` (`O_NOFOLLOW | O_NONBLOCK` против симлинков и FIFO DoS) и ограниченные по размеру чтения sysfs/hidraw в `ucc-hardware` / `ucc-lighting`.
-  - **udev для `048d:ce00` и HID-подсветки**: [`kernel/uwcc-rs/udev/99-uwcc.rules`](kernel/uwcc-rs/udev/99-uwcc.rules) ограничивает доступ к `/dev/uwcc` и всем четырём ITE USB HID-контроллерам (`048d:600b`, `048d:ce00`, `048d:7001`, `048d:7000`) правами `OWNER="root", GROUP="root", MODE="0600"`.
-  - **Надёжность CI и воспроизводимость**: закреплённый `rust-toolchain.toml` (`channel = "1.99.1"`, `profile = "minimal"`), реальная проверка `RUSTUP_TOOLCHAIN=1.89.0` (MSRV) в CI, пиннинг всех GitHub Actions по 40-символьному SHA, `strip = "symbols"` в `[profile.release]` и `--remap-path-prefix` в сборках пакетов.
 
 ---
 

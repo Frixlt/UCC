@@ -70,8 +70,7 @@ check-gui-ldd:
 clean:
 	@echo "Cleaning build artifacts..."
 	@rm -rf build dist
-	@find . -name "CMakeCache.txt" -delete
-	@find . -name "CMakeFiles" -type d -exec rm -rf {} + 2>/dev/null || true
+	@find . \( -name .git -o -name target \) -prune -o -name "CMakeCache.txt" -delete -o -name "CMakeFiles" -type d -prune -exec rm -rf {} + 2>/dev/null || true
 	@echo "Clean complete"
 
 distclean: clean
@@ -85,8 +84,7 @@ dist:
 	@mkdir -p dist
 	@rm -rf $(DIST_TMPDIR); mkdir -p $(DIST_TMPDIR)
 	@echo "Preparing source tree in $(DIST_TMPDIR)/ucc-$(VERSION)..."
-	@git archive --format=tar --prefix=ucc-$(VERSION)/ --output=$(DIST_TMPDIR)/source.tar HEAD
-	@tar xf $(DIST_TMPDIR)/source.tar -C $(DIST_TMPDIR)
+	@git archive --format=tar --prefix=ucc-$(VERSION)/ HEAD | tar xf - -C $(DIST_TMPDIR)
 	@printf '%s\n' "$(GITHASH)" > $(DIST_TMPDIR)/ucc-$(VERSION)/.release-commit
 	@bash contrib/package-rust-vendor.sh $(DIST_TMPDIR)/ucc-$(VERSION)
 	@SOURCE_DATE_EPOCH="$$(git log -1 --format=%ct HEAD 2>/dev/null || date +%s)"; \

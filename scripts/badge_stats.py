@@ -168,6 +168,8 @@ def parse_ctest_junit(xml_text: str, *, require_passing: bool = True) -> CTestSt
 _RUST_CHAR_LITERAL_RE = re.compile(
     r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\r\n])'"
 )
+_RUST_COMMENT_TOKEN_RE = re.compile(r'//|/\*|"|\'|(?:[bc])?r#*"')
+_RUST_ZBUS_TOKEN_RE = re.compile(r'//|/\*|#\[zbus\(|#\[cfg\(test\)\]|"|\'|(?:[bc])?r#*"|[()]')
 
 
 def _strip_rust_comments(text: str) -> str:
@@ -176,6 +178,13 @@ def _strip_rust_comments(text: str) -> str:
     i = 0
     n = len(text)
     while i < n:
+        m = _RUST_COMMENT_TOKEN_RE.search(text, i)
+        if m is None:
+            out.append(text[i:])
+            break
+        if m.start() > i:
+            out.append(text[i : m.start()])
+        i = m.start()
         ch = text[i]
         prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
 
@@ -323,11 +332,94 @@ def _mask_rust_strings_outside_zbus_attrs(text: str) -> str:
     return "".join(out)
 
 
+def _clean_rust_for_zbus(text: str) -> str:
+    """Single-pass regex-accelerated comment strip + string masking outside `#[zbus(...)]` up to `#[cfg(test)]`."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    zbus_paren_depth = 0
+    while i < n:
+        m = _RUST_ZBUS_TOKEN_RE.search(text, i)
+        if m is None:
+            out.append(text[i:])
+            break
+        if m.start() > i:
+            out.append(text[i : m.start()])
+        i = m.start()
+        tok = m.group(0)
+        prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+        if tok == "#[cfg(test)]":
+            break
+        if tok == "//":
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl
+            continue
+        if tok == "/*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        if zbus_paren_depth == 0 and tok == "#[zbus(":
+            out.append(tok)
+            i += 7
+            zbus_paren_depth = 1
+            continue
+        if tok.endswith('"') and len(tok) > 1:
+            if not prev_is_ident:
+                hashes = tok.count("#")
+                closing = '"' + ("#" * hashes)
+                end_idx = text.find(closing, m.end())
+                end_pos = n if end_idx == -1 else end_idx + len(closing)
+                out.append(text[i:end_pos] if zbus_paren_depth > 0 else '""')
+                i = end_pos
+                continue
+            out.append(tok[0])
+            i += 1
+            continue
+        if tok == "'":
+            char_match = _RUST_CHAR_LITERAL_RE.match(text, i)
+            if char_match is not None:
+                out.append(char_match.group(0))
+                i = char_match.end()
+                continue
+            out.append("'")
+            i += 1
+            continue
+        if tok == '"':
+            start = i
+            i += 1
+            while i < n:
+                c = text[i]
+                i += 1
+                if c == "\\" and i < n:
+                    i += 1
+                elif c == '"':
+                    break
+            out.append(text[start:i] if zbus_paren_depth > 0 else '""')
+            continue
+        if zbus_paren_depth > 0:
+            if tok == "(":
+                zbus_paren_depth += 1
+            elif tok == ")":
+                zbus_paren_depth -= 1
+        out.append(tok)
+        i = m.end()
+    return "".join(out)
+
+
 def parse_dbus_interface(text: str) -> DbusApiStats:
     """Count production D-Bus methods and signals from `crates/ucc-dbus/src/interface.rs`."""
-    cleaned = _mask_rust_strings_outside_zbus_attrs(_strip_rust_comments(text)).split(
-        "#[cfg(test)]", 1
-    )[0]
+    cleaned = _clean_rust_for_zbus(text)
 
     signals = 0
     method_names: list[str] = []

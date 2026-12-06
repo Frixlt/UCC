@@ -487,17 +487,18 @@ impl CpuWorker {
             let resolved_gov = *gov_to_check.get_or_insert_with(|| {
                 desired_governor.filter(|&gov| core.has_available_governor(gov))
             });
-            let mut cur_gov: Option<String> = None;
+            let mut cur_gov: Option<&str> = None;
             if let Some(gov) = resolved_gov {
-                cur_gov = core.read_scaling_governor();
-                if let Some(ref actual_gov) = cur_gov {
-                    if actual_gov != gov {
+                match core.check_scaling_governor(gov) {
+                    Some(Ok(())) => cur_gov = Some(gov),
+                    Some(Err(actual_gov)) => {
                         debug!(
                             "CpuWorker: Core {} scaling governor '{}' != expected '{}'",
                             core.core_index, actual_gov, gov
                         );
                         return false;
                     }
+                    None => {}
                 }
             }
 
@@ -505,26 +506,24 @@ impl CpuWorker {
             let resolved_epp = *epp_to_check
                 .get_or_insert_with(|| desired_epp.filter(|&epp| core.has_available_epp(epp)));
             if let Some(epp) = resolved_epp {
-                if let Some(ref current_epp) = core.read_energy_performance_preference() {
-                    if current_epp != epp {
-                        if cached_driver.is_none() {
-                            if let Some(driver) = core.read_scaling_driver() {
-                                cached_driver = Some(driver);
-                            }
+                if let Some(Err(ref current_epp)) = core.check_epp(epp) {
+                    if cached_driver.is_none() {
+                        if let Some(driver) = core.read_scaling_driver() {
+                            cached_driver = Some(driver);
                         }
-                        if !self.intel_pstate_performance_owns_epp(
-                            core,
-                            epp,
-                            current_epp,
-                            cur_gov.as_deref(),
-                            Some(cached_driver.as_deref()),
-                        ) {
-                            debug!(
-                                "CpuWorker: Core {} EPP '{}' != expected '{}'",
-                                core.core_index, current_epp, epp
-                            );
-                            return false;
-                        }
+                    }
+                    if !self.intel_pstate_performance_owns_epp(
+                        core,
+                        epp,
+                        current_epp,
+                        cur_gov,
+                        Some(cached_driver.as_deref()),
+                    ) {
+                        debug!(
+                            "CpuWorker: Core {} EPP '{}' != expected '{}'",
+                            core.core_index, current_epp, epp
+                        );
+                        return false;
                     }
                 }
             }

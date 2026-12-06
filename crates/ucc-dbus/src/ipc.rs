@@ -835,10 +835,13 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
                 if s.len() > MAX_IPC_FRAME_BYTES {
                     return None;
                 }
-                ucc_contracts::ActionRequest::parse_pre_auth(s).ok()
+                ucc_contracts::ActionRequest::parse_pre_auth_and_privilege(s).ok()
             }) {
-                Some(parsed) => {
-                    match crate::interface::effective_required_privilege(&parsed.payload) {
+                Some((parsed, base_required)) => {
+                    match crate::interface::effective_required_privilege_with_base(
+                        &parsed.payload,
+                        base_required,
+                    ) {
                         ucc_contracts::PrivilegeLevel::Read => Some(IpcAccessLevel::Read),
                         ucc_contracts::PrivilegeLevel::Control => Some(IpcAccessLevel::Control),
                         ucc_contracts::PrivilegeLevel::ManageHardware
@@ -951,7 +954,16 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                             ),
                         );
                     }
-                    return dispatch_inner(backend, req, caller, true, None, clock, ingress_now);
+                    return dispatch_inner(
+                        backend,
+                        req,
+                        caller,
+                        true,
+                        None,
+                        None,
+                        clock,
+                        ingress_now,
+                    );
                 }
                 Err(err) => {
                     if !caller.allows(IpcAccessLevel::ManageHardware) {
@@ -967,6 +979,41 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                 }
             }
         }
+    }
+
+    // Single-pass parse/classify for fan-profile mutations to avoid double JSON DOM parsing.
+    let fan_json_param = match req.method.as_str() {
+        "ApplyFanProfiles" => str_param(&req.params, "fanProfilesJson")
+            .or_else(|| str_param(&req.params, "fan_profiles_json")),
+        "SetFanProfile" | "SaveCustomFanProfile" => str_param(&req.params, "json"),
+        _ => None,
+    };
+    if let Some(fan_json) = fan_json_param {
+        let (pump_res, requires_manage_hw) = validate_and_classify_fan_profile_json(fan_json);
+        let required = if requires_manage_hw {
+            IpcAccessLevel::ManageHardware
+        } else {
+            IpcAccessLevel::Control
+        };
+        if !caller.allows(required) {
+            return IpcResponse::failure(
+                req.id,
+                format!(
+                    "authorization denied: method '{}' requires privileged ManageHardware access",
+                    req.method
+                ),
+            );
+        }
+        return dispatch_inner(
+            backend,
+            req,
+            caller,
+            false,
+            Some(pump_res),
+            None,
+            clock,
+            ingress_now,
+        );
     }
 
     // Single-pass parse/classify for ExecuteActionJSON to avoid double ActionRequest parsing.
@@ -997,9 +1044,12 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
             }
             return resp;
         }
-        match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
-            Ok(parsed) => {
-                let required_priv = crate::interface::effective_required_privilege(&parsed.payload);
+        match ucc_contracts::ActionRequest::parse_pre_auth_and_privilege(request_json) {
+            Ok((parsed, base_required)) => {
+                let required_priv = crate::interface::effective_required_privilege_with_base(
+                    &parsed.payload,
+                    base_required,
+                );
                 let required_level = match required_priv {
                     ucc_contracts::PrivilegeLevel::Read => IpcAccessLevel::Read,
                     ucc_contracts::PrivilegeLevel::Control => IpcAccessLevel::Control,
@@ -1022,6 +1072,7 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                     req,
                     caller,
                     false,
+                    None,
                     Some((parsed, required_priv)),
                     clock,
                     ingress_now,
@@ -1077,14 +1128,16 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
         );
     }
 
-    dispatch_inner(backend, req, caller, false, None, clock, ingress_now)
+    dispatch_inner(backend, req, caller, false, None, None, clock, ingress_now)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_inner(
     backend: &dyn UccdBackend,
     req: &IpcRequest,
     caller: &CallerIdentity,
     profile_prevalidated: bool,
+    prevalidated_fan_pump: Option<Result<(), String>>,
     preparsed_action: Option<(ucc_contracts::ActionRequest, ucc_contracts::PrivilegeLevel)>,
     clock: &dyn crate::clock::MonotonicClock,
     ingress_now: std::time::Instant,
@@ -1381,31 +1434,37 @@ fn dispatch_inner(
                     if let Err(resp) = check_payload_size(req.id, "requestJson", request_json) {
                         return resp;
                     }
-                    let parsed = match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
-                        Ok(parsed) => parsed,
-                        Err(mut err) => {
-                            if err.message.len() > 256 {
-                                let mut cut = 256;
-                                while cut > 0 && !err.message.is_char_boundary(cut) {
-                                    cut -= 1;
+                    let (parsed, base_required) =
+                        match ucc_contracts::ActionRequest::parse_pre_auth_and_privilege(
+                            request_json,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(mut err) => {
+                                if err.message.len() > 256 {
+                                    let mut cut = 256;
+                                    while cut > 0 && !err.message.is_char_boundary(cut) {
+                                        cut -= 1;
+                                    }
+                                    err.message.truncate(cut);
                                 }
-                                err.message.truncate(cut);
+                                let dto = ucc_contracts::ExecuteActionResponseDto {
+                                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                                    correlation_id: 0,
+                                    outcome: ucc_contracts::ActionOutcome::Rejected(err),
+                                };
+                                return IpcResponse::success(
+                                    req.id,
+                                    Value::String(
+                                        serde_json::to_string(&dto)
+                                            .unwrap_or_else(|_| "{}".to_string()),
+                                    ),
+                                );
                             }
-                            let dto = ucc_contracts::ExecuteActionResponseDto {
-                                contract_version: ucc_contracts::CONTRACT_VERSION,
-                                correlation_id: 0,
-                                outcome: ucc_contracts::ActionOutcome::Rejected(err),
-                            };
-                            return IpcResponse::success(
-                                req.id,
-                                Value::String(
-                                    serde_json::to_string(&dto)
-                                        .unwrap_or_else(|_| "{}".to_string()),
-                                ),
-                            );
-                        }
-                    };
-                    let required = crate::interface::effective_required_privilege(&parsed.payload);
+                        };
+                    let required = crate::interface::effective_required_privilege_with_base(
+                        &parsed.payload,
+                        base_required,
+                    );
                     (parsed, required)
                 }
             };
@@ -1634,7 +1693,9 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
-            if let Err(err) = validate_fan_profile_pump_table(json_str) {
+            let pump_res =
+                prevalidated_fan_pump.unwrap_or_else(|| validate_fan_profile_pump_table(json_str));
+            if let Err(err) = pump_res {
                 return IpcResponse::failure(req.id, err);
             }
             IpcResponse::success(
@@ -1772,7 +1833,9 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "fanProfilesJson", fan_profiles_json) {
                 return resp;
             }
-            if let Err(err) = validate_fan_profile_pump_table(fan_profiles_json) {
+            let pump_res = prevalidated_fan_pump
+                .unwrap_or_else(|| validate_fan_profile_pump_table(fan_profiles_json));
+            if let Err(err) = pump_res {
                 return IpcResponse::failure(req.id, err);
             }
             IpcResponse::success(
@@ -1799,7 +1862,9 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
-            if let Err(err) = validate_fan_profile_pump_table(json_str) {
+            let pump_res =
+                prevalidated_fan_pump.unwrap_or_else(|| validate_fan_profile_pump_table(json_str));
+            if let Err(err) = pump_res {
                 return IpcResponse::failure(req.id, err);
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_fan_profile(name, json_str)))

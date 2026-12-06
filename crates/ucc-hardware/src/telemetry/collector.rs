@@ -561,18 +561,39 @@ impl TelemetryCollector {
                 .map(|(c, _)| c.vendor_ok)
                 .unwrap_or(true);
             if vendor_ok {
-                let cpulist_key = self
-                    .sysfs
-                    .read(&card_path.join("device/local_cpulist"))
-                    .ok()
-                    .map(|s| s.trim().to_string());
-                let cache_matches = self.intel_igpu_rapl_cache.get(card_path).is_some_and(
-                    |(cached_cpulist, _, refreshed_at)| {
-                        *cached_cpulist == cpulist_key
-                            && self.cycle_counter.wrapping_sub(*refreshed_at)
-                                < DISCOVERY_REFRESH_CYCLES
-                    },
-                );
+                let cached_entry = self.intel_igpu_rapl_cache.get(card_path);
+                let within_cadence = cached_entry.is_some_and(|(_, _, refreshed_at)| {
+                    self.cycle_counter.wrapping_sub(*refreshed_at) < DISCOVERY_REFRESH_CYCLES
+                });
+                let mut cache_matches = false;
+                let mut fresh_cpulist: Option<String> = None;
+                let mut read_ok = false;
+                let cpulist_path_cow: std::borrow::Cow<'_, Path> = self
+                    .intel_card_cache
+                    .as_ref()
+                    .map(|(c, _)| std::borrow::Cow::Borrowed(c.local_cpulist_path.as_path()))
+                    .unwrap_or_else(|| {
+                        std::borrow::Cow::Owned(card_path.join("device/local_cpulist"))
+                    });
+                let _ = self.sysfs.read_with_str(&cpulist_path_cow, &mut |raw| {
+                    read_ok = true;
+                    let trimmed = raw.trim();
+                    if within_cadence
+                        && cached_entry.is_some_and(|(cached_cpulist, _, _)| {
+                            cached_cpulist.as_deref() == Some(trimmed)
+                        })
+                    {
+                        cache_matches = true;
+                    } else {
+                        fresh_cpulist = Some(trimmed.to_string());
+                    }
+                });
+                if !read_ok
+                    && within_cadence
+                    && cached_entry.is_some_and(|(cached_cpulist, _, _)| cached_cpulist.is_none())
+                {
+                    cache_matches = true;
+                }
                 if !cache_matches {
                     let domain = find_intel_gpu_rapl_path_for_card(
                         self.sysfs.as_ref(),
@@ -581,7 +602,7 @@ impl TelemetryCollector {
                     );
                     self.intel_igpu_rapl_cache.insert(
                         card_path.to_path_buf(),
-                        (cpulist_key, domain, self.cycle_counter),
+                        (fresh_cpulist, domain, self.cycle_counter),
                     );
                 }
                 let resolved: Option<&PathBuf> = self

@@ -52,6 +52,8 @@ KeyboardVisualizerWidget::KeyboardVisualizerWidget( int zones, int maxBrightness
 
   // Initialize m_keys with default entries for all zones
   m_keys.resize( m_zones );
+  m_keyButtons.reserve( m_zones );
+  m_zoneToButton.reserve( m_zones );
   for ( int i = 0; i < m_zones; ++i )
   {
     m_keys[i].zoneId = i;
@@ -527,7 +529,7 @@ void ucc::KeyboardVisualizerWidget::onColorChanged( const QColor &color )
 void ucc::KeyboardVisualizerWidget::updateKeyAppearance( QPushButton *button, const QColor &color, int brightness )
 {
   QColor adjustedColor = applyBrightness( color, brightness );
-  const auto c=FluentTheme::colors();
+  const auto &c = FluentTheme::colors();
   const double ratio = ( m_maxBrightness > 0 )
       ? std::clamp( static_cast<double>( brightness ) / static_cast<double>( m_maxBrightness ), 0.0, 1.0 )
       : 1.0;
@@ -552,12 +554,16 @@ void ucc::KeyboardVisualizerWidget::updateKeyAppearance( QPushButton *button, co
     edge = FluentTheme::isDark() ? fill.lighter( 130 ) : fill.darker( 125 );
     hoverFill = ( luma > 148.0 ) ? fill.darker( 108 ) : fill.lighter( 116 );
   }
-  const QString border=m_selectedButtons.contains(button) ? "2px solid "+c.accent.name() : "1px solid "+edge.name();
-  const QString style=QString("QPushButton {background-color: %1; color: %2; border: %3; border-radius: 4px; padding: 2px;} QPushButton:hover {background-color: %4;}").arg(fill.name(),textColor.name(),border,hoverFill.name());
-  const QString tooltip = button->property("ledId").isValid()
-      ? QString("LED #%1 — %2 · %3").arg(button->property("ledId").toInt())
+  const QString border = m_selectedButtons.contains(button)
+      ? QStringLiteral("2px solid ") + c.accent.name()
+      : QStringLiteral("1px solid ") + edge.name();
+  const QString style = QStringLiteral("QPushButton {background-color: %1; color: %2; border: %3; border-radius: 4px; padding: 2px;} QPushButton:hover {background-color: %4;}")
+      .arg(fill.name(), textColor.name(), border, hoverFill.name());
+  const QVariant ledProp = button->property("ledId");
+  const QString tooltip = ledProp.isValid()
+      ? QStringLiteral("LED #%1 — %2 · %3").arg(ledProp.toInt())
           .arg(button->property("physicalLabel").toString(), adjustedColor.name())
-      : QString("%1 · %2").arg(button->text(), adjustedColor.name());
+      : QStringLiteral("%1 · %2").arg(button->text(), adjustedColor.name());
   if ( button->toolTip() != tooltip )
     button->setToolTip( tooltip );
   if ( button->styleSheet() != style )

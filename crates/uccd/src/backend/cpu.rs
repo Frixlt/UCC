@@ -1135,36 +1135,51 @@ impl LiveUccdBackend {
             .mode_name();
         self.power_devices.overlay_cpu(&mut overlaid, mode_name);
         let cpu = &overlaid.cpu;
+        if cpu.governor.is_empty() && cpu.min_freq_khz.is_none() && cpu.max_freq_khz.is_none() {
+            return;
+        }
 
         let cpu_root = self.sys_root.join("sys/devices/system/cpu");
-        let online_ids: Vec<u32> = self
+        let mut online_ids: Vec<u32> = Vec::new();
+        let _ = self
             .sysfs
-            .read(&cpu_root.join("online"))
-            .ok()
-            .map(|raw| parse_cpu_range_list(&raw))
-            .unwrap_or_default();
-        let online_dirs: Vec<PathBuf> = if !online_ids.is_empty() {
-            online_ids
-                .into_iter()
-                .map(|id| cpu_root.join(format!("cpu{id}")))
-                .collect()
-        } else {
+            .read_with_str(&cpu_root.join("online"), &mut |raw| {
+                online_ids = parse_cpu_range_list(raw);
+            });
+        let fallback_dirs: Vec<PathBuf> = if online_ids.is_empty() {
             self.discover_all_cpu_dirs()
                 .into_iter()
                 .filter(|(_, dir)| {
-                    self.sysfs
-                        .read(&dir.join("online"))
-                        .map(|v| v.trim() == "1")
-                        .unwrap_or(true)
+                    let mut is_online = true;
+                    let _ = self.sysfs.read_with_str(&dir.join("online"), &mut |v| {
+                        is_online = v.trim() == "1";
+                    });
+                    is_online
                 })
                 .map(|(_, dir)| dir)
                 .collect()
+        } else {
+            Vec::new()
         };
         let mut drifted = false;
         let mut path_buf = PathBuf::new();
-        for dir in &online_dirs {
+        let mut cpu_name = String::with_capacity(16);
+        let core_count = if !online_ids.is_empty() {
+            online_ids.len()
+        } else {
+            fallback_dirs.len()
+        };
+        for idx in 0..core_count {
             path_buf.clear();
-            path_buf.push(dir);
+            if !online_ids.is_empty() {
+                use std::fmt::Write as _;
+                cpu_name.clear();
+                let _ = write!(&mut cpu_name, "cpu{}", online_ids[idx]);
+                path_buf.push(&cpu_root);
+                path_buf.push(&cpu_name);
+            } else {
+                path_buf.push(&fallback_dirs[idx]);
+            }
             path_buf.push("cpufreq");
             if !cpu.governor.is_empty() {
                 path_buf.push("scaling_governor");

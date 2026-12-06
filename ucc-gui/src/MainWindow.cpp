@@ -3308,6 +3308,8 @@ void MainWindow::updateProfileEditingWidgets( bool isCustom )
 void MainWindow::applyWaterCoolerSupported( bool supported )
 {
   m_waterCoolerSupported = supported;
+  if ( m_systemMonitor )
+    m_systemMonitor->setWaterCoolerSupported( supported );
   if ( m_fanControlTab )
   {
     if ( !supported )

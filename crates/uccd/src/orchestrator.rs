@@ -1054,16 +1054,17 @@ impl DaemonRuntime {
                     .name("uccd-worker-lightbar".to_string())
                     .spawn(move || {
                         let mut anim_started: Option<Instant> = None;
-                        let mut next_tick = lb_backend.clock.now();
+                        let mut now = lb_backend.clock.now();
+                        let mut next_tick = now;
                         loop {
-                            if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
-                                || lb_backend.is_shutting_down()
-                            {
+                            if lb_backend.is_shutting_down() {
                                 break;
                             }
-                            let animating = lb_backend.is_lightbar_animating();
-                            if !animating {
+                            if !lb_backend.is_lightbar_animating() {
                                 anim_started = None;
+                                if *stop.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                                    break;
+                                }
                                 let (lock, cvar) = &*lb_backend.lightbar_wake;
                                 let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
                                 loop {
@@ -1075,25 +1076,25 @@ impl DaemonRuntime {
                                     seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
                                 }
                                 drop(seq);
-                                next_tick = lb_backend.clock.now();
+                                now = lb_backend.clock.now();
+                                next_tick = now;
                                 continue;
                             }
-                            let wait_dur =
-                                next_tick.saturating_duration_since(lb_backend.clock.now());
-                            if !wait_dur.is_zero() {
+                            let wait_dur = next_tick.saturating_duration_since(now);
+                            {
                                 let stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
                                 if *stopped {
                                     break;
                                 }
-                                let (guard, _) = stop
-                                    .1
-                                    .wait_timeout(stopped, wait_dur)
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if *guard {
-                                    break;
+                                if !wait_dur.is_zero() {
+                                    let (guard, _) = stop
+                                        .1
+                                        .wait_timeout(stopped, wait_dur)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if *guard {
+                                        break;
+                                    }
                                 }
-                            } else if *stop.0.lock().unwrap_or_else(|e| e.into_inner()) {
-                                break;
                             }
                             if !lb_backend.is_lightbar_animating() {
                                 continue;
@@ -1111,7 +1112,7 @@ impl DaemonRuntime {
                                     format_panic_payload(payload)
                                 );
                             }
-                            let now = lb_backend.clock.now();
+                            now = lb_backend.clock.now();
                             next_tick =
                                 (next_tick + ucc_lighting::LIGHTBAR_FRAME_INTERVAL).max(now);
                         }

@@ -2207,6 +2207,7 @@ impl TrustedE6Registry {
         // monotonic lifecycle transitions.
         let mut seen_ed_pks = BTreeSet::new();
         let mut seen_ml_pks = BTreeSet::new();
+        let mut parsed_keys: BTreeMap<&str, ParsedKeyPair> = BTreeMap::new();
         for (map_key, key_rec) in &bundle.keys {
             if map_key != &key_rec.key_id {
                 return Err(RegistryError::MapKeyMismatch {
@@ -2233,7 +2234,8 @@ impl TrustedE6Registry {
                     public_key_hex: key_rec.ml_dsa_87_public_key_hex.clone(),
                 });
             }
-            validate_key_record(key_rec, bundle.registry_epoch)?;
+            let parsed = validate_key_record(key_rec, bundle.registry_epoch)?;
+            parsed_keys.insert(key_rec.key_id.as_str(), parsed);
             if let Some(existing) = self.keys.get(map_key) {
                 validate_key_transition(existing, key_rec, self.registry_epoch)?;
             } else if key_rec.created_at_epoch <= self.registry_epoch {
@@ -2286,6 +2288,7 @@ impl TrustedE6Registry {
         }
 
         // Verify every evidence record against the candidate public-key set.
+        let mut payload_buf = Vec::new();
         for (map_key, rec) in &bundle.records {
             if map_key != &rec.record_id {
                 return Err(RegistryError::MapKeyMismatch {
@@ -2293,7 +2296,14 @@ impl TrustedE6Registry {
                     inner_id: rec.record_id.clone(),
                 });
             }
-            verify_record_against_keys(rec, &bundle.keys, bundle.registry_epoch, false)?;
+            verify_record_against_keys_cached(
+                rec,
+                &bundle.keys,
+                Some(&parsed_keys),
+                &mut payload_buf,
+                bundle.registry_epoch,
+                false,
+            )?;
         }
 
         Ok(())
@@ -2387,9 +2397,30 @@ fn has_active_unexpired_bundle_signer(
     })
 }
 
+type ParsedKeyPair = (Ed25519VerifyingKey, Box<MlDsaVerifyingKey<MlDsa87>>);
+
 fn verify_record_against_keys(
     record: &SignedEvidenceRecord,
     keys: &BTreeMap<String, SigningKeyRecord>,
+    current_registry_epoch: u64,
+    require_active_at_current_epoch: bool,
+) -> Result<(), RegistryError> {
+    let mut payload_buf = Vec::new();
+    verify_record_against_keys_cached(
+        record,
+        keys,
+        None,
+        &mut payload_buf,
+        current_registry_epoch,
+        require_active_at_current_epoch,
+    )
+}
+
+fn verify_record_against_keys_cached(
+    record: &SignedEvidenceRecord,
+    keys: &BTreeMap<String, SigningKeyRecord>,
+    parsed_keys: Option<&BTreeMap<&str, ParsedKeyPair>>,
+    payload_buf: &mut Vec<u8>,
     current_registry_epoch: u64,
     require_active_at_current_epoch: bool,
 ) -> Result<(), RegistryError> {
@@ -2462,18 +2493,32 @@ fn verify_record_against_keys(
         });
     }
 
-    let (ed_vk, ml_vk) = key.verifying_keys()?;
-    let payload = record.canonical_signing_payload();
-    verify_with_parsed_keys(
-        &ed_vk,
-        &ml_vk,
-        &payload,
-        &record.signature,
-        &record.record_id,
-    )
+    payload_buf.clear();
+    record.write_canonical_signing_payload(payload_buf);
+    if let Some((ed_vk, ml_vk)) = parsed_keys.and_then(|m| m.get(record.signer_key_id.as_str())) {
+        verify_with_parsed_keys(
+            ed_vk,
+            ml_vk,
+            payload_buf,
+            &record.signature,
+            &record.record_id,
+        )
+    } else {
+        let (ed_vk, ml_vk) = key.verifying_keys()?;
+        verify_with_parsed_keys(
+            &ed_vk,
+            &ml_vk,
+            payload_buf,
+            &record.signature,
+            &record.record_id,
+        )
+    }
 }
 
-fn validate_key_record(key: &SigningKeyRecord, bundle_epoch: u64) -> Result<(), RegistryError> {
+fn validate_key_record(
+    key: &SigningKeyRecord,
+    bundle_epoch: u64,
+) -> Result<ParsedKeyPair, RegistryError> {
     validate_identifier_field("key_id", &key.key_id)?;
     validate_identifier_field("owner_role", &key.owner_role)?;
     for prefix in &key.allowed_capability_prefixes {
@@ -2555,8 +2600,7 @@ fn validate_key_record(key: &SigningKeyRecord, bundle_epoch: u64) -> Result<(), 
             }
         }
     }
-    let _ = key.verifying_keys()?;
-    Ok(())
+    key.verifying_keys()
 }
 
 fn validate_key_transition(

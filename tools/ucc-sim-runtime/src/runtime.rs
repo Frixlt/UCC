@@ -307,17 +307,15 @@ impl SimRuntime {
                     } else {
                         None
                     };
-                    if let Ok(payload) = serde_json::to_string(&OracleAuditTracePayload {
-                        audits: self.oracle.audits_performed,
-                        cpu_temp_c: temp_val,
-                    }) {
-                        let _ = self.black_box.push(
-                            self.clock.boot_now().boot_ns,
-                            "oracle_audit",
-                            TracePrivacyClass::PublicTelemetry,
-                            payload,
-                        );
-                    }
+                    let _ = self.black_box.push_serialized(
+                        self.clock.boot_now().boot_ns,
+                        "oracle_audit",
+                        TracePrivacyClass::PublicTelemetry,
+                        &OracleAuditTracePayload {
+                            audits: self.oracle.audits_performed,
+                            cpu_temp_c: temp_val,
+                        },
+                    );
                 }
             }
             SimEventPayload::Custom { tag, value } => {

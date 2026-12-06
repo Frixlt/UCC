@@ -718,8 +718,8 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 				uwcc_deadman.backoff_step = 0;
 				uwcc_bounded_restore_active = false;
 				atomic64_inc(&uwcc_bounded_restore_seq);
-				wake_up_all(&uwcc_bounded_restore_wq);
 				spin_unlock(&uwcc_deadman_lock);
+				wake_up_all(&uwcc_bounded_restore_wq);
 				return;
 			}
 			if (uwcc_deadman.restore_pending &&
@@ -732,8 +732,8 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 			}
 			uwcc_bounded_restore_active = false;
 			atomic64_inc(&uwcc_bounded_restore_seq);
-			wake_up_all(&uwcc_bounded_restore_wq);
 			spin_unlock(&uwcc_deadman_lock);
+			wake_up_all(&uwcc_bounded_restore_wq);
 			return;
 		}
 		usleep_range(2000, 3000);
@@ -752,8 +752,8 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 	spin_lock(&uwcc_deadman_lock);
 	uwcc_bounded_restore_active = false;
 	atomic64_inc(&uwcc_bounded_restore_seq);
-	wake_up_all(&uwcc_bounded_restore_wq);
 	spin_unlock(&uwcc_deadman_lock);
+	wake_up_all(&uwcc_bounded_restore_wq);
 }
 
 static DECLARE_WORK(uwcc_bounded_restore_work, uwcc_bounded_restore_work_fn);
@@ -1370,16 +1370,20 @@ static int uwcc_acpi_mux_get_locked(u32 *out_active_gpu, u32 *out_boot_mode)
 		params.count = 1;
 		params.pointer = &arg;
 
-		status = acpi_evaluate_integer(uwcc_mxds_handle, NULL, &params, &active_val);
-		if (ACPI_FAILURE(status))
-			return -EIO;
+		if (out_active_gpu) {
+			status = acpi_evaluate_integer(uwcc_mxds_handle, NULL, &params, &active_val);
+			if (ACPI_FAILURE(status))
+				return -EIO;
+			*out_active_gpu = (u32)(active_val & 0x0FU);
+		}
 
-		status = acpi_evaluate_integer(uwcc_mxdm_handle, NULL, &params, &mode_val);
-		if (ACPI_FAILURE(status))
-			return -EIO;
+		if (out_boot_mode) {
+			status = acpi_evaluate_integer(uwcc_mxdm_handle, NULL, &params, &mode_val);
+			if (ACPI_FAILURE(status))
+				return -EIO;
+			*out_boot_mode = (u32)(mode_val & 0x07U);
+		}
 
-		*out_active_gpu = (u32)(active_val & 0x0FU);
-		*out_boot_mode = (u32)(mode_val & 0x07U);
 		return 0;
 	}
 
@@ -1391,16 +1395,22 @@ static int uwcc_acpi_mux_get_locked(u32 *out_active_gpu, u32 *out_boot_mode)
 		if (ACPI_FAILURE(status))
 			return -EIO;
 
-		*out_boot_mode = (u32)(mode_val & 0x07U);
-		if (*out_boot_mode == UWCC_MUX_MODE_DGPU_ONLY) {
-			*out_active_gpu = UWCC_MUX_ACTIVE_DGPU;
-		} else if (*out_boot_mode == UWCC_MUX_MODE_IGPU_ONLY) {
-			*out_active_gpu = UWCC_MUX_ACTIVE_IGPU;
-		} else if (uwcc_blsc_handle &&
-			   ACPI_SUCCESS(acpi_evaluate_integer(uwcc_blsc_handle, NULL, NULL, &blsc_val))) {
-			*out_active_gpu = blsc_val ? UWCC_MUX_ACTIVE_DGPU : UWCC_MUX_ACTIVE_IGPU;
-		} else {
-			*out_active_gpu = UWCC_MUX_ACTIVE_UNKNOWN;
+		{
+			u32 mode = (u32)(mode_val & 0x07U);
+
+			if (out_boot_mode)
+				*out_boot_mode = mode;
+			if (out_active_gpu) {
+				if (mode == UWCC_MUX_MODE_DGPU_ONLY)
+					*out_active_gpu = UWCC_MUX_ACTIVE_DGPU;
+				else if (mode == UWCC_MUX_MODE_IGPU_ONLY)
+					*out_active_gpu = UWCC_MUX_ACTIVE_IGPU;
+				else if (uwcc_blsc_handle &&
+					 ACPI_SUCCESS(acpi_evaluate_integer(uwcc_blsc_handle, NULL, NULL, &blsc_val)))
+					*out_active_gpu = blsc_val ? UWCC_MUX_ACTIVE_DGPU : UWCC_MUX_ACTIVE_IGPU;
+				else
+					*out_active_gpu = UWCC_MUX_ACTIVE_UNKNOWN;
+			}
 		}
 		return 0;
 	}
@@ -1428,7 +1438,6 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 	union acpi_object arg;
 	struct acpi_object_list params;
 	unsigned long long result = 0;
-	u32 prev_active = UWCC_MUX_ACTIVE_UNKNOWN;
 	u32 prev_mode = UWCC_MUX_MODE_UNKNOWN;
 	acpi_status status;
 
@@ -1443,8 +1452,6 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 		return -ENODEV;
 	}
 
-	(void)uwcc_acpi_mux_get_locked(&prev_active, &prev_mode);
-
 	/*
 	 * AMI SW SMI 0xB8 (both via SSDT MXDM and direct DSDT TPNV fallback) toggles
 	 * TpvSetup[0] (pending-change flag) back to 0 if invoked a second time with the
@@ -1456,6 +1463,8 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 		mutex_unlock(&uwcc_ec_lock);
 		return 0;
 	}
+
+	(void)uwcc_acpi_mux_get_locked(NULL, &prev_mode);
 	if (uwcc_mux_staged_mode == UWCC_MUX_MODE_UNKNOWN && prev_mode == boot_mode) {
 		mutex_unlock(&uwcc_ec_lock);
 		return 0;

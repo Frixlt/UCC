@@ -299,28 +299,40 @@ impl LiveUccdBackend {
     ) -> ProfileState {
         let mut saw_ac = false;
         let mut known_supply = false;
+        let mut path_buf = PathBuf::new();
         for entry in entries {
-            let Ok(kind_raw) = sysfs.read(&entry.join("type")) else {
-                continue;
-            };
-            let kind = kind_raw.trim();
+            path_buf.clear();
+            path_buf.push(entry);
+            path_buf.push("type");
+            let mut is_usb = false;
+            let mut is_mains = false;
+            let mut is_battery = false;
             let dir_name = entry
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
-            let is_usb = kind.starts_with("USB")
-                || dir_name.starts_with("ucsi")
-                || dir_name.starts_with("USB");
-            let is_mains = kind == "Mains";
-            known_supply |= is_usb || is_mains || kind == "Battery";
+            if sysfs
+                .read_with_str(&path_buf, &mut |kind_raw| {
+                    let kind = kind_raw.trim();
+                    is_usb = kind.starts_with("USB")
+                        || dir_name.starts_with("ucsi")
+                        || dir_name.starts_with("USB");
+                    is_mains = kind == "Mains";
+                    is_battery = kind == "Battery";
+                })
+                .is_err()
+            {
+                continue;
+            }
+            known_supply |= is_usb || is_mains || is_battery;
             if !(is_usb || is_mains) {
                 continue;
             }
 
-            let online = sysfs
-                .read(&entry.join("online"))
-                .ok()
-                .is_some_and(|v| v.trim() == "1");
+            path_buf.pop();
+            path_buf.push("online");
+            let mut online = false;
+            let _ = sysfs.read_with_str(&path_buf, &mut |v| online = v.trim() == "1");
             if !online {
                 continue;
             }
@@ -349,30 +361,35 @@ impl LiveUccdBackend {
         Self::detect_physical_power_source_from_entries(sysfs, &entries)
     }
 
-    /// Reads `/sys/class/power_supply` directory entries with a 5-second TTL cache (`M15.9`).
-    pub fn read_power_supply_entries_cached(&self) -> Option<Vec<PathBuf>> {
+    pub(super) fn read_power_supply_entries_cached_arc(&self) -> Option<Arc<[PathBuf]>> {
         const POWER_SUPPLY_DIR_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
         let start_epoch = {
             let guard = self.lock_mutex(&self.power_supply_dir_cache);
             if let Some((cached_at, entries)) = guard.1.as_ref() {
                 if self.clock.elapsed_since(*cached_at) < POWER_SUPPLY_DIR_CACHE_TTL {
-                    return Some(entries.clone());
+                    return Some(Arc::clone(entries));
                 }
             }
             guard.0
         };
         let ps_dir = self.sys_root.join("sys/class/power_supply");
-        let entries = self.sysfs.read_dir(&ps_dir).ok()?;
+        let entries: Arc<[PathBuf]> = self.sysfs.read_dir(&ps_dir).ok()?.into();
         let mut guard = self.lock_mutex(&self.power_supply_dir_cache);
         if guard.0 == start_epoch {
-            guard.1 = Some((self.clock.now(), entries.clone()));
+            guard.1 = Some((self.clock.now(), Arc::clone(&entries)));
         }
         Some(entries)
     }
 
+    /// Reads `/sys/class/power_supply` directory entries with a 5-second TTL cache (`M15.9`).
+    pub fn read_power_supply_entries_cached(&self) -> Option<Vec<PathBuf>> {
+        self.read_power_supply_entries_cached_arc()
+            .map(|entries| entries.to_vec())
+    }
+
     pub(super) fn detect_physical_power_source(&self) -> ProfileState {
         if self.uses_real_sysfs_root() {
-            match self.read_power_supply_entries_cached() {
+            match self.read_power_supply_entries_cached_arc() {
                 Some(entries) => {
                     Self::detect_physical_power_source_from_entries(&self.sysfs, &entries)
                 }

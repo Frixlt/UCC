@@ -223,7 +223,9 @@ class UccIndicator extends PanelMenu.Button {
             if (open && !this._destroyed && this.visible) {
                 if (this._state.connected) {
                     this._startTimers();
-                    this._loadProfiles();
+                    if (!this._profilesLoaded || this._activeTab === 'profile') {
+                        this._loadProfiles();
+                    }
                     if (!this._activeTab || this._activeTab === 'dashboard') this._pollMetrics();
                     this._pollSlowState();
                 }

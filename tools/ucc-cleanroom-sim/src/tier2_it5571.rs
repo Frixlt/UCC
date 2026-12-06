@@ -429,44 +429,67 @@ impl Tier2It5571Vm {
     pub fn step_quantum(&mut self, max_instructions: u64) -> Result<Tier2StepOutcome, Tier2Error> {
         let mut executed_instructions = 0u64;
         let mut executed_cycles = 0u64;
+        let mut total_instructions = self.total_instructions;
         let ns_per_cycle = self.config.ns_per_cycle;
 
         while executed_instructions < max_instructions {
-            let irq_cycles = self.maybe_service_interrupts();
-            if irq_cycles > 0 {
-                executed_cycles = executed_cycles.saturating_add(irq_cycles);
-                self.total_cycles = self.total_cycles.saturating_add(irq_cycles);
-                self.boot_ns = self
-                    .boot_ns
-                    .saturating_add(irq_cycles.saturating_mul(ns_per_cycle));
-                self.tick_timers(irq_cycles);
+            if self.irq_inhibit_next || (self.sfr_raw(SFR_IE) & 0x80) != 0 {
+                let irq_cycles = self.maybe_service_interrupts();
+                if irq_cycles > 0 {
+                    executed_cycles = executed_cycles.saturating_add(irq_cycles);
+                    if (self.sfr_raw(SFR_TCON) & 0x50) != 0 || (self.sfr_raw(SFR_T2CON) & 0x04) != 0
+                    {
+                        self.tick_timers(irq_cycles);
+                    }
+                }
             }
 
-            let (bank, code_offset) = self.resolve_code_offset(self.pc);
-            let sample_pc = self.total_instructions.trailing_zeros() >= 6;
-            let cycles = self.step_one()?;
+            let pc = self.pc;
+            let bank = if pc < 0x8000 { 0 } else { self.current_bank() };
+            let sample_pc = (total_instructions & 63) == 0;
+            let cycles = match self.step_one() {
+                Ok(c) => c,
+                Err(err) => {
+                    self.total_instructions = total_instructions;
+                    self.total_cycles = self.total_cycles.saturating_add(executed_cycles);
+                    self.boot_ns = self
+                        .boot_ns
+                        .saturating_add(executed_cycles.saturating_mul(ns_per_cycle));
+                    return Err(err);
+                }
+            };
 
-            let bank_bit = 1u8 << bank;
-            if (self.visited_banks_mask & bank_bit) == 0 {
-                self.visited_banks_mask |= bank_bit;
-                self.visited_banks.insert(bank);
+            if bank != 0 {
+                let bank_bit = 1u8 << bank;
+                if (self.visited_banks_mask & bank_bit) == 0 {
+                    self.visited_banks_mask |= bank_bit;
+                    self.visited_banks.insert(bank);
+                }
             }
             if sample_pc {
+                let code_offset = if pc < 0x8000 {
+                    usize::from(pc)
+                } else {
+                    0x8000usize + usize::from(bank) * 0x8000usize + usize::from(pc - 0x8000)
+                };
                 if let Some(slot) = self.pc_sample_counts.get_mut(code_offset) {
                     *slot = slot.saturating_add(1);
                 }
             }
 
             executed_instructions = executed_instructions.saturating_add(1);
+            total_instructions = total_instructions.saturating_add(1);
             executed_cycles = executed_cycles.saturating_add(cycles);
-            self.total_instructions = self.total_instructions.saturating_add(1);
-            self.total_cycles = self.total_cycles.saturating_add(cycles);
-            self.boot_ns = self
-                .boot_ns
-                .saturating_add(cycles.saturating_mul(ns_per_cycle));
-            self.tick_timers(cycles);
+            if (self.sfr_raw(SFR_TCON) & 0x50) != 0 || (self.sfr_raw(SFR_T2CON) & 0x04) != 0 {
+                self.tick_timers(cycles);
+            }
         }
 
+        self.total_instructions = total_instructions;
+        self.total_cycles = self.total_cycles.saturating_add(executed_cycles);
+        self.boot_ns = self
+            .boot_ns
+            .saturating_add(executed_cycles.saturating_mul(ns_per_cycle));
         Ok(Tier2StepOutcome::QuantumExhausted {
             executed_instructions,
             executed_cycles,

@@ -76,7 +76,12 @@ void FanControlTab::pollWaterCoolerStatus()
   if (!m_waterCoolerSupported || !isVisible() || !isWaterCoolerSubTabActive() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || (m_uccdClient && !m_uccdClient->isConnected()) || m_waterCoolerReadPending) return;
   m_waterCoolerReadPending = true;
   const quint64 gen = m_waterCoolerReadGen;
-  readUccdBatch(this, {"GetWaterCoolerConnected", "GetWaterCoolerPumpLevel", "GetWaterCoolerFanSpeed"},
+  static const QStringList kWcPollMethods = {
+    QStringLiteral("GetWaterCoolerConnected"),
+    QStringLiteral("GetWaterCoolerPumpLevel"),
+    QStringLiteral("GetWaterCoolerFanSpeed")
+  };
+  readUccdBatch(this, kWcPollMethods,
     [this, gen](const QVariantMap &values) {
       if (gen != m_waterCoolerReadGen) return;
       m_waterCoolerReadPending = false;

@@ -52,6 +52,7 @@ pub struct RaplEnergyCounter {
     prev_time: Option<Instant>,
     prev_boottime: Option<Duration>,
     max_energy_range_uj: Option<u64>,
+    max_energy_range_probed: bool,
 }
 
 impl RaplEnergyCounter {
@@ -65,6 +66,7 @@ impl RaplEnergyCounter {
             prev_time: None,
             prev_boottime: None,
             max_energy_range_uj: None,
+            max_energy_range_probed: false,
         }
     }
 
@@ -82,6 +84,7 @@ impl RaplEnergyCounter {
         self.prev_time = None;
         self.prev_boottime = None;
         self.max_energy_range_uj = None;
+        self.max_energy_range_probed = false;
     }
 
     /// Reads `energy_uj` and returns average power in Watts since the previous sample (`None` on first sample).
@@ -95,20 +98,28 @@ impl RaplEnergyCounter {
         now: Instant,
         boottime: Option<Duration>,
     ) -> Option<f64> {
-        let Ok(energy_raw) = sysfs.read(&self.energy_uj_path) else {
+        let mut curr: Option<u64> = None;
+        if sysfs
+            .read_with_str(&self.energy_uj_path, &mut |s| {
+                curr = s.trim().parse::<u64>().ok();
+            })
+            .is_err()
+        {
             self.reset();
             return None;
-        };
-        let Ok(curr) = energy_raw.trim().parse::<u64>() else {
+        }
+        let Some(curr) = curr else {
             self.reset();
             return None;
         };
 
-        if self.max_energy_range_uj.is_none() {
-            self.max_energy_range_uj = sysfs
-                .read(&self.domain_path.join("max_energy_range_uj"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok());
+        if !self.max_energy_range_probed {
+            self.max_energy_range_probed = true;
+            let mut max_range: Option<u64> = None;
+            let _ = sysfs.read_with_str(&self.domain_path.join("max_energy_range_uj"), &mut |s| {
+                max_range = s.trim().parse::<u64>().ok();
+            });
+            self.max_energy_range_uj = max_range;
         }
 
         if let Some(t0) = self.prev_time {
@@ -215,7 +226,7 @@ const SENSOR_RETRY_INTERVAL: u32 = 20;
 #[derive(Debug, Clone)]
 enum TempSensorCache {
     Unprobed,
-    Found(PathBuf),
+    Found(Arc<PathBuf>),
     Absent { misses: u32 },
 }
 
@@ -300,18 +311,19 @@ impl CpuTelemetryReader {
         let mut sum_khz: u64 = 0;
         let mut count: u64 = 0;
 
-        if let Ok(online_raw) = sysfs.read(&self.cpu_online_path) {
-            let paths: Option<Arc<[PathBuf]>> = {
+        let mut paths: Option<Arc<[PathBuf]>> = None;
+        if sysfs
+            .read_with_str(&self.cpu_online_path, &mut |online_raw| {
                 let mut guard = self
                     .freq_paths_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let needs_rebuild = match guard.as_ref() {
-                    Some((cached_raw, _)) => cached_raw != &online_raw,
+                    Some((cached_raw, _)) => cached_raw != online_raw,
                     None => true,
                 };
                 if needs_rebuild {
-                    let cpus = parse_cpu_range_list(&online_raw);
+                    let cpus = parse_cpu_range_list(online_raw);
                     let built: Arc<[PathBuf]> = cpus
                         .into_iter()
                         .map(|cpu_id| {
@@ -319,21 +331,23 @@ impl CpuTelemetryReader {
                                 .join(format!("cpu{cpu_id}/cpufreq/scaling_cur_freq"))
                         })
                         .collect();
-                    *guard = Some((online_raw, built));
+                    *guard = Some((online_raw.to_string(), built));
                 }
-                guard.as_ref().map(|(_, p)| Arc::clone(p))
-            };
+                paths = guard.as_ref().map(|(_, p)| Arc::clone(p));
+            })
+            .is_ok()
+        {
             if let Some(paths) = paths {
                 if !paths.is_empty() {
                     for freq_path in paths.iter() {
-                        if let Ok(khz_str) = sysfs.read(freq_path) {
+                        let _ = sysfs.read_with_str(freq_path, &mut |khz_str| {
                             if let Ok(khz) = khz_str.trim().parse::<u64>() {
                                 if khz > 0 {
                                     sum_khz = sum_khz.saturating_add(khz);
                                     count += 1;
                                 }
                             }
-                        }
+                        });
                     }
                     return sum_khz
                         .checked_div(count)
@@ -385,7 +399,7 @@ impl CpuTelemetryReader {
                 .unwrap_or_else(|e| e.into_inner());
             let mut reset_to_unprobed = false;
             let found = match &mut *guard {
-                TempSensorCache::Found(path) => Some(path.clone()),
+                TempSensorCache::Found(path) => Some(Arc::clone(path)),
                 TempSensorCache::Absent { misses } => {
                     *misses = misses.saturating_add(1);
                     if *misses < SENSOR_RETRY_INTERVAL {
@@ -402,8 +416,14 @@ impl CpuTelemetryReader {
             found
         };
         if let Some(ref path) = cached_path {
-            if let Ok(milli_c) = sysfs.read(path) {
-                if let Ok(val) = milli_c.trim().parse::<i64>() {
+            let mut parsed: Option<i64> = None;
+            if sysfs
+                .read_with_str(path, &mut |milli_c| {
+                    parsed = milli_c.trim().parse::<i64>().ok();
+                })
+                .is_ok()
+            {
+                if let Some(val) = parsed {
                     if (1..=150_000).contains(&val) {
                         return Some(val as f64 / 1000.0);
                     }
@@ -440,7 +460,8 @@ impl CpuTelemetryReader {
                         *self
                             .temp_input_path
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = TempSensorCache::Found(temp_path);
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            TempSensorCache::Found(Arc::new(temp_path));
                         return Some(val as f64 / 1000.0);
                     }
                 }

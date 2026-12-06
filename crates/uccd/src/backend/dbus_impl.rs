@@ -412,7 +412,7 @@ impl UccdBackend for LiveUccdBackend {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
                 if rpms.len() > 1 {
                     rpms[1]
-                } else if ec_blocked {
+                } else if ec_blocked || self.capabilities.device.number_of_fans <= 1 {
                     None
                 } else {
                     drop(rpms);
@@ -452,7 +452,7 @@ impl UccdBackend for LiveUccdBackend {
                 let rpms = self.read_rw(&self.latest_fan_rpms);
                 if rpms.len() > 2 {
                     rpms[2]
-                } else if ec_blocked {
+                } else if ec_blocked || self.capabilities.device.number_of_fans <= 2 {
                     None
                 } else {
                     drop(rpms);

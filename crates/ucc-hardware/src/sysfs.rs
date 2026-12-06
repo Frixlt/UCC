@@ -438,9 +438,13 @@ impl SysfsRoot {
     /// Linux production mode (allowing kernel `/sys` class symlinks) and `O_DIRECTORY | O_NOFOLLOW`
     /// in sandbox/non-Linux modes.
     pub fn read_dir(&self, path: impl AsRef<Path>) -> Result<Vec<PathBuf>, SysfsError> {
-        let full_path = self.resolve(path.as_ref())?;
+        let full_path = self.resolve_cow(path.as_ref())?;
         #[cfg(unix)]
         {
+            use std::ffi::CStr;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::IntoRawFd;
+
             let mut opts = OpenOptions::new();
             opts.read(true);
             #[cfg(target_os = "linux")]
@@ -453,83 +457,69 @@ impl SysfsRoot {
             let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
             opts.custom_flags(flags);
             let dir_file = opts
-                .open(&full_path)
-                .map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
+                .open(full_path.as_ref())
+                .map_err(|e| SysfsError::from_io(e, full_path.as_ref().to_path_buf()))?;
             #[cfg(target_os = "linux")]
-            {
-                let fd = dir_file.as_raw_fd();
-                self.verify_fd_within_root(fd)
-                    .map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
-                let mut buf = [0u8; 32];
-                let fd_path = Self::format_proc_fd_path(fd, &mut buf);
-                let mut entries = Vec::new();
-                for entry in
-                    fs::read_dir(fd_path).map_err(|e| SysfsError::from_io(e, full_path.clone()))?
-                {
-                    let entry = entry.map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
-                    entries.push(full_path.join(entry.file_name()));
-                }
-                drop(dir_file);
-                Ok(entries)
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                use std::ffi::CStr;
-                use std::os::unix::io::IntoRawFd;
-                struct DirGuard(*mut libc::DIR);
-                impl Drop for DirGuard {
-                    fn drop(&mut self) {
-                        if !self.0.is_null() {
-                            // SAFETY: `self.0` is a valid non-null `DIR*` returned by `fdopendir`.
-                            unsafe {
-                                libc::closedir(self.0);
-                            }
+            self.verify_fd_within_root(dir_file.as_raw_fd())
+                .map_err(|e| SysfsError::from_io(e, full_path.as_ref().to_path_buf()))?;
+
+            struct DirGuard(*mut libc::DIR);
+            impl Drop for DirGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        // SAFETY: `self.0` is a valid non-null `DIR*` returned by `fdopendir`.
+                        unsafe {
+                            libc::closedir(self.0);
                         }
                     }
                 }
-                let raw_fd = dir_file.into_raw_fd();
-                // SAFETY: `raw_fd` is a valid owned open directory fd.
-                let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
-                if dir_ptr.is_null() {
+            }
+            let raw_fd = dir_file.into_raw_fd();
+            // SAFETY: `raw_fd` is a valid owned open directory fd.
+            let dir_ptr = unsafe { libc::fdopendir(raw_fd) };
+            if dir_ptr.is_null() {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: POSIX `fdopendir` does not close `raw_fd` on failure.
+                unsafe {
+                    libc::close(raw_fd);
+                }
+                return Err(SysfsError::from_io(err, full_path.into_owned()));
+            }
+            let dir_guard = DirGuard(dir_ptr);
+            let mut entries = Vec::new();
+            loop {
+                nix::errno::Errno::clear();
+                // SAFETY: `dir_guard.0` is valid for the duration of the loop.
+                let ent = unsafe { libc::readdir(dir_guard.0) };
+                if ent.is_null() {
                     let err = std::io::Error::last_os_error();
-                    // SAFETY: POSIX `fdopendir` does not close `raw_fd` on failure.
-                    unsafe {
-                        libc::close(raw_fd);
+                    if err.raw_os_error().unwrap_or(0) != 0 {
+                        return Err(SysfsError::from_io(err, full_path.into_owned()));
                     }
-                    return Err(SysfsError::from_io(err, full_path));
+                    break;
                 }
-                let dir_guard = DirGuard(dir_ptr);
-                let mut entries = Vec::new();
-                loop {
-                    nix::errno::Errno::clear();
-                    // SAFETY: `dir_guard.0` is valid for the duration of the loop.
-                    let ent = unsafe { libc::readdir(dir_guard.0) };
-                    if ent.is_null() {
-                        let err = std::io::Error::last_os_error();
-                        if err.raw_os_error().unwrap_or(0) != 0 {
-                            return Err(SysfsError::from_io(err, full_path));
-                        }
-                        break;
-                    }
-                    // SAFETY: `ent` is non-null and `d_name` is NUL-terminated.
-                    let name_c = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
-                    let name_bytes = name_c.to_bytes();
-                    if name_bytes != b"." && name_bytes != b".." {
-                        use std::os::unix::ffi::OsStrExt;
-                        entries.push(full_path.join(std::ffi::OsStr::from_bytes(name_bytes)));
-                    }
+                // SAFETY: `ent` is non-null and `d_name` is NUL-terminated.
+                let name_c = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+                let name_bytes = name_c.to_bytes();
+                if name_bytes != b"." && name_bytes != b".." {
+                    entries.push(
+                        full_path
+                            .as_ref()
+                            .join(std::ffi::OsStr::from_bytes(name_bytes)),
+                    );
                 }
-                drop(dir_guard);
-                return Ok(entries);
             }
+            drop(dir_guard);
+            Ok(entries)
         }
         #[cfg(not(unix))]
         {
             let mut entries = Vec::new();
-            for entry in
-                fs::read_dir(&full_path).map_err(|e| SysfsError::from_io(e, full_path.clone()))?
+            for entry in fs::read_dir(full_path.as_ref())
+                .map_err(|e| SysfsError::from_io(e, full_path.as_ref().to_path_buf()))?
             {
-                let entry = entry.map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
+                let entry =
+                    entry.map_err(|e| SysfsError::from_io(e, full_path.as_ref().to_path_buf()))?;
                 entries.push(entry.path());
             }
             Ok(entries)

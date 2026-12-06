@@ -223,9 +223,24 @@ impl LogicalCpu {
     }
 
     pub(crate) fn has_available_epp(&self, target: &str) -> bool {
-        self.read_path(&self.epp_available_path)
+        self.sysfs
+            .read_with(&self.epp_available_path, |content| {
+                content.split_whitespace().any(|p| p == target)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn check_epp(&self, expected: &str) -> Option<Result<(), String>> {
+        self.sysfs
+            .read_with(&self.epp_path, |s| {
+                let trimmed = s.trim();
+                if trimmed == expected {
+                    Ok(())
+                } else {
+                    Err(trimmed.to_string())
+                }
+            })
             .ok()
-            .is_some_and(|content| content.split_whitespace().any(|p| p == target))
     }
 
     pub fn read_energy_performance_preference(&self) -> Option<String> {
@@ -249,9 +264,24 @@ impl LogicalCpu {
     }
 
     pub(crate) fn has_available_governor(&self, target: &str) -> bool {
-        self.read_path(&self.available_governors_path)
+        self.sysfs
+            .read_with(&self.available_governors_path, |content| {
+                content.split_whitespace().any(|g| g == target)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn check_scaling_governor(&self, expected: &str) -> Option<Result<(), String>> {
+        self.sysfs
+            .read_with(&self.scaling_governor_path, |s| {
+                let trimmed = s.trim();
+                if trimmed == expected {
+                    Ok(())
+                } else {
+                    Err(trimmed.to_string())
+                }
+            })
             .ok()
-            .is_some_and(|content| content.split_whitespace().any(|g| g == target))
     }
 
     pub fn read_scaling_governor(&self) -> Option<String> {

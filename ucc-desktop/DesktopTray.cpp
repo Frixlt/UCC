@@ -45,7 +45,7 @@ DesktopTray::DesktopTray(UccdClient *client,SessionPaths paths,QObject *parent)
     });
   });
   m_menu->addSeparator();auto *quit=m_menu->addAction("Quit tray");connect(quit,&QAction::triggered,qApp,&QCoreApplication::quit);
-  connect(m_menu,&QMenu::aboutToShow,this,[this]{m_menuVisible=true;updatePolling();m_monitor.refreshProcesses();loadPolicy();});
+  connect(m_menu,&QMenu::aboutToShow,this,[this]{const bool wasActive=m_monitor.isActive();m_menuVisible=true;updatePolling();if(wasActive || !m_monitor.isActive()) m_monitor.refreshProcesses();loadPolicy();});
   connect(m_menu,&QMenu::aboutToHide,this,[this]{m_menuVisible=false;updatePolling();});
   connect(&m_monitor,&DesktopMonitor::updated,this,&DesktopTray::setSnapshot);
   connect(m_client,&UccdClient::powerPolicyChanged,this,&DesktopTray::setPolicy);
@@ -161,11 +161,19 @@ QIcon DesktopTray::statusIcon(const QJsonObject &policy,const QJsonObject &snaps
   return QIcon(pixmap);
 }
 void DesktopTray::updateIcon() {
-  const auto icon=statusIcon(m_policy,m_snapshot,m_profile);
+  const auto batteries=m_snapshot["batteries"].toArray();
+  const auto batState=batteries.isEmpty() ? QString() : batteries[0].toObject()["status"].toString();
+  const auto iconKey=m_policy["manual_mode"].toString("auto")+'\n'+m_policy["current_mode"].toString()+'\n'+m_profile+'\n'+batState;
   const auto tooltip=QString("UCC · %1\n%2\n%3\ndGPU: %4").arg(m_policy["current_mode"].toString("unknown"),m_profile,batterySummary(m_snapshot),m_snapshot["gpuState"].toString("unknown"));
+  const bool iconChanged=(iconKey!=m_lastIconKey);
+  const bool tipChanged=(tooltip!=m_lastTooltip);
+  if(!iconChanged && !tipChanged) return;
+  m_lastIconKey=iconKey;m_lastTooltip=tooltip;
+  const QIcon icon=iconChanged ? statusIcon(m_policy,m_snapshot,m_profile) : QIcon();
 #ifdef UCC_HAVE_KSTATUSNOTIFIERITEM
-  if(m_nativeIcon) {m_nativeIcon->setIconByPixmap(icon);m_nativeIcon->setToolTip("ucc-gui","ucc-rusted",tooltip);return;}
+  if(m_nativeIcon) {if(iconChanged) m_nativeIcon->setIconByPixmap(icon);if(tipChanged) m_nativeIcon->setToolTip("ucc-gui","ucc-rusted",tooltip);return;}
 #endif
-  m_icon.setIcon(icon);m_icon.setToolTip(tooltip);
+  if(iconChanged) m_icon.setIcon(icon);
+  if(tipChanged) m_icon.setToolTip(tooltip);
 }
 }

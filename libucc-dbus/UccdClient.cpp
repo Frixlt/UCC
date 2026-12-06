@@ -121,12 +121,34 @@ static int methodTimeoutMs( const QString &method )
   return 1500;
 }
 
-void UccdClient::requestMonitoringSnapshot(bool includeControls, std::function<void(QVariantMap)> ready, QObject *context)
+void UccdClient::requestMonitoringSnapshot(bool includeControls, std::function<void(QVariantMap)> ready, QObject *context, bool includeWaterCooler)
 {
   if (!isConnected()) {
     if (ready) ready({});
     return;
   }
+  static const QStringList kBaseNoWc = {
+    QStringLiteral("GetFanDataCPU"),
+    QStringLiteral("GetFanDataGPU1"),
+    QStringLiteral("GetFanDataGPU2"),
+    QStringLiteral("GetCpuFrequencyMHz"),
+    QStringLiteral("GetCpuPowerValuesJSON"),
+    QStringLiteral("GetDGpuInfoValuesJSON"),
+    QStringLiteral("GetIGpuInfoValuesJSON"),
+    QStringLiteral("GetDisplayBrightness")
+  };
+  static const QStringList kControlsNoWc = {
+    QStringLiteral("GetFanDataCPU"),
+    QStringLiteral("GetFanDataGPU1"),
+    QStringLiteral("GetFanDataGPU2"),
+    QStringLiteral("GetCpuFrequencyMHz"),
+    QStringLiteral("GetCpuPowerValuesJSON"),
+    QStringLiteral("GetDGpuInfoValuesJSON"),
+    QStringLiteral("GetIGpuInfoValuesJSON"),
+    QStringLiteral("GetDisplayBrightness"),
+    QStringLiteral("GetWebcamSWStatus"),
+    QStringLiteral("GetFnLockStatus")
+  };
   static const QStringList kBaseMethods = {
     QStringLiteral("GetFanDataCPU"),
     QStringLiteral("GetFanDataGPU1"),
@@ -153,7 +175,10 @@ void UccdClient::requestMonitoringSnapshot(bool includeControls, std::function<v
     QStringLiteral("GetWebcamSWStatus"),
     QStringLiteral("GetFnLockStatus")
   };
-  readUccdBatch(context ? context : this, includeControls ? kControlMethods : kBaseMethods, std::move(ready));
+  const QStringList &methods = includeWaterCooler
+    ? (includeControls ? kControlMethods : kBaseMethods)
+    : (includeControls ? kControlsNoWc : kBaseNoWc);
+  readUccdBatch(context ? context : this, methods, std::move(ready));
 }
 
 namespace {

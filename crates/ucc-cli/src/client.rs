@@ -435,24 +435,34 @@ pub fn extract_variant_i32(v: &OwnedValue) -> Option<i32> {
     extract_value_i32(v)
 }
 
+#[derive(serde::Deserialize)]
+struct CpuPowerDrawDto {
+    #[serde(rename = "powerDraw")]
+    power_draw: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct GpuTelemetryDto {
+    temp: Option<f64>,
+    #[serde(rename = "coreFrequency", alias = "coreFreq")]
+    core_frequency: Option<f64>,
+    #[serde(rename = "powerDraw")]
+    power_draw: Option<f64>,
+}
+
+fn f64_to_nonneg_i32(v: f64) -> Option<i32> {
+    (v.is_finite() && v >= 0.0 && v <= f64::from(i32::MAX)).then_some(v.round() as i32)
+}
+
 fn parse_gpu_telemetry_json(raw: &str) -> (Option<i32>, Option<i32>, Option<f64>) {
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+    let Ok(dto) = serde_json::from_str::<GpuTelemetryDto>(raw) else {
         return (None, None, None);
     };
-    let temperature = val
-        .get("temp")
-        .and_then(json_number_as_i32)
-        .filter(|&t| t >= 0);
-    let frequency = val
-        .get("coreFrequency")
-        .or_else(|| val.get("coreFreq"))
-        .and_then(json_number_as_i32)
-        .filter(|&f| f >= 0);
-    let power = val
-        .get("powerDraw")
-        .and_then(Value::as_f64)
-        .filter(|&p| p >= 0.0);
-    (temperature, frequency, power)
+    (
+        dto.temp.and_then(f64_to_nonneg_i32),
+        dto.core_frequency.and_then(f64_to_nonneg_i32),
+        dto.power_draw.filter(|&p| p.is_finite() && p >= 0.0),
+    )
 }
 
 fn push_unique_state(map: &mut HashMap<String, Vec<String>>, key: &str, state: &str) {
@@ -762,11 +772,8 @@ impl CliClient {
         m.frequency = freq_res.filter(|&freq| freq > 0);
 
         if let Some(raw_pow) = pow_res {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw_pow) {
-                m.power = val
-                    .get("powerDraw")
-                    .and_then(Value::as_f64)
-                    .filter(|&p| p >= 0.0);
+            if let Ok(dto) = serde_json::from_str::<CpuPowerDrawDto>(&raw_pow) {
+                m.power = dto.power_draw.filter(|&p| p.is_finite() && p >= 0.0);
             }
         }
 

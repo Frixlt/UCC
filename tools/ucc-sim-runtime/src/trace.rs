@@ -357,13 +357,40 @@ impl BlackBoxRingBuffer {
             return false;
         }
 
-        let mut category = category.into();
-        let mut payload_json = payload_json.into();
-        category.shrink_to_fit();
-        payload_json.shrink_to_fit();
+        let payload_json = payload_json.into();
         if serde_json::from_str::<serde::de::IgnoredAny>(&payload_json).is_err() {
             return false;
         }
+        self.push_validated_json(boot_ns, category.into(), privacy, payload_json)
+    }
+
+    pub(crate) fn push_serialized<T: Serialize>(
+        &mut self,
+        boot_ns: u64,
+        category: impl Into<String>,
+        privacy: TracePrivacyClass,
+        payload: &T,
+    ) -> bool {
+        if !self.config.enabled {
+            return false;
+        }
+        if privacy == TracePrivacyClass::RedactedPrivate && !self.config.include_private {
+            self.private_filtered_count = self.private_filtered_count.saturating_add(1);
+            return false;
+        }
+        let Ok(payload_json) = serde_json::to_string(payload) else {
+            return false;
+        };
+        self.push_validated_json(boot_ns, category.into(), privacy, payload_json)
+    }
+
+    fn push_validated_json(
+        &mut self,
+        boot_ns: u64,
+        mut category: String,
+        privacy: TracePrivacyClass,
+        mut payload_json: String,
+    ) -> bool {
         let approx_bytes = SimTraceRecord::estimate_bytes(&category, &payload_json);
 
         let record_budget = self.record_budget_bytes();
@@ -416,6 +443,8 @@ impl BlackBoxRingBuffer {
             }
         }
 
+        category.shrink_to_fit();
+        payload_json.shrink_to_fit();
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         self.used_bytes = self.used_bytes.saturating_add(approx_bytes);

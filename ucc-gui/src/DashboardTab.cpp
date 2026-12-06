@@ -587,7 +587,14 @@ void DashboardTab::updateWaterCoolerStatus()
   if ( m_waterCoolerReadPending ) return;
   m_waterCoolerReadPending = true;
   const quint64 gen = m_waterCoolerReadGen;
-  readUccdBatch(this, {"GetWaterCoolerAvailable", "GetWaterCoolerConnected", "IsWaterCoolerAutoControlEnabled", "GetWaterCoolerFanSpeed", "GetWaterCoolerPumpLevel"}, [this, gen, setWCStatus, emitStatus](const QVariantMap &values) {
+  static const QStringList kWcMethods = {
+    QStringLiteral("GetWaterCoolerAvailable"),
+    QStringLiteral("GetWaterCoolerConnected"),
+    QStringLiteral("IsWaterCoolerAutoControlEnabled"),
+    QStringLiteral("GetWaterCoolerFanSpeed"),
+    QStringLiteral("GetWaterCoolerPumpLevel")
+  };
+  readUccdBatch(this, kWcMethods, [this, gen, setWCStatus, emitStatus](const QVariantMap &values) {
     if (gen != m_waterCoolerReadGen) return;
     m_waterCoolerReadPending = false;
     if (!isVisible() || (window() && window()->isMinimized()) || !m_waterCoolerSupported ||
@@ -603,20 +610,36 @@ void DashboardTab::updateWaterCoolerStatus()
       ? QStringLiteral("Preview: selection is not applied to hardware")
       : QStringLiteral("Selection applies immediately; manual values turn off automatic fan and pump control");
     m_waterCoolerFanSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcFanWriteBusy);
-    m_waterCoolerFanSelector->setToolTip(comboTip);
+    QString fanTip = comboTip;
     m_waterCoolerPumpSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcPumpWriteBusy);
-    m_waterCoolerPumpSelector->setToolTip(comboTip);
-    if(!m_wcFanWriteBusy && !m_previewFanEdited && values.contains("GetWaterCoolerFanSpeed")) {
-      const int speed=values.value("GetWaterCoolerFanSpeed").toInt();
-      const int index=m_waterCoolerFanSelector->findData(m_waterCoolerAutoControl ? -1 : speed);
-      m_waterCoolerFanSelector->setCurrentIndex(index);
-      if(index<0) m_waterCoolerFanSelector->setEditText(speed>=0 ? QString::number(speed)+"%" : QStringLiteral("—"));
-      if(m_waterCoolerAutoControl) m_waterCoolerFanSelector->setToolTip(speed>=0 ? "Auto · current fan speed: "+QString::number(speed)+"%" : QStringLiteral("Auto · current fan speed: —"));
+    if (m_waterCoolerPumpSelector->toolTip() != comboTip)
+      m_waterCoolerPumpSelector->setToolTip(comboTip);
+    if (const auto fanIt = values.constFind(QStringLiteral("GetWaterCoolerFanSpeed"));
+        !m_wcFanWriteBusy && !m_previewFanEdited && fanIt != values.cend()) {
+      const int speed = fanIt.value().toInt();
+      const int index = m_waterCoolerFanSelector->findData(m_waterCoolerAutoControl ? -1 : speed);
+      if (m_waterCoolerFanSelector->currentIndex() != index)
+        m_waterCoolerFanSelector->setCurrentIndex(index);
+      if (index < 0) {
+        const QString txt = speed >= 0 ? QString::number(speed) + QLatin1Char('%') : QStringLiteral("—");
+        if (m_waterCoolerFanSelector->currentText() != txt)
+          m_waterCoolerFanSelector->setEditText(txt);
+      }
+      if (m_waterCoolerAutoControl) {
+        fanTip = speed >= 0
+          ? QStringLiteral("Auto · current fan speed: ") + QString::number(speed) + QLatin1Char('%')
+          : QStringLiteral("Auto · current fan speed: —");
+      }
     }
-    if(!m_wcPumpWriteBusy && !m_previewPumpEdited && values.contains("GetWaterCoolerPumpLevel")) {
-      const int index=m_waterCoolerPumpSelector->findData(values.value("GetWaterCoolerPumpLevel").toInt());
-      m_waterCoolerPumpSelector->setCurrentIndex(index);
-      if(index<0) m_waterCoolerPumpSelector->setEditText(QStringLiteral("—"));
+    if (m_waterCoolerFanSelector->toolTip() != fanTip)
+      m_waterCoolerFanSelector->setToolTip(fanTip);
+    if (const auto pumpIt = values.constFind(QStringLiteral("GetWaterCoolerPumpLevel"));
+        !m_wcPumpWriteBusy && !m_previewPumpEdited && pumpIt != values.cend()) {
+      const int index = m_waterCoolerPumpSelector->findData(pumpIt.value().toInt());
+      if (m_waterCoolerPumpSelector->currentIndex() != index)
+        m_waterCoolerPumpSelector->setCurrentIndex(index);
+      if (index < 0 && m_waterCoolerPumpSelector->currentText() != QStringLiteral("—"))
+        m_waterCoolerPumpSelector->setEditText(QStringLiteral("—"));
     }
 
     // Check if water cooler is enabled

@@ -34,11 +34,14 @@ pub enum OffloadLane {
 }
 
 /// Defense-in-depth privilege classification ensuring parity with legacy D-Bus/IPC gates.
-pub(crate) fn effective_required_privilege(
+pub(crate) fn effective_required_privilege_with_base(
     payload: &ucc_contracts::ActionPayload,
+    base: ucc_contracts::PrivilegeLevel,
 ) -> ucc_contracts::PrivilegeLevel {
     use ucc_contracts::{ActionPayload, CoreCommand, PrivilegeLevel};
-    let base = payload.required_privilege();
+    if base >= PrivilegeLevel::ManageHardware {
+        return base;
+    }
     match payload {
         ActionPayload::Core(
             CoreCommand::ApplyProfile { profile_json, .. }
@@ -46,7 +49,7 @@ pub(crate) fn effective_required_privilege(
             | CoreCommand::SaveCustomProfile { profile_json, .. }
             | CoreCommand::UpdateCustomProfile { profile_json, .. },
         ) => match validate_and_classify_profile_json(profile_json) {
-            Ok((_, true)) | Err(_) => base.max(PrivilegeLevel::ManageHardware),
+            Ok((_, true)) | Err(_) => PrivilegeLevel::ManageHardware,
             Ok((_, false)) => base,
         },
         _ => base,
@@ -4000,19 +4003,20 @@ macro_rules! impl_uccd_methods {
                         "requestJson exceeds 256 KiB payload limit",
                     ));
                 }
-                let parsed = match ucc_contracts::ActionRequest::parse_pre_auth(request_json) {
-                    Ok(req) => req,
-                    Err(mut err) => {
-                        if err.message.len() > 256 {
-                            let mut cut = 256;
-                            while cut > 0 && !err.message.is_char_boundary(cut) {
-                                cut -= 1;
+                let (parsed, base_required) =
+                    match ucc_contracts::ActionRequest::parse_pre_auth_and_privilege(request_json) {
+                        Ok(pair) => pair,
+                        Err(mut err) => {
+                            if err.message.len() > 256 {
+                                let mut cut = 256;
+                                while cut > 0 && !err.message.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                err.message.truncate(cut);
                             }
-                            err.message.truncate(cut);
+                            return reject_json(err);
                         }
-                        return reject_json(err);
-                    }
-                };
+                    };
                 // Anchor monotonic ingress timestamp immediately after cheap synchronous JSON
                 // parsing (before any async Polkit/UID/liveness/queue awaits) only when requested.
                 let deadline = parsed.deadline_ms.and_then(|ms| {
@@ -4021,7 +4025,8 @@ macro_rules! impl_uccd_methods {
                         .now()
                         .checked_add(std::time::Duration::from_millis(ms))
                 });
-                let required = effective_required_privilege(&parsed.payload);
+                let required =
+                    effective_required_privilege_with_base(&parsed.payload, base_required);
                 let (auth_action, granted) = match required {
                     ucc_contracts::PrivilegeLevel::Read => {
                         (AuthAction::Read, ucc_contracts::PrivilegeLevel::Read)

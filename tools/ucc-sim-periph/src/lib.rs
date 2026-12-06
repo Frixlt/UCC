@@ -423,29 +423,10 @@ impl BoundedInputPipeline {
     /// Enqueues an input frame, tracking monotonic sequence gaps and prioritizing
     /// `synthesized_release` recovery frames under queue saturation in `O(1)`.
     pub fn ingest(&mut self, frame: InputEventFrame) -> Result<(), InputPipelineError> {
-        let is_cached_device =
-            matches!(self.last_device, Some((dev_id, _)) if dev_id == frame.device_id);
-        if !is_cached_device && !self.last_seq_by_device.contains_key(&frame.device_id) {
-            let distinct_tracked = self.last_seq_by_device.len()
-                + usize::from(
-                    self.last_device
-                        .is_some_and(|(d, _)| !self.last_seq_by_device.contains_key(&d)),
-                );
-            if distinct_tracked >= MAX_TRACKED_DEVICES {
-                self.total_produced = self.total_produced.saturating_add(1);
-                self.total_dropped = self.total_dropped.saturating_add(1);
-                return Err(InputPipelineError::DeviceLimitExceeded {
-                    max_devices: MAX_TRACKED_DEVICES,
-                    device_id: frame.device_id,
-                });
-            }
-        }
-
-        let tag = self.total_produced;
-        self.total_produced = self.total_produced.saturating_add(1);
-
-        match self.last_device {
+        let tag = match self.last_device {
             Some((dev_id, prev_seq)) if dev_id == frame.device_id => {
+                let tag = self.total_produced;
+                self.total_produced = self.total_produced.saturating_add(1);
                 if frame.seq <= prev_seq {
                     self.out_of_order_frames = self.out_of_order_frames.saturating_add(1);
                 } else {
@@ -456,6 +437,7 @@ impl BoundedInputPipeline {
                     }
                     self.last_device = Some((dev_id, frame.seq));
                 }
+                tag
             }
             other => {
                 if let Some((prev_dev, prev_seq)) = other {
@@ -476,11 +458,22 @@ impl BoundedInputPipeline {
                             frame.seq
                         }
                     } else {
+                        if self.last_seq_by_device.len() >= MAX_TRACKED_DEVICES {
+                            self.total_produced = self.total_produced.saturating_add(1);
+                            self.total_dropped = self.total_dropped.saturating_add(1);
+                            return Err(InputPipelineError::DeviceLimitExceeded {
+                                max_devices: MAX_TRACKED_DEVICES,
+                                device_id: frame.device_id,
+                            });
+                        }
                         frame.seq
                     };
+                let tag = self.total_produced;
+                self.total_produced = self.total_produced.saturating_add(1);
                 self.last_device = Some((frame.device_id, tracked_seq));
+                tag
             }
-        }
+        };
 
         if self.len() >= self.config.capacity {
             if frame.synthesized_release {

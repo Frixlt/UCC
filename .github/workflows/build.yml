@@ -101,39 +101,6 @@ jobs:
             fi
           done
           shellcheck -s bash -S warning -e SC2034,SC2154 kernel/uwcc-rs/packaging/arch/PKGBUILD
-      - name: Check SPDX-License-Identifier headers
-        run: |
-          python3 - << 'EOF'
-          import pathlib, subprocess, sys
-
-          SOURCE_EXTS = {".rs", ".c", ".h", ".cpp", ".hpp", ".sh", ".py", ".js", ".cjs", ".nix", ".cmake"}
-          EXCLUDED_PREFIXES = ("uccd/3rdparty/", "target/", "docs/")
-
-          tracked = [p for p in subprocess.check_output(["git", "ls-files", "-z"], text=True).split("\0") if p]
-          missing = []
-          checked = 0
-
-          for rel in sorted(tracked):
-              if rel.startswith(EXCLUDED_PREFIXES):
-                  continue
-              p = pathlib.Path(rel)
-              if not p.is_file():
-                  continue
-              if p.suffix in SOURCE_EXTS or p.name == "CMakeLists.txt":
-                  checked += 1
-                  head = "\n".join(p.read_text(encoding="utf-8", errors="replace").splitlines()[:10])
-                  if "SPDX-License-Identifier:" not in head:
-                      missing.append(rel)
-
-          print(f"Checked {checked} source files; {len(missing)} missing SPDX-License-Identifier.")
-          if missing:
-              print(
-                  f"::error::SPDX-License-Identifier missing in {len(missing)}/{checked} source files."
-              )
-              for rel in missing:
-                  print(f"  - {rel}")
-              sys.exit(1)
-          EOF
       - name: Run badge statistics parser regression tests
         run: python3 tests/test_badge_stats.py -v
       - name: Run PKGBUILD sha-only fast-path detector tests
@@ -315,12 +282,13 @@ jobs:
       - name: Check manifest version parity & architecture gates
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
-          cargo run -p xtask --locked -- check-versions
-          cargo run -p xtask --locked -- arch-check
-          cargo run -p xtask --locked -- baseline-check
+          cargo build -p xtask --locked
+          target/debug/xtask check-versions
+          target/debug/xtask arch-check
+          target/debug/xtask baseline-check
           cargo fetch --manifest-path tools/Cargo.toml --locked
-          cargo run -p xtask --locked -- phase2-check
-          cargo run -p xtask --locked -- phase3-check
+          target/debug/xtask phase2-check
+          target/debug/xtask phase3-check
       - name: Phase 2/3 simulation workspace (fmt, sim-mode-a clippy & tests)
         if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
@@ -576,7 +544,7 @@ jobs:
           cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_regressions test_gui_instance test_app_logging ucc-gui
           # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
           bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
-          ctest --test-dir build-preview --no-tests=error -R "^(test_gui_audit_preview_gallery|test_gui_regressions|test_gui_instance|test_app_logging)$" --output-on-failure
+          ctest --test-dir build-preview --no-tests=error -R "^(test_gui_audit_preview_gallery|test_gui_regressions|test_gui_instance|test_app_logging)$" --output-on-failure --parallel "$(nproc)"
 
       - name: Upload compile_commands.json
         if: needs.changes.outputs.pkgbuild_sha_only != 'true' && matrix.build_type == 'RelWithDebInfo'

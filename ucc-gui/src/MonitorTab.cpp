@@ -1177,6 +1177,7 @@ void MonitorTab::addStickyMarkGroup( qint64 ts, double clickDataY,
   for ( auto &entry : mark.entries )
   {
     const int idx = metricIndexForKey( entry.metricKey );
+    entry.metricIndex = idx;
     if ( idx < 0 )
       continue;
     const auto &md = kMetrics[ idx ];
@@ -1296,7 +1297,7 @@ void MonitorTab::updateStickyMarkPositions()
         const auto &entry = mark.entries[ e ];
         auto &gfx = mark.groupGfxList[ e ];
 
-        const int idx = metricIndexForKey( entry.metricKey );
+        const int idx = entry.metricIndex;
         if ( idx < 0 )
           continue;
 
@@ -1323,7 +1324,7 @@ void MonitorTab::updateStickyMarkPositions()
     bool anyVisible = false;
     for ( const auto &entry : mark.entries )
     {
-      const int idx = metricIndexForKey( entry.metricKey );
+      const int idx = entry.metricIndex;
       if ( idx >= 0 && m_series[ static_cast< size_t >( idx ) ].toggle->isChecked() )
       {
         anyVisible = true;
@@ -1354,10 +1355,12 @@ void MonitorTab::updateStickyMarkPositions()
     constexpr qreal rowGap = 1.0;
     qreal totalH = 0;
     qreal maxW   = 0;
+    std::array< qreal, METRIC_COUNT + 1 > rowHeights{};
 
     // Measure timestamp row
     {
       const QRectF r = mark.uniTexts[ 0 ]->boundingRect();
+      rowHeights[ 0 ] = r.height();
       totalH += r.height() + rowGap;
       maxW = std::max( maxW, r.width() );
     }
@@ -1369,7 +1372,7 @@ void MonitorTab::updateStickyMarkPositions()
       if ( txtIdx >= mark.uniTexts.size() )
         break;
 
-      const int idx = metricIndexForKey( entry.metricKey );
+      const int idx = entry.metricIndex;
       if ( idx < 0 ) { ++txtIdx; continue; }
 
       const bool vis = m_series[ static_cast< size_t >( idx ) ].toggle->isChecked();
@@ -1386,6 +1389,8 @@ void MonitorTab::updateStickyMarkPositions()
       mark.uniTexts[ txtIdx ]->show();
 
       const QRectF r = mark.uniTexts[ txtIdx ]->boundingRect();
+      if ( txtIdx < rowHeights.size() )
+        rowHeights[ txtIdx ] = r.height();
       totalH += r.height() + rowGap;
       maxW = std::max( maxW, r.width() );
       ++txtIdx;
@@ -1419,7 +1424,7 @@ void MonitorTab::updateStickyMarkPositions()
         txt->show();
 
       txt->setPos( bx + pad, rowY );
-      rowY += txt->boundingRect().height() + rowGap;
+      rowY += ( t < rowHeights.size() ? rowHeights[ t ] : txt->boundingRect().height() ) + rowGap;
     }
 
     // Vertical line from bottom of box to X axis

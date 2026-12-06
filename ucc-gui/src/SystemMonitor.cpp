@@ -106,7 +106,7 @@ void SystemMonitor::updateMetrics()
       !m_brightnessPending && brightnessRevision == m_brightnessRevision,
       !m_webcamPending && webcamRevision == m_webcamRevision,
       !m_fnLockPending && fnLockRevision == m_fnLockRevision);
-  }, this);
+  }, this, m_waterCoolerSupported);
 }
 
 void SystemMonitor::resetMetrics()

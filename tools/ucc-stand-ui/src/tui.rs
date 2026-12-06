@@ -345,6 +345,9 @@ fn char_display_width(c: char) -> usize {
 }
 
 fn display_width(s: &str) -> usize {
+    if s.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return s.len();
+    }
     s.chars().map(char_display_width).sum()
 }
 
@@ -409,20 +412,26 @@ fn write_bar(out: &mut String, value: f64, max_value: f64, width: usize) {
 /// Renders a deterministic plain-text / box-framed TUI viewport for `session`.
 pub fn render_tui_frame(session: &StandSession, width: usize) -> String {
     let w = width.clamp(60, 512);
+    let mut out = String::with_capacity(w * 6 + 512);
+    render_tui_frame_into(&mut out, session, w);
+    out
+}
+
+fn render_tui_frame_into(out: &mut String, session: &StandSession, width: usize) {
+    let w = width.clamp(60, 512);
     let view = session.inspector_view();
     let short_sha = &view.snapshot_sha256[..16.min(view.snapshot_sha256.len())];
 
-    let mut out = String::with_capacity(w * 6 + 512);
     let mut line_buf = String::with_capacity(w.max(128));
 
-    push_rule(&mut out, '=', w);
+    push_rule(out, '=', w);
 
     line_buf.clear();
     line_buf.push_str(" UCC Simulation Stand TUI | Scenario: ");
     sanitize_terminal_text_into(&mut line_buf, &view.scenario_name);
     line_buf.push_str(" | Branch: ");
     sanitize_terminal_text_into(&mut line_buf, &view.active_branch);
-    push_truncated_line(&mut out, &line_buf, w);
+    push_truncated_line(out, &line_buf, w);
 
     line_buf.clear();
     let _ = write!(
@@ -434,9 +443,9 @@ pub fn render_tui_frame(session: &StandSession, width: usize) -> String {
     let verdict_raw = format!("{:?}", view.verdict);
     sanitize_terminal_text_into(&mut line_buf, &verdict_raw);
     let _ = write!(line_buf, " | Snapshot SHA256: {short_sha}...");
-    push_truncated_line(&mut out, &line_buf, w);
+    push_truncated_line(out, &line_buf, w);
 
-    push_rule(&mut out, '-', w);
+    push_rule(out, '-', w);
 
     line_buf.clear();
     let _ = write!(
@@ -445,29 +454,29 @@ pub fn render_tui_frame(session: &StandSession, width: usize) -> String {
         view.awake_ns as f64 / 1e9,
         view.boot_ns as f64 / 1e9,
     );
-    push_truncated_line(&mut out, &line_buf, w);
+    push_truncated_line(out, &line_buf, w);
 
     line_buf.clear();
     let _ = write!(line_buf, " CPU Temp: {:5.1} C ", view.cpu_temp_c);
     write_bar(&mut line_buf, view.cpu_temp_c, 110.0, 24);
-    push_truncated_line(&mut out, &line_buf, w);
+    push_truncated_line(out, &line_buf, w);
 
     line_buf.clear();
     let _ = write!(line_buf, " GPU Temp: {:5.1} C ", view.gpu_temp_c);
     write_bar(&mut line_buf, view.gpu_temp_c, 100.0, 24);
-    push_truncated_line(&mut out, &line_buf, w);
+    push_truncated_line(out, &line_buf, w);
 
     line_buf.clear();
     let _ = write!(line_buf, " Heatsink: {:5.1} C ", view.heatsink_temp_c);
     write_bar(&mut line_buf, view.heatsink_temp_c, 90.0, 24);
-    push_truncated_line(&mut out, &line_buf, w);
+    push_truncated_line(out, &line_buf, w);
 
     line_buf.clear();
     let _ = write!(line_buf, " Fan Duty: {:5.1} % ", view.fan_duty_pct);
     write_bar(&mut line_buf, view.fan_duty_pct, 100.0, 24);
-    push_truncated_line(&mut out, &line_buf, w);
+    push_truncated_line(out, &line_buf, w);
 
-    push_rule(&mut out, '-', w);
+    push_rule(out, '-', w);
 
     line_buf.clear();
     line_buf.push_str(" Branches: ");
@@ -492,25 +501,24 @@ pub fn render_tui_frame(session: &StandSession, width: usize) -> String {
             sanitize_terminal_text_into(&mut line_buf, profile);
         }
     }
-    push_truncated_line(&mut out, &line_buf, w);
+    push_truncated_line(out, &line_buf, w);
 
-    push_rule(&mut out, '-', w);
+    push_rule(out, '-', w);
 
-    push_truncated_line(&mut out, " Controls: [n] Step  [p] Back  [seek N] Seek", w);
-    push_truncated_line(&mut out, "           [play N] [pause] [replay]", w);
+    push_truncated_line(out, " Controls: [n] Step  [p] Back  [seek N] Seek", w);
+    push_truncated_line(out, "           [play N] [pause] [replay]", w);
     push_truncated_line(
-        &mut out,
+        out,
         "           [branch NAME] Fork  [switch NAME] Switch",
         w,
     );
     push_truncated_line(
-        &mut out,
+        out,
         "           [fault-clear]  [profile-reset]  [q] Quit",
         w,
     );
 
-    push_rule(&mut out, '=', w);
-    out
+    push_rule(out, '=', w);
 }
 
 /// Summary returned when [`run_interactive_tui`] terminates.
@@ -633,23 +641,22 @@ pub fn run_interactive_tui<R: BufRead, W: Write>(
     };
 
     let mut status_msg = String::from("READY (play/pause/replay/n/p/seek/branch/switch/q)");
+    let mut frame_buf = String::with_capacity(clamped_w * 8 + 512);
+    let mut status_raw = String::with_capacity(clamped_w.max(128));
     loop {
         let render_res: io::Result<()> = (|| {
+            frame_buf.clear();
             if guard.use_ansi {
-                guard.writer.write_all(ANSI_CLEAR_HOME.as_bytes())?;
+                frame_buf.push_str(ANSI_CLEAR_HOME);
             }
-            let frame = render_tui_frame(session, clamped_w);
-            guard.writer.write_all(frame.as_bytes())?;
+            render_tui_frame_into(&mut frame_buf, session, clamped_w);
             let state_tag = if playing { "PLAYING" } else { "PAUSED" };
-            let safe_status = sanitize_terminal_text(&status_msg);
-            let mut status_line = String::with_capacity(clamped_w + 1);
-            push_truncated_line(
-                &mut status_line,
-                &format!("[{state_tag}] {safe_status}"),
-                clamped_w,
-            );
-            guard.writer.write_all(status_line.as_bytes())?;
-            write!(guard.writer, "cmd> ")?;
+            status_raw.clear();
+            let _ = std::fmt::Write::write_fmt(&mut status_raw, format_args!("[{state_tag}] "));
+            sanitize_terminal_text_into(&mut status_raw, &status_msg);
+            push_truncated_line(&mut frame_buf, &status_raw, clamped_w);
+            frame_buf.push_str("cmd> ");
+            guard.writer.write_all(frame_buf.as_bytes())?;
             guard.writer.flush()
         })();
         match render_res {

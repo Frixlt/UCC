@@ -114,7 +114,11 @@ impl DGpuSnapshot {
 }
 
 fn read_i64(sysfs: &dyn Sysfs, path: &Path) -> Option<i64> {
-    sysfs.read(path).ok()?.trim().parse::<i64>().ok()
+    let mut parsed = None;
+    sysfs
+        .read_with_str(path, &mut |s| parsed = s.trim().parse::<i64>().ok())
+        .ok()?;
+    parsed
 }
 
 /// Parses `PCI_SLOT_NAME=<bdf>` from a sysfs `uevent` file.
@@ -365,6 +369,8 @@ fn read_intel_freq_from_paths(
 #[derive(Debug, Clone)]
 pub(crate) struct IntelIGpuResolvedPaths {
     pub card_dir: PathBuf,
+    pub local_cpulist_path: PathBuf,
+    pub hwmon_dir_path: PathBuf,
     pub freq_layout: Option<IntelFreqLayout>,
     pub hwmon_temp_path: Option<PathBuf>,
     pub hwmon_power_path: Option<PathBuf>,
@@ -531,6 +537,8 @@ pub(crate) fn resolve_and_read_intel_igpu(
 
     let resolved = IntelIGpuResolvedPaths {
         card_dir: card_dir.to_path_buf(),
+        local_cpulist_path: card_dir.join("device/local_cpulist"),
+        hwmon_dir_path: card_dir.join("device/hwmon"),
         freq_layout,
         hwmon_temp_path,
         hwmon_power_path,
@@ -594,7 +602,7 @@ pub(crate) fn read_intel_igpu_cached(
         }
         val
     } else {
-        if !cached.hwmon_dir_existed && sysfs.exists(&cached.card_dir.join("device/hwmon")) {
+        if !cached.hwmon_dir_existed && sysfs.exists(&cached.hwmon_dir_path) {
             had_error = true;
         }
         None
@@ -934,9 +942,11 @@ pub(crate) fn nvidia_device_telemetry_due_with_paths(
     if cycle.is_multiple_of(20) {
         return true;
     }
+    let mut is_on = false;
     sysfs
-        .read(power_control_path)
-        .is_ok_and(|c| c.trim() == "on")
+        .read_with_str(power_control_path, &mut |c| is_on = c.trim() == "on")
+        .is_ok()
+        && is_on
 }
 
 /// Checks whether a specific NVIDIA PCI display device is awake and due for polling on `cycle`,

@@ -176,22 +176,20 @@ impl M16StandHarness {
                 correlation_id: u64,
                 outcome: &'a ActionOutcome,
             }
-            if let Ok(payload_json) = serde_json::to_string(&M16ActionTracePayload {
-                correlation_id: corr_id,
-                outcome: &resp.outcome,
-            }) {
-                let privacy = if has_session {
-                    TracePrivacyClass::RedactedPrivate
-                } else {
-                    TracePrivacyClass::PublicTelemetry
-                };
-                let _ = self.black_box.push(
-                    self.clock.boot_now().boot_ns,
-                    "m16_action",
-                    privacy,
-                    payload_json,
-                );
-            }
+            let privacy = if has_session {
+                TracePrivacyClass::RedactedPrivate
+            } else {
+                TracePrivacyClass::PublicTelemetry
+            };
+            let _ = self.black_box.push_serialized(
+                self.clock.boot_now().boot_ns,
+                "m16_action",
+                privacy,
+                &M16ActionTracePayload {
+                    correlation_id: corr_id,
+                    outcome: &resp.outcome,
+                },
+            );
         }
         resp
     }

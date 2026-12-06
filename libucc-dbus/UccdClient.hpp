@@ -67,7 +67,7 @@ public:
   std::optional< bool > isDeviceSupported();
   DeviceSupportStatus checkDeviceSupport( QString *errorDetail = nullptr );
   // One nonblocking read per source, shared by every metric in the GUI refresh.
-  void requestMonitoringSnapshot(bool includeControls, std::function<void(QVariantMap)> ready, QObject *context = nullptr);
+  void requestMonitoringSnapshot(bool includeControls, std::function<void(QVariantMap)> ready, QObject *context = nullptr, bool includeWaterCooler = true);
 
   // Profile Management
   std::optional< std::string > getDefaultProfilesJSON();

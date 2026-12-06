@@ -302,6 +302,7 @@ private:
   {
     std::string metricKey;
     double      rawValue = 0.0;
+    int         metricIndex = -1;
     QString     groupLabel{};    ///< Cached per-group label
     QString     unifiedLabel{};  ///< Cached unified row label
   };

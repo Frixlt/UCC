@@ -245,6 +245,7 @@ _DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
 _OPERATION_REGION_EC_LOWER_RE = re.compile(
     rb"\boperationregion\s*\([^,)]*,\s*(?:embeddedcontrol|0x0*3|0*3)\b"
 )
+_ASL_KEYWORD_ASCII_RE = re.compile(rb"definitionblock|operationregion", re.IGNORECASE)
 ACPI_TABLE_TEXT_RE = re.compile(rb"\b(?:DSDT|SSDT)\b", re.IGNORECASE)
 ACPI_TABLE_SIGNATURES: tuple[bytes, ...] = (b"DSDT", b"SSDT", b"FACP")
 ACPI_MAX_PLAUSIBLE_TABLE_LEN = 16 * 1024 * 1024  # 16 MiB
@@ -1217,6 +1218,8 @@ def _normalize_asl_bytes(data: bytes, has_nul: bool | None = None) -> tuple[byte
     """Strip NUL bytes (UTF-16LE/BE), ASCII-lowercase, and return (raw_lower, comment_stripped_lower)."""
     if has_nul is None:
         has_nul = b"\x00" in data
+    if not has_nul and _ASL_KEYWORD_ASCII_RE.search(data) is None:
+        return b"", b""
     asl_raw = data.translate(_ASCII_LOWER_TABLE, b"\x00") if has_nul else data.lower()
     if (b"definitionblock" in asl_raw or b"operationregion" in asl_raw) and (
         b"/*" in asl_raw or b"//" in asl_raw
@@ -2249,6 +2252,7 @@ def check_firmware_leak_guard(
 
     root_resolved = repo_root.resolve()
     root_str = str(repo_root)
+    verified_dirs: dict[str, bool] = {"": True}
     for rel in files:
         if "\x00" in rel:
             errors.append(
@@ -2272,9 +2276,16 @@ def check_firmware_leak_guard(
         full_path = os.path.join(root_str, rel_posix)
         if os.path.islink(full_path) or not os.path.isfile(full_path):
             continue
-        try:
-            Path(full_path).resolve().relative_to(root_resolved)
-        except (ValueError, OSError):
+        parent_rel = posixpath.dirname(rel_posix)
+        parent_ok = verified_dirs.get(parent_rel)
+        if parent_ok is None:
+            try:
+                Path(os.path.join(root_str, parent_rel)).resolve().relative_to(root_resolved)
+                parent_ok = True
+            except (ValueError, OSError):
+                parent_ok = False
+            verified_dirs[parent_rel] = parent_ok
+        if not parent_ok:
             errors.append(
                 f"Leak-Guard (B5): invalid path outside repository root: `{rel}`."
             )

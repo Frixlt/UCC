@@ -496,7 +496,7 @@ pub struct UccdDependencies {
 
 /// Live backend orchestrating UCC hardware controllers, telemetry history, settings persistence,
 /// cooling fail-safe control, lighting, and lid/wakeup policy (`M8.1`, `M8.3`, `M8.9`).
-pub(super) type PowerSupplyDirCache = (u64, Option<(Instant, Vec<PathBuf>)>);
+pub(super) type PowerSupplyDirCache = (u64, Option<(Instant, Arc<[PathBuf]>)>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PendingMuxChange {

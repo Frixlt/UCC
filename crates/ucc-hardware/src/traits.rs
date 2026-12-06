@@ -266,6 +266,14 @@ pub trait Sysfs: Send + Sync {
     /// Read entire content of a file to string.
     fn read(&self, path: &Path) -> Result<String, std::io::Error>;
 
+    /// Read a sysfs file and pass its content slice to `f` without forcing a heap `String`
+    /// allocation on short nodes when backed by [`crate::sysfs::SysfsRoot`].
+    fn read_with_str(&self, path: &Path, f: &mut dyn FnMut(&str)) -> Result<(), std::io::Error> {
+        let s = self.read(path)?;
+        f(&s);
+        Ok(())
+    }
+
     /// Write string content into a file.
     fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error>;
 
@@ -334,6 +342,12 @@ impl Sysfs for ScopedSysfs {
     fn read(&self, path: &Path) -> Result<String, std::io::Error> {
         self.root
             .read_string(self.normalize(path))
+            .map_err(std::io::Error::from)
+    }
+
+    fn read_with_str(&self, path: &Path, f: &mut dyn FnMut(&str)) -> Result<(), std::io::Error> {
+        self.root
+            .read_with(self.normalize(path), |s| f(s))
             .map_err(std::io::Error::from)
     }
 
@@ -428,6 +442,13 @@ impl Sysfs for RealSysfs {
     fn read(&self, path: &Path) -> Result<String, std::io::Error> {
         with_sysfs_root(path, |root, target| {
             root.read_string(target).map_err(std::io::Error::from)
+        })
+    }
+
+    fn read_with_str(&self, path: &Path, f: &mut dyn FnMut(&str)) -> Result<(), std::io::Error> {
+        with_sysfs_root(path, |root, target| {
+            root.read_with(target, |s| f(s))
+                .map_err(std::io::Error::from)
         })
     }
 
