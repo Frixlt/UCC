@@ -1102,7 +1102,7 @@ impl UniwillHidTransport {
                 }
                 state.lid_logo_active = false;
                 let mut restored_z2 = false;
-                if eff_brightness.unwrap_or(0) > 0 && was_z2_powered {
+                if eff_brightness.is_none_or(|b| b > 0) && was_z2_powered {
                     if let Some(z2_colors) = z2_colors_opt {
                         if z2_colors.iter().any(|&c| c != RgbColor::BLACK) {
                             let lb_level = eff_brightness
