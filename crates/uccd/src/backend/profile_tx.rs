@@ -1132,7 +1132,7 @@ impl LiveUccdBackend {
 
         // Phase 2d: Charging settings
         match self.apply_charging_settings_checked(
-            &committed_profile,
+            committed_profile,
             Some(start_epoch),
             Some(tx_id),
             super::charging::ChargingSkipMask::default(),
@@ -1330,9 +1330,9 @@ impl LiveUccdBackend {
         }
 
         // Phase 2g: Keyboard backlight
-        if Self::profile_has_keyboard(&committed_profile) {
+        if Self::profile_has_keyboard(committed_profile) {
             undo.pre_kb_direct_commit_seq = self.kb_direct_commit_seq.load(Ordering::SeqCst);
-            match self.apply_profile_keyboard(&committed_profile, Some(tx_id)) {
+            match self.apply_profile_keyboard(committed_profile, Some(tx_id)) {
                 Ok((applied, snap)) => {
                     if let Some(s) = snap {
                         undo.prev_kb = Some(s);
@@ -1505,9 +1505,9 @@ impl LiveUccdBackend {
                 // threshold cannot reject this profile's managed threshold; if that order fails
                 // (e.g., unmanaged start needs managed end raised first), retry after apply.
                 let restored_unmanaged_first =
-                    self.restore_unmanaged_charging_baselines(&committed_profile, tx_id);
+                    self.restore_unmanaged_charging_baselines(committed_profile, tx_id);
                 match self.apply_charging_settings_checked(
-                    &committed_profile,
+                    committed_profile,
                     None,
                     Some(tx_id),
                     super::charging::ChargingSkipMask::default(),
@@ -1519,7 +1519,7 @@ impl LiveUccdBackend {
                             undo.charging_rb = Some(rb);
                         }
                         if !restored_unmanaged_first
-                            && !self.restore_unmanaged_charging_baselines(&committed_profile, tx_id)
+                            && !self.restore_unmanaged_charging_baselines(committed_profile, tx_id)
                         {
                             warn!(
                                 profile_id = %profile.id,
@@ -1548,7 +1548,7 @@ impl LiveUccdBackend {
                     }
                 }
             } else if has_other_in_flight_tx
-                && !self.restore_unmanaged_charging_baselines(&committed_profile, tx_id)
+                && !self.restore_unmanaged_charging_baselines(committed_profile, tx_id)
             {
                 warn!(
                     profile_id = %profile.id,
@@ -1608,10 +1608,10 @@ impl LiveUccdBackend {
                 return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
             }
             if self.kb_write_seq.load(Ordering::SeqCst) != post_phase2_kb_seq
-                || (has_other_in_flight_tx && !Self::profile_has_keyboard(&committed_profile))
+                || (has_other_in_flight_tx && !Self::profile_has_keyboard(committed_profile))
             {
-                let kb_ok = if Self::profile_has_keyboard(&committed_profile) {
-                    match self.apply_profile_keyboard(&committed_profile, None) {
+                let kb_ok = if Self::profile_has_keyboard(committed_profile) {
+                    match self.apply_profile_keyboard(committed_profile, None) {
                         Ok((applied, snap)) => {
                             if undo.prev_kb.is_none() {
                                 undo.prev_kb = snap;
@@ -1932,7 +1932,7 @@ impl LiveUccdBackend {
             }
 
             *self.write_rw(&self.active_profile) = committed_profile.clone();
-            let device_ok = self.apply_fan_and_device_state_locked(&committed_profile, false);
+            let device_ok = self.apply_fan_and_device_state_locked(committed_profile, false);
 
             // Atomically update `temp_profile_name` under `hw_reconcile_lock`.
             match &temp_profile_op {
@@ -1973,7 +1973,7 @@ impl LiveUccdBackend {
             } else {
                 self.snapshot_unmanaged_ctgp_baseline(tx_id)
             };
-            let hw_kb = if Self::profile_has_keyboard(&committed_profile) {
+            let hw_kb = if Self::profile_has_keyboard(committed_profile) {
                 let mut inflight = self.lock_mutex(&self.in_flight_kb_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
                 drop(inflight);
@@ -2037,12 +2037,12 @@ impl LiveUccdBackend {
                     .map(super::charging::ChargingRollback::committed_op_seqs)
                     .unwrap_or_default(),
             });
-            self.prune_managed_in_flight_charging_baselines(&committed_profile, tx_id);
+            self.prune_managed_in_flight_charging_baselines(committed_profile, tx_id);
             if undo.wrote_odm || rewrote_odm_in_phase3 {
                 self.invalidate_nvml_power_caches();
             }
             self.record_committed_charging_for_profile(
-                &committed_profile,
+                committed_profile,
                 undo.charging_rb.as_ref(),
             );
             *self.lock_mutex(&self.cpu_policy_applied_rev) = if cpu_fully_applied {
