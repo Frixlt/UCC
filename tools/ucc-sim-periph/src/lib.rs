@@ -327,8 +327,10 @@ impl Default for InputPipelineConfig {
 /// Errors returned by [`BoundedInputPipeline`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum InputPipelineError {
-    #[error("input pipeline capacity must be in 1..={MAX_PIPELINE_CAPACITY}")]
+    #[error("input pipeline capacity must be >= 1")]
     ZeroCapacity,
+    #[error("input pipeline capacity exceeds maximum {MAX_PIPELINE_CAPACITY}")]
+    CapacityTooLarge,
     #[error("invalid latency budgets: p99_budget_ns must be > 0 and <= p999_budget_ns")]
     InvalidBudget,
     #[error("drain_every must be >= 1")]
@@ -380,8 +382,11 @@ pub struct BoundedInputPipeline {
 impl BoundedInputPipeline {
     /// Creates a new bounded pipeline (fail-closed on invalid capacity or budgets).
     pub fn new(config: InputPipelineConfig) -> Result<Self, InputPipelineError> {
-        if config.capacity == 0 || config.capacity > MAX_PIPELINE_CAPACITY {
+        if config.capacity == 0 {
             return Err(InputPipelineError::ZeroCapacity);
+        }
+        if config.capacity > MAX_PIPELINE_CAPACITY {
+            return Err(InputPipelineError::CapacityTooLarge);
         }
         if config.p99_budget_ns == 0 || config.p999_budget_ns < config.p99_budget_ns {
             return Err(InputPipelineError::InvalidBudget);
@@ -962,7 +967,7 @@ mod tests {
                 ..InputPipelineConfig::default()
             })
             .unwrap_err(),
-            InputPipelineError::ZeroCapacity
+            InputPipelineError::CapacityTooLarge
         );
         assert_eq!(
             BoundedInputPipeline::new(InputPipelineConfig {

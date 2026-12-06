@@ -571,7 +571,14 @@ impl ConfigManager {
                 }
             }
         }
-        for fan_key in ["tableCPU", "tableGPU", "tableWaterCoolerFan"] {
+        for fan_key in [
+            "tableCPU",
+            "cpu",
+            "tableGPU",
+            "gpu",
+            "tableWaterCoolerFan",
+            "waterCoolerFan",
+        ] {
             if let Some(v) = obj.get(fan_key).filter(|v| !v.is_null()) {
                 let arr = v.as_array().ok_or_else(|| {
                     ConfigError::Validation(format!(

@@ -718,7 +718,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 				uwcc_deadman.backoff_step = 0;
 				uwcc_bounded_restore_active = false;
 				atomic64_inc(&uwcc_bounded_restore_seq);
-			wake_up_all(&uwcc_bounded_restore_wq);
+				wake_up_all(&uwcc_bounded_restore_wq);
 				spin_unlock(&uwcc_deadman_lock);
 				return;
 			}
@@ -732,7 +732,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 			}
 			uwcc_bounded_restore_active = false;
 			atomic64_inc(&uwcc_bounded_restore_seq);
-	wake_up_all(&uwcc_bounded_restore_wq);
+			wake_up_all(&uwcc_bounded_restore_wq);
 			spin_unlock(&uwcc_deadman_lock);
 			return;
 		}
@@ -752,7 +752,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 	spin_lock(&uwcc_deadman_lock);
 	uwcc_bounded_restore_active = false;
 	atomic64_inc(&uwcc_bounded_restore_seq);
-				wake_up_all(&uwcc_bounded_restore_wq);
+	wake_up_all(&uwcc_bounded_restore_wq);
 	spin_unlock(&uwcc_deadman_lock);
 }
 

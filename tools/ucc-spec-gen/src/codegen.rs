@@ -752,7 +752,8 @@ fn write_atomic(target: &Path, data: &[u8]) -> Result<(), SpecError> {
         .unwrap_or("generated");
     let pid = std::process::id();
 
-    let (tmp_path, mut file) = loop {
+    let mut created = None;
+    for _ in 0..32 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = target.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
         match fs::OpenOptions::new()
@@ -760,7 +761,10 @@ fn write_atomic(target: &Path, data: &[u8]) -> Result<(), SpecError> {
             .create_new(true)
             .open(&candidate)
         {
-            Ok(f) => break (candidate, f),
+            Ok(f) => {
+                created = Some((candidate, f));
+                break;
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return Err(SpecError::Io(format!(
@@ -769,7 +773,13 @@ fn write_atomic(target: &Path, data: &[u8]) -> Result<(), SpecError> {
                 )));
             }
         }
-    };
+    }
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        SpecError::Io(format!(
+            "failed to allocate unique temporary file for {} after 32 attempts",
+            target.display()
+        ))
+    })?;
 
     if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
         drop(file);

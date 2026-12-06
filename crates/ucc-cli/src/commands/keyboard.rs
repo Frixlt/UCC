@@ -340,6 +340,11 @@ pub async fn run_keyboard(
                         )
                         .await;
                 }
+                return Err(err_json(
+                    &format!("Keyboard profile '{id}' is missing valid backlight JSON"),
+                    json_mode,
+                    1,
+                ));
             }
             Err(err_json("Keyboard profile not found", json_mode, 1))
         }

@@ -115,8 +115,22 @@ fn read_seed_secret(
     env_var: &str,
 ) -> Result<Zeroizing<[u8; SEED_LEN]>, String> {
     if let Some(path) = flags.get(file_flag) {
-        let file = fs::File::open(path)
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(ucc_e6_registry::unix_nofollow_nonblock_flags());
+        }
+        let file = opts
+            .open(path)
             .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("failed to stat {file_flag} `{path}`: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{file_flag} `{path}` must be a regular file"));
+        }
         let mut buf = Zeroizing::new(Vec::with_capacity(MAX_SEED_FILE_BYTES + 1));
         file.take(MAX_SEED_FILE_BYTES as u64 + 1)
             .read_to_end(&mut buf)

@@ -418,8 +418,6 @@ pub struct WindowsWmiEcBackend {
     pl4_doubled: AtomicU8,
     /// Lazily cached EC `0x0740` project ID (`u16::MAX` = unset), populated under `ec_lock`.
     project_id_cache: AtomicU16,
-    /// Tracked manual fan targets `[cpu, gpu]` for Uniwill `0x1A` combined RamFan/boost control.
-    manual_fan_targets: Mutex<[Option<u8>; 2]>,
     /// Tracks explicit `set_fan_boost(true)` state on Uniwill `0x1A`.
     explicit_fan_boost: AtomicBool,
 }
@@ -452,7 +450,6 @@ impl WindowsWmiEcBackend {
             ec_lock: Mutex::new(()),
             pl4_doubled: AtomicU8::new(0),
             project_id_cache: AtomicU16::new(PROJECT_ID_UNSET),
-            manual_fan_targets: Mutex::new([None, None]),
             explicit_fan_boost: AtomicBool::new(false),
         }
     }
@@ -1104,10 +1101,6 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 ec_reg::FAN_MANUAL_MODE_BIT | ec_reg::FAN_BOOST_BIT,
             )?;
         }
-        *self
-            .manual_fan_targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = [None, None];
         self.explicit_fan_boost.store(false, Ordering::Release);
         Ok(())
     }
@@ -1270,10 +1263,6 @@ impl PlatformBackend for WindowsWmiEcBackend {
                         }
                         return Err(err);
                     }
-                    *self
-                        .manual_fan_targets
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = [None, None];
                     self.explicit_fan_boost.store(false, Ordering::Release);
                     return Ok(());
                 }

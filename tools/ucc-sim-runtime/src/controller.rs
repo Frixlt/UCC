@@ -206,6 +206,15 @@ impl ProfileTxController {
         let tx_id = self.state.next_tx_id;
         self.state.next_tx_id = self.state.next_tx_id.saturating_add(1);
 
+        if steps.is_empty() {
+            return ProfileTxReport {
+                tx_id,
+                outcome: TxOutcome::RolledBack,
+                entries: Vec::new(),
+                diagnostics: Vec::new(),
+            };
+        }
+
         let mut entries: Vec<JournalEntry> = steps
             .iter()
             .map(|step| {

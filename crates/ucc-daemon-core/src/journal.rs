@@ -519,21 +519,32 @@ impl TxJournal {
             })
             .map(|e| e.resource.0.as_str())
             .collect();
-        let mut unresolved_by_tx: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
+        let mut latest_by_op: BTreeMap<(u64, u64), (WriteState, bool, &str)> = BTreeMap::new();
         for (tx_id, e) in &report.valid_entries {
             if *tx_id == exclude_tx_id || e.resource.0.as_str() == "__tx_persisted__" {
                 continue;
             }
+            let key = (*tx_id, e.op_id.0);
+            let prev_mutated = latest_by_op.get(&key).is_some_and(|(_, m, _)| *m);
+            let mutated = prev_mutated
+                || matches!(
+                    e.state,
+                    WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
+                );
+            latest_by_op.insert(key, (e.state, mutated, e.resource.0.as_str()));
+        }
+        let mut unresolved_by_tx: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
+        for ((tx_id, _op_id), (state, had_hw_mutation, resource)) in latest_by_op {
+            let effective_state = if state == WriteState::Superseded && !had_hw_mutation {
+                WriteState::ConfirmedNotApplied
+            } else {
+                state
+            };
             if !matches!(
-                e.state,
+                effective_state,
                 WriteState::ConfirmedNotApplied | WriteState::Compensated
             ) {
-                unresolved_by_tx
-                    .entry(*tx_id)
-                    .or_default()
-                    .insert(e.resource.0.as_str());
-            } else if let Some(set) = unresolved_by_tx.get_mut(tx_id) {
-                set.remove(e.resource.0.as_str());
+                unresolved_by_tx.entry(tx_id).or_default().insert(resource);
             }
         }
         let retain: BTreeSet<u64> = report

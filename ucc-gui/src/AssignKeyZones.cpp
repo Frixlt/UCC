@@ -153,28 +153,28 @@ QMap<int, QString> assignKeyZones(const QString &layout)
   else if ( layout == "tr" || layout == "turkish" || layout == "türkçe" )
   {
     // Turkish Q layout
-    mappings[0] = "Strg"; // Ctrl
-    mappings[1] = "Unbekannt"; // Unused/Unknown
+    mappings[0] = "Ctrl"; // Ctrl
+    mappings[1] = "Bilinmiyor"; // Unused/Unknown
     mappings[2] = "Fn";
     mappings[3] = "⊞";
     mappings[4] = "Alt";
-    mappings[5] = "Unbekannt";
-    mappings[6] = "Unbekannt";
+    mappings[5] = "Bilinmiyor";
+    mappings[6] = "Bilinmiyor";
     mappings[7] = "Boşluk"; // Space
-    mappings[8] = "Unbekannt";
-    mappings[9] = "Unbekannt";
+    mappings[8] = "Bilinmiyor";
+    mappings[9] = "Bilinmiyor";
     mappings[10] = "Alt";
-    mappings[11] = "Unbekannt";
-    mappings[12] = "Strg";
+    mappings[11] = "Bilinmiyor";
+    mappings[12] = "Ctrl";
     mappings[13] = "←";
     mappings[14] = "↑";
     mappings[15] = "→";
     mappings[16] = "0";
     mappings[17] = ",";
     mappings[18] = "↓";
-    mappings[19] = "Unbekannt";
-    mappings[20] = "Unbekannt";
-    mappings[21] = "Unbekannt";
+    mappings[19] = "Bilinmiyor";
+    mappings[20] = "Bilinmiyor";
+    mappings[21] = "Bilinmiyor";
     mappings[22] = "⇧"; // Shift
     mappings[23] = "<";
     mappings[24] = "Z";
@@ -187,16 +187,16 @@ QMap<int, QString> assignKeyZones(const QString &layout)
     mappings[31] = ",";
     mappings[32] = ".";
     mappings[33] = "-";
-    mappings[34] = "Unbekannt";
+    mappings[34] = "Bilinmiyor";
     mappings[35] = "⇧";
     mappings[36] = "1";
     mappings[37] = "2";
     mappings[38] = "3";
     mappings[39] = "↵"; // Enter
-    mappings[40] = "Unbekannt";
-    mappings[41] = "Unbekannt";
+    mappings[40] = "Bilinmiyor";
+    mappings[41] = "Bilinmiyor";
     mappings[42] = "Caps";
-    mappings[43] = "Unbekannt";
+    mappings[43] = "Bilinmiyor";
     mappings[44] = "A";
     mappings[45] = "S";
     mappings[46] = "D";
@@ -209,15 +209,15 @@ QMap<int, QString> assignKeyZones(const QString &layout)
     mappings[53] = "Ş";
     mappings[54] = "İ";
     mappings[55] = "Ğ";
-    mappings[56] = "Unbekannt";
+    mappings[56] = "Bilinmiyor";
     mappings[57] = "4";
     mappings[58] = "5";
     mappings[59] = "6";
-    mappings[60] = "Unbekannt";
-    mappings[61] = "Unbekannt";
-    mappings[62] = "Unbekannt";
+    mappings[60] = "Bilinmiyor";
+    mappings[61] = "Bilinmiyor";
+    mappings[62] = "Bilinmiyor";
     mappings[63] = "Tab";
-    mappings[64] = "Unbekannt";
+    mappings[64] = "Bilinmiyor";
     mappings[65] = "Q";
     mappings[66] = "W";
     mappings[67] = "E";
@@ -235,8 +235,8 @@ QMap<int, QString> assignKeyZones(const QString &layout)
     mappings[79] = "8";
     mappings[80] = "9";
     mappings[81] = "+";
-    mappings[82] = "Unbekannt";
-    mappings[83] = "Unbekannt";
+    mappings[82] = "Bilinmiyor";
+    mappings[83] = "Bilinmiyor";
     mappings[84] = "\""; // Quote
     mappings[85] = "1";
     mappings[86] = "2";
@@ -250,14 +250,14 @@ QMap<int, QString> assignKeyZones(const QString &layout)
     mappings[94] = "0";
     mappings[95] = "*";
     mappings[96] = "-";
-    mappings[97] = "Unbekannt";
+    mappings[97] = "Bilinmiyor";
     mappings[98] = "⌫"; // Backspace
     mappings[99] = "Num";
     mappings[100] = "/";
     mappings[101] = "*";
     mappings[102] = "-";
-    mappings[103] = "Unbekannt";
-    mappings[104] = "Unbekannt";
+    mappings[103] = "Bilinmiyor";
+    mappings[104] = "Bilinmiyor";
     mappings[105] = "Esc";
     mappings[106] = "F1";
     mappings[107] = "F2";
@@ -278,7 +278,7 @@ QMap<int, QString> assignKeyZones(const QString &layout)
     mappings[122] = "End";
     mappings[123] = "PgUp";
     mappings[124] = "PgDn";
-    mappings[125] = "Unbekannt";
+    mappings[125] = "Bilinmiyor";
   }
   else if ( layout == "fr" || layout == "french" || layout == "français" )
   {
@@ -319,9 +319,9 @@ QMap<int, QString> assignKeyZones(const QString &layout)
     mappings[33] = "=";
     mappings[34] = "Inconnu";
     mappings[35] = "⇧";
-    mappings[36] = "&";
-    mappings[37] = "é";
-    mappings[38] = "\"";
+    mappings[36] = "1";
+    mappings[37] = "2";
+    mappings[38] = "3";
     mappings[39] = "↵"; // Enter
     mappings[40] = "Inconnu";
     mappings[41] = "Inconnu";
@@ -340,9 +340,9 @@ QMap<int, QString> assignKeyZones(const QString &layout)
     mappings[54] = "ù";
     mappings[55] = "^";
     mappings[56] = "Inconnu";
-    mappings[57] = "'";
-    mappings[58] = "(";
-    mappings[59] = "-";
+    mappings[57] = "4";
+    mappings[58] = "5";
+    mappings[59] = "6";
     mappings[60] = "Inconnu";
     mappings[61] = "Inconnu";
     mappings[62] = "Inconnu";
@@ -361,9 +361,9 @@ QMap<int, QString> assignKeyZones(const QString &layout)
     mappings[75] = ")";
     mappings[76] = "=";
     mappings[77] = "↵";
-    mappings[78] = "à";
-    mappings[79] = "_";
-    mappings[80] = "ç";
+    mappings[78] = "7";
+    mappings[79] = "8";
+    mappings[80] = "9";
     mappings[81] = "+";
     mappings[82] = "Inconnu";
     mappings[83] = "Inconnu";

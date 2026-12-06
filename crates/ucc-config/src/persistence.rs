@@ -710,7 +710,7 @@ pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>
 ///    applies FD-based permissions (`fchmod`), flushes, and calls `sync_all()`.
 /// 6. If `target_path` already exists, atomically rotates `.bak` and `.backup` copies via `openat`/`renameat`.
 /// 7. Atomically replaces `target_path` using `renameat`.
-/// 8. Syncs the parent directory once and logs any sync failure via `tracing::warn!`.
+/// 8. Syncs the parent directory once; unsupported `fsync` errors are ignored, while other sync failures are logged via `tracing::warn!` and returned as `ConfigError::DurabilityUncertain`.
 pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(), ConfigError> {
     write_atomic_with_gate(target_path, content, || true).map(|_| ())
 }

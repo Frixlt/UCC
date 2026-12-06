@@ -538,7 +538,14 @@ impl ProfileTxEngine {
             }
             pending = st.applied.mode_reapply_pending;
             dur_unknown = st.applied.durability_unknown;
-            if !pending
+            if dur_unknown {
+                if matches!(
+                    *st.transition_status,
+                    TransitionStatus::Converged | TransitionStatus::InProgress
+                ) {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
+            } else if !pending
                 && (any_hw_applied
                     || matches!(
                         *st.transition_status,

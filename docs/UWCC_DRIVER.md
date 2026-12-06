@@ -170,8 +170,8 @@ sensors | grep -A 8 uwcc
 - `kernel/uwcc-rs/udev/99-uwcc.rules`:
   - `/dev/uwcc` (`ACTION=="add|change", KERNEL=="uwcc", SUBSYSTEM=="misc", OWNER="root", GROUP="root", MODE="0600", TAG+="systemd"`);
   - `hidraw`-устройства подсветки ITE (`ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", OWNER="root", GROUP="root", MODE="0600"`):
-    - `048d:600b` — per-key RGB-клавиатура ITE 8291r3 (`048D:600B`);
-    - `048d:ce00` — RGB-клавиатура ITE 8291r3 / 4-зонная (`048D:CE00`);
+    - `048d:600b` (`ATTRS{bInterfaceNumber}=="01"`, исключая boot-клавиатурный интерфейс `00`) — per-key RGB-клавиатура ITE 8291r3 (`048D:600B`);
+    - `048d:ce00` (`ATTRS{bInterfaceNumber}=="01"`, исключая boot-клавиатурный интерфейс `00`) — RGB-клавиатура ITE 8291r3 / 4-зонная (`048D:CE00`);
     - `048d:7001` — передняя полоса Lightbar 4-zone + Zone 3 логотип (`048D:7001`);
     - `048d:7000` — Lightbar + логотип крышки (`048D:7000`).
 - `kernel/uwcc-rs/modprobe/uwcc-blacklist-tuxedo.conf`: блокирует загрузку `tuxedo_io`, `uniwill_wmi`, `uniwill_interfaces`, `uniwill_laptop`, `tuxedo_keyboard`, `tuxedo_keyboard_ite`, `tuxedo_nb02_nvidia_power_ctrl`, `ite_8291` и `ite_8291_lb`.

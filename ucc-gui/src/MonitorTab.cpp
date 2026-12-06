@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "PreviewMode.hpp"
-#include "FluentTheme.hpp"
 /*
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,6 +15,8 @@
  */
 
 #include "MonitorTab.hpp"
+#include "PreviewMode.hpp"
+#include "FluentTheme.hpp"
 #include "AsyncRead.hpp"
 #include "../libucc-dbus/UccdClient.hpp"
 #include <QDateTime>
@@ -798,6 +798,7 @@ void MonitorTab::setupUnifiedChart()
   // Add an invisible anchor series so that the axes render their labels
   // even before the real (lazy) shadow series are created.
   auto *anchor = new QLineSeries();
+  anchor->setProperty( "_isAnchor", true );
   anchor->setVisible( false );
   anchor->setPen( QPen( Qt::transparent ) );
   m_unifiedChart->addSeries( anchor );
@@ -966,7 +967,7 @@ void MonitorTab::installHoverCallout( QChart *chart )
   for ( auto *abstractSeries : chart->series() )
   {
     auto *ls = qobject_cast< QLineSeries * >( abstractSeries );
-    if ( !ls )
+    if ( !ls || ls->property( "_isAnchor" ).toBool() )
       continue;
 
     connect( ls, &QLineSeries::hovered,

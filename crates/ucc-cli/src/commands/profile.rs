@@ -510,14 +510,24 @@ pub fn print_profile_summary(obj: &Value, show_header: bool) -> Result<(), i32> 
                 }
                 let _ = write!(vals, "{n}W");
             }
-            outln!("  {:<24} {}", "Power limits (PL1/2/4):", vals)?;
+            if !vals.is_empty() {
+                outln!("  {:<24} {}", "Power limits (PL1/2/4):", vals)?;
+            }
         }
     }
 
-    if let Some(kp) = obj.get("selectedKeyboardProfile").and_then(Value::as_str) {
-        if !kp.is_empty() {
-            outln!("  {:<24} {}", "Keyboard profile:", kp)?;
-        }
+    if let Some(kp) = obj
+        .get("selectedKeyboardProfile")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("keyboard")
+                .and_then(|k| k.get("keyboardProfileId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+    {
+        outln!("  {:<24} {}", "Keyboard profile:", kp)?;
     }
 
     Ok(())

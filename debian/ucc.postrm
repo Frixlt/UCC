@@ -3,7 +3,7 @@
 set -e
 
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
-    if [ -d /run/systemd/system ]; then
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl reload dbus.service >/dev/null 2>&1 || true
     fi
 fi
@@ -14,7 +14,7 @@ if [ "$1" = "purge" ]; then
         deb-systemd-helper unmask uccd-pre-sleep.service >/dev/null 2>&1 || true
     fi
     for _ucc_t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
-        rm -f "/etc/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service"               "/run/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service"
+        rm -f "/etc/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service" "/run/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service"
     done
 fi
 

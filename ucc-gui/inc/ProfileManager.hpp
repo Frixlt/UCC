@@ -35,7 +35,7 @@ namespace ucc
 {
 
 /**
- * @brief Profile management for QML interface
+ * @brief Profile management for Qt Widgets UI
  *
  * Provides profile operations with Qt signals/slots integration.
  * All profile references use IDs; names are used only for display.

@@ -30,7 +30,7 @@ namespace ucc
 {
 
 /**
- * @brief System monitoring for QML interface
+ * @brief System monitoring for Qt Widgets UI
  *
  * Provides real-time system metrics
  */

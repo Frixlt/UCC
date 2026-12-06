@@ -559,12 +559,13 @@ void ucc::KeyboardVisualizerWidget::updateKeyAppearance( QPushButton *button, co
 
 QColor ucc::KeyboardVisualizerWidget::applyBrightness( const QColor &color, int brightness ) const
 {
-  // Scale brightness relative to hardware max
-  double factor = ( m_maxBrightness > 0 ) ? static_cast< double >( brightness ) / m_maxBrightness : 1.0;
+  // Scale brightness relative to hardware max (clamped to [0, m_maxBrightness])
+  const int clampedBrightness = ( m_maxBrightness > 0 ) ? qBound( 0, brightness, m_maxBrightness ) : 0;
+  const double factor = ( m_maxBrightness > 0 ) ? static_cast< double >( clampedBrightness ) / m_maxBrightness : 1.0;
 
-  int r = qMin( 255, static_cast< int >( color.red() * factor ) );
-  int g = qMin( 255, static_cast< int >( color.green() * factor ) );
-  int b = qMin( 255, static_cast< int >( color.blue() * factor ) );
+  const int r = qBound( 0, static_cast< int >( color.red() * factor ), 255 );
+  const int g = qBound( 0, static_cast< int >( color.green() * factor ), 255 );
+  const int b = qBound( 0, static_cast< int >( color.blue() * factor ), 255 );
 
   return QColor( r, g, b );
 }
@@ -577,8 +578,12 @@ void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states, in
   for ( int i = 0; i < limit; ++i )
   {
     const QJsonObject state = states[i].toObject();
-    const QColor color( state["red"].toInt(), state["green"].toInt(), state["blue"].toInt() );
-    const int brightness = ( overrideBrightness >= 0 ) ? overrideBrightness : state["brightness"].toInt();
+    const QColor color(
+        qBound( 0, state["red"].toInt(), 255 ),
+        qBound( 0, state["green"].toInt(), 255 ),
+        qBound( 0, state["blue"].toInt(), 255 ) );
+    const int rawBrightness = ( overrideBrightness >= 0 ) ? overrideBrightness : state["brightness"].toInt();
+    const int brightness = ( m_maxBrightness > 0 ) ? qBound( 0, rawBrightness, m_maxBrightness ) : qMax( 0, rawBrightness );
     if ( m_keys[i].color != color || m_keys[i].brightness != brightness )
     {
       m_keys[i].color = color;

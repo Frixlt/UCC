@@ -1285,9 +1285,23 @@ std::optional< int > readFanDataValue( QDBusInterface *iface, const QString &met
     return std::nullopt;
 
   bool ok = false;
-  const int value = dataVal.toInt( &ok );
-  if ( !ok )
-    return std::nullopt;
+  int value = -1;
+  const int typeId = dataVal.metaType().id();
+  if ( typeId == QMetaType::Double || typeId == QMetaType::Float )
+  {
+    const double d = dataVal.toDouble( &ok );
+    if ( !ok || !std::isfinite( d ) || d < 0.0
+         || d > static_cast< double >( std::numeric_limits< int >::max() ) )
+      return std::nullopt;
+    value = static_cast< int >( std::lround( d ) );
+  }
+  else
+  {
+    const qint64 v64 = dataVal.toLongLong( &ok );
+    if ( !ok || v64 < 0 || v64 > static_cast< qint64 >( std::numeric_limits< int >::max() ) )
+      return std::nullopt;
+    value = static_cast< int >( v64 );
+  }
 
   // Treat entries with a zero or invalid timestamp as missing data
   if ( const auto tsIt = innerMap.constFind( QStringLiteral( "timestamp" ) ); tsIt != innerMap.constEnd() )
@@ -1326,7 +1340,8 @@ std::optional< QJsonObject > readJsonObject( QDBusInterface *iface, const QStrin
   return doc.object();
 }
 
-std::optional< int > readJsonInt( QDBusInterface *iface, const QString &method, const QString &key, bool allowNegative = false )
+std::optional< int > readJsonInt( QDBusInterface *iface, const QString &method, const QString &key,
+                                  bool allowNegative = false, bool roundFractional = false )
 {
   const auto obj = readJsonObject( iface, method );
   if ( !obj )
@@ -1337,12 +1352,15 @@ std::optional< int > readJsonInt( QDBusInterface *iface, const QString &method, 
     return std::nullopt;
 
   const double d = v.toDouble();
-  if ( !std::isfinite( d ) || std::trunc( d ) != d
-       || d < static_cast< double >( std::numeric_limits< int >::min() )
-       || d > static_cast< double >( std::numeric_limits< int >::max() ) )
+  if ( !std::isfinite( d ) || ( !roundFractional && std::trunc( d ) != d ) )
     return std::nullopt;
 
-  const int val = static_cast< int >( d );
+  const double rounded = roundFractional ? std::round( d ) : d;
+  if ( rounded < static_cast< double >( std::numeric_limits< int >::min() )
+       || rounded > static_cast< double >( std::numeric_limits< int >::max() ) )
+    return std::nullopt;
+
+  const int val = static_cast< int >( rounded );
   return ( allowNegative || val >= 0 ) ? std::optional< int >( val ) : std::nullopt;
 }
 
@@ -1370,10 +1388,10 @@ std::optional< int > UccdClient::getCpuTemperature()
 
 std::optional< int > UccdClient::getGpuTemperature()
 {
-  if ( auto temp = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "temp" ) )
+  if ( auto temp = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "temp", false, true ) )
     return temp;
 
-  return readJsonInt( m_interface.get(), "GetIGpuInfoValuesJSON", "temp" );
+  return readJsonInt( m_interface.get(), "GetIGpuInfoValuesJSON", "temp", false, true );
 }
 
 std::optional< int > UccdClient::getGpuFrequency()
@@ -1387,10 +1405,12 @@ std::optional< int > UccdClient::getGpuFrequency()
     if ( !v.isDouble() )
       return std::nullopt;
     const double d = v.toDouble();
-    if ( !std::isfinite( d ) || std::trunc( d ) != d
-         || d < 0.0 || d > static_cast< double >( std::numeric_limits< int >::max() ) )
+    if ( !std::isfinite( d ) )
       return std::nullopt;
-    return static_cast< int >( d );
+    const double rounded = std::round( d );
+    if ( rounded < 0.0 || rounded > static_cast< double >( std::numeric_limits< int >::max() ) )
+      return std::nullopt;
+    return static_cast< int >( rounded );
   };
 
   if ( auto freq = readNonNegative( QLatin1String( "coreFrequency" ) ) )

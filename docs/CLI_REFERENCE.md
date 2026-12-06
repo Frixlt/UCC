@@ -108,7 +108,7 @@ ucc-cli monitor -n 5 --json
 |---|---|---|---|---|
 | `list` | `ls` | — | `GetDefaultProfilesJSON`, `GetCustomProfilesJSON`, `GetProfilesJSON`, `GetActiveProfileJSON` | Список всех профилей с тегами привязок `[AC, BAT, ...]` и активным профилем. |
 | `get` | `show`, `active` | `[ID]` | `GetActiveProfileJSON` / списки профилей | Детали активного профиля (если `ID` опущен) или профиля с указанным `ID`. |
-| `set` | `activate` | `<ID> [--for <DURATION>]` | `SetActiveProfile` / `SetTempProfile` | Активация профиля по `ID`; с `--for` (например, `30s`, `15m`, `2h`) активирует временный профиль с автоматическим возвратом. |
+| `set` | `activate` | `<ID> [--for <DURATION>]` | `SetActiveProfile` (+ `GetActiveProfileJSON` для `--for`) | Активация профиля по `ID`; с `--for` (например, `30s`, `15m`, `2h`) удерживает профиль на клиенте и автоматически возвращает предыдущий профиль через `SetActiveProfile`. |
 | `defaults` | `default` | — | `GetDefaultProfilesJSON` | Список встроенных профилей. |
 | `customs` | `custom` | — | `GetCustomProfilesJSON` | Список пользовательских профилей. |
 | `apply` | — | `<JSON>` | `ApplyProfile` | Применение профиля напрямую из JSON-строки (JSON валидируется локально до обращения к D-Bus). |
@@ -384,7 +384,7 @@ ucc-cli hotkeys set fn_f4 emit_key_f13
 | `run` | `[-p/--profile <PROFILE_ID>] -- <COMMAND...>` | Запускает дочернюю команду (например, Steam `%command%`) с опциональным временным профилем на время её выполнения. |
 | `export` | `[-o/--output <PATH>] [--platform auto\|linux\|windows] [--config <PATH>] [--schema <1.2\|1.0>]` | Экспортирует конфигурацию UCC в переносимый JSON-пакет Linux/Windows 11 (в `stdout`, если `--output` не задан). |
 | `import` | `<INPUT> [--config <PATH>] [--downgrade-to-v1-0] [--dry-run]` | Импортирует переносимый пакет конфигурации или `settings.json` с валидацией (поддерживает `--dry-run` и явный даунгрейд до `v1.0`). |
-| `reset` | `[--safe]` | Сбрасывает ручные переопределения вентиляторов и переводит систему в безопасный сбалансированный профиль (`--safe` подтверждает действие). |
+| `reset` | `--safe` | Сбрасывает ручные переопределения вентиляторов и переводит систему в безопасный сбалансированный профиль (флаг `--safe` обязателен для подтверждения). |
 
 ### 2.20. `completions`, `man`, `version`
 

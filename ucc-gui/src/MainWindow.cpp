@@ -1663,11 +1663,11 @@ void MainWindow::connectSignals()
   connect( m_profileKeyboardProfileCombo, QOverload< int >::of( &QComboBox::currentIndexChanged ),
            this, [this](int index) {
              markChanged();
-             // Keep the keyboard tab combo in sync so it reflects the selection,
-             // but do NOT apply to hardware - that happens when the profile is saved/applied.
-             m_keyboardProfileCombo->blockSignals(true);
-             m_keyboardProfileCombo->setCurrentIndex(index);
-             m_keyboardProfileCombo->blockSignals(false);
+             // Keep the keyboard tab combo in sync by profile ID (not raw index),
+             // without applying to hardware until the profile is saved/applied.
+             const QString selectedId = m_profileKeyboardProfileCombo->itemData(index).toString();
+             if (!selectedId.isEmpty())
+               selectComboByData(m_keyboardProfileCombo, selectedId);
            } );
 
 
@@ -2613,6 +2613,34 @@ void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfile
     return;
   }
 
+  int effectiveBrightness = brightness;
+  if ( !statesArray.isEmpty() )
+  {
+    bool hasPerKeyBrightness = false;
+    int firstPerKeyBrightness = -1;
+    for ( int i = 0; i < statesArray.size(); ++i )
+    {
+      if ( statesArray[i].isObject() )
+      {
+        QJsonObject st = statesArray[i].toObject();
+        const int keyBr = st.contains( "brightness" ) ? st["brightness"].toInt( -1 ) : -1;
+        if ( keyBr >= 0 )
+        {
+          hasPerKeyBrightness = true;
+          if ( firstPerKeyBrightness < 0 )
+            firstPerKeyBrightness = keyBr;
+        }
+        else if ( brightness >= 0 )
+        {
+          st["brightness"] = brightness;
+          statesArray[i] = st;
+        }
+      }
+    }
+    if ( hasPerKeyBrightness && firstPerKeyBrightness >= 0 )
+      effectiveBrightness = firstPerKeyBrightness;
+  }
+
   ++m_keyboardLightingGen;
 
   if ( !statesArray.isEmpty() && m_keyboardVisualizer )
@@ -2622,10 +2650,10 @@ void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfile
     m_keyboardVisualizer->blockSignals( false );
   }
 
-  if ( brightness >= 0 && m_keyboardBrightnessSlider && !m_keyboardBrightnessSlider->isSliderDown() )
+  if ( effectiveBrightness >= 0 && m_keyboardBrightnessSlider && !m_keyboardBrightnessSlider->isSliderDown() )
   {
     m_keyboardBrightnessSlider->blockSignals( true );
-    m_keyboardBrightnessSlider->setValue( brightness );
+    m_keyboardBrightnessSlider->setValue( effectiveBrightness );
     m_keyboardBrightnessSlider->blockSignals( false );
   }
 
@@ -3964,7 +3992,7 @@ void MainWindow::onApplyClicked()
 
 void MainWindow::onSaveClicked()
 {
-  if ( m_saveInProgress || !m_profileManager || !m_profileCombo )
+  if ( readOnlyPreview || m_saveInProgress || !m_profileManager || !m_profileCombo )
     return;
 
   const QString profileId = m_profileCombo->currentData().toString();
@@ -4046,6 +4074,8 @@ void MainWindow::onSaveFanProfilesClicked()
 
 void MainWindow::onCopyProfileClicked()
 {
+  if ( readOnlyPreview )
+    return;
   QString current = m_profileCombo->currentText();
 
   // Strip " [Built-in]" suffix if present (built-in profiles shouldn't keep this marker when copied)
@@ -4096,6 +4126,8 @@ void MainWindow::onCopyProfileClicked()
 
 void MainWindow::onRemoveProfileClicked()
 {
+  if ( readOnlyPreview )
+    return;
   QString currentProfile = m_profileCombo->currentText();
   QString currentProfileId = m_profileCombo->currentData().toString();
 
@@ -4231,6 +4263,8 @@ void MainWindow::onKeyboardProfileComboRenamed()
 
 void MainWindow::onRemoveFanProfileClicked()
 {
+  if ( readOnlyPreview )
+    return;
   QString currentProfile = m_fanControlTab->fanProfileCombo()->currentText();
   QString fanProfileId = m_fanControlTab->fanProfileCombo()->currentData().toString();
 
@@ -4582,6 +4616,8 @@ void MainWindow::onPumpPointsChanged(const QVector<PumpCurveEditorWidget::Point>
 
 void MainWindow::onCopyFanProfileClicked()
 {
+  if ( readOnlyPreview )
+    return;
   QString currentProfileId = m_fanControlTab->fanProfileCombo()->currentData().toString();
 
   if ( currentProfileId.isEmpty() )
@@ -4645,6 +4681,8 @@ void MainWindow::onCopyFanProfileClicked()
 
 void MainWindow::onApplyFanProfilesClicked()
 {
+  if ( readOnlyPreview )
+    return;
   if ( !m_fanControlTab || ( !m_fanControlTab->cpuEditor() && !m_fanControlTab->gpuEditor() ) )
   {
     QMessageBox::warning( this, "No Editors", "No fan curve editors available to apply fan profiles." );
@@ -4698,6 +4736,8 @@ void MainWindow::onApplyFanProfilesClicked()
 
 void MainWindow::saveFanPoints()
 {
+  if ( readOnlyPreview )
+    return;
   QJsonObject obj;
   obj["tableCPU"] = serializeFanCurvePoints( m_fanControlTab->cpuEditor(), false );
   obj["tableGPU"] = serializeFanCurvePoints( m_fanControlTab->gpuEditor(), false );

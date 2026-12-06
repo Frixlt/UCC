@@ -1,15 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(target_os = "linux")]
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 use ucc_hardware::SysfsRoot;
 
-struct ScopedEnv<'a>(&'a [&'static str]);
-impl Drop for ScopedEnv<'_> {
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct ScopedEnv {
+    _guard: MutexGuard<'static, ()>,
+    saved: Vec<(&'static str, Option<OsString>)>,
+}
+impl ScopedEnv {
+    fn new(keys: &[&'static str]) -> Self {
+        let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
+        Self {
+            _guard: guard,
+            saved,
+        }
+    }
+}
+impl Drop for ScopedEnv {
     fn drop(&mut self) {
-        for key in self.0 {
-            std::env::remove_var(key);
+        for (key, prev) in &self.saved {
+            match prev {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
         }
     }
 }
@@ -28,7 +48,7 @@ fn contained_write_survives_symlink_swap_after_validation() {
     let shim_active = {
         let probe = dir.path().join("shim_probe");
         fs::write(&probe, "probe").unwrap();
-        let _env = ScopedEnv(&["UCC_AUDIT_SWAP_TARGET", "UCC_AUDIT_SWAP_DESTINATION"]);
+        let _env = ScopedEnv::new(&["UCC_AUDIT_SWAP_TARGET", "UCC_AUDIT_SWAP_DESTINATION"]);
         std::env::set_var("UCC_AUDIT_SWAP_TARGET", &probe);
         std::env::set_var("UCC_AUDIT_SWAP_DESTINATION", &outside);
         let _ = std::fs::OpenOptions::new().write(true).open(&probe);
@@ -81,7 +101,7 @@ fn contained_write_survives_symlink_swap_after_validation() {
         return;
     }
 
-    let _env = ScopedEnv(&["UCC_AUDIT_SWAP_TARGET", "UCC_AUDIT_SWAP_DESTINATION"]);
+    let _env = ScopedEnv::new(&["UCC_AUDIT_SWAP_TARGET", "UCC_AUDIT_SWAP_DESTINATION"]);
     std::env::set_var("UCC_AUDIT_SWAP_TARGET", &target);
     std::env::set_var("UCC_AUDIT_SWAP_DESTINATION", &outside);
     let result = SysfsRoot::custom(root).write_string("/node", "changed");

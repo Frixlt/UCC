@@ -2758,7 +2758,7 @@ pub fn encode_hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(unix)]
-const fn unix_nofollow_nonblock_flags() -> i32 {
+pub const fn unix_nofollow_nonblock_flags() -> i32 {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+//! Reconciliation of transactions superseded by a newer profile generation.
 
 use super::*;
 

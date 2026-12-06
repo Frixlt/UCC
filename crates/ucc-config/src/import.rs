@@ -852,20 +852,61 @@ pub fn merge_tcc(
     }
 
     // Explicit exported UCC profiles and their cooler settings take precedence.
-    if let Some(Value::Object(explicit_profiles)) = settings_obj.get("profiles") {
-        for (k, v) in explicit_profiles {
-            let prof_obj = require_object(v, "Invalid explicit profile")?;
-            if let Some(fan_val) = prof_obj.get("fan").filter(|fv| !fv.is_null()) {
-                let fan_obj = require_object(fan_val, "Invalid explicit profile fan settings")?;
-                validate_merge_tcc_pump_safety(fan_obj)?;
+    match settings_obj.get("profiles") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(explicit_profiles)) => {
+            for (k, v) in explicit_profiles {
+                let mut prof_obj = require_object(v, "Invalid explicit profile")?.clone();
+                if let Some(fan_val) = prof_obj.get("fan").filter(|fv| !fv.is_null()) {
+                    let fan_obj = require_object(fan_val, "Invalid explicit profile fan settings")?;
+                    validate_merge_tcc_pump_safety(fan_obj)?;
+                }
+                if let Some(display_val) = prof_obj.get_mut("display").filter(|dv| !dv.is_null()) {
+                    let display_obj = display_val.as_object_mut().ok_or_else(|| {
+                        ConfigError::Validation(
+                            "Invalid explicit profile display settings".to_string(),
+                        )
+                    })?;
+                    validate_and_normalize_display_refresh_rate(display_obj)?;
+                }
+                merged_profiles.insert(k.clone(), Value::Object(prof_obj));
             }
-            merged_profiles.insert(k.clone(), v.clone());
+        }
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid settings.profiles: expected JSON object".to_string(),
+            ));
         }
     }
-    if let Some(Value::Object(explicit_fans)) = settings_obj.get("customFanProfiles") {
-        for (k, v) in explicit_fans {
-            validate_merge_tcc_custom_fan_entry(v)?;
-            custom_fans.insert(k.clone(), v.clone());
+    match settings_obj.get("customFanProfiles") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(explicit_fans)) => {
+            for (k, v) in explicit_fans {
+                validate_merge_tcc_custom_fan_entry(v)?;
+                custom_fans.insert(k.clone(), v.clone());
+            }
+        }
+        Some(Value::Array(explicit_fans)) => {
+            for v in explicit_fans {
+                let entry_obj = require_object(v, "Invalid customFanProfiles array entry")?;
+                let id = entry_obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::Validation(
+                            "Missing id in customFanProfiles array entry".to_string(),
+                        )
+                    })?;
+                validate_merge_tcc_custom_fan_entry(v)?;
+                custom_fans.insert(id.to_string(), v.clone());
+            }
+        }
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid settings.customFanProfiles: expected JSON object or array".to_string(),
+            ));
         }
     }
 
@@ -996,6 +1037,61 @@ fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), Config
             }
         }
     }
+    for key in [
+        "tableCPU",
+        "cpu",
+        "tableGPU",
+        "gpu",
+        "tableWaterCoolerFan",
+        "waterCoolerFan",
+    ] {
+        if let Some(v) = fan.get(key).filter(|v| !v.is_null()) {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| ConfigError::Validation(format!("Invalid {key}")))?;
+            let mut prev_temp: Option<i64> = None;
+            let mut prev_speed: Option<i64> = None;
+            for point in arr {
+                let obj = require_object(point, "Invalid fan curve point")?;
+                let temp = require_strict_int(
+                    obj.get("temp")
+                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} temp")))?,
+                    "Invalid fan curve temp",
+                )?;
+                if !(0..=120).contains(&temp) {
+                    return Err(ConfigError::Validation(format!(
+                        "{key} temp={temp} out of range 0..=120"
+                    )));
+                }
+                if let Some(pt) = prev_temp {
+                    if temp <= pt {
+                        return Err(ConfigError::Validation(format!(
+                            "{key} temperatures must be strictly increasing"
+                        )));
+                    }
+                }
+                prev_temp = Some(temp);
+                let speed = require_strict_int(
+                    obj.get("speed")
+                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} speed")))?,
+                    "Invalid fan curve speed",
+                )?;
+                if !(0..=100).contains(&speed) {
+                    return Err(ConfigError::Validation(format!(
+                        "{key} speed={speed} out of range 0..=100"
+                    )));
+                }
+                if let Some(ps) = prev_speed {
+                    if speed < ps {
+                        return Err(ConfigError::Validation(format!(
+                            "{key} speeds must be non-decreasing"
+                        )));
+                    }
+                }
+                prev_speed = Some(speed);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1062,11 +1158,15 @@ pub fn convert_offline_import(
         ));
     }
 
-    let old_states = settings_obj
-        .get("keyboardBacklightStates")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let old_states = match settings_obj.get("keyboardBacklightStates") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid keyboardBacklightStates: expected array".to_string(),
+            ));
+        }
+    };
 
     let effective_brightness = match brightness {
         Some(b) => b,
@@ -1217,10 +1317,15 @@ pub fn convert_offline_import(
     );
     result_map.insert("keyboardBacklightStates".to_string(), states_value.clone());
 
-    let mut custom_kbd = result_map
-        .remove("customKeyboardProfiles")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut custom_kbd = match result_map.remove("customKeyboardProfiles") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid customKeyboardProfiles: expected JSON object".to_string(),
+            ));
+        }
+    };
     custom_kbd.insert(
         keyboard_id.to_string(),
         json!({
@@ -1237,14 +1342,24 @@ pub fn convert_offline_import(
         Value::Object(custom_kbd),
     );
 
-    let mut profiles = result_map
-        .remove("profiles")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    let mut mappings = result_map
-        .remove("stateMap")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut profiles = match result_map.remove("profiles") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid profiles: expected JSON object".to_string(),
+            ));
+        }
+    };
+    let mut mappings = match result_map.remove("stateMap") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            return Err(ConfigError::Validation(
+                "Invalid stateMap: expected JSON object".to_string(),
+            ));
+        }
+    };
 
     let config_obj = require_object(&data.config, "Missing config in Data/")?;
     let config_settings = require_object(

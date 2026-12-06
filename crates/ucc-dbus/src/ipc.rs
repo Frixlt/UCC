@@ -512,7 +512,7 @@ pub fn validate_fan_profile_pump_table(fan_json: &str) -> Result<(), String> {
         return Err("fan profile payload exceeds maximum size".to_string());
     }
     let Ok(val) = serde_json::from_str::<Value>(fan_json) else {
-        return Ok(());
+        return Err("invalid fan profile JSON".to_string());
     };
     validate_fan_profile_pump_value(&val)
 }
@@ -530,7 +530,7 @@ pub fn fan_profile_requires_manage_hardware(fan_json: &str) -> bool {
 }
 
 /// Single-pass parse returning `(pump_validation_result, requires_manage_hardware)`.
-/// Malformed JSON passes pump validation (`Ok(())`) and fails closed to `requires_manage_hardware = true`.
+/// Malformed JSON fails closed on both validation and privilege classification.
 pub fn validate_and_classify_fan_profile_json(fan_json: &str) -> (Result<(), String>, bool) {
     if fan_json.len() > MAX_IPC_FRAME_BYTES {
         return (
@@ -539,7 +539,7 @@ pub fn validate_and_classify_fan_profile_json(fan_json: &str) -> (Result<(), Str
         );
     }
     let Ok(val) = serde_json::from_str::<Value>(fan_json) else {
-        return (Ok(()), true);
+        return (Err("invalid fan profile JSON".to_string()), true);
     };
     (
         validate_fan_profile_pump_value(&val),

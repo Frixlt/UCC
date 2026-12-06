@@ -409,13 +409,27 @@ impl KeyboardBacklightController {
     }
 
     fn apply_raw_states(&mut self, raw: Vec<KeyboardStateDto>) -> Result<(), LightingError> {
-        let max_b = self
+        let caps = self
             .capabilities
             .as_ref()
             .filter(|c| c.zones > 0)
-            .ok_or(LightingError::Unavailable)?
-            .max_brightness
-            .min(u8::MAX as u32) as i64;
+            .ok_or(LightingError::Unavailable)?;
+        let max_b = caps.max_brightness.min(u8::MAX as u32) as i64;
+        let max_r = if caps.max_red > 0 {
+            i64::from(caps.max_red)
+        } else {
+            255
+        };
+        let max_g = if caps.max_green > 0 {
+            i64::from(caps.max_green)
+        } else {
+            255
+        };
+        let max_bl = if caps.max_blue > 0 {
+            i64::from(caps.max_blue)
+        } else {
+            255
+        };
         if raw.is_empty() {
             return Err(LightingError::InvalidConfig(
                 "Keyboard states JSON cannot be empty".into(),
@@ -426,9 +440,9 @@ impl KeyboardBacklightController {
             .into_iter()
             .map(|entry| KeyboardBacklightState {
                 brightness: entry.brightness.clamp(0, max_b) as u8,
-                red: entry.red.clamp(0, 255) as u8,
-                green: entry.green.clamp(0, 255) as u8,
-                blue: entry.blue.clamp(0, 255) as u8,
+                red: entry.red.clamp(0, max_r) as u8,
+                green: entry.green.clamp(0, max_g) as u8,
+                blue: entry.blue.clamp(0, max_bl) as u8,
             })
             .collect();
 

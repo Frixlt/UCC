@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "PreviewMode.hpp"
-#include "FluentToggle.hpp"
-#include "FluentTheme.hpp"
 /*
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,6 +15,9 @@
  */
 
 #include "FanControlTab.hpp"
+#include "PreviewMode.hpp"
+#include "FluentToggle.hpp"
+#include "FluentTheme.hpp"
 
 #include <QTabBar>
 #include <QHBoxLayout>

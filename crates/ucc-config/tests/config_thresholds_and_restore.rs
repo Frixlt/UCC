@@ -2,7 +2,7 @@
 
 //! Regression tests for V2-P2 config fixes:
 //! - V2-P2-11 (N18): Top-level `UccSettings` deserializes `-1` charge thresholds as `None`.
-//! - V2-P2-12: `ConfigManager::restore_from_backup` rejects symlink targets, uses `libc::O_NOFOLLOW`,
+//! - V2-P2-12: `ConfigManager::restore_from_backup` rejects symlink targets, uses `nix::fcntl::OFlag::O_NOFOLLOW`,
 //!   and sets permissions via the opened `File` descriptor.
 
 use std::fs;
