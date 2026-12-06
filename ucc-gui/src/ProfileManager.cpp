@@ -190,6 +190,24 @@ void ProfileManager::refreshAsync( bool reloadSettings )
     [this, self, gen, reloadSettings, customProfilesGen, customFanGen, customKbGen, mutationSeq, stateSeq, activeSeq]( const QVariantMap &data ) {
       if ( !self )
         return;
+      auto drainPendingUnknownProfile = [this, self]() {
+        if ( !self || !m_connected || !m_client || !m_client->isConnected() )
+          return;
+        if ( m_inFlightFullRefreshes == 0 && !m_pendingUnknownProfileId.isEmpty() )
+        {
+          const QString pendingId = std::exchange( m_pendingUnknownProfileId, QString() );
+          if ( pendingId == m_activeProfileId && !profileObjectById( pendingId ).has_value() )
+          {
+            reloadCustomProfilesAsync( [this, self, pendingId]() {
+              if ( !self || m_activeProfileId != pendingId )
+                return;
+              updateActiveProfileIndex();
+              emit activeProfileChanged();
+            } );
+          }
+        }
+      };
+
       if ( reloadSettings )
       {
         if ( m_inFlightCustomProfilesReloads > 0 )
@@ -198,7 +216,11 @@ void ProfileManager::refreshAsync( bool reloadSettings )
           --m_inFlightFullRefreshes;
       }
       if ( gen != m_refreshGen || !m_connected || !m_client || !m_client->isConnected() )
+      {
+        if ( reloadSettings )
+          drainPendingUnknownProfile();
         return;
+      }
 
       if ( reloadSettings )
       {
@@ -284,6 +306,9 @@ void ProfileManager::refreshAsync( bool reloadSettings )
 
       if ( activeSeq == m_activeProfileRequestSeq )
       {
+        const QString prevKbId = m_activeKeyboardProfileId;
+        const QString prevFpId = m_activeFanProfileId;
+
         if ( data.contains( QStringLiteral( "GetPowerState" ) ) )
         {
           const QString newState = data.value( QStringLiteral( "GetPowerState" ) ).toString();
@@ -330,13 +355,7 @@ void ProfileManager::refreshAsync( bool reloadSettings )
             m_activeProfileSnapshot = obj;
             m_activeProfileSnapshotId = !id.isEmpty() ? id : m_activeProfileId;
 
-            const QString kbId = obj[QStringLiteral( "selectedKeyboardProfile" )].toString();
-            if ( kbId != m_activeKeyboardProfileId )
-            {
-              m_activeKeyboardProfileId = kbId;
-              kbIdToEmit = kbId;
-              emitKbChanged = true;
-            }
+            m_activeKeyboardProfileId = obj[QStringLiteral( "selectedKeyboardProfile" )].toString();
 
             const auto fanObj = obj[QStringLiteral( "fan" )].toObject();
             if ( fanObj.contains( QStringLiteral( "autoControlWC" ) ) )
@@ -344,18 +363,23 @@ void ProfileManager::refreshAsync( bool reloadSettings )
             else
               m_activeAutoControlWC.reset();
 
-            const QString fpId = fanObj[QStringLiteral( "fanProfile" )].toString();
-            if ( fpId != m_activeFanProfileId )
-            {
-              m_activeFanProfileId = fpId;
-              fpIdToEmit = fpId;
-              emitFpChanged = true;
-            }
+            m_activeFanProfileId = fanObj[QStringLiteral( "fanProfile" )].toString();
           }
+        }
+
+        if ( m_activeKeyboardProfileId != prevKbId )
+        {
+          kbIdToEmit = m_activeKeyboardProfileId;
+          emitKbChanged = true;
+        }
+        if ( m_activeFanProfileId != prevFpId )
+        {
+          fpIdToEmit = m_activeFanProfileId;
+          emitFpChanged = true;
         }
       }
 
-      auto finishRefresh = [this, self, gen, reloadSettings, activeSeq, emitActiveChanged, emitKbChanged, kbIdToEmit, emitFpChanged, fpIdToEmit]() {
+      auto finishRefresh = [this, self, gen, activeSeq, emitActiveChanged, emitKbChanged, kbIdToEmit, emitFpChanged, fpIdToEmit, drainPendingUnknownProfile]() {
         if ( !self || gen != m_refreshGen || !m_connected || !m_client || !m_client->isConnected() )
           return;
         updateAllProfiles();
@@ -370,19 +394,7 @@ void ProfileManager::refreshAsync( bool reloadSettings )
         }
         updateActiveProfileIndex();
         emit refreshCompleted();
-        if ( reloadSettings && m_inFlightFullRefreshes == 0 && !m_pendingUnknownProfileId.isEmpty() )
-        {
-          const QString pendingId = std::exchange( m_pendingUnknownProfileId, QString() );
-          if ( pendingId == m_activeProfileId && !profileObjectById( pendingId ).has_value() )
-          {
-            reloadCustomProfilesAsync( [this, self, pendingId]() {
-              if ( !self || m_activeProfileId != pendingId )
-                return;
-              updateActiveProfileIndex();
-              emit activeProfileChanged();
-            } );
-          }
-        }
+        drainPendingUnknownProfile();
       };
 
       if ( reloadSettings )
@@ -433,6 +445,8 @@ void ProfileManager::updateProfiles( bool forceRefresh )
   // This is the authoritative source: if the user set a built-in profile via
   // SetStateMap, the stateMap reflects that - whereas the daemon's
   // GetActiveProfileJSON only reports the *running* profile which may differ.
+  const QString prevKbId = m_activeKeyboardProfileId;
+  const QString prevFpId = m_activeFanProfileId;
   bool activeProfileResolved = !forceRefresh && !m_activeProfileId.isEmpty();
   bool emitActiveChanged = false;
   if ( !activeProfileResolved && !m_powerState.isEmpty() )
@@ -484,13 +498,7 @@ void ProfileManager::updateProfiles( bool forceRefresh )
         m_activeProfileSnapshotId = !id.isEmpty() ? id : m_activeProfileId;
 
         // Keyboard profile ID (update even when cleared to "")
-        const QString kbId = obj[ "selectedKeyboardProfile" ].toString();
-        if ( kbId != m_activeKeyboardProfileId )
-        {
-          m_activeKeyboardProfileId = kbId;
-          kbIdToEmit = kbId;
-          emitKbChanged = true;
-        }
+        m_activeKeyboardProfileId = obj[ "selectedKeyboardProfile" ].toString();
 
         // Fan profile ID (update even when cleared to "")
         const auto fanObj = obj[ "fan" ].toObject();
@@ -498,13 +506,7 @@ void ProfileManager::updateProfiles( bool forceRefresh )
           m_activeAutoControlWC = fanObj[ QStringLiteral( "autoControlWC" ) ].toBool( true );
         else
           m_activeAutoControlWC.reset();
-        const QString fpId = fanObj[ "fanProfile" ].toString();
-        if ( fpId != m_activeFanProfileId )
-        {
-          m_activeFanProfileId = fpId;
-          fpIdToEmit = fpId;
-          emitFpChanged = true;
-        }
+        m_activeFanProfileId = fanObj[ "fanProfile" ].toString();
       }
     }
   }
@@ -513,6 +515,17 @@ void ProfileManager::updateProfiles( bool forceRefresh )
     qWarning() << "Failed to get active profile:" << e.what();
   }
   catch ( ... ) {}
+
+  if ( m_activeKeyboardProfileId != prevKbId )
+  {
+    kbIdToEmit = m_activeKeyboardProfileId;
+    emitKbChanged = true;
+  }
+  if ( m_activeFanProfileId != prevFpId )
+  {
+    fpIdToEmit = m_activeFanProfileId;
+    emitFpChanged = true;
+  }
 
   if ( emitActiveChanged )
     emit activeProfileChanged();
@@ -826,19 +839,6 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
   }
   else
     updateActiveProfileIndex();
-
-  // Update cached keyboard / fan sub-profile IDs BEFORE emitting activeProfileChanged()
-  // so synchronous slots that read activeKeyboardProfileId() / activeFanProfileId()
-  // observe the new profile's sub-profile IDs rather than stale ones from the old profile.
-  const QString kbId = QString::fromStdString( keyboardProfileId );
-  const bool kbChanged = ( kbId != m_activeKeyboardProfileId );
-  if ( kbChanged )
-    m_activeKeyboardProfileId = kbId;
-
-  const QString fpId = QString::fromStdString( fanProfileId );
-  const bool fpChanged = ( fpId != m_activeFanProfileId );
-  if ( fpChanged )
-    m_activeFanProfileId = fpId;
 
   if ( activeIdChanged )
     emit activeProfileChanged();

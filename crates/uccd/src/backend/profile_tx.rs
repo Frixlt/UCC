@@ -495,7 +495,10 @@ impl LiveUccdBackend {
                             {
                                 return None;
                             }
-                            s.profiles.remove(del_id)?;
+                            let removed = s.profiles.remove(del_id)?;
+                            if let Some(slot) = deleted_profile_name_out.as_deref_mut() {
+                                *slot = Some(removed.name);
+                            }
                             let fallback_id = default_office_profile().id;
                             for target in s.state_map.values_mut() {
                                 if target == del_id {
