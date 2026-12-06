@@ -398,7 +398,7 @@ fn windows_hid_unframe_edge_cases_empty_single_and_nonzero_id() {
     assert!(unframe_windows_feature_report(&[], 0).is_empty());
     assert_eq!(unframe_windows_feature_report(&[], 4), vec![0, 0, 0, 0]);
 
-    // Single-byte buffers are not stripped even when byte 0 is 0x00.
+    // Leading 0x00 Report ID is stripped and zero-padded to requested_len; non-zero leading byte is preserved.
     assert_eq!(unframe_windows_feature_report(&[0x00], 1), vec![0x00]);
     assert_eq!(
         unframe_windows_feature_report(&[0x00], 3),

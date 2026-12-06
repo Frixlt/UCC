@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::fs;
 use ucc_core::UccProfile;
-use ucc_hardware::{
-    requests, set_uniwill_tdp, CpuWorker, HardwareIo, IoctlError, MockHardwareIo, TuxedoIoDevice,
-};
+use ucc_hardware::{requests, set_uniwill_tdp, CpuWorker, MockHardwareIo};
+#[cfg(unix)]
+use ucc_hardware::{HardwareIo, IoctlError, TuxedoIoDevice};
 
+#[cfg(unix)]
 #[test]
 fn unknown_integer_read_cannot_reach_ioctl() {
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -18,6 +19,7 @@ fn unknown_integer_read_cannot_reach_ioctl() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn string_ioctl_with_high_bits_cannot_bypass_prevalidation() {
     let file = tempfile::NamedTempFile::new().unwrap();

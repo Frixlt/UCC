@@ -386,6 +386,17 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
     assert!(r_dur.durability_unknown);
     assert_eq!(store.snapshot().desired.revisions.profile_gen, 100);
     assert!(store.snapshot().applied.durability_unknown);
+    // AppliedButDurabilityUnknown must remain unresolved in the durable journal across restart.
+    let rec_after_dur = journal.replay_and_recover().expect("replay after dur");
+    assert!(
+        rec_after_dur.unresolved_tx_ids.contains(&r_dur.tx_id),
+        "AppliedButDurabilityUnknown tx {} must stay unresolved in journal",
+        r_dur.tx_id
+    );
+
+    // Reset durability_unknown before RecoveryRequired so the assertion below is non-vacuous.
+    store.commit_transition(|st| st.applied.durability_unknown = false);
+    assert!(!store.snapshot().applied.durability_unknown);
 
     let r_rec = engine.execute(
         TxRequest {
@@ -402,6 +413,7 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
         },
     );
     assert_eq!(r_rec.outcome, TxOutcome::Unknown);
+    assert!(r_rec.durability_unknown);
     assert!(store.snapshot().applied.durability_unknown);
 
     let _ = std::fs::remove_file(&journal_path);

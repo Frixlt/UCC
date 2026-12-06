@@ -221,7 +221,7 @@ fn issue_52_diagnostics_separates_worker_readiness_from_hardware_ownership_and_a
     );
 
     // 3. Verified live EC lease publishes Claimed + Healthy.
-    let _ = arbiter.claim_ownership();
+    arbiter.claim_ownership().expect("claim ownership");
     exec.set_read_only_preview(false);
     exec.set_hardware_diagnostics(
         OwnershipState::Claimed(1),
@@ -365,7 +365,7 @@ fn issue_55_temp_profile_restores_base_or_next_lease_on_all_end_conditions() {
 
     // Case 4: Session disconnect revokes SessionBound TempProfile and restores base.
     let sess = SessionIdentity::new(":1.77", 1, "uid:1000");
-    let _ = exec.execute(env_for(
+    let resp = exec.execute(env_for(
         ActionPayload::Core(CoreCommand::SetTempProfile {
             profile_id: "session_boost".to_string(),
         }),
@@ -377,6 +377,10 @@ fn issue_55_temp_profile_restores_base_or_next_lease_on_all_end_conditions() {
         Some(sess.clone()),
         TrustZone::Zone3UserSession,
     ));
+    assert!(
+        matches!(resp.outcome, ActionOutcome::Applied { .. }),
+        "session_boost must apply"
+    );
     assert_eq!(store.load().desired.active_profile_id, "session_boost");
     let revoked_cnt = exec
         .on_session_disconnected(&sess)
@@ -385,7 +389,7 @@ fn issue_55_temp_profile_restores_base_or_next_lease_on_all_end_conditions() {
     assert_eq!(store.load().desired.active_profile_id, "balanced");
 
     // Case 5: Power-state change (suspend/resume / AC<->BAT) revokes power-bound TempProfile.
-    let _ = exec.execute(env_for(
+    let resp = exec.execute(env_for(
         ActionPayload::Core(CoreCommand::SetTempProfile {
             profile_id: "ac_boost".to_string(),
         }),
@@ -397,6 +401,10 @@ fn issue_55_temp_profile_restores_base_or_next_lease_on_all_end_conditions() {
         None,
         TrustZone::Zone3UserSession,
     ));
+    assert!(
+        matches!(resp.outcome, ActionOutcome::Applied { .. }),
+        "ac_boost must apply"
+    );
     assert_eq!(store.load().desired.active_profile_id, "ac_boost");
     let power_revoked = exec
         .on_power_state_changed()
@@ -405,7 +413,7 @@ fn issue_55_temp_profile_restores_base_or_next_lease_on_all_end_conditions() {
     assert_eq!(store.load().desired.active_profile_id, "balanced");
 
     // Case 6: Rollback failure marks TransitionStatus::PartialDegraded and returns error.
-    let _ = exec.execute(env_for(
+    let resp = exec.execute(env_for(
         ActionPayload::Core(CoreCommand::SetTempProfile {
             profile_id: "temp_fail_rollback".to_string(),
         }),
@@ -417,6 +425,10 @@ fn issue_55_temp_profile_restores_base_or_next_lease_on_all_end_conditions() {
         None,
         TrustZone::Zone3UserSession,
     ));
+    assert!(
+        matches!(resp.outcome, ActionOutcome::Applied { .. }),
+        "temp_fail_rollback must apply"
+    );
     port.fail_clear.store(true, Ordering::SeqCst);
     clock.advance_awake(Duration::from_nanos(2_000_000_000));
     let err = exec
@@ -577,7 +589,7 @@ fn round1_p0_action_hardware_port_backed_by_display_controller_does_not_deadlock
         st.observed.lifecycle = LifecycleState::Running;
     });
     let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
-    let _ = arbiter.claim_ownership();
+    arbiter.claim_ownership().expect("claim ownership");
     let clock = Arc::new(MockDeterministicClock::new(
         [1u8; 16], 1_000_000, 1_000_000, 0,
     ));
@@ -668,7 +680,7 @@ fn round2_p1_temp_profile_rollback_multi_scope_and_acquire_lease_upsert() {
     });
     let leases = Arc::new(LeaseManager::new(LeaseQuotas::default()));
     let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
-    let _ = arbiter.claim_ownership();
+    arbiter.claim_ownership().expect("claim ownership");
     let caps = Arc::new(CapabilityRegistry::new(Default::default()));
     let bus = Arc::new(EventBus::new());
     let exec = ActionExecutor::with_hardware_port(
@@ -766,7 +778,7 @@ fn round2_p1_arbiter_p2_queue_timeout_does_not_poison_state_store() {
 
     let store = Arc::new(StateStore::new(StateSnapshot::default()));
     let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
-    let _ = arbiter.claim_ownership();
+    arbiter.claim_ownership().expect("claim ownership");
 
     let entered = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
@@ -873,7 +885,7 @@ fn round3_idempotency_in_flight_deadline_exceeded_under_mock_clock() {
         st.observed.lifecycle = LifecycleState::Running;
     });
     let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
-    let _ = arbiter.claim_ownership();
+    arbiter.claim_ownership().expect("claim ownership");
     let exec = Arc::new(ActionExecutor::with_hardware_port(
         store,
         Arc::new(LeaseManager::new(LeaseQuotas::default())),
@@ -933,7 +945,7 @@ fn round3_arbiter_eviction_and_shutdown_drop_outside_lock_survives_panicking_dro
     }
 
     let arbiter = Arc::new(HardwareArbiter::new(Default::default()));
-    let _ = arbiter.claim_ownership();
+    arbiter.claim_ownership().expect("claim ownership");
 
     let entered = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));

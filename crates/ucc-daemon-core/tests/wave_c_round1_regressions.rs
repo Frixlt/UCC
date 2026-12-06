@@ -255,14 +255,11 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
 fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
     let arb = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arb.claim_ownership().expect("claim");
-    let entered = Arc::new(Barrier::new(4));
-    let release = Arc::new(Barrier::new(4));
+    let count = HardwareDomain::ALL.len();
+    let entered = Arc::new(Barrier::new(count + 1));
+    let release = Arc::new(Barrier::new(count + 1));
     let mut handles = Vec::new();
-    for dom in [
-        HardwareDomain::SysfsCpu,
-        HardwareDomain::Nvml,
-        HardwareDomain::HidLighting,
-    ] {
+    for dom in HardwareDomain::ALL {
         let a = Arc::clone(&arb);
         let e = Arc::clone(&entered);
         let r = Arc::clone(&release);
@@ -283,8 +280,12 @@ fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
     let mut release_guard = BarrierGuard::new(Arc::clone(&release));
     let t0 = Instant::now();
     arb.shutdown_workers();
-    // Shared 200ms budget (not 3 * 200ms = 600ms), with generous CI slack.
-    assert!(t0.elapsed() < Duration::from_secs(2));
+    // Shared 200ms budget across all 6 domains (sequential would be 6 * 200ms = 1200ms).
+    assert!(
+        t0.elapsed() < Duration::from_millis(900),
+        "shutdown took {:?}, expected shared 200ms budget (< 900ms)",
+        t0.elapsed()
+    );
     release_guard.release();
     for h in handles {
         h.join().expect("join wedged caller");
@@ -495,7 +496,7 @@ fn telemetry_arm_watchdog_after_resume_stale_p4_and_executor_redaction_and_gates
 
     let alice = CallerPrincipal::unix_uid(1000, Some(":1.1".to_string()));
     let bob = CallerPrincipal::unix_uid(1001, Some(":1.2".to_string()));
-    let _ = lm.acquire(
+    lm.acquire(
         LeaseRequest {
             resource: LeaseResource::TempProfile,
             scope: LeaseScope::ExplicitOrProfileBound,
@@ -508,7 +509,8 @@ fn telemetry_arm_watchdog_after_resume_stale_p4_and_executor_redaction_and_gates
             payload: json!({"secret": "alice_profile"}),
         },
         1_000,
-    );
+    )
+    .expect("acquire alice lease");
     let bob_view = exec.get_active_leases_dto_for(&bob, TrustZone::Zone3UserSession);
     assert_eq!(bob_view.leases.len(), 1);
     assert_eq!(bob_view.leases[0].principal, "<redacted>");

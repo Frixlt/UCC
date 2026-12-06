@@ -379,15 +379,17 @@ impl ProfileTxEngine {
                 .iter()
                 .any(|e| e.state == WriteState::ConfirmedApplied);
         use PersistOutcome as P;
-        let committed = matches!(persist, P::Durable | P::AppliedButDurabilityUnknown { .. });
+        let durable = matches!(persist, P::Durable);
         let mut degraded = journal_write_degraded;
         let has_skipped = entries
             .iter()
             .any(|e| e.state == WriteState::ConfirmedNotApplied);
-        if has_hw_steps && (!committed || any_hw_applied) {
+        if has_hw_steps && (!durable || any_hw_applied) {
             let barrier_state = match &persist {
-                P::Durable | P::AppliedButDurabilityUnknown { .. } => WriteState::ConfirmedApplied,
-                P::RecoveryRequired { .. } => WriteState::OutcomeUnknown,
+                P::Durable => WriteState::ConfirmedApplied,
+                P::AppliedButDurabilityUnknown { .. } | P::RecoveryRequired { .. } => {
+                    WriteState::OutcomeUnknown
+                }
                 P::StaleRevision { .. } | P::NotApplied { .. } => {
                     unreachable!("non-committed persist outcomes handled before finalize_persist")
                 }
@@ -400,7 +402,7 @@ impl ProfileTxEngine {
                 degraded = true;
             }
         }
-        let compact_ok = !committed || !has_skipped || degraded;
+        let compact_ok = !durable || !has_skipped || degraded;
         degraded |= !compact_ok && self.journal.compact_skipped(tx_id, &entries).is_err();
         match persist {
             PersistOutcome::Durable => {

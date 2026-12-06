@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 use std::fs;
 use ucc_hardware::nvml::{GpuRuntimeStatus, NvidiaPowerGuard, NVIDIA_PCI_VENDOR_ID};
 

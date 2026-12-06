@@ -480,7 +480,7 @@ fn lightbar_low_nonzero_brightness_floors_to_one_and_keyboard_clamps_current_sta
             "ac": {
                 "enabled": true,
                 "brightness_val": 1,
-                "anim": "none",
+                "mode": "Pulse (stays on)",
                 "color_mode": [255, 255, 255]
             }
         }
@@ -503,7 +503,7 @@ fn lightbar_low_nonzero_brightness_floors_to_one_and_keyboard_clamps_current_sta
             "ac": {
                 "enabled": true,
                 "brightness_val": 0,
-                "anim": "none",
+                "mode": "Pulse (stays on)",
                 "color_mode": [255, 255, 255]
             }
         }

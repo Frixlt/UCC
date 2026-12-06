@@ -6,7 +6,6 @@
 //!   even when `perf_profiles_available == 0`, and `map_perf_profile_code_to_str` never falls
 //!   back to host `std::fs` when `sysfs` is `Some`.
 
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use ucc_hardware::ioctl::requests;
@@ -26,6 +25,7 @@ fn v2_p2_09_sysfs_write_string_enforces_root_sys_proc_boundary() {
     // Also verify symlink escape protection under a custom root.
     #[cfg(unix)]
     {
+        use std::fs;
         use std::os::unix::fs::symlink;
         use tempfile::TempDir;
         let tmp = TempDir::new().expect("temp dir");

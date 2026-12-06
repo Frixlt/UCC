@@ -305,7 +305,7 @@ fn mock_sysfs_nested_dirs_missing_paths_and_write_journal() {
 #[test]
 fn test_scoped_sysfs_normalizes_root_prefixed_and_virtual_paths() {
     let tmp = tempfile::tempdir().unwrap();
-    let pci_dir = tmp.path().join("sys/bus/pci/devices/0000:01:00.0");
+    let pci_dir = tmp.path().join("sys/bus/pci/devices/pci_01_00_0");
     std::fs::create_dir_all(&pci_dir).unwrap();
     let vendor = pci_dir.join("vendor");
     std::fs::write(&vendor, "0x10de\n").unwrap();
@@ -321,7 +321,7 @@ fn test_scoped_sysfs_normalizes_root_prefixed_and_virtual_paths() {
     assert_eq!(scoped.read(&entries[0].join("vendor")).unwrap(), "0x10de");
 
     // Virtual /sys/... path mapped under tmp.path()
-    let virtual_vendor = Path::new("/sys/bus/pci/devices/0000:01:00.0/vendor");
+    let virtual_vendor = Path::new("/sys/bus/pci/devices/pci_01_00_0/vendor");
     assert!(scoped.exists(virtual_vendor));
     assert_eq!(scoped.read(virtual_vendor).unwrap(), "0x10de");
     scoped.write(virtual_vendor, "0x8086").unwrap();

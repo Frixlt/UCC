@@ -3,11 +3,11 @@
 //! - R04: Missing `power/runtime_status` treated as active NVIDIA GPU -> invokes `nvidia-smi -pm 0`.
 //! - R05: `select_cooler` falls back to single candidate with a different MAC when a MAC is saved.
 //! - N14: `CpuWorker` permanently disables EPP management on transient `EBUSY` under `performance`.
-//! - N15: `WindowsWmiEcBackend::set_fan_speed_percent` leaves `FAN_MANUAL_MODE=1` when duty write fails.
+//! - N15: `WindowsWmiEcBackend::set_fan_speed_percent` fails closed (`Unsupported`) without writing EC registers (`C03`).
 //! - N16: `WindowsWmiEcBackend::set_tdp` truncates `watts > 255` via `as u8` instead of rejecting.
 //! - N21: `TuxedoIoBackend::set_perf_profile` lacks sysfs `tuxedo_platform_profile` fallback on ioctl failure.
-//! - R20: `cpu/topology.rs` enables `target_arch = "x86"` while calling `core::arch::x86_64::__*cpuid*`.
 
+#[cfg(unix)]
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,11 +19,14 @@ use ucc_core::UccProfile;
 use ucc_hardware::ioctl::requests;
 use ucc_hardware::traits::MockHardwareIo;
 use ucc_hardware::{
-    ec_reg, select_cooler, CpuWorker, DeviceProcessRunner, DiscoveredCooler, LctDeviceModel,
-    MockSysfs, MockWmiEcTransport, PlatformBackend, PlatformError, PowerDeviceController,
-    SavedCoolerIdentity, TuxedoIoBackend, WindowsWmiEcBackend, WmiEcTransport, WmiPlatformLimits,
+    ec_reg, select_cooler, CpuWorker, DiscoveredCooler, LctDeviceModel, MockSysfs,
+    MockWmiEcTransport, PlatformBackend, PlatformError, SavedCoolerIdentity, TuxedoIoBackend,
+    WindowsWmiEcBackend, WmiPlatformLimits,
 };
+#[cfg(unix)]
+use ucc_hardware::{DeviceProcessRunner, PowerDeviceController};
 
+#[cfg(unix)]
 #[test]
 fn r04_missing_runtime_status_must_not_invoke_nvidia_smi() {
     let tmp = TempDir::new().unwrap();
@@ -176,63 +179,26 @@ fn n14_cpu_worker_ebusy_on_performance_must_not_permanently_disable_epp() {
     assert!(worker.validate_cpu_freq(&powersave_profile));
 }
 
-struct FailingDutyWmiTransport {
-    regs: Mutex<BTreeMap<u16, u8>>,
-    fail_reg: u16,
-}
-
-impl FailingDutyWmiTransport {
-    fn new(fail_reg: u16) -> Self {
-        let mut regs = BTreeMap::new();
-        regs.insert(ec_reg::FAN_MANUAL_MODE, 0);
-        Self {
-            regs: Mutex::new(regs),
-            fail_reg,
-        }
-    }
-
-    fn get_reg(&self, addr: u16) -> Option<u8> {
-        self.regs.lock().unwrap().get(&addr).copied()
-    }
-}
-
-impl WmiEcTransport for FailingDutyWmiTransport {
-    fn is_available(&self) -> bool {
-        true
-    }
-
-    fn read_ec_byte(&self, addr: u16) -> Result<u8, PlatformError> {
-        Ok(self.regs.lock().unwrap().get(&addr).copied().unwrap_or(0))
-    }
-
-    fn write_ec_byte(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
-        if addr == self.fail_reg {
-            return Err(PlatformError::Unavailable);
-        }
-        self.regs.lock().unwrap().insert(addr, val);
-        Ok(())
-    }
-
-    fn call_wmi_method(&self, _method_id: u32, _arg: u64) -> Result<u64, PlatformError> {
-        Ok(0)
-    }
-}
-
 #[test]
-fn n15_windows_wmi_failed_duty_write_restores_auto_mode() {
-    let transport = Arc::new(FailingDutyWmiTransport::new(ec_reg::CPU_FAN_DUTY));
+fn n15_windows_wmi_manual_fan_duty_fails_closed_without_ec_writes() {
+    let transport = Arc::new(MockWmiEcTransport::new(true));
     let backend =
         WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
 
     let res = backend.set_fan_speed_percent(0, 60);
     assert!(
-        res.is_err(),
-        "Expected CPU fan duty write failure to propagate as Err"
+        matches!(res, Err(PlatformError::Unsupported(_))),
+        "N15/C03: WindowsWmiEcBackend::set_fan_speed_percent must fail closed with Unsupported, got {res:?}"
     );
     assert_eq!(
         transport.get_reg(ec_reg::FAN_MANUAL_MODE),
-        Some(0),
-        "N15: failed duty write must restore FAN_MANUAL_MODE to 0 (auto) instead of leaving it at 1"
+        None,
+        "N15/C03: fail-closed set_fan_speed_percent must not touch FAN_MANUAL_MODE"
+    );
+    assert_eq!(
+        transport.get_reg(ec_reg::CPU_FAN_DUTY),
+        None,
+        "N15/C03: fail-closed set_fan_speed_percent must not touch CPU_FAN_DUTY"
     );
 }
 

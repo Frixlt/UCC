@@ -7,6 +7,7 @@ use ucc_hardware::ioctl::{
 };
 use ucc_hardware::traits::{HardwareIoWrite, MockHardwareIo};
 
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn test_exact_pointer_sized_ioctl_encoding() {
     // Verified 64-bit Linux kernel ioctl codes with 8-byte pointer size encoding

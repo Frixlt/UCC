@@ -1,28 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use serde_json::json;
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 use std::collections::HashMap;
 use std::path::Path;
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use ucc_core::{FanPoint, FanProfile};
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 use ucc_hardware::cooler::NORDIC_UART_SERVICE_UUID;
 use ucc_hardware::ioctl::requests;
 use ucc_hardware::traits::MockHardwareIo;
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 use ucc_hardware::{detect_lct_model, BluezCoolerClient};
 use ucc_hardware::{
     validate_settings_json, DmiInfo, FanController, GpuVendor, MetricsHistoryStore, MockSysfs,
     PlatformBackend, PlatformError, PowerDeviceController, RaplEnergyCounter, TelemetryCollector,
     TelemetryConfig, TuxedoIoBackend,
 };
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 use zbus::{connection, interface};
 
 #[test]
@@ -84,6 +86,7 @@ fn t_hw_05_uniwill_tdp_channels_probed_from_hardware_registers() {
     assert!(!caps_zero.device.tdp_control);
 }
 
+#[cfg(unix)]
 #[test]
 fn t_hw_06_power_devices_skips_nvidia_smi_when_dgpu_suspended_in_d3cold() {
     let tmp = tempfile::tempdir().unwrap();
@@ -277,14 +280,14 @@ fn t_hw_12_tuxedo_io_read_perf_profile_uses_injected_sysfs() {
     );
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 struct MockNonLctObjectManager {
     dev_name: String,
     address: String,
     connected: Arc<AtomicBool>,
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 #[interface(name = "org.freedesktop.DBus.ObjectManager")]
 impl MockNonLctObjectManager {
     async fn get_managed_objects(
@@ -323,13 +326,13 @@ impl MockNonLctObjectManager {
     }
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 struct PrivateDbusSession {
     child: std::process::Child,
     address: String,
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 impl PrivateDbusSession {
     fn start() -> Self {
         use std::io::{BufRead, BufReader};
@@ -378,7 +381,7 @@ impl PrivateDbusSession {
     }
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 impl Drop for PrivateDbusSession {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -386,7 +389,7 @@ impl Drop for PrivateDbusSession {
     }
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(target_os = "linux", feature = "bluez"))]
 #[tokio::test]
 async fn t_hw_13_bluez_cooler_does_not_match_generic_nus_device_without_lct_name() {
     assert_eq!(detect_lct_model("Flipper-Zero"), None);

@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#[cfg(unix)]
 use serde_json::json;
+use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
-use std::{fs, sync::Arc};
+#[cfg(unix)]
+use std::sync::Arc;
 use ucc_core::UccProfile;
-use ucc_hardware::{CpuController, CpuWorker, PowerDeviceController};
+#[cfg(unix)]
+use ucc_hardware::PowerDeviceController;
+use ucc_hardware::{CpuController, CpuWorker};
 
 #[cfg(unix)]
 #[test]

@@ -204,16 +204,22 @@ fn hidraw_linux_enumerates_mock_sysfs_and_filters_interfaces() {
     assert!(HidrawDeviceTransport::new().uses_host_sysfs());
 
     let devices = hidraw.enumerate_devices().expect("enumerate mock sysfs");
+    let dev_path = |name: &str| {
+        std::path::Path::new("/dev")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    };
     assert_eq!(devices.len(), 5);
-    assert_eq!(devices[0].path, "/dev/hidraw0");
+    assert_eq!(devices[0].path, dev_path("hidraw0"));
     assert_eq!(devices[0].vendor_id, 0x046D);
-    assert_eq!(devices[1].path, "/dev/hidraw1");
+    assert_eq!(devices[1].path, dev_path("hidraw1"));
     assert_eq!(devices[1].product_id, ITE_KEYBOARD_PRODUCT_ID);
-    assert_eq!(devices[2].path, "/dev/hidraw2");
+    assert_eq!(devices[2].path, dev_path("hidraw2"));
     assert_eq!(devices[2].product_id, ITE_KEYBOARD_PRODUCT_ID);
-    assert_eq!(devices[3].path, "/dev/hidraw3");
+    assert_eq!(devices[3].path, dev_path("hidraw3"));
     assert_eq!(devices[3].product_id, ITE_LIGHTBAR_PRODUCT_ID_4ZONE);
-    assert_eq!(devices[4].path, "/dev/hidraw10");
+    assert_eq!(devices[4].path, dev_path("hidraw10"));
     assert_eq!(devices[4].product_id, ITE_LIGHTBAR_PRODUCT_ID_5ZONE);
 
     assert_eq!(hidraw.device_interface_number("/dev/hidraw1"), Some(0));

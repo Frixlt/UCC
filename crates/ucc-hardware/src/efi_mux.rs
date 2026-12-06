@@ -111,7 +111,7 @@ mod immutable_guard {
     use std::os::fd::AsRawFd;
     use std::path::Path;
 
-    const FS_IMMUTABLE_FL: libc::c_long = 0x0000_0010;
+    const FS_IMMUTABLE_FL: libc::c_int = 0x0000_0010;
 
     fn fs_ioc_getflags() -> libc::Ioctl {
         nix::request_code_read!(b'f', 1, std::mem::size_of::<libc::c_long>()) as libc::Ioctl
@@ -130,16 +130,16 @@ mod immutable_guard {
 
     pub(super) struct ImmutableFlagGuard {
         file: Option<std::fs::File>,
-        original_flags: libc::c_long,
+        original_flags: libc::c_int,
         need_restore: bool,
     }
 
     impl ImmutableFlagGuard {
         pub(super) fn clear_if_set(path: &Path) -> io::Result<Self> {
             let file = open_read_nofollow(path)?;
-            let mut flags: libc::c_long = 0;
+            let mut flags: libc::c_int = 0;
             loop {
-                // SAFETY: `FS_IOC_GETFLAGS` takes `*mut c_long` on an open regular-file descriptor.
+                // SAFETY: `FS_IOC_GETFLAGS` takes `int __user *` (`*mut c_int`) on an open regular-file descriptor.
                 let rc = unsafe { libc::ioctl(file.as_raw_fd(), fs_ioc_getflags(), &mut flags) };
                 if rc == 0 {
                     break;
@@ -168,7 +168,7 @@ mod immutable_guard {
 
             let cleared = flags & !FS_IMMUTABLE_FL;
             loop {
-                // SAFETY: `FS_IOC_SETFLAGS` takes `*const c_long` to update inode flags.
+                // SAFETY: `FS_IOC_SETFLAGS` takes `int __user *` (`*const c_int`) to update inode flags.
                 let set_rc = unsafe { libc::ioctl(file.as_raw_fd(), fs_ioc_setflags(), &cleared) };
                 if set_rc == 0 {
                     break;
@@ -196,7 +196,7 @@ mod immutable_guard {
                 return Ok(());
             };
             loop {
-                // SAFETY: `FS_IOC_SETFLAGS` takes `*const c_long` to restore prior inode flags.
+                // SAFETY: `FS_IOC_SETFLAGS` takes `int __user *` (`*const c_int`) to restore prior inode flags.
                 let rc = unsafe {
                     libc::ioctl(file.as_raw_fd(), fs_ioc_setflags(), &self.original_flags)
                 };

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 use ucc_hardware::{
-    decode_history_binary, HistoryCodecError, MetricId, MetricsHistoryStore, NvidiaPowerGuard,
-    NvmlWrapper, TelemetryCollector, TelemetryConfig, MAX_POINTS_PER_SERIES,
+    decode_history_binary, HistoryCodecError, MetricId, MetricsHistoryStore, MAX_POINTS_PER_SERIES,
 };
+#[cfg(target_os = "linux")]
+use ucc_hardware::{NvidiaPowerGuard, NvmlWrapper, TelemetryCollector, TelemetryConfig};
 
+#[cfg(target_os = "linux")]
 use super::common::*;
 
 #[test]

@@ -57,13 +57,14 @@ impl CallerPrincipal {
     #[must_use]
     pub fn is_privileged_admin(&self) -> bool {
         self.uid == Some(0)
-            || matches!(self.quota_key.as_str(), "S-1-5-18" | "S-1-5-32-544")
+            || matches!(
+                self.quota_key.as_str(),
+                "SY" | "BA" | "S-1-5-18" | "S-1-5-32-544"
+            )
             || self
                 .quota_key
                 .split_once(":sid:")
-                .is_some_and(|(role, sid)| {
-                    matches!((role, sid), ("SY" | "BA", "S-1-5-18" | "S-1-5-32-544"))
-                })
+                .is_some_and(|(role, sid)| matches!(role, "SY" | "BA") && sid.starts_with("S-1-"))
     }
 
     /// Creates a POSIX UID principal.

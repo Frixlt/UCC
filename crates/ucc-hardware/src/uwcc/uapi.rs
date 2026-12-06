@@ -175,7 +175,7 @@ const _: () = assert!(std::mem::size_of::<UwccWmiEvent>() == 16);
 const _: () = assert!(std::mem::size_of::<UwccGpuPower>() == 8);
 const _: () = assert!(std::mem::size_of::<UwccMuxState>() == 8);
 const _: () = assert!(std::mem::size_of::<UwccHeartbeat>() == 24);
-const _: () = assert!(std::mem::align_of::<UwccHeartbeat>() == 8);
+const _: () = assert!(std::mem::align_of::<UwccHeartbeat>() == std::mem::align_of::<u64>());
 
 #[cfg(unix)]
 pub const UWCC_IOC_GET_INFO: u64 = nix::request_code_read!(

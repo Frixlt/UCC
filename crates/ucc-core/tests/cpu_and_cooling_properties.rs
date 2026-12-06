@@ -816,7 +816,7 @@ fn temperature_filter_alpha_extremes_and_pump_duplicate_temps() {
     assert_eq!(fast_fall.filtered_value(), 35);
 
     // 5. get_pump_speed_for_temp determinism with duplicate temperatures.
-    //    Because sort_by_key is stable, the last matching entry at a duplicated temperature wins.
+    //    The single-pass O(n) scan uses `entry.temp >= best.temp`, so the last matching entry at a duplicated temperature wins.
     let dup_table = [
         PumpPoint::new(50, 1), // V7
         PumpPoint::new(50, 3), // V11 (last at 50C)
@@ -831,7 +831,7 @@ fn temperature_filter_alpha_extremes_and_pump_duplicate_temps() {
         assert_eq!(get_pump_speed_for_temp(&dup_table, 95), PumpVoltage::V7);
     }
 
-    // Unsorted table with duplicate temperatures still resolves deterministically via stable sort,
+    // Unsorted table with duplicate temperatures still resolves deterministically (last equal temp wins),
     // and legacy speed level 4 (V12) is still clamped to V11.
     let unsorted_dup = [
         PumpPoint::new(70, 2),

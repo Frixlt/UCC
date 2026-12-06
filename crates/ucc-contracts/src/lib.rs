@@ -259,12 +259,35 @@ mod tests {
         let owner = CallerPrincipal::unix_uid(1000, Some(":1.10".into()));
         let other = CallerPrincipal::unix_uid(1001, Some(":1.11".into()));
         let win_admin = CallerPrincipal {
-            quota_key: "BA:sid:S-1-5-32-544".into(),
+            quota_key: "BA:sid:S-1-5-21-3623811015-3361044348-30300820-1001".into(),
             uid: None,
             pid: Some(42),
-            transport_id: Some("BA:sid:S-1-5-32-544:pid:42:conn:1".into()),
+            transport_id: Some(
+                "BA:sid:S-1-5-21-3623811015-3361044348-30300820-1001:pid:42:conn:1".into(),
+            ),
+        };
+        let win_admin_bare = CallerPrincipal {
+            quota_key: "BA".into(),
+            uid: None,
+            pid: Some(43),
+            transport_id: None,
+        };
+        let win_system_bare = CallerPrincipal {
+            quota_key: "SY".into(),
+            uid: None,
+            pid: Some(4),
+            transport_id: None,
+        };
+        let win_user = CallerPrincipal {
+            quota_key: "IU:sid:S-1-5-21-3623811015-3361044348-30300820-1001".into(),
+            uid: None,
+            pid: Some(44),
+            transport_id: None,
         };
         assert!(win_admin.is_privileged_admin());
+        assert!(win_admin_bare.is_privileged_admin());
+        assert!(win_system_bare.is_privileged_admin());
+        assert!(!win_user.is_privileged_admin());
         let handle = LeaseHandle {
             lease_id: 7,
             resource: LeaseResource::TempProfile,

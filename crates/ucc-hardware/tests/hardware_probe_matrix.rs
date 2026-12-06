@@ -5,10 +5,13 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use ucc_core::UccProfile;
 use ucc_hardware::{
-    requests, set_clevo_fan_speed, set_uniwill_fan_speed, set_uniwill_tdp, CpuWorker, HardwareIo,
-    HardwareIoWrite, IoctlError, MockHardwareIo, PowerDeviceController, SysfsRoot, TuxedoIoDevice,
+    requests, set_clevo_fan_speed, set_uniwill_fan_speed, set_uniwill_tdp, CpuWorker,
+    HardwareIoWrite, MockHardwareIo, PowerDeviceController,
 };
+#[cfg(unix)]
+use ucc_hardware::{HardwareIo, IoctlError, SysfsRoot, TuxedoIoDevice};
 
+#[cfg(unix)]
 #[test]
 fn safe_trait_rejects_incompatible_ioctl_before_syscall() {
     // Ordinary temporary file. ENOTTY proves the malformed call reached ioctl;
