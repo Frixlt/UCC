@@ -2479,8 +2479,14 @@ impl LiveUccdBackend {
                     self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
                     committed
                 };
-                self.facade
-                    .sync_committed_base_profile(&committed_profile.id, false);
+                let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned();
+                self.facade.sync_committed_base_profile(
+                    &committed_profile.id,
+                    false,
+                    reapply_pending,
+                );
                 self.emit_profile_changed(&committed_profile);
                 let policy_json = self.current_decision_for(phys_src).status.to_string();
                 *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());

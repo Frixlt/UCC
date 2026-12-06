@@ -798,7 +798,12 @@ impl UccdFacade {
     /// no active `TempProfile` lease overrides it) after a committed base profile transaction so
     /// subsequent `reconcile_expired_temp_profile_leases()` ticks do not re-apply the same
     /// profile or emit a duplicate `ProfileChanged` signal (`#67`).
-    pub fn sync_committed_base_profile(&self, profile_id: &str, revoke_profile_bound_leases: bool) {
+    pub fn sync_committed_base_profile(
+        &self,
+        profile_id: &str,
+        revoke_profile_bound_leases: bool,
+        mode_reapply_pending: bool,
+    ) {
         if revoke_profile_bound_leases {
             let _ = self
                 .lease_manager
@@ -819,16 +824,21 @@ impl UccdFacade {
             let base_changed = st.desired.base_profile_id != profile_id;
             let active_changed =
                 active_lease_target.is_none() && st.desired.active_profile_id != profile_id;
-            let clear_pending = active_lease_target.is_none() && st.applied.mode_reapply_pending;
-            if !base_changed && !active_changed && !clear_pending {
+            let pending_changed = active_lease_target.is_none()
+                && st.applied.mode_reapply_pending != mode_reapply_pending;
+            if !base_changed && !active_changed && !pending_changed {
                 return Err(());
             }
             st.desired.base_profile_id = profile_id.to_string();
             if active_lease_target.is_none() {
                 st.desired.active_profile_id = profile_id.to_string();
                 st.applied.committed_profile_id = Some(profile_id.to_string());
-                st.applied.mode_reapply_pending = false;
-                if *st.transition_status == TransitionStatus::PartialDegraded {
+                st.applied.mode_reapply_pending = mode_reapply_pending;
+                if mode_reapply_pending {
+                    if *st.transition_status != TransitionStatus::Unknown {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    }
+                } else if *st.transition_status == TransitionStatus::PartialDegraded {
                     *st.transition_status = TransitionStatus::Converged;
                 }
             }

@@ -355,16 +355,23 @@ impl LiveUccdBackend {
             outcome
         };
         if final_outcome == ApplyOutcome::Committed {
+            let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned();
             if matches!(temp_profile_op, TempProfileOp::Clear) {
                 self.facade.sync_committed_base_profile(
                     &committed_profile.id,
                     persist_state_updates.is_some() || target_state_key.is_some(),
+                    reapply_pending,
                 );
             } else if matches!(temp_profile_op, TempProfileOp::Keep)
                 && self.read_rw(&self.temp_profile_name).is_none()
             {
-                self.facade
-                    .sync_committed_base_profile(&committed_profile.id, false);
+                self.facade.sync_committed_base_profile(
+                    &committed_profile.id,
+                    false,
+                    reapply_pending,
+                );
             }
             if emit_signal {
                 self.emit_profile_changed(&committed_profile);
