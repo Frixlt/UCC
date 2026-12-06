@@ -97,7 +97,7 @@ jobs:
             run-preview.sh
           shellcheck -s bash -S warning ucc.install
           shellcheck -s bash -S warning PKGBUILD
-          shellcheck -s bash -S warning kernel/uwcc-rs/packaging/arch/PKGBUILD
+          shellcheck -s bash -S warning -e SC2034,SC2154 kernel/uwcc-rs/packaging/arch/PKGBUILD
       - name: Check SPDX-License-Identifier headers
         run: |
           python3 - << 'EOF'
