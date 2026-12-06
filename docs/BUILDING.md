@@ -274,7 +274,7 @@ Package: `ucc` (`epoch 1`, prereleases use tilde `~` such as `1:1.0.0~rc2` so th
 make deb
 ```
 
-`debian/rules` sets `DEB_BUILD_MAINT_OPTIONS=hardening=+all` and `--remap-path-prefix` in `RUSTFLAGS`, runs `dh $@ -Scmake` with `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_GUI=ON -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_CLI=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`, builds Rust binaries into `target/deb` (enabling `--offline` automatically when `vendor/` is present and honoring `parallel=N` in `DEB_BUILD_OPTIONS`), installs them via `xtask install-runtime debian/tmp/usr target/deb/release`, and registers `uccd.service`, `uccd-sleep.service` (`--no-start`), and user systemd units (`--no-enable --no-start`).
+`debian/rules` sets `DEB_BUILD_MAINT_OPTIONS=hardening=+all` and `--remap-path-prefix` in `RUSTFLAGS`, runs `dh $@ -Scmake+ninja` with `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_GUI=ON -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_CLI=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`, builds Rust binaries into `target/deb` (enabling `--offline` automatically when `vendor/` is present and honoring `parallel=N` in `DEB_BUILD_OPTIONS`), installs them via `xtask install-runtime debian/tmp/usr target/deb/release`, and registers `uccd.service`, `uccd-sleep.service` (`--no-start`), and user systemd units (`--no-enable --no-start`).
 
 ### Fedora / RPM (`ucc.spec`)
 

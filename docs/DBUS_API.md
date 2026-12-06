@@ -75,7 +75,7 @@
 
 - Таймаут ожидания слота в очереди (`UCC_OFFLOAD_QUEUE_TIMEOUT_MS`): по умолчанию `500` мс (минимум `10` мс).
 - Если ожидание в очереди превысило `25` мс, проверяется живость клиента через `org.freedesktop.DBus.NameHasOwner` (таймаут `4 с`, подключено в `offload_or_checked`, `offload_result` и `offload_fdo_result`); при отключении клиента задача отменяется.
-- Большинство методов при отказе Polkit или ошибке очереди возвращают безопасное значение по умолчанию (`false`, `""`, `"{}"`, `[]`, `-1`, `0`). Методы с возвращаемым типом `zbus::fdo::Result<()>` (`SetFnLockStatus`, `SetSensorDataCollectionStatus`, `SetDGpuD0Metrics`, `SetMonitorHistoryHorizon`) возвращают D-Bus ошибку `org.freedesktop.DBus.Error.AccessDenied`, `InvalidArgs` или `Failed`.
+- Большинство методов при отказе Polkit или ошибке очереди возвращают безопасное значение по умолчанию (`false`, `""`, `"{}"`, `[]`, `-1`, `0`). Методы с возвращаемым типом `zbus::fdo::Result<()>` (`SetFnLockStatus`, `SetSensorDataCollectionStatus`, `SetDGpuD0Metrics`, `SetMonitorHistoryHorizon`) и `zbus::fdo::Result<String>` (`GetCapabilitiesJSON`, `GetActiveLeasesJSON`, `GetDiagnosticsJSON`) возвращают D-Bus ошибку `org.freedesktop.DBus.Error.AccessDenied`, `InvalidArgs` или `Failed`.
 
 ---
 
@@ -271,10 +271,10 @@
 
 | # | Метод | Сигнатура D-Bus | Rust-аргументы -> возврат | Polkit | Lane | Описание |
 |---|---|---|---|---|---|---|
-| 131 | `GetCapabilitiesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | Возвращает канонический JSON возможностей M16-демона и аппаратных доменов. |
-| 132 | `ExecuteActionJSON` | `(s) -> (s)` | `(request_json: &str) -> String` | По `CoreCommand` | `Action` | Единый транзакционный вход M16 с проверкой ревизии, идемпотентности и дедлайна. |
-| 133 | `GetActiveLeasesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | Возвращает список активных аренд `LeaseManager` (TempProfile, PowerInhibit и др.). |
-| 134 | `GetDiagnosticsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | Возвращает диагностический снимок состояния доменов, владения EC и dead-man lease. |
+| 131 | `GetCapabilitiesJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | Возвращает канонический JSON возможностей M16-демона и аппаратных доменов. |
+| 132 | `ExecuteActionJSON` | `(s) -> (s)` | `(request_json: &str) -> String` | По `ActionPayload` | По `offload_lane_for_action` `[256KB]` | Единый транзакционный вход M16 с проверкой ревизии, идемпотентности и дедлайна. |
+| 133 | `GetActiveLeasesJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | Возвращает список активных аренд `LeaseManager` (TempProfile, PowerInhibit и др.). |
+| 134 | `GetDiagnosticsJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | Возвращает диагностический снимок состояния доменов, владения EC и dead-man lease. |
 | 135 | `TriggerLightbarNotification` | `(b) -> (b)` | `(dnd_active: bool) -> bool` | `Control` | `Lighting` | Запускает анимацию уведомления на фронтальной панели и/или логотипе крышки с учётом статуса DND. |
 
 ---
