@@ -103,8 +103,8 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
 
             assert_eq!(
                 methods.len(),
-                134,
-                "{path} {iface} must expose 130+4 methods"
+                135,
+                "{path} {iface} must expose 130+4+1 methods"
             );
             for m in GOLDEN_ADDITIVE_M16_METHODS {
                 assert!(methods.contains(*m), "{path} {iface} missing {m}");

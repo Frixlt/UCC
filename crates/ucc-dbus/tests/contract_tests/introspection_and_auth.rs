@@ -275,13 +275,14 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
         "ExecuteActionJSON",
         "GetActiveLeasesJSON",
         "GetDiagnosticsJSON",
+        "TriggerLightbarNotification",
     ] {
         expected_methods.insert(extra.to_string());
     }
     assert_eq!(
         expected_methods.len(),
-        134,
-        "expected exactly 134 D-Bus methods (130 legacy + 4 additive M16)"
+        135,
+        "expected exactly 135 D-Bus methods (130 legacy + 4 additive M16 + 1 notification DND)"
     );
 
     for iface in ["com.uniwill.uccd", "de.uniwill.uccd"] {

@@ -124,6 +124,13 @@ pub trait UccdBackend: Send + Sync + 'static {
     fn trigger_lightbar_animation(&self, _force: bool) -> bool {
         true
     }
+    fn trigger_lightbar_notification(&self, dnd_active: bool) -> bool {
+        if dnd_active {
+            false
+        } else {
+            self.trigger_lightbar_animation(false)
+        }
+    }
     fn set_manual_power_mode(&self, _mode_val: &str) -> bool {
         true
     }

@@ -3824,3 +3824,330 @@ fn issue_75_notification_rpc_triggers_independent_lid_logo_animation() {
         .unwrap_or_else(|e| e.into_inner())
         .is_empty());
 }
+
+#[test]
+fn issue76_post_gate_settings_failure_keeps_journal_unresolved_across_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let settings_path = tmp.path().join("settings.json");
+    let journal_path = tmp.path().join("var/lib/ucc/tx_journal.json");
+
+    let make_backend = || {
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "issue-76-journal-restart".into(),
+            platform: Arc::new(MockPlatformBackend::uniwill_default()),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: ConfigManager::with_custom_path(settings_path.clone()),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new()));
+        backend.facade().mark_running(false);
+        backend
+    };
+
+    // 1. Persist Quiet as the committed profile.
+    {
+        let backend = make_backend();
+        assert!(
+            backend.set_active_profile("quiet"),
+            "initial commit of quiet must succeed"
+        );
+        assert!(!backend.facade().is_profile_journal_blocked());
+
+        // 2. Replace `settings.json.bak` with a directory so backup rotation fails AFTER
+        // the durable `Dispatched` journal gate inside `save_with_gate`.
+        let bak_path = tmp.path().join("settings.json.bak");
+        let _ = std::fs::remove_file(&bak_path);
+        std::fs::create_dir(&bak_path).expect("create blocking bak dir");
+
+        assert!(
+            !backend.set_active_profile("office"),
+            "office commit must fail when post-gate settings replacement fails"
+        );
+        assert!(
+            backend.facade().is_profile_journal_blocked(),
+            "in-memory durability block must be latched after post-gate settings failure"
+        );
+
+        std::fs::remove_dir(&bak_path).expect("remove blocking bak dir");
+    }
+
+    // 3. Replay the journal: must contain an unresolved tx (OutcomeUnknown / Dispatched), NOT
+    // ConfirmedApplied with 0 unresolved transactions (#76).
+    let replay = ucc_daemon_core::TxJournal::new(&journal_path)
+        .replay_and_recover()
+        .expect("replay journal");
+    assert!(
+        !replay.unresolved_tx_ids.is_empty(),
+        "#76: journal must keep unresolved tx after post-gate settings publication failure"
+    );
+
+    // 4. Reinitialize backend on the same files: durability block must remain active and reject
+    // new profile mutations until recovery resolves it.
+    let restarted = make_backend();
+    assert!(
+        restarted.facade().is_profile_journal_blocked(),
+        "#76: restarted daemon must keep admission closed on unresolved post-gate journal record"
+    );
+    assert!(
+        !restarted.set_active_profile("high_performance"),
+        "#76: restarted daemon must reject new profile mutations while journal is unresolved"
+    );
+}
+
+#[test]
+fn issue77_partial_lid_logo_update_preserves_omitted_fields_and_concurrent_policy() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let transport = Arc::new(MockLightingTransport::new());
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "issue-77-lid-logo-merge".into(),
+            platform: Arc::new(MockPlatformBackend::uniwill_default()),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: transport,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new())),
+    );
+    backend.facade().mark_running(false);
+
+    // Seed an enabled blue lid logo with notifications, respect_dnd=false, and AC power profile.
+    assert!(backend.set_lightbar_settings_json(
+        r#"{
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [10, 20, 30] },
+                "type_c": { "enabled": false, "brightness_val": 100, "mode": "Pulse (stays on)", "color_mode": [10, 20, 30] },
+                "bat": { "enabled": false, "brightness_val": 100, "mode": "Pulse (stays on)", "color_mode": [10, 20, 30] }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "brightness": 180,
+                "color": [0, 0, 255],
+                "notify_enabled": true,
+                "respect_dnd": false,
+                "power_settings": {
+                    "ac": { "enabled": true, "brightness": 180, "color": [0, 0, 255] }
+                }
+            }
+        }"#
+    ));
+
+    // Partial brightness-only update must preserve enabled, color, notify_enabled, respect_dnd,
+    // lid_logo.power_settings, and front lightbar settings (#77).
+    assert!(backend.set_lightbar_settings_json(r#"{"lid_logo":{"brightness":42}}"#));
+    let readback: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_settings_json()).expect("valid json");
+    let logo = readback.get("lid_logo").expect("lid_logo present");
+    assert_eq!(logo["brightness"], 42);
+    assert_eq!(logo["enabled"], true);
+    assert_eq!(logo["color"], serde_json::json!([0, 0, 255]));
+    assert_eq!(logo["notify_enabled"], true);
+    assert_eq!(logo["respect_dnd"], false);
+    assert_eq!(logo["power_settings"]["ac"]["enabled"], true);
+    assert_eq!(readback["managed"], true);
+
+    // Concurrent policy update followed by GUI-style control-only update preserves policy fields.
+    assert!(backend
+        .set_lightbar_settings_json(r#"{"lid_logo":{"notify_enabled":false,"respect_dnd":true}}"#));
+    assert!(backend.set_lightbar_settings_json(
+        r#"{"lid_logo":{"enabled":true,"brightness":99,"color":[12,34,56]}}"#
+    ));
+    let after: serde_json::Value =
+        serde_json::from_str(&backend.get_lightbar_settings_json()).expect("valid json");
+    let logo_after = after.get("lid_logo").expect("lid_logo present");
+    assert_eq!(logo_after["brightness"], 99);
+    assert_eq!(logo_after["color"], serde_json::json!([12, 34, 56]));
+    assert_eq!(logo_after["notify_enabled"], false);
+    assert_eq!(logo_after["respect_dnd"], true);
+}
+
+#[test]
+fn issue78_dnd_notification_flashes_only_opted_out_lid_logo_when_both_zones_enabled() {
+    use ucc_lighting::{LightbarCapabilities, LightingError, LightingTransport, RgbColor};
+
+    #[derive(Default)]
+    struct ZoneRecordingTransport {
+        front_colors: std::sync::Mutex<Vec<RgbColor>>,
+        lid_logo_writes: std::sync::Mutex<Vec<(bool, RgbColor, u8)>>,
+    }
+
+    impl ZoneRecordingTransport {
+        fn clear(&self) {
+            self.front_colors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.lid_logo_writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+    }
+
+    impl LightingTransport for ZoneRecordingTransport {
+        fn detect_keyboard(
+            &self,
+        ) -> Result<Option<ucc_lighting::KeyboardCapabilities>, LightingError> {
+            Ok(None)
+        }
+        fn set_keyboard_buffer_input(&self, _buffered: bool) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_keyboard_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_keyboard_zones(&self, _zones: &[RgbColor]) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+            Ok(Vec::new())
+        }
+        fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+            Ok(Some(LightbarCapabilities {
+                max_brightness: 255,
+                zones: 1,
+            }))
+        }
+        fn write_lightbar_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_lightbar_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
+            self.front_colors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(rgb);
+            Ok(())
+        }
+        fn has_lid_logo(&self) -> Result<bool, LightingError> {
+            Ok(true)
+        }
+        fn write_lid_logo(
+            &self,
+            enabled: bool,
+            rgb: RgbColor,
+            brightness: u8,
+        ) -> Result<(), LightingError> {
+            self.lid_logo_writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((enabled, rgb, brightness));
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let transport = Arc::new(ZoneRecordingTransport::default());
+    let backend = Arc::new(
+        LiveUccdBackend::new(UccdDependencies {
+            device_name: "issue-78-dnd-zones".into(),
+            platform: Arc::new(MockPlatformBackend::uniwill_default()),
+            sysfs: Arc::new(MockSysfs::new()),
+            lighting_transport: transport.clone(),
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: Default::default(),
+        })
+        .with_clock(Arc::new(MockClock::new())),
+    );
+    backend.facade().mark_running(false);
+
+    // Both front lightbar AND lid_logo enabled on AC, with lid_logo.respect_dnd = false.
+    assert!(backend.set_lightbar_settings_json(
+        r#"{
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [255, 0, 0] },
+                "type_c": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [255, 0, 0] },
+                "bat": { "enabled": true, "brightness_val": 200, "mode": "Pulse (stays on)", "color_mode": [255, 0, 0] }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "brightness": 180,
+                "color": [10, 20, 30],
+                "notify_enabled": true,
+                "silent_mode": false,
+                "respect_dnd": false
+            }
+        }"#
+    ));
+
+    // Under DND (dnd_active=true): front lightbar stays suppressed, ONLY lid_logo flashes (#78).
+    transport.clear();
+    assert!(backend.trigger_lightbar_notification(true));
+    assert!(
+        transport
+            .front_colors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "#78: front lightbar must stay suppressed during DND"
+    );
+    assert!(
+        !transport
+            .lid_logo_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "#78: lid_logo with respect_dnd=false must flash during DND even when front lightbar is enabled"
+    );
+
+    // With respect_dnd=true under DND: both zones are suppressed.
+    assert!(backend.set_lightbar_settings_json(r#"{"lid_logo":{"respect_dnd":true}}"#));
+    transport.clear();
+    assert!(!backend.trigger_lightbar_notification(true));
+    assert!(transport
+        .front_colors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty());
+    assert!(transport
+        .lid_logo_writes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty());
+
+    // Manual preview (force=true) is unaffected after DND notifications.
+    transport.clear();
+    assert!(backend.trigger_lightbar_animation(true));
+    assert!(!transport
+        .front_colors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty());
+}

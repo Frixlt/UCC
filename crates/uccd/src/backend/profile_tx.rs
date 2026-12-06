@@ -2006,16 +2006,16 @@ impl LiveUccdBackend {
                 None
             };
 
-            // C05 (#57): Require durable terminal journal persistence (`ConfirmedApplied`) strictly
-            // BEFORE replacing `settings.json` on disk or mutating compatibility `active_profile` /
-            // `temp_profile_name`. Wait-free on `settings.json` failure before the gate (staging
-            // `save_with_gate` error triggers rollback + `Compensated`), while terminal journal
-            // failure aborts cleanly without rewriting persistent state.
+            // C05 (#57 / #76): Gate `settings.json` replacement on a durable unresolved
+            // `Dispatched` journal fence, and only record terminal `ConfirmedApplied` AFTER both
+            // `renameat` and parent-directory `fsync` succeed. If replacement/fsync fails after
+            // the fence, record durable `OutcomeUnknown` (leaving the tx unresolved across
+            // restarts) and latch `durability_unknown`.
             if let (Some(candidate), Some(mgr)) = (pending_settings_save, cfg_mgr_guard.as_ref()) {
                 let mut gate_committed = false;
                 let save_res = mgr.save_with_gate(&candidate, || {
                     let ok = match journal_tx_guard.as_deref_mut() {
-                        Some(jg) => jg.finish(ucc_contracts::WriteState::ConfirmedApplied),
+                        Some(jg) => jg.record_in_flight(),
                         None => true,
                     };
                     if ok {
@@ -2027,6 +2027,12 @@ impl LiveUccdBackend {
                     Ok(Some(_)) => {
                         self.has_persisted_config.store(true, Ordering::Release);
                         *self.write_rw(&self.settings) = candidate;
+                        if let Some(jg) = journal_tx_guard.as_deref_mut() {
+                            if !jg.finish(ucc_contracts::WriteState::ConfirmedApplied) {
+                                drop(cfg_mgr_guard);
+                                return ApplyOutcome::OutcomeUnknown;
+                            }
+                        }
                     }
                     Ok(None) => {
                         drop(cfg_mgr_guard);
@@ -2048,8 +2054,11 @@ impl LiveUccdBackend {
                         warn!(
                             profile_id = %committed_profile.id,
                             error = %err,
-                            "Phase 3 settings rename failed after durable journal commit; latching durability_unknown"
+                            "Phase 3 settings rename/sync failed after durable journal fence; recording OutcomeUnknown"
                         );
+                        if let Some(jg) = journal_tx_guard.as_deref_mut() {
+                            let _ = jg.finish(ucc_contracts::WriteState::OutcomeUnknown);
+                        }
                         self.facade.mark_journal_durability_unknown();
                         drop(cfg_mgr_guard);
                         return ApplyOutcome::OutcomeUnknown;
@@ -2987,6 +2996,33 @@ struct DurableProfileJournalGuard<'a> {
 }
 
 impl DurableProfileJournalGuard<'_> {
+    /// Persists a durable unresolved `Dispatched` fence before replacing `settings.json` so
+    /// journal write failures abort before rename and post-fence rename/fsync failures remain
+    /// unresolved across daemon restarts (`#57`, `#76`).
+    fn record_in_flight(&mut self) -> bool {
+        if self.finished {
+            return true;
+        }
+        self.entry.state = ucc_contracts::WriteState::Dispatched;
+        let mut io_state = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = self
+            .journal
+            .append_durable_batch(self.tx_id, std::slice::from_ref(&self.entry))
+        {
+            io_state.1 = false;
+            drop(io_state);
+            warn!(
+                tx_id = self.tx_id,
+                error = %err,
+                "Failed to persist Dispatched TxJournal commit fence; latching durability_unknown"
+            );
+            self.facade.mark_journal_durability_unknown();
+            false
+        } else {
+            true
+        }
+    }
+
     fn finish(&mut self, final_state: ucc_contracts::WriteState) -> bool {
         if self.finished {
             return true;

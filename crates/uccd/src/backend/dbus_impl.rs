@@ -784,6 +784,41 @@ impl UccdBackend for LiveUccdBackend {
         started
     }
 
+    fn trigger_lightbar_notification(&self, dnd_active: bool) -> bool {
+        if !self.facade.allows_mutation() {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
+        if self.is_vendor_unsupported() || self.write_aborted_by_shutdown() {
+            return false;
+        }
+        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.facade.allows_mutation()
+        {
+            self.lightbar_animating.store(false, Ordering::SeqCst);
+            return false;
+        }
+        lb.set_dnd_active(dnd_active);
+        let started = match lb.trigger_notification() {
+            Ok(started) => started,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Desktop notification lightbar trigger failed"
+                );
+                false
+            }
+        };
+        lb.set_dnd_active(false);
+        self.set_lightbar_animating(lb.is_animating());
+        started
+    }
+
     fn set_manual_power_mode(&self, mode_val: &str) -> bool {
         if !self.facade.allows_mutation() {
             return false;

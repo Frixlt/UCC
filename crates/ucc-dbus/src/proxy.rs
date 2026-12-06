@@ -152,6 +152,9 @@ pub mod primary {
         #[zbus(name = "TriggerLightbarAnimation")]
         fn trigger_lightbar_animation(&self, force: bool) -> zbus::Result<bool>;
 
+        #[zbus(name = "TriggerLightbarNotification")]
+        fn trigger_lightbar_notification(&self, dnd_active: bool) -> zbus::Result<bool>;
+
         #[zbus(name = "SetManualPowerMode")]
         fn set_manual_power_mode(&self, mode_val: &str) -> zbus::Result<bool>;
 
@@ -611,6 +614,9 @@ pub mod legacy {
 
         #[zbus(name = "TriggerLightbarAnimation")]
         fn trigger_lightbar_animation(&self, force: bool) -> zbus::Result<bool>;
+
+        #[zbus(name = "TriggerLightbarNotification")]
+        fn trigger_lightbar_notification(&self, dnd_active: bool) -> zbus::Result<bool>;
 
         #[zbus(name = "SetManualPowerMode")]
         fn set_manual_power_mode(&self, mode_val: &str) -> zbus::Result<bool>;

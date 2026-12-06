@@ -787,6 +787,7 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "DeleteCustomKeyboardProfile"
         | "SetLightbarSettingsJSON"
         | "TriggerLightbarAnimation"
+        | "TriggerLightbarNotification"
         | "SetPowerDeviceSettingsJSON"
         | "ScanPowerDevices"
         | "RegisterPowerRequest"
@@ -1826,6 +1827,15 @@ fn dispatch_inner(
             IpcResponse::success(
                 req.id,
                 Value::Bool(backend.trigger_lightbar_animation(force)),
+            )
+        }
+        "TriggerLightbarNotification" => {
+            let Some(dnd_active) = bool_param(p, "dnd_active") else {
+                return IpcResponse::failure(req.id, "missing bool param 'dnd_active'");
+            };
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.trigger_lightbar_notification(dnd_active)),
             )
         }
         "SetPowerDeviceSettingsJSON" => {

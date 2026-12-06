@@ -1343,23 +1343,21 @@ impl LiveUccdBackend {
                 return false;
             }
             let prev_cfg = lb.settings().clone();
-            let merged_val = if is_logo_only || is_front_only {
-                let mut base = prev_cfg.to_json();
-                if let Some(base_obj) = base.as_object_mut() {
-                    for (k, v) in incoming_obj {
-                        base_obj.insert(k.clone(), v.clone());
-                    }
-                }
-                base
+            let mut merged_cfg = prev_cfg.clone();
+            let merge_res = if is_logo_only {
+                merged_cfg.merge_lid_logo_from_json(&val)
+            } else if is_front_only {
+                merged_cfg.merge_front_from_json(&val)
             } else {
-                val.clone()
+                merged_cfg
+                    .merge_front_from_json(&val)
+                    .and_then(|()| merged_cfg.merge_lid_logo_from_json(&val))
             };
-            let Ok(normalized_cfg) = ucc_lighting::LightbarSettings::normalize_json(&merged_val)
-            else {
+            if merge_res.is_err() {
                 return false;
-            };
-            let normalized_json = normalized_cfg.to_json();
-            let res = lb.configure(&merged_val);
+            }
+            let normalized_json = merged_cfg.to_json();
+            let res = lb.configure(&normalized_json);
             if let Err(ref err) = res {
                 if !matches!(err, ucc_lighting::LightingError::Unavailable) {
                     lb.restore_config_preserving_error(prev_cfg);

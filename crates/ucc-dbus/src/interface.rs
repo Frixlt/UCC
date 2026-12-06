@@ -1815,6 +1815,31 @@ macro_rules! impl_uccd_methods {
                 .await
             }
 
+            #[zbus(name = "TriggerLightbarNotification")]
+            pub async fn trigger_lightbar_notification(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+                dnd_active: bool,
+            ) -> bool {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
+                    return false;
+                }
+                self.offload_or_checked(
+                    OffloadLane::Lighting,
+                    conn,
+                    header.sender().map(|s| s.as_str()),
+                    || false,
+                    move |b| b.trigger_lightbar_notification(dnd_active),
+                )
+                .await
+            }
+
             #[zbus(name = "SetManualPowerMode")]
             pub async fn set_manual_power_mode(
                 &self,

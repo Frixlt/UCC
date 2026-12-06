@@ -403,7 +403,7 @@ void LogoTab::reload() {
 
 void LogoTab::save() {
   if(readOnlyPreview || m_saving || !m_hasLidLogo || !m_client || !m_client->isConnected()) return;
-  QJsonObject logo=m_logoSettings;
+  QJsonObject logo;
   logo[QStringLiteral("enabled")]=m_enabled->isChecked();
   logo[QStringLiteral("brightness")]=m_brightness->value();
   logo[QStringLiteral("color")]=QJsonArray{m_rgb.red(),m_rgb.green(),m_rgb.blue()};
@@ -421,7 +421,9 @@ void LogoTab::save() {
       m_saving=false;
       const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
       if(ok) {
-        m_logoSettings=logo;
+        m_logoSettings[QStringLiteral("enabled")]=logo[QStringLiteral("enabled")];
+        m_logoSettings[QStringLiteral("brightness")]=logo[QStringLiteral("brightness")];
+        m_logoSettings[QStringLiteral("color")]=logo[QStringLiteral("color")];
         applyStatusObject(status);
         if(!status.isEmpty() && !status[QStringLiteral("ok")].toBool(true) && status[QStringLiteral("hasLidLogo")].toBool(true)) {
           const QString err=status[QStringLiteral("error")].toString();

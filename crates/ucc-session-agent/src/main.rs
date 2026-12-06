@@ -437,10 +437,10 @@ impl LightbarNotifyConfig {
                 _ => false,
             };
         if inhibited {
-            // `TriggerLightbarAnimation(false)` does not carry a DND flag to `uccd`, so only
-            // bypass DND for `lid_logo` (`respect_dnd == false`) when the front lightbar is
-            // inactive for this power mode and cannot flash during Do Not Disturb.
-            !front_active && logo_active && !self.lid_logo_respect_dnd
+            // `TriggerLightbarNotification(dnd_active)` carries the DND state to `uccd` so the
+            // front lightbar stays suppressed while an opted-out `lid_logo` (`respect_dnd == false`)
+            // can still flash independently (#78).
+            logo_active && !self.lid_logo_respect_dnd
         } else {
             front_active || logo_active
         }
@@ -2625,7 +2625,7 @@ async fn main() {
                                         run_rpc_with_timeout_or_shutdown(
                                             &lightbar_shutdown,
                                             write_rpc_timeout_duration(),
-                                            lightbar_proxy.trigger_lightbar_animation(false),
+                                            lightbar_proxy.trigger_lightbar_notification(inhibited),
                                         )
                                         .await,
                                         Some(Err(_))
@@ -2677,7 +2677,7 @@ async fn main() {
                                         run_rpc_with_timeout_or_shutdown(
                                             &lightbar_shutdown,
                                             write_rpc_timeout_duration(),
-                                            lightbar_proxy.trigger_lightbar_animation(false),
+                                            lightbar_proxy.trigger_lightbar_notification(inhibited),
                                         )
                                         .await,
                                         Some(Err(_))
@@ -3107,5 +3107,46 @@ mod tests {
             "generic".to_string(),
         ))));
         assert!(!fdo_failed.is_access_denied());
+    }
+
+    #[test]
+    fn issue78_dnd_allows_opted_out_lid_logo_even_when_front_lightbar_is_enabled() {
+        let both_opt_out = LightbarNotifyConfig::from_value(&json!({
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "silent_mode": false,
+                "respect_dnd": false
+            }
+        }));
+        assert!(both_opt_out.enabled_for_mode_with_dnd("ac", false));
+        assert!(
+            both_opt_out.enabled_for_mode_with_dnd("ac", true),
+            "#78: DND must still forward notification when lid_logo.respect_dnd=false even if front lightbar is enabled"
+        );
+
+        let both_respect_dnd = LightbarNotifyConfig::from_value(&json!({
+            "managed": true,
+            "silent_mode": false,
+            "power_settings": {
+                "ac": { "enabled": true }
+            },
+            "lid_logo": {
+                "enabled": true,
+                "notify_enabled": true,
+                "silent_mode": false,
+                "respect_dnd": true
+            }
+        }));
+        assert!(both_respect_dnd.enabled_for_mode_with_dnd("ac", false));
+        assert!(
+            !both_respect_dnd.enabled_for_mode_with_dnd("ac", true),
+            "#78: DND must suppress both zones when lid_logo.respect_dnd=true"
+        );
     }
 }
