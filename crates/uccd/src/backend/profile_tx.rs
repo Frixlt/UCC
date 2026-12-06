@@ -396,11 +396,17 @@ impl LiveUccdBackend {
                 reapply_pending,
                 Some((&self.profile_commit_epoch, commit_epoch)),
             );
-        } else if is_ad_hoc_apply_profile && reapply_pending {
+        } else if is_ad_hoc_apply_profile || matches!(temp_profile_op, TempProfileOp::Set { .. }) {
             self.facade.state_store().commit_transition(|st| {
-                st.applied.mode_reapply_pending = true;
-                if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
-                    *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                st.applied.mode_reapply_pending = reapply_pending;
+                if reapply_pending {
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                } else if !st.applied.durability_unknown
+                    && *st.transition_status == ucc_daemon_core::TransitionStatus::PartialDegraded
+                {
+                    *st.transition_status = ucc_daemon_core::TransitionStatus::Converged;
                 }
             });
         }

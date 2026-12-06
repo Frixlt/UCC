@@ -387,24 +387,39 @@ impl TxJournal {
             file.sync_all()?;
         }
 
-        // Collapse latest WriteState per (tx_id, op_id) without cloning JournalEntry payloads.
-        let mut latest: BTreeMap<(u64, u64), WriteState> = BTreeMap::new();
+        // Collapse latest WriteState per (tx_id, op_id) while tracking whether an op ever
+        // mutated hardware (`ConfirmedApplied` / `OutcomeUnknown`) before ending in `Superseded`.
+        let mut latest: BTreeMap<(u64, u64), (WriteState, bool)> = BTreeMap::new();
         for (tx_id, entry) in &valid_entries {
-            latest.insert((*tx_id, entry.op_id.0), entry.state);
+            let key = (*tx_id, entry.op_id.0);
+            let prev_mutated = latest.get(&key).is_some_and(|(_, m)| *m);
+            let mutated = prev_mutated
+                || matches!(
+                    entry.state,
+                    WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
+                );
+            latest.insert(key, (entry.state, mutated));
         }
         let mut unresolved_tx_ids = Vec::new();
         let mut cur_tx: Option<u64> = None;
+        let mut cur_has_uncompensated_superseded = false;
         let mut scratch: Vec<JournalEntry> = Vec::new();
-        for ((tx_id, op_id), state) in latest {
+        for ((tx_id, op_id), (state, had_hw_mutation)) in latest {
             if cur_tx != Some(tx_id) {
                 if let Some(prev_tx) = cur_tx {
                     let outcome = compute_tx_outcome(&scratch);
-                    if matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied) {
+                    if cur_has_uncompensated_superseded
+                        || matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied)
+                    {
                         unresolved_tx_ids.push(prev_tx);
                     }
                     scratch.clear();
+                    cur_has_uncompensated_superseded = false;
                 }
                 cur_tx = Some(tx_id);
+            }
+            if state == WriteState::Superseded && had_hw_mutation {
+                cur_has_uncompensated_superseded = true;
             }
             scratch.push(JournalEntry {
                 op_id: OpId(op_id),
@@ -417,7 +432,9 @@ impl TxJournal {
         }
         if let Some(prev_tx) = cur_tx {
             let outcome = compute_tx_outcome(&scratch);
-            if matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied) {
+            if cur_has_uncompensated_superseded
+                || matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied)
+            {
                 unresolved_tx_ids.push(prev_tx);
             }
         }

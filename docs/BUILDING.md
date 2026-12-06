@@ -12,7 +12,7 @@ This document covers building the `ucc-rusted` Rust workspace, security and depe
 
 | Component | Minimum Version / Package | Purpose |
 | --- | --- | --- |
-| Rust / Cargo | MSRV `1.89` (`Cargo.toml`), pinned CI/dev toolchain `1.99.1` (`rust-toolchain.toml`, `profile = "minimal"`, components `rustfmt`, `clippy`) | Building all 10 workspace crates (`edition = "2021"`) |
+| Rust / Cargo | MSRV `1.89` (`Cargo.toml`), pinned CI/dev toolchain `1.99.1` (`rust-toolchain.toml`, `profile = "minimal"`, components `rustfmt`, `clippy`) | Building all 12 workspace crates (`edition = "2021"`) |
 | C++ Compiler | C++20 (`g++ >= 9` or compatible Clang) | Building static `libucc-dbus`, `ucc-desktop-support`, and `ucc-gui` |
 | CMake / Ninja | `cmake >= 3.20`, `ninja` | Configuring and building the Qt6 client |
 | Build Tools | `git`, `pkg-config` (`pkgconf`) | Resolving short git commit hash and system libraries |
@@ -38,7 +38,7 @@ Legacy C++ components (`uccd`, C++ CLI, C++ desktop tray, C++ session agent, and
 ```bash
 # Runtime and build dependencies for Rust runtime + standalone Qt6 GUI
 sudo pacman -S --needed base-devel rust cmake ninja git pkgconf \
-  qt6-base qt6-charts systemd-libs dbus polkit hicolor-icon-theme libxcb
+  qt6-base qt6-charts qt6-svg systemd-libs dbus polkit hicolor-icon-theme libxcb
 
 # Optional Wayland runtime and CTest (C++ / Python / GNOME tests)
 sudo pacman -S --needed qt6-wayland python gjs nodejs
@@ -74,7 +74,7 @@ Note: `ucc.spec` requires `cargo >= 1.89`, `rust >= 1.89`, `cmake >= 3.20`, and 
 
 ## 2. Building the Rust Workspace, Auditing, and Offline Tarball
 
-The `Cargo.toml` workspace (current version `1.0.0`, `edition = "2021"`, `rust-version = "1.89"`, `GPL-3.0-or-later`) contains 10 crates:
+The `Cargo.toml` workspace (current version `1.0.0`, `edition = "2021"`, `rust-version = "1.89"`, `GPL-3.0-or-later`) contains 12 crates:
 
 - `crates/ucc-core` — domain models, validation, DTOs;
 - `crates/ucc-config` — loading, atomic writes, `.bak` recovery, offline TCC/legacy import;
@@ -225,9 +225,9 @@ For quick local execution, `./run-preview.sh` configures `build-preview/` with `
 | --- | --- |
 | `cargo run -p xtask -- dist [dest [bin-dir]]` | Stages the full Rust runtime into `dest` (default `<target-dir>/dist`): 7 binaries, man pages (`ucc-cli.1`, `uccd.8`), shell completions, system systemd units (`uccd.service`, `uccd-sleep.service`, `uccd-pre-sleep.service` symlink), user systemd units (`ucc-desktop-tray.service`, `ucc-session-agent.service`), D-Bus/Polkit files, `share/doc/ucc/RELEASE_MANIFEST.json` (SHA-256 checksums), and CycloneDX 1.5 `share/doc/ucc/SBOM.json` |
 | `cargo run -p xtask -- install-runtime <dest> <bin-dir>` | Installs the 7 Rust binaries into `<dest>/bin` and `<dest>/lib/ucc`, plus `ucc-cli.1`, `uccd.8`, and bash/zsh/fish completions; used by `PKGBUILD`, `debian/rules`, and `ucc.spec` |
-| `cargo run -p xtask -- check-versions` | Verifies exact SemVer parity across all 8 manifests: `Cargo.toml`, `CMakeLists.txt`, `PKGBUILD`, `ucc.spec`, `package.nix`, `debian/changelog`, `kernel/uwcc-rs/dkms.conf`, and `kernel/uwcc-rs/packaging/arch/PKGBUILD` |
-| `cargo run -p xtask -- parser-check` | Verifies 8-manifest version parity, JSON validity and duplicate-key absence across 11 repository metadata files, CycloneDX 1.5 SBOM validity, and in-memory offline-importer invariants |
-| `cargo run -p xtask -- release <X.Y.Z[-pre]> [--dry-run] [--tarball <path> \| --sha256 <hex>]` | Updates the version across all 8 manifests (resetting `pkgrel=1` and `Release: 1%{?dist}`), optionally populates `_release_sha256` in `PKGBUILD` from a tarball or 64-hex SHA-256 digest, and refreshes `CHANGELOG.md` if `git-cliff` is installed; `--dry-run` previews without modifying files |
+| `cargo run -p xtask -- check-versions` | Verifies exact SemVer parity across all 9 manifests: `Cargo.toml`, `tools/Cargo.toml`, `CMakeLists.txt`, `PKGBUILD`, `ucc.spec`, `package.nix`, `debian/changelog`, `kernel/uwcc-rs/dkms.conf`, and `kernel/uwcc-rs/packaging/arch/PKGBUILD` |
+| `cargo run -p xtask -- parser-check` | Verifies 9-manifest version parity, JSON validity and duplicate-key absence across 11 repository metadata files, CycloneDX 1.5 SBOM validity, and in-memory offline-importer invariants |
+| `cargo run -p xtask -- release <X.Y.Z[-pre]> [--dry-run] [--tarball <path> \| --sha256 <hex>]` | Updates the version across all 9 manifests (resetting `pkgrel=1` and `Release: 1%{?dist}`), optionally populates `_release_sha256` in `PKGBUILD` from a tarball or 64-hex SHA-256 digest, and refreshes `CHANGELOG.md` if `git-cliff` is installed; `--dry-run` previews without modifying files |
 | `cargo run -p xtask -- completions [out-dir]` | Generates `ucc-cli.bash`, `_ucc-cli`, and `ucc-cli.fish` (default `<target-dir>/completions`) |
 | `cargo run -p xtask -- manpages [out-dir]` | Generates `ucc-cli.1` and stages `uccd.8` (default `<target-dir>/man`) |
 | `cargo run -p xtask -- dist-cli` (alias `assets`) | Generates both shell completions (`<target-dir>/completions`) and man pages (`<target-dir>/man`) |

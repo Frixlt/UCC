@@ -35,7 +35,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 dbus-run-session -- cargo test --workspace --locked --no-fail-fast
 ```
 
-Targeted run for the core daemon, client, and tooling crates (add `-p ucc-hardware -p ucc-lighting` to cover all 10 workspace crates):
+Targeted run for the core daemon, client, and tooling crates (add `-p ucc-hardware -p ucc-lighting` to cover all 12 workspace crates):
 
 ```bash
 dbus-run-session -- cargo test --locked \
@@ -47,7 +47,7 @@ In CI (`.github/workflows/build.yml`), workspace tests run on both the pinned to
 
 ### Rust Workspace Inventory (10 Crates, 121 Integration Targets)
 
-All 10 workspace members declared in `Cargo.toml` are exercised by `dbus-run-session -- cargo test --workspace --locked`:
+All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-session -- cargo test --workspace --locked`:
 
 | Crate | Integration Targets | Integration Suites (`crates/<crate>/tests/`) |
 | --- | ---: | --- |
@@ -61,7 +61,7 @@ All 10 workspace members declared in `Cargo.toml` are exercised by `dbus-run-ses
 | `ucc-session-agent` | 4 | `session_agent_integration`, `session_alerts_state`, `session_lid_and_display`, `session_refresh_and_timeouts` |
 | `ucc-lighting` | 9 | `hid_transport`, `hidraw_linux_transport`, `lighting_device_controls`, `lighting_hidraw_interface`, `lighting_protocol`, `lighting_safety`, `lighting_tests`, `phase1_lighting_fixes`, `windows_hid_transport` |
 | `xtask` | 4 | `build_verification`, `deployment_security`, `maintenance_workflows`, `packaging_contracts` |
-| **Total** | **121** | **10 workspace crates (unit + integration suites)** |
+| **Total** | **121** | **12 workspace crates (unit + integration suites)** |
 
 ---
 

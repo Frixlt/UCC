@@ -631,9 +631,17 @@ def _resolve_pqc_verifier_cmd(repo_root: Path | None, pqc_verifier_bin: Path | N
     env_bin = os.environ.get("UCC_E6_VERIFY_BIN", "").strip()
     if env_bin:
         cand = Path(env_bin)
-        return [str(cand)] if cand.is_file() else None
+        if cand.is_file():
+            return [str(cand)]
+        if not cand.is_absolute() and repo_root is not None:
+            rel_cand = repo_root / cand
+            if rel_cand.is_file():
+                return [str(rel_cand)]
+        return None
     if repo_root is not None:
         for rel in (
+            "tools/target/sim-mode-a/ucc-e6-verify",
+            "tools/target/sim-mode-a/ucc-e6-verify.exe",
             "tools/target/release/ucc-e6-verify",
             "tools/target/release/ucc-e6-verify.exe",
             "tools/target/debug/ucc-e6-verify",

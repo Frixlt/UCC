@@ -4,7 +4,7 @@
 
 ## 1. Адресация на шине и регистрация
 
-На Linux демон `uccd` работает на системной шине D-Bus (`system` bus). При заданной переменной `UCC_ALLOW_SESSION_BUS=1` и запуске от непривилегированного пользователя (`geteuid() != 0`) допускается fallback на сессионную шину (`session` bus). На Windows аналогичная поверхность из 130 методов экспортируется через Windows Named Pipe `\\.\pipe\ucc-rusted` (см. раздел 6).
+На Linux демон `uccd` работает на системной шине D-Bus (`system` bus). При заданной переменной `UCC_ALLOW_SESSION_BUS=1` и запуске от непривилегированного пользователя (`geteuid() != 0`) допускается fallback на сессионную шину (`session` bus). На Windows аналогичная поверхность из 134 методов экспортируется через Windows Named Pipe `\\.\pipe\ucc-rusted` (см. раздел 6).
 
 | Параметр | Основное значение (primary) | Устаревший псевдоним (legacy alias) |
 |---|---|---|
@@ -29,7 +29,7 @@
 
 ## 2. Модель авторизации Polkit и ограничения нагрузки
 
-Авторизация всех 130 методов выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`).
+Авторизация всех 134 методов выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`).
 
 ### Действия Polkit (`AuthAction`)
 
@@ -540,7 +540,7 @@
 
 ## 6. Windows Named Pipe IPC (`crates/ucc-dbus/src/ipc.rs`, `named_pipe.rs`)
 
-На Windows демон обслуживает идентичный набор из 130 методов `UccdBackend` (включая `HasTemporaryFanCurves`) поверх именованного канала `\\.\pipe\ucc-rusted` (`WINDOWS_NAMED_PIPE_PATH`).
+На Windows демон обслуживает идентичный набор из 134 методов `UccdBackend` (включая `HasTemporaryFanCurves`) поверх именованного канала `\\.\pipe\ucc-rusted` (`WINDOWS_NAMED_PIPE_PATH`).
 
 ### Фрейминг и ограничения размера
 

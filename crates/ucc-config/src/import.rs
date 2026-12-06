@@ -1974,7 +1974,13 @@ pub fn write_offline_import_bundle(
                 let mut file = File::from(fd);
                 file.write_all(serialized.as_bytes())?;
                 file.flush()?;
-                nix::unistd::fsync(&file).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
+                loop {
+                    match nix::unistd::fsync(&file) {
+                        Ok(()) => break,
+                        Err(nix::errno::Errno::EINTR) => continue,
+                        Err(e) => return Err(ConfigError::Io(std::io::Error::from(e))),
+                    }
+                }
             }
             #[cfg(not(unix))]
             {

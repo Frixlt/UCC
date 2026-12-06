@@ -12,6 +12,8 @@ use ucc_contracts::{
 };
 
 use crate::executor::ActionExecutor;
+use std::sync::atomic::Ordering;
+
 use crate::lease::{LeaseError, LeaseManager};
 use crate::state::{HardwareHealth, Observation, TransitionStatus};
 
@@ -24,6 +26,14 @@ impl ActionExecutor {
         let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
             return ActionOutcome::Rejected(err);
+        }
+        if self.read_only_preview.load(Ordering::Acquire)
+            && !env.request.payload.is_read_only_preview_exempt()
+        {
+            return ActionOutcome::Rejected(ActionError::non_retryable(
+                ActionErrorCode::ReadOnlyPreview,
+                "mutations are blocked in ReadOnlyPreview mode",
+            ));
         }
 
         let now_ns = self.clock.awake_now().as_nanos();
@@ -274,7 +284,11 @@ impl ActionExecutor {
                         st.desired.active_profile_id = effective_id.clone();
                         st.desired.revisions.profile_gen =
                             st.desired.revisions.profile_gen.saturating_add(1);
-                        if !st.applied.mode_reapply_pending {
+                        if !st.applied.mode_reapply_pending
+                            && !st.applied.durability_unknown
+                            && (self.hardware_port.is_some()
+                                || *st.transition_status != TransitionStatus::Unknown)
+                        {
                             *st.transition_status = TransitionStatus::Converged;
                         }
                     }
@@ -308,7 +322,10 @@ impl ActionExecutor {
             ActionPayload::Core(CoreCommand::ClearTempProfile) => {
                 let revoked = self
                     .lease_manager
-                    .revoke_profile_bound_authorized(&LeaseResource::TempProfile, &env.auth);
+                    .revoke_profile_bound_authorized_with_snapshots(
+                        &LeaseResource::TempProfile,
+                        &env.auth,
+                    );
                 match self.reconcile_temp_profile_locked(now_ns) {
                     Ok(changed) => {
                         let rev = if changed.is_some() {
@@ -350,6 +367,7 @@ impl ActionExecutor {
                                 correlation_id: env.correlation_id,
                             }
                         } else {
+                            self.lease_manager.restore_removed_snapshots(revoked);
                             ActionOutcome::Rejected(err)
                         }
                     }
@@ -446,7 +464,11 @@ impl ActionExecutor {
                                     st.desired.active_profile_id = effective_id.clone();
                                     st.desired.revisions.profile_gen =
                                         st.desired.revisions.profile_gen.saturating_add(1);
-                                    if !st.applied.mode_reapply_pending {
+                                    if !st.applied.mode_reapply_pending
+                                        && !st.applied.durability_unknown
+                                        && (self.hardware_port.is_some()
+                                            || *st.transition_status != TransitionStatus::Unknown)
+                                    {
                                         *st.transition_status = TransitionStatus::Converged;
                                     }
                                 }
@@ -494,15 +516,16 @@ impl ActionExecutor {
                 }
                 match self
                     .lease_manager
-                    .release_authorized(lease_id, &env.auth, now_ns)
+                    .release_authorized_with_snapshot(lease_id, &env.auth, now_ns)
                 {
-                    Ok(handle) => {
-                        if handle.resource == LeaseResource::TempProfile {
+                    Ok(lease_snap) => {
+                        let handle_id = lease_snap.handle().lease_id;
+                        if lease_snap.handle().resource == LeaseResource::TempProfile {
                             match self.reconcile_temp_profile_locked(now_ns) {
                                 Ok(changed) => {
                                     let snap = self.state_store.load();
                                     let data = json!({
-                                        "released_lease_id": handle.lease_id,
+                                        "released_lease_id": handle_id,
                                         "effective_profile_id": snap.desired.active_profile_id,
                                     });
                                     if changed.is_some() && snap.applied.mode_reapply_pending {
@@ -529,6 +552,8 @@ impl ActionExecutor {
                                             correlation_id: env.correlation_id,
                                         }
                                     } else {
+                                        self.lease_manager
+                                            .restore_removed_snapshots(vec![lease_snap]);
                                         ActionOutcome::Rejected(err)
                                     }
                                 }
@@ -536,7 +561,7 @@ impl ActionExecutor {
                         } else {
                             ActionOutcome::Applied {
                                 generation: pub_rev,
-                                data: json!({ "released_lease_id": handle.lease_id }),
+                                data: json!({ "released_lease_id": handle_id }),
                             }
                         }
                     }

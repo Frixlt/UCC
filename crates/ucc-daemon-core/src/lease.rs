@@ -354,6 +354,18 @@ impl LeaseManager {
         caller: &AuthContext,
         now_awake_ns: u64,
     ) -> Result<LeaseHandle, LeaseError> {
+        self.release_authorized_with_snapshot(lease_id, caller, now_awake_ns)
+            .map(|snap| snap.handle)
+    }
+
+    /// Authorized release returning a [`LeaseSnapshot`] so callers can restore the lease on
+    /// downstream hardware/reconcile failure.
+    pub fn release_authorized_with_snapshot(
+        &self,
+        lease_id: u64,
+        caller: &AuthContext,
+        now_awake_ns: u64,
+    ) -> Result<LeaseSnapshot, LeaseError> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_expired_locked(&mut st, now_awake_ns);
         let Some(existing) = st.leases.get(&lease_id) else {
@@ -378,12 +390,16 @@ impl LeaseManager {
             .leases
             .remove(&lease_id)
             .ok_or(LeaseError::NotFound { lease_id })?;
-        st.core_lease_ids.remove(&lease_id);
+        let is_core = st.core_lease_ids.remove(&lease_id);
         if st.leases.is_empty() {
             st.min_expiry_awake_ns = u64::MAX;
         }
         st.generation = st.generation.saturating_add(1);
-        Ok(removed)
+        Ok(LeaseSnapshot {
+            replaced_by_seq: removed.acquired_seq,
+            handle: removed,
+            is_core,
+        })
     }
 
     /// Renews TTL of an active lease (`M16 §4.4`).
@@ -522,15 +538,44 @@ impl LeaseManager {
         resource: &LeaseResource,
         caller: &AuthContext,
     ) -> Vec<LeaseHandle> {
+        self.revoke_profile_bound_authorized_with_snapshots(resource, caller)
+            .into_iter()
+            .map(|s| s.handle)
+            .collect()
+    }
+
+    /// Authorized revoke returning [`LeaseSnapshot`]s so callers can restore removed leases if
+    /// downstream hardware reconciliation fails.
+    pub fn revoke_profile_bound_authorized_with_snapshots(
+        &self,
+        resource: &LeaseResource,
+        caller: &AuthContext,
+    ) -> Vec<LeaseSnapshot> {
         let is_admin =
             caller.trust_zone == TrustZone::Zone1Core || caller.principal.is_privileged_admin();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = Self::extract_matching(&mut st, |h| {
-            h.scope == LeaseScope::ExplicitOrProfileBound
-                && &h.resource == resource
-                && h.priority <= LeasePriority::HardwareKey
-                && (is_admin || h.principal == caller.principal.quota_key)
-        });
+        let ids: Vec<u64> = st
+            .leases
+            .iter()
+            .filter(|(_, h)| {
+                h.scope == LeaseScope::ExplicitOrProfileBound
+                    && &h.resource == resource
+                    && h.priority <= LeasePriority::HardwareKey
+                    && (is_admin || h.principal == caller.principal.quota_key)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        let mut removed = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(handle) = st.leases.remove(&id) {
+                let is_core = st.core_lease_ids.remove(&id);
+                removed.push(LeaseSnapshot {
+                    replaced_by_seq: handle.acquired_seq,
+                    handle,
+                    is_core,
+                });
+            }
+        }
         if !removed.is_empty() {
             if st.leases.is_empty() {
                 st.min_expiry_awake_ns = u64::MAX;
@@ -538,6 +583,36 @@ impl LeaseManager {
             st.generation = st.generation.saturating_add(1);
         }
         removed
+    }
+
+    /// Restores leases previously removed by [`Self::release_authorized_with_snapshot`] or
+    /// [`Self::revoke_profile_bound_authorized_with_snapshots`] when downstream hardware
+    /// reconciliation fails. Skips any lease ID already re-occupied by a newer lease.
+    pub fn restore_removed_snapshots(&self, snapshots: Vec<LeaseSnapshot>) {
+        if snapshots.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut restored_any = false;
+        for snap in snapshots {
+            let lease_id = snap.handle.lease_id;
+            if st.leases.contains_key(&lease_id) {
+                continue;
+            }
+            if let Some(exp) = snap.handle.expires_at_awake_ns {
+                st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
+            }
+            if snap.is_core {
+                st.core_lease_ids.insert(lease_id);
+            } else {
+                st.core_lease_ids.remove(&lease_id);
+            }
+            st.leases.insert(lease_id, snap.handle);
+            restored_any = true;
+        }
+        if restored_any {
+            st.generation = st.generation.saturating_add(1);
+        }
     }
 
     /// Restores a previously snapshotted lease returned by [`Self::acquire_with_previous`]

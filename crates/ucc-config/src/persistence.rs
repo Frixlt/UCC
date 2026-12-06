@@ -487,7 +487,13 @@ mod unix_io {
             if take_unix_io_fault(UnixIoFault::FileSyncEio) {
                 return Err(ConfigError::Io(std::io::Error::from(Errno::EIO)));
             }
-            fsync(&temp_file).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
+            loop {
+                match fsync(&temp_file) {
+                    Ok(()) => break,
+                    Err(Errno::EINTR) => continue,
+                    Err(e) => return Err(ConfigError::Io(std::io::Error::from(e))),
+                }
+            }
         }
 
         Ok(guard)

@@ -459,7 +459,6 @@ impl ProfileTxEngine {
             && entries
                 .iter()
                 .any(|e| e.state == WriteState::ConfirmedApplied);
-        let latest_gen = self.latest_profile_gen.load(Ordering::Acquire);
         use PersistOutcome as P;
         let committed = matches!(persist, P::Durable | P::AppliedButDurabilityUnknown { .. });
         let compact_ok = !committed || !any_hw_applied || journal_write_degraded;
@@ -469,10 +468,10 @@ impl ProfileTxEngine {
             PersistOutcome::Durable => {
                 let (mut pending, mut dur_unknown) = (false, degraded);
                 self.state_store.commit_transition(|st| {
-                    let is_newest_desired = req.generation >= st.desired.revisions.profile_gen
-                        && req.generation >= latest_gen;
-                    let is_newest_committed =
-                        req.generation >= st.applied.committed_gen && req.generation >= latest_gen;
+                    let lg = self.latest_profile_gen.load(Ordering::Acquire);
+                    let is_newest_desired =
+                        req.generation >= st.desired.revisions.profile_gen.max(lg);
+                    let is_newest_committed = req.generation >= st.applied.committed_gen.max(lg);
                     if is_newest_desired {
                         st.desired.base_profile_id = req.target_profile_id.clone();
                         st.desired.active_profile_id = req.target_profile_id.clone();
@@ -529,10 +528,10 @@ impl ProfileTxEngine {
             PersistOutcome::AppliedButDurabilityUnknown { reason } => {
                 let mut pending = false;
                 self.state_store.commit_transition(|st| {
-                    let is_newest_desired = req.generation >= st.desired.revisions.profile_gen
-                        && req.generation >= latest_gen;
-                    let is_newest_committed =
-                        req.generation >= st.applied.committed_gen && req.generation >= latest_gen;
+                    let lg = self.latest_profile_gen.load(Ordering::Acquire);
+                    let is_newest_desired =
+                        req.generation >= st.desired.revisions.profile_gen.max(lg);
+                    let is_newest_committed = req.generation >= st.applied.committed_gen.max(lg);
                     if is_newest_desired {
                         st.desired.base_profile_id = req.target_profile_id.clone();
                         st.desired.active_profile_id = req.target_profile_id.clone();

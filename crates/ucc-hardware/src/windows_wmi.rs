@@ -567,19 +567,21 @@ impl WindowsWmiEcBackend {
 
     fn rollback_custom_mode_0x1a_locked(
         &self,
-        _guard: &MutexGuard<'_, ()>,
+        guard: &MutexGuard<'_, ()>,
         snapshot: &CustomMode0x1aSnapshot,
         clear_boost_on_restore: bool,
     ) {
         if let Some(prev) = snapshot.prev_fan_mode {
-            let restored = if clear_boost_on_restore {
-                prev & !ec_reg::FAN_BOOST_BIT
-            } else {
-                prev
-            };
-            let _ = self
-                .transport
-                .write_ec_byte(ec_reg::FAN_MANUAL_MODE, restored);
+            let mut mask = ec_reg::FAN_MANUAL_MODE_BIT
+                | uwcc_ec_reg::FAN_MODE_TURBO_BIT
+                | uwcc_ec_reg::FAN_MODE_HIGH_BIT;
+            let mut set_bits = prev & mask;
+            if clear_boost_on_restore {
+                mask |= ec_reg::FAN_BOOST_BIT;
+                set_bits &= !ec_reg::FAN_BOOST_BIT;
+            }
+            let _ =
+                self.rmw_ec_bits_locked(guard, ec_reg::FAN_MANUAL_MODE, set_bits, mask & !set_bits);
         }
         if let Some(prev) = snapshot.prev_0706 {
             let _ = self
@@ -587,17 +589,29 @@ impl WindowsWmiEcBackend {
                 .write_ec_byte(uwcc_ec_reg::CUSTOM_MODE_0706, prev);
         }
         if let Some(prev) = snapshot.prev_cume {
-            let _ = self
-                .transport
-                .write_ec_byte(ec_reg::CUSTOM_MODE_ENABLE, prev);
+            let mask = ec_reg::CUSTOM_MODE_CUME_BIT;
+            let set_bits = prev & mask;
+            let _ = self.rmw_ec_bits_locked(
+                guard,
+                ec_reg::CUSTOM_MODE_ENABLE,
+                set_bits,
+                mask & !set_bits,
+            );
         }
         if let Some(prev) = snapshot.prev_ctrl {
-            let _ = self
-                .transport
-                .write_ec_byte(uwcc_ec_reg::CUSTOM_MODE_CTRL, prev);
+            let mask = uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT;
+            let set_bits = prev & mask;
+            let _ = self.rmw_ec_bits_locked(
+                guard,
+                uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                set_bits,
+                mask & !set_bits,
+            );
         }
         if let Some(prev) = snapshot.prev_ap_oem {
-            let _ = self.transport.write_ec_byte(ec_reg::AP_OEM, prev);
+            let mask = ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
+            let set_bits = prev & mask;
+            let _ = self.rmw_ec_bits_locked(guard, ec_reg::AP_OEM, set_bits, mask & !set_bits);
         }
     }
 
@@ -1313,16 +1327,17 @@ impl PlatformBackend for WindowsWmiEcBackend {
         if self.is_chassis_0x1a_locked(&guard)? {
             match value {
                 1 | 2 => {
-                    let mut mutated = [(0u16, 0u8); 4];
+                    let mut mutated = [(0u16, 0u8, 0u8); 4];
                     let mut mutated_len = 0usize;
                     let mut rmw_tracked =
                         |addr: u16, set_bits: u8, clear_bits: u8| -> Result<(), PlatformError> {
+                            let mask = set_bits | clear_bits;
                             let prev = self.transport.read_ec_byte(addr)?;
                             let next = (prev & !clear_bits) | set_bits;
                             if next != prev {
                                 self.transport.write_ec_byte(addr, next)?;
                                 if mutated_len < mutated.len() {
-                                    mutated[mutated_len] = (addr, prev);
+                                    mutated[mutated_len] = (addr, mask, prev & mask);
                                     mutated_len += 1;
                                 }
                             }
@@ -1375,8 +1390,13 @@ impl PlatformBackend for WindowsWmiEcBackend {
                     })();
 
                     if let Err(err) = res {
-                        for &(addr, prev) in mutated[..mutated_len].iter().rev() {
-                            let _ = self.transport.write_ec_byte(addr, prev);
+                        for &(addr, mask, prev_masked) in mutated[..mutated_len].iter().rev() {
+                            let _ = self.rmw_ec_bits_locked(
+                                &guard,
+                                addr,
+                                prev_masked,
+                                mask & !prev_masked,
+                            );
                         }
                         return Err(err);
                     }

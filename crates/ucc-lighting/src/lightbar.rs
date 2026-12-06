@@ -1200,6 +1200,7 @@ impl LightbarController {
         let prof = *self.current_profile();
         if !self.config.managed
             || !prof.enabled
+            || prof.brightness_val == 0
             || self.animating
             || (!force && self.config.silent_mode)
         {

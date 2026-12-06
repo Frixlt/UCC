@@ -686,7 +686,16 @@ pub struct RealProcessRunner;
 
 impl ProcessRunner for RealProcessRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<ProcessOutput, std::io::Error> {
-        let output = std::process::Command::new(program).args(args).output()?;
+        if !std::path::Path::new(program).is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("program path must be absolute: {program}"),
+            ));
+        }
+        let output = std::process::Command::new(program)
+            .env_clear()
+            .args(args)
+            .output()?;
         Ok(ProcessOutput {
             status_code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8(output.stdout)

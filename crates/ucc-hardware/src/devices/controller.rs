@@ -76,6 +76,8 @@ pub fn default_process_runner() -> ProcessRunner {
             return false;
         };
         let mut child = match std::process::Command::new(resolved)
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
