@@ -249,22 +249,22 @@ class ArchDocsConsistencyTests(unittest.TestCase):
         live_count = check_arch_docs.parse_versioned_manifests_count(
             (REPO_ROOT / check_arch_docs.XTASK_MAIN_REL).read_text(encoding="utf-8")
         )
-        self.assertEqual(live_count, 9)
+        self.assertEqual(live_count, 10)
 
         with tempfile.TemporaryDirectory() as tmp:
             copy_root = Path(tmp) / "repo"
             _copy_minimal_repo_fixture(copy_root)
-            # Corrupt AGENTS.md to claim stale 8 manifests
+            # Corrupt AGENTS.md to claim stale 9 manifests
             agents_path = copy_root / check_arch_docs.AGENTS_REL
             agents_path.write_text(
                 agents_path.read_text(encoding="utf-8").replace(
-                    "syncs all 9 manifests", "syncs all 8 manifests"
+                    "syncs all 10 manifests", "syncs all 9 manifests"
                 ),
                 encoding="utf-8",
             )
             errors = check_arch_docs.check_repo_consistency(copy_root, mode="design")
             self.assertTrue(
-                any("syncs all 9 manifests" in e for e in errors),
+                any("syncs all 10 manifests" in e for e in errors),
                 f"Expected dynamic manifest parity error, got: {errors}",
             )
 
@@ -2184,18 +2184,18 @@ acceptance_tests = ["test_x"]
                 f"Expected parse_dbus_interface error, got: {errors}",
             )
 
-        # 3. Digit boundary (?<!\d) rejects "19 манифестов" when live count is 9
+        # 3. Digit boundary (?<!\d) rejects "110 манифестов" when live count is 10
         with tempfile.TemporaryDirectory() as tmp:
             copy_root = Path(tmp) / "repo"
             _copy_minimal_repo_fixture(copy_root)
             plan_path = copy_root / check_arch_docs.PLAN_REL
             plan_text = plan_path.read_text(encoding="utf-8")
-            plan_text = plan_text.replace("9 версионируемых манифестов", "19 версионируемых манифестов")
-            plan_text = plan_text.replace("9 манифестов", "19 манифестов")
+            plan_text = plan_text.replace("10 версионируемых манифестов", "110 версионируемых манифестов")
+            plan_text = plan_text.replace("10 манифестов", "110 манифестов")
             plan_path.write_text(plan_text, encoding="utf-8")
             errors = check_arch_docs.check_repo_consistency(copy_root, mode="design")
             self.assertTrue(
-                any("Master Plan missing `9 манифестов` reference" in e for e in errors),
+                any("Master Plan missing `10 манифестов` reference" in e for e in errors),
                 f"Expected digit-boundary manifest parity error, got: {errors}",
             )
 

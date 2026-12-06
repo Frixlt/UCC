@@ -209,13 +209,7 @@ def _strip_rust_comments(text: str) -> str:
                     i = end_pos
                 continue
 
-        # Rust char and byte-char literals: b?'(?:\\.|[^'\\])'
-        if ch == "b" and not prev_is_ident and i + 1 < n and text[i + 1] == "'":
-            char_match = _RUST_CHAR_LITERAL_RE.match(text, i + 1)
-            if char_match is not None:
-                out.append(text[i : char_match.end()])
-                i = char_match.end()
-                continue
+        # Rust char and byte-char literals: '(?:\\.|[^'\\])'
         if ch == "'":
             char_match = _RUST_CHAR_LITERAL_RE.match(text, i)
             if char_match is not None:
@@ -256,77 +250,6 @@ def _strip_rust_comments(text: str) -> str:
                         out.append("\n")
                     i += 1
             continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _mask_rust_strings_outside_zbus_attrs(text: str) -> str:
-    """Mask string literals outside `#[zbus(...)]` attributes so fake attrs/cfg(test) in strings are ignored."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    zbus_paren_depth = 0
-    while i < n:
-        ch = text[i]
-        prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
-
-        if zbus_paren_depth == 0 and text.startswith("#[zbus(", i):
-            out.append("#[zbus(")
-            i += 7
-            zbus_paren_depth = 1
-            continue
-
-        # Rust raw string literals: [bc]?r(#*)"..."\1
-        if not prev_is_ident and (
-            ch == "r" or (ch in ("b", "c") and i + 1 < n and text[i + 1] == "r")
-        ):
-            prefix_end = i + 1 if ch == "r" else i + 2
-            j = prefix_end
-            while j < n and text[j] == "#":
-                j += 1
-            if j < n and text[j] == '"':
-                hashes = j - prefix_end
-                closing = '"' + ("#" * hashes)
-                end_idx = text.find(closing, j + 1)
-                end_pos = n if end_idx == -1 else end_idx + len(closing)
-                out.append(text[i:end_pos] if zbus_paren_depth > 0 else '""')
-                i = end_pos
-                continue
-
-        # Rust char and byte-char literals: b?'(?:\\.|[^'\\])'
-        if ch == "b" and not prev_is_ident and i + 1 < n and text[i + 1] == "'":
-            char_match = _RUST_CHAR_LITERAL_RE.match(text, i + 1)
-            if char_match is not None:
-                out.append(text[i : char_match.end()])
-                i = char_match.end()
-                continue
-        if ch == "'":
-            char_match = _RUST_CHAR_LITERAL_RE.match(text, i)
-            if char_match is not None:
-                out.append(char_match.group(0))
-                i = char_match.end()
-                continue
-
-        if ch == '"':
-            start = i
-            i += 1
-            while i < n:
-                c = text[i]
-                i += 1
-                if c == "\\" and i < n:
-                    i += 1
-                elif c == '"':
-                    break
-            out.append(text[start:i] if zbus_paren_depth > 0 else '""')
-            continue
-
-        if zbus_paren_depth > 0:
-            if ch == "(":
-                zbus_paren_depth += 1
-            elif ch == ")":
-                zbus_paren_depth -= 1
-
         out.append(ch)
         i += 1
     return "".join(out)

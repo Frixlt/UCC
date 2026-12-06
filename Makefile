@@ -70,7 +70,7 @@ check-gui-ldd:
 clean:
 	@echo "Cleaning build artifacts..."
 	@rm -rf build dist
-	@find . \( -name .git -o -name target \) -prune -o -name "CMakeCache.txt" -delete -o -name "CMakeFiles" -type d -prune -exec rm -rf {} + 2>/dev/null || true
+	@find . \( -name .git -o -name target \) -prune -o -name "CMakeCache.txt" -type f -exec rm -f {} + -o -name "CMakeFiles" -type d -prune -exec rm -rf {} + 2>/dev/null || true
 	@echo "Clean complete"
 
 distclean: clean
@@ -84,12 +84,11 @@ dist:
 	@mkdir -p dist
 	@rm -rf $(DIST_TMPDIR); mkdir -p $(DIST_TMPDIR)
 	@echo "Preparing source tree in $(DIST_TMPDIR)/ucc-$(VERSION)..."
-	@git archive --format=tar --prefix=ucc-$(VERSION)/ HEAD | tar xf - -C $(DIST_TMPDIR)
+	@bash -euo pipefail -c 'git archive --format=tar --prefix="ucc-$(VERSION)/" HEAD | tar xf - -C "$(DIST_TMPDIR)"'
 	@printf '%s\n' "$(GITHASH)" > $(DIST_TMPDIR)/ucc-$(VERSION)/.release-commit
 	@bash contrib/package-rust-vendor.sh $(DIST_TMPDIR)/ucc-$(VERSION)
-	@SOURCE_DATE_EPOCH="$$(git log -1 --format=%ct HEAD 2>/dev/null || date +%s)"; \
-	tar --sort=name --mtime="@$$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
-	  -cf - -C $(DIST_TMPDIR) ucc-$(VERSION) | gzip -n > dist/$(ARCHIVE)
+	@SOURCE_DATE_EPOCH="$$(git log -1 --format=%ct HEAD 2>/dev/null || date +%s)" \
+	  bash -euo pipefail -c 'tar --sort=name --mtime="@$$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -cf - -C "$(DIST_TMPDIR)" "ucc-$(VERSION)" | gzip -n > "dist/$(ARCHIVE)"'
 	@rm -rf $(DIST_TMPDIR)
 	@echo "Created dist/$(ARCHIVE)"
 	@cd dist && sha256sum $(ARCHIVE) > $(ARCHIVE).sha256

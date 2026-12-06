@@ -21,7 +21,7 @@ struct ModinfoCacheEntry {
 static MODINFO_CACHE: OnceLock<Mutex<Option<ModinfoCacheEntry>>> = OnceLock::new();
 const MODINFO_CACHE_TTL_NS: u64 = 60 * 1_000_000_000;
 const MODINFO_TIMEOUT: Duration = Duration::from_secs(2);
-use ucc_hardware::classify_manufacturer;
+use ucc_hardware::{classify_manufacturer, dgpu_to_legacy_json_string, igpu_to_legacy_json_string};
 
 impl LiveUccdBackend {
     fn read_dmi_field(&self, field: &str) -> String {
@@ -877,11 +877,6 @@ impl LiveUccdBackend {
     pub(super) fn get_dgpu_info_values_json_impl(&self) -> String {
         const UNKNOWN_DGPU_JSON: &str = r#"{"vendor":"unknown","temp":-1.0,"coreFrequency":-1.0,"maxCoreFrequency":-1.0,"powerDraw":-1.0,"perfLimitReason":"","grClockOffsetMHz":-999}"#;
 
-        #[inline]
-        fn finite_or_sentinel(v: Option<f64>) -> f64 {
-            v.filter(|x| x.is_finite()).unwrap_or(-1.0)
-        }
-
         #[derive(serde::Serialize)]
         struct UnknownDGpuDto {
             vendor: &'static str,
@@ -902,96 +897,13 @@ impl LiveUccdBackend {
             dynamic_boost_w: Option<i32>,
         }
 
-        #[derive(serde::Serialize)]
-        struct DGpuLegacyDto {
-            vendor: &'static str,
-            #[serde(rename = "isSleeping")]
-            is_sleeping: bool,
-            #[serde(rename = "d0MetricsUsage")]
-            d0_metrics_usage: bool,
-            temp: f64,
-            #[serde(rename = "coreFrequency")]
-            core_frequency: f64,
-            #[serde(rename = "maxCoreFrequency")]
-            max_core_frequency: f64,
-            #[serde(rename = "vramFrequency")]
-            vram_frequency: f64,
-            #[serde(rename = "powerDraw")]
-            power_draw: f64,
-            #[serde(rename = "maxPowerLimit")]
-            max_power_limit: f64,
-            #[serde(rename = "enforcedPowerLimit")]
-            enforced_power_limit: f64,
-            #[serde(rename = "computeUtilPct")]
-            compute_util_pct: i64,
-            #[serde(rename = "memoryUtilPct")]
-            memory_util_pct: i64,
-            #[serde(rename = "vramUsedMiB")]
-            vram_used_mib: i64,
-            #[serde(rename = "vramTotalMiB")]
-            vram_total_mib: i64,
-            #[serde(rename = "perfLimitReason")]
-            perf_limit_reason: String,
-            #[serde(rename = "encoderUtilPct")]
-            encoder_util_pct: i64,
-            #[serde(rename = "decoderUtilPct")]
-            decoder_util_pct: i64,
-            #[serde(rename = "currentPstate")]
-            current_pstate: i64,
-            #[serde(rename = "grClockOffsetMHz")]
-            gr_clock_offset_mhz: i64,
-            #[serde(rename = "memClockOffsetMHz")]
-            mem_clock_offset_mhz: i64,
-            #[serde(rename = "coreVoltageMv")]
-            core_voltage_mv: i64,
-            #[serde(rename = "ctgpW", skip_serializing_if = "Option::is_none")]
-            ctgp_w: Option<i32>,
-            #[serde(rename = "dynamicBoostW", skip_serializing_if = "Option::is_none")]
-            dynamic_boost_w: Option<i32>,
-        }
-
         if !self.sensor_data_collection.load(Ordering::SeqCst) {
             return UNKNOWN_DGPU_JSON.to_string();
         }
 
-        let mut dgpu_dto = {
+        let dgpu_snapshot = {
             let guard = self.read_rw(&self.latest_telemetry);
-            guard.as_ref().and_then(|snap| {
-                snap.dgpu.as_ref().map(|sample| DGpuLegacyDto {
-                    vendor: sample.vendor.as_str(),
-                    is_sleeping: sample.is_sleeping,
-                    d0_metrics_usage: sample.d0_metrics_usage,
-                    temp: finite_or_sentinel(sample.temp_c),
-                    core_frequency: finite_or_sentinel(sample.core_freq_mhz),
-                    max_core_frequency: finite_or_sentinel(sample.max_core_freq_mhz),
-                    vram_frequency: finite_or_sentinel(sample.vram_freq_mhz),
-                    power_draw: finite_or_sentinel(sample.power_w),
-                    max_power_limit: finite_or_sentinel(sample.max_power_limit_w),
-                    enforced_power_limit: finite_or_sentinel(sample.enforced_power_limit_w),
-                    compute_util_pct: sample.compute_util_pct.map(i64::from).unwrap_or(-1),
-                    memory_util_pct: sample.memory_util_pct.map(i64::from).unwrap_or(-1),
-                    vram_used_mib: sample
-                        .vram_used_mib
-                        .and_then(|v| i64::try_from(v).ok())
-                        .unwrap_or(-1),
-                    vram_total_mib: sample
-                        .vram_total_mib
-                        .and_then(|v| i64::try_from(v).ok())
-                        .unwrap_or(-1),
-                    perf_limit_reason: sample.perf_limit_reason.clone().unwrap_or_default(),
-                    encoder_util_pct: sample.encoder_util_pct.map(i64::from).unwrap_or(-1),
-                    decoder_util_pct: sample.decoder_util_pct.map(i64::from).unwrap_or(-1),
-                    current_pstate: sample.current_pstate.map(i64::from).unwrap_or(-1),
-                    gr_clock_offset_mhz: sample.gr_clock_offset_mhz.map(i64::from).unwrap_or(-999),
-                    mem_clock_offset_mhz: sample
-                        .mem_clock_offset_mhz
-                        .map(i64::from)
-                        .unwrap_or(-999),
-                    core_voltage_mv: sample.core_voltage_mv.map(i64::from).unwrap_or(-1),
-                    ctgp_w: None,
-                    dynamic_boost_w: None,
-                })
-            })
+            guard.as_ref().and_then(|snap| snap.dgpu.clone())
         };
 
         let (ctgp_w, dynamic_boost_w) = if self.platform.is_available()
@@ -1006,10 +918,8 @@ impl LiveUccdBackend {
             (None, None)
         };
 
-        if let Some(ref mut dto) = dgpu_dto {
-            dto.ctgp_w = ctgp_w;
-            dto.dynamic_boost_w = dynamic_boost_w;
-            return serde_json::to_string(dto).unwrap_or_else(|_| UNKNOWN_DGPU_JSON.to_string());
+        if let Some(ref sample) = dgpu_snapshot {
+            return dgpu_to_legacy_json_string(sample, ctgp_w, dynamic_boost_w);
         }
 
         if ctgp_w.is_none() && dynamic_boost_w.is_none() {
@@ -1033,39 +943,13 @@ impl LiveUccdBackend {
     pub(super) fn get_igpu_info_values_json_impl(&self) -> String {
         const UNKNOWN_IGPU_JSON: &str = r#"{"vendor":"unknown","temp":-1.0,"coreFrequency":-1.0,"maxCoreFrequency":-1.0,"powerDraw":-1.0}"#;
 
-        #[inline]
-        fn finite_or_sentinel(v: Option<f64>) -> f64 {
-            v.filter(|x| x.is_finite()).unwrap_or(-1.0)
-        }
-
-        #[derive(serde::Serialize)]
-        struct IGpuLegacyDto {
-            vendor: &'static str,
-            temp: f64,
-            #[serde(rename = "coreFrequency")]
-            core_frequency: f64,
-            #[serde(rename = "maxCoreFrequency")]
-            max_core_frequency: f64,
-            #[serde(rename = "powerDraw")]
-            power_draw: f64,
-        }
-
         if self.sensor_data_collection.load(Ordering::SeqCst) {
-            let igpu_dto = {
+            let igpu_snapshot = {
                 let guard = self.read_rw(&self.latest_telemetry);
-                guard.as_ref().and_then(|snap| {
-                    snap.igpu.as_ref().map(|sample| IGpuLegacyDto {
-                        vendor: sample.vendor.as_str(),
-                        temp: finite_or_sentinel(sample.temp_c),
-                        core_frequency: finite_or_sentinel(sample.core_freq_mhz),
-                        max_core_frequency: finite_or_sentinel(sample.max_core_freq_mhz),
-                        power_draw: finite_or_sentinel(sample.power_w),
-                    })
-                })
+                guard.as_ref().and_then(|snap| snap.igpu.clone())
             };
-            if let Some(dto) = igpu_dto {
-                return serde_json::to_string(&dto)
-                    .unwrap_or_else(|_| UNKNOWN_IGPU_JSON.to_string());
+            if let Some(ref sample) = igpu_snapshot {
+                return igpu_to_legacy_json_string(sample);
             }
         }
         UNKNOWN_IGPU_JSON.to_string()

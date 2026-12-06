@@ -435,19 +435,134 @@ pub fn extract_variant_i32(v: &OwnedValue) -> Option<i32> {
     extract_value_i32(v)
 }
 
-#[derive(serde::Deserialize)]
+struct TolerantOptF64(Option<f64>);
+
+impl<'de> serde::Deserialize<'de> for TolerantOptF64 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = TolerantOptF64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(Some(v as f64)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(Some(v as f64)))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(Some(v)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(TolerantOptF64(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TolerantOptF64(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(TolerantOptF64(None))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 struct CpuPowerDrawDto {
-    #[serde(rename = "powerDraw")]
     power_draw: Option<f64>,
 }
 
-#[derive(serde::Deserialize)]
+impl<'de> serde::Deserialize<'de> for CpuPowerDrawDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CpuPowerDrawDto;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("CPU power JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut power_draw = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "powerDraw" {
+                        power_draw = map.next_value::<TolerantOptF64>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(CpuPowerDrawDto { power_draw })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 struct GpuTelemetryDto {
     temp: Option<f64>,
-    #[serde(rename = "coreFrequency", alias = "coreFreq")]
     core_frequency: Option<f64>,
-    #[serde(rename = "powerDraw")]
+    core_freq_fallback: Option<f64>,
     power_draw: Option<f64>,
+}
+
+impl<'de> serde::Deserialize<'de> for GpuTelemetryDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = GpuTelemetryDto;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("GPU telemetry JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut temp = None;
+                let mut core_frequency = None;
+                let mut core_freq_fallback = None;
+                let mut power_draw = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "temp" => temp = map.next_value::<TolerantOptF64>()?.0,
+                        "coreFrequency" => core_frequency = map.next_value::<TolerantOptF64>()?.0,
+                        "coreFreq" => core_freq_fallback = map.next_value::<TolerantOptF64>()?.0,
+                        "powerDraw" => power_draw = map.next_value::<TolerantOptF64>()?.0,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(GpuTelemetryDto {
+                    temp,
+                    core_frequency,
+                    core_freq_fallback,
+                    power_draw,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 fn f64_to_nonneg_i32(v: f64) -> Option<i32> {
@@ -460,7 +575,9 @@ fn parse_gpu_telemetry_json(raw: &str) -> (Option<i32>, Option<i32>, Option<f64>
     };
     (
         dto.temp.and_then(f64_to_nonneg_i32),
-        dto.core_frequency.and_then(f64_to_nonneg_i32),
+        dto.core_frequency
+            .or(dto.core_freq_fallback)
+            .and_then(f64_to_nonneg_i32),
         dto.power_draw.filter(|&p| p.is_finite() && p >= 0.0),
     )
 }
