@@ -2272,7 +2272,11 @@ impl LiveUccdBackend {
             let mut kb = self.lock_mutex(&self.keyboard_ctrl);
             let _ = kb.init();
             if let Some(ref states) = kb_states {
-                if !states.is_empty() && kb.is_available() && !should_abort() {
+                if !states.is_empty()
+                    && kb.is_available()
+                    && !should_abort()
+                    && !self.is_ec_poisoned()
+                {
                     let _ = kb.apply_states(states);
                 }
             }
@@ -2288,7 +2292,10 @@ impl LiveUccdBackend {
         let lightbar_started = self.clock.now();
         if let Some(ref lb_cfg) = lb_val {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
+            if self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 self.lightbar_animating.store(false, Ordering::SeqCst);
                 return;
             }
@@ -2733,7 +2740,7 @@ impl LiveUccdBackend {
                 self.set_lightbar_animating(lb.is_animating());
             }
         }
-        if !self.is_lid_closed() {
+        if !self.is_lid_closed() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
             self.restore_lid_lighting();
             if !ucc_config::is_read_only_preview()
                 && !self.is_vendor_unsupported()
@@ -2959,7 +2966,9 @@ impl LiveUccdBackend {
         }
         if !skip_hw && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
             let _ = self.restore_cpu_defaults();
-            let _ = self.lock_mutex(&self.lightbar_ctrl).shutdown();
+            if !self.is_ec_poisoned() {
+                let _ = self.lock_mutex(&self.lightbar_ctrl).shutdown();
+            }
             self.lightbar_animating.store(false, Ordering::SeqCst);
         }
         if let Some(handle) = self.take_nvml_init_handle() {

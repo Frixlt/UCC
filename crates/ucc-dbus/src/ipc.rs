@@ -1968,15 +1968,19 @@ fn dispatch_inner(
             let Some(status) = bool_param(p, "status") else {
                 return IpcResponse::failure(req.id, "missing bool param 'status'");
             };
-            backend.set_sensor_data_collection_status(status);
-            IpcResponse::success(req.id, Value::Bool(true))
+            match backend.set_sensor_data_collection_status(status) {
+                Ok(()) => IpcResponse::success(req.id, Value::Bool(true)),
+                Err(err) => IpcResponse::failure(req.id, err),
+            }
         }
         "SetDGpuD0Metrics" => {
             let Some(status) = bool_param(p, "status") else {
                 return IpcResponse::failure(req.id, "missing bool param 'status'");
             };
-            backend.set_dgpu_d0_metrics(status);
-            IpcResponse::success(req.id, Value::Bool(true))
+            match backend.set_dgpu_d0_metrics(status) {
+                Ok(()) => IpcResponse::success(req.id, Value::Bool(true)),
+                Err(err) => IpcResponse::failure(req.id, err),
+            }
         }
         "SetMonitorHistoryHorizon" => {
             let Some(seconds) = i32_param(p, "seconds") else {
@@ -1988,8 +1992,10 @@ fn dispatch_inner(
                     format!("monitor history horizon {seconds} out of range 1..=86400"),
                 );
             }
-            backend.set_monitor_history_horizon(seconds);
-            IpcResponse::success(req.id, Value::Bool(true))
+            match backend.set_monitor_history_horizon(seconds) {
+                Ok(()) => IpcResponse::success(req.id, Value::Bool(true)),
+                Err(err) => IpcResponse::failure(req.id, err),
+            }
         }
 
         // --- Privileged (ManageHardware) ---

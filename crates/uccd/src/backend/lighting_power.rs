@@ -438,6 +438,7 @@ impl LiveUccdBackend {
         let superseded =
             start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
         if self.shutdown_wait_expired.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || superseded
         {
@@ -447,6 +448,7 @@ impl LiveUccdBackend {
         let (ok, blanked_under_lid) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || expected_seq
                     .is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq)
@@ -564,7 +566,10 @@ impl LiveUccdBackend {
         let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy_for(profile);
         let (captured_snap, blanked_under_lid, hw_res) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
+            if self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+            {
                 return Ok((false, None));
             }
             if !ctrl.is_available() {
@@ -751,6 +756,7 @@ impl LiveUccdBackend {
         if blank_kbd_on_lid_close {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if !self.write_aborted_by_shutdown()
+                && !self.is_ec_poisoned()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.is_lid_closed()
             {
@@ -887,6 +893,7 @@ impl LiveUccdBackend {
         {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if !self.write_aborted_by_shutdown()
+                && !self.is_ec_poisoned()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_lid_closed()
             {
@@ -1071,6 +1078,7 @@ impl LiveUccdBackend {
             } else {
                 let mut rb_notify_lightbar = false;
                 if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.facade.allows_mutation()
                 {

@@ -25,6 +25,15 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 ASL_PATH = pathlib.Path(__file__).resolve().parent / "uwcc_vm_ssdt.asl"
 PROBE_C_PATH = pathlib.Path(__file__).resolve().parent / "guest_probe.c"
 UWCC_MOD_SRC = REPO_ROOT / "kernel" / "uwcc-rs"
+EXPECTED_GUEST_TESTS = (
+    "probe_and_info",
+    "hwmon_telemetry",
+    "ioctl_ec_smrw_pwup_wmi_gpu_mux",
+    "deadman_c03_timeout",
+    "deadman_sigkill_restore",
+    "pm_suspend_resume_restore",
+)
+KVER_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 
 OBS_LINE_RE = re.compile(r"^UWCC_OBS:([A-Z]) ([0-9A-F]{4}) ([0-9A-F]{4})$")
 DMESG_BAD_PATTERNS = [
@@ -78,7 +87,7 @@ def resolve_qemu(explicit: str | None) -> tuple[pathlib.Path, dict[str, str], li
                     extra_args.extend(["-L", str(share_qemu)])
             return cand, env, extra_args
 
-    raise RuntimeError("qemu-system-x86_64 not found via --qemu, $QEMU_BIN, $PATH, or fallback")
+    raise RuntimeError("qemu-system-x86_64 not found via --qemu, $QEMU_BIN, or $PATH")
 
 
 def resolve_busybox() -> pathlib.Path:
@@ -92,7 +101,13 @@ def resolve_busybox() -> pathlib.Path:
 
 
 def discover_elf_deps(binary: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
-    out = subprocess.check_output(["ldd", str(binary)], text=True)
+    res = subprocess.run(["ldd", str(binary)], capture_output=True, text=True)
+    combined = f"{res.stdout}\n{res.stderr}"
+    if "not a dynamic executable" in combined or "statically linked" in combined:
+        return []
+    if res.returncode != 0:
+        raise RuntimeError(f"ldd failed for {binary} (rc={res.returncode}): {combined.strip()}")
+    out = res.stdout
     deps: list[tuple[pathlib.Path, str]] = []
     seen_targets: set[str] = set()
     for line in out.splitlines():
@@ -349,7 +364,7 @@ def qmp_suspend_wakeup_watcher(
             greeted = False
             quit_sent = False
             while not stop_ev.is_set():
-                if not quit_sent and qmp_state.get("request_quit"):
+                if greeted and not quit_sent and qmp_state.get("request_quit"):
                     sock.sendall(b'{"execute":"quit"}\n')
                     quit_sent = True
                 rdy, _, _ = select.select([sock], [], [], 0.1)
@@ -388,6 +403,8 @@ def qmp_suspend_wakeup_watcher(
 
 def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
     kver = args.kver
+    if not KVER_RE.fullmatch(kver) or ".." in kver:
+        raise ValueError(f"invalid kernel version string: {kver!r}")
     kdir = pathlib.Path(f"/usr/lib/modules/{kver}/build")
     vmlinuz = pathlib.Path(f"/usr/lib/modules/{kver}/vmlinuz")
     wmi_zst = pathlib.Path(f"/usr/lib/modules/{kver}/kernel/drivers/platform/wmi/wmi.ko.zst")
@@ -586,8 +603,23 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             "===UWCC_DRIVER_VM_REPORT_END===",
         )
         guest_report = json.loads(report_json_text)
-        if not guest_report.get("all_passed", False):
-            raise RuntimeError(f"guest tests failed: {json.dumps(guest_report, indent=2)}")
+        tests = guest_report.get("tests")
+        if guest_report.get("all_passed") is not True or not isinstance(tests, list):
+            raise RuntimeError(f"guest report malformed or failed: {json.dumps(guest_report, indent=2)}")
+        by_name = {
+            t.get("name"): t
+            for t in tests
+            if isinstance(t, dict) and isinstance(t.get("name"), str)
+        }
+        missing_or_failed = [
+            name
+            for name in EXPECTED_GUEST_TESTS
+            if name not in by_name or by_name[name].get("passed") is not True
+        ]
+        if missing_or_failed:
+            raise RuntimeError(
+                f"guest tests missing or failed {missing_or_failed}: {json.dumps(guest_report, indent=2)}"
+            )
 
         if "===UWCC_DRIVER_VM_UNLOAD:rmmod_rc=0,dev_gone=1===" not in serial_out:
             raise RuntimeError("uwcc_rs rmmod or /dev/uwcc removal check failed")

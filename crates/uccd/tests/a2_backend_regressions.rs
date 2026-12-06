@@ -358,7 +358,7 @@ fn dbus_json_telemetry_exposes_contract_v1_live_ec_fields() {
     let sysfs = Arc::new(MockSysfs::new());
     let (backend, platform, _lighting) = build_backend(tmp.path(), sysfs);
 
-    backend.set_sensor_data_collection_status(true);
+    let _ = backend.set_sensor_data_collection_status(true);
     platform.set_tdp(0, 42).unwrap();
     platform.set_tdp(1, 64).unwrap();
     platform.set_tdp(2, 88).unwrap();
@@ -454,10 +454,10 @@ fn overview_and_dbus_toggles_persist_across_daemon_restart() {
         assert!(backend.get_fn_lock_status());
 
         // 5. Telemetry & history toggles
-        backend.set_sensor_data_collection_status(false);
+        let _ = backend.set_sensor_data_collection_status(false);
         assert!(!backend.get_sensor_data_collection_status());
-        backend.set_dgpu_d0_metrics(false);
-        backend.set_monitor_history_horizon(1800);
+        let _ = backend.set_dgpu_d0_metrics(false);
+        let _ = backend.set_monitor_history_horizon(1800);
         assert_eq!(backend.get_monitor_history_horizon(), 1800);
     }
 

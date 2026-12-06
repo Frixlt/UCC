@@ -108,9 +108,9 @@ fn m15_9_telemetry_status_toggle_and_shutdown_are_non_blocking() {
     backend.activate_hardware();
 
     // Toggling sensor_data_collection updates status and wakes telemetry worker cleanly.
-    backend.set_sensor_data_collection_status(false);
+    let _ = backend.set_sensor_data_collection_status(false);
     assert!(!backend.get_sensor_data_collection_status());
-    backend.set_sensor_data_collection_status(true);
+    let _ = backend.set_sensor_data_collection_status(true);
     assert!(backend.get_sensor_data_collection_status());
 
     // Shutdown sets shutting_down and wakes all parked condition variables.

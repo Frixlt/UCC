@@ -551,57 +551,6 @@ where
     }
 }
 
-async fn offload_result_impl<B, F>(
-    backend: &Arc<B>,
-    lanes: &OffloadLanes,
-    lane: OffloadLane,
-    label: &'static str,
-    live_check: Option<(&zbus::Connection, Option<&str>)>,
-    f: F,
-) -> zbus::fdo::Result<()>
-where
-    B: UccdBackend,
-    F: FnOnce(&B) + Send + 'static,
-{
-    let permit = match acquire_lane_permit(lanes, lane, label, live_check, None).await {
-        Ok(permit) => permit,
-        Err(reason) => {
-            tracing::warn!("{reason}");
-            return Err(zbus::fdo::Error::Failed(reason));
-        }
-    };
-    let backend = Arc::clone(backend);
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-    match lanes.pool.execute(Box::new(move || {
-        let _permit = permit;
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)))
-            .map_err(format_panic_payload);
-        let _ = tx.send(outcome);
-    })) {
-        Ok(()) => match rx.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(panic_msg)) => {
-                tracing::error!("{label} offload worker panicked: {panic_msg}");
-                Err(zbus::fdo::Error::Failed(format!(
-                    "{label} offload worker panicked: {panic_msg}"
-                )))
-            }
-            Err(_) => {
-                tracing::error!("{label} offload worker closed channel unexpectedly");
-                Err(zbus::fdo::Error::Failed(format!(
-                    "{label} offload worker terminated unexpectedly"
-                )))
-            }
-        },
-        Err(err) => {
-            tracing::error!("Failed to dispatch {label} offload job: {err}");
-            Err(zbus::fdo::Error::Failed(format!(
-                "Failed to dispatch {label} offload job: {err}"
-            )))
-        }
-    }
-}
-
 async fn offload_fdo_result_impl<B, F>(
     backend: &Arc<B>,
     lanes: &OffloadLanes,
@@ -788,27 +737,6 @@ impl<B: UccdBackend> UccdInterface<B> {
         .await
     }
 
-    async fn offload_result<F>(
-        &self,
-        lane: OffloadLane,
-        conn: &zbus::Connection,
-        sender: Option<&str>,
-        f: F,
-    ) -> zbus::fdo::Result<()>
-    where
-        F: FnOnce(&B) + Send + 'static,
-    {
-        offload_result_impl(
-            &self.backend,
-            &self.lanes,
-            lane,
-            "UccdInterface",
-            Some((conn, sender)),
-            f,
-        )
-        .await
-    }
-
     async fn offload_fdo_result<F>(
         &self,
         lane: OffloadLane,
@@ -963,27 +891,6 @@ impl<B: UccdBackend> UccdLegacyInterface<B> {
             "UccdLegacyInterface",
             live_check,
             deadline,
-            f,
-        )
-        .await
-    }
-
-    async fn offload_result<F>(
-        &self,
-        lane: OffloadLane,
-        conn: &zbus::Connection,
-        sender: Option<&str>,
-        f: F,
-    ) -> zbus::fdo::Result<()>
-    where
-        F: FnOnce(&B) + Send + 'static,
-    {
-        offload_result_impl(
-            &self.backend,
-            &self.lanes,
-            lane,
-            "UccdLegacyInterface",
-            Some((conn, sender)),
             f,
         )
         .await
@@ -3270,11 +3177,10 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                self.offload_result(OffloadLane::Misc, conn, sender, move |b| {
+                self.offload_fdo_result(OffloadLane::Misc, conn, sender, move |b| {
                     b.set_sensor_data_collection_status(status)
                 })
-                .await?;
-                Ok(())
+                .await
             }
 
             #[zbus(name = "GetSensorDataCollectionStatus")]
@@ -3311,11 +3217,10 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                self.offload_result(OffloadLane::PowerGpu, conn, sender, move |b| {
+                self.offload_fdo_result(OffloadLane::PowerGpu, conn, sender, move |b| {
                     b.set_dgpu_d0_metrics(status)
                 })
-                .await?;
-                Ok(())
+                .await
             }
 
             #[zbus(name = "GetNVIDIAPowerCTRLDefaultPowerLimit")]
@@ -3892,11 +3797,10 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                self.offload_result(OffloadLane::Misc, conn, sender, move |b| {
+                self.offload_fdo_result(OffloadLane::Misc, conn, sender, move |b| {
                     b.set_monitor_history_horizon(seconds)
                 })
-                .await?;
-                Ok(())
+                .await
             }
 
             #[zbus(name = "GetMonitorHistoryHorizon")]

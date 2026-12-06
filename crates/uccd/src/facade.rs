@@ -524,13 +524,24 @@ impl UccdFacade {
             });
         }
         if !self.allows_mutation() {
+            let lc = self.state_store.load().observed.lifecycle;
+            let err = match lc {
+                ucc_contracts::LifecycleState::ShuttingDown
+                | ucc_contracts::LifecycleState::Stopped => {
+                    ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                        "daemon lifecycle does not permit mutations (shutting down or stopped)",
+                    )
+                }
+                _ => ucc_contracts::ActionError::retryable(
+                    ucc_contracts::ActionErrorCode::HardwareUnavailable,
+                    "daemon lifecycle temporarily blocks mutations (suspended, resuming, or fenced)",
+                ),
+            };
             return Err(ExecuteActionResponseDto {
                 contract_version: CONTRACT_VERSION,
                 correlation_id,
-                outcome: ActionOutcome::Rejected(ucc_contracts::ActionError::non_retryable(
-                    ucc_contracts::ActionErrorCode::HardwareUnavailable,
-                    "daemon lifecycle does not permit mutations (suspended or stopping)",
-                )),
+                outcome: ActionOutcome::Rejected(err),
             });
         }
 

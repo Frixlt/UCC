@@ -1807,34 +1807,51 @@ impl UccdBackend for LiveUccdBackend {
         Ok(())
     }
 
-    fn set_sensor_data_collection_status(&self, status: bool) {
-        let _ = self.set_sensor_data_collection_status_impl(status);
+    fn set_sensor_data_collection_status(&self, status: bool) -> Result<(), String> {
+        if self.set_sensor_data_collection_status_impl(status) {
+            Ok(())
+        } else if ucc_config::is_read_only_preview() {
+            Err("Daemon is running in read-only preview mode".to_string())
+        } else if !self.facade.allows_mutation() || self.write_aborted_by_shutdown() {
+            Err("Daemon lifecycle does not currently permit mutations".to_string())
+        } else {
+            Err("Failed to persist sensor data collection status".to_string())
+        }
     }
 
     fn get_sensor_data_collection_status(&self) -> bool {
         self.sensor_data_collection.load(Ordering::SeqCst)
     }
 
-    fn set_dgpu_d0_metrics(&self, status: bool) {
+    fn set_dgpu_d0_metrics(&self, status: bool) -> Result<(), String> {
+        if ucc_config::is_read_only_preview() {
+            return Err("Daemon is running in read-only preview mode".to_string());
+        }
         if !self.facade.allows_mutation() {
-            return;
+            return Err("Daemon lifecycle does not currently permit mutations".to_string());
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
-            return;
+            return Err("Daemon is shutting down".to_string());
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
-            return;
+        if self.write_aborted_by_shutdown() {
+            return Err("Daemon is shutting down".to_string());
         }
-        let _ = self.update_settings_with_commit(
-            |s| {
-                s.dgpu_d0_metrics = Some(status);
-                Some(())
-            },
-            || {
-                self.dgpu_d0_metrics.store(status, Ordering::SeqCst);
-                self.lock_mutex(&self.telemetry).set_dgpu_d0_metrics(status);
-            },
-        );
+        if self
+            .update_settings_with_commit(
+                |s| {
+                    s.dgpu_d0_metrics = Some(status);
+                    Some(())
+                },
+                || {
+                    self.dgpu_d0_metrics.store(status, Ordering::SeqCst);
+                    self.lock_mutex(&self.telemetry).set_dgpu_d0_metrics(status);
+                },
+            )
+            .is_none()
+        {
+            return Err("Failed to persist dGPU D0 metrics setting".to_string());
+        }
+        Ok(())
     }
 
     fn get_nvidia_power_ctrl_default_power_limit(&self) -> i32 {
@@ -2071,29 +2088,38 @@ impl UccdBackend for LiveUccdBackend {
         self.history.query_since_binary(since_timestamp_ms)
     }
 
-    fn set_monitor_history_horizon(&self, seconds: i32) {
+    fn set_monitor_history_horizon(&self, seconds: i32) -> Result<(), String> {
+        if ucc_config::is_read_only_preview() {
+            return Err("Daemon is running in read-only preview mode".to_string());
+        }
         if !self.facade.allows_mutation() {
-            return;
+            return Err("Daemon lifecycle does not currently permit mutations".to_string());
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
-            return;
+            return Err("Daemon is shutting down".to_string());
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
-            return;
+        if self.write_aborted_by_shutdown() {
+            return Err("Daemon is shutting down".to_string());
         }
         let clamped = seconds.clamp(
             MetricsHistoryStore::MIN_HORIZON_S,
             MetricsHistoryStore::MAX_HORIZON_S,
         );
-        let _ = self.update_settings_with_commit(
-            |s| {
-                s.monitor_history_horizon_seconds = Some(clamped);
-                Some(())
-            },
-            || {
-                self.history.set_horizon_seconds(clamped);
-            },
-        );
+        if self
+            .update_settings_with_commit(
+                |s| {
+                    s.monitor_history_horizon_seconds = Some(clamped);
+                    Some(())
+                },
+                || {
+                    self.history.set_horizon_seconds(clamped);
+                },
+            )
+            .is_none()
+        {
+            return Err("Failed to persist monitor history horizon".to_string());
+        }
+        Ok(())
     }
 
     fn get_monitor_history_horizon(&self) -> i32 {

@@ -315,11 +315,15 @@ pub trait UccdBackend: Send + Sync + 'static {
     fn set_fn_lock_status(&self, _status: bool) -> Result<(), String> {
         Ok(())
     }
-    fn set_sensor_data_collection_status(&self, _status: bool) {}
+    fn set_sensor_data_collection_status(&self, _status: bool) -> Result<(), String> {
+        Ok(())
+    }
     fn get_sensor_data_collection_status(&self) -> bool {
         false
     }
-    fn set_dgpu_d0_metrics(&self, _status: bool) {}
+    fn set_dgpu_d0_metrics(&self, _status: bool) -> Result<(), String> {
+        Ok(())
+    }
     fn get_nvidia_power_ctrl_default_power_limit(&self) -> i32 {
         0
     }
@@ -404,7 +408,9 @@ pub trait UccdBackend: Send + Sync + 'static {
     fn get_monitor_data_since(&self, _since_timestamp_ms: i64) -> Vec<u8> {
         Vec::new()
     }
-    fn set_monitor_history_horizon(&self, _seconds: i32) {}
+    fn set_monitor_history_horizon(&self, _seconds: i32) -> Result<(), String> {
+        Ok(())
+    }
     fn get_monitor_history_horizon(&self) -> i32 {
         60
     }

@@ -942,12 +942,12 @@ async fn stress_5_bounded_queues_requests_history_and_lane_backpressure() {
     );
 
     // 3. Metrics history horizon clamping and per-series ring-buffer bound.
-    backend.set_monitor_history_horizon(5);
+    let _ = backend.set_monitor_history_horizon(5);
     assert_eq!(
         backend.get_monitor_history_horizon(),
         MetricsHistoryStore::MIN_HORIZON_S
     );
-    backend.set_monitor_history_horizon(99_999);
+    let _ = backend.set_monitor_history_horizon(99_999);
     assert_eq!(
         backend.get_monitor_history_horizon(),
         MetricsHistoryStore::MAX_HORIZON_S
