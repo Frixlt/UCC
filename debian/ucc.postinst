@@ -73,6 +73,9 @@ if [ "$1" = "configure" ]; then
                     _ucc_had_etc_wants=1
                 fi
             done
+            if [ -L "/etc/systemd/system/sleep.target.requires/uccd-sleep.service" ]; then
+                _ucc_had_etc_wants=1
+            fi
             if [ "${_ucc_had_etc_wants}" -eq 0 ]; then
                 _ucc_keep_sleep_not_persistent=1
             fi
@@ -95,6 +98,9 @@ if [ "$1" = "configure" ] && [ "${_ucc_keep_sleep_not_persistent}" -eq 1 ]; then
         systemctl disable --no-reload uccd-sleep.service >/dev/null 2>&1 || true
         if [ "${_ucc_restore_sleep_runtime}" -eq 1 ] && [ -d /run/systemd/system ]; then
             systemctl enable --runtime --no-reload uccd-sleep.service >/dev/null 2>&1 || true
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
         fi
     fi
 fi

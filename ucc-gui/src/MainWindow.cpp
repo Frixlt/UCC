@@ -2898,7 +2898,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
           if ( m_closing || !value )
             return;
           const QJsonDocument limDoc = QJsonDocument::fromJson( value->toString().toUtf8() );
-          if ( !limDoc.isObject() )
+          if ( !limDoc.isObject() || limDoc.object().isEmpty() )
             return;
           const QJsonObject limitsObj = limDoc.object();
           m_cpuMinFreqKHz = limitsObj["min"].toInt( 400000 );
@@ -3101,7 +3101,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         if ( m_closing || !value )
           return;
         const auto pdDoc = QJsonDocument::fromJson( value->toString().toUtf8() );
-        if ( !pdDoc.isObject() )
+        if ( !pdDoc.isObject() || pdDoc.object().isEmpty() )
           return;
         const auto pdLid = pdDoc.object().value( "lid" ).toObject();
         if ( pdLid.contains( "turnOffKeyboardBacklightOnLidClose" ) )
@@ -3539,7 +3539,7 @@ void MainWindow::fetchStartupCapabilities()
     {
       const QJsonDocument limDoc = QJsonDocument::fromJson(
         values.value( QStringLiteral( "GetCpuFrequencyLimitsJSON" ) ).toString().toUtf8() );
-      if ( limDoc.isObject() )
+      if ( limDoc.isObject() && !limDoc.object().isEmpty() )
       {
         const QJsonObject limitsObj = limDoc.object();
         m_cpuMinFreqKHz = limitsObj["min"].toInt( 400000 );
@@ -3577,7 +3577,7 @@ void MainWindow::fetchStartupCapabilities()
     {
       const QJsonDocument pdDoc = QJsonDocument::fromJson(
         values.value( QStringLiteral( "GetPowerDeviceSettingsJSON" ) ).toString().toUtf8() );
-      if ( pdDoc.isObject() )
+      if ( pdDoc.isObject() && !pdDoc.object().isEmpty() )
       {
         const QJsonObject pdLid = pdDoc.object().value( "lid" ).toObject();
         if ( pdLid.contains( "turnOffKeyboardBacklightOnLidClose" ) )
@@ -4498,6 +4498,7 @@ void MainWindow::onUccdConnectionChanged( bool connected )
   if ( !connected )
   {
     ++m_capabilitiesGen;
+    ++m_profileLoadGen;
     ++m_keyboardLightingGen;
     ++m_kbInfoReadGen;
     ++m_governorReadGen;
