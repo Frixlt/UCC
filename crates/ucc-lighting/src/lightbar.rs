@@ -715,10 +715,6 @@ impl LightbarController {
         }
     }
 
-    /// Validates, stores, and applies lightbar configuration (`W1-07`).
-    ///
-    /// Returns `Err` if applying hardware state fails (`last_ok` becomes `false` with `last_error`),
-    /// while preserving normalized configuration for retry via [`Self::apply_current`].
     pub fn restore_config_preserving_error(&mut self, prev: LightbarSettings) {
         if prev.lid_logo.is_some() {
             self.pending_lid_logo_off = false;
@@ -785,6 +781,10 @@ impl LightbarController {
         }
     }
 
+    /// Validates, stores, and applies lightbar configuration (`W1-07`).
+    ///
+    /// Returns `Err` if applying hardware state fails (`last_ok` becomes `false` with `last_error`),
+    /// while preserving normalized configuration for retry via [`Self::apply_current`].
     pub fn configure(&mut self, input: &Value) -> Result<(), LightingError> {
         let normalized = LightbarSettings::normalize_json(input)?;
         let was_managed = self.config.managed;
@@ -822,6 +822,7 @@ impl LightbarController {
             self.last_error.clear();
             if was_managed && self.caps.is_some() {
                 self.write_color_result(RgbColor::BLACK)?;
+                self.write_brightness_result(0)?;
             }
             self.apply_unmanaged_lid_logo_result()?;
         }
@@ -917,6 +918,17 @@ impl LightbarController {
         self.last_written_color = None;
         self.last_written_brightness = None;
         self.consecutive_anim_errors = 0;
+        let mut front_err = None;
+        if self.config.managed {
+            self.config.managed = false;
+            if self.caps.is_some() {
+                if let Err(e) = self.write_color_result(RgbColor::BLACK) {
+                    front_err = Some(e);
+                } else if let Err(e) = self.write_brightness_result(0) {
+                    front_err = Some(e);
+                }
+            }
+        }
         let mut logo_err = None;
         if (self.config.lid_logo.is_some() || self.pending_lid_logo_off) && self.has_lid_logo {
             match self.write_lid_logo_raw(false, RgbColor::BLACK, 0) {
@@ -928,14 +940,7 @@ impl LightbarController {
                 }
             }
         }
-        if self.config.managed {
-            self.config.managed = false;
-            if self.caps.is_some() {
-                self.write_color_result(RgbColor::BLACK)?;
-                self.write_brightness_result(0)?;
-            }
-        }
-        if let Some(err) = logo_err {
+        if let Some(err) = front_err.or(logo_err) {
             return Err(err);
         }
         Ok(())
@@ -1059,7 +1064,7 @@ impl LightbarController {
         let saved_err = std::mem::take(&mut self.last_error);
         self.last_written_color = None;
         self.last_written_brightness = None;
-        if prof.brightness_val == 0 {
+        if !prof.enabled || prof.brightness_val == 0 {
             let _ = self.write_brightness_result(0);
         } else if idle_color == RgbColor::BLACK {
             let _ = self.write_color_result(RgbColor::BLACK);
@@ -1659,6 +1664,10 @@ impl LightbarController {
         } else {
             None
         };
+        let front_off = !prof.enabled || prof.brightness_val == 0;
+        if front_off {
+            self.write_brightness_result(0)?;
+        }
         // Disable non-shared lid logo BEFORE enabling front lightbar so 048D:7001 stop_fx (0x08 0x05)
         // never extinguishes the front bar.
         if let Some((false, _, _)) = lid_logo_idle {
@@ -1673,7 +1682,7 @@ impl LightbarController {
                 self.last_written_color = None;
             }
         }
-        if prof.brightness_val == 0 {
+        if front_off {
             self.write_brightness_result(0)?;
         } else if idle_color == RgbColor::BLACK {
             // Clear Flash/PulseOff or disabled idle color before restoring front lightbar brightness.

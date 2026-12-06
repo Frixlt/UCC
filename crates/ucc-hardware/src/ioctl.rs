@@ -244,7 +244,6 @@ where
 pub struct TuxedoIoDevice {
     #[cfg(unix)]
     file: File,
-    #[allow(dead_code)]
     path: PathBuf,
 }
 
@@ -455,7 +454,7 @@ impl TuxedoIoDevice {
 
     /// Checks whether the character device file exists on the filesystem.
     pub fn is_device_available(path: impl AsRef<Path>) -> bool {
-        path.as_ref().exists()
+        std::fs::symlink_metadata(path.as_ref()).is_ok()
     }
 
     // ========================================================================

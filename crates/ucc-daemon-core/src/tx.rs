@@ -280,14 +280,23 @@ impl ProfileTxEngine {
         }
 
         // Phase 2: Durable intent logging (batched single fsync) BEFORE any hardware dispatch (ENOSPC fail-closed).
-        if let Err(io_err) = self.journal.append_durable_batch(tx_id, &entries) {
-            let snap = self.state_store.load();
+        let has_hw_steps = !req.software_only && !active_steps.is_empty();
+        let mut batch_entries = entries.clone();
+        if has_hw_steps {
+            batch_entries.push(Self::phase4_barrier_entry(WriteState::NotStarted));
+        }
+        if let Err(io_err) = self.journal.append_durable_batch(tx_id, &batch_entries) {
+            let mut pending = false;
+            self.state_store.commit_transition(|st| {
+                st.applied.durability_unknown = true;
+                pending = st.applied.mode_reapply_pending;
+            });
             return TxExecutionReport {
                 tx_id,
                 outcome: TxOutcome::RolledBack,
                 superseded: false,
                 durability_unknown: true,
-                mode_reapply_pending: snap.applied.mode_reapply_pending,
+                mode_reapply_pending: pending,
                 entries: Vec::new(),
                 detail: format!("TxJournal intent write failed before dispatch: {io_err}"),
             };
@@ -356,21 +365,29 @@ impl ProfileTxEngine {
                         }
                     }
                 }
-                Err(StepError::Timeout(msg)) => {
+                Err(StepError::ApplyError(msg)) => {
+                    entries[idx].state = WriteState::ConfirmedNotApplied;
+                    if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
+                        journal_write_degraded = true;
+                    }
+                    failed_reason = Some(msg);
+                    break;
+                }
+                Err(err @ StepError::ReadbackMismatch { .. }) => {
+                    entries[idx].state = WriteState::OutcomeUnknown;
+                    if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
+                        journal_write_degraded = true;
+                    }
+                    failed_reason = Some(err.to_string());
+                    break;
+                }
+                Err(err) => {
                     entries[idx].state = WriteState::OutcomeUnknown;
                     if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
                         journal_write_degraded = true;
                     }
                     has_unknown_outcome = true;
                     unknown_domain = Some(step.domain());
-                    failed_reason = Some(msg);
-                    break;
-                }
-                Err(err) => {
-                    entries[idx].state = WriteState::ConfirmedNotApplied;
-                    if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
-                        journal_write_degraded = true;
-                    }
                     failed_reason = Some(err.to_string());
                     break;
                 }
@@ -456,73 +473,34 @@ impl ProfileTxEngine {
         persist: PersistOutcome,
         journal_write_degraded: bool,
     ) -> TxExecutionReport {
+        let has_hw_steps = !req.software_only && !entries.is_empty();
         let any_hw_applied = !req.software_only
             && entries
                 .iter()
                 .any(|e| e.state == WriteState::ConfirmedApplied);
         use PersistOutcome as P;
         let committed = matches!(persist, P::Durable | P::AppliedButDurabilityUnknown { .. });
-        let compact_ok = !committed || !any_hw_applied || journal_write_degraded;
-        let degraded = journal_write_degraded
-            || (!compact_ok && self.journal.compact_skipped(tx_id, &entries).is_err());
+        let mut degraded = journal_write_degraded;
+        if has_hw_steps {
+            let barrier_state = match &persist {
+                P::Durable | P::AppliedButDurabilityUnknown { .. } => WriteState::ConfirmedApplied,
+                P::RecoveryRequired { .. } => WriteState::OutcomeUnknown,
+                P::StaleRevision { .. } | P::NotApplied { .. } => WriteState::ConfirmedNotApplied,
+            };
+            if self
+                .journal
+                .append_durable(tx_id, &Self::phase4_barrier_entry(barrier_state))
+                .is_err()
+            {
+                degraded = true;
+            }
+        }
+        let compact_ok = !committed || !any_hw_applied || degraded;
+        degraded |= !compact_ok && self.journal.compact_skipped(tx_id, &entries).is_err();
         match persist {
             PersistOutcome::Durable => {
-                let (mut pending, mut dur_unknown) = (false, degraded);
-                self.state_store.commit_transition(|st| {
-                    let lg = self.latest_profile_gen.load(Ordering::Acquire);
-                    let is_newest_desired =
-                        req.generation >= st.desired.revisions.profile_gen.max(lg);
-                    let is_newest_committed =
-                        req.generation >= st.applied.committed_profile_gen.max(lg);
-                    if is_newest_desired {
-                        st.desired.base_profile_id = req.target_profile_id.clone();
-                        st.desired.active_profile_id = req.target_profile_id.clone();
-                    }
-                    st.desired.revisions.profile_gen =
-                        st.desired.revisions.profile_gen.max(req.generation);
-                    if is_newest_committed {
-                        st.applied.committed_profile_id = Some(req.target_profile_id.clone());
-                    }
-                    st.applied.committed_profile_gen =
-                        st.applied.committed_profile_gen.max(req.generation);
-                    st.applied.committed_gen = st
-                        .applied
-                        .committed_gen
-                        .saturating_add(1)
-                        .max(req.generation);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
-                    if any_hw_applied {
-                        st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
-                        st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
-                    }
-                    if !is_newest_desired || !is_newest_committed {
-                        st.applied.mode_reapply_pending = true;
-                        if matches!(
-                            *st.transition_status,
-                            TransitionStatus::Converged | TransitionStatus::InProgress
-                        ) {
-                            *st.transition_status = TransitionStatus::PartialDegraded;
-                        }
-                    } else if any_hw_applied {
-                        st.applied.mode_reapply_pending = false;
-                    }
-                    if any_hw_applied && is_newest_desired && is_newest_committed {
-                        st.applied.durability_unknown = degraded;
-                    } else {
-                        st.applied.durability_unknown |= degraded;
-                    }
-                    pending = st.applied.mode_reapply_pending;
-                    dur_unknown = st.applied.durability_unknown;
-                    if !pending
-                        && (any_hw_applied
-                            || matches!(
-                                *st.transition_status,
-                                TransitionStatus::Converged | TransitionStatus::InProgress
-                            ))
-                    {
-                        *st.transition_status = TransitionStatus::Converged;
-                    }
-                });
+                let (pending, dur_unknown) =
+                    self.commit_persist_state(req, any_hw_applied, degraded, false);
                 TxExecutionReport {
                     tx_id,
                     outcome: TxOutcome::Committed,
@@ -534,57 +512,7 @@ impl ProfileTxEngine {
                 }
             }
             PersistOutcome::AppliedButDurabilityUnknown { reason } => {
-                let mut pending = false;
-                self.state_store.commit_transition(|st| {
-                    let lg = self.latest_profile_gen.load(Ordering::Acquire);
-                    let is_newest_desired =
-                        req.generation >= st.desired.revisions.profile_gen.max(lg);
-                    let is_newest_committed =
-                        req.generation >= st.applied.committed_profile_gen.max(lg);
-                    if is_newest_desired {
-                        st.desired.base_profile_id = req.target_profile_id.clone();
-                        st.desired.active_profile_id = req.target_profile_id.clone();
-                    }
-                    st.desired.revisions.profile_gen =
-                        st.desired.revisions.profile_gen.max(req.generation);
-                    if is_newest_committed {
-                        st.applied.committed_profile_id = Some(req.target_profile_id.clone());
-                    }
-                    st.applied.committed_profile_gen =
-                        st.applied.committed_profile_gen.max(req.generation);
-                    st.applied.committed_gen = st
-                        .applied
-                        .committed_gen
-                        .saturating_add(1)
-                        .max(req.generation);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
-                    if any_hw_applied {
-                        st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
-                        st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
-                    }
-                    if !is_newest_desired || !is_newest_committed {
-                        st.applied.mode_reapply_pending = true;
-                        if matches!(
-                            *st.transition_status,
-                            TransitionStatus::Converged | TransitionStatus::InProgress
-                        ) {
-                            *st.transition_status = TransitionStatus::PartialDegraded;
-                        }
-                    } else if any_hw_applied {
-                        st.applied.mode_reapply_pending = false;
-                    }
-                    st.applied.durability_unknown = true;
-                    pending = st.applied.mode_reapply_pending;
-                    if !pending
-                        && (any_hw_applied
-                            || matches!(
-                                *st.transition_status,
-                                TransitionStatus::Converged | TransitionStatus::InProgress
-                            ))
-                    {
-                        *st.transition_status = TransitionStatus::Converged;
-                    }
-                });
+                let (pending, _) = self.commit_persist_state(req, any_hw_applied, degraded, true);
                 TxExecutionReport {
                     tx_id,
                     outcome: TxOutcome::Committed,
@@ -638,6 +566,82 @@ impl ProfileTxEngine {
                 }
             }
         }
+    }
+
+    pub(crate) fn phase4_barrier_entry(state: WriteState) -> JournalEntry {
+        JournalEntry {
+            op_id: OpId(u64::MAX),
+            resource: ucc_contracts::ResourceKey::new("__tx_persisted__"),
+            expected_resource_rev: 0,
+            baseline_value: ucc_contracts::ResourceValue::Bool(false),
+            target_value: ucc_contracts::ResourceValue::Bool(false),
+            state,
+        }
+    }
+
+    fn commit_persist_state(
+        &self,
+        req: &TxRequest,
+        any_hw_applied: bool,
+        degraded: bool,
+        force_durability_unknown: bool,
+    ) -> (bool, bool) {
+        let mut pending = false;
+        let mut dur_unknown = degraded || force_durability_unknown;
+        self.state_store.commit_transition(|st| {
+            let lg = self.latest_profile_gen.load(Ordering::Acquire);
+            let is_newest_desired = req.generation >= st.desired.revisions.profile_gen.max(lg);
+            let is_newest_committed = req.generation >= st.applied.committed_profile_gen.max(lg);
+            if is_newest_desired {
+                st.desired.base_profile_id = req.target_profile_id.clone();
+                st.desired.active_profile_id = req.target_profile_id.clone();
+            }
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.max(req.generation);
+            if is_newest_committed {
+                st.applied.committed_profile_id = Some(req.target_profile_id.clone());
+            }
+            st.applied.committed_profile_gen = st.applied.committed_profile_gen.max(req.generation);
+            st.applied.committed_gen = st
+                .applied
+                .committed_gen
+                .saturating_add(1)
+                .max(req.generation);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
+            if any_hw_applied {
+                st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
+                st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
+            }
+            if !is_newest_desired || !is_newest_committed {
+                st.applied.mode_reapply_pending = true;
+                if matches!(
+                    *st.transition_status,
+                    TransitionStatus::Converged | TransitionStatus::InProgress
+                ) {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
+            } else if any_hw_applied {
+                st.applied.mode_reapply_pending = false;
+            }
+            if force_durability_unknown {
+                st.applied.durability_unknown = true;
+            } else if any_hw_applied && is_newest_desired && is_newest_committed {
+                st.applied.durability_unknown = degraded;
+            } else {
+                st.applied.durability_unknown |= degraded;
+            }
+            pending = st.applied.mode_reapply_pending;
+            dur_unknown = st.applied.durability_unknown;
+            if !pending
+                && (any_hw_applied
+                    || matches!(
+                        *st.transition_status,
+                        TransitionStatus::Converged | TransitionStatus::InProgress
+                    ))
+            {
+                *st.transition_status = TransitionStatus::Converged;
+            }
+        });
+        (pending, dur_unknown)
     }
 
     fn run_compensation(
@@ -726,6 +730,25 @@ impl ProfileTxEngine {
             TxOutcome::RolledBack
         } else {
             compute_tx_outcome(&entries)
+        };
+        if !entries.is_empty() && !journal_write_degraded {
+            let barrier_state = match outcome {
+                TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
+                TxOutcome::Unknown => WriteState::OutcomeUnknown,
+                _ => WriteState::CompensationFailed,
+            };
+            if self
+                .journal
+                .append_durable(tx_id, &Self::phase4_barrier_entry(barrier_state))
+                .is_err()
+            {
+                journal_write_degraded = true;
+            }
+        }
+        let outcome = if journal_write_degraded && outcome == TxOutcome::RolledBack {
+            TxOutcome::Unknown
+        } else {
+            outcome
         };
         let mode_reapply_pending = any_compensation_failure
             || matches!(outcome, TxOutcome::PartiallyApplied | TxOutcome::Unknown);

@@ -509,11 +509,18 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
 
     assert_eq!(
         *ec_events.lock().unwrap_or_else(|e| e.into_inner()),
+        vec![true]
+    );
+    transport_7000
+        .write_lid_logo_color(RgbColor::BLACK)
+        .expect("lid logo black");
+    assert_eq!(
+        *ec_events.lock().unwrap_or_else(|e| e.into_inner()),
         vec![true, false]
     );
     let reports_7000 = mock_7000.recorded_reports();
-    // 2 front brightness (hinge 0x21 + base 0x22) + 1 logo color (0x14 0x03) + 2 front off = 5
-    assert_eq!(reports_7000.len(), 5);
+    // 2 front brightness (hinge 0x21 + base 0x22) + 1 logo color (0x14 0x03) + 2 front off + 1 logo black = 6
+    assert_eq!(reports_7000.len(), 6);
     let expected_lvl = UniwillHidTransport::scale_keyboard_brightness(200);
     assert_eq!(
         reports_7000[0].1,

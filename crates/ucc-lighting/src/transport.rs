@@ -188,16 +188,20 @@ impl SysfsLedTransport {
         self.root.join(rel.trim_start_matches('/'))
     }
 
-    fn parse_zone_id(name: &str, fallback_idx: usize) -> u32 {
+    fn parse_explicit_zone_id(name: &str) -> Option<u32> {
         if name == "rgb:kbd_backlight" || name.ends_with(":rgb:kbd_backlight") {
-            return 0;
+            return Some(0);
         }
         if let Some((_, rest)) = name.split_once("rgb:kbd_backlight_") {
             if let Ok(num) = rest.parse::<u32>() {
-                return num;
+                return Some(num);
             }
         }
-        fallback_idx as u32
+        None
+    }
+
+    fn parse_zone_id(name: &str, fallback_idx: usize) -> u32 {
+        Self::parse_explicit_zone_id(name).unwrap_or(fallback_idx as u32)
     }
 
     fn read_trimmed(&self, path: &Path) -> Option<String> {
@@ -253,7 +257,7 @@ impl SysfsLedTransport {
                 };
                 led_entries.sort();
 
-                let mut found: Vec<(PathBuf, u32)> = Vec::new();
+                let mut found: Vec<(PathBuf, Option<u32>, u32)> = Vec::new();
                 for (fallback_idx, led_path) in led_entries.into_iter().enumerate() {
                     let Some(name) = led_path.file_name().and_then(|n| n.to_str()) else {
                         continue;
@@ -261,13 +265,20 @@ impl SysfsLedTransport {
                     if !name.contains("rgb:kbd_backlight") {
                         continue;
                     }
-                    let zone_id = Self::parse_zone_id(name, fallback_idx);
-                    found.push((led_path, zone_id));
+                    let explicit = Self::parse_explicit_zone_id(name);
+                    let zone_id = explicit.unwrap_or(fallback_idx as u32);
+                    found.push((led_path, explicit, zone_id));
                 }
 
                 if !found.is_empty() {
-                    found.sort_by(|(pa, ida), (pb, idb)| ida.cmp(idb).then_with(|| pa.cmp(pb)));
-                    return found;
+                    found.sort_by(|(pa, ea, _), (pb, eb, _)| {
+                        (ea.is_none(), ea.unwrap_or(u32::MAX), pa).cmp(&(
+                            eb.is_none(),
+                            eb.unwrap_or(u32::MAX),
+                            pb,
+                        ))
+                    });
+                    return found.into_iter().map(|(p, _, id)| (p, id)).collect();
                 }
             }
         }
@@ -512,7 +523,8 @@ impl LightingTransport for SysfsLedTransport {
             let mut complete = true;
             for p in cached.iter() {
                 if !p.has_multi_intensity {
-                    continue;
+                    complete = false;
+                    break;
                 }
                 let before = out.len();
                 match self.sysfs.read(&p.multi_intensity) {
@@ -541,18 +553,18 @@ impl LightingTransport for SysfsLedTransport {
         let mut out = Vec::new();
         if let Ok(mut entries) = self.sysfs.read_dir(&leds_dir) {
             entries.sort();
-            let mut kbd_entries: Vec<(u32, PathBuf)> = entries
+            let mut kbd_entries: Vec<((bool, u32), PathBuf)> = entries
                 .into_iter()
-                .enumerate()
-                .filter_map(|(fallback_idx, entry)| {
+                .filter_map(|entry| {
                     let name = entry.file_name().and_then(|n| n.to_str())?;
                     if !name.contains("rgb:kbd_backlight") {
                         return None;
                     }
-                    Some((Self::parse_zone_id(name, fallback_idx), entry))
+                    let explicit = Self::parse_explicit_zone_id(name);
+                    Some(((explicit.is_none(), explicit.unwrap_or(u32::MAX)), entry))
                 })
                 .collect();
-            kbd_entries.sort_by(|(ida, pa), (idb, pb)| ida.cmp(idb).then_with(|| pa.cmp(pb)));
+            kbd_entries.sort_by(|(ka, pa), (kb, pb)| ka.cmp(kb).then_with(|| pa.cmp(pb)));
             out.reserve(kbd_entries.len());
             for (_, entry) in kbd_entries {
                 let before = out.len();

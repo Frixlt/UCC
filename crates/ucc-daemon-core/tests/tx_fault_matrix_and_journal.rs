@@ -14,16 +14,10 @@ use ucc_daemon_core::{
     StepApplyOutcome, StepError, TxJournal, TxRequest, TxStep,
 };
 
-fn unique_temp_journal(tag: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "ucc_daemon_core_tx_{tag}_{}_{n}.jsonl",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&p);
-    p
+fn unique_temp_journal(tag: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::TempDir::new().expect("create temp journal dir");
+    let p = dir.path().join(format!("{tag}.jsonl"));
+    (dir, p)
 }
 
 struct MockOdmTdpPort {
@@ -80,7 +74,7 @@ impl OdmTdpHardwarePort for MockOdmTdpPort {
 fn odm_tdp_step_double_writes_and_rolls_back_both_odm_and_tdp_on_stale_revision() {
     let port = Arc::new(MockOdmTdpPort::new(vec![25, 30, 35], Some(1)));
     let store = Arc::new(StateStore::default());
-    let journal_path = unique_temp_journal("odm_tdp");
+    let (_dir, journal_path) = unique_temp_journal("odm_tdp");
     let journal = Arc::new(TxJournal::new(&journal_path));
     let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
 
@@ -232,7 +226,7 @@ impl TxStep for FaultyTxStep {
 #[test]
 fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
     let store = Arc::new(StateStore::default());
-    let journal_path = unique_temp_journal("fault_matrix");
+    let (_dir, journal_path) = unique_temp_journal("fault_matrix");
     let journal = Arc::new(TxJournal::new(&journal_path));
     let engine = Arc::new(ProfileTxEngine::new(
         Arc::clone(&store),
@@ -416,7 +410,7 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
 #[test]
 fn tx_journal_enospc_torn_tail_downgrade_fail_closed_and_tx_id_resume() {
     let store = Arc::new(StateStore::default());
-    let journal_path = unique_temp_journal("enospc_torn");
+    let (_dir, journal_path) = unique_temp_journal("enospc_torn");
     let journal = Arc::new(TxJournal::new(&journal_path));
     let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
 

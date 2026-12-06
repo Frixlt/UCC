@@ -411,10 +411,9 @@ fn driver_sensor_failure_is_not_reported_as_zero_degrees() {
     let result = nvml
         .get_telemetry_by_bdf("0000:03:00.0")
         .map(|sample| sample.temperature_c);
-    assert_ne!(
-        result.ok(),
-        Some(0),
-        "mock returns an error from temperature getter"
+    assert!(
+        result.is_err(),
+        "mock returns an error from temperature getter: {result:?}"
     );
 }
 
@@ -482,10 +481,9 @@ fn power_sensor_failure_does_not_produce_a_zero_sample() {
     let value = nvml
         .get_telemetry_by_bdf("0000:03:00.0")
         .map(|s| s.power_usage_mw);
-    assert_ne!(
-        value.ok(),
-        Some(0),
-        "mock returns an error from power getter"
+    assert!(
+        value.is_err(),
+        "mock returns an error from power getter: {value:?}"
     );
 
     // Also verify Option-typed snapshot keeps valid temperature while marking failed power as None

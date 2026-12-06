@@ -228,17 +228,13 @@ fn root_replacement_cannot_authorize_an_external_file() {
     fs::write(root.join("node"), "inside").unwrap();
     let external = outside.join("node");
     fs::write(&external, "outside original").unwrap();
-    std::env::set_var("UCC_E1_SWAP_ANCESTOR", &root);
-    std::env::set_var("UCC_E1_SWAP_OPEN_PATH", root.join("node"));
-    std::env::set_var("UCC_E1_SWAP_DESTINATION", &outside);
+    let _swap_env = EnvGuard::set(&[
+        ("UCC_E1_SWAP_ANCESTOR", root.as_os_str().to_owned()),
+        ("UCC_E1_SWAP_OPEN_PATH", root.join("node").into_os_string()),
+        ("UCC_E1_SWAP_DESTINATION", outside.as_os_str().to_owned()),
+    ]);
     let result = SysfsRoot::custom(&root).write_string("/node", "changed");
-    for key in [
-        "UCC_E1_SWAP_ANCESTOR",
-        "UCC_E1_SWAP_OPEN_PATH",
-        "UCC_E1_SWAP_DESTINATION",
-    ] {
-        std::env::remove_var(key);
-    }
+    drop(_swap_env);
     assert!(
         fs::symlink_metadata(&root)
             .map(|m| m.is_symlink())

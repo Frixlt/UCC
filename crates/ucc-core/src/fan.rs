@@ -85,6 +85,9 @@ impl FanCurve {
     /// Computes fan speed percentage (0..=100) for a given temperature directly from a slice
     /// via exact integer-rounded linear interpolation (round-half-away-from-zero, avoiding
     /// IEEE-754 1-ULP drift).
+    ///
+    /// Precondition: `points` should be validated (sorted by strictly ascending `temp` with
+    /// `speed <= 100`).
     /// Returns -1 if the slice is empty.
     /// Clamps below the first entry to the first speed, and above the last entry to the last speed.
     pub fn get_speed_for_temp_slice(points: &[FanPoint], temp: i32) -> i32 {
@@ -137,7 +140,7 @@ impl FanCurve {
 }
 
 /// Discrete pump voltage levels for external liquid coolers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[repr(u8)]
 pub enum PumpVoltage {
     V11 = 0x00,
@@ -145,6 +148,31 @@ pub enum PumpVoltage {
     V7 = 0x02,
     V8 = 0x03,
     Off = 0x04,
+}
+
+impl<'de> serde::Deserialize<'de> for PumpVoltage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        enum RawPumpVoltage {
+            V11,
+            V12,
+            V7,
+            V8,
+            Off,
+        }
+        match RawPumpVoltage::deserialize(deserializer)? {
+            RawPumpVoltage::V11 => Ok(Self::V11),
+            RawPumpVoltage::V12 => Err(serde::de::Error::custom(
+                "PumpVoltage::V12 is forbidden in production",
+            )),
+            RawPumpVoltage::V7 => Ok(Self::V7),
+            RawPumpVoltage::V8 => Ok(Self::V8),
+            RawPumpVoltage::Off => Ok(Self::Off),
+        }
+    }
 }
 
 impl Ord for PumpVoltage {
@@ -240,20 +268,19 @@ impl PumpPoint {
     }
 }
 
-/// Translates a tablePump discrete speed step index (0..4) into the corresponding `PumpVoltage`.
-/// Matching C++ `FanProfile.hpp`:
+/// Translates a tablePump discrete speed step index (`0..=3`) into the corresponding `PumpVoltage`:
 /// - 0 -> `PumpVoltage::Off` (hardware code 4)
 /// - 1 -> `PumpVoltage::V7` (hardware code 2)
 /// - 2 -> `PumpVoltage::V8` (hardware code 3)
 /// - 3 -> `PumpVoltage::V11` (hardware code 0)
-/// - 4 -> `PumpVoltage::V12` (hardware code 1)
+///
+/// Level 4 (`PumpVoltage::V12`, hardware code 1) is strictly forbidden in production and rejected.
 pub fn pump_speed_to_voltage(speed_idx: u8) -> Result<PumpVoltage, ValidationError> {
     match speed_idx {
         0 => Ok(PumpVoltage::Off),
         1 => Ok(PumpVoltage::V7),
         2 => Ok(PumpVoltage::V8),
         3 => Ok(PumpVoltage::V11),
-        4 => Ok(PumpVoltage::V12),
         other => Err(ValidationError::InvalidPumpSpeedLevel(other)),
     }
 }

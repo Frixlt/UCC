@@ -471,26 +471,30 @@ impl ActionPayload {
                     ));
                 }
                 for (k, v) in entries {
-                    if k.is_empty()
-                        || k.len() > MAX_IDENTIFIER_LEN
-                        || v.is_empty()
-                        || v.len() > MAX_IDENTIFIER_LEN
-                    {
-                        return Err(ActionError::non_retryable(
-                            ActionErrorCode::ValidationError,
-                            "SetBatchStateMap keys and values must be 1..=256 bytes",
-                        ));
-                    }
+                    validate_identifier(k, "SetBatchStateMap key")?;
+                    validate_identifier(v, "SetBatchStateMap value")?;
                 }
             }
             CoreCommand::ApplyProfile { profile_json }
             | CoreCommand::AddCustomProfile { profile_json }
             | CoreCommand::SaveCustomProfile { profile_json }
             | CoreCommand::UpdateCustomProfile { profile_json } => {
-                validate_nested_json_str(profile_json, "profile_json")?;
+                let val = parse_nested_json_str(profile_json, "profile_json")?;
+                if !val.is_object() {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "profile_json must be a JSON object",
+                    ));
+                }
             }
             CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
-                validate_nested_json_str(fan_profiles_json, "fan_profiles_json")?;
+                let val = parse_nested_json_str(fan_profiles_json, "fan_profiles_json")?;
+                if !val.is_object() {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "fan_profiles_json must be a JSON object",
+                    ));
+                }
             }
             CoreCommand::SetPowerDeviceSettings { settings_json }
             | CoreCommand::SetLightbarSettings { settings_json } => {
@@ -517,24 +521,17 @@ impl ActionPayload {
                     }
                 }
                 if let LeaseResource::Custom(name) = resource {
-                    if name.is_empty() || name.len() > MAX_IDENTIFIER_LEN {
-                        return Err(ActionError::non_retryable(
-                            ActionErrorCode::ValidationError,
-                            "custom lease resource name must be 1..=256 bytes",
-                        ));
-                    }
+                    validate_identifier(name, "custom lease resource name")?;
                 }
                 if *resource == LeaseResource::TempProfile {
                     if let Some(pid_val) = payload.as_object().and_then(|m| m.get("profile_id")) {
-                        match pid_val.as_str() {
-                            Some(s) if !s.is_empty() && s.len() <= MAX_IDENTIFIER_LEN => {}
-                            _ => {
-                                return Err(ActionError::non_retryable(
-                                    ActionErrorCode::ValidationError,
-                                    "AcquireLease(TempProfile) payload.profile_id must be a 1..=256 byte string",
-                                ));
-                            }
-                        }
+                        let Some(s) = pid_val.as_str() else {
+                            return Err(ActionError::non_retryable(
+                                ActionErrorCode::ValidationError,
+                                "AcquireLease(TempProfile) payload.profile_id must be a 1..=256 byte string",
+                            ));
+                        };
+                        validate_identifier(s, "AcquireLease(TempProfile) payload.profile_id")?;
                     }
                 }
                 check_value_depth(payload, MAX_ACTION_JSON_DEPTH, 0)?;
@@ -545,18 +542,8 @@ impl ActionPayload {
                 ttl_ms,
                 ..
             } => {
-                if app_id.is_empty() || app_id.len() > MAX_IDENTIFIER_LEN {
-                    return Err(ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        "app_id must be 1..=256 bytes",
-                    ));
-                }
-                if mode.is_empty() || mode.len() > MAX_IDENTIFIER_LEN {
-                    return Err(ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        "mode must be 1..=256 bytes",
-                    ));
-                }
+                validate_identifier(app_id, "app_id")?;
+                validate_identifier(mode, "mode")?;
                 if let Some(ttl) = ttl_ms {
                     if *ttl == 0 || *ttl > crate::lease::MAX_LEASE_TTL_MS {
                         return Err(ActionError::non_retryable(
@@ -571,50 +558,24 @@ impl ActionPayload {
             }
             CoreCommand::SetActiveProfile { profile_id }
             | CoreCommand::DeleteCustomProfile { profile_id }
-            | CoreCommand::SetTempProfile { profile_id }
-                if profile_id.is_empty() || profile_id.len() > MAX_IDENTIFIER_LEN =>
-            {
-                return Err(ActionError::non_retryable(
-                    ActionErrorCode::ValidationError,
-                    "profile_id must be 1..=256 bytes",
-                ));
+            | CoreCommand::SetTempProfile { profile_id } => {
+                validate_identifier(profile_id, "profile_id")?;
             }
-            CoreCommand::SetManualPowerMode { mode }
-                if mode.is_empty() || mode.len() > MAX_IDENTIFIER_LEN =>
-            {
-                return Err(ActionError::non_retryable(
-                    ActionErrorCode::ValidationError,
-                    "mode must be 1..=256 bytes",
-                ));
+            CoreCommand::SetManualPowerMode { mode } => {
+                validate_identifier(mode, "mode")?;
             }
-            CoreCommand::SetChargeProfile { profile }
-                if profile.is_empty() || profile.len() > MAX_IDENTIFIER_LEN =>
-            {
-                return Err(ActionError::non_retryable(
-                    ActionErrorCode::ValidationError,
-                    "charge profile must be 1..=256 bytes",
-                ));
+            CoreCommand::SetChargeProfile { profile } => {
+                validate_identifier(profile, "charge profile")?;
             }
-            CoreCommand::UnregisterPowerRequest { app_id }
-                if app_id.is_empty() || app_id.len() > MAX_IDENTIFIER_LEN =>
-            {
-                return Err(ActionError::non_retryable(
-                    ActionErrorCode::ValidationError,
-                    "app_id must be 1..=256 bytes",
-                ));
+            CoreCommand::UnregisterPowerRequest { app_id } => {
+                validate_identifier(app_id, "app_id")?;
             }
             CoreCommand::SetStateMap {
                 state_key,
                 profile_id,
-            } if state_key.is_empty()
-                || state_key.len() > MAX_IDENTIFIER_LEN
-                || profile_id.is_empty()
-                || profile_id.len() > MAX_IDENTIFIER_LEN =>
-            {
-                return Err(ActionError::non_retryable(
-                    ActionErrorCode::ValidationError,
-                    "state_key and profile_id must be 1..=256 bytes",
-                ));
+            } => {
+                validate_identifier(state_key, "state_key")?;
+                validate_identifier(profile_id, "profile_id")?;
             }
             CoreCommand::SetMuxBootMode { mode } => {
                 if *mode > 2 {
@@ -683,6 +644,22 @@ impl ActionPayload {
         }
         Ok(())
     }
+}
+
+fn validate_identifier(s: &str, field_name: &str) -> Result<(), ActionError> {
+    if s.is_empty() || s.len() > MAX_IDENTIFIER_LEN {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("{field_name} must be 1..={MAX_IDENTIFIER_LEN} bytes"),
+        ));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("{field_name} must not contain control characters"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_nested_json_str(raw: &str, field: &str) -> Result<(), ActionError> {
@@ -928,16 +905,6 @@ impl ActionRequest {
             }
         }
 
-        if matches!(
-            self.payload,
-            ActionPayload::Core(CoreCommand::ManagePluginReserved { .. })
-        ) {
-            return Err(ActionError::non_retryable(
-                ActionErrorCode::UnsupportedInVersion,
-                "ManagePlugins actions are reserved and rejected in v1.1/v1.2",
-            ));
-        }
-
         if let Some(ref lease) = self.lease {
             lease
                 .validate()
@@ -965,6 +932,12 @@ impl ActionRequest {
                 | CoreCommand::UpdateCustomProfile { profile_json },
             ) => {
                 let val = parse_nested_json_str(profile_json, "profile_json")?;
+                if !val.is_object() {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "profile_json must be a JSON object",
+                    ));
+                }
                 validate_profile_pump_safety(&val)?;
                 Ok(if profile_value_requires_manage_hardware(&val) {
                     PrivilegeLevel::ManageHardware
@@ -974,6 +947,12 @@ impl ActionRequest {
             }
             ActionPayload::Core(CoreCommand::ApplyFanProfiles { fan_profiles_json }) => {
                 let val = parse_nested_json_str(fan_profiles_json, "fan_profiles_json")?;
+                if !val.is_object() {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "fan_profiles_json must be a JSON object",
+                    ));
+                }
                 validate_fan_profile_pump_safety(&val, 0)?;
                 Ok(if fan_profile_value_requires_manage_hardware(&val, 0) {
                     PrivilegeLevel::ManageHardware
@@ -998,10 +977,22 @@ impl ActionRequest {
                 | CoreCommand::UpdateCustomProfile { profile_json },
             ) => {
                 let val = parse_nested_json_str(profile_json, "profile_json")?;
+                if !val.is_object() {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "profile_json must be a JSON object",
+                    ));
+                }
                 validate_profile_pump_safety(&val)
             }
             ActionPayload::Core(CoreCommand::ApplyFanProfiles { fan_profiles_json }) => {
                 let val = parse_nested_json_str(fan_profiles_json, "fan_profiles_json")?;
+                if !val.is_object() {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "fan_profiles_json must be a JSON object",
+                    ));
+                }
                 validate_fan_profile_pump_safety(&val, 0)
             }
             _ => {
@@ -1164,7 +1155,7 @@ fn wc_fan_table_has_zero_speed(v: &Value) -> bool {
                         } else if let Some(u) = n.as_u64() {
                             u == 0
                         } else if let Some(f) = n.as_f64() {
-                            !f.is_finite() || f.round() <= 0.0
+                            !f.is_finite() || f < 1.0
                         } else {
                             true
                         }
@@ -1276,7 +1267,7 @@ fn manual_fan_speed_requires_manage_hardware(v: &Value) -> bool {
             if let Some(s) = n.as_i64() {
                 s == 0 || s < -1
             } else if let Some(f) = n.as_f64() {
-                !f.is_finite() || (f.round() <= 0.0 && f != -1.0)
+                !f.is_finite() || (f < 1.0 && f != -1.0)
             } else {
                 true
             }
@@ -1315,12 +1306,13 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
                 Value::Null => false,
                 Value::Bool(b) => !b,
                 _ => true,
+            }) || obj.get("enableWaterCooler").is_some_and(|v| match v {
+                Value::Null => false,
+                Value::Bool(b) => !b,
+                _ => true,
             }) || obj
-                .get("enableWaterCooler")
-                .is_some_and(|v| !v.is_null() && !v.is_boolean())
-                || obj
-                    .get("manualFanSpeed")
-                    .is_some_and(manual_fan_speed_requires_manage_hardware)
+                .get("manualFanSpeed")
+                .is_some_and(manual_fan_speed_requires_manage_hardware)
                 || obj.get("manualPumpVoltage").is_some_and(|v| match v {
                     Value::Null => false,
                     Value::Number(n) => n.as_i64().is_none_or(|c| c != -1),
@@ -1381,12 +1373,15 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
                     && fan_profile_value_requires_manage_hardware(v, depth + 1)
             })
         }
-        Value::Array(arr) => arr.iter().any(|item| match item {
-            Value::Object(_) | Value::Array(_) => {
-                fan_profile_value_requires_manage_hardware(item, depth + 1)
-            }
-            _ => depth == 0,
-        }),
+        Value::Array(arr) => {
+            depth == 0
+                || arr.iter().any(|item| match item {
+                    Value::Object(_) | Value::Array(_) => {
+                        fan_profile_value_requires_manage_hardware(item, depth + 1)
+                    }
+                    _ => false,
+                })
+        }
         _ => true,
     }
 }

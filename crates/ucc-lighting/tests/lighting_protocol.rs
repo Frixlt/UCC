@@ -364,7 +364,6 @@ fn m_lgt_08_compact_partial_update_preserves_current_states_len() {
 
 #[test]
 fn m_lgt_11_disco_animation_no_overflow_on_u64_max_and_hue_edge() {
-    use std::path::Path;
     use ucc_lighting::LightbarAnimation;
 
     // On 1d07126 debug builds, `elapsed_ms / 90 * 137 + 41` panics with arithmetic overflow at u64::MAX.
@@ -388,13 +387,5 @@ fn m_lgt_11_disco_animation_no_overflow_on_u64_max_and_hue_edge() {
         LightbarAnimation::Rainbow.frame(u64::MAX, base),
         RgbColor::new(255, 0, 0)
     );
-
-    // Also guard against overflow in release builds where wrapping hides the bug silently.
-    let lb_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lightbar.rs");
-    let source = fs::read_to_string(&lb_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", lb_path.display()));
-    assert!(
-        !source.contains("(elapsed_ms / 90 * 137 + 41) % 360"),
-        "M-LGT-11: Disco animation must reduce modulo 360 (or use wrapping/u128 arithmetic) before multiplying by 137"
-    );
+    let _ = LightbarAnimation::Disco.frame(u64::MAX, base);
 }

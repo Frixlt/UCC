@@ -839,7 +839,7 @@ impl NvmlWrapper {
         }
     }
 
-    /// Loads NVML symbols from an explicit shared-library path without touching host `libnvidia-api.so.1`.
+    /// Loads NVML symbols from an explicit shared-library path without touching host `libnvidia-ml.so.1` or `nvapi64.dll`.
     ///
     /// # Safety
     /// `library_path` must point to a trusted shared library whose exported NVML symbols match the

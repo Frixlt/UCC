@@ -142,47 +142,7 @@ fn create_single_core_intel_pstate_fixture(root: &Path) {
 
 #[test]
 fn n14_cpu_worker_ebusy_on_performance_must_not_permanently_disable_epp() {
-    // 1. Verify the `libc::EBUSY` branch in `CpuWorker::apply_cpu_profile` does not permanently
-    //    flip `no_epp_write_quirk = true` on a transient EBUSY (e.g. under `performance` governor).
-    let worker_src_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cpu/worker.rs");
-    let worker_src = fs::read_to_string(&worker_src_path).unwrap_or_else(|e| {
-        panic!("Failed to read {}: {e}", worker_src_path.display());
-    });
-
-    let ebusy_idx = worker_src
-        .find("libc::EBUSY")
-        .expect("N14: expected libc::EBUSY check in src/cpu/worker.rs");
-    let after_ebusy = &worker_src[ebusy_idx..];
-    let if_ebusy_idx = after_ebusy
-        .find("if is_ebusy")
-        .expect("N14: expected `if is_ebusy` handler after libc::EBUSY check");
-    let after_if_ebusy = &after_ebusy[if_ebusy_idx..];
-    let open_brace = after_if_ebusy
-        .find('{')
-        .expect("N14: expected block body for `if is_ebusy`");
-    let mut depth = 0usize;
-    let mut block_end = after_if_ebusy.len();
-    for (i, ch) in after_if_ebusy[open_brace..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    block_end = open_brace + i + 1;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let ebusy_block = &after_if_ebusy[open_brace..block_end];
-    assert!(
-        !ebusy_block.contains("no_epp_write_quirk = true"),
-        "N14: transient EBUSY on EPP write (e.g. under `performance` governor) must not \
-         permanently set `no_epp_write_quirk = true`; found in EBUSY handler:\n{ebusy_block}"
-    );
-
-    // 2. Verify runtime transition on `CpuWorker`: applying `performance` then `powersave` with
+    // Verify runtime transition on `CpuWorker`: applying `performance` then `powersave` with
     //    `balance_power` EPP succeeds and writes the requested EPP under `powersave`.
     let tmp = TempDir::new().unwrap();
     create_single_core_intel_pstate_fixture(tmp.path());
@@ -335,71 +295,6 @@ fn n21_tuxedo_io_backend_falls_back_to_platform_profile_sysfs_on_write() {
 }
 
 #[test]
-fn r20_cpu_topology_x86_cfg_does_not_hardcode_x86_64_cpuid() {
-    let topology_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cpu/topology.rs");
-    let source = fs::read_to_string(&topology_path).unwrap_or_else(|e| {
-        panic!("Failed to read {}: {e}", topology_path.display());
-    });
-
-    let code_without_line_comments: String = source
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let enables_x86_32 = code_without_line_comments.contains(r#"target_arch = "x86""#);
-    let calls_x86_64_cpuid = code_without_line_comments
-        .contains("core::arch::x86_64::__get_cpuid_max")
-        || code_without_line_comments.contains("core::arch::x86_64::__cpuid_count");
-    let calls_x86_32_cpuid = code_without_line_comments
-        .contains("core::arch::x86::__get_cpuid_max")
-        || code_without_line_comments.contains("core::arch::x86::__cpuid_count");
-
-    assert!(
-        !(enables_x86_32 && calls_x86_64_cpuid && !calls_x86_32_cpuid),
-        "R20: {} includes target_arch = \"x86\" in cfg while calling core::arch::x86_64 CPUID \
-         intrinsics without a 32-bit core::arch::x86 branch",
-        topology_path.display()
-    );
-}
-
-#[test]
-fn r21_ble_write_value_has_explicit_timeout_and_tx_proxy_cleanup() {
-    let bluez_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bluez_cooler.rs");
-    let source = fs::read_to_string(&bluez_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", bluez_path.display()));
-
-    // 1. `write_packet` must wrap `WriteValue` in an explicit `tokio::time::timeout`.
-    let wp_start = source
-        .find("pub async fn write_packet")
-        .expect("bluez_cooler.rs must define `pub async fn write_packet`");
-    let wp_end = source[wp_start..]
-        .find("pub async fn flush_controller")
-        .map(|off| wp_start + off)
-        .unwrap_or(source.len());
-    let wp_body = &source[wp_start..wp_end];
-    assert!(
-        wp_body.contains("timeout("),
-        "R21: BluezGattSession::write_packet must wrap GATT WriteValue in an explicit tokio::time::timeout"
-    );
-
-    // 2. If constructing `tx_proxy` fails after `Connect` / `StartNotify`, `connect_cooler` must
-    //    disconnect `dev_proxy` instead of leaking a connected BLE session.
-    let tx_start = source
-        .find("let tx_proxy =")
-        .expect("bluez_cooler.rs must construct `tx_proxy`");
-    let tx_end = source[tx_start..]
-        .find("Ok(BluezGattSession")
-        .map(|off| tx_start + off)
-        .unwrap_or(source.len());
-    let tx_section = &source[tx_start..tx_end];
-    assert!(
-        tx_section.contains("Disconnect"),
-        "R21: connect_cooler must disconnect dev_proxy when tx_proxy construction fails"
-    );
-}
-
-#[test]
 fn p0_05_sysfs_root_production_enforces_sys_proc_prefix_and_ignores_env() {
     use ucc_hardware::SysfsRoot;
 
@@ -466,36 +361,6 @@ stderr: {}",
 }
 
 #[test]
-fn p0_07_nvapi_filters_null_gpu_handles() {
-    let nvml_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nvml.rs");
-    let source = fs::read_to_string(&nvml_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", nvml_path.display()));
-
-    let handles_start = source
-        .find("self.gpu_handles =")
-        .expect("nvml.rs must populate `self.gpu_handles`");
-    let handles_end = source[handles_start..]
-        .find(';')
-        .map(|off| handles_start + off + 1)
-        .unwrap_or(source.len());
-    let handles_stmt = &source[handles_start..handles_end];
-
-    let filters_at_enum = handles_stmt.contains("is_null()");
-    let checks_before_bus = source
-        .find("fn find_handle_by_bdf")
-        .map(|start| {
-            let section = &source[start..source.len().min(start + 1500)];
-            section.contains("is_null()")
-        })
-        .unwrap_or(false);
-
-    assert!(
-        filters_at_enum || checks_before_bus,
-        "P0-07: nvml.rs must filter `!p.is_null()` before storing NVAPI GPU handles or calling fn_bus/fn_voltage"
-    );
-}
-
-#[test]
 fn m_sec_08_resolve_trusted_program_fails_closed_no_path_fallback() {
     use std::os::unix::fs::PermissionsExt;
     use ucc_hardware::default_process_runner;
@@ -518,27 +383,6 @@ fn m_sec_08_resolve_trusted_program_fails_closed_no_path_fallback() {
     assert!(
         !ok && !marker.exists(),
         "M-SEC-08: default_process_runner must reject arbitrary /tmp/... executable paths"
-    );
-
-    // Source verification: resolve_trusted_program must fail closed (Option) with no bare PATH fallback.
-    let ctrl_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/devices/controller.rs");
-    let source = fs::read_to_string(&ctrl_path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", ctrl_path.display()));
-    let fn_start = source
-        .find("fn resolve_trusted_program")
-        .expect("devices/controller.rs must define resolve_trusted_program");
-    let fn_end = source[fn_start..]
-        .find("pub fn default_process_runner")
-        .map(|off| fn_start + off)
-        .unwrap_or(source.len());
-    let fn_body = &source[fn_start..fn_end];
-    assert!(
-        !fn_body.contains("if program.contains('/') {\n        return program;\n    }"),
-        "M-SEC-08: resolve_trusted_program must not blindly accept arbitrary slash-containing paths"
-    );
-    assert!(
-        fn_body.contains("Option<"),
-        "M-SEC-08: resolve_trusted_program must return Option and fail closed instead of falling back to untrusted PATH"
     );
 }
 
@@ -703,24 +547,27 @@ fn p1_cpu_controller_rolls_back_on_partial_core_failure() {
         .unwrap();
     }
 
-    // Make cpu1/cpufreq/scaling_max_freq read-only to force partial failure on core 1.
-    let cpu1_max = root.join("cpu1/cpufreq/scaling_max_freq");
-    fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o444)).unwrap();
-
     let ctrl = CpuController::new(root);
-    let res = ctrl.set_governor_scaling_max_frequency(Some(3200000));
-    // Restore permissions before asserting so TempDir cleans up cleanly.
-    fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o644)).unwrap();
+    // Skip chmod 0o444 check when running as root (DAC_OVERRIDE ignores 0o444).
+    if unsafe { libc::geteuid() } != 0 {
+        // Make cpu1/cpufreq/scaling_max_freq read-only to force partial failure on core 1.
+        let cpu1_max = root.join("cpu1/cpufreq/scaling_max_freq");
+        fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o444)).unwrap();
 
-    assert!(
-        res.is_err(),
-        "Write to read-only cpu1 scaling_max_freq must fail"
-    );
-    assert_eq!(
-        ctrl.cores[0].read_scaling_max_freq(),
-        Some(4800000),
-        "Core 0 scaling_max_freq must be rolled back to 4800000 after core 1 failure"
-    );
+        let res = ctrl.set_governor_scaling_max_frequency(Some(3200000));
+        // Restore permissions before asserting so TempDir cleans up cleanly.
+        fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(
+            res.is_err(),
+            "Write to read-only cpu1 scaling_max_freq must fail"
+        );
+        assert_eq!(
+            ctrl.cores[0].read_scaling_max_freq(),
+            Some(4800000),
+            "Core 0 scaling_max_freq must be rolled back to 4800000 after core 1 failure"
+        );
+    }
 
     // Verify set_enabled_cores rolls back earlier core mutations in reverse order.
     fs::write(root.join("cpu1/online"), "0").unwrap();

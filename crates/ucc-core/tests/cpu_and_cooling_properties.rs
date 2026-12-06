@@ -585,12 +585,12 @@ fn prop_pump_step_selection_and_forbidden_v12_rejection() {
         Err(ValidationError::InvalidPumpVoltage(1))
     );
 
-    // Speed index <-> PumpVoltage bijection on 0..=4 and rejection of 5..=255.
-    for idx in 0u8..=4 {
+    // Speed index <-> PumpVoltage bijection on 0..=3 and rejection of 4 (V12) and 5..=255.
+    for idx in 0u8..=3 {
         let voltage = pump_speed_to_voltage(idx).expect("valid pump speed index");
         assert_eq!(voltage_to_pump_speed(voltage), idx);
     }
-    for idx in 5u8..=255 {
+    for idx in 4u8..=255 {
         assert_eq!(
             pump_speed_to_voltage(idx),
             Err(ValidationError::InvalidPumpSpeedLevel(idx))

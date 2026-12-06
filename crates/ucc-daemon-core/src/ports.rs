@@ -46,7 +46,7 @@ pub trait ActionHardwarePort: Send + Sync {
         Err(unbound_error("core.profile.clear_temp"))
     }
 
-    /// Executes any of the 24 hardware/config domain `CoreCommand` variants (profiles, fan curves,
+    /// Executes any of the 26 hardware/config domain `CoreCommand` variants (profiles, fan curves,
     /// charging, keyboard/lightbar, water cooler, NVIDIA power offset, MUX boot mode, power
     /// requests/settings) after `ActionExecutor` has enforced pre-auth, safety, privilege,
     /// `ReadOnlyPreview`, idempotency, and lifecycle/ownership gates.

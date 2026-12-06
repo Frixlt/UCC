@@ -114,7 +114,7 @@ impl LifecycleCoordinator {
             .sleep_inhibitor_held
     }
 
-    /// Returns whether startup completed in degraded mode.
+    /// Returns whether the most recent `Running` transition completed in degraded mode.
     #[must_use]
     pub fn startup_degraded(&self) -> bool {
         self.inner
@@ -211,6 +211,7 @@ impl LifecycleCoordinator {
                         {
                             HardwareHealth::Poisoned
                         } else {
+                            self.coord.arbiter.mark_domain_degraded(HardwareDomain::Ec);
                             HardwareHealth::Degraded
                         };
                         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -243,24 +244,19 @@ impl LifecycleCoordinator {
             inner.phase = LifecycleState::Suspending;
             inner.p0_in_flight = true;
             inner.p0_report = None;
-            let epoch = self.arbiter.engage_p0_fence(OwnershipState::Revoking(0));
-            self.publish_state_locked(
-                LifecycleState::Suspending,
-                OwnershipState::Revoking(epoch),
-                epoch,
-                None,
-                None,
-            );
+            let _ = self.arbiter.engage_p0_fence(OwnershipState::Revoking(0));
+            let (own, epoch) = self.arbiter.ownership_and_epoch();
+            self.publish_state_locked(LifecycleState::Suspending, own, epoch, None, None);
         }
 
-        let report = self.execute_p0_triad(hw);
+        let mut report = self.execute_p0_triad(hw);
 
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.p0_report = Some(report.clone());
             // Only advance to Suspended if shutdown() did not pre-empt Suspending -> ShuttingDown.
             if inner.phase == LifecycleState::Suspending {
                 let (own, epoch) = self.arbiter.release_ownership(OwnershipState::Fenced(0));
+                Self::sync_report_poison(&self.arbiter, &mut report);
                 let ec_health = Self::ec_health_for_report(&report);
                 let ts = if report.all_ok() {
                     None
@@ -271,6 +267,7 @@ impl LifecycleCoordinator {
                 inner.phase = LifecycleState::Suspended;
                 inner.sleep_inhibitor_held = false;
             }
+            inner.p0_report = Some(report.clone());
             inner.p0_in_flight = false;
             guard.armed = false;
             self.shutdown_cv.notify_all();
@@ -328,6 +325,7 @@ impl LifecycleCoordinator {
                     let ec_health = if ec_poisoned {
                         HardwareHealth::Poisoned
                     } else {
+                        self.coord.arbiter.mark_domain_degraded(HardwareDomain::Ec);
                         HardwareHealth::Degraded
                     };
                     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -390,19 +388,14 @@ impl LifecycleCoordinator {
                 self.publish_state_locked(LifecycleState::ShuttingDown, own, epoch, None, None);
                 (None, true)
             } else {
-                let epoch = self.arbiter.engage_p0_fence(OwnershipState::Revoking(0));
-                self.publish_state_locked(
-                    LifecycleState::ShuttingDown,
-                    OwnershipState::Revoking(epoch),
-                    epoch,
-                    None,
-                    None,
-                );
+                let _ = self.arbiter.engage_p0_fence(OwnershipState::Revoking(0));
+                let (own, epoch) = self.arbiter.ownership_and_epoch();
+                self.publish_state_locked(LifecycleState::ShuttingDown, own, epoch, None, None);
                 (None, false)
             }
         };
 
-        let report = if let Some(rep) = reused_report {
+        let mut report = if let Some(rep) = reused_report {
             rep
         } else if skip_p0 {
             P0TriadReport {
@@ -419,6 +412,7 @@ impl LifecycleCoordinator {
 
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::sync_report_poison(&self.arbiter, &mut report);
             let target_own = if report.all_ok() {
                 OwnershipState::Free
             } else {
@@ -440,6 +434,19 @@ impl LifecycleCoordinator {
         }
 
         report
+    }
+
+    fn sync_report_poison(arbiter: &HardwareArbiter, report: &mut P0TriadReport) {
+        if arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned
+            && !report.ec_poisoned
+        {
+            report.ec_poisoned = true;
+            if report.errors.is_empty() {
+                report
+                    .errors
+                    .push("EC domain poisoned during P0 handoff".to_string());
+            }
+        }
     }
 
     fn ec_health_for_report(report: &P0TriadReport) -> Option<HardwareHealth> {
@@ -503,14 +510,20 @@ impl LifecycleCoordinator {
                     errors: vec!["EC worker wedged/poisoned during P0 handoff".to_string()],
                 }
             }
-            Err(other) => P0TriadReport {
-                pwup_ok: false,
-                mode_enable_ok: false,
-                fans_auto_ok: false,
-                ec_poisoned: self.arbiter.domain_health(HardwareDomain::Ec)
-                    == HardwareHealth::Poisoned,
-                errors: vec![other.to_string()],
-            },
+            Err(other) => {
+                let ec_poisoned =
+                    self.arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned;
+                if !ec_poisoned {
+                    self.arbiter.mark_domain_degraded(HardwareDomain::Ec);
+                }
+                P0TriadReport {
+                    pwup_ok: false,
+                    mode_enable_ok: false,
+                    fans_auto_ok: false,
+                    ec_poisoned,
+                    errors: vec![other.to_string()],
+                }
+            }
         }
     }
 

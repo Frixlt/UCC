@@ -88,7 +88,7 @@ impl CapabilityRegistry {
     }
 }
 
-/// 1. `TelemetryStore` — publishes P4 sensor samples and enforces the 3-second sensor watchdog (`M16 §1.3`, `§1.4`).
+/// `TelemetryStore` publishes P4 sensor samples and enforces the 3-second sensor watchdog (`M16 §1.3`, `§1.4`).
 pub struct TelemetryStore {
     state_store: Arc<StateStore>,
     watchdog_armed_at_ns: AtomicU64,
@@ -127,7 +127,7 @@ impl TelemetryStore {
     /// Arms or re-arms the 3-second sensor watchdog grace window (e.g., on startup or resume).
     pub fn arm_watchdog(&self, now_awake_ns: u64) {
         self.watchdog_armed_at_ns
-            .store(now_awake_ns, Ordering::Release);
+            .fetch_max(now_awake_ns, Ordering::AcqRel);
     }
 
     /// Publishes a P4 telemetry sample into `StateStore` with stale-commit protection.
@@ -154,6 +154,7 @@ impl TelemetryStore {
                 let mut cpu_valid = false;
                 let mut gpu_valid = false;
                 let mut max_valid_temp: f64 = 0.0;
+                let mut device_contact = false;
 
                 if let Some(t) = sample.cpu_temp_c {
                     if is_valid_temperature_c(t) {
@@ -180,30 +181,46 @@ impl TelemetryStore {
                     (false, true) => gpu_valid,
                     (false, false) => false,
                 };
+                if cpu_valid || gpu_valid {
+                    device_contact = true;
+                }
                 if temp_ok {
-                    let omitted_unavailable = (sample.cpu_temp_c.is_none()
-                        && cpu_seen
-                        && matches!(obs.cpu_temp_c, Observation::Unavailable))
-                        || (sample.gpu_temp_c.is_none()
-                            && gpu_seen
-                            && matches!(obs.gpu_temp_c, Observation::Unavailable));
-                    if !omitted_unavailable {
-                        obs.freshness.last_valid_temperature_ns = Some(ts);
+                    let omitted_ts = |omitted_and_seen: bool, o: &Observation<f64>| {
+                        if !omitted_and_seen {
+                            Some(ts)
+                        } else if let Observation::Verified { measured_at_ns, .. } = o {
+                            Some(*measured_at_ns)
+                        } else {
+                            None
+                        }
+                    };
+                    if let (Some(c_ts), Some(g_ts)) = (
+                        omitted_ts(sample.cpu_temp_c.is_none() && cpu_seen, &obs.cpu_temp_c),
+                        omitted_ts(sample.gpu_temp_c.is_none() && gpu_seen, &obs.gpu_temp_c),
+                    ) {
+                        obs.freshness.last_valid_temperature_ns = Some(ts.min(c_ts).min(g_ts));
                     }
-                    obs.freshness.last_device_contact_ns = Some(ts);
                     // Exit SensorInvalid only on a sample strictly at/after the watchdog trip with
-                    // temp < 80 °C AND no previously observed omitted sensor Unavailable/Stale/pre-trip/>= 80 °C.
+                    // temp < 80 °C AND no previously observed omitted sensor Unavailable/Stale/pre-trip/timed-out/>= 80 °C.
                     let obs_unsafe = |o: &Observation<f64>| match o {
                         Observation::Verified {
                             value,
                             measured_at_ns,
                             ..
-                        } => *value >= SENSOR_RECOVERY_MAX_TEMP_C || *measured_at_ns < tripped_at,
+                        } => {
+                            *value >= SENSOR_RECOVERY_MAX_TEMP_C
+                                || *measured_at_ns < tripped_at
+                                || ts.saturating_sub(*measured_at_ns) > SENSOR_WATCHDOG_TIMEOUT_NS
+                        }
                         Observation::UnverifiedWriteThrough {
                             value,
                             written_at_ns,
                             ..
-                        } => *value >= SENSOR_RECOVERY_MAX_TEMP_C || *written_at_ns < tripped_at,
+                        } => {
+                            *value >= SENSOR_RECOVERY_MAX_TEMP_C
+                                || *written_at_ns < tripped_at
+                                || ts.saturating_sub(*written_at_ns) > SENSOR_WATCHDOG_TIMEOUT_NS
+                        }
                         Observation::Unavailable
                         | Observation::Stale { .. }
                         | Observation::Unknown
@@ -224,6 +241,7 @@ impl TelemetryStore {
                 if let Some(w) = sample.cpu_power_draw_w {
                     if w.is_finite() && w >= 0.0 {
                         obs.cpu_power_draw_w = Observation::verified(w, ts, "telemetry_p4", 0);
+                        device_contact = true;
                     } else {
                         obs.cpu_power_draw_w = Observation::Unavailable;
                     }
@@ -231,12 +249,17 @@ impl TelemetryStore {
                 if let Some(w) = sample.gpu_power_draw_w {
                     if w.is_finite() && w >= 0.0 {
                         obs.gpu_power_draw_w = Observation::verified(w, ts, "telemetry_p4", 0);
+                        device_contact = true;
                     } else {
                         obs.gpu_power_draw_w = Observation::Unavailable;
                     }
                 }
                 if !sample.fan_rpms.is_empty() {
                     obs.fan_rpms = sample.fan_rpms;
+                    device_contact = true;
+                }
+                if device_contact {
+                    obs.freshness.last_device_contact_ns = Some(ts);
                 }
             },
             move |obs| {
@@ -248,6 +271,7 @@ impl TelemetryStore {
                         sample.sampled_committed_gen,
                     );
                     obs.freshness.last_verified_readback_ns = Some(ts);
+                    obs.freshness.last_device_contact_ns = Some(ts);
                 }
             },
         )

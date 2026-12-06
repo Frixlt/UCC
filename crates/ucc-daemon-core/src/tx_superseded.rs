@@ -69,7 +69,39 @@ impl ProfileTxEngine {
             }
         }
 
-        let mode_reapply_pending = repair_failed || prior_comp_failure || has_reconcile_work;
+        let outcome = if repair_failed {
+            TxOutcome::Unknown
+        } else if has_reconcile_work {
+            TxOutcome::PartiallyApplied
+        } else if entries.is_empty() || (!prior_comp_failure && !journal_write_degraded) {
+            TxOutcome::RolledBack
+        } else {
+            compute_tx_outcome(&entries)
+        };
+        if !entries.is_empty() && !journal_blocked {
+            let barrier_state = match outcome {
+                TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
+                TxOutcome::Unknown => WriteState::OutcomeUnknown,
+                _ => WriteState::Superseded,
+            };
+            if self
+                .journal
+                .append_durable(tx_id, &Self::phase4_barrier_entry(barrier_state))
+                .is_err()
+            {
+                journal_write_degraded = true;
+            }
+        }
+        let outcome = if journal_write_degraded && outcome == TxOutcome::RolledBack {
+            compute_tx_outcome(&entries)
+        } else {
+            outcome
+        };
+
+        let mode_reapply_pending = repair_failed
+            || prior_comp_failure
+            || has_reconcile_work
+            || outcome == TxOutcome::Unknown;
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;
         if mode_reapply_pending || journal_write_degraded || !prior_degraded_domains.is_empty() {
@@ -84,7 +116,7 @@ impl ProfileTxEngine {
                         HardwareHealth::Degraded,
                     );
                 }
-                if repair_failed {
+                if repair_failed || outcome == TxOutcome::Unknown {
                     for dom in &failed_domains {
                         st.observed.set_domain_health_preserving_poison(
                             dom.as_str(),
@@ -108,16 +140,6 @@ impl ProfileTxEngine {
             effective_dur_unknown = snap.applied.durability_unknown;
             effective_pending = snap.applied.mode_reapply_pending;
         }
-
-        let outcome = if repair_failed {
-            TxOutcome::Unknown
-        } else if has_reconcile_work {
-            TxOutcome::PartiallyApplied
-        } else if entries.is_empty() || (!prior_comp_failure && !journal_write_degraded) {
-            TxOutcome::RolledBack
-        } else {
-            compute_tx_outcome(&entries)
-        };
 
         TxExecutionReport {
             tx_id,

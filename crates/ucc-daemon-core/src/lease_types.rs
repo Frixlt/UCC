@@ -22,15 +22,21 @@ pub struct LeaseQuotas {
     pub max_ttl_ms: u64,
 }
 
-/// Single-use rollback token for an overwritten lease returned by
-/// [`crate::lease::LeaseManager::acquire_with_previous`], carrying its original core-slot
-/// membership and the replacing `acquired_seq` so rollback cannot spoof core slots or resurrect
-/// revoked leases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotKind {
+    Overwritten { replaced_by_seq: u64 },
+    Removed,
+}
+
+/// Single-use rollback token for a previous lease returned by
+/// [`crate::lease::LeaseManager::acquire_with_previous`],
+/// [`crate::lease::LeaseManager::release_authorized_with_snapshot`], or
+/// [`crate::lease::LeaseManager::revoke_profile_bound_authorized_with_snapshots_at`].
 #[derive(Debug, PartialEq)]
 pub struct LeaseSnapshot {
     pub(crate) handle: LeaseHandle,
     pub(crate) is_core: bool,
-    pub(crate) replaced_by_seq: u64,
+    pub(crate) kind: SnapshotKind,
 }
 
 impl LeaseSnapshot {

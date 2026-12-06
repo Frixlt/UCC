@@ -398,9 +398,13 @@ impl HardwareArbiter {
         self.fence.p0_latch.store(true, Ordering::Release);
         let cur_epoch = self.fence.ownership_epoch.load(Ordering::Acquire) & EPOCH_MASK;
         let next = cur_epoch + 1;
-        let next_own = match target_ownership {
-            OwnershipState::Revoking(_) => OwnershipState::Revoking(next),
-            _ => OwnershipState::Fenced(next),
+        let next_own = if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
+            OwnershipState::Fenced(next)
+        } else {
+            match target_ownership {
+                OwnershipState::Revoking(_) => OwnershipState::Revoking(next),
+                _ => OwnershipState::Fenced(next),
+            }
         };
         self.fence
             .ownership_epoch

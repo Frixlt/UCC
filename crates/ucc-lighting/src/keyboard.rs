@@ -201,7 +201,7 @@ impl KeyboardBacklightController {
             .or_else(|| self.current_states.first().map(|s| s.brightness as u32));
         let states = if colors.len() == caps.zones {
             let b_val = brightness
-                .unwrap_or(0)
+                .unwrap_or(caps.max_brightness)
                 .min(caps.max_brightness)
                 .min(u8::MAX as u32) as u8;
             colors
@@ -252,6 +252,11 @@ impl KeyboardBacklightController {
             (caps.max_brightness, caps.max_red, fallback_colors)
         };
 
+        let prev_brightness = if snapshot.brightness.is_some() {
+            self.transport.read_keyboard_brightness().ok().flatten()
+        } else {
+            None
+        };
         let buffer_guard = BufferInputGuard::acquire(Arc::clone(&self.transport))?;
         let write_res = (|| -> Result<(), LightingError> {
             if let Some(brightness) = snapshot.brightness {
@@ -259,10 +264,22 @@ impl KeyboardBacklightController {
                     .write_keyboard_brightness(brightness.min(max_brightness))?;
             }
             if max_red > 0 {
-                if !snapshot.colors.is_empty() {
-                    self.transport.write_keyboard_zones(&snapshot.colors)?;
+                let zones_res = if !snapshot.colors.is_empty() {
+                    self.transport.write_keyboard_zones(&snapshot.colors)
                 } else if let Some(colors) = fallback_colors.as_deref() {
-                    self.transport.write_keyboard_zones(colors)?;
+                    self.transport.write_keyboard_zones(colors)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = zones_res {
+                    if snapshot.brightness.is_some() {
+                        if let Some(prev_b) = prev_brightness {
+                            let _ = self
+                                .transport
+                                .write_keyboard_brightness(prev_b.min(max_brightness));
+                        }
+                    }
+                    return Err(err);
                 }
             }
             Ok(())

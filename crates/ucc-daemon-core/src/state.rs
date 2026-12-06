@@ -462,6 +462,8 @@ mod arc_serde {
 pub struct StateSnapshot {
     /// Monotonic publication revision (distinct from per-domain resource revisions per `C05`).
     pub published_revision: u64,
+    /// Monotonic counter incremented whenever a transition enters `Unknown` or `durability_unknown`.
+    pub unknown_outcome_epoch: u64,
     #[serde(with = "arc_serde")]
     pub desired: Arc<DesiredState>,
     #[serde(with = "arc_serde")]
@@ -475,6 +477,7 @@ impl Default for StateSnapshot {
     fn default() -> Self {
         Self {
             published_revision: 0,
+            unknown_outcome_epoch: 0,
             desired: Arc::new(DesiredState::default()),
             applied: Arc::new(AppliedState::default()),
             observed: Arc::new(ObservedState::default()),
@@ -566,6 +569,7 @@ impl StateStore {
         let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.inner.load();
         let prev_rev = current.published_revision;
+        let prev_unknown_epoch = current.unknown_outcome_epoch;
         if let Some(expected) = expected_revision {
             if prev_rev != expected {
                 return Err(Ok(prev_rev));
@@ -608,8 +612,15 @@ impl StateStore {
         let next_rev = prev_rev
             .checked_add(1)
             .expect("StateStore published_revision overflow");
+        let unknown_outcome_epoch =
+            if transition_status == TransitionStatus::Unknown || applied.durability_unknown {
+                prev_unknown_epoch.saturating_add(1)
+            } else {
+                prev_unknown_epoch
+            };
         let next = Arc::new(StateSnapshot {
             published_revision: next_rev,
+            unknown_outcome_epoch,
             desired: Arc::new(desired),
             applied: Arc::new(applied),
             observed: Arc::new(observed),
@@ -671,6 +682,7 @@ impl StateStore {
             return TelemetryPatchOutcome::DiscardedCancelled;
         }
         let prev_rev = current.published_revision;
+        let prev_unknown_epoch = current.unknown_outcome_epoch;
         let prev_committed_gen = current.applied.committed_gen;
         let prev_committed_at_ns = current.applied.committed_at_ns;
         let prev_arbiter_epoch = current.observed.arbiter_epoch;
@@ -709,6 +721,7 @@ impl StateStore {
             .expect("StateStore published_revision overflow");
         let next = Arc::new(StateSnapshot {
             published_revision: next_rev,
+            unknown_outcome_epoch: prev_unknown_epoch,
             desired,
             applied,
             observed: Arc::new(observed),

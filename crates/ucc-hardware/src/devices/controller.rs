@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use ucc_core::UccProfile;
 
 pub type ProcessRunner = Arc<dyn Fn(&str, &[&str]) -> bool + Send + Sync>;
@@ -56,9 +56,10 @@ fn trusted_program_candidates(program: &str) -> Option<&'static [&'static str]> 
 }
 
 fn resolve_trusted_program(program: &str) -> Option<&'static str> {
-    static NVIDIA_SMI: OnceLock<&'static str> = OnceLock::new();
-    static SYSTEMCTL: OnceLock<&'static str> = OnceLock::new();
-    static IW: OnceLock<&'static str> = OnceLock::new();
+    use std::sync::RwLock;
+    static NVIDIA_SMI: RwLock<Option<&'static str>> = RwLock::new(None);
+    static SYSTEMCTL: RwLock<Option<&'static str>> = RwLock::new(None);
+    static IW: RwLock<Option<&'static str>> = RwLock::new(None);
 
     let candidates = trusted_program_candidates(program)?;
     let cache = match candidates[0] {
@@ -67,11 +68,17 @@ fn resolve_trusted_program(program: &str) -> Option<&'static str> {
         "/usr/bin/iw" => &IW,
         _ => return None,
     };
-    if let Some(&cached) = cache.get() {
-        return Some(cached);
+    if let Ok(guard) = cache.read() {
+        if let Some(cached) = *guard {
+            if Path::new(cached).exists() {
+                return Some(cached);
+            }
+        }
     }
     let found = candidates.iter().copied().find(|p| Path::new(p).exists())?;
-    let _ = cache.set(found);
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some(found);
+    }
     Some(found)
 }
 

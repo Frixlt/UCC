@@ -4,6 +4,15 @@ use std::path::Path;
 use std::process::Command;
 use ucc_hardware::SysfsRoot;
 
+struct ScopedEnv<'a>(&'a [&'static str]);
+impl Drop for ScopedEnv<'_> {
+    fn drop(&mut self) {
+        for key in self.0 {
+            std::env::remove_var(key);
+        }
+    }
+}
+
 #[test]
 fn contained_write_survives_symlink_swap_after_validation() {
     let dir = tempfile::tempdir().unwrap();
@@ -18,11 +27,11 @@ fn contained_write_survives_symlink_swap_after_validation() {
     let shim_active = {
         let probe = dir.path().join("shim_probe");
         fs::write(&probe, "probe").unwrap();
+        let _env = ScopedEnv(&["UCC_AUDIT_SWAP_TARGET", "UCC_AUDIT_SWAP_DESTINATION"]);
         std::env::set_var("UCC_AUDIT_SWAP_TARGET", &probe);
         std::env::set_var("UCC_AUDIT_SWAP_DESTINATION", &outside);
         let _ = std::fs::OpenOptions::new().write(true).open(&probe);
-        std::env::remove_var("UCC_AUDIT_SWAP_TARGET");
-        std::env::remove_var("UCC_AUDIT_SWAP_DESTINATION");
+        drop(_env);
         fs::symlink_metadata(&probe)
             .map(|m| m.is_symlink())
             .unwrap_or(false)
@@ -71,11 +80,11 @@ fn contained_write_survives_symlink_swap_after_validation() {
         return;
     }
 
+    let _env = ScopedEnv(&["UCC_AUDIT_SWAP_TARGET", "UCC_AUDIT_SWAP_DESTINATION"]);
     std::env::set_var("UCC_AUDIT_SWAP_TARGET", &target);
     std::env::set_var("UCC_AUDIT_SWAP_DESTINATION", &outside);
     let result = SysfsRoot::custom(root).write_string("/node", "changed");
-    std::env::remove_var("UCC_AUDIT_SWAP_TARGET");
-    std::env::remove_var("UCC_AUDIT_SWAP_DESTINATION");
+    drop(_env);
     assert!(
         fs::symlink_metadata(target).unwrap().is_symlink(),
         "the audit shim must swap the node"

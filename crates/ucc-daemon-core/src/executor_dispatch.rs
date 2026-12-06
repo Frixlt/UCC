@@ -8,14 +8,19 @@
 use serde_json::json;
 use ucc_contracts::{
     ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload,
-    CoreCommand, LeaseRequest, LeaseResource, LeaseScope, LifecycleState, OwnershipState,
+    CoreCommand, LeaseRequest, LeaseResource, LeaseScope,
 };
 
 use crate::executor::ActionExecutor;
 use std::sync::atomic::Ordering;
 
-use crate::lease::{LeaseError, LeaseManager};
-use crate::state::{HardwareHealth, Observation, TransitionStatus};
+use crate::executor_helpers::{
+    effective_temp_or_base, hardware_unavailable_error, is_profile_mutation,
+    journal_recovery_blocked_error, lease_temp_profile_id, map_lease_error, stale_rev_outcome,
+    unbound_hw_error,
+};
+use crate::lease::LeaseManager;
+use crate::state::{Observation, TransitionStatus};
 
 impl ActionExecutor {
     pub(crate) fn dispatch_command(
@@ -70,13 +75,9 @@ impl ActionExecutor {
             (String::new(), String::new())
         };
         let durability_unknown = snap.applied.durability_unknown;
-        let prev_transition_unknown = snap.transition_status == TransitionStatus::Unknown;
+        let prev_unknown_epoch = snap.unknown_outcome_epoch;
         drop(snap);
-        let became_unknown = || {
-            let post = self.state_store.load();
-            (!durability_unknown && post.applied.durability_unknown)
-                || (!prev_transition_unknown && post.transition_status == TransitionStatus::Unknown)
-        };
+        let became_unknown = || self.state_store.load().unknown_outcome_epoch > prev_unknown_epoch;
 
         match env.request.payload {
             ActionPayload::Core(cmd @ CoreCommand::SetSensorDataCollectionStatus { enabled }) => {
@@ -90,6 +91,11 @@ impl ActionExecutor {
                     env.request.lease.as_ref(),
                     now_ns,
                 ) {
+                    if became_unknown() {
+                        return ActionOutcome::OutcomeUnknown {
+                            correlation_id: env.correlation_id,
+                        };
+                    }
                     return ActionOutcome::Rejected(err);
                 }
                 let (rev, _) = self.state_store.commit_transition(|st| {
@@ -113,6 +119,11 @@ impl ActionExecutor {
                     env.request.lease.as_ref(),
                     now_ns,
                 ) {
+                    if became_unknown() {
+                        return ActionOutcome::OutcomeUnknown {
+                            correlation_id: env.correlation_id,
+                        };
+                    }
                     return ActionOutcome::Rejected(err);
                 }
                 let action = match cmd {
@@ -134,6 +145,11 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
                 };
                 if let Err(err) = port.set_display_brightness(percent) {
+                    if became_unknown() {
+                        return ActionOutcome::OutcomeUnknown {
+                            correlation_id: env.correlation_id,
+                        };
+                    }
                     return ActionOutcome::Rejected(err);
                 }
                 let (rev, _) = self.state_store.commit_transition(|st| {
@@ -159,6 +175,11 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
                 };
                 if let Err(err) = port.set_webcam(enabled) {
+                    if became_unknown() {
+                        return ActionOutcome::OutcomeUnknown {
+                            correlation_id: env.correlation_id,
+                        };
+                    }
                     return ActionOutcome::Rejected(err);
                 }
                 let (rev, _) = self.state_store.commit_transition(|st| {
@@ -184,6 +205,11 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(env.request.id.as_str()));
                 };
                 if let Err(err) = port.set_fn_lock_status(enabled) {
+                    if became_unknown() {
+                        return ActionOutcome::OutcomeUnknown {
+                            correlation_id: env.correlation_id,
+                        };
+                    }
                     return ActionOutcome::Rejected(err);
                 }
                 let (rev, _) = self.state_store.commit_transition(|st| {
@@ -260,6 +286,13 @@ impl ActionExecutor {
                             };
                         if let Err(err) = io_res {
                             if became_unknown() {
+                                if let Some(base) = base_to_preserve {
+                                    let _ = self.state_store.commit_transition(|st| {
+                                        if st.desired.base_profile_id.is_empty() {
+                                            st.desired.base_profile_id = base;
+                                        }
+                                    });
+                                }
                                 return ActionOutcome::OutcomeUnknown {
                                     correlation_id: env.correlation_id,
                                 };
@@ -331,7 +364,7 @@ impl ActionExecutor {
                         &env.auth,
                         Some(now_ns),
                     );
-                match self.reconcile_temp_profile_locked(now_ns) {
+                match self.reconcile_temp_profile_locked(now_ns, false) {
                     Ok(changed) => {
                         let rev = if changed.is_some() {
                             self.state_store.load().published_revision
@@ -371,7 +404,8 @@ impl ActionExecutor {
                                 correlation_id: env.correlation_id,
                             }
                         } else {
-                            self.lease_manager.restore_removed_snapshots(revoked);
+                            self.lease_manager
+                                .restore_removed_snapshots_at(revoked, Some(now_ns));
                             ActionOutcome::Rejected(err)
                         }
                     }
@@ -384,6 +418,17 @@ impl ActionExecutor {
                 payload,
             }) => {
                 let is_temp_profile = resource == LeaseResource::TempProfile;
+                if is_temp_profile
+                    && payload
+                        .get("profile_id")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(str::is_empty)
+                {
+                    return ActionOutcome::Rejected(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "TempProfile lease requires non-empty string payload.profile_id",
+                    ));
+                }
                 let had_temp_lease = is_temp_profile
                     && self
                         .lease_manager
@@ -439,6 +484,13 @@ impl ActionExecutor {
                                     };
                                     if let Err(err) = io_res {
                                         if became_unknown() {
+                                            if let Some(base) = base_to_preserve {
+                                                let _ = self.state_store.commit_transition(|st| {
+                                                    if st.desired.base_profile_id.is_empty() {
+                                                        st.desired.base_profile_id = base;
+                                                    }
+                                                });
+                                            }
                                             return ActionOutcome::OutcomeUnknown {
                                                 correlation_id: env.correlation_id,
                                             };
@@ -523,7 +575,7 @@ impl ActionExecutor {
                     Ok(lease_snap) => {
                         let handle_id = lease_snap.handle().lease_id;
                         if lease_snap.handle().resource == LeaseResource::TempProfile {
-                            match self.reconcile_temp_profile_locked(now_ns) {
+                            match self.reconcile_temp_profile_locked(now_ns, false) {
                                 Ok(changed) => {
                                     let snap = self.state_store.load();
                                     let data = json!({
@@ -552,8 +604,10 @@ impl ActionExecutor {
                                             correlation_id: env.correlation_id,
                                         }
                                     } else {
-                                        self.lease_manager
-                                            .restore_removed_snapshots(vec![lease_snap]);
+                                        self.lease_manager.restore_removed_snapshots_at(
+                                            vec![lease_snap],
+                                            Some(now_ns),
+                                        );
                                         ActionOutcome::Rejected(err)
                                     }
                                 }
@@ -618,6 +672,26 @@ impl ActionExecutor {
                                 .lease_manager
                                 .revoke_profile_bound(&LeaseResource::TempProfile);
                             self.set_base_profile_id_locked(profile_id.clone());
+                            let remaining_temp = self
+                                .lease_manager
+                                .effective_lease(&LeaseResource::TempProfile, now_ns);
+                            if let Some(temp_id) = lease_temp_profile_id(remaining_temp.as_ref()) {
+                                if let Err(err) = port.apply_temp_profile(temp_id) {
+                                    if became_unknown() {
+                                        return ActionOutcome::OutcomeUnknown {
+                                            correlation_id: env.correlation_id,
+                                        };
+                                    }
+                                    return ActionOutcome::Rejected(err);
+                                }
+                                let temp_owned = temp_id.to_owned();
+                                let (rev, _) = self.state_store.commit_transition(|st| {
+                                    st.desired.active_profile_id = temp_owned.clone();
+                                    st.desired.revisions.profile_gen =
+                                        st.desired.revisions.profile_gen.saturating_add(1);
+                                });
+                                self.publish_profile_applied(temp_owned, rev);
+                            }
                         }
                         let post_snap = self.state_store.load();
                         if matches!(
@@ -652,130 +726,5 @@ impl ActionExecutor {
                 }
             }
         }
-    }
-}
-
-pub(crate) fn lease_temp_profile_id(lease: Option<&ucc_contracts::LeaseHandle>) -> Option<&str> {
-    lease.and_then(|h| {
-        h.payload
-            .get("profile_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-    })
-}
-
-pub(crate) fn effective_temp_or_base<'a>(
-    lease: Option<&'a ucc_contracts::LeaseHandle>,
-    base_profile_id: &'a str,
-) -> &'a str {
-    lease_temp_profile_id(lease).unwrap_or(base_profile_id)
-}
-
-pub(crate) fn effective_domain_health(
-    observed: HardwareHealth,
-    worker: HardwareHealth,
-) -> HardwareHealth {
-    match worker {
-        HardwareHealth::Poisoned => HardwareHealth::Poisoned,
-        HardwareHealth::Degraded
-            if matches!(
-                observed,
-                HardwareHealth::Healthy | HardwareHealth::Unknown | HardwareHealth::Recovering
-            ) =>
-        {
-            HardwareHealth::Degraded
-        }
-        _ => observed,
-    }
-}
-
-pub(crate) fn effective_ownership(
-    observed: OwnershipState,
-    arbiter: OwnershipState,
-) -> OwnershipState {
-    match arbiter {
-        OwnershipState::Fenced(_) | OwnershipState::Revoking(_) => arbiter,
-        _ => match observed {
-            OwnershipState::Claimed(_) => arbiter,
-            other => other,
-        },
-    }
-}
-
-pub(crate) fn is_profile_mutation(payload: &ActionPayload) -> bool {
-    match payload {
-        ActionPayload::Core(cmd) => is_profile_command(cmd),
-    }
-}
-
-fn is_profile_command(cmd: &CoreCommand) -> bool {
-    matches!(
-        cmd,
-        CoreCommand::SetActiveProfile { .. }
-            | CoreCommand::ApplyProfile { .. }
-            | CoreCommand::SetTempProfile { .. }
-            | CoreCommand::ClearTempProfile
-            | CoreCommand::AddCustomProfile { .. }
-            | CoreCommand::SaveCustomProfile { .. }
-            | CoreCommand::UpdateCustomProfile { .. }
-            | CoreCommand::DeleteCustomProfile { .. }
-            | CoreCommand::AcquireLease {
-                resource: LeaseResource::TempProfile,
-                ..
-            }
-    )
-}
-
-pub(crate) fn is_state_blocked(lifecycle: LifecycleState, ownership: OwnershipState) -> bool {
-    matches!(
-        lifecycle,
-        LifecycleState::Suspending
-            | LifecycleState::Suspended
-            | LifecycleState::Resuming
-            | LifecycleState::ShuttingDown
-            | LifecycleState::Stopped
-    ) || matches!(
-        ownership,
-        OwnershipState::Fenced(_) | OwnershipState::Revoking(_)
-    )
-}
-
-fn unbound_hw_error(action_id: &str) -> ActionError {
-    ActionError::non_retryable(
-        ActionErrorCode::CapabilityUnavailable,
-        format!("action '{action_id}' requires hardware controller binding in facade"),
-    )
-}
-
-pub(crate) fn hardware_unavailable_error() -> ActionError {
-    ActionError::retryable(
-        ActionErrorCode::HardwareUnavailable,
-        "daemon is fenced, suspending/stopping, or EC domain is poisoned",
-    )
-}
-
-pub(crate) fn journal_recovery_blocked_error() -> ActionError {
-    ActionError::retryable(
-        ActionErrorCode::HardwareUnavailable,
-        "profile mutations blocked until durable TxJournal recovery completes",
-    )
-}
-
-fn stale_rev_outcome(expected: u64, actual: u64) -> ActionOutcome {
-    ActionOutcome::Rejected(ActionError::retryable(
-        ActionErrorCode::StaleRevision,
-        format!("stale revision: expected {expected}, actual {actual}"),
-    ))
-}
-
-fn map_lease_error(err: LeaseError) -> ActionError {
-    match err {
-        LeaseError::GlobalQuotaExceeded { .. } | LeaseError::PrincipalQuotaExceeded { .. } => {
-            ActionError::retryable(ActionErrorCode::LeaseLimitExceeded, err.to_string())
-        }
-        LeaseError::NotOwner { .. } | LeaseError::SessionPrincipalMismatch { .. } => {
-            ActionError::non_retryable(ActionErrorCode::AuthDenied, err.to_string())
-        }
-        other => ActionError::non_retryable(ActionErrorCode::ValidationError, other.to_string()),
     }
 }

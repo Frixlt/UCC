@@ -232,6 +232,11 @@ fn validate_curve_points(points: &[RamFanPoint; RAMFAN_POINTS]) -> Result<(), Pl
             }
         }
     }
+    if points[0].temp_c == 0 && points[1].temp_c == 0 {
+        return Err(PlatformError::InvalidArgument(
+            "RamFan 1.5 curve cannot have both points[0].temp_c and points[1].temp_c equal to 0",
+        ));
+    }
     if points.iter().all(|p| p.duty_percent == 0) {
         return Err(PlatformError::InvalidArgument(
             "RamFan 1.5 curve must include at least one non-zero duty point",

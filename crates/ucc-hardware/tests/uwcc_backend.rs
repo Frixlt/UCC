@@ -2442,23 +2442,15 @@ fn regression_tear_free_rpm_retry_and_ramfan_10pt_padding_and_zero_verify() {
     assert_eq!(enc.duty[10], 184); // padded with last duty
     assert_eq!(enc.duty[15], 184);
 
-    // 3. Zeroed EC[0x0F00..=0x0F01] fails verification and refuses to latch 0x07C6 BIT(2).
-    let tx = Arc::new(MockUwccTransport::chassis_0x1a_default());
-    let zero_curve =
-        RamFanCurve::from_points(&[RamFanPoint::new(0, 50)], &[RamFanPoint::new(0, 50)]).unwrap();
-    // Override up[0]=0, up[1]=0 by crafting a 2-point curve with temp 0, 0
-    let zero_2pt = RamFanCurve::from_points(
+    // 3. Zeroed UpT[0..=1] (points[0].temp_c == 0 && points[1].temp_c == 0) is rejected at validation.
+    assert!(
+        RamFanCurve::from_points(&[RamFanPoint::new(0, 50)], &[RamFanPoint::new(0, 50)]).is_err()
+    );
+    assert!(RamFanCurve::from_points(
         &[RamFanPoint::new(0, 30), RamFanPoint::new(0, 50)],
         &[RamFanPoint::new(0, 30), RamFanPoint::new(0, 50)],
     )
-    .unwrap();
-    let ctrl = RamFanController::new(Arc::clone(&tx) as _);
-    assert!(ctrl.apply_curve(&zero_2pt).is_err());
-    assert_eq!(
-        tx.get_reg(ramfan_reg::AP_OEM_6).unwrap_or(0) & ramfan_flags::ENABLE_UNIVERSAL_FAN_CTRL,
-        0
-    );
-    let _ = zero_curve;
+    .is_err());
 }
 
 #[test]

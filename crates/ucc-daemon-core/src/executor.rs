@@ -19,7 +19,7 @@ use ucc_core::clock::DeterministicClock;
 use crate::arbiter::{HardwareArbiter, HardwareDomain};
 use crate::controllers::CapabilityRegistry;
 pub use crate::event_bus::{EdgeEmitError, EventBus, SafetyLatchSnapshot};
-use crate::executor_dispatch::{
+use crate::executor_helpers::{
     effective_domain_health, effective_ownership, effective_temp_or_base,
     hardware_unavailable_error, is_profile_mutation, is_state_blocked,
     journal_recovery_blocked_error, lease_temp_profile_id,
@@ -275,12 +275,15 @@ impl ActionExecutor {
                 .effective_lease(&LeaseResource::TempProfile, now_ns);
             let expected =
                 effective_temp_or_base(active_temp.as_ref(), &snap.desired.base_profile_id);
-            let drift = !expected.is_empty() && snap.desired.active_profile_id != expected;
+            let drift = (!expected.is_empty() && snap.desired.active_profile_id != expected)
+                || (active_temp.is_none()
+                    && snap.desired.base_profile_id.is_empty()
+                    && !snap.desired.active_profile_id.is_empty());
             if !drift {
                 return Ok(None);
             }
         }
-        self.reconcile_temp_profile_locked(now_ns)
+        self.reconcile_temp_profile_locked(now_ns, true)
     }
 
     /// Revokes all `SessionBound` leases owned by `session` and reconciles `TempProfile` state
@@ -294,7 +297,7 @@ impl ActionExecutor {
             .iter()
             .any(|h| h.resource == LeaseResource::TempProfile)
         {
-            let _ = self.reconcile_temp_profile_locked(now_ns)?;
+            let _ = self.reconcile_temp_profile_locked(now_ns, true)?;
         }
         Ok(revoked_count)
     }
@@ -310,7 +313,7 @@ impl ActionExecutor {
             .iter()
             .any(|h| h.resource == LeaseResource::TempProfile)
         {
-            let _ = self.reconcile_temp_profile_locked(now_ns)?;
+            let _ = self.reconcile_temp_profile_locked(now_ns, true)?;
         }
         Ok(revoked_count)
     }
@@ -338,6 +341,7 @@ impl ActionExecutor {
     pub(crate) fn reconcile_temp_profile_locked(
         &self,
         now_ns: u64,
+        degrade_on_error: bool,
     ) -> Result<Option<String>, ActionError> {
         if self.read_only_preview.load(Ordering::Acquire) {
             return Err(ActionError::non_retryable(
@@ -370,15 +374,17 @@ impl ActionExecutor {
                 port.clear_temp_profile()
             };
             if let Err(err) = io_res {
-                let (rev, _) = self.state_store.commit_transition(|st| {
-                    if matches!(
-                        *st.transition_status,
-                        TransitionStatus::Converged | TransitionStatus::InProgress
-                    ) {
-                        *st.transition_status = TransitionStatus::PartialDegraded;
-                    }
-                });
-                self.event_bus.notify_stream(rev);
+                if degrade_on_error {
+                    let (rev, _) = self.state_store.commit_transition(|st| {
+                        if matches!(
+                            *st.transition_status,
+                            TransitionStatus::Converged | TransitionStatus::InProgress
+                        ) {
+                            *st.transition_status = TransitionStatus::PartialDegraded;
+                        }
+                    });
+                    self.event_bus.notify_stream(rev);
+                }
                 return Err(err);
             }
         }

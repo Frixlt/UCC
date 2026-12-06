@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Pure helper predicates and error mappers for [`crate::ActionExecutor`].
+
+use ucc_contracts::{
+    ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand, LeaseResource,
+    LifecycleState, OwnershipState,
+};
+
+use crate::lease::LeaseError;
+use crate::state::HardwareHealth;
+
+pub(crate) fn lease_temp_profile_id(lease: Option<&ucc_contracts::LeaseHandle>) -> Option<&str> {
+    lease.and_then(|h| {
+        h.payload
+            .get("profile_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+pub(crate) fn effective_temp_or_base<'a>(
+    lease: Option<&'a ucc_contracts::LeaseHandle>,
+    base_profile_id: &'a str,
+) -> &'a str {
+    lease_temp_profile_id(lease).unwrap_or(base_profile_id)
+}
+
+pub(crate) fn effective_domain_health(
+    observed: HardwareHealth,
+    worker: HardwareHealth,
+) -> HardwareHealth {
+    match worker {
+        HardwareHealth::Poisoned => HardwareHealth::Poisoned,
+        HardwareHealth::Degraded
+            if matches!(
+                observed,
+                HardwareHealth::Healthy | HardwareHealth::Unknown | HardwareHealth::Recovering
+            ) =>
+        {
+            HardwareHealth::Degraded
+        }
+        _ => observed,
+    }
+}
+
+pub(crate) fn effective_ownership(
+    observed: OwnershipState,
+    arbiter: OwnershipState,
+) -> OwnershipState {
+    match arbiter {
+        OwnershipState::Fenced(_) | OwnershipState::Revoking(_) => arbiter,
+        _ => match observed {
+            OwnershipState::Claimed(_) => arbiter,
+            other => other,
+        },
+    }
+}
+
+pub(crate) fn is_profile_mutation(payload: &ActionPayload) -> bool {
+    match payload {
+        ActionPayload::Core(cmd) => is_profile_command(cmd),
+    }
+}
+
+fn is_profile_command(cmd: &CoreCommand) -> bool {
+    matches!(
+        cmd,
+        CoreCommand::SetActiveProfile { .. }
+            | CoreCommand::ApplyProfile { .. }
+            | CoreCommand::SetTempProfile { .. }
+            | CoreCommand::ClearTempProfile
+            | CoreCommand::AddCustomProfile { .. }
+            | CoreCommand::SaveCustomProfile { .. }
+            | CoreCommand::UpdateCustomProfile { .. }
+            | CoreCommand::DeleteCustomProfile { .. }
+            | CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                ..
+            }
+    )
+}
+
+pub(crate) fn is_state_blocked(lifecycle: LifecycleState, ownership: OwnershipState) -> bool {
+    matches!(
+        lifecycle,
+        LifecycleState::Suspending
+            | LifecycleState::Suspended
+            | LifecycleState::Resuming
+            | LifecycleState::ShuttingDown
+            | LifecycleState::Stopped
+    ) || matches!(
+        ownership,
+        OwnershipState::Fenced(_) | OwnershipState::Revoking(_)
+    )
+}
+
+pub(crate) fn unbound_hw_error(action_id: &str) -> ActionError {
+    ActionError::non_retryable(
+        ActionErrorCode::CapabilityUnavailable,
+        format!("action '{action_id}' requires hardware controller binding in facade"),
+    )
+}
+
+pub(crate) fn hardware_unavailable_error() -> ActionError {
+    ActionError::retryable(
+        ActionErrorCode::HardwareUnavailable,
+        "daemon is fenced, suspending/stopping, or EC domain is poisoned",
+    )
+}
+
+pub(crate) fn journal_recovery_blocked_error() -> ActionError {
+    ActionError::retryable(
+        ActionErrorCode::HardwareUnavailable,
+        "profile mutations blocked until durable TxJournal recovery completes",
+    )
+}
+
+pub(crate) fn stale_rev_outcome(expected: u64, actual: u64) -> ActionOutcome {
+    ActionOutcome::Rejected(ActionError::retryable(
+        ActionErrorCode::StaleRevision,
+        format!("stale revision: expected {expected}, actual {actual}"),
+    ))
+}
+
+pub(crate) fn map_lease_error(err: LeaseError) -> ActionError {
+    match err {
+        LeaseError::GlobalQuotaExceeded { .. } | LeaseError::PrincipalQuotaExceeded { .. } => {
+            ActionError::retryable(ActionErrorCode::LeaseLimitExceeded, err.to_string())
+        }
+        LeaseError::NotOwner { .. } | LeaseError::SessionPrincipalMismatch { .. } => {
+            ActionError::non_retryable(ActionErrorCode::AuthDenied, err.to_string())
+        }
+        other => ActionError::non_retryable(ActionErrorCode::ValidationError, other.to_string()),
+    }
+}

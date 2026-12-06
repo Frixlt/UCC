@@ -26,6 +26,7 @@ pub struct LightingController {
     arbiter: Arc<HardwareArbiter>,
     state_store: Arc<StateStore>,
     hw_seq: Arc<AtomicU64>,
+    ec_phase_seq: Arc<AtomicU64>,
     committed_seq: AtomicU64,
     saved_keyboard_states: Mutex<Option<String>>,
     custom_profiles: Mutex<BTreeMap<String, String>>,
@@ -42,10 +43,21 @@ impl LightingController {
             arbiter,
             state_store,
             hw_seq: Arc::new(AtomicU64::new(0)),
+            ec_phase_seq: Arc::new(AtomicU64::new(0)),
             committed_seq: AtomicU64::new(0),
             saved_keyboard_states: Mutex::new(None),
             custom_profiles: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Returns a saved custom keyboard profile JSON by ID, if present.
+    #[must_use]
+    pub fn custom_profile(&self, id: &str) -> Option<String> {
+        self.custom_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
     }
 
     /// Saves or updates a custom keyboard profile, enforcing `MAX_CUSTOM_PROFILES = 64`.
@@ -87,7 +99,10 @@ impl LightingController {
     {
         let pre_seq = self.hw_seq.load(Ordering::Acquire);
         let ec_seq_counter = Arc::clone(&self.hw_seq);
-        let (ec_seq, ec_res) = self
+        let ec_phase_counter = Arc::clone(&self.ec_phase_seq);
+        let ec_task_seq = Arc::new(AtomicU64::new(0));
+        let ec_task_seq_w = Arc::clone(&ec_task_seq);
+        let (ec_seq, ec_phase, ec_res) = self
             .arbiter
             .execute_sync(
                 HardwareDomain::Ec,
@@ -96,11 +111,13 @@ impl LightingController {
                 Duration::from_millis(500),
                 move |_| {
                     let seq = ec_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
-                    (seq, ec_power_on())
+                    ec_task_seq_w.store(seq, Ordering::Release);
+                    let phase = ec_phase_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                    (seq, phase, ec_power_on())
                 },
             )
             .map_err(|e| {
-                self.mark_lighting_arbiter_error(HardwareDomain::Ec, pre_seq, &e);
+                self.mark_lighting_arbiter_error(HardwareDomain::Ec, pre_seq, &ec_task_seq, &e);
                 e.to_string()
             })?;
         if let Err(err) = ec_res {
@@ -110,27 +127,48 @@ impl LightingController {
 
         let hid_pre_seq = self.hw_seq.load(Ordering::Acquire);
         let hid_seq_counter = Arc::clone(&self.hw_seq);
-        let (hid_seq, hid_res) = self
-            .arbiter
-            .execute_sync(
-                HardwareDomain::HidLighting,
-                ArbiterPriority::P2Interactive,
-                Some("lightbar_hid".to_string()),
-                Duration::from_millis(500),
-                move |_| {
-                    let seq = hid_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
-                    (seq, hid_write())
-                },
-            )
-            .map_err(|e| {
-                self.mark_lighting_arbiter_error(HardwareDomain::HidLighting, hid_pre_seq, &e);
-                e.to_string()
-            })?;
+        let hid_task_seq = Arc::new(AtomicU64::new(0));
+        let hid_task_seq_w = Arc::clone(&hid_task_seq);
+        let ec_phase_check = Arc::clone(&self.ec_phase_seq);
+        let (hid_seq, hid_res) =
+            self.arbiter
+                .execute_sync(
+                    HardwareDomain::HidLighting,
+                    ArbiterPriority::P2Interactive,
+                    Some("lightbar_hid".to_string()),
+                    Duration::from_millis(500),
+                    move |_| {
+                        let seq = hid_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                        hid_task_seq_w.store(seq, Ordering::Release);
+                        if ec_phase_check.load(Ordering::Acquire) != ec_phase {
+                            return (
+                                seq,
+                                Err("stale lightbar HID phase superseded by newer EC phase"
+                                    .to_string()),
+                            );
+                        }
+                        (seq, hid_write())
+                    },
+                )
+                .map_err(|e| {
+                    self.mark_lighting_arbiter_error(
+                        HardwareDomain::HidLighting,
+                        hid_pre_seq,
+                        &hid_task_seq,
+                        &e,
+                    );
+                    e.to_string()
+                })?;
         if let Err(err) = hid_res {
-            self.mark_lighting_failed(HardwareDomain::HidLighting, hid_seq);
+            if self.ec_phase_seq.load(Ordering::Acquire) == ec_phase {
+                self.mark_lighting_failed(HardwareDomain::HidLighting, hid_seq);
+            }
             return Err(err);
         }
 
+        if self.ec_phase_seq.load(Ordering::Acquire) != ec_phase {
+            return Err("stale lightbar HID phase superseded by newer EC phase".to_string());
+        }
         let ec_healthy = self.arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Healthy;
         let rev = commit_sequenced(&self.state_store, &self.committed_seq, hid_seq, |st| {
             st.desired.revisions.lighting_gen = st.desired.revisions.lighting_gen.saturating_add(1);
@@ -161,6 +199,7 @@ impl LightingController {
         &self,
         domain: HardwareDomain,
         pre_seq: u64,
+        task_seq: &AtomicU64,
         err: &ArbiterError,
     ) {
         if let Some(health) = arbiter_error_domain_health(&self.arbiter, domain, err) {
@@ -170,6 +209,7 @@ impl LightingController {
                 &self.hw_seq,
                 &self.committed_seq,
                 pre_seq,
+                task_seq,
                 domain,
                 health,
                 |st| st.applied.lighting_status = AppliedDomainStatus::Failed,
@@ -227,6 +267,8 @@ impl CpuDomainController {
     {
         let pre_seq = self.hw_seq.load(Ordering::Acquire);
         let seq_counter = Arc::clone(&self.hw_seq);
+        let task_seq = Arc::new(AtomicU64::new(0));
+        let task_seq_w = Arc::clone(&task_seq);
         let res = self.arbiter.execute_sync(
             HardwareDomain::SysfsCpu,
             ArbiterPriority::P2Interactive,
@@ -234,6 +276,7 @@ impl CpuDomainController {
             Duration::from_millis(500),
             move |_| {
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                task_seq_w.store(seq, Ordering::Release);
                 let out = op();
                 (seq, out)
             },
@@ -273,6 +316,7 @@ impl CpuDomainController {
                         &self.hw_seq,
                         &self.committed_seq,
                         pre_seq,
+                        &task_seq,
                         HardwareDomain::SysfsCpu,
                         health,
                         |st| st.applied.cpu_status = AppliedDomainStatus::Failed,
@@ -319,6 +363,8 @@ impl DisplayDeviceController {
         }
         let pre_seq = self.hw_seq.load(Ordering::Acquire);
         let seq_counter = Arc::clone(&self.hw_seq);
+        let task_seq = Arc::new(AtomicU64::new(0));
+        let task_seq_w = Arc::clone(&task_seq);
         let res = self.arbiter.execute_sync(
             HardwareDomain::SysfsDevice,
             ArbiterPriority::P2Interactive,
@@ -326,6 +372,7 @@ impl DisplayDeviceController {
             Duration::from_millis(500),
             move |_| {
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                task_seq_w.store(seq, Ordering::Release);
                 let out = hw_write(percent);
                 (seq, out)
             },
@@ -378,6 +425,7 @@ impl DisplayDeviceController {
                         &self.hw_seq,
                         &self.committed_seq,
                         pre_seq,
+                        &task_seq,
                         HardwareDomain::SysfsDevice,
                         health,
                         |st| st.applied.display_status = AppliedDomainStatus::Failed,
@@ -453,6 +501,8 @@ impl CoolingController {
 
         let pre_seq = self.hw_seq.load(Ordering::Acquire);
         let seq_counter = Arc::clone(&self.hw_seq);
+        let task_seq = Arc::new(AtomicU64::new(0));
+        let task_seq_w = Arc::clone(&task_seq);
         let ss = Arc::clone(&self.state_store);
         let res = self.arbiter.execute_sync(
             HardwareDomain::BleCooler,
@@ -480,6 +530,7 @@ impl CoolingController {
                     );
                 }
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                task_seq_w.store(seq, Ordering::Release);
                 let out = hw_write(voltage_code);
                 (seq, out)
             },
@@ -521,6 +572,7 @@ impl CoolingController {
                         &self.hw_seq,
                         &self.committed_seq,
                         pre_seq,
+                        &task_seq,
                         HardwareDomain::BleCooler,
                         health,
                         |_| {},
@@ -590,6 +642,8 @@ impl PowerThermalController {
         }
         let pre_seq = self.hw_seq.load(Ordering::Acquire);
         let seq_counter = Arc::clone(&self.hw_seq);
+        let task_seq = Arc::new(AtomicU64::new(0));
+        let task_seq_w = Arc::clone(&task_seq);
         let res = self.arbiter.execute_sync(
             HardwareDomain::Ec,
             ArbiterPriority::P2Interactive,
@@ -597,6 +651,7 @@ impl PowerThermalController {
             self.arbiter_timeout,
             move |_| {
                 let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                task_seq_w.store(seq, Ordering::Release);
                 let out = hw_write(start_percent, end_percent);
                 (seq, out)
             },
@@ -642,6 +697,7 @@ impl PowerThermalController {
                         &self.hw_seq,
                         &self.committed_seq,
                         pre_seq,
+                        &task_seq,
                         HardwareDomain::Ec,
                         health,
                         |st| st.applied.charging_status = AppliedDomainStatus::Failed,
@@ -682,9 +738,10 @@ fn degrade_transition_status(status: &mut TransitionStatus) {
 fn commit_arbiter_error<F>(
     arbiter: &HardwareArbiter,
     state_store: &StateStore,
-    _hw_seq: &AtomicU64,
+    hw_seq: &AtomicU64,
     committed_seq: &AtomicU64,
     pre_seq: u64,
+    task_seq: &AtomicU64,
     domain: HardwareDomain,
     health: HardwareHealth,
     mark_failed: F,
@@ -692,7 +749,12 @@ fn commit_arbiter_error<F>(
     F: FnOnce(&mut crate::state::StateTransition<'_>),
 {
     let _ = state_store.try_commit_transition_result(None, |st| {
-        if health != HardwareHealth::Poisoned && committed_seq.load(Ordering::Acquire) > pre_seq {
+        let ran_seq = task_seq.load(Ordering::Acquire);
+        let effective_seq = if ran_seq > 0 { ran_seq } else { pre_seq };
+        if health != HardwareHealth::Poisoned
+            && (hw_seq.load(Ordering::Acquire) > effective_seq
+                || committed_seq.load(Ordering::Acquire) > effective_seq)
+        {
             return Err(());
         }
         mark_failed(st);
@@ -707,7 +769,7 @@ fn commit_arbiter_error<F>(
         let floor = if health == HardwareHealth::Poisoned {
             u64::MAX
         } else {
-            pre_seq
+            effective_seq
         };
         committed_seq.fetch_max(floor, Ordering::AcqRel);
         Ok(())

@@ -405,11 +405,25 @@ impl SysfsRoot {
         }
     }
 
-    /// Checks if a sysfs node exists without following terminal symlinks.
+    /// Checks if a sysfs node exists without following terminal symlinks and verifies containment.
     pub fn exists(&self, path: impl AsRef<Path>) -> bool {
-        match self.resolve_cow(path.as_ref()) {
-            Ok(p) => std::fs::symlink_metadata(p.as_ref()).is_ok(),
-            Err(_) => false,
+        let Ok(p) = self.resolve_cow(path.as_ref()) else {
+            return false;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            opts.custom_flags(libc::O_PATH | libc::O_NOFOLLOW);
+            let Ok(file) = opts.open(p.as_ref()) else {
+                return false;
+            };
+            self.verify_fd_within_root(file.as_raw_fd()).is_ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::symlink_metadata(p.as_ref()).is_ok()
         }
     }
 
@@ -453,10 +467,32 @@ impl SysfsRoot {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                drop(dir_file);
+                use std::ffi::CStr;
+                use std::os::unix::io::IntoRawFd;
+                let dir_ptr = unsafe { libc::fdopendir(dir_file.into_raw_fd()) };
+                if dir_ptr.is_null() {
+                    return Err(SysfsError::from_io(
+                        std::io::Error::last_os_error(),
+                        full_path,
+                    ));
+                }
+                let mut entries = Vec::new();
+                loop {
+                    let ent = unsafe { libc::readdir(dir_ptr) };
+                    if ent.is_null() {
+                        break;
+                    }
+                    let name_c = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+                    let name = name_c.to_string_lossy();
+                    if name != "." && name != ".." {
+                        entries.push(full_path.join(name.as_ref()));
+                    }
+                }
+                unsafe { libc::closedir(dir_ptr) };
+                return Ok(entries);
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         {
             let mut entries = Vec::new();
             for entry in

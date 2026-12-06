@@ -202,19 +202,16 @@ fn lightbar_controller_lifecycle_flash_silent_and_auto_majority_color() {
 
     // 4. Power mode transition + managed true -> false turn-off
     mock.clear_ops();
-    lb.set_power_mode(LightbarPowerMode::Bat); // disabled on bat by default -> black color + brightness 50
-    assert_eq!(
-        mock.ops(),
-        vec![
-            LightingOp::WriteLightbarColor(RgbColor::BLACK),
-            LightingOp::WriteLightbarBrightness(50),
-        ]
-    );
+    lb.set_power_mode(LightbarPowerMode::Bat); // disabled on bat by default -> brightness 0
+    assert_eq!(mock.ops(), vec![LightingOp::WriteLightbarBrightness(0)]);
     mock.clear_ops();
     lb.configure(&json!({ "managed": false })).unwrap();
     assert_eq!(
         mock.ops(),
-        vec![LightingOp::WriteLightbarColor(RgbColor::BLACK)]
+        vec![
+            LightingOp::WriteLightbarColor(RgbColor::BLACK),
+            LightingOp::WriteLightbarBrightness(0),
+        ]
     );
 
     // 5. Validation rejects bad brightness or animation

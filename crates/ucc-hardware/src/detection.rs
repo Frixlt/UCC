@@ -280,10 +280,6 @@ pub struct DeviceCapabilities {
     pub hwp_dynamic_boost_supported: bool,
 }
 
-/// Detects the hardware vendor from device capabilities and ioctl checks.
-///
-/// Complies with `FT-F01-02`: Clevo, Uniwill and Dummy are selected from
-/// hardware capabilities, never from laptop marketing name.
 /// Probes the active Uniwill TDP channel count (`0..=3`) by querying `R_UW_TDP2..0` (`ISSUE-20`).
 pub fn probe_uniwill_tdp_channels(hardware: &dyn HardwareIo) -> usize {
     if hardware.read_i32(requests::R_UW_TDP2).is_ok() {
@@ -297,6 +293,10 @@ pub fn probe_uniwill_tdp_channels(hardware: &dyn HardwareIo) -> usize {
     }
 }
 
+/// Detects the hardware vendor from device capabilities and ioctl checks.
+///
+/// Complies with `FT-F01-02`: Clevo, Uniwill and Dummy are selected from
+/// hardware capabilities, never from laptop marketing name.
 pub fn detect_vendor(hardware: &dyn HardwareIo) -> DeviceVendor {
     if !hardware.is_available() {
         return DeviceVendor::Unsupported;

@@ -11,8 +11,8 @@ use ucc_contracts::{
     SessionIdentity, TrustZone, MAX_LEASE_TTL_MS,
 };
 
-use crate::lease_types::LeaseState;
 pub use crate::lease_types::{LeaseError, LeaseQuotas, LeaseSnapshot};
+use crate::lease_types::{LeaseState, SnapshotKind};
 
 /// Upper bound on retained revoked session tombstones to prevent unbounded RSS growth.
 const MAX_REVOKED_SESSIONS: usize = 4096;
@@ -162,21 +162,11 @@ impl LeaseManager {
                     });
                 }
             } else {
-                let is_power_inhibit = req.resource == LeaseResource::PowerInhibit;
-                let same_pool = |h: &LeaseHandle| -> bool {
-                    (h.resource == LeaseResource::PowerInhibit) == is_power_inhibit
-                        && !st.core_lease_ids.contains(&h.lease_id)
-                };
-                let mut user_total = 0usize;
-                let mut principal_count = 0usize;
-                for h in st.leases.values() {
-                    if same_pool(h) {
-                        user_total += 1;
-                        if h.principal == req.principal.quota_key {
-                            principal_count += 1;
-                        }
-                    }
-                }
+                let (user_total, principal_count) = Self::non_core_pool_counts(
+                    &st,
+                    req.resource == LeaseResource::PowerInhibit,
+                    &req.principal.quota_key,
+                );
                 if user_total >= self.quotas.max_total_leases {
                     return Err(LeaseError::GlobalQuotaExceeded {
                         max: self.quotas.max_total_leases,
@@ -234,7 +224,9 @@ impl LeaseManager {
             .map(|prev_handle| LeaseSnapshot {
                 handle: prev_handle,
                 is_core: prev_is_core,
-                replaced_by_seq: acquired_seq,
+                kind: SnapshotKind::Overwritten {
+                    replaced_by_seq: acquired_seq,
+                },
             });
         if is_core {
             st.core_lease_ids.insert(lease_id);
@@ -290,12 +282,9 @@ impl LeaseManager {
             .remove(&lease_id)
             .ok_or(LeaseError::NotFound { lease_id })?;
         let is_core = st.core_lease_ids.remove(&lease_id);
-        if st.leases.is_empty() {
-            st.min_expiry_awake_ns = u64::MAX;
-        }
-        st.generation = st.generation.saturating_add(1);
+        Self::finish_removal(&mut st, true);
         Ok(LeaseSnapshot {
-            replaced_by_seq: removed.acquired_seq,
+            kind: SnapshotKind::Removed,
             handle: removed,
             is_core,
         })
@@ -338,17 +327,32 @@ impl LeaseManager {
             })
             .collect();
         let revoked = to_remove.len();
-        if revoked > 0 {
-            for lease_id in to_remove {
-                st.leases.remove(&lease_id);
-                st.core_lease_ids.remove(&lease_id);
-            }
-            if st.leases.is_empty() {
-                st.min_expiry_awake_ns = u64::MAX;
-            }
-            st.generation = st.generation.saturating_add(1);
+        for lease_id in to_remove {
+            st.leases.remove(&lease_id);
+            st.core_lease_ids.remove(&lease_id);
         }
+        Self::finish_removal(&mut st, revoked > 0);
         revoked
+    }
+
+    fn non_core_pool_counts(
+        st: &LeaseState,
+        is_power_inhibit: bool,
+        principal: &str,
+    ) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut principal_count = 0usize;
+        for h in st.leases.values() {
+            if (h.resource == LeaseResource::PowerInhibit) == is_power_inhibit
+                && !st.core_lease_ids.contains(&h.lease_id)
+            {
+                total += 1;
+                if h.principal == principal {
+                    principal_count += 1;
+                }
+            }
+        }
+        (total, principal_count)
     }
 
     fn finish_removal(st: &mut LeaseState, changed: bool) {
@@ -523,7 +527,7 @@ impl LeaseManager {
             if let Some(handle) = st.leases.remove(&id) {
                 let is_core = st.core_lease_ids.remove(&id);
                 removed.push(LeaseSnapshot {
-                    replaced_by_seq: handle.acquired_seq,
+                    kind: SnapshotKind::Removed,
                     handle,
                     is_core,
                 });
@@ -534,15 +538,36 @@ impl LeaseManager {
     }
 
     /// Restores leases previously removed by [`Self::release_authorized_with_snapshot`] or
-    /// [`Self::revoke_profile_bound_authorized_with_snapshots`] when downstream hardware
-    /// reconciliation fails. Skips any lease ID already re-occupied by a newer lease.
+    /// [`Self::revoke_profile_bound_authorized_with_snapshots_at`] when downstream hardware
+    /// reconciliation fails.
     pub fn restore_removed_snapshots(&self, snapshots: Vec<LeaseSnapshot>) {
+        self.restore_removed_snapshots_at(snapshots, None);
+    }
+
+    /// Time-aware variant of [`Self::restore_removed_snapshots`] that prunes TTL-expired leases
+    /// and skips snapshots already expired at `now_awake_ns`.
+    pub fn restore_removed_snapshots_at(
+        &self,
+        snapshots: Vec<LeaseSnapshot>,
+        now_awake_ns: Option<u64>,
+    ) {
         if snapshots.is_empty() {
             return;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(now) = now_awake_ns {
+            Self::prune_expired_locked(&mut st, now);
+        }
         let mut restored_any = false;
         for snap in snapshots {
+            if !matches!(snap.kind, SnapshotKind::Removed) {
+                continue;
+            }
+            if let (Some(now), Some(exp)) = (now_awake_ns, snap.handle.expires_at_awake_ns) {
+                if now >= exp {
+                    continue;
+                }
+            }
             let lease_id = snap.handle.lease_id;
             if st.leases.contains_key(&lease_id) {
                 continue;
@@ -579,28 +604,14 @@ impl LeaseManager {
                     continue;
                 }
             } else {
-                let is_inhibit = snap.handle.resource == LeaseResource::PowerInhibit;
-                let non_core_total = st
-                    .leases
-                    .iter()
-                    .filter(|(id, h)| {
-                        !st.core_lease_ids.contains(id)
-                            && (h.resource == LeaseResource::PowerInhibit) == is_inhibit
-                    })
-                    .count();
-                if non_core_total >= self.quotas.max_total_leases {
-                    continue;
-                }
-                let p_count = st
-                    .leases
-                    .iter()
-                    .filter(|(id, h)| {
-                        !st.core_lease_ids.contains(id)
-                            && (h.resource == LeaseResource::PowerInhibit) == is_inhibit
-                            && h.principal == snap.handle.principal
-                    })
-                    .count();
-                if p_count >= self.quotas.max_leases_per_principal {
+                let (non_core_total, p_count) = Self::non_core_pool_counts(
+                    &st,
+                    snap.handle.resource == LeaseResource::PowerInhibit,
+                    &snap.handle.principal,
+                );
+                if non_core_total >= self.quotas.max_total_leases
+                    || p_count >= self.quotas.max_leases_per_principal
+                {
                     continue;
                 }
             }
@@ -624,12 +635,15 @@ impl LeaseManager {
     /// after a failed upsert mutation, preserving its exact `is_core` slot membership.
     /// No-ops if the replaced lease was already revoked, released, or superseded by a newer upsert.
     pub fn restore_snapshot(&self, snapshot: LeaseSnapshot) {
+        let SnapshotKind::Overwritten { replaced_by_seq } = snapshot.kind else {
+            return;
+        };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let lease_id = snapshot.handle.lease_id;
         if !st
             .leases
             .get(&lease_id)
-            .is_some_and(|cur| cur.acquired_seq == snapshot.replaced_by_seq)
+            .is_some_and(|cur| cur.acquired_seq == replaced_by_seq)
         {
             return;
         }

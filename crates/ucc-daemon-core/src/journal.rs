@@ -389,34 +389,65 @@ impl TxJournal {
 
         // Collapse latest WriteState per (tx_id, op_id) while tracking whether an op ever
         // mutated hardware (`ConfirmedApplied` / `OutcomeUnknown`) before ending in `Superseded`.
-        let mut latest: BTreeMap<(u64, u64), (WriteState, bool)> = BTreeMap::new();
+        let mut latest: BTreeMap<(u64, u64), (WriteState, bool, String)> = BTreeMap::new();
         for (tx_id, entry) in &valid_entries {
             let key = (*tx_id, entry.op_id.0);
-            let prev_mutated = latest.get(&key).is_some_and(|(_, m)| *m);
+            let prev_mutated = latest.get(&key).is_some_and(|(_, m, _)| *m);
             let mutated = prev_mutated
                 || matches!(
                     entry.state,
                     WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
                 );
-            latest.insert(key, (entry.state, mutated));
+            latest.insert(key, (entry.state, mutated, entry.resource.0.clone()));
         }
-        let mut unresolved_tx_ids = Vec::new();
+        let mut unresolved_resources: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
         let mut cur_tx: Option<u64> = None;
         let mut cur_has_uncompensated_superseded = false;
         let mut scratch: Vec<JournalEntry> = Vec::new();
-        for ((tx_id, op_id), (state, had_hw_mutation)) in latest {
+        let flush_tx =
+            |prev_tx: u64,
+             scratch: &[JournalEntry],
+             has_uncomp_superseded: bool,
+             unresolved_resources: &mut BTreeMap<u64, BTreeSet<String>>| {
+                let outcome = compute_tx_outcome(scratch);
+                if has_uncomp_superseded
+                    || matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied)
+                {
+                    let res_set: BTreeSet<String> = scratch
+                        .iter()
+                        .filter(|e| {
+                            e.resource.0 != "__tx_persisted__"
+                                && !matches!(
+                                    e.state,
+                                    WriteState::ConfirmedNotApplied | WriteState::Compensated
+                                )
+                        })
+                        .map(|e| e.resource.0.clone())
+                        .collect();
+                    unresolved_resources.insert(prev_tx, res_set);
+                } else if outcome == TxOutcome::Committed {
+                    let covered: BTreeSet<&str> = scratch
+                        .iter()
+                        .filter(|e| {
+                            e.state == WriteState::ConfirmedApplied
+                                && e.resource.0 != "__tx_persisted__"
+                        })
+                        .map(|e| e.resource.0.as_str())
+                        .collect();
+                    unresolved_resources.retain(|_, res_set| {
+                        !res_set.is_empty() && !res_set.iter().all(|r| covered.contains(r.as_str()))
+                    });
+                }
+            };
+        for ((tx_id, op_id), (state, had_hw_mutation, resource)) in latest {
             if cur_tx != Some(tx_id) {
                 if let Some(prev_tx) = cur_tx {
-                    let outcome = compute_tx_outcome(&scratch);
-                    if cur_has_uncompensated_superseded
-                        || matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied)
-                    {
-                        unresolved_tx_ids.push(prev_tx);
-                    } else if outcome == TxOutcome::Committed {
-                        // A later cleanly ConfirmedApplied transaction supersedes historical
-                        // rollback/compensation anomalies so restarts are not permanently locked (#80).
-                        unresolved_tx_ids.clear();
-                    }
+                    flush_tx(
+                        prev_tx,
+                        &scratch,
+                        cur_has_uncompensated_superseded,
+                        &mut unresolved_resources,
+                    );
                     scratch.clear();
                     cur_has_uncompensated_superseded = false;
                 }
@@ -434,7 +465,7 @@ impl TxJournal {
             };
             scratch.push(JournalEntry {
                 op_id: OpId(op_id),
-                resource: ResourceKey(String::new()),
+                resource: ResourceKey(resource),
                 expected_resource_rev: 0,
                 baseline_value: ResourceValue::Bool(false),
                 target_value: ResourceValue::Bool(false),
@@ -442,15 +473,14 @@ impl TxJournal {
             });
         }
         if let Some(prev_tx) = cur_tx {
-            let outcome = compute_tx_outcome(&scratch);
-            if cur_has_uncompensated_superseded
-                || matches!(outcome, TxOutcome::Unknown | TxOutcome::PartiallyApplied)
-            {
-                unresolved_tx_ids.push(prev_tx);
-            } else if outcome == TxOutcome::Committed {
-                unresolved_tx_ids.clear();
-            }
+            flush_tx(
+                prev_tx,
+                &scratch,
+                cur_has_uncompensated_superseded,
+                &mut unresolved_resources,
+            );
         }
+        let unresolved_tx_ids: Vec<u64> = unresolved_resources.keys().copied().collect();
 
         Ok(JournalReplayReport {
             valid_entries,
@@ -468,9 +498,10 @@ impl TxJournal {
         self.compact_locked(&report, &retain)
     }
 
-    /// Atomically removes a single committed transaction `exclude_tx_id` when it contains
-    /// dynamically skipped (`ConfirmedNotApplied`) steps alongside applied steps, retaining
-    /// all other unresolved transactions under one journal lock acquisition.
+    /// Atomically compacts `exclude_tx_id` (along with any earlier unresolved transactions
+    /// whose resources were all cleanly `ConfirmedApplied` by `exclude_tx_id`) when `entries`
+    /// contains dynamically skipped (`ConfirmedNotApplied`) steps, retaining all remaining
+    /// unresolved transactions under one journal lock acquisition.
     pub fn compact_skipped(&self, exclude_tx_id: u64, entries: &[JournalEntry]) -> io::Result<()> {
         if !entries
             .iter()
@@ -480,20 +511,11 @@ impl TxJournal {
         }
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let report = self.replay_and_recover_locked()?;
-        let has_applied = entries
-            .iter()
-            .any(|e| e.state == WriteState::ConfirmedApplied);
         let retain: BTreeSet<u64> = report
             .unresolved_tx_ids
             .iter()
             .copied()
-            .filter(|&id| {
-                if has_applied {
-                    id > exclude_tx_id
-                } else {
-                    id != exclude_tx_id
-                }
-            })
+            .filter(|&id| id != exclude_tx_id)
             .collect();
         self.compact_locked(&report, &retain)
     }
@@ -513,10 +535,6 @@ impl TxJournal {
             return Ok(());
         }
         static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = COMPACT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_os = self.path.as_os_str().to_os_string();
-        tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
-        let tmp_path = PathBuf::from(tmp_os);
         let mut opts = OpenOptions::new();
         opts.create_new(true).write(true);
         #[cfg(unix)]
@@ -524,7 +542,17 @@ impl TxJournal {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let tmp = opts.open(&tmp_path)?;
+        let (tmp_path, tmp) = loop {
+            let seq = COMPACT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_os = self.path.as_os_str().to_os_string();
+            tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+            let candidate = PathBuf::from(tmp_os);
+            match opts.open(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
         let write_and_rename = || -> io::Result<()> {
             let mut writer = BufWriter::new(tmp);
             let mut entry_buf = Vec::with_capacity(256);

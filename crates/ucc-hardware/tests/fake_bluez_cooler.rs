@@ -20,17 +20,29 @@ impl PrivateDbusSession {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
-        let mut child = Command::new("dbus-daemon")
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let child = Command::new("dbus-daemon")
             .args(["--session", "--print-address=1", "--nofork"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .expect("failed to spawn private dbus-daemon --session");
+        let mut guard = ChildGuard(Some(child));
 
-        let stdout = child
-            .stdout
-            .take()
+        let stdout = guard
+            .0
+            .as_mut()
+            .and_then(|c| c.stdout.take())
             .expect("dbus-daemon stdout pipe missing");
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -42,6 +54,7 @@ impl PrivateDbusSession {
             !address.is_empty(),
             "dbus-daemon --session --print-address returned empty address"
         );
+        let child = guard.0.take().expect("child present");
         Self { child, address }
     }
 

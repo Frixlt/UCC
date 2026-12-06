@@ -389,7 +389,7 @@ pub struct ProfileLidLighting {
     pub turn_off_water_cooler_led_on_lid_close: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum OdmPowerLimitsSerde {
     Object {
@@ -429,7 +429,7 @@ fn is_empty_u32_slice(slice: &&[u32]) -> bool {
     slice.is_empty()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum OdmProfileSerde {
     Object {

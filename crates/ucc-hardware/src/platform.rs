@@ -288,7 +288,7 @@ pub trait PlatformBackend: Send + Sync {
         ))
     }
 
-    /// Sets battery `(start, end)` charging thresholds (`20 <= start < end <= 100`) when supported.
+    /// Sets battery `(start, end)` charging thresholds (`20 <= start <= 95` and `start < end <= 100`) when supported.
     fn set_charge_thresholds(&self, _start: u8, _end: u8) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported(
             "Battery charge thresholds unsupported",
@@ -1572,14 +1572,14 @@ impl PlatformBackend for MockPlatformBackend {
 
     fn set_charge_thresholds(&self, start: u8, end: u8) -> Result<(), PlatformError> {
         self.ensure_write_ready()?;
-        if !(crate::uwcc::MIN_CHARGE_THRESHOLD_PCT..=crate::uwcc::MAX_CHARGE_THRESHOLD_PCT)
-            .contains(&start)
+        const MAX_CHARGE_START_PCT: u8 = 95;
+        if !(crate::uwcc::MIN_CHARGE_THRESHOLD_PCT..=MAX_CHARGE_START_PCT).contains(&start)
             || !(crate::uwcc::MIN_CHARGE_THRESHOLD_PCT..=crate::uwcc::MAX_CHARGE_THRESHOLD_PCT)
                 .contains(&end)
             || start >= end
         {
             return Err(PlatformError::InvalidArgument(
-                "Charge thresholds must satisfy 20 <= start < end <= 100",
+                "Charge thresholds must satisfy 20 <= start <= 95 and start < end <= 100",
             ));
         }
         *self

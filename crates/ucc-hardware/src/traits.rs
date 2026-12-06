@@ -363,7 +363,7 @@ fn production_sysfs_root() -> &'static crate::sysfs::SysfsRoot {
     PRODUCTION_ROOT.get_or_init(crate::sysfs::SysfsRoot::production)
 }
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(test)]
 fn temp_sysfs_root() -> (PathBuf, PathBuf, crate::sysfs::SysfsRoot) {
     static TEMP_ROOT: Mutex<Option<(PathBuf, PathBuf, crate::sysfs::SysfsRoot, bool)>> =
         Mutex::new(None);
@@ -399,7 +399,7 @@ fn with_sysfs_root<T>(
     if path.starts_with("/sys") || path.starts_with("/proc") {
         return f(production_sysfs_root(), path);
     }
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(test)]
     {
         let (temp_dir, canon_temp, root) = temp_sysfs_root();
         let rel = path

@@ -470,10 +470,10 @@ impl HidDeviceTransport for WindowsHidTransport {
             ));
         }
         let feature_len = self.resolve_field(path, |r| r.feature_report_byte_length)?;
-        if feature_len == 0 {
-            return Err(LightingError::InvalidConfig(
-                "HID device reports FeatureReportByteLength == 0".to_string(),
-            ));
+        if feature_len <= 1 {
+            return Err(LightingError::InvalidConfig(format!(
+                "HID device reports FeatureReportByteLength == {feature_len} (must be > 1)"
+            )));
         }
         if feature_len <= STACK_REPORT_CAP {
             let mut raw = [0u8; STACK_REPORT_CAP];
@@ -610,12 +610,6 @@ mod win_hid_ffi {
         fn HidD_FreePreparsedData(preparsed_data: PreparsedData) -> Boolean;
         fn HidP_GetCaps(preparsed_data: PreparsedData, capabilities: *mut HidpCaps) -> NtStatus;
         fn HidD_SetFeature(
-            hid_device_object: Handle,
-            report_buffer: *const c_void,
-            report_buffer_length: u32,
-        ) -> Boolean;
-        #[allow(dead_code)]
-        fn HidD_SetOutputReport(
             hid_device_object: Handle,
             report_buffer: *const c_void,
             report_buffer_length: u32,

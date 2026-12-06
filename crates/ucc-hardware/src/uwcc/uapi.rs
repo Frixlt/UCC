@@ -484,7 +484,7 @@ impl UwccDevice {
 
     /// Checks whether `/dev/uwcc` exists on the filesystem.
     pub fn default_device_exists() -> bool {
-        Path::new(UWCC_DEVICE_PATH).exists()
+        std::fs::symlink_metadata(UWCC_DEVICE_PATH).is_ok()
     }
 }
 

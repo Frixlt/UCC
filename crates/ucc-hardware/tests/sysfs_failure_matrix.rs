@@ -115,6 +115,9 @@ fn test_matrix_missing_nodes() {
 
 #[test]
 fn test_matrix_readonly_nodes() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     let harness = MockSysfsHarness::new();
 
     let test_matrix = [
@@ -181,6 +184,9 @@ fn test_matrix_readonly_nodes() {
 
 #[test]
 fn test_matrix_permission_denied() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     let harness = MockSysfsHarness::new();
 
     let rel_path = "sys/devices/system/cpu/cpu0/cpufreq/scaling_governor";

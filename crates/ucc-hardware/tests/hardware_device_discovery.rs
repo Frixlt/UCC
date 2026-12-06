@@ -168,6 +168,7 @@ fn concurrent_first_queries_leave_no_nvml_initialization_reference() {
 
 #[test]
 fn caller_tdp_range_does_not_bypass_unavailable_hardware_limits() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let hw = MockHardwareIo::new();
     let result = set_uniwill_tdp(&hw, 0, 500, Some((1, 500)));
     assert!(
