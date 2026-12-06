@@ -1751,11 +1751,15 @@ impl LiveUccdBackend {
         {
             return false;
         }
+        if self.facade.is_profile_journal_blocked() {
+            return false;
+        }
         let effective_mode = self.current_decision().effective;
         if !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
             && !self.cooler_suspending.load(Ordering::SeqCst)
             && self.facade.allows_mutation()
+            && !self.facade.is_profile_journal_blocked()
             && self.power_devices.revision() == committed_pd_rev
         {
             self.power_devices.apply(effective_mode.mode_name());
@@ -1772,6 +1776,7 @@ impl LiveUccdBackend {
             if !self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.facade.allows_mutation()
+                && !self.facade.is_profile_journal_blocked()
                 && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
                 && self.power_devices.revision() == committed_pd_rev
             {

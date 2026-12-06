@@ -555,7 +555,7 @@ impl ProfileTxController {
             return Err("controller is poisoned".to_owned());
         }
         let cpu_t = ports.hardware.cpu_temp_c;
-        if !cpu_t.is_finite() || cpu_t >= 95.0 {
+        if !cpu_t.is_finite() || cpu_t < 1.0 || cpu_t >= 95.0 {
             return Err(format!(
                 "cannot exit Degraded via resume-verify: unsafe CPU temperature {cpu_t}"
             ));

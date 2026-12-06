@@ -1266,6 +1266,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.facade.is_profile_journal_blocked()
         {
             return;
         }
@@ -2321,6 +2322,7 @@ impl LiveUccdBackend {
                     && kb.is_available()
                     && !should_abort()
                     && !self.is_ec_poisoned()
+                    && !self.facade.is_profile_journal_blocked()
                 {
                     let _ = kb.apply_states(states);
                 }
@@ -2341,7 +2343,7 @@ impl LiveUccdBackend {
                 self.lightbar_animating.store(false, Ordering::SeqCst);
                 return;
             }
-            if self.is_ec_poisoned() {
+            if self.is_ec_poisoned() || self.facade.is_profile_journal_blocked() {
                 self.lightbar_animating.store(false, Ordering::SeqCst);
             } else {
                 let _ = lb.configure(lb_cfg);
@@ -2354,8 +2356,10 @@ impl LiveUccdBackend {
         }
 
         let wakeup_started = self.clock.now();
-        if let Some(ref pd) = pd_val {
-            self.apply_wakeup_policy_from_settings(pd);
+        if !self.facade.is_profile_journal_blocked() {
+            if let Some(ref pd) = pd_val {
+                self.apply_wakeup_policy_from_settings(pd);
+            }
         }
         let wakeup_ms = self.clock.elapsed_since(wakeup_started).as_millis();
         if should_abort() {
@@ -2986,6 +2990,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.facade.is_profile_journal_blocked()
         {
             return;
         }
