@@ -273,16 +273,12 @@ cmake -S . -B "$BUILD_PREVIEW" -G Ninja \
 cmake --build "$BUILD_PREVIEW" --parallel "$(nproc)" \
   --target test_gui_audit test_gui_regressions test_gui_instance test_app_logging ucc-gui
 
-# Automated ldd check + targeted 4-test preview gate (matches CI)
+# Automated ldd check + targeted 4-test preview gate (matches CI; skips duplicate test_gui_ldd_invariants)
 bash scripts/check_gui_ldd.sh "$BUILD_PREVIEW/bin/ucc-gui"
 ctest --test-dir "$BUILD_PREVIEW" \
-  -R "^(test_gui_audit_preview_gallery|test_gui_instance|test_app_logging|test_gui_ldd_invariants)$" \
-  --output-on-failure
-
-# Optional: preview-safe 8-slot regression subset
-ctest --test-dir "$BUILD_PREVIEW" \
-  -R "^test_gui_regressions$" \
-  --output-on-failure
+  --no-tests=error \
+  -R "^(test_gui_audit_preview_gallery|test_gui_regressions|test_gui_instance|test_app_logging)$" \
+  --output-on-failure --parallel "$(nproc)"
 ```
 
 Under `-DUCC_READ_ONLY_PREVIEW=ON`:
