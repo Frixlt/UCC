@@ -41,7 +41,7 @@ All privileged hardware operations execute inside a single root daemon (`uccd`) 
 | `ucc-desktop-tray` | `/usr/bin/ucc-desktop-tray` | Rust (`crates/ucc-desktop`) | User | Standalone StatusNotifierItem (SNI) tray: power modes, signal-driven sync & live `HasTemporaryFanCurves` fan-auto state, battery watts, user NVIDIA process list (`pidfd` termination), Wayland activation-token forwarding |
 | `ucc-session-agent` | `/usr/bin/ucc-session-agent` | Rust (`crates/ucc-session-agent`) | User | Session D-Bus observer: Lightbar notification triggers, KDE (`kscreen`) / Hyprland (`hyprctl`) refresh-rate offers, driver-health login alert |
 | `ucc-hardware` | `/usr/lib/ucc/ucc-hardware` | Rust (`crates/uccd`) | `root` (helper) | Direct hardware helper invoked by `uccd.service` `ExecStopPost` (`--fan-auto`) to restore firmware fan control on exit or crash |
-| `ucc-sleep` | `/usr/lib/ucc/ucc-sleep` | Rust (`crates/uccd`) | `root` (helper) | Suspend/resume hook invoked by `uccd-pre-sleep.service` and `uccd-sleep.service` |
+| `ucc-sleep` | `/usr/lib/ucc/ucc-sleep` | Rust (`crates/uccd`) | `root` (helper) | Suspend/resume hook invoked by `uccd-sleep.service` (with legacy alias symlink `uccd-pre-sleep.service`) |
 | `ucc-import-check` | `/usr/lib/ucc/ucc-import-check` | Rust (`crates/uccd`) | User / `root` | Offline configuration importer and schema validator |
 | `ucc-gui` | `/usr/bin/ucc-gui` | C++20 / `Qt6::Widgets` + `Qt6::Charts` | User (on-demand) | Standalone settings window (`ADR-01`): zero `KF6`, `QML`, `Qt6::Bluetooth`, or `libucc-dbus.so`; 0 MB background footprint when closed |
 
@@ -280,7 +280,7 @@ Inspect `ucc-gui` against an isolated fixture without touching `/etc/ucc` or liv
 
 ## Verification & Testing
 
-The repository ships **1,414 Rust workspace tests** across 12 crates plus **21** host-testable `no_std` unit tests in `kernel/uwcc-rs/src/` (**1,435 Rust tests** total), and **28 CTest targets** (3 C++ unit tests, 6 Python contract suites, 4 GNOME Shell tests, 12 Qt6 GUI tests including 5 `test_gui_audit_*` shards, `libucc_dbus_async`, `test_rust_uccd_interop`, and `test_gui_ldd_invariants` verifying zero `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth`, or `libucc-dbus.so` links per `M12.7` / `ADR-01`). CI enforces real MSRV `1.89` alongside the pinned `1.99.1` toolchain (`rust-toolchain.toml`), 40-char SHA-pinned GitHub Actions, `cargo-audit`, `cargo-deny` ([`deny.toml`](deny.toml)), strict SPDX enforcement (`513/513`), reproducible `make dist` + CycloneDX SBOM, and Windows L1/L2 checks (`windows-check.yml`). Detailed `hardening/v1.0-ga` audit logs are recorded in [`docs/hardening/`](docs/hardening/).
+The repository ships **1,440+ Rust workspace tests** across 12 crates plus **21** host-testable `no_std` unit tests in `kernel/uwcc-rs/src/` (**1,460+ Rust tests** total), and **28 CTest targets** (3 C++ unit tests, 6 Python contract suites, 4 GNOME Shell tests, 12 Qt6 GUI tests including 5 `test_gui_audit_*` shards, `libucc_dbus_async`, `test_rust_uccd_interop`, and `test_gui_ldd_invariants` verifying zero `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth`, or `libucc-dbus.so` links per `M12.7` / `ADR-01`). CI enforces real MSRV `1.89` alongside the pinned `1.99.1` toolchain (`rust-toolchain.toml`), 40-char SHA-pinned GitHub Actions, `cargo-audit`, `cargo-deny` ([`deny.toml`](deny.toml)), strict 100% SPDX enforcement (tracked live via CI SPDX badge), reproducible `make dist` + CycloneDX SBOM, and Windows L1/L2 checks (`windows-check.yml`). Detailed `hardening/v1.0-ga` audit logs are recorded in [`docs/hardening/`](docs/hardening/).
 
 ```bash
 export CARGO_TARGET_DIR=/tmp/ucc-cargo-target
@@ -332,7 +332,7 @@ Full CTest (`normal` `-DUCC_READ_ONLY_PREVIEW=OFF` and `preview` `-DUCC_READ_ONL
 | [`docs/DBUS_API.md`](docs/DBUS_API.md) | Complete reference for `com.uniwill.uccd` / `de.uniwill.uccd` (135 methods including `HasTemporaryFanCurves`, 7 signals, Polkit actions) |
 | [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) | `ucc-cli` subcommands, flags, JSON output schemas, exit codes |
 | [`docs/BUILDING.md`](docs/BUILDING.md) | Build dependencies, CMake/Cargo flags, packaging (Arch/DEB/RPM/Nix), preview mode |
-| [`docs/TESTING.md`](docs/TESTING.md) | Workspace tests (1,414+21 Rust / 28 CTest), `ucc-gui` `ldd` invariants, D-Bus interop, GUI audit fixtures |
+| [`docs/TESTING.md`](docs/TESTING.md) | Workspace tests (1,440++21 Rust / 28 CTest), `ucc-gui` `ldd` invariants, D-Bus interop, GUI audit fixtures |
 | [`docs/MIGRATION_AND_RECOVERY.md`](docs/MIGRATION_AND_RECOVERY.md) | Offline config migration, backup/rollback procedures, kernel driver recovery |
 | [`docs/COMPARISON.md`](docs/COMPARISON.md) | Feature and architectural comparison against `0.3.0`, upstream UCC Revorked (`eb98bfa`), and 6 tools |
 | [`docs/releases/1.1.3.md`](docs/releases/1.1.3.md) | `v1.1.3` Release Notes ([RU](docs/releases/1.1.3.ru.md)) |

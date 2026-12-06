@@ -279,7 +279,9 @@ cat /proc/acpi/wakeup
 ```bash
 # 1. Остановить службы и пользовательские клиенты
 sudo systemctl stop uccd-sleep.service uccd.service
-pkill -x ucc-gui ucc-desktop-tray ucc-session-agent 2>/dev/null || true
+systemctl --user stop ucc-desktop-tray.service ucc-session-agent.service 2>/dev/null || true
+pkill -x ucc-gui 2>/dev/null || true
+pkill -f '/usr/bin/(ucc-desktop-tray|ucc-session-agent)' 2>/dev/null || true
 
 # 2. Вернуть вентиляторы в авто-режим и очистить снимок сна
 sudo /usr/lib/ucc/ucc-hardware --fan-auto || true

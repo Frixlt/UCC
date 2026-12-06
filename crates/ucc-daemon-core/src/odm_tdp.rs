@@ -128,7 +128,7 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
             .port
             .read_odm_mode()
             .map_err(|e| StepError::Timeout(format!("post-mutation odm readback failed: {e}")))?;
-        let (_, expected_tdp_chunks) = Self::decode_state_raw(expected)
+        let (expected_odm, expected_tdp_chunks) = Self::decode_state_raw(expected)
             .ok_or_else(|| StepError::ApplyError("corrupt expected odm_tdp state".to_string()))?;
         if !Self::tdp_matches_chunks(&observed_tdp, expected_tdp_chunks) {
             return Err(StepError::ReadbackMismatch {
@@ -136,8 +136,8 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
                 observed: Self::encode_state(observed_odm, &observed_tdp),
             });
         }
-        if let Some(obs_mode) = observed_odm {
-            if obs_mode != self.target_odm_mode {
+        if let (Some(obs_mode), Some(exp_mode)) = (observed_odm, expected_odm) {
+            if obs_mode != exp_mode {
                 return Err(StepError::ReadbackMismatch {
                     expected: expected.clone(),
                     observed: Self::encode_state(Some(obs_mode), &observed_tdp),

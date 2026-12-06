@@ -204,10 +204,11 @@ impl LocalFwManifest {
                 path: canonical_manifest,
             });
         }
-        let file = fs::File::open(&canonical_manifest).map_err(|e| ManifestError::IoError {
-            path: manifest_path.to_path_buf(),
-            message: e.to_string(),
-        })?;
+        let file =
+            open_nofollow_nonblock(&canonical_manifest).map_err(|e| ManifestError::IoError {
+                path: manifest_path.to_path_buf(),
+                message: e.to_string(),
+            })?;
         let meta = file.metadata().map_err(|e| ManifestError::IoError {
             path: canonical_manifest.clone(),
             message: e.to_string(),
@@ -397,10 +398,11 @@ fn validate_artifact(
             path: artifact.path.clone(),
         });
     }
-    let mut file = fs::File::open(&canonical_artifact).map_err(|e| ManifestError::IoError {
-        path: artifact.path.clone(),
-        message: e.to_string(),
-    })?;
+    let mut file =
+        open_nofollow_nonblock(&canonical_artifact).map_err(|e| ManifestError::IoError {
+            path: artifact.path.clone(),
+            message: e.to_string(),
+        })?;
     let meta = file.metadata().map_err(|e| ManifestError::IoError {
         path: artifact.path.clone(),
         message: e.to_string(),
@@ -455,7 +457,7 @@ pub fn sha256_file(path: &Path) -> Result<String, ManifestError> {
             path: path.to_path_buf(),
         });
     }
-    let mut file = fs::File::open(path).map_err(|e| ManifestError::IoError {
+    let mut file = open_nofollow_nonblock(path).map_err(|e| ManifestError::IoError {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
@@ -480,6 +482,55 @@ pub fn sha256_file(path: &Path) -> Result<String, ManifestError> {
         }
     }
     sha256_reader(&mut file, path)
+}
+
+#[cfg(unix)]
+const fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100 | 0x0004
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100000 | 0o4000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000 | 0o4000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+fn open_nofollow_nonblock(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_nofollow_nonblock_flags());
+    }
+    opts.open(path)
 }
 
 fn sha256_reader(reader: &mut impl Read, path: &Path) -> Result<String, ManifestError> {

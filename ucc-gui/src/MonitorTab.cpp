@@ -578,7 +578,7 @@ void MonitorTab::setupUI()
   legendBoxOuter->addWidget( legendScroll );
   mainLayout->addWidget(legendBox);
 
-  // Per-group page (4 charts filling available space)
+  // Per-group page (5 charts + core-load card filling available space)
   auto *chartsWidget = new QWidget();
   auto *chartsLayout = new QVBoxLayout( chartsWidget );
   chartsLayout->setContentsMargins( 0, 0, 0, 0 );
@@ -628,7 +628,7 @@ void MonitorTab::setupUI()
     chartsLayout->addWidget( m_coreLoadCard, 1 );
 
   // Wrap the per-group charts in a scroll area so the window can be
-  // resized smaller than the combined minimum height of 4 charts.
+  // resized smaller than the combined minimum height of 5 charts and core-load card.
   auto *scrollArea = new QScrollArea();
   scrollArea->setObjectName( QStringLiteral("monitorChartsScroll") );
   scrollArea->setWidget( chartsWidget );

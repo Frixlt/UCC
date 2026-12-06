@@ -222,7 +222,7 @@ pub(crate) const fn validate_mux_set(
 pub(crate) enum DeadmanError {
     /// Caller lacks `FMODE_WRITE` or `CAP_SYS_ADMIN` (`-EPERM`).
     PermissionDenied,
-    /// Invalid timeout, unknown flags, invalid generation (`0`/`u64::MAX`), or non-increasing `seq` (`-EINVAL`).
+    /// Invalid timeout, unknown flags, non-zero caller `owner_generation` on `CLAIM`, token exhaustion, or non-increasing `seq` (`-EINVAL`).
     InvalidArgument,
     /// Dead-man switch is tripped, restore is pending, deadline expired, or `owner_generation` / owner context is stale (`-ESTALE`).
     Stale,

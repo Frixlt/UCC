@@ -110,11 +110,41 @@ impl SimRuntime {
         )
     }
 
-    /// Records a non-`Pass` verdict on `oracle.verdict` without downgrading an existing
-    /// `Verdict::Violation` (Contract `C11` dominance).
+    /// Contract `C11` verdict dominance rank (`Violation > InfrastructureError > Inconclusive > Pass`).
+    const fn verdict_dominance_rank(verdict: &Verdict) -> u8 {
+        match verdict {
+            Verdict::NotApplicable => 0,
+            Verdict::Pass => 1,
+            Verdict::Inconclusive { .. } => 2,
+            Verdict::InfrastructureError { .. } => 3,
+            Verdict::Violation { .. } => 4,
+        }
+    }
+
+    /// Records a non-`Pass` verdict on `oracle.verdict` while preserving strict
+    /// Contract `C11` dominance (`Violation > InfrastructureError > Inconclusive > Pass`).
     fn record_non_pass_verdict(&mut self, verdict: &Verdict) {
-        if !matches!(self.oracle.verdict, Verdict::Violation { .. }) {
-            self.oracle.verdict = verdict.clone();
+        match (&mut self.oracle.verdict, verdict) {
+            (
+                Verdict::Violation { reasons },
+                Verdict::Violation {
+                    reasons: new_reasons,
+                },
+            ) => {
+                reasons.extend(new_reasons.iter().cloned());
+            }
+            (current, incoming) => {
+                let is_initial_no_audit = matches!(
+                    current,
+                    Verdict::Inconclusive { reason } if reason == "no oracle audits performed"
+                );
+                if is_initial_no_audit
+                    || Self::verdict_dominance_rank(incoming)
+                        > Self::verdict_dominance_rank(current)
+                {
+                    *current = incoming.clone();
+                }
+            }
         }
     }
 
@@ -214,7 +244,7 @@ impl SimRuntime {
                     .get("thermal_ceiling_105c")
                     .map(String::as_str);
                 let cpu_t = self.ports.hardware.cpu_temp_c;
-                if !cpu_t.is_finite() || cpu_t >= 105.0 {
+                if !cpu_t.is_finite() || cpu_t > 105.0 {
                     let msg = if !cpu_t.is_finite() {
                         format!("non-finite CPU temperature sensor reading: {cpu_t}")
                     } else {
@@ -240,18 +270,26 @@ impl SimRuntime {
                                 .insert("thermal_ceiling_105c".to_owned(), "violation".to_owned());
                         }
                     }
-                } else if prev_status != Some("violation") && prev_status != Some("pass") {
-                    if let Some(slot) = self
-                        .oracle
-                        .invariant_outcomes
-                        .get_mut("thermal_ceiling_105c")
-                    {
-                        slot.clear();
-                        slot.push_str("pass");
-                    } else {
-                        self.oracle
+                } else {
+                    if matches!(
+                        &self.oracle.verdict,
+                        Verdict::Inconclusive { reason } if reason == "no oracle audits performed"
+                    ) {
+                        self.oracle.verdict = Verdict::Pass;
+                    }
+                    if prev_status != Some("violation") && prev_status != Some("pass") {
+                        if let Some(slot) = self
+                            .oracle
                             .invariant_outcomes
-                            .insert("thermal_ceiling_105c".to_owned(), "pass".to_owned());
+                            .get_mut("thermal_ceiling_105c")
+                        {
+                            slot.clear();
+                            slot.push_str("pass");
+                        } else {
+                            self.oracle
+                                .invariant_outcomes
+                                .insert("thermal_ceiling_105c".to_owned(), "pass".to_owned());
+                        }
                     }
                 }
                 if self.black_box.is_enabled() {

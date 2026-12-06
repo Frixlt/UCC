@@ -821,7 +821,14 @@ impl DurableTrustFloor {
     }
 
     fn read_bounded_optional(path: &Path) -> Result<Option<String>, RegistryError> {
-        let file = match fs::File::open(path) {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(unix_nofollow_nonblock_flags());
+        }
+        let file = match opts.open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
@@ -830,6 +837,14 @@ impl DurableTrustFloor {
                 });
             }
         };
+        let meta = file.metadata().map_err(|e| RegistryError::IoError {
+            reason: e.to_string(),
+        })?;
+        if !meta.is_file() {
+            return Err(RegistryError::IoError {
+                reason: format!("trust floor path {} is not a regular file", path.display()),
+            });
+        }
         let mut buf = Vec::new();
         file.take(MAX_TRUST_FLOOR_BYTES as u64 + 1)
             .read_to_end(&mut buf)
@@ -921,15 +936,43 @@ impl DurableTrustFloor {
             .and_then(|s| s.to_str())
             .unwrap_or("e6_trust_floor.json");
         let lock_path = parent.join(format!(".{file_name}.lock"));
-        let lock_file = OpenOptions::new()
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() {
+                return Err(RegistryError::IoError {
+                    reason: format!(
+                        "refusing to follow symlink lock file {}",
+                        lock_path.display()
+                    ),
+                });
+            }
+        }
+        let mut lock_opts = OpenOptions::new();
+        lock_opts
             .read(true)
             .write(true)
             .create(true)
-            .truncate(false)
+            .truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            lock_opts.custom_flags(unix_nofollow_nonblock_flags());
+        }
+        let lock_file = lock_opts
             .open(&lock_path)
             .map_err(|e| RegistryError::IoError {
                 reason: format!("failed to open lock file {}: {e}", lock_path.display()),
             })?;
+        if !lock_file
+            .metadata()
+            .map_err(|e| RegistryError::IoError {
+                reason: format!("failed to stat lock file {}: {e}", lock_path.display()),
+            })?
+            .is_file()
+        {
+            return Err(RegistryError::IoError {
+                reason: format!("lock path {} is not a regular file", lock_path.display()),
+            });
+        }
         lock_file.lock().map_err(|e| RegistryError::IoError {
             reason: format!("failed to lock {}: {e}", lock_path.display()),
         })?;
@@ -2674,6 +2717,44 @@ pub fn encode_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(unix)]
+const fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100 | 0x0004
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100000 | 0o4000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000 | 0o4000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
 }
 
 #[cfg(test)]

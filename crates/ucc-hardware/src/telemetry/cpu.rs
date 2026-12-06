@@ -12,10 +12,9 @@ const SUSPEND_GAP_THRESHOLD: Duration = Duration::from_secs(1);
 /// Reads `CLOCK_BOOTTIME` on Linux (advances across suspend/S0ix unlike `CLOCK_MONOTONIC`).
 #[cfg(target_os = "linux")]
 pub(crate) fn read_boottime() -> Option<Duration> {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
+    // SAFETY: `libc::timespec` is a plain C POD struct where all-zero bits are valid
+    // (avoids struct-literal build failures on 32-bit musl time64 padding fields).
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     // SAFETY: `ts` is a valid mutable `libc::timespec` pointer for `clock_gettime`.
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
     if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {

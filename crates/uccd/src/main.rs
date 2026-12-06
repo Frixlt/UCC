@@ -569,6 +569,18 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         let mut lost_stream = std::pin::pin!(lost_stream);
+        if let Ok(bus_name) = zbus::names::BusName::try_from("com.uniwill.uccd") {
+            let still_owned = match dbus_proxy.get_name_owner(bus_name).await {
+                Ok(owner) => conn_watch
+                    .unique_name()
+                    .is_some_and(|u| u.as_str() == owner.as_str()),
+                Err(_) => false,
+            };
+            if !still_owned {
+                warn!("No longer own D-Bus name com.uniwill.uccd after NameLost subscribe; initiating shutdown");
+                return;
+            }
+        }
         while let Some(sig) = std::future::poll_fn(|cx| lost_stream.as_mut().poll_next(cx)).await {
             if let Ok(args) = sig.args() {
                 if args.name.as_str() == "com.uniwill.uccd" {

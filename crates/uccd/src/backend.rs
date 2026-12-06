@@ -1596,7 +1596,7 @@ impl LiveUccdBackend {
     }
 
     /// Records the current monotonic awake timestamp (ms) of a daemon-initiated EC `set_win_lock` write
-    /// so `uccd-worker-wmi` can suppress EC echo events for 400ms.
+    /// so `uccd-worker-wmi` can suppress EC echo events for 1200ms (`DAEMON_WIN_LOCK_SUPPRESS_MS`).
     pub(super) fn record_daemon_win_lock_write(&self) {
         let now_ms = (self.clock.awake_now() / 1_000_000).max(1);
         self.last_daemon_win_lock_ms.store(now_ms, Ordering::SeqCst);
@@ -1726,11 +1726,13 @@ impl LiveUccdBackend {
                         && !self.is_vendor_unsupported()
                         && !self.cooler_suspending.load(Ordering::SeqCst)
                         && self.facade.allows_mutation()
+                        && !self.facade.is_profile_journal_blocked()
                     {
                         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
                         if self.write_aborted_by_shutdown()
                             || self.cooler_suspending.load(Ordering::SeqCst)
                             || !self.facade.allows_mutation()
+                            || self.facade.is_profile_journal_blocked()
                         {
                             return;
                         }

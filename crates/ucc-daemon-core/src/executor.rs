@@ -305,12 +305,7 @@ impl ActionExecutor {
         let now_ns = self.clock.awake_now().as_nanos();
         let revoked = self.lease_manager.revoke_power_state_bound_at(now_ns);
         let revoked_count = revoked.len();
-        if revoked
-            .iter()
-            .any(|h| h.resource == LeaseResource::TempProfile)
-        {
-            let _ = self.reconcile_temp_profile_locked(now_ns, true)?;
-        }
+        let _ = self.reconcile_temp_profile_locked(now_ns, true)?;
         Ok(revoked_count)
     }
 
@@ -363,26 +358,30 @@ impl ActionExecutor {
         let target_profile = target_profile.to_owned();
         drop(snap);
 
-        if let Some(port) = self.hardware_port.as_ref() {
-            let io_res = if let Some(temp_id) = lease_temp_profile_id(next_lease.as_ref()) {
-                port.apply_temp_profile(temp_id)
-            } else {
-                port.clear_temp_profile()
-            };
-            if let Err(err) = io_res {
-                if degrade_on_error {
-                    let (rev, _) = self.state_store.commit_transition(|st| {
-                        if matches!(
-                            *st.transition_status,
-                            TransitionStatus::Converged | TransitionStatus::InProgress
-                        ) {
-                            *st.transition_status = TransitionStatus::PartialDegraded;
-                        }
-                    });
-                    self.event_bus.notify_stream(rev);
-                }
-                return Err(err);
+        let Some(port) = self.hardware_port.as_ref() else {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::CapabilityUnavailable,
+                "ActionHardwarePort is not bound on ActionExecutor",
+            ));
+        };
+        let io_res = if let Some(temp_id) = lease_temp_profile_id(next_lease.as_ref()) {
+            port.apply_temp_profile(temp_id)
+        } else {
+            port.clear_temp_profile()
+        };
+        if let Err(err) = io_res {
+            if degrade_on_error {
+                let (rev, _) = self.state_store.commit_transition(|st| {
+                    if matches!(
+                        *st.transition_status,
+                        TransitionStatus::Converged | TransitionStatus::InProgress
+                    ) {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    }
+                });
+                self.event_bus.notify_stream(rev);
             }
+            return Err(err);
         }
 
         let (rev, _) = self.state_store.commit_transition(|st| {

@@ -600,7 +600,9 @@ jobs:
               echo "Unexpected VERSION.txt format on Pages: '${LIVE_VERSION}'" >&2
               exit 1
             fi
-            if dpkg --compare-versions "${VERSION/-/\~}" lt "${LIVE_VERSION/-/\~}"; then
+            DEB_CANDIDATE="$(printf '%s' "${VERSION}" | sed -E 's/-/~/; s/-/./g')"
+            DEB_LIVE="$(printf '%s' "${LIVE_VERSION}" | sed -E 's/-/~/; s/-/./g')"
+            if dpkg --compare-versions "${DEB_CANDIDATE}" lt "${DEB_LIVE}"; then
               if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
                 echo "::notice::Skipping Pages deploy: release ${VERSION} < live Pages ${LIVE_VERSION} (GitHub Release assets remain updated)"
                 echo "deploy_pages=false" >> "$GITHUB_OUTPUT"

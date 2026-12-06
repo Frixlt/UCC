@@ -169,7 +169,7 @@ ucc-cli fan revert
 | `disable` | `off` | — | `EnableWaterCooler(false)` | Отключение СЖО. |
 | `fan` | — | `<PERCENT>` (`0..=100`) | `SetWaterCoolerFanSpeed` | Скорость вентилятора СЖО в %. |
 | `pump` | — | `<CODE>` | `SetWaterCoolerPumpVoltage` | Код напряжения помпы: `0`=11V High, `2`=7V Low, `3`=8V Med, `4`=Off. Код `1` (12V) и любые прочие значения отклоняются локально с кодом `1`. |
-| `led` | — | `<R> <G> <B> <MODE>` (`0..=255`) | `SetWaterCoolerLEDColor` | Цвет RGB (`0..=255`) и режим (`0..=255`; `0`=static, `1`=breathing и др.). |
+| `led` | — | `<R> <G> <B>` (`0..=255`) `<MODE>` (`0..=10`) | `SetWaterCoolerLEDColor` | Цвет RGB (`0..=255`) и режим (`0..=10`; `0`=static, `1`=breathing и др.). |
 | `led-off` | `led_off` | — | `TurnOffWaterCoolerLED` | Выключение LED СЖО. |
 
 ```bash
@@ -416,7 +416,7 @@ uccd [OPTIONS]
 | `--debug` | Запуск с подробным логированием (`debug,zbus=info`). |
 | `--stop` | Остановка работающего экземпляра по PID-файлу (`SIGTERM`, ожидание 5 с, затем `SIGKILL`). |
 
-- **PID-файл**: `/run/uccd.pid` (при отсутствии прав записи в `/run` — `$XDG_RUNTIME_DIR/uccd.pid`, иначе `/run/user/<euid>/uccd.pid`). Проверяются отсутствие symlink (`O_NOFOLLOW`), владелец и `/proc/<pid>/comm == "uccd"`.
+- **PID-файл**: `/run/ucc/uccd.pid` (fallback при отсутствии прав записи: `/run/uccd.pid`, `$XDG_RUNTIME_DIR/uccd.pid`, `/run/user/<euid>/uccd.pid`). Проверяются отсутствие symlink (`O_NOFOLLOW`), владелец и `/proc/<pid>/comm == "uccd"`.
 - **Переменные окружения**:
   - `RUST_LOG` — фильтр `tracing_subscriber` (по умолчанию `info`; перекрывается флагом `--debug`).
   - `UCC_ALLOW_SESSION_BUS=1` — разрешает fallback на сессионную шину D-Bus при запуске не от `root`.

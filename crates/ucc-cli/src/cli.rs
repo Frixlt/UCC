@@ -8,10 +8,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Parse a human-friendly positive duration (`30s`, `5m`, `1h30m`, `500ms`, or plain seconds).
 /// Maximum duration accepted by `--for` (30 days).
 pub const MAX_PROFILE_DURATION_SECS: u64 = 30 * 86_400;
 
+/// Parse a human-friendly positive duration (`30s`, `5m`, `1h30m`, `500ms`, or plain seconds).
 pub fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
     let s = raw.trim();
     if s.is_empty() {

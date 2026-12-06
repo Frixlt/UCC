@@ -96,27 +96,30 @@ impl M16StandHarness {
             1_000_000_000,
             1_767_225_600_000_000_000,
         ));
-        let executor = match hardware_port {
-            Some(port) => Arc::new(ActionExecutor::with_hardware_port(
-                Arc::clone(&state_store),
-                Arc::clone(&lease_manager),
-                Arc::clone(&arbiter),
-                Arc::clone(&capabilities),
-                Arc::clone(&event_bus),
-                clock.clone(),
-                read_only_preview,
-                port,
-            )),
-            None => Arc::new(ActionExecutor::new(
-                Arc::clone(&state_store),
-                Arc::clone(&lease_manager),
-                Arc::clone(&arbiter),
-                Arc::clone(&capabilities),
-                Arc::clone(&event_bus),
-                clock.clone(),
-                read_only_preview,
-            )),
-        };
+        struct StandTempProfilePort;
+        impl ActionHardwarePort for StandTempProfilePort {
+            fn apply_temp_profile(
+                &self,
+                _profile_id: &str,
+            ) -> Result<(), ucc_contracts::ActionError> {
+                Ok(())
+            }
+            fn clear_temp_profile(&self) -> Result<(), ucc_contracts::ActionError> {
+                Ok(())
+            }
+        }
+        let port: Arc<dyn ActionHardwarePort> =
+            hardware_port.unwrap_or_else(|| Arc::new(StandTempProfilePort));
+        let executor = Arc::new(ActionExecutor::with_hardware_port(
+            Arc::clone(&state_store),
+            Arc::clone(&lease_manager),
+            Arc::clone(&arbiter),
+            Arc::clone(&capabilities),
+            Arc::clone(&event_bus),
+            clock.clone(),
+            read_only_preview,
+            port,
+        ));
         Self {
             state_store,
             lease_manager,

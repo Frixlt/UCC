@@ -45,7 +45,7 @@
 | CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN CAP_LINUX_IMMUTABLE)                       |
 |                                                                                      |
 |  +--------------------------------------------------------------------------------+  |
-|  | uccd (uccd.service, Type=dbus, BusName=com.uniwill.uccd, /run/uccd.pid flock)  |  |
+|  | uccd (uccd.service, Type=dbus, BusName=com.uniwill.uccd, /run/ucc/uccd.pid)    |  |
 |  | - DaemonRuntime + LiveUccdBackend + 8 D-Bus OffloadLanes                       |  |
 |  | - OS workers (event-driven/parked tel & pow, fan 1s, cpu 10s, lb 20ms, wmi)    |  |
 |  | - Async tasks: D-Bus signal dispatcher, NameOwnerChanged, BlueZ BLE, logind    |  |
@@ -56,7 +56,7 @@
 |  | ucc-sleep (root)           | | ucc-hardware (root)    | | ucc-import-check     |  |
 |  | uccd-sleep.service         | | ExecStopPost=-...      | | (offline, no hw/dbus)|  |
 |  | prepare | resume           | | --audit | --fan-auto   | | settings.json + caps |  |
-|  | /run/ucc/sleep-state.json  | | /dev/tuxedo_io failsafe| | schema preflight     |  |
+|  | /run/ucc/sleep-state.json  | | /dev/uwcc + tuxedo_io  | | schema preflight     |  |
 |  +----------------------------+ +------------------------+ +----------------------+  |
 |                                                                                      |
 |  KERNEL DRIVER (Linux DKMS):                                                         |
@@ -71,9 +71,9 @@
 
 | Процесс / бинарный файл | Крейт / стек | UID / контекст | Механизм одиночного экземпляра | Роль |
 |---|---|---|---|---|
-| `uccd` | `crates/uccd` (Rust) | `root` (`uccd.service`, `Type=dbus`) | `flock(LOCK_EX\|LOCK_NB)` на `/run/uccd.pid` (`O_NOFOLLOW`, `0600`) + D-Bus `RequestNameFlags::DoNotQueue` | Владение аппаратным состоянием, D-Bus API, воркеры телеметрии/охлаждения/питания/подсветки |
+| `uccd` | `crates/uccd` (Rust) | `root` (`uccd.service`, `Type=dbus`) | `flock(LOCK_EX\|LOCK_NB)` на `/run/ucc/uccd.pid` (fallback `/run/uccd.pid`, `O_NOFOLLOW`, `0600`) + D-Bus `RequestNameFlags::DoNotQueue` | Владение аппаратным состоянием, D-Bus API, воркеры телеметрии/охлаждения/питания/подсветки |
 | `ucc-sleep` | `crates/uccd/src/bin/ucc-sleep.rs` (Rust) | `root` (`uccd-sleep.service`, `Type=oneshot`, `UMask=0077`) | Однократный запуск systemd (`Before=sleep.target`) | Применение `WakeupPolicy`, сохранение `/run/ucc/sleep-state.json`, останов/запуск `uccd.service` |
-| `ucc-hardware` | `crates/uccd/src/bin/ucc-hardware.rs` (Rust) | `root` (`ExecStopPost` в `uccd.service`) | Однократный запуск | Аварийный возврат вентиляторов в авто-режим (`--fan-auto`, `W_UW_FANAUTO`/`W_CL_FANAUTO`) и аудит датчиков (`--audit`) |
+| `ucc-hardware` | `crates/uccd/src/bin/ucc-hardware.rs` (Rust) | `root` (`ExecStopPost` в `uccd.service`) | Однократный запуск | Аварийный возврат вентиляторов в авто-режим (`--fan-auto` через `/dev/uwcc` или `/dev/tuxedo_io`: `W_UW_FANAUTO`/`W_CL_FANAUTO`) и аудит датчиков (`--audit`) |
 | `ucc-import-check` | `crates/uccd/src/bin/ucc-import-check.rs` (Rust) | Непривилегированный / offline | Однократный запуск | Статическая валидация JSON настроек (`<= 16 MiB`) и возможностей клавиатуры без открытия `/dev/*` или D-Bus |
 | `ucc-desktop-tray` | `crates/ucc-desktop` (Rust, `ksni`) | Пользователь (Session) | SNI registration `ucc-rusted` | Системный трей (`org.kde.StatusNotifierItem`), запуск/активация `ucc-gui`, завершение GPU-процессов через `pidfd_open` + `pidfd_send_signal` |
 | `ucc-session-agent` | `crates/ucc-session-agent` (Rust) | Пользователь (Session) | `flock(LOCK_EX\|LOCK_NB)` на `$XDG_RUNTIME_DIR/ucc-session-agent.lock` | Релей `org.freedesktop.Notifications` в Lightbar, `LidDisplayHandler`, `RefreshAdvisor` (`hyprctl`/`kscreen-doctor`), алерты питания/драйвера |
@@ -85,7 +85,7 @@
 
 ## 2. Граф зависимостей workspace, `kernel/uwcc-rs` и `ucc-gui`
 
-Корневой `Cargo.toml` (`version = "1.1.3"`, Rust edition `2021`, MSRV `rust-version = "1.89"`, `resolver = "2"`, CI toolchain `1.99.1` в `rust-toolchain.toml`, `GPL-3.0-or-later`) объединяет 12 Rust-крейтов (`1 414` автотеста в workspace на `v1.1.3`; исторический 10-крейтовый срез `d21f5fa`: `274` `.rs` файла, `164 514` LOC). Рядом с workspace в репозитории находятся ядерный модуль `kernel/uwcc-rs` (`7` файлов `.rs`/`.c`/`.h`, `21` `no_std`-тест) и автономный C++20/Qt6 клиент `ucc-gui` + `libucc-dbus` (`56` C/C++ файлов).
+Корневой `Cargo.toml` (`version = "1.1.3"`, Rust edition `2021`, MSRV `rust-version = "1.89"`, `resolver = "2"`, CI toolchain `1.99.1` в `rust-toolchain.toml`, `GPL-3.0-or-later`) объединяет 12 Rust-крейтов (`1 440+` автотестов в workspace на `v1.1.3`; исторический 10-крейтовый срез `d21f5fa`: `274` `.rs` файла, `164 514` LOC). Рядом с workspace в репозитории находятся ядерный модуль `kernel/uwcc-rs` (`7` файлов `.rs`/`.c`/`.h`, `21` `no_std`-тест) и автономный C++20/Qt6 клиент `ucc-gui` + `libucc-dbus` (`56` C/C++ файлов).
 
 ```text
                              +------------+
@@ -230,7 +230,7 @@ D-Bus Caller (:1.xxx)
            - com.uniwill.uccd.manage-hardware: allow_active=auth_admin_keep, allow_any=no, allow_inactive=no
 ```
 
-Эскалация уровня прав для профилей выполняется динамически функцией `profile_requires_manage_hardware(profile_json)`: если профиль содержит непустой `odmPowerLimits` (кастомные TDP) или `fan.useControl == false`, требуется `AuthAction::ManageHardware` вместо `AuthAction::Control`.
+Эскалация уровня прав для профилей выполняется динамически функцией `profile_requires_manage_hardware(profile_json)`: `AuthAction::ManageHardware` требуется при непустом `odmPowerLimits` (TDP), `fan.useControl == false`, ручной/нулевой скорости вентиляторов или помпы, активных параметрах зарядки АКБ, NVIDIA cTGP/Dynamic Boost, `cpu.maxTempC` или невалидном/превышающем лимит JSON (fail-closed; полный список см. в [`docs/DBUS_API.md`](DBUS_API.md) §2).
 
 ---
 

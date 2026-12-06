@@ -541,7 +541,33 @@ pub(super) fn apply_saved_wc_led_preference(
 
 /// Parses device identity and optional saved LED RGB settings from `aquaris.json` (`M5.9`).
 pub fn load_saved_cooler_config(path: &Path) -> Option<SavedCoolerConfig> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    use std::io::Read;
+    const MAX_AQUARIS_CONFIG_BYTES: u64 = 64 * 1024;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(
+            (nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_CLOEXEC
+                | nix::fcntl::OFlag::O_NONBLOCK)
+                .bits(),
+        );
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_AQUARIS_CONFIG_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_AQUARIS_CONFIG_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_AQUARIS_CONFIG_BYTES {
+        return None;
+    }
+    let raw = String::from_utf8(buf).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     let obj = val.as_object()?;
     let address = obj

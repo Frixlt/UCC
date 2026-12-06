@@ -44,7 +44,9 @@ pub struct OracleState {
 impl Default for OracleState {
     fn default() -> Self {
         Self {
-            verdict: Verdict::Pass,
+            verdict: Verdict::Inconclusive {
+                reason: "no oracle audits performed".to_owned(),
+            },
             audits_performed: 0,
             observed_max_temp_c: 0.0,
             invariant_outcomes: BTreeMap::new(),

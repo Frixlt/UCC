@@ -48,7 +48,7 @@
 5. **Динамическая эскалация (`Control | ManageHardware*`)**:
    - **Профили (`ApplyProfile`, `AddCustomProfile`, `SaveCustomProfile`, `UpdateCustomProfile`)** (`profile_requires_manage_hardware` / `validate_and_classify_profile_json`): эскалируются до `com.uniwill.uccd.manage-hardware` (fail-closed) при невалидном/превышающем 256 KiB JSON, не-объектных секциях `fan`/`charging`/`cpu`/`nvidiaPowerCTRLProfile`, либо если заданы: непустой `odmPowerLimits` (`tdpValues`), `fan.useControl == false`, небулевый `fan.enableWaterCooler`, `fan.manualFanSpeed == 0` (или нецелое значение), непустой `fan.tablePump`, нулевая скорость (`<= 0`) в `fan.tableWaterCoolerFan` (или в `fan.tableCPU`/`fan.tableGPU` при пустом/отсутствующем `tableWaterCoolerFan`), активные поля зарядки (`chargingProfile`, `chargingPriority`, `chargeStartThreshold`, `chargeEndThreshold`, `chargeType` или `charging.*`), ненулевой/не-`null` NVIDIA cTGP offset (`nvidiaPowerCTRLProfile.cTGPOffset`, `ctgpOffset`, `nvidiaCTGPOffset`), ручное напряжение помпы (`fan.manualPumpVoltage != -1`), `nvidiaDynamicBoostW` или `cpu.maxTempC`.
    - **Кривые и профили вентиляторов (`SetFanProfile`, `ApplyFanProfiles`, `SaveCustomFanProfile`, `SetFanProfileCPU`, `SetFanProfileDGPU`)** (`fan_profile_requires_manage_hardware`, `fan_points_require_manage_hardware`): эскалируются до `ManageHardware` (fail-closed) при невалидном/превышающем 256 KiB JSON, наличии непустого `tablePump`/`pump`, либо любой точки со скоростью `<= 0` в `tableWaterCoolerFan`/`waterCoolerFan` (или в `tableCPU`/`cpu`/`tableGPU`/`gpu`, когда `tableWaterCoolerFan` отсутствует/пуст — т.к. контроллер использует fallback `max(tableCPU, tableGPU)`).
-   - **СЖО (`EnableWaterCooler`, `SetWaterCoolerFanSpeed`)**: `EnableWaterCooler(true)` и `SetWaterCoolerFanSpeed(1..=100)` требуют `Control`; отключение (`EnableWaterCooler(false)`) и нулевая скорость (`SetWaterCoolerFanSpeed(0)`) эскалируются до `ManageHardware`.
+   - **СЖО (`EnableWaterCooler`, `SetWaterCoolerFanSpeed`, `SetWaterCoolerAutoControl`)**: `EnableWaterCooler(true)`, `SetWaterCoolerFanSpeed(1..=100)` и `SetWaterCoolerAutoControl(true)` требуют `Control`; отключение (`EnableWaterCooler(false)`, `SetWaterCoolerAutoControl(false)`) и нулевая скорость (`SetWaterCoolerFanSpeed(0)`) эскалируются до `ManageHardware`.
 6. **Лимиты размера полезной нагрузки и идентификаторов**:
    - `MAX_DBUS_JSON_PAYLOAD_BYTES = 262144` байт (256 KiB, отметка `[256KB]` в таблицах) — проверяется на строковых и JSON-параметрах (`payload_within_limit`, а также `validate_and_classify_profile_json`).
    - `MAX_DBUS_IDENTIFIER_BYTES = 64` байта (отметка `[64B]` в таблицах) — проверяется на коротких идентификаторах (`SetDisplayRefreshRate`, `SetModeButtonAction`, `SetHotkeyAction`).
@@ -85,7 +85,7 @@
 - `Read` = `com.uniwill.uccd.read`
 - `Control` = `com.uniwill.uccd.control`
 - `ManageHardware` = `com.uniwill.uccd.manage-hardware`
-- `Control | ManageHardware*` = динамическая эскалация с `Control` до `ManageHardware` по правилам раздела 2 (профили с привилегированными параметрами, кривые вентиляторов с помпой или нулевой скоростью WC, `EnableWaterCooler(false)`, `SetWaterCoolerFanSpeed(0)`).
+- `Control | ManageHardware*` = динамическая эскалация с `Control` до `ManageHardware` по правилам раздела 2 (профили с привилегированными параметрами, кривые вентиляторов с помпой или нулевой скоростью WC, `EnableWaterCooler(false)`, `SetWaterCoolerFanSpeed(0)`, `SetWaterCoolerAutoControl(false)`).
 
 ### 3.1. Система, информация об устройстве и диагностика (10 методов)
 
@@ -97,7 +97,7 @@
 | 4 | `UccdVersion` | `() -> (s)` | `() -> String` | `Read` | `Read` | Строка версии демона `uccd`. |
 | 5 | `TuxedoWmiAvailable` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Доступность аппаратного бэкенда `tuxedo_io` / WMI. |
 | 6 | `FanHwmonAvailable` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Доступность управления/чтения вентиляторов (`number_of_fans > 0`). |
-| 7 | `GetDriverHealthJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON диагностики драйверов ядра (`/sys/module/tuxedo_io`, `/dev/tuxedo_io`, ITE 8291, Lightbar). |
+| 7 | `GetDriverHealthJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON диагностики драйверов ядра (`/dev/uwcc` / `uwcc_rs`, `/sys/module/tuxedo_io`, `/dev/tuxedo_io`, ITE 8291, Lightbar). |
 | 8 | `GetIsX11` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Флаг наличия X11-сессии (`false` на Wayland/headless). |
 | 9 | `GetSensorDataCollectionStatus` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Текущий статус фонового сбора телеметрии датчиков. |
 | 10 | `SetSensorDataCollectionStatus` | `(b) -> ()` | `(status: bool) -> zbus::fdo::Result<()>` | `Control` | `Misc` | Включает или приостанавливает фоновый сбор телеметрии. |
@@ -256,7 +256,7 @@
 | 123 | `SetWaterCoolerLEDColor` | `(iiii) -> (b)` | `(red: i32, green: i32, blue: i32, mode_val: i32) -> bool` | `Control` | `Cooler` | Задаёт RGB-цвет (`0..=255`) и режим подсветки блока СЖО (`0`=static, `1`=breathing и т.д.). |
 | 124 | `TurnOffWaterCoolerLED` | `() -> (b)` | `() -> bool` | `Control` | `Cooler` | Отключает LED-подсветку блока СЖО. |
 | 125 | `IsWaterCoolerAutoControlEnabled` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Включено ли автоматическое управление помпой и вентилятором СЖО по кривым. |
-| 126 | `SetWaterCoolerAutoControl` | `(b) -> (b)` | `(enabled: bool) -> bool` | `Control` | `Cooler` | Включает или отключает автоматическое управление СЖО. |
+| 126 | `SetWaterCoolerAutoControl` | `(b) -> (b)` | `(enabled: bool) -> bool` | `Control \| ManageHardware*` | `Cooler` | Включает (`Control`) или отключает (`ManageHardware`) автоматическое управление СЖО. |
 
 ### 3.10. Аппаратная кнопка режима и горячие клавиши WMI (4 метода)
 

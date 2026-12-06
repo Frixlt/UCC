@@ -2411,10 +2411,24 @@ impl UccdBackend for LiveUccdBackend {
         let dto = std::thread::scope(|scope| {
             let (req_tx, req_rx) = mpsc::sync_channel::<M16HardwareEnvelope>(1);
             let facade = &self.facade;
-            let handle = scope.spawn(move || {
-                let _guard = ScopedM16DispatchGuard::enter(req_tx);
-                facade.execute_envelope_with_deadline(env, deadline_awake_ns)
-            });
+            let handle = match std::thread::Builder::new()
+                .name("uccd-m16-exec".to_string())
+                .spawn_scoped(scope, move || {
+                    let _guard = ScopedM16DispatchGuard::enter(req_tx);
+                    facade.execute_envelope_with_deadline(env, deadline_awake_ns)
+                }) {
+                Ok(h) => h,
+                Err(err) => {
+                    return ExecuteActionResponseDto {
+                        contract_version: CONTRACT_VERSION,
+                        correlation_id: 0,
+                        outcome: ActionOutcome::Rejected(ActionError::retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            format!("failed spawning action executor worker: {err}"),
+                        )),
+                    };
+                }
+            };
 
             while let Ok(envelope) = req_rx.recv() {
                 // #56: Final pre-hardware deadline gate against BOTH the un-reanchored ingress

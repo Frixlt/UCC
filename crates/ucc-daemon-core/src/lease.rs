@@ -493,8 +493,8 @@ impl LeaseManager {
         removed
     }
 
-    /// Time-aware variant of [`Self::revoke_profile_bound_authorized_with_snapshots`] that prunes
-    /// TTL-expired leases at `now_awake_ns` before selecting active leases for revocation.
+    /// Prunes TTL-expired leases at `now_awake_ns` and revokes non-`Safety` profile-bound leases
+    /// authorized for `caller`, returning rollback snapshots.
     pub fn revoke_profile_bound_authorized_with_snapshots_at(
         &self,
         resource: &LeaseResource,
@@ -642,13 +642,6 @@ impl LeaseManager {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(now) = now_awake_ns {
             Self::prune_expired_locked(&mut st, now);
-            if snapshot
-                .handle
-                .expires_at_awake_ns
-                .is_some_and(|exp| now >= exp)
-            {
-                return;
-            }
         }
         let lease_id = snapshot.handle.lease_id;
         if !st
@@ -657,6 +650,18 @@ impl LeaseManager {
             .is_some_and(|cur| cur.acquired_seq == replaced_by_seq)
         {
             return;
+        }
+        if let Some(now) = now_awake_ns {
+            if snapshot
+                .handle
+                .expires_at_awake_ns
+                .is_some_and(|exp| now >= exp)
+            {
+                st.leases.remove(&lease_id);
+                st.core_lease_ids.remove(&lease_id);
+                Self::finish_removal(&mut st, true);
+                return;
+            }
         }
         if let Some(exp) = snapshot.handle.expires_at_awake_ns {
             st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);

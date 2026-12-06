@@ -2,7 +2,7 @@
 # в `verified` до закрытия upstream-пререквизитов при сохранении блокировки `release-gate`.
 
 schema_version = 1
-integration_sha = "e46bfb7584cc36dfe7ff68ba95b027bc1222b181"
+integration_sha = "e46bfb7584cc36dfe7ff68ba95b027bc1222b181" # initial ARB lock SHA (v1.0.0-rc2 baseline)
 owner_scope = "Обязательные требования v1.2.0 GA и v2.0.0 GA. No-Go сохраняет требование и блокирует GA."
 decision = "proposed_for_ratification"
 

@@ -38,7 +38,7 @@ namespace ucc
 KeyboardVisualizerWidget::KeyboardVisualizerWidget( int zones, int maxBrightness, QWidget *parent,
                                                     bool calibratedLayout, const QJsonArray &ledIds )
   : QWidget( parent )
-  , m_zones( zones )
+  , m_zones( std::max( 0, zones ) )
   , m_maxBrightness( maxBrightness )
   , m_calibratedLayout( calibratedLayout )
   , m_ledIds( ledIds )

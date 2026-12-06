@@ -434,7 +434,7 @@ impl WindowsWmiEcBackend {
                 fans_min_speed: limits.fans_min_speed,
                 // C03 / M16.WIN-PREVIEW-SAFETY: manual fan control is fail-closed in Windows preview
                 // (v1.1-v1.2) until a signed KMDF driver passes HIL gate G-WIN-FAN.
-                fans_off_available: false && limits.fans_off_available,
+                fans_off_available: false,
                 fan_control: false,
                 tdp_control: true,
                 webcam_switch: true,
@@ -1182,7 +1182,13 @@ impl PlatformBackend for WindowsWmiEcBackend {
     }
 
     fn set_perf_profile(&self, value: i32) -> Result<(), PlatformError> {
-        if !(1..=self.limits.perf_profiles_available as i32).contains(&value) {
+        if self.limits.perf_profiles_available < 2 {
+            return Err(PlatformError::Unsupported(
+                "Performance profiles are not supported on this chassis",
+            ));
+        }
+        let max_profile = self.limits.perf_profiles_available.min(3) as i32;
+        if !(1..=max_profile).contains(&value) {
             return Err(PlatformError::InvalidArgument(
                 "Performance profile code out of range",
             ));
@@ -1282,7 +1288,9 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 }
             }
         }
-        self.transport.write_ec_byte(ec_reg::PERF_MODE, value as u8)
+        let raw = u8::try_from(value)
+            .map_err(|_| PlatformError::InvalidArgument("Performance profile code out of range"))?;
+        self.transport.write_ec_byte(ec_reg::PERF_MODE, raw)
     }
 
     fn set_mode_enable(&self, value: bool) -> Result<(), PlatformError> {

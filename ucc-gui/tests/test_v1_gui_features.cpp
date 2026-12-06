@@ -1,5 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /*
- * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * Regression tests for UCC-Revorked v1.0.0 GUI features:
  * - SystemMonitor parsing of live EC CPU limits (pl1W, pl2W, pl4W, tccLimitC, pmscMode)

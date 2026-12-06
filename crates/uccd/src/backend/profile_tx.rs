@@ -2931,6 +2931,9 @@ impl LiveUccdBackend {
                 }
             }
 
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return false;
+            };
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || !self.facade.allows_mutation()
@@ -3140,6 +3143,9 @@ impl LiveUccdBackend {
                 }
             }
 
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return false;
+            };
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || !self.facade.allows_mutation()
@@ -3307,17 +3313,19 @@ impl LiveUccdBackend {
             if !io_state.1 {
                 if let Some(parent) = self.tx_journal.path().parent() {
                     if !parent.exists() {
-                        if let Err(err) = std::fs::create_dir_all(parent) {
+                        let create_res = {
+                            let mut builder = std::fs::DirBuilder::new();
+                            builder.recursive(true);
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::DirBuilderExt;
+                                builder.mode(0o700);
+                            }
+                            builder.create(parent)
+                        };
+                        if let Err(err) = create_res {
                             warn!(path = %parent.display(), error = %err, "Cannot create TxJournal directory");
                             return None;
-                        }
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(
-                                parent,
-                                std::fs::Permissions::from_mode(0o700),
-                            );
                         }
                     }
                 }

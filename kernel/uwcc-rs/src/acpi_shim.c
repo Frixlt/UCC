@@ -22,7 +22,6 @@
 #include <linux/acpi.h>
 #include <linux/atomic.h>
 #include <linux/capability.h>
-#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
@@ -150,7 +149,6 @@ struct uwcc_file_ctx;
 
 struct uwcc_deadman_state {
 	struct uwcc_file_ctx *owner_ctx;
-	pid_t owner_tgid;
 	u64 owner_generation;
 	u64 last_seq;
 	u64 restore_epoch;
@@ -720,7 +718,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 				uwcc_deadman.backoff_step = 0;
 				uwcc_bounded_restore_active = false;
 				atomic64_inc(&uwcc_bounded_restore_seq);
-				wake_up_all(&uwcc_bounded_restore_wq);
+			wake_up_all(&uwcc_bounded_restore_wq);
 				spin_unlock(&uwcc_deadman_lock);
 				return;
 			}
@@ -734,7 +732,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 			}
 			uwcc_bounded_restore_active = false;
 			atomic64_inc(&uwcc_bounded_restore_seq);
-				wake_up_all(&uwcc_bounded_restore_wq);
+	wake_up_all(&uwcc_bounded_restore_wq);
 			spin_unlock(&uwcc_deadman_lock);
 			return;
 		}
@@ -853,7 +851,6 @@ static void uwcc_deadman_rearm_if_armed_locked(void)
 	} else {
 		/* Deadline already elapsed while restore was running -> trip immediately. */
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman.restore_pending = true;
@@ -896,7 +893,6 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 					 msecs_to_jiffies((unsigned long)rem_ms));
 		} else {
 			uwcc_deadman.owner_ctx = NULL;
-			uwcc_deadman.owner_tgid = 0;
 			uwcc_deadman.armed = false;
 			uwcc_deadman.tripped = true;
 			uwcc_deadman.restore_pending = true;
@@ -1017,7 +1013,6 @@ static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_g
 		ret = -ESTALE;
 	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman_schedule_restore_locked(false, 0);
@@ -1050,7 +1045,6 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 		ret = -EBUSY;
 	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman_schedule_restore_locked(false, 0);
@@ -1068,7 +1062,6 @@ static void uwcc_deadman_abort_claim(struct uwcc_file_ctx *ctx, u64 issued_gen)
 	if (uwcc_deadman.armed && uwcc_deadman.owner_ctx == ctx &&
 	    uwcc_deadman.owner_generation == issued_gen) {
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman_schedule_restore_locked(false, 0);
@@ -1120,7 +1113,6 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 		} else if (uwcc_deadman.armed && !uwcc_deadman.tripped) {
 			if (!ktime_before(now, uwcc_deadman.deadline)) {
 				uwcc_deadman.owner_ctx = NULL;
-				uwcc_deadman.owner_tgid = 0;
 				uwcc_deadman.armed = false;
 				uwcc_deadman.tripped = true;
 				uwcc_deadman_schedule_restore_locked(false, 0);
@@ -1135,7 +1127,6 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 		} else {
 			uwcc_deadman.owner_generation += 1ULL;
 			uwcc_deadman.owner_ctx = ctx;
-			uwcc_deadman.owner_tgid = task_tgid_nr(current);
 			uwcc_deadman.last_seq = hb->seq;
 			uwcc_deadman.timeout_ms = eff_timeout_ms;
 			uwcc_deadman.deadline = new_deadline;
@@ -1158,7 +1149,6 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 			ret = -ESTALE;
 		} else if (!ktime_before(now, uwcc_deadman.deadline)) {
 			uwcc_deadman.owner_ctx = NULL;
-			uwcc_deadman.owner_tgid = 0;
 			uwcc_deadman.armed = false;
 			uwcc_deadman.tripped = true;
 			uwcc_deadman_schedule_restore_locked(false, 0);
@@ -1675,7 +1665,6 @@ static int uwcc_dev_release(struct inode *inode, struct file *filp)
 		spin_lock(&uwcc_deadman_lock);
 		if (uwcc_deadman.owner_ctx == ctx) {
 			uwcc_deadman.owner_ctx = NULL;
-			uwcc_deadman.owner_tgid = 0;
 			uwcc_deadman.armed = false;
 			uwcc_deadman.tripped = true;
 			uwcc_deadman.restore_pending = true;
@@ -2326,7 +2315,6 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 		spin_lock(&uwcc_deadman_lock);
 		uwcc_deadman.suspending = true;
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		if (!uwcc_deadman.restore_pending || uwcc_deadman.restore_only_if_idle) {
@@ -2382,7 +2370,6 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 		spin_lock(&uwcc_deadman_lock);
 		uwcc_deadman.suspending = true;
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		if (!uwcc_deadman.restore_pending || uwcc_deadman.restore_only_if_idle) {
@@ -2684,7 +2671,6 @@ void uwcc_acpi_exit(void)
 		spin_lock(&uwcc_deadman_lock);
 		uwcc_deadman.shutting_down = true;
 		uwcc_deadman.owner_ctx = NULL;
-		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman.restore_pending = false;

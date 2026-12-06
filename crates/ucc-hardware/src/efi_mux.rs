@@ -109,7 +109,7 @@ mod immutable_guard {
     use super::open_read_nofollow;
     use std::io;
     use std::os::fd::AsRawFd;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     const FS_IMMUTABLE_FL: libc::c_long = 0x0000_0010;
 
@@ -129,7 +129,7 @@ mod immutable_guard {
     }
 
     pub(super) struct ImmutableFlagGuard {
-        path: PathBuf,
+        file: Option<std::fs::File>,
         original_flags: libc::c_long,
         need_restore: bool,
     }
@@ -150,7 +150,7 @@ mod immutable_guard {
                 }
                 if is_unsupported_flag_ioctl(&err) {
                     return Ok(Self {
-                        path: path.to_path_buf(),
+                        file: None,
                         original_flags: 0,
                         need_restore: false,
                     });
@@ -160,7 +160,7 @@ mod immutable_guard {
 
             if (flags & FS_IMMUTABLE_FL) == 0 {
                 return Ok(Self {
-                    path: path.to_path_buf(),
+                    file: None,
                     original_flags: flags,
                     need_restore: false,
                 });
@@ -181,7 +181,7 @@ mod immutable_guard {
             }
 
             Ok(Self {
-                path: path.to_path_buf(),
+                file: Some(file),
                 original_flags: flags,
                 need_restore: true,
             })
@@ -191,7 +191,10 @@ mod immutable_guard {
             if !self.need_restore {
                 return Ok(());
             }
-            let file = open_read_nofollow(&self.path)?;
+            let Some(file) = self.file.as_ref() else {
+                self.need_restore = false;
+                return Ok(());
+            };
             loop {
                 // SAFETY: `FS_IOC_SETFLAGS` takes `*const c_long` to restore prior inode flags.
                 let rc = unsafe {
@@ -207,6 +210,7 @@ mod immutable_guard {
                 return Err(err);
             }
             self.need_restore = false;
+            self.file = None;
             Ok(())
         }
     }

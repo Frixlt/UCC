@@ -472,6 +472,159 @@ impl ConfigManager {
                 )));
             }
         }
+        if let Some(custom_fans) = &settings.custom_fan_profiles {
+            for (fan_id, fan_profile) in custom_fans {
+                Self::validate_custom_fan_profile_value(fan_id, &fan_profile.json)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_custom_fan_profile_value(
+        fan_id: &str,
+        raw: &serde_json::Value,
+    ) -> Result<(), ConfigError> {
+        let owned_parsed;
+        let obj = match raw {
+            serde_json::Value::Object(map) => map,
+            serde_json::Value::String(s) => {
+                owned_parsed = serde_json::from_str::<serde_json::Value>(s).map_err(|e| {
+                    ConfigError::Validation(format!(
+                        "Invalid customFanProfiles.{fan_id}.json string: {e}"
+                    ))
+                })?;
+                owned_parsed.as_object().ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "Invalid customFanProfiles.{fan_id}.json: expected JSON object"
+                    ))
+                })?
+            }
+            _ => {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.json: expected JSON object"
+                )));
+            }
+        };
+        if let Some(v) = obj.get("manualPumpVoltage").filter(|v| !v.is_null()) {
+            let code = v.as_i64().ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.manualPumpVoltage"
+                ))
+            })?;
+            if !matches!(code, -1 | 0 | 2 | 3 | 4) {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid or forbidden customFanProfiles.{fan_id}.manualPumpVoltage={code} (V12=1 is forbidden)"
+                )));
+            }
+        }
+        for pump_key in ["tablePump", "pump"] {
+            if let Some(v) = obj.get(pump_key).filter(|v| !v.is_null()) {
+                let arr = v.as_array().ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "Invalid customFanProfiles.{fan_id}.{pump_key}: expected array"
+                    ))
+                })?;
+                let mut prev_temp: Option<i64> = None;
+                let mut prev_speed: Option<i64> = None;
+                for point in arr {
+                    let pt = point.as_object().ok_or_else(|| {
+                        ConfigError::Validation(format!(
+                            "Invalid customFanProfiles.{fan_id}.{pump_key} point"
+                        ))
+                    })?;
+                    let temp = pt.get("temp").and_then(|t| t.as_i64()).ok_or_else(|| {
+                        ConfigError::Validation(format!(
+                            "Invalid customFanProfiles.{fan_id}.{pump_key} temp"
+                        ))
+                    })?;
+                    if !(0..=120).contains(&temp) {
+                        return Err(ConfigError::Validation(format!(
+                            "customFanProfiles.{fan_id}.{pump_key} temp {temp} out of range 0..=120"
+                        )));
+                    }
+                    if let Some(ptemp) = prev_temp {
+                        if temp <= ptemp {
+                            return Err(ConfigError::Validation(format!(
+                                "customFanProfiles.{fan_id}.{pump_key} temps must be strictly increasing"
+                            )));
+                        }
+                    }
+                    prev_temp = Some(temp);
+                    let speed = pt.get("speed").and_then(|s| s.as_i64()).ok_or_else(|| {
+                        ConfigError::Validation(format!(
+                            "Invalid customFanProfiles.{fan_id}.{pump_key} speed"
+                        ))
+                    })?;
+                    if !(0..=3).contains(&speed) {
+                        return Err(ConfigError::Validation(format!(
+                            "Invalid or forbidden customFanProfiles.{fan_id}.{pump_key} speed={speed} (expected 0..=3; V12 is forbidden)"
+                        )));
+                    }
+                    if let Some(pspd) = prev_speed {
+                        if speed < pspd {
+                            return Err(ConfigError::Validation(format!(
+                                "customFanProfiles.{fan_id}.{pump_key} speeds must be non-decreasing"
+                            )));
+                        }
+                    }
+                    prev_speed = Some(speed);
+                }
+            }
+        }
+        for fan_key in ["tableCPU", "tableGPU", "tableWaterCoolerFan"] {
+            if let Some(v) = obj.get(fan_key).filter(|v| !v.is_null()) {
+                let arr = v.as_array().ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "Invalid customFanProfiles.{fan_id}.{fan_key}: expected array"
+                    ))
+                })?;
+                let mut prev_temp: Option<i64> = None;
+                let mut prev_speed: Option<i64> = None;
+                for point in arr {
+                    let pt = point.as_object().ok_or_else(|| {
+                        ConfigError::Validation(format!(
+                            "Invalid customFanProfiles.{fan_id}.{fan_key} point"
+                        ))
+                    })?;
+                    let temp = pt.get("temp").and_then(|t| t.as_i64()).ok_or_else(|| {
+                        ConfigError::Validation(format!(
+                            "Invalid customFanProfiles.{fan_id}.{fan_key} temp"
+                        ))
+                    })?;
+                    if !(0..=120).contains(&temp) {
+                        return Err(ConfigError::Validation(format!(
+                            "customFanProfiles.{fan_id}.{fan_key} temp {temp} out of range 0..=120"
+                        )));
+                    }
+                    if let Some(ptemp) = prev_temp {
+                        if temp <= ptemp {
+                            return Err(ConfigError::Validation(format!(
+                                "customFanProfiles.{fan_id}.{fan_key} temps must be strictly increasing"
+                            )));
+                        }
+                    }
+                    prev_temp = Some(temp);
+                    let speed = pt.get("speed").and_then(|s| s.as_i64()).ok_or_else(|| {
+                        ConfigError::Validation(format!(
+                            "Invalid customFanProfiles.{fan_id}.{fan_key} speed"
+                        ))
+                    })?;
+                    if !(0..=100).contains(&speed) {
+                        return Err(ConfigError::Validation(format!(
+                            "customFanProfiles.{fan_id}.{fan_key} speed {speed} out of range 0..=100"
+                        )));
+                    }
+                    if let Some(pspd) = prev_speed {
+                        if speed < pspd {
+                            return Err(ConfigError::Validation(format!(
+                                "customFanProfiles.{fan_id}.{fan_key} speeds must be non-decreasing"
+                            )));
+                        }
+                    }
+                    prev_speed = Some(speed);
+                }
+            }
+        }
         Ok(())
     }
 

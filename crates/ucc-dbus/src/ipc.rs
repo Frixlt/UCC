@@ -434,8 +434,6 @@ fn fan_profile_value_requires_manage_hardware_at(val: &Value, depth: usize) -> b
     }
 }
 
-/// Classifies whether a fan profile JSON payload (for `ApplyFanProfiles`, `SetFanProfile`,
-/// or `SaveCustomFanProfile`) requires `ManageHardware` privilege. Fail-closed on invalid JSON.
 fn pump_table_value_is_valid(val: &Value) -> Result<(), String> {
     match val {
         Value::Null => Ok(()),
@@ -444,20 +442,35 @@ fn pump_table_value_is_valid(val: &Value) -> Result<(), String> {
                 let Some(obj) = point.as_object() else {
                     return Err("invalid pump curve point".to_string());
                 };
-                if let Some(speed_val) = obj.get("speed") {
-                    if let Some(u) = speed_val.as_u64() {
-                        if u > 3 {
-                            return Err("PumpVoltage::V12 (pump speed > 3) is strictly forbidden"
-                                .to_string());
-                        }
-                    } else if let Some(f) = speed_val.as_f64() {
-                        if !f.is_finite() || !(0.0..=3.0).contains(&f) {
-                            return Err("PumpVoltage::V12 (pump speed > 3) is strictly forbidden"
-                                .to_string());
-                        }
-                    } else {
+                let Some(speed_val) = obj.get("speed") else {
+                    return Err("missing pump speed value".to_string());
+                };
+                if let Some(u) = speed_val.as_u64() {
+                    if u > 3 {
+                        return Err(
+                            "PumpVoltage::V12 (pump speed > 3) is strictly forbidden".to_string()
+                        );
+                    }
+                } else if let Some(i) = speed_val.as_i64() {
+                    if i < 0 {
                         return Err("invalid pump speed value".to_string());
                     }
+                    if i > 3 {
+                        return Err(
+                            "PumpVoltage::V12 (pump speed > 3) is strictly forbidden".to_string()
+                        );
+                    }
+                } else if let Some(f) = speed_val.as_f64() {
+                    if !f.is_finite() || f < 0.0 {
+                        return Err("invalid pump speed value".to_string());
+                    }
+                    if f > 3.0 {
+                        return Err(
+                            "PumpVoltage::V12 (pump speed > 3) is strictly forbidden".to_string()
+                        );
+                    }
+                } else {
+                    return Err("invalid pump speed value".to_string());
                 }
             }
             Ok(())
@@ -504,6 +517,8 @@ pub fn validate_fan_profile_pump_table(fan_json: &str) -> Result<(), String> {
     validate_fan_profile_pump_value(&val)
 }
 
+/// Classifies whether a fan profile JSON payload (for `ApplyFanProfiles`, `SetFanProfile`,
+/// or `SaveCustomFanProfile`) requires `ManageHardware` privilege. Fail-closed on invalid JSON.
 pub fn fan_profile_requires_manage_hardware(fan_json: &str) -> bool {
     if fan_json.len() > MAX_IPC_FRAME_BYTES {
         return true;
@@ -694,9 +709,6 @@ fn validate_raw_profile_pump_voltage(val: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates a profile JSON payload at the IPC/D-Bus boundary by enforcing size limits,
-/// pump voltage invariants, deserialization into [`ucc_core::UccProfile`], and
-/// [`ucc_core::UccProfile::validate`].
 /// Validates a profile JSON payload and classifies whether it requires `ManageHardware`
 /// privilege in a single JSON parse pass.
 pub fn validate_and_classify_profile_json(
@@ -734,6 +746,9 @@ pub fn validate_and_classify_profile_json(
     Ok((profile, requires_manage_hw))
 }
 
+/// Validates a profile JSON payload at the IPC/D-Bus boundary by enforcing size limits,
+/// pump voltage invariants, deserialization into [`ucc_core::UccProfile`], and
+/// [`ucc_core::UccProfile::validate`].
 pub fn validate_profile_json(profile_json: &str) -> Result<ucc_core::UccProfile, String> {
     validate_and_classify_profile_json(profile_json).map(|(p, _)| p)
 }

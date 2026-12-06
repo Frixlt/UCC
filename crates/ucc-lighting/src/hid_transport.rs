@@ -87,11 +87,11 @@ pub enum IteKeyboardKind {
 /// Addressable LED zones on ITE `048D:7000` (`HIDLightbar4`), discovered via `0xA2` probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ite7000Zone {
-    /// Hinge lightbar (`0x14` byte 2 = `1`, `0x08` ctrl = `0x21`).
+    /// Hinge lightbar (`0x14` payload byte 1 = `1`, `0x08` ctrl = `0x21`).
     Hinge,
-    /// Front/base lightbar (`0x14` byte 2 = `2`, `0x08` ctrl = `0x22`).
+    /// Front/base lightbar (`0x14` payload byte 1 = `2`, `0x08` ctrl = `0x22`).
     Base,
-    /// Lid logo (`0x14` byte 2 = `3`, `0x08` ctrl = `0x23`).
+    /// Lid logo (`0x14` payload byte 1 = `3`, `0x08` ctrl = `0x23`).
     Logo,
 }
 
@@ -1203,6 +1203,8 @@ impl UniwillHidTransport {
             if any_non_black {
                 self.ensure_lightbar_ec_power_on(state)?;
             }
+            let mut non_logo_active = false;
+            let mut logo_written: Option<bool> = None;
             for (zone, rgb) in topology[..max_zones].iter().zip(zone_colors.iter()) {
                 let packet = [
                     0x14,
@@ -1225,8 +1227,22 @@ impl UniwillHidTransport {
                     }
                     return Err(err);
                 }
+                if *zone == Ite7000Zone::Logo {
+                    logo_written = Some(*rgb != RgbColor::BLACK);
+                } else if *rgb != RgbColor::BLACK {
+                    non_logo_active = true;
+                }
             }
-            state.lightbar_7000_active = any_non_black;
+            if let Some(logo_active) = logo_written {
+                state.lid_logo_active = logo_active;
+            }
+            state.lightbar_7000_active = non_logo_active;
+            if !state.lid_logo_active
+                && !state.lightbar_7000_active
+                && state.cached_brightness.unwrap_or(0) == 0
+            {
+                let _ = self.set_lightbar_ec_power_locked(state, false);
+            }
             Ok(())
         })
     }

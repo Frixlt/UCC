@@ -94,6 +94,12 @@ jobs:
             run-preview.sh
           shellcheck -s bash -S warning ucc.install
           shellcheck -s bash -S warning PKGBUILD
+          for sh_script in debian/ucc.postinst debian/ucc.postrm; do
+            if [ -f "$sh_script" ]; then
+              sh -n "$sh_script"
+              shellcheck -s sh -S warning "$sh_script"
+            fi
+          done
           shellcheck -s bash -S warning -e SC2034,SC2154 kernel/uwcc-rs/packaging/arch/PKGBUILD
       - name: Check SPDX-License-Identifier headers
         run: |

@@ -1329,8 +1329,8 @@ void MainWindow::setupProfilesPage()
   for (auto &section : sections) FluentTheme::collapseWhenEmpty(section.card);
   m_profileCombo->setAccessibleName("Profile name");
   m_profileCombo->setObjectName("profileName");m_profileCombo->setMinimumHeight(36);
-  // Follow the reference's emphasis: activation/name, power, charging, cooling/lighting.
-  for(const auto &name:QStringList{"Profile","System performance","GPU Power","Charging","Fan control","Display and Keyboard"})
+  // Follow the reference's emphasis: activation/name, power, cooling, display/lighting.
+  for(const auto &name:QStringList{"Profile","System performance","GPU Power","Fan control","Display and Keyboard"})
     for(auto &section:sections) if(section.name==name) scrollLayout->addWidget(section.card);
   scrollLayout->addStretch();
 
@@ -3231,7 +3231,7 @@ void MainWindow::updateProfileEditingWidgets( bool isCustom )
   if ( m_autoWaterControlCheckBox ) m_autoWaterControlCheckBox->setEnabled( editable );
 
   // CPU controls
-  if ( m_cpuCoresSlider ) m_cpuCoresSlider->setEnabled( editable && !m_cpuCoreSelection->individual() );
+  if ( m_cpuCoresSlider ) m_cpuCoresSlider->setEnabled( editable && ( !m_cpuCoreSelection || !m_cpuCoreSelection->individual() ) );
   if ( m_cpuCoreSelection ) m_cpuCoreSelection->setEditable( editable );
   if ( m_governorCombo ) m_governorCombo->setEnabled( editable );
   if ( m_eppCombo ) m_eppCombo->setEnabled( editable );
@@ -3257,7 +3257,6 @@ void MainWindow::updateProfileEditingWidgets( bool isCustom )
   int ctgpDefault = 0;
   int ctgpMax = 0;
   if ( m_ctgpSlider ) m_ctgpSlider->setEnabled( editable && hasValidCtgpRange( ctgpDefault, ctgpMax ) );
-  // Charging profile
 }
 
 void MainWindow::applyWaterCoolerSupported( bool supported )

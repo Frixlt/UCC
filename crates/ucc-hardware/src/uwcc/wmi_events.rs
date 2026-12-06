@@ -254,17 +254,15 @@ mod linux_uinput_abi {
 
     #[repr(C)]
     pub struct InputEvent {
-        pub tv_sec: libc::time_t,
-        pub tv_usec: libc::suseconds_t,
+        pub tv_sec: libc::c_ulong,
+        pub tv_usec: libc::c_ulong,
         pub type_: u16,
         pub code: u16,
         pub value: i32,
     }
 
-    const _: () = assert!(
-        std::mem::size_of::<InputEvent>()
-            == std::mem::size_of::<libc::time_t>() + std::mem::size_of::<libc::suseconds_t>() + 8
-    );
+    const _: () =
+        assert!(std::mem::size_of::<InputEvent>() == std::mem::size_of::<libc::c_ulong>() * 2 + 8);
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(std::mem::size_of::<InputEvent>() == 24);
 

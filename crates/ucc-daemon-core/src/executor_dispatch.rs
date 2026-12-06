@@ -277,38 +277,42 @@ impl ActionExecutor {
                 let profile_changed = effective_id != cur_active_profile;
 
                 if profile_changed {
-                    if let Some(port) = self.hardware_port.as_ref() {
-                        let io_res =
-                            if let Some(temp_id) = lease_temp_profile_id(effective.as_ref()) {
-                                port.apply_temp_profile(temp_id)
-                            } else {
-                                port.clear_temp_profile()
-                            };
-                        if let Err(err) = io_res {
-                            if became_unknown() {
-                                let _ = self.state_store.commit_transition(|st| {
-                                    if let Some(base) = base_to_preserve {
-                                        if st.desired.base_profile_id.is_empty() {
-                                            st.desired.base_profile_id = base;
-                                        }
-                                    }
-                                    st.mark_unknown_outcome();
-                                });
-                                return ActionOutcome::OutcomeUnknown {
-                                    correlation_id: env.correlation_id,
-                                };
-                            }
-                            if let Some(prev) = prev_snapshot {
-                                self.lease_manager.restore_snapshot_at(prev, now_ns);
-                            } else {
-                                let _ = self.lease_manager.release_authorized(
-                                    handle.lease_id,
-                                    &env.auth,
-                                    now_ns,
-                                );
-                            }
-                            return ActionOutcome::Rejected(err);
+                    let io_res = if let Some(port) = self.hardware_port.as_ref() {
+                        if let Some(temp_id) = lease_temp_profile_id(effective.as_ref()) {
+                            port.apply_temp_profile(temp_id)
+                        } else {
+                            port.clear_temp_profile()
                         }
+                    } else {
+                        Err(ActionError::non_retryable(
+                            ActionErrorCode::CapabilityUnavailable,
+                            "ActionHardwarePort is not bound on ActionExecutor",
+                        ))
+                    };
+                    if let Err(err) = io_res {
+                        if became_unknown() {
+                            let _ = self.state_store.commit_transition(|st| {
+                                if let Some(base) = base_to_preserve {
+                                    if st.desired.base_profile_id.is_empty() {
+                                        st.desired.base_profile_id = base;
+                                    }
+                                }
+                                st.mark_unknown_outcome();
+                            });
+                            return ActionOutcome::OutcomeUnknown {
+                                correlation_id: env.correlation_id,
+                            };
+                        }
+                        if let Some(prev) = prev_snapshot {
+                            self.lease_manager.restore_snapshot_at(prev, now_ns);
+                        } else {
+                            let _ = self.lease_manager.release_authorized(
+                                handle.lease_id,
+                                &env.auth,
+                                now_ns,
+                            );
+                        }
+                        return ActionOutcome::Rejected(err);
                     }
                 }
 
@@ -475,39 +479,43 @@ impl ActionExecutor {
                                 String::new()
                             };
                             if profile_changed {
-                                if let Some(port) = self.hardware_port.as_ref() {
-                                    let io_res = if let Some(temp_id) =
-                                        lease_temp_profile_id(effective.as_ref())
+                                let io_res = if let Some(port) = self.hardware_port.as_ref() {
+                                    if let Some(temp_id) = lease_temp_profile_id(effective.as_ref())
                                     {
                                         port.apply_temp_profile(temp_id)
                                     } else {
                                         port.clear_temp_profile()
-                                    };
-                                    if let Err(err) = io_res {
-                                        if became_unknown() {
-                                            let _ = self.state_store.commit_transition(|st| {
-                                                if let Some(base) = base_to_preserve {
-                                                    if st.desired.base_profile_id.is_empty() {
-                                                        st.desired.base_profile_id = base;
-                                                    }
-                                                }
-                                                st.mark_unknown_outcome();
-                                            });
-                                            return ActionOutcome::OutcomeUnknown {
-                                                correlation_id: env.correlation_id,
-                                            };
-                                        }
-                                        if let Some(prev) = prev_snapshot {
-                                            self.lease_manager.restore_snapshot_at(prev, now_ns);
-                                        } else {
-                                            let _ = self.lease_manager.release_authorized(
-                                                handle.lease_id,
-                                                &env.auth,
-                                                now_ns,
-                                            );
-                                        }
-                                        return ActionOutcome::Rejected(err);
                                     }
+                                } else {
+                                    Err(ActionError::non_retryable(
+                                        ActionErrorCode::CapabilityUnavailable,
+                                        "ActionHardwarePort is not bound on ActionExecutor",
+                                    ))
+                                };
+                                if let Err(err) = io_res {
+                                    if became_unknown() {
+                                        let _ = self.state_store.commit_transition(|st| {
+                                            if let Some(base) = base_to_preserve {
+                                                if st.desired.base_profile_id.is_empty() {
+                                                    st.desired.base_profile_id = base;
+                                                }
+                                            }
+                                            st.mark_unknown_outcome();
+                                        });
+                                        return ActionOutcome::OutcomeUnknown {
+                                            correlation_id: env.correlation_id,
+                                        };
+                                    }
+                                    if let Some(prev) = prev_snapshot {
+                                        self.lease_manager.restore_snapshot_at(prev, now_ns);
+                                    } else {
+                                        let _ = self.lease_manager.release_authorized(
+                                            handle.lease_id,
+                                            &env.auth,
+                                            now_ns,
+                                        );
+                                    }
+                                    return ActionOutcome::Rejected(err);
                                 }
                             }
                             let (rev, _) = self.state_store.commit_transition(|st| {

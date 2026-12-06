@@ -1,5 +1,5 @@
-#![cfg(unix)]
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader},

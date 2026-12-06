@@ -141,10 +141,10 @@ impl TelemetryStore {
             sample.sampled_committed_gen,
             sample.cancelled,
             move |obs| {
-                if sample.cpu_temp_c.is_some() {
+                if sample.cpu_temp_c.is_some_and(is_valid_temperature_c) {
                     cpu_seen_ref.store(true, Ordering::Release);
                 }
-                if sample.gpu_temp_c.is_some() {
+                if sample.gpu_temp_c.is_some_and(is_valid_temperature_c) {
                     gpu_seen_ref.store(true, Ordering::Release);
                 }
                 let cpu_seen = cpu_seen_ref.load(Ordering::Acquire);

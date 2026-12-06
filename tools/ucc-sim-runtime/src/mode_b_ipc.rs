@@ -732,17 +732,24 @@ pub fn run_mode_b_multiprocess_ipc(
         + usize::from(config.inject_abrupt_disconnect)
         + usize::from(config.inject_sigkill);
 
-    let seq = NEXT_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
-    let socket_dir =
-        std::env::temp_dir().join(format!("ucc-mode-b-ipc-{}-{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&socket_dir);
-    {
+    let socket_dir = {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&socket_dir)
-            .map_err(|e| format!("create socket dir({}): {e}", socket_dir.display()))?;
-    }
+        let mut created = None;
+        for _ in 0..32 {
+            let seq = NEXT_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                std::env::temp_dir().join(format!("ucc-mode-b-ipc-{}-{seq}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create socket dir({}): {e}", candidate.display())),
+            }
+        }
+        created.ok_or_else(|| "exhausted socket dir creation attempts".to_owned())?
+    };
     let _socket_guard = SocketDirGuard(socket_dir.clone());
     let socket_path = socket_dir.join("mode_b.sock");
 

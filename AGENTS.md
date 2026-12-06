@@ -30,7 +30,7 @@ Hybrid Linux laptop control center (`v1.1.3` / `phase3/v1.2.0`): 12 Rust crates 
 ## 3. Hard Invariants (non-negotiable)
 
 1. **Zero raw host hardware I/O in tests:** never touch host `/sys`, `/proc`, `/dev`; use `SysfsRoot` + mock `PlatformBackend`/`LightingTransport`/`Authorizer`.
-2. **D-Bus wire parity:** all methods and 7 signals on both `com.uniwill.uccd` and `de.uniwill.uccd` (`define_uccd_interface!`); enforce `MAX_DBUS_JSON_PAYLOAD_BYTES` (256 KiB).
+2. **D-Bus wire parity:** all methods and 7 signals on both `com.uniwill.uccd` and `de.uniwill.uccd` (`impl_uccd_methods!`); enforce `MAX_DBUS_JSON_PAYLOAD_BYTES` (256 KiB).
 3. **Polkit boundaries:** identify callers via `system-bus-name` only (never `unix-process` PID). `ManageHardware` is required for TDP, `fan.useControl == false`, charge thresholds/type, cTGP, and manual pump voltage.
 4. **Pump code `1` (`V12`) is forbidden:** valid manual codes are `0` (`11V`), `2` (`7V`), `3` (`8V`), `4` (`Off`). Reject `1` everywhere.
 5. **Zero D3cold GPU wakeups (`ADR-04`):** load `libnvidia-ml.so.1` via `libloading` only when PCI `power/runtime_status == "active"`.

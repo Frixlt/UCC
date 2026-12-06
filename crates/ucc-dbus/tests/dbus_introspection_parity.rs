@@ -1,5 +1,5 @@
-#![cfg(unix)]
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 use std::sync::Arc;
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, DefaultUccdBackend};
 use zbus::{connection::Builder, fdo::IntrospectableProxy};

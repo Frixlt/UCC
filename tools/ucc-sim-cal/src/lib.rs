@@ -253,6 +253,8 @@ pub enum CalibrationError {
     NonFiniteObservation { split: &'static str, index: usize },
     #[error("invalid fan/pump duty (> 100%) in `{split}` at index {index}")]
     InvalidDutyPct { split: &'static str, index: usize },
+    #[error("negative power reading in `{split}` at index {index}")]
+    InvalidPower { split: &'static str, index: usize },
     #[error("solver failure during trajectory evaluation: {0}")]
     SolverFailure(String),
     #[error("invalid parameter bounds: {0}")]
@@ -318,6 +320,9 @@ fn validate_split(
             && obs.observed_gpu_temp_c.is_finite())
         {
             return Err(CalibrationError::NonFiniteObservation { split, index: idx });
+        }
+        if obs.cpu_power_w < 0.0 || obs.gpu_power_w < 0.0 {
+            return Err(CalibrationError::InvalidPower { split, index: idx });
         }
         if obs.fan_duty_pct > 100 || obs.pump_duty_pct > 100 {
             return Err(CalibrationError::InvalidDutyPct { split, index: idx });

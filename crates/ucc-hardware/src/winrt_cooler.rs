@@ -803,12 +803,14 @@ mod winrt_ffi {
     }
 
     impl LiveWinRtGattBridge {
-        /// Verifies WinRT `BluetoothLEDevice` activation factory availability and creates the bridge.
+        /// Verifies WinRT `BluetoothLEDevice` activation factory availability and fails closed
+        /// with `E_NOTIMPL` until live WinRT BLE GATT operations are implemented.
         pub fn new() -> Result<Self, WinRtBleError> {
             let _com = ComApartmentGuard::acquire()?;
             let _factory = Self::activate_ble_statics()?;
-            Ok(Self {
-                sessions: Mutex::new(BTreeMap::new()),
+            Err(WinRtBleError::WinRtFailure {
+                hresult: E_NOTIMPL,
+                message: "Live WinRT BLE GATT bridge is not implemented yet".to_string(),
             })
         }
 

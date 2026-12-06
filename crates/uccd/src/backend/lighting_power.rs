@@ -1403,6 +1403,9 @@ impl LiveUccdBackend {
         {
             return false;
         }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
         let trimmed_id = id.trim();
         if trimmed_id.is_empty() {
             return false;

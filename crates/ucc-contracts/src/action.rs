@@ -697,7 +697,7 @@ fn validate_identifier_with_max_len(
     field_name: &str,
     max_len: usize,
 ) -> Result<(), ActionError> {
-    if s.is_empty() || s.len() > max_len {
+    if s.trim().is_empty() || s.len() > max_len {
         return Err(ActionError::non_retryable(
             ActionErrorCode::ValidationError,
             format!("{field_name} must be 1..={max_len} bytes"),

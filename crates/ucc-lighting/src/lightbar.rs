@@ -1791,6 +1791,7 @@ mod tests {
         lid_logo_writes: Mutex<Vec<(bool, RgbColor, u8)>>,
         color_writes: Mutex<Vec<RgbColor>>,
         fail_lid_logo: std::sync::atomic::AtomicBool,
+        shared_zone_logo: bool,
     }
 
     impl LidLogoRecordingTransport {
@@ -1835,6 +1836,9 @@ mod tests {
         }
         fn has_lid_logo(&self) -> Result<bool, LightingError> {
             Ok(true)
+        }
+        fn lid_logo_off_extinguishes_front(&self) -> bool {
+            !self.shared_zone_logo
         }
         fn write_lid_logo(
             &self,
@@ -2320,7 +2324,10 @@ mod tests {
 
     #[test]
     fn round4_shared_zone_front_off_with_lid_logo_off_stays_off() {
-        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let transport = Arc::new(LidLogoRecordingTransport {
+            shared_zone_logo: true,
+            ..Default::default()
+        });
         let clock = Arc::new(ucc_hardware::MockClock::new());
         let mut ctrl = LightbarController::new_with_clock(Arc::clone(&transport) as _, clock);
         ctrl.set_power_mode(LightbarPowerMode::Bat);

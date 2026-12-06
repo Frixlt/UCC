@@ -245,7 +245,7 @@ impl LiveUccdBackend {
             if aborted() {
                 break;
             }
-            if actual < 0 && !dev.exists() {
+            if actual < 0 && !self.sysfs.exists(&dev) {
                 break;
             }
             if actual >= 0 && (actual - brightness).abs() <= tol {

@@ -669,6 +669,44 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             ctx_mgr.cleanup()
 
 
+def _write_report_atomic(out_path: pathlib.Path, text: str) -> None:
+    cur = pathlib.Path()
+    for part in out_path.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise RuntimeError(f"refusing to write report through symlink path component: {cur}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.is_symlink():
+        raise RuntimeError(f"refusing to overwrite symlink report path: {out_path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    tmp_path = None
+    fd = -1
+    for seq in range(32):
+        candidate = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}.{seq}"
+        try:
+            fd = os.open(candidate, flags, 0o600)
+            tmp_path = candidate
+            break
+        except FileExistsError:
+            continue
+    if tmp_path is None or fd < 0:
+        raise RuntimeError("exhausted temporary report filename attempts")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kver", default=os.uname().release, help="Guest kernel release matching /usr/lib/modules/<kver>")
@@ -688,8 +726,7 @@ def main() -> int:
 
     text = json.dumps(summary, indent=2) + "\n"
     if args.report_out is not None:
-        args.report_out.parent.mkdir(parents=True, exist_ok=True)
-        args.report_out.write_text(text, encoding="utf-8")
+        _write_report_atomic(args.report_out, text)
     print(
         f"PASS STAND.DRIVER: {len(summary['guest_report']['tests'])} guest suites, "
         f"{summary['independent_host_observer']['auto_fan_restore_pairs']} independent EC auto-restore pairs, "

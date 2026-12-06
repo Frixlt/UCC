@@ -506,9 +506,10 @@ impl SysfsRoot {
                     }
                     // SAFETY: `ent` is non-null and `d_name` is NUL-terminated.
                     let name_c = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
-                    let name = name_c.to_string_lossy();
-                    if name != "." && name != ".." {
-                        entries.push(full_path.join(name.as_ref()));
+                    let name_bytes = name_c.to_bytes();
+                    if name_bytes != b"." && name_bytes != b".." {
+                        use std::os::unix::ffi::OsStrExt;
+                        entries.push(full_path.join(std::ffi::OsStr::from_bytes(name_bytes)));
                     }
                 }
                 drop(dir_guard);

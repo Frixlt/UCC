@@ -815,38 +815,7 @@ pub fn merge_tcc(
         );
 
         if let Some(Value::Object(display)) = profile.get_mut("display") {
-            match display.get("refreshRate") {
-                None | Some(Value::Null) => {
-                    display.insert("refreshRate".to_string(), json!(-1));
-                }
-                Some(Value::Number(num)) => {
-                    if let Some(i) = num.as_i64() {
-                        if i != -1 && !(1..=1000).contains(&i) {
-                            return Err(ConfigError::Validation(
-                                "Invalid display refreshRate".to_string(),
-                            ));
-                        }
-                    } else {
-                        let rate = num
-                            .as_f64()
-                            .filter(|r| r.is_finite() && (*r == -1.0 || (1.0..=1000.0).contains(r)))
-                            .ok_or_else(|| {
-                                ConfigError::Validation("Invalid display refreshRate".to_string())
-                            })?;
-                        let rounded = if rate == -1.0 {
-                            -1_i64
-                        } else {
-                            (rate + 0.5).floor() as i64
-                        };
-                        display.insert("refreshRate".to_string(), json!(rounded));
-                    }
-                }
-                _ => {
-                    return Err(ConfigError::Validation(
-                        "Invalid display refreshRate".to_string(),
-                    ));
-                }
-            }
+            validate_and_normalize_display_refresh_rate(display)?;
         }
 
         if let Some(Value::Object(nvidia_obj)) = profile.remove("nvidiaPowerCTRLProfile") {
@@ -885,7 +854,9 @@ pub fn merge_tcc(
     // Explicit exported UCC profiles and their cooler settings take precedence.
     if let Some(Value::Object(explicit_profiles)) = settings_obj.get("profiles") {
         for (k, v) in explicit_profiles {
-            if let Some(fan_obj) = v.get("fan").and_then(Value::as_object) {
+            let prof_obj = require_object(v, "Invalid explicit profile")?;
+            if let Some(fan_val) = prof_obj.get("fan").filter(|fv| !fv.is_null()) {
+                let fan_obj = require_object(fan_val, "Invalid explicit profile fan settings")?;
                 validate_merge_tcc_pump_safety(fan_obj)?;
             }
             merged_profiles.insert(k.clone(), v.clone());
@@ -893,6 +864,7 @@ pub fn merge_tcc(
     }
     if let Some(Value::Object(explicit_fans)) = settings_obj.get("customFanProfiles") {
         for (k, v) in explicit_fans {
+            validate_merge_tcc_custom_fan_entry(v)?;
             custom_fans.insert(k.clone(), v.clone());
         }
     }
@@ -908,6 +880,65 @@ pub fn merge_tcc(
     Ok((Value::Object(result_map), report))
 }
 
+fn validate_and_normalize_display_refresh_rate(
+    display: &mut Map<String, Value>,
+) -> Result<(), ConfigError> {
+    match display.get("refreshRate") {
+        None | Some(Value::Null) => {
+            display.insert("refreshRate".to_string(), json!(-1));
+        }
+        Some(Value::Number(num)) => {
+            if let Some(i) = num.as_i64() {
+                if i != -1 && !(1..=1000).contains(&i) {
+                    return Err(ConfigError::Validation(
+                        "Invalid display refreshRate".to_string(),
+                    ));
+                }
+            } else {
+                let rate = num
+                    .as_f64()
+                    .filter(|r| r.is_finite() && (*r == -1.0 || (1.0..=1000.0).contains(r)))
+                    .ok_or_else(|| {
+                        ConfigError::Validation("Invalid display refreshRate".to_string())
+                    })?;
+                let rounded = if rate == -1.0 {
+                    -1_i64
+                } else {
+                    (rate + 0.5).floor() as i64
+                };
+                display.insert("refreshRate".to_string(), json!(rounded));
+            }
+        }
+        _ => {
+            return Err(ConfigError::Validation(
+                "Invalid display refreshRate".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_merge_tcc_custom_fan_entry(entry: &Value) -> Result<(), ConfigError> {
+    let entry_obj = require_object(entry, "Invalid customFanProfiles entry")?;
+    let raw = entry_obj.get("json").unwrap_or(entry);
+    let owned_parsed;
+    let fan_obj = match raw {
+        Value::Object(map) => map,
+        Value::String(s) => {
+            owned_parsed = serde_json::from_str::<Value>(s).map_err(|e| {
+                ConfigError::Validation(format!("Invalid customFanProfiles.json string: {e}"))
+            })?;
+            require_object(&owned_parsed, "Invalid customFanProfiles.json object")?
+        }
+        _ => {
+            return Err(ConfigError::Validation(
+                "Invalid customFanProfiles.json value".to_string(),
+            ));
+        }
+    };
+    validate_merge_tcc_pump_safety(fan_obj)
+}
+
 fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), ConfigError> {
     if let Some(v) = fan.get("manualPumpVoltage").filter(|v| !v.is_null()) {
         let code = require_strict_int(v, "Invalid manualPumpVoltage")?;
@@ -917,22 +948,51 @@ fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), Config
             )));
         }
     }
-    if let Some(v) = fan.get("tablePump").filter(|v| !v.is_null()) {
-        let arr = v
-            .as_array()
-            .ok_or_else(|| ConfigError::Validation("Invalid tablePump".to_string()))?;
-        for point in arr {
-            let obj = require_object(point, "Invalid tablePump point")?;
-            let speed = require_strict_int(
-                obj.get("speed").ok_or_else(|| {
-                    ConfigError::Validation("Missing tablePump speed".to_string())
-                })?,
-                "Invalid tablePump speed",
-            )?;
-            if !(0..=3).contains(&speed) {
-                return Err(ConfigError::Validation(format!(
-                    "Invalid or forbidden tablePump speed={speed} (expected 0..=3; V12 is forbidden)"
-                )));
+    for key in ["tablePump", "pump"] {
+        if let Some(v) = fan.get(key).filter(|v| !v.is_null()) {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| ConfigError::Validation(format!("Invalid {key}")))?;
+            let mut prev_temp: Option<i64> = None;
+            let mut prev_speed: Option<i64> = None;
+            for point in arr {
+                let obj = require_object(point, "Invalid tablePump point")?;
+                let temp = require_strict_int(
+                    obj.get("temp")
+                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} temp")))?,
+                    "Invalid tablePump temp",
+                )?;
+                if !(0..=120).contains(&temp) {
+                    return Err(ConfigError::Validation(format!(
+                        "{key} temp={temp} out of range 0..=120"
+                    )));
+                }
+                if let Some(pt) = prev_temp {
+                    if temp <= pt {
+                        return Err(ConfigError::Validation(format!(
+                            "{key} temperatures must be strictly increasing"
+                        )));
+                    }
+                }
+                prev_temp = Some(temp);
+                let speed = require_strict_int(
+                    obj.get("speed")
+                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} speed")))?,
+                    "Invalid tablePump speed",
+                )?;
+                if !(0..=3).contains(&speed) {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid or forbidden {key} speed={speed} (expected 0..=3; V12 is forbidden)"
+                    )));
+                }
+                if let Some(ps) = prev_speed {
+                    if speed < ps {
+                        return Err(ConfigError::Validation(format!(
+                            "{key} speeds must be non-decreasing"
+                        )));
+                    }
+                }
+                prev_speed = Some(speed);
             }
         }
     }
@@ -1313,7 +1373,11 @@ pub fn convert_offline_import(
         }),
     );
 
-    let mut lightbar_obj = data.lightbar.as_object().cloned().unwrap_or_default();
+    let mut lightbar_obj = if data.lightbar.is_null() {
+        Map::new()
+    } else {
+        require_object(&data.lightbar, "Invalid lightbar settings")?.clone()
+    };
     lightbar_obj.insert("managed".to_string(), Value::Bool(true));
     result_map.insert("lightbar".to_string(), Value::Object(lightbar_obj));
 
@@ -1610,9 +1674,7 @@ pub fn convert_mechrevo_tcc(
         p.insert("name".to_string(), json!(format!("{old_name} (imported)")));
 
         if let Some(Value::Object(display)) = p.get_mut("display") {
-            if display.get("refreshRate").is_none_or(Value::is_null) {
-                display.insert("refreshRate".to_string(), json!(-1));
-            }
+            validate_and_normalize_display_refresh_rate(display)?;
         }
 
         if let Some(Value::Object(cpu)) = p.get_mut("cpu") {
@@ -1708,6 +1770,7 @@ pub fn convert_mechrevo_tcc(
             }
             let mut baked = Vec::with_capacity(entries.len());
             let mut prev_temp: Option<i64> = None;
+            let mut prev_speed: Option<i64> = None;
             for entry in entries {
                 let entry_obj = require_object(entry, "Invalid fan curve entry")?;
                 let temp = require_strict_int(
@@ -1740,6 +1803,14 @@ pub fn convert_mechrevo_tcc(
                         "Invalid speed: {speed} (expected 0..=100)"
                     )));
                 }
+                if let Some(ps) = prev_speed {
+                    if speed < ps {
+                        return Err(ConfigError::Validation(format!(
+                            "Fan curve {key} speeds must be non-decreasing"
+                        )));
+                    }
+                }
+                prev_speed = Some(speed);
                 let clamped = speed
                     .saturating_add(off_fan)
                     .min(max_fan)

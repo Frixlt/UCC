@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -e
 
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl reload dbus.service >/dev/null 2>&1 || true
+    fi
+fi
+
 if [ "$1" = "purge" ]; then
     if command -v deb-systemd-helper >/dev/null 2>&1; then
         deb-systemd-helper purge uccd-pre-sleep.service >/dev/null 2>&1 || true

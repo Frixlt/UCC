@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -231,7 +231,6 @@ impl<'a> StrictJsonParser<'a> {
     }
 
     fn parse_number(&mut self) -> Result<JsonVal, String> {
-        let start = self.pos;
         let mut is_neg = false;
         if self.bytes.get(self.pos) == Some(&b'-') {
             is_neg = true;
@@ -280,7 +279,6 @@ impl<'a> StrictJsonParser<'a> {
                 return Ok(JsonVal::Num(n));
             }
         }
-        let _ = start;
         Ok(JsonVal::OtherNum)
     }
 
@@ -418,7 +416,16 @@ fn read_regular_file_bounded(
     if !pre_meta.is_file() {
         return Err(format!("{label} must be a regular file"));
     }
-    let file = File::open(path).map_err(|e| format!("open {label}: {e}"))?;
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(unix_nofollow_nonblock_flags());
+    }
+    let file = open_opts
+        .open(path)
+        .map_err(|e| format!("open {label}: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("metadata {label}: {e}"))?;
@@ -933,30 +940,131 @@ fn run() -> Result<bool, String> {
     json.push_str("}\n");
 
     if let Some(out_path) = cli.out_report {
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| format!("create report dir: {e}"))?;
-            }
-        }
-        if let Ok(meta) = fs::symlink_metadata(&out_path) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing to overwrite symlink report path '{}'",
-                    out_path.display()
-                ));
-            }
-        }
-        let tmp_path = out_path.with_extension(format!("json.tmp.{}", std::process::id()));
-        fs::write(&tmp_path, &json).map_err(|e| format!("write temp report: {e}"))?;
-        fs::rename(&tmp_path, &out_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("rename report: {e}")
-        })?;
+        write_report_atomic(&out_path, json.as_bytes())?;
     } else {
         print!("{json}");
     }
 
     Ok(overall_ok)
+}
+
+#[cfg(unix)]
+const fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100 | 0x0004
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100000 | 0o4000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400000 | 0o4000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+fn ensure_no_symlink_ancestors(path: &Path) -> Result<(), String> {
+    let mut cur = std::path::PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write through symlink path component '{}'",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_report_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static REPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    ensure_no_symlink_ancestors(out_path)?;
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("create report dir: {e}"))?;
+    ensure_no_symlink_ancestors(out_path)?;
+    if let Ok(meta) = fs::symlink_metadata(out_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to overwrite symlink report path '{}'",
+                out_path.display()
+            ));
+        }
+    }
+    let file_name = out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid report filename '{}'", out_path.display()))?;
+    let mut created: Option<(std::path::PathBuf, fs::File)> = None;
+    for _ in 0..32 {
+        let seq = REPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp report: {e}")),
+        }
+    }
+    let (tmp_path, mut file) =
+        created.ok_or_else(|| "exhausted temp report filename attempts".to_string())?;
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(bytes)
+            .map_err(|e| format!("write temp report: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("sync temp report: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+    fs::rename(&tmp_path, out_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("rename report: {e}")
+    })
 }
 
 #[cfg(test)]
