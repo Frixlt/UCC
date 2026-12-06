@@ -170,6 +170,10 @@ impl QueuedTask {
         self.slot_state.is_aborted()
     }
 
+    pub(crate) fn run(self, fence: &FenceState, token: FencingToken) {
+        (self.task)(fence, Ok(token));
+    }
+
     pub(crate) fn cancel(self, fence: &FenceState, err: ArbiterError) {
         (self.task)(fence, Err(err));
     }

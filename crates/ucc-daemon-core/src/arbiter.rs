@@ -329,7 +329,7 @@ impl HardwareArbiter {
                 fence: Arc::clone(fence),
             };
             let _ = catch_unwind(AssertUnwindSafe(move || {
-                (item.task)(fence, Ok(token));
+                item.run(fence, token);
             }));
         }
     }
