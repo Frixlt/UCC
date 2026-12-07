@@ -12,7 +12,8 @@
 - **Base Commit:** `b3e1509` (`origin/phase3/v1.2.0`)
 - **HA-11 Regression Closure Commit:** `be00e59`
 - **Initial Wave HA Code & Suites Commit:** `2647286`
-- **Cold-Eyes Verified Code & Suites Commit:** `0192738`
+- **Cold-Eyes Verified Code & Suites Commit (Wave HA):** `0192738` (final Wave HA doc commit: `9570810`)
+- **Wave HA+ Proof & Verification Closure Commit:** `8ca02e8` (see companion [`HIGH_ASSURANCE_CORE_PROOF_REPORT.md`](./HIGH_ASSURANCE_CORE_PROOF_REPORT.md))
 - **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `x86_64-unknown-linux-gnu` (stable)
 - **Checked Components (Agent 1 Ownership — 5 Crates):**
   1. `crates/ucc-contracts/` (`#![forbid(unsafe_code)]`, 0 `unsafe` blocks)
@@ -20,7 +21,7 @@
   3. `crates/ucc-daemon-core/` (`#![forbid(unsafe_code)]`, 0 `unsafe` blocks; 23/23 source files `<= 800` non-test LOC)
   4. `crates/ucc-hardware/` (Unix + Windows hardware backends, FFI, EC/UWCC, NVML, DRM KMS, EFI, BLE cooler, fan/CPU controllers)
   5. `crates/ucc-lighting/` (Linux hidraw + Windows HID lighting transports, `HandleSlotCache`)
-- **Gate Status at `0192738`:**
+- **Gate Status at `8ca02e8`:**
   - `cargo fmt --all -- --check`: **PASS**
   - `cargo clippy -p ucc-contracts -p ucc-core -p ucc-daemon-core -p ucc-hardware -p ucc-lighting --all-targets -- -D warnings`: **PASS** (0 warnings)
   - `cargo test -p ucc-contracts -p ucc-core -p ucc-daemon-core -p ucc-hardware -p ucc-lighting`: **PASS** (0 failed)
@@ -80,7 +81,7 @@ Analyzed **15 single and combined failure modes** across Agent 1's 5 crates.
 | **FM-15** | `SIGKILL` / daemon crash while manual fan mode armed | Fans stuck at low manual duty | Linux kernel `uwcc-rs` deadman (`5–30 s` timeout + fd-close auto-restore); Windows manual fan disabled fail-closed until KMDF driver | **MITIGATED** (Windows WMI `0x0751` caveat: see Section 10 & Handoff) |
 
 **FTA Top-Event Summary (`TE-1: Sustained Uncooled Overheat`, `TE-2: Hardware Damage via V12/EC Miswrite`):**
-- `TE-1` requires simultaneous failure of (a) `FanControlLogic` raw/filtered `>= 80°C` override, (b) `FanController` fail-closed auto restore, AND (c) kernel `uwcc-rs` deadman watchdog — no single point of failure in Agent 1's crates.
+- `TE-1` is guarded by three software/kernel layers (`FanControlLogic` raw/filtered `>= 80°C`, `FanController` fail-closed auto restore, and `uwcc-rs` kernel deadman), **subject to Common-Cause Failures (CCF)** analyzed in `HIGH_ASSURANCE_CORE_PROOF_REPORT.md` §8 (stuck-at-valid sensor, EC firmware lockup, and Agent 2 legacy paths).
 - `TE-2` (`V12` pump voltage) has **zero** single-component bypass paths across all 6 validation/transport layers.
 
 ---
@@ -147,7 +148,7 @@ Level 0 (Ingress Serialization):
 ## 6. HA-05 — Semantic Mutation Testing Results (`2647286`)
 
 - **Tooling Note:** `cargo-mutants` binary is **BLOCKED** in this offline VM (logged for Agent 4 CI). Instead, an automated Python semantic mutation harness executed **24 concrete single-line semantic mutations** spanning **all 12 mandatory HA-05 classes** violating `C01–C13`, restoring each file cleanly after every test run.
-- **Measured Kill Rate on Applicable Critical Semantic Mutations:** **22 / 22 = 100.0% KILLED** (`0` surviving applicable mutants).
+- **Measured Kill Rate on Tested Applicable Semantic Mutations:** **22 / 22 KILLED** in Wave HA + **7 / 7 additional non-equivalent mutations KILLED** in Wave HA+ = **29 / 29 KILLED** within the declared manual corpus (`M02` and single-site `M34` documented as equivalent; `M16` `fsync` strictly **`UNVERIFIED`**; full `cargo-mutants` **`BLOCKED`** locally).
 - **Equivalent / Host-Unobservable Mutants (Documented Separately, 2):**
   - `M02` (`arbiter.rs:540` `p0_latch` check): **EQUIVALENT** — structurally shadowed by `arbiter.rs:534` (`!matches!(ownership, OwnershipState::Claimed(_))`) because `engage_p0_fence` and `mark_domain_poisoned` always transition ownership away from `Claimed` atomically with `p0_latch = true`.
   - `M16` (`journal.rs:239` `file.sync_all()`): **UNOBSERVABLE WITHOUT POWER-LOSS INJECTION** — Linux tmpfs/ext4 page cache exposes buffered `write_all` bytes to subsequent opens even without `fsync`. Logged in Handoff to Agent 4 for `dm-flakey` / `strace` verification in CI.
@@ -235,9 +236,9 @@ Every queue, cache, buffer, thread pool, file descriptor pool, retry loop, and t
 | `lease_acquire_resolve_release` | 5,000 | **420 ns** | **453 ns** | **474 ns** | **4.77 µs** | 30.01 µs | `< 50 µs` (**PASS**) |
 | `action_executor_idempotency_hit` (verified `Applied`) | 5,000 | **1.38 µs** | **1.43 µs** | **1.94 µs** | **7.58 µs** | 45.32 µs | `< 10 µs` (**PASS**) |
 | `tx_journal_append_batch_fsync` (real `fsync`) | 200 | **1.48 ms** | **1.91 ms** | **2.08 ms** | **2.42 ms** | 23.09 ms | `< 50 ms` (**PASS**) |
-| `lifecycle_safe_state_shutdown` (M16 P0 triad + 6 joins) | 30 | **102.6 µs** | **127.9 µs** | **164.7 µs** | **164.7 µs** | 594.5 µs | `<= 250 ms` (**PASS**, 420× headroom) |
+| `lifecycle_safe_state_shutdown` (`SOFTWARE_ONLY_NOOP_PORT`, excludes physical EC latency) | 5 × 10 | **152.3 ± 15.7 µs** | **232.6 µs** | **232.6 µs** | **232.6 µs** | 328.2 µs | Software-only coordinator overhead (NOT physical EC latency / NOT WCET) |
 
-- **Memory Footprint (`VmRSS`):** `2,728 KiB` start -> `3,708 KiB` end (**+980 KiB** delta across 44,230 operations; zero unbounded growth).
+- **Memory Footprint (`VmRSS`):** `2,772 KiB` start -> `3,540 KiB` end in `ha_perf_bench`; **0 KiB steady-state drift** (`3,708 KiB` flatline across `T2..T10`, `Threads: 2 -> 2`) in the 200k-op / 120-thread Wave HA+ soak test (`HIGH_ASSURANCE_CORE_PROOF_REPORT.md` §7.2).
 
 ---
 
