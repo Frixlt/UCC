@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! HA-08: Reproducible Performance & Safe-State Latency Benchmark Suite.
+//! HA-08 / HA+-08: Qualified Reproducible Performance & Safe-State Latency Benchmark Suite.
+//!
+//! Includes warm-up, 5 independent repeated series with mean/stddev/95% CI, concurrent 4-thread
+//! contention benchmarks, host environment logging, and explicit `SOFTWARE_ONLY` labeling for
+//! `NoopP0Port` measurements (never conflated with physical EC latency or hard real-time WCET).
 //!
 //! Run in release mode:
 //! `cargo test --release -p ucc-daemon-core --test ha_perf_bench -- --ignored --nocapture`
@@ -44,30 +48,78 @@ fn read_vm_rss_kib() -> Option<u64> {
     None
 }
 
-fn percentiles(samples_ns: &mut [u64]) -> (u64, u64, u64, u64) {
+fn read_loadavg() -> String {
+    std::fs::read_to_string("/proc/loadavg")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unavailable".to_string())
+}
+
+fn percentiles(samples_ns: &mut [u64]) -> (u64, u64, u64, u64, u64) {
     samples_ns.sort_unstable();
     let n = samples_ns.len();
     let p = |num: usize, den: usize| -> u64 {
         let idx = ((n.saturating_sub(1)) * num) / den;
         samples_ns[idx]
     };
-    (p(50, 100), p(95, 100), p(99, 100), p(999, 1000))
+    let max = *samples_ns.last().unwrap_or(&0);
+    (p(50, 100), p(95, 100), p(99, 100), p(999, 1000), max)
 }
 
-fn report(name: &str, samples: &mut [u64]) {
-    let (p50, p95, p99, p999) = percentiles(samples);
-    let max = *samples.last().unwrap_or(&0);
+/// Runs `warmup` unmeasured iterations, then `RUNS` independent series of `iters` samples each,
+/// computing mean/stddev/95% CI across series P50s and worst-case tail percentiles.
+fn run_qualified<F: FnMut()>(name: &str, scope: &str, warmup: usize, iters: usize, mut f: F) {
+    const RUNS: usize = 5;
+    for _ in 0..warmup {
+        f();
+    }
+    let mut run_p50s = Vec::with_capacity(RUNS);
+    let mut worst_p95 = 0u64;
+    let mut worst_p99 = 0u64;
+    let mut worst_p999 = 0u64;
+    let mut worst_max = 0u64;
+
+    let mut samples = Vec::with_capacity(iters);
+    for _ in 0..RUNS {
+        samples.clear();
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            f();
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let (p50, p95, p99, p999, max) = percentiles(&mut samples);
+        run_p50s.push(p50 as f64);
+        worst_p95 = worst_p95.max(p95);
+        worst_p99 = worst_p99.max(p99);
+        worst_p999 = worst_p999.max(p999);
+        worst_max = worst_max.max(max);
+    }
+
+    let mean = run_p50s.iter().sum::<f64>() / (RUNS as f64);
+    let var = run_p50s
+        .iter()
+        .map(|x| (x - mean) * (x - mean))
+        .sum::<f64>()
+        / ((RUNS - 1) as f64);
+    let stddev = var.sqrt();
+    // t_0.975,df=4 = 2.776 for 95% confidence interval across 5 independent runs.
+    let ci95 = 2.776 * stddev / (RUNS as f64).sqrt();
+
     println!(
-        "BENCH|{name}|n={}|p50_ns={p50}|p95_ns={p95}|p99_ns={p99}|p999_ns={p999}|max_ns={max}",
-        samples.len()
+        "QBENCH|{name}|scope={scope}|runs={RUNS}|n={iters}|p50_mean_ns={mean:.1}|p50_sd_ns={stddev:.1}|p50_ci95_ns={ci95:.1}|worst_p95_ns={worst_p95}|worst_p99_ns={worst_p99}|worst_p999_ns={worst_p999}|max_ns={worst_max}"
     );
 }
 
 #[test]
-#[ignore = "HA-08 reproducible release benchmark; run with --release -- --ignored --nocapture"]
+#[ignore = "HA+-08 qualified release benchmark; run with --release -- --ignored --nocapture"]
 fn ha08_reproducible_core_benchmarks() {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
     let rss_start = read_vm_rss_kib().unwrap_or(0);
-    println!("BENCH_META|rss_start_kib={rss_start}");
+    println!(
+        "BENCH_META|cpus={cpus}|loadavg={}|rss_start_kib={rss_start}",
+        read_loadavg()
+    );
 
     // 1. StateStore::load (lock-free ArcSwap read)
     let store = Arc::new(StateStore::new(StateSnapshot::default()));
@@ -80,33 +132,30 @@ fn ha08_reproducible_core_benchmarks() {
         },
         |_| {},
     );
-    let mut samples = Vec::with_capacity(20_000);
-    for _ in 0..20_000 {
-        let t0 = Instant::now();
+    run_qualified("state_store_load", "SOFTWARE_ONLY", 1_000, 5_000, || {
         let snap = store.load();
         std::hint::black_box(snap.published_revision);
-        samples.push(t0.elapsed().as_nanos() as u64);
-    }
-    report("state_store_load", &mut samples);
+    });
 
     // 2. StateStore::commit_transition
-    samples.clear();
-    for _ in 0..10_000 {
-        let t0 = Instant::now();
-        let (rev, _) = store.commit_transition(|st| {
-            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
-        });
-        std::hint::black_box(rev);
-        samples.push(t0.elapsed().as_nanos() as u64);
-    }
-    report("state_store_commit_transition", &mut samples);
+    run_qualified(
+        "state_store_commit_transition",
+        "SOFTWARE_ONLY",
+        500,
+        2_000,
+        || {
+            let (rev, _) = store.commit_transition(|st| {
+                st.desired.revisions.profile_gen =
+                    st.desired.revisions.profile_gen.saturating_add(1);
+            });
+            std::hint::black_box(rev);
+        },
+    );
 
     // 3. HardwareArbiter::execute_sync (P2 & P0 round-trip across worker thread)
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().expect("claim");
-    samples.clear();
-    for _ in 0..2_000 {
-        let t0 = Instant::now();
+    run_qualified("arbiter_execute_sync_p2", "SOFTWARE_ONLY", 100, 500, || {
         let r = arbiter.execute_sync(
             HardwareDomain::Ec,
             ArbiterPriority::P2Interactive,
@@ -115,13 +164,8 @@ fn ha08_reproducible_core_benchmarks() {
             |_| 42u32,
         );
         std::hint::black_box(r.unwrap());
-        samples.push(t0.elapsed().as_nanos() as u64);
-    }
-    report("arbiter_execute_sync_p2", &mut samples);
-
-    samples.clear();
-    for _ in 0..2_000 {
-        let t0 = Instant::now();
+    });
+    run_qualified("arbiter_execute_sync_p0", "SOFTWARE_ONLY", 100, 500, || {
         let r = arbiter.execute_sync(
             HardwareDomain::Ec,
             ArbiterPriority::P0Safety,
@@ -130,9 +174,7 @@ fn ha08_reproducible_core_benchmarks() {
             |_| 7u32,
         );
         std::hint::black_box(r.unwrap());
-        samples.push(t0.elapsed().as_nanos() as u64);
-    }
-    report("arbiter_execute_sync_p0", &mut samples);
+    });
 
     // 4. LeaseManager acquire + effective_lease + release cycle
     let lm = Arc::new(LeaseManager::new(LeaseQuotas::default()));
@@ -147,35 +189,39 @@ fn ha08_reproducible_core_benchmarks() {
         granted: PrivilegeLevel::Control,
         principal: caller.clone(),
     };
-    samples.clear();
-    for i in 0..5_000u64 {
-        let now = 1_000_000_000 + i * 1_000;
-        let t0 = Instant::now();
-        let h = lm
-            .acquire(
-                LeaseRequest {
-                    resource: LeaseResource::TempProfile,
-                    scope: LeaseScope::ExplicitOrProfileBound,
-                    priority: LeasePriority::User,
-                    principal: caller.clone(),
-                    session: None,
-                    ttl_ms: Some(10_000),
-                    revoke_on_power_state_change: true,
-                    is_active_console: false,
-                    payload: serde_json::json!({"profile_id": "perf"}),
-                },
-                now,
-            )
-            .unwrap();
-        let eff = lm.effective_lease(&LeaseResource::TempProfile, now);
-        std::hint::black_box(eff.is_some());
-        lm.release_authorized(h.lease_id, &caller_auth, now + 10)
-            .unwrap();
-        samples.push(t0.elapsed().as_nanos() as u64);
-    }
-    report("lease_acquire_resolve_release", &mut samples);
+    let mut lease_seq = 0u64;
+    run_qualified(
+        "lease_acquire_resolve_release",
+        "SOFTWARE_ONLY",
+        200,
+        1_000,
+        || {
+            lease_seq += 1;
+            let now = 1_000_000_000 + lease_seq * 1_000;
+            let h = lm
+                .acquire(
+                    LeaseRequest {
+                        resource: LeaseResource::TempProfile,
+                        scope: LeaseScope::ExplicitOrProfileBound,
+                        priority: LeasePriority::User,
+                        principal: caller.clone(),
+                        session: None,
+                        ttl_ms: Some(10_000),
+                        revoke_on_power_state_change: true,
+                        is_active_console: false,
+                        payload: serde_json::json!({"profile_id": "perf"}),
+                    },
+                    now,
+                )
+                .unwrap();
+            let eff = lm.effective_lease(&LeaseResource::TempProfile, now);
+            std::hint::black_box(eff.is_some());
+            lm.release_authorized(h.lease_id, &caller_auth, now + 10)
+                .unwrap();
+        },
+    );
 
-    // 5. ActionExecutor idempotency cache hit path
+    // 5. ActionExecutor idempotency cache hit path (verified Applied)
     let clock = Arc::new(MockDeterministicClock::new(
         [2u8; 16],
         1_000_000_000,
@@ -217,28 +263,27 @@ fn ha08_reproducible_core_benchmarks() {
         correlation_id: 1,
     };
     let first = exec.execute(make_env());
-    assert!(
-        matches!(first.outcome, ActionOutcome::Applied { .. }),
-        "priming call must apply and populate idempotency cache, got {:?}",
-        first.outcome
+    assert!(matches!(first.outcome, ActionOutcome::Applied { .. }));
+    run_qualified(
+        "action_executor_idempotency_hit",
+        "SOFTWARE_ONLY",
+        200,
+        1_000,
+        || {
+            let out = exec.execute(make_env());
+            assert!(matches!(out.outcome, ActionOutcome::Applied { .. }));
+            std::hint::black_box(out);
+        },
     );
-    samples.clear();
-    for _ in 0..5_000 {
-        let t0 = Instant::now();
-        let out = exec.execute(make_env());
-        assert!(matches!(out.outcome, ActionOutcome::Applied { .. }));
-        std::hint::black_box(out);
-        samples.push(t0.elapsed().as_nanos() as u64);
-    }
-    report("action_executor_idempotency_hit", &mut samples);
 
-    // 6. TxJournal::append_durable_batch (real fsync)
+    // 6. TxJournal::append_durable_batch (real OS fsync)
     let jdir = std::env::temp_dir().join(format!("ucc_ha08_bench_{}", std::process::id()));
     std::fs::create_dir_all(&jdir).unwrap();
     let jpath = jdir.join("tx.jsonl");
     let journal = TxJournal::new(jpath);
-    samples.clear();
-    for tx_id in 1..=200u64 {
+    let mut tx_id = 0u64;
+    run_qualified("tx_journal_append_batch_fsync", "OS_FSYNC", 5, 40, || {
+        tx_id += 1;
         let entry = JournalEntry {
             op_id: OpId(1),
             resource: ResourceKey::new("ec:tdp"),
@@ -247,28 +292,61 @@ fn ha08_reproducible_core_benchmarks() {
             target_value: ResourceValue::Text("45".into()),
             state: WriteState::Dispatched,
         };
-        let t0 = Instant::now();
         journal.append_durable_batch(tx_id, &[entry]).unwrap();
-        samples.push(t0.elapsed().as_nanos() as u64);
-    }
-    report("tx_journal_append_batch_fsync", &mut samples);
+    });
     let _ = std::fs::remove_dir_all(&jdir);
 
-    // 7. Safe-state transition time: LifecycleCoordinator::shutdown() (M16 P0 triad + 6 workers join)
-    samples.clear();
+    // 7. Software-only Safe-State Shutdown (NoopP0Port — excludes physical EC/I2C latency)
     let noop = Arc::new(NoopP0Port);
-    for _ in 0..30 {
-        let a = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
-        let s = Arc::new(StateStore::new(StateSnapshot::default()));
-        let lc = LifecycleCoordinator::new(a, s, Duration::from_millis(200));
-        lc.mark_running(false).expect("mark running");
-        let t0 = Instant::now();
-        let rep = lc.shutdown(Arc::clone(&noop));
-        assert!(rep.fans_auto_ok);
-        samples.push(t0.elapsed().as_nanos() as u64);
+    run_qualified(
+        "lifecycle_safe_state_shutdown",
+        "SOFTWARE_ONLY_NOOP_PORT",
+        3,
+        10,
+        || {
+            let a = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+            let s = Arc::new(StateStore::new(StateSnapshot::default()));
+            let lc = LifecycleCoordinator::new(a, s, Duration::from_millis(200));
+            lc.mark_running(false).expect("mark running");
+            let rep = lc.shutdown(Arc::clone(&noop));
+            assert!(rep.fans_auto_ok);
+        },
+    );
+
+    // 8. 4-Thread Concurrent Contention on HardwareArbiter (P2 interactive under 4 callers)
+    let mut conc_samples = Vec::with_capacity(2_000);
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let a = Arc::clone(&arbiter);
+        handles.push(std::thread::spawn(move || {
+            let mut local = Vec::with_capacity(500);
+            for _ in 0..500 {
+                let t0 = Instant::now();
+                let r = a.execute_sync(
+                    HardwareDomain::Ec,
+                    ArbiterPriority::P2Interactive,
+                    None,
+                    Duration::from_secs(1),
+                    |_| 1u8,
+                );
+                std::hint::black_box(r.unwrap());
+                local.push(t0.elapsed().as_nanos() as u64);
+            }
+            local
+        }));
     }
-    report("lifecycle_safe_state_shutdown", &mut samples);
+    for h in handles {
+        conc_samples.extend(h.join().unwrap());
+    }
+    let (cp50, cp95, cp99, cp999, cmax) = percentiles(&mut conc_samples);
+    println!(
+        "QBENCH_CONC|arbiter_p2_4threads|scope=SOFTWARE_ONLY_CONTENDED|n={}|p50_ns={cp50}|p95_ns={cp95}|p99_ns={cp99}|p999_ns={cp999}|max_ns={cmax}",
+        conc_samples.len()
+    );
 
     let rss_end = read_vm_rss_kib().unwrap_or(0);
-    println!("BENCH_META|rss_end_kib={rss_end}");
+    println!(
+        "BENCH_META|loadavg_end={}|rss_end_kib={rss_end}",
+        read_loadavg()
+    );
 }

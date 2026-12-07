@@ -355,7 +355,15 @@ impl HardwareArbiter {
     }
 
     /// Returns current `OwnershipState`.
+    /// Returns the instantaneous number of queued tasks in `(domain, priority)`.
     #[must_use]
+    pub fn queued_len(&self, domain: HardwareDomain, priority: ArbiterPriority) -> usize {
+        let (lock, _) = &*self.executors[domain as usize].queue;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lane_len(priority)
+    }
+
     pub fn ownership(&self) -> OwnershipState {
         self.ownership_and_epoch().0
     }
@@ -601,7 +609,7 @@ impl HardwareArbiter {
         );
 
         let mut boxed_opt = Some(boxed);
-        let (enqueue_res, wake_worker, aborted_to_drop, evicted_to_cancel) = {
+        let (enqueue_res, wake_worker, aborted_to_drop, evicted_to_cancel, stale_to_cancel) = {
             let (lock, _) = &*exec.queue;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             if q.stopped || self.fence.shutting_down.load(Ordering::Acquire) {
@@ -610,6 +618,7 @@ impl HardwareArbiter {
                     false,
                     Vec::new(),
                     None,
+                    Vec::new(),
                 )
             } else if self.fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
                 (
@@ -617,6 +626,7 @@ impl HardwareArbiter {
                     false,
                     Vec::new(),
                     None,
+                    Vec::new(),
                 )
             } else {
                 let lane_at_limit = match priority {
@@ -632,6 +642,17 @@ impl HardwareArbiter {
                         self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
                     }
                     aborted
+                } else {
+                    Vec::new()
+                };
+                let stale_p0 = if priority == ArbiterPriority::P0Safety
+                    && q.p0.len() >= self.limits.p0_limit
+                {
+                    let stale = q.prune_stale_p0(issued_epoch);
+                    if !stale.is_empty() {
+                        self.fence.p0_pending[dom_idx].fetch_sub(stale.len(), Ordering::AcqRel);
+                    }
+                    stale
                 } else {
                     Vec::new()
                 };
@@ -669,6 +690,7 @@ impl HardwareArbiter {
                         false,
                         aborted,
                         evicted,
+                        stale_p0,
                     )
                 } else {
                     let item = QueuedTask {
@@ -696,7 +718,7 @@ impl HardwareArbiter {
                         ArbiterPriority::P4Telemetry => q.p4.push_back(item),
                     }
                     let wake = q.worker_waiting;
-                    (Ok(()), wake, aborted, evicted)
+                    (Ok(()), wake, aborted, evicted, stale_p0)
                 }
             }
         };
@@ -706,6 +728,13 @@ impl HardwareArbiter {
         drop_tasks_safely(aborted_to_drop);
         if let Some((old, err)) = evicted_to_cancel {
             let _ = catch_unwind(AssertUnwindSafe(|| old.cancel(&self.fence, err)));
+        }
+        for old in stale_to_cancel {
+            let stale_err = ArbiterError::StaleEpoch {
+                issued_epoch: old.issued_epoch,
+                current_epoch: issued_epoch,
+            };
+            let _ = catch_unwind(AssertUnwindSafe(|| old.cancel(&self.fence, stale_err)));
         }
         if let Some(unused_task) = boxed_opt {
             let _ = catch_unwind(AssertUnwindSafe(move || drop(unused_task)));

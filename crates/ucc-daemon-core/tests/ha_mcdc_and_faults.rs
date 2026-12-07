@@ -560,3 +560,108 @@ fn ha05_m04_stale_software_only_tx_short_circuits_before_persist() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// HA+-04 M32 killer: ProfileTxEngine compensation MUST execute in strict reverse order
+/// (`[step_1, step_0]`), never forward order (`[step_0, step_1]`).
+#[test]
+fn ha_plus_04_tx_compensation_executes_in_strict_reverse_order() {
+    use std::sync::Mutex;
+    use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue};
+    use ucc_daemon_core::journal::TxJournal;
+    use ucc_daemon_core::tx::{
+        PersistOutcome, ProfileTxEngine, StepApplyOutcome, StepError, TxRequest, TxStep,
+    };
+
+    struct OrderStep {
+        op: u64,
+        res: &'static str,
+        fail_apply: bool,
+        rollback_log: Arc<Mutex<Vec<u64>>>,
+    }
+    impl TxStep for OrderStep {
+        fn resource_key(&self) -> ResourceKey {
+            ResourceKey::new(self.res)
+        }
+        fn domain(&self) -> HardwareDomain {
+            HardwareDomain::Ec
+        }
+        fn capture_baseline(&self) -> Result<ResourceValue, StepError> {
+            Ok(ResourceValue::Text("base".into()))
+        }
+        fn apply(&self) -> Result<StepApplyOutcome, StepError> {
+            if self.fail_apply {
+                Err(StepError::ApplyError("step 3 fail".into()))
+            } else {
+                Ok(StepApplyOutcome::Applied {
+                    target_value: ResourceValue::Text("target".into()),
+                })
+            }
+        }
+        fn verify_readback(&self, _target: &ResourceValue) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn compensate(
+            &self,
+            _baseline: &ResourceValue,
+            _target: &ResourceValue,
+            _expected_resource_rev: u64,
+        ) -> CasOutcome {
+            self.rollback_log.lock().unwrap().push(self.op);
+            CasOutcome::Swapped
+        }
+        fn reconcile_with_winner(
+            &self,
+            _winner_gen: u64,
+            _winner_val: &ResourceValue,
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("ucc_ha_plus_m32_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let journal = Arc::new(TxJournal::new(dir.join("tx.jsonl")));
+    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    let engine = ProfileTxEngine::new(store, journal);
+    let log = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+    let steps: Vec<Box<dyn TxStep>> = vec![
+        Box::new(OrderStep {
+            op: 1,
+            res: "ec:odm",
+            fail_apply: false,
+            rollback_log: Arc::clone(&log),
+        }),
+        Box::new(OrderStep {
+            op: 2,
+            res: "ec:tdp",
+            fail_apply: false,
+            rollback_log: Arc::clone(&log),
+        }),
+        Box::new(OrderStep {
+            op: 3,
+            res: "ec:tcc",
+            fail_apply: true,
+            rollback_log: Arc::clone(&log),
+        }),
+    ];
+    let rep = engine.execute(
+        TxRequest {
+            generation: 1,
+            target_profile_id: "p1".into(),
+            expected_resource_rev: 0,
+            now_awake_ns: 1_000,
+            read_only_preview: false,
+            software_only: false,
+            steps,
+        },
+        || PersistOutcome::Durable,
+    );
+    assert_eq!(rep.outcome, ucc_contracts::TxOutcome::RolledBack);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![2, 1],
+        "compensation must run in strict reverse order [2, 1]"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

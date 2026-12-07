@@ -245,6 +245,37 @@ impl DomainQueue {
         (pruned_p0, aborted)
     }
 
+    /// Evicts stale-epoch entries from `p0` so a newer-epoch mandatory safety operation (such as
+    /// `LifecycleCoordinator::shutdown` after `engage_p0_fence`) is never rejected with `QueueFull`
+    /// by superseded P0 items from an older epoch.
+    pub(crate) fn prune_stale_p0(&mut self, current_epoch: u64) -> Vec<QueuedTask> {
+        if !self.p0.iter().any(|t| t.issued_epoch < current_epoch) {
+            return Vec::new();
+        }
+        let mut stale = Vec::new();
+        let len = self.p0.len();
+        for _ in 0..len {
+            if let Some(t) = self.p0.pop_front() {
+                if t.issued_epoch < current_epoch {
+                    stale.push(t);
+                } else {
+                    self.p0.push_back(t);
+                }
+            }
+        }
+        stale
+    }
+
+    pub(crate) fn lane_len(&self, priority: ArbiterPriority) -> usize {
+        match priority {
+            ArbiterPriority::P0Safety => self.p0.len(),
+            ArbiterPriority::P1ProfileTx => self.p1.len(),
+            ArbiterPriority::P2Interactive => self.p2.len(),
+            ArbiterPriority::P3Periodic => self.p3.len(),
+            ArbiterPriority::P4Telemetry => self.p4.len(),
+        }
+    }
+
     fn pop_live(q: &mut VecDeque<QueuedTask>, aborted: &mut Vec<QueuedTask>) -> Option<QueuedTask> {
         while let Some(t) = q.pop_front() {
             if t.is_aborted() {

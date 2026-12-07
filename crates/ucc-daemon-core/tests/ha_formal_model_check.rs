@@ -89,7 +89,10 @@ fn ha01_p1_p2_fencing_epoch_monotonicity_and_p0_preemption() {
         )
     });
 
-    std::thread::sleep(Duration::from_millis(60));
+    // Deterministically wait until P1 is observed inside the Ec queue (zero sleep).
+    while arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx) < 1 {
+        std::thread::yield_now();
+    }
 
     let arb_p0 = Arc::clone(&arbiter);
     let log_p0 = Arc::clone(&log);
@@ -106,7 +109,10 @@ fn ha01_p1_p2_fencing_epoch_monotonicity_and_p0_preemption() {
         )
     });
 
-    std::thread::sleep(Duration::from_millis(60));
+    // Deterministically wait until P0 is observed inside the Ec queue before releasing blocker.
+    while arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) < 1 {
+        std::thread::yield_now();
+    }
     release.wait();
 
     assert!(blocker.join().unwrap().is_ok());
@@ -521,10 +527,11 @@ fn ha01_p3_p4_p11_p12_lifecycle_m16_order_and_bounded_p0_lane() {
             )
         }));
     }
-    while queued_count.load(Ordering::Acquire) < 2 {
+    while queued_count.load(Ordering::Acquire) < 2
+        || bounded_arb.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P0Safety) < 2
+    {
         std::thread::yield_now();
     }
-    std::thread::sleep(Duration::from_millis(80));
 
     let overflow = bounded_arb.execute_sync(
         HardwareDomain::SysfsDevice,
