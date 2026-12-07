@@ -842,6 +842,10 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
     /// Pre-binds the transport's initial listening endpoint before signaling readiness
     /// (e.g. `SERVICE_RUNNING`).
     pub fn prepare_listener(&self) -> Result<(), NamedPipeError> {
+        if self.is_shutdown() {
+            self.transport.signal_shutdown();
+            return Err(NamedPipeError::Shutdown);
+        }
         self.transport.prepare_listener()
     }
 

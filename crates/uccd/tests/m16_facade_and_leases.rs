@@ -4179,6 +4179,7 @@ fn ha09_2_thermal_watchdog_three_second_escalation_and_recovery() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let clock = Arc::new(MockClock::new());
+    clock.set_boot_id([0xA1; 16]);
     let platform = Arc::new(MockPlatformBackend::new(PlatformCapabilities::default()));
     let backend = make_test_backend_with_sysfs(
         tmp.path(),
@@ -4200,8 +4201,8 @@ fn ha09_2_thermal_watchdog_three_second_escalation_and_recovery() {
 
     let escalations = AtomicUsize::new(0);
 
-    // At t = 3_000_000_000 ns (exact 3s boundary): watchdog must remain Normal.
-    clock.advance(Duration::from_nanos(3_000_000_000));
+    // At t = 2_999_999_999 ns (1 ns before 3s deadline): watchdog must remain Normal.
+    clock.advance(Duration::from_nanos(2_999_999_999));
     let state_at_3s = backend.facade().evaluate_sensor_watchdog_with(|| {
         escalations.fetch_add(1, Ordering::SeqCst);
     });
@@ -4441,6 +4442,7 @@ fn a1_rc_004_deadman_lease_renews_only_after_confirmed_fresh_successful_cycle() 
 
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(MockClock::new());
+    clock.set_boot_id([0xA1; 16]);
     let inner = Arc::new(MockPlatformBackend::uniwill_default());
     inner.set_mock_deadman_lease_claimed(true);
     inner.set_fan_temp(0, 55);

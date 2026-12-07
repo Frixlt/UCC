@@ -725,7 +725,10 @@ pub fn merge_tcc(
         if let Some(Value::Object(nvidia_obj)) = profile.remove("nvidiaPowerCTRLProfile") {
             if let Some(offset_val) = nvidia_obj.get("cTGPOffset").filter(|v| !v.is_null()) {
                 let ctgp = require_strict_int(offset_val, "Invalid TCC cTGP offset")?;
-                if !(0..=1000).contains(&ctgp) {
+                if !(i64::from(ucc_core::NVIDIA_CTGP_OFFSET_MIN)
+                    ..=i64::from(ucc_core::NVIDIA_CTGP_OFFSET_MAX))
+                    .contains(&ctgp)
+                {
                     return Err(ConfigError::Validation(
                         "Invalid TCC cTGP offset".to_string(),
                     ));
@@ -837,10 +840,20 @@ pub fn merge_tcc(
     result_map.insert("profiles".to_string(), Value::Object(merged_profiles));
     result_map.insert("customFanProfiles".to_string(), Value::Object(custom_fans));
 
-    let global_start =
-        parse_merge_tcc_threshold(&result_map, "chargeStartThreshold", 20, 95, "global")?;
-    let global_end =
-        parse_merge_tcc_threshold(&result_map, "chargeEndThreshold", 20, 100, "global")?;
+    let global_start = parse_merge_tcc_threshold(
+        &result_map,
+        "chargeStartThreshold",
+        i64::from(ucc_core::CHARGE_START_THRESHOLD_MIN),
+        i64::from(ucc_core::CHARGE_START_THRESHOLD_MAX),
+        "global",
+    )?;
+    let global_end = parse_merge_tcc_threshold(
+        &result_map,
+        "chargeEndThreshold",
+        i64::from(ucc_core::CHARGE_END_THRESHOLD_MIN),
+        i64::from(ucc_core::CHARGE_END_THRESHOLD_MAX),
+        "global",
+    )?;
     validate_merge_tcc_charging_pair(global_start, global_end, "global")?;
 
     if let Some(Value::Object(profiles_map)) = result_map.get("profiles") {
@@ -897,15 +910,39 @@ fn validate_merge_tcc_profile_bounds(
     profile: &Map<String, Value>,
 ) -> Result<(), ConfigError> {
     let ctx = format!("profile '{profile_key}'");
-    let flat_start = parse_merge_tcc_threshold(profile, "chargeStartThreshold", 20, 95, &ctx)?;
-    let flat_end = parse_merge_tcc_threshold(profile, "chargeEndThreshold", 20, 100, &ctx)?;
+    let flat_start = parse_merge_tcc_threshold(
+        profile,
+        "chargeStartThreshold",
+        i64::from(ucc_core::CHARGE_START_THRESHOLD_MIN),
+        i64::from(ucc_core::CHARGE_START_THRESHOLD_MAX),
+        &ctx,
+    )?;
+    let flat_end = parse_merge_tcc_threshold(
+        profile,
+        "chargeEndThreshold",
+        i64::from(ucc_core::CHARGE_END_THRESHOLD_MIN),
+        i64::from(ucc_core::CHARGE_END_THRESHOLD_MAX),
+        &ctx,
+    )?;
     validate_merge_tcc_charging_pair(flat_start, flat_end, &ctx)?;
 
     if let Some(charging_val) = profile.get("charging").filter(|v| !v.is_null()) {
         let charging_obj =
             require_object(charging_val, &format!("Invalid {ctx} charging section"))?;
-        let nested_start = parse_merge_tcc_threshold(charging_obj, "startThreshold", 20, 95, &ctx)?;
-        let nested_end = parse_merge_tcc_threshold(charging_obj, "endThreshold", 20, 100, &ctx)?;
+        let nested_start = parse_merge_tcc_threshold(
+            charging_obj,
+            "startThreshold",
+            i64::from(ucc_core::CHARGE_START_THRESHOLD_MIN),
+            i64::from(ucc_core::CHARGE_START_THRESHOLD_MAX),
+            &ctx,
+        )?;
+        let nested_end = parse_merge_tcc_threshold(
+            charging_obj,
+            "endThreshold",
+            i64::from(ucc_core::CHARGE_END_THRESHOLD_MIN),
+            i64::from(ucc_core::CHARGE_END_THRESHOLD_MAX),
+            &ctx,
+        )?;
         validate_merge_tcc_charging_pair(nested_start, nested_end, &ctx)?;
         let eff_start = flat_start.or(nested_start);
         let eff_end = flat_end.or(nested_end);
@@ -914,9 +951,14 @@ fn validate_merge_tcc_profile_bounds(
 
     if let Some(val) = profile.get("nvidiaCTGPOffset").filter(|v| !v.is_null()) {
         let ctgp = require_strict_int(val, &format!("Invalid {ctx} nvidiaCTGPOffset"))?;
-        if !(0..=1000).contains(&ctgp) {
+        if !(i64::from(ucc_core::NVIDIA_CTGP_OFFSET_MIN)
+            ..=i64::from(ucc_core::NVIDIA_CTGP_OFFSET_MAX))
+            .contains(&ctgp)
+        {
             return Err(ConfigError::Validation(format!(
-                "Invalid {ctx} nvidiaCTGPOffset: {ctgp} not in 0..=1000"
+                "Invalid {ctx} nvidiaCTGPOffset: {ctgp} not in {}..={}",
+                ucc_core::NVIDIA_CTGP_OFFSET_MIN,
+                ucc_core::NVIDIA_CTGP_OFFSET_MAX
             )));
         }
     }

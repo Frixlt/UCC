@@ -2,7 +2,7 @@
 //! Thin M16 daemon facade (`UccdFacade`) delegating to `ucc-daemon-core` (`M16.5`).
 //!
 //! Strictly adheres to `xtask phase3-check` (`UCCD_FACADE_COMPLEXITY`):
-//! - `<= 12` fields (11 fields total)
+//! - `<= 12` fields (12 fields total)
 //! - `0` business `Mutex` / `RwLock` fields (all synchronization lives inside `ucc-daemon-core`)
 
 use std::cell::RefCell;
@@ -22,9 +22,9 @@ use ucc_contracts::{
 use ucc_core::clock::{AwakeInstant, BootTimestamp, CalendarTimestamp, DeterministicClock};
 use ucc_daemon_core::{
     ActionExecutor, ActionHardwarePort, ArbiterLimits, CapabilityRegistry, EventBus,
-    HardwareArbiter, LeaseManager, LeaseQuotas, LifecycleCoordinator, P0SafetyHardwarePort,
-    ProfileTxEngine, StateSnapshot, StateStore, TelemetrySampleInput, TelemetryStore,
-    ThermalSafetyState, TransitionStatus, TxJournal,
+    HardwareArbiter, HardwareDomain, HardwareHealth, LeaseManager, LeaseQuotas,
+    LifecycleCoordinator, P0SafetyHardwarePort, ProfileTxEngine, StateSnapshot, StateStore,
+    TelemetrySampleInput, TelemetryStore, ThermalSafetyState, TransitionStatus, TxJournal,
 };
 use ucc_hardware::traits::Clock as HardwareClock;
 use ucc_hardware::{PlatformBackend, PlatformCapabilities, PlatformError};
@@ -320,6 +320,7 @@ pub struct UccdFacade {
     lifecycle: Arc<LifecycleCoordinator>,
     tx_engine: Arc<ProfileTxEngine>,
     telemetry_store: Arc<TelemetryStore>,
+    display_controller: ucc_daemon_core::controllers::DisplayDeviceController,
     clock: Arc<dyn DeterministicClock>,
     atomics: FacadeAtomics,
 }
@@ -397,6 +398,10 @@ impl UccdFacade {
         ));
         let tx_engine = Arc::new(ProfileTxEngine::new(Arc::clone(&state_store), journal));
         let telemetry_store = Arc::new(TelemetryStore::new(Arc::clone(&state_store)));
+        let display_controller = ucc_daemon_core::controllers::DisplayDeviceController::new(
+            Arc::clone(&arbiter),
+            Arc::clone(&state_store),
+        );
         telemetry_store.arm_watchdog_boot(clock.awake_now().as_nanos(), clock.boot_now());
         let post_replay = state_store.snapshot();
         let blocked = post_replay.applied.durability_unknown
@@ -412,6 +417,7 @@ impl UccdFacade {
             lifecycle,
             tx_engine,
             telemetry_store,
+            display_controller,
             clock,
             atomics: FacadeAtomics {
                 next_correlation_id: AtomicU64::new(1),
@@ -873,10 +879,23 @@ impl UccdFacade {
         let base_stale =
             !base_profile_id.is_empty() && snap.desired.base_profile_id != base_profile_id;
         let committed_stale = snap.applied.committed_profile_id.as_deref() != expected_committed;
+        let snap_can_converge = !mode_reapply_pending
+            && (snap.transition_status == TransitionStatus::PartialDegraded
+                || (snap.transition_status == TransitionStatus::Unknown
+                    && self.can_converge_from_unknown(
+                        snap.observed.lifecycle,
+                        snap.observed.thermal_safety,
+                        snap.applied.durability_unknown,
+                    )));
+        let snap_needs_degrade = mode_reapply_pending
+            && snap.transition_status != TransitionStatus::Unknown
+            && snap.transition_status != TransitionStatus::PartialDegraded;
         if snap.desired.active_profile_id == target_id
             && snap.applied.mode_reapply_pending == mode_reapply_pending
             && !base_stale
             && !committed_stale
+            && !snap_can_converge
+            && !snap_needs_degrade
         {
             return false;
         }
@@ -895,7 +914,20 @@ impl UccdFacade {
                 !base_profile_id.is_empty() && st.desired.base_profile_id != base_profile_id;
             let committed_changed =
                 st.applied.committed_profile_id.as_deref() != expected_committed;
-            if !active_changed && !base_changed && !committed_changed {
+            let can_converge_unknown = self.can_converge_from_unknown(
+                st.observed.lifecycle,
+                st.observed.thermal_safety,
+                st.applied.durability_unknown,
+            );
+            let can_converge_status = !mode_reapply_pending
+                && (*st.transition_status == TransitionStatus::PartialDegraded
+                    || (*st.transition_status == TransitionStatus::Unknown
+                        && can_converge_unknown));
+            let needs_degrade_status = mode_reapply_pending
+                && *st.transition_status != TransitionStatus::Unknown
+                && *st.transition_status != TransitionStatus::PartialDegraded;
+            let status_changed = can_converge_status || needs_degrade_status;
+            if !active_changed && !base_changed && !committed_changed && !status_changed {
                 return Err(());
             }
             let active_lease_target = self
@@ -919,6 +951,15 @@ impl UccdFacade {
                 st.applied.committed_profile_id = expected_committed.map(str::to_owned);
             }
             if !active_changed {
+                if status_changed {
+                    if mode_reapply_pending {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    } else if can_converge_status {
+                        *st.transition_status = TransitionStatus::Converged;
+                    }
+                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                }
                 return Ok(None);
             }
             st.desired.active_profile_id = target_id.to_string();
@@ -930,10 +971,7 @@ impl UccdFacade {
                 if *st.transition_status != TransitionStatus::Unknown {
                     *st.transition_status = TransitionStatus::PartialDegraded;
                 }
-            } else if *st.transition_status == TransitionStatus::PartialDegraded
-                || (*st.transition_status == TransitionStatus::Unknown
-                    && !st.applied.durability_unknown)
-            {
+            } else if can_converge_status {
                 *st.transition_status = TransitionStatus::Converged;
             }
             Ok(Some(target_id.to_string()))
@@ -1015,9 +1053,20 @@ impl UccdFacade {
                 active_lease_target.is_none() && st.desired.active_profile_id != profile_id;
             let effective_pending = active_lease_target.is_some() || mode_reapply_pending;
             let pending_changed = st.applied.mode_reapply_pending != effective_pending;
-            let status_changed = active_lease_target.is_some()
+            let can_converge_unknown = self.can_converge_from_unknown(
+                st.observed.lifecycle,
+                st.observed.thermal_safety,
+                st.applied.durability_unknown,
+            );
+            let can_converge_status = !mode_reapply_pending
+                && active_lease_target.is_none()
+                && (*st.transition_status == TransitionStatus::PartialDegraded
+                    || (*st.transition_status == TransitionStatus::Unknown
+                        && can_converge_unknown));
+            let status_changed = ((active_lease_target.is_some() || mode_reapply_pending)
                 && *st.transition_status != TransitionStatus::Unknown
-                && *st.transition_status != TransitionStatus::PartialDegraded;
+                && *st.transition_status != TransitionStatus::PartialDegraded)
+                || can_converge_status;
             let committed_changed = active_lease_target.is_none()
                 && st.applied.committed_profile_id.as_deref() != expected_committed;
             if !base_changed
@@ -1037,10 +1086,7 @@ impl UccdFacade {
                     if *st.transition_status != TransitionStatus::Unknown {
                         *st.transition_status = TransitionStatus::PartialDegraded;
                     }
-                } else if *st.transition_status == TransitionStatus::PartialDegraded
-                    || (*st.transition_status == TransitionStatus::Unknown
-                        && !st.applied.durability_unknown)
-                {
+                } else if can_converge_status {
                     *st.transition_status = TransitionStatus::Converged;
                 }
             } else {
@@ -1321,6 +1367,46 @@ impl UccdFacade {
             self.thermal_safety_state(),
             ThermalSafetyState::Emergency | ThermalSafetyState::SensorInvalid
         )
+    }
+
+    fn can_converge_from_unknown(
+        &self,
+        lifecycle: ucc_contracts::LifecycleState,
+        thermal_safety: ThermalSafetyState,
+        durability_unknown: bool,
+    ) -> bool {
+        lifecycle == ucc_contracts::LifecycleState::Running
+            && !matches!(
+                thermal_safety,
+                ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
+            )
+            && !durability_unknown
+            && HardwareDomain::ALL.iter().all(|&d| {
+                !matches!(
+                    self.arbiter.domain_health(d),
+                    HardwareHealth::Poisoned | HardwareHealth::Degraded
+                )
+            })
+    }
+
+    /// Returns a reference to the `DisplayDeviceController` for display and lid state synchronization.
+    #[must_use]
+    pub fn display_controller(&self) -> &ucc_daemon_core::controllers::DisplayDeviceController {
+        &self.display_controller
+    }
+
+    /// Executes a profile transaction via `ProfileTxEngine` with durable intent logging,
+    /// readback verification, conditional compensation, and `StateStore` commit.
+    #[must_use]
+    pub fn execute_profile_tx<FP>(
+        &self,
+        req: ucc_daemon_core::TxRequest,
+        persist_fn: FP,
+    ) -> ucc_daemon_core::TxExecutionReport
+    where
+        FP: FnOnce() -> ucc_daemon_core::PersistOutcome,
+    {
+        self.tx_engine.execute(req, persist_fn)
     }
 
     /// Returns a reference to the underlying `DeterministicClock`.

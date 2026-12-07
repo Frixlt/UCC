@@ -85,7 +85,7 @@
 - `Read` = `com.uniwill.uccd.read`
 - `Control` = `com.uniwill.uccd.control`
 - `ManageHardware` = `com.uniwill.uccd.manage-hardware`
-- `Control | ManageHardware*` = динамическая эскалация с `Control` до `ManageHardware` по правилам раздела 2 (профили с привилегированными параметрами, кривые вентиляторов с помпой или нулевой скоростью WC, `EnableWaterCooler(false)`, `SetWaterCoolerFanSpeed(0)`, `SetWaterCoolerAutoControl(false)`).
+- `Control | ManageHardware*` = динамическая эскалация с `Control` до `ManageHardware` по правилам раздела 2 (профили с привилегированными параметрами, кривые вентиляторов с помпой или нулевой скоростью (CPU/GPU/WC), `EnableWaterCooler(false)`, `SetWaterCoolerFanSpeed(0)`, `SetWaterCoolerAutoControl(false)`).
 
 ### 3.1. Система, информация об устройстве и диагностика (10 методов)
 

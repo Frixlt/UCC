@@ -12,6 +12,7 @@
 #include <QJsonDocument>
 #include <QColorDialog>
 #include <QPointer>
+#include <QShowEvent>
 #include <QWheelEvent>
 namespace ucc {
 namespace {
@@ -123,6 +124,8 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
       if(isVisible()) {
         m_statusOp.invalidateReads();
         showStatus();
+      } else {
+        m_statusRefreshPending=true;
       }
     });
   }
@@ -132,6 +135,17 @@ void LightbarTab::resetAsyncOps() {
   m_op.reset();
   m_testOp.reset();
   m_statusOp.reset();
+  m_statusRefreshPending=false;
+}
+void LightbarTab::showEvent(QShowEvent *event) {
+  QWidget::showEvent(event);
+  if(m_statusRefreshPending) {
+    m_statusRefreshPending=false;
+    if(m_client && m_client->isConnected()) {
+      m_statusOp.invalidateReads();
+      showStatus();
+    }
+  }
 }
 void LightbarTab::setControlsEnabled(bool enabled) {
   const bool interactive=enabled && !readOnlyPreview && !m_op.busy && m_client && m_client->isConnected();

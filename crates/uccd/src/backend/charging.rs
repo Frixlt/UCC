@@ -1864,7 +1864,8 @@ impl LiveUccdBackend {
                 return serde_json::to_string(&parsed).unwrap_or_else(|_| "[]".to_string());
             }
         }
-        let vals: Vec<i32> = (0..=99).collect();
+        let vals: Vec<u8> =
+            (ucc_core::CHARGE_START_THRESHOLD_MIN..=ucc_core::CHARGE_START_THRESHOLD_MAX).collect();
         serde_json::to_string(&vals).unwrap_or_else(|_| "[]".to_string())
     }
 
@@ -1886,7 +1887,8 @@ impl LiveUccdBackend {
                 return serde_json::to_string(&parsed).unwrap_or_else(|_| "[]".to_string());
             }
         }
-        let vals: Vec<i32> = (1..=100).collect();
+        let vals: Vec<u8> =
+            (ucc_core::CHARGE_END_THRESHOLD_MIN..=ucc_core::CHARGE_END_THRESHOLD_MAX).collect();
         serde_json::to_string(&vals).unwrap_or_else(|_| "[]".to_string())
     }
 }

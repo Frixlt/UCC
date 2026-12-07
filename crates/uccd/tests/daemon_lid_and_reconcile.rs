@@ -12,6 +12,7 @@
 
 use serde_json::json;
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -490,12 +491,17 @@ fn v2_p2_02_prepare_sleep_recovers_from_corrupted_safe_snapshot() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("ucc-sleep");
     std::fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let snap_path = dir.join("sleep-state.json");
     std::fs::write(&snap_path, b"{corrupt json!!!").unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&snap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
+    #[cfg(unix)]
     let uid = unsafe { nix::libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0;
     let store = SleepStateStore::new(&snap_path, uid);
     let ops = MockSleepOps {
         active: true,
@@ -511,11 +517,14 @@ fn v2_p2_02_prepare_sleep_recovers_from_corrupted_safe_snapshot() {
     assert!(loaded.cooler_enabled);
 
     // Unsafe permissions (0o644) must still be rejected.
-    std::fs::set_permissions(&snap_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(
-        prepare_sleep(&store, &ops).is_err(),
-        "V2-P2-02: unsafe permissions must still fail prepare_sleep"
-    );
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(&snap_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            prepare_sleep(&store, &ops).is_err(),
+            "V2-P2-02: unsafe permissions must still fail prepare_sleep"
+        );
+    }
 }
 
 #[test]
@@ -585,7 +594,13 @@ impl Sysfs for StrictCpufreqSysfs {
 
     fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
         if self.ebusy_paths.lock().unwrap().contains(path) {
+            #[cfg(unix)]
             return Err(std::io::Error::from_raw_os_error(nix::libc::EBUSY));
+            #[cfg(not(unix))]
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                "EBUSY",
+            ));
         }
         // Enforce kernel cpufreq invariant: scaling_min_freq <= scaling_max_freq.
         if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
@@ -597,7 +612,13 @@ impl Sysfs for StrictCpufreqSysfs {
                         .and_then(|v| v.trim().parse::<u32>().ok()),
                 ) {
                     if new_max < cur_min {
+                        #[cfg(unix)]
                         return Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL));
+                        #[cfg(not(unix))]
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "EINVAL",
+                        ));
                     }
                 }
             } else if fname == "scaling_min_freq" {
@@ -608,7 +629,13 @@ impl Sysfs for StrictCpufreqSysfs {
                         .and_then(|v| v.trim().parse::<u32>().ok()),
                 ) {
                     if new_min > cur_max {
+                        #[cfg(unix)]
                         return Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL));
+                        #[cfg(not(unix))]
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "EINVAL",
+                        ));
                     }
                 }
             }

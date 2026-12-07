@@ -2858,17 +2858,23 @@ impl LiveUccdBackend {
             });
         }
         let skip_hw = ucc_config::is_read_only_preview() || self.is_vendor_unsupported();
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.sleep_epoch.load(Ordering::SeqCst) != epoch || self.write_aborted_by_shutdown() {
-            return;
+        {
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.sleep_epoch.load(Ordering::SeqCst) != epoch || self.write_aborted_by_shutdown()
+            {
+                return;
+            }
+            if !skip_hw {
+                *self.lock_mutex(&self.temporary_fan_curves) = None;
+                *self.lock_mutex(&self.temporary_saved_fan_profile_id) = None;
+                self.fan_boost_hotkey_active.store(false, Ordering::SeqCst);
+                self.lock_mutex(&self.fan_controller)
+                    .clear_temporary_curves();
+            }
         }
-        if !skip_hw {
-            *self.lock_mutex(&self.temporary_fan_curves) = None;
-            *self.lock_mutex(&self.temporary_saved_fan_profile_id) = None;
-            self.fan_boost_hotkey_active.store(false, Ordering::SeqCst);
-            self.lock_mutex(&self.fan_controller)
-                .clear_temporary_curves();
-        }
+        // R3-W3-1: Drop `hw_reconcile_lock` before `suspend_with_platform` so a mutator holding
+        // `PhysicalBus::EcAcpi` and waiting on `hw_reconcile_lock` cannot AB-BA deadlock with
+        // `suspend_with_platform -> execute_lifecycle_handoff(Ec)`.
         let lc_before = self.facade.state_store().snapshot().observed.lifecycle;
         let (suspend_res, ran_p0_triad) = self
             .facade
@@ -2991,6 +2997,7 @@ impl LiveUccdBackend {
                 }
             } else {
                 let lid_closed = self.is_lid_closed();
+                let _ = self.facade.display_controller().set_lid_closed(lid_closed);
                 let _ = lb.set_lid_closed(lid_closed);
                 if !lid_closed {
                     let _ = lb.on_resume();
@@ -3168,6 +3175,10 @@ impl LiveUccdBackend {
                 let _ = self.facade.mark_reconciled();
             }
             self.set_activation_pending(false);
+            let _ = self
+                .facade
+                .display_controller()
+                .set_lid_closed(self.is_lid_closed());
             if !self.is_lid_closed() {
                 if self.lightbar_resume_pending.load(Ordering::SeqCst)
                     && !ucc_config::is_read_only_preview()
@@ -3254,6 +3265,9 @@ impl LiveUccdBackend {
             // full power-state hardware reconciliation (or expired temp-profile rollback).
             if reconcile_power && !applied_profile {
                 applied_profile = self.reconcile_power_state_checked(true, true);
+                if applied_profile && !self.is_vendor_unsupported() {
+                    let _ = self.facade.mark_reconciled();
+                }
             }
             if !applied_profile {
                 let active = self.read_rw(&self.active_profile).clone();

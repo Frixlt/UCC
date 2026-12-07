@@ -198,16 +198,23 @@ fn validate_charging_thresholds(
     context: &str,
 ) -> Result<(), ConfigError> {
     if let Some(start) = start {
-        if !(20..=95).contains(&start) {
+        if !(ucc_core::CHARGE_START_THRESHOLD_MIN..=ucc_core::CHARGE_START_THRESHOLD_MAX)
+            .contains(&start)
+        {
             return Err(ConfigError::Validation(format!(
-                "Invalid {context} charge start threshold: {start} not in 20..=95"
+                "Invalid {context} charge start threshold: {start} not in {}..={}",
+                ucc_core::CHARGE_START_THRESHOLD_MIN,
+                ucc_core::CHARGE_START_THRESHOLD_MAX
             )));
         }
     }
     if let Some(end) = end {
-        if !(20..=100).contains(&end) {
+        if !(ucc_core::CHARGE_END_THRESHOLD_MIN..=ucc_core::CHARGE_END_THRESHOLD_MAX).contains(&end)
+        {
             return Err(ConfigError::Validation(format!(
-                "Invalid {context} charge end threshold: {end} not in 20..=100"
+                "Invalid {context} charge end threshold: {end} not in {}..={}",
+                ucc_core::CHARGE_END_THRESHOLD_MIN,
+                ucc_core::CHARGE_END_THRESHOLD_MAX
             )));
         }
     }

@@ -1309,6 +1309,7 @@ impl DaemonRuntime {
                             let mut suppressed_errs: u64 = 0;
                             let mut last_win_lock_trigger: Option<Instant> = None;
                             let mut last_dc_adapter_trigger: Option<Instant> = None;
+                            #[cfg(target_os = "linux")]
                             let mut more_pending = true;
 
                             'poll_loop: loop {
@@ -1430,11 +1431,15 @@ impl DaemonRuntime {
                                 let Some(_op_guard) = wmi_backend.enter_worker_hw_op() else {
                                     break;
                                 };
+                                #[cfg(target_os = "linux")]
                                 let mut drained_events = 0usize;
                                 for _ in 0..16 {
                                     match wmi_backend.poll_uwcc_wmi_event() {
                                         Ok(Some(evt)) => {
-                                            drained_events += 1;
+                                            #[cfg(target_os = "linux")]
+                                            {
+                                                drained_events += 1;
+                                            }
                                             // Ignore pure keyboard-LED/background OSD notifications.
                                             if matches!(
                                                 evt.code,
@@ -1614,6 +1619,7 @@ impl DaemonRuntime {
                                         }
                                     }
                                 }
+                                #[cfg(target_os = "linux")]
                                 if drained_events == 16 {
                                     more_pending = true;
                                 }
