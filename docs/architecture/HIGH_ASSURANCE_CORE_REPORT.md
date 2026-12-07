@@ -11,7 +11,8 @@
 - **Branch:** `ha/agent1-core-v1.2.0`
 - **Base Commit:** `b3e1509` (`origin/phase3/v1.2.0`)
 - **HA-11 Regression Closure Commit:** `be00e59`
-- **Verified Code & Verification Suites Commit:** `2647286`
+- **Initial Wave HA Code & Suites Commit:** `2647286`
+- **Cold-Eyes Verified Code & Suites Commit:** `0192738`
 - **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `x86_64-unknown-linux-gnu` (stable)
 - **Checked Components (Agent 1 Ownership — 5 Crates):**
   1. `crates/ucc-contracts/` (`#![forbid(unsafe_code)]`, 0 `unsafe` blocks)
@@ -19,7 +20,7 @@
   3. `crates/ucc-daemon-core/` (`#![forbid(unsafe_code)]`, 0 `unsafe` blocks; 23/23 source files `<= 800` non-test LOC)
   4. `crates/ucc-hardware/` (Unix + Windows hardware backends, FFI, EC/UWCC, NVML, DRM KMS, EFI, BLE cooler, fan/CPU controllers)
   5. `crates/ucc-lighting/` (Linux hidraw + Windows HID lighting transports, `HandleSlotCache`)
-- **Gate Status at `2647286`:**
+- **Gate Status at `0192738`:**
   - `cargo fmt --all -- --check`: **PASS**
   - `cargo clippy -p ucc-contracts -p ucc-core -p ucc-daemon-core -p ucc-hardware -p ucc-lighting --all-targets -- -D warnings`: **PASS** (0 warnings)
   - `cargo test -p ucc-contracts -p ucc-core -p ucc-daemon-core -p ucc-hardware -p ucc-lighting`: **PASS** (0 failed)
@@ -44,7 +45,7 @@
 | **P04** | `C01`, `C02` | Ownership state transitions (`Free -> Claimed -> Revoking/Fenced -> Free`, `Poisoned` terminal) | `arbiter.rs:367-435` | **VERIFIED** (`ha01_p3_p4_p11_p12_lifecycle_m16_order_and_bounded_p0_lane`) |
 | **P05** | `C05` | 11-state `WriteState` graph is a strict DAG (0 cycles), all states reachable from `NotStarted`, `is_terminal` == out-degree 0, `TxJournal` rejects backwards regressions | `ucc-core/src/execution.rs:100-145`, `journal.rs:410-445` | **VERIFIED** (`ha01_p5_write_state_dag_exhaustive_and_journal_transition_soundness`, 11×11 Floyd-Warshall + journal test) |
 | **P06** | `C05` | `StateStore` RYW + stale P4 telemetry guard rejects every stale `(committed_gen, committed_at_ns, sample_started_at_ns, sampled_gen)` tuple | `state.rs:656-760` | **VERIFIED** (`ha01_p6_state_store_ryw_and_stale_p4_exhaustive`, exhaustive 72-tuple Cartesian product) |
-| **P07** | `C01`, `C02`, `C06` | `LeaseManager` strict priority lattice (`Safety > HardwareKey > User > Auto > Plugin`), session anti-resurrection, expired lease `renew()` rejected | `lease.rs:34-445`, `lease_ops.rs:38-122` | **VERIFIED** (`ha01_p7_lease_priority_lattice_anti_resurrection_and_expired_renew`) |
+| **P07** | `C01`, `C02`, `C06` | `LeaseManager` strict priority lattice (`Safety > HardwareKey > User > Auto > Plugin`), session anti-resurrection, expired lease `renew()` rejected | `lease.rs:34-445`, `lease_ops.rs:38-121` | **VERIFIED** (`ha01_p7_lease_priority_lattice_anti_resurrection_and_expired_renew`) |
 | **P08** | `C06` | `IdempotencyCache` FIFO boundedness (64/principal, 512 global), digest conflict detection, bounded waiter timeout (`MAX_ACTION_DEADLINE_MS`) | `idempotency.rs:10-275`, `executor.rs:547-615` | **VERIFIED** (`executor_eventbus_and_controllers.rs` + `executor.rs:597-620`) |
 | **P09** | `C04`, `C05` | `ProfileTxEngine` never performs blind rollback on `OutcomeUnknown`; reverse-order compensation on confirmed failure; stale generation short-circuit | `tx.rs:110-590` | **VERIFIED** (`tx_fault_matrix_and_journal.rs` + `ha05_m04`) |
 | **P10** | `C05` | `TxJournal` append+`fsync` precedes hardware write; torn-tail recovery uses `set_len` (no `O_TRUNC`); schema downgrade fails closed | `journal.rs:215-405` | **VERIFIED** (`tx_fault_matrix_and_journal.rs`) |
@@ -93,26 +94,26 @@ Across all 5 Agent 1 crates, all mutexes/rwlocks form a **strict cycle-free Dire
 Level 0 (Ingress Serialization):
   ActionExecutor::dispatch_lock
     ├──> Level 1 (State / Lease / Idempotency — never nest into each other):
-    │      ├── StateStore::write_lock (ArcSwap readers are lock-free)
+    │      ├── StateStore::writer_lock (ArcSwap readers are lock-free)
     │      ├── LeaseManager::state
     │      ├── ActionExecutor::idempotency (paired with idempotency_cv)
-    │      └── CapabilityRegistry::write_lock (ArcSwap readers are lock-free)
+    │      └── CapabilityRegistry::writer_lock (ArcSwap readers are lock-free)
     └──> Level 2 (Hardware Execution):
-           └── HardwareArbiter::domains[i].queue_mu (paired with queue_cv; NEVER held across task `op()` execution!)
+           └── HardwareArbiter::domains[i].queue (`Arc<(Mutex<DomainQueue>, Condvar)>`; NEVER held across task `op()` execution!)
                  └── Level 3 (Backend Transport Locks — acquired only inside worker `op()`):
-                       ├── UwccBackend::ec_lock -> UwccBackend::deadman_lease
+                       ├── UwccBackend::ec_rmw_lock -> UwccBackend::deadman_lease
                        ├── FanWorkerHandle::io_lock (independent of FanWorkerHandle::shared)
                        ├── NvmlWrapper::session_lock (RwLock)
                        ├── HandleSlotCache::slots -> HandleSlotCache::slot[key] (slots released before acquiring slot[key])
                        └── Win32WmiEcTransport::worker
 ```
 
-- **Reentrant Arbiter Guard:** `HardwareArbiter` uses thread-local `CURRENT_ARBITER_DOMAIN` to reject any worker-to-arbiter reentrant call with `ArbiterError::ReentrantCall`, making cross-domain worker deadlock structurally impossible.
-- **Condvar Wakeup Hygiene:** All 5 `Condvar` sites (`arbiter.rs`, `executor.rs`, `fan_controller.rs`, `arbiter_shutdown.rs`) mutate the predicate under the paired `Mutex` before calling `notify_one`/`notify_all` — zero lost wakeups.
+- **Reentrant Arbiter Guard:** `HardwareArbiter` uses thread-local `CURRENT_WORKER_DOMAIN` to reject any worker-to-arbiter reentrant call with `ArbiterError::ReentrantCall`, making cross-domain worker deadlock structurally impossible.
+- **Condvar Wakeup Hygiene:** All 7 `Condvar` primitives across 4 defining files (`arbiter.rs`, `executor.rs`, `lifecycle.rs`, `fan_controller.rs`) mutate the predicate under the paired `Mutex` before calling `notify_one`/`notify_all` — zero lost wakeups.
 - **Atomic Happens-Before & ABA Freedom:**
   - `FenceState::epoch` (`AtomicU64`, `AcqRel`/`Acquire`): strictly monotonic 64-bit counter (no ABA for >584 years at 1 GHz).
-  - `FenceState::p0_latch` (`AtomicBool`, `Release`/`Acquire`) and `p0_pending[6]` (`AtomicUsize`, `AcqRel`/`Acquire`): paired with `queue_mu` so P0 visibility precedes worker dequeue.
-  - `StateStore` (`ArcSwap<StateSnapshot>`): copy-on-write publication under `write_lock` guarantees lock-free linearizable reads.
+  - `FenceState::p0_latch` (`AtomicBool`, `Release`/`Acquire`) and `p0_pending[6]` (`AtomicUsize`, `AcqRel`/`Acquire`): paired with `DomainExecutor::queue` mutex so P0 visibility precedes worker dequeue.
+  - `StateStore` (`ArcSwap<StateSnapshot>`): copy-on-write publication under `writer_lock` guarantees lock-free linearizable reads.
 - **Defect Closed (`HA-03-P2`, `2647286`):** `FanWorkerHandle::drop` no longer blocks Tokio async worker threads when dropped without awaiting `shutdown()`.
 
 ---
@@ -210,7 +211,7 @@ Every queue, cache, buffer, thread pool, file descriptor pool, retry loop, and t
 | **EINTR syscall retry loops** | `ioctl.rs:216`, `drm_kms.rs:248`, `efi_mux.rs:141` | `MAX_EINTR_RETRIES = 16` (**FIXED P2**) | Returns `EINTR` error once exhausted |
 | **Win32 display & HID enumeration** | `windows_display.rs:663`, `windows_hid.rs:940` | `MAX_DISPLAY_MODES = 512`, `MAX_HID_DEVICES = 512` (**FIXED P2**) | Bounded `while idx < MAX_*` loop |
 | **Windows WMI worker channel** | `windows_wmi.rs:2205-2285` | `sync_channel(1)`, `recv_timeout(5 s)`, detach on timeout (**FIXED P2**) | Returns `PlatformError::Unavailable`, never hangs `Drop` |
-| **NVML init retry / CPU warn sets / Lid callbacks** | `nvml.rs:1189`, `cpu/worker.rs:215`, `windows_lid.rs:350` | `MAX_INIT_ATTEMPTS = 4`, `64` warned tokens, `MAX_LID_CALLBACKS = 64` (**FIXED P3**) | Fails closed / skips excess insertions |
+| **NVML init retry / CPU warn sets / Lid callbacks** | `nvml.rs:1192`, `cpu/worker.rs:215`, `windows_lid.rs:350` | `MAX_INIT_ATTEMPTS = 4`, `64` warned tokens, `MAX_LID_CALLBACKS = 64` (**FIXED P3**) | Fails closed / skips excess insertions |
 | **HID open handle cache** | `ucc-lighting/src/handle_cache.rs:79-94` | Hard cap `MAX_OPEN_HANDLES = 16` (**FIXED P3**) | Returns `LightingError::Unavailable` when all 16 slots active |
 | **Worker threads** | `arbiter.rs:206`, `fan_controller.rs:561` | Fixed `6` arbiter OS threads + `1` fan blocking task | Joined within `<= 200 ms` shutdown budget |
 
@@ -218,25 +219,25 @@ Every queue, cache, buffer, thread pool, file descriptor pool, retry loop, and t
 
 ## 9. HA-08 — Performance Engineering & Reproducible Benchmarks
 
-- **Methodology:** Executed release-optimized (`--release`) benchmark suite `crates/ucc-daemon-core/tests/ha_perf_bench.rs` at commit `2647286` on Linux `x86_64` (`rustc 1.99.1`), measuring monotonic `Instant::now()` per-operation latency across `N` iterations and `/proc/self/status` `VmRSS`.
+- **Methodology:** Executed release-optimized (`--release`) benchmark suite `crates/ucc-daemon-core/tests/ha_perf_bench.rs` at commit `0192738` on Linux `x86_64` (`rustc 1.99.1`), measuring monotonic `Instant::now()` per-operation latency across `N` iterations and `/proc/self/status` `VmRSS`.
 - **Reproduction Command:**
   ```bash
   cargo test --release -p ucc-daemon-core --test ha_perf_bench -- --ignored --nocapture
   ```
-- **Measured Results (`2647286`):**
+- **Measured Results (`0192738`):**
 
 | Benchmark | Samples (`N`) | P50 | P95 | P99 | P99.9 | Max | Budget / Target |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `state_store_load` (lock-free `ArcSwap`) | 20,000 | **37 ns** | **38 ns** | **39 ns** | **40 ns** | 5.06 µs | `< 1 µs` (**PASS**) |
-| `state_store_commit_transition` | 10,000 | **356 ns** | **379 ns** | **419 ns** | **771 ns** | 9.37 µs | `< 50 µs` (**PASS**) |
-| `arbiter_execute_sync_p2` (thread hop) | 2,000 | **9.91 µs** | **10.17 µs** | **15.31 µs** | **19.95 µs** | 60.23 µs | `< 1 ms` (**PASS**) |
-| `arbiter_execute_sync_p0` (thread hop) | 2,000 | **9.77 µs** | **10.55 µs** | **14.88 µs** | **18.02 µs** | 21.54 µs | `< 1 ms` (**PASS**) |
-| `lease_acquire_resolve_release` | 5,000 | **411 ns** | **440 ns** | **454 ns** | **6.10 µs** | 30.87 µs | `< 50 µs` (**PASS**) |
-| `action_executor_idempotency_hit` | 5,000 | **173 ns** | **254 ns** | **340 ns** | **640 ns** | 6.48 µs | `< 10 µs` (**PASS**) |
-| `tx_journal_append_batch_fsync` (real `fsync`) | 200 | **1.52 ms** | **2.09 ms** | **2.90 ms** | **3.09 ms** | 11.47 ms | `< 50 ms` (**PASS**) |
-| `lifecycle_safe_state_shutdown` (M16 P0 triad + 6 joins) | 30 | **96.5 µs** | **163.5 µs** | **224.0 µs** | **224.0 µs** | 713.0 µs | `<= 250 ms` (**PASS**, 350× headroom) |
+| `state_store_load` (lock-free `ArcSwap`) | 20,000 | **37 ns** | **39 ns** | **43 ns** | **51 ns** | 3.62 µs | `< 1 µs` (**PASS**) |
+| `state_store_commit_transition` | 10,000 | **354 ns** | **371 ns** | **376 ns** | **427 ns** | 10.30 µs | `< 50 µs` (**PASS**) |
+| `arbiter_execute_sync_p2` (thread hop) | 2,000 | **11.02 µs** | **12.12 µs** | **17.11 µs** | **23.59 µs** | 42.36 µs | `< 1 ms` (**PASS**) |
+| `arbiter_execute_sync_p0` (thread hop) | 2,000 | **10.94 µs** | **12.12 µs** | **16.28 µs** | **26.60 µs** | 84.04 µs | `< 1 ms` (**PASS**) |
+| `lease_acquire_resolve_release` | 5,000 | **420 ns** | **453 ns** | **474 ns** | **4.77 µs** | 30.01 µs | `< 50 µs` (**PASS**) |
+| `action_executor_idempotency_hit` (verified `Applied`) | 5,000 | **1.38 µs** | **1.43 µs** | **1.94 µs** | **7.58 µs** | 45.32 µs | `< 10 µs` (**PASS**) |
+| `tx_journal_append_batch_fsync` (real `fsync`) | 200 | **1.48 ms** | **1.91 ms** | **2.08 ms** | **2.42 ms** | 23.09 ms | `< 50 ms` (**PASS**) |
+| `lifecycle_safe_state_shutdown` (M16 P0 triad + 6 joins) | 30 | **102.6 µs** | **127.9 µs** | **164.7 µs** | **164.7 µs** | 594.5 µs | `<= 250 ms` (**PASS**, 420× headroom) |
 
-- **Memory Footprint (`VmRSS`):** `2,828 KiB` start -> `3,664 KiB` end (**+836 KiB** delta across 44,230 operations; zero unbounded growth).
+- **Memory Footprint (`VmRSS`):** `2,728 KiB` start -> `3,708 KiB` end (**+980 KiB** delta across 44,230 operations; zero unbounded growth).
 
 ---
 
