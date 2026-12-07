@@ -755,3 +755,91 @@ fn issue53_release_workflow_routes_rc_staging_and_protects_ga_and_pages_channels
         "publish-arch-repo job must prevent prerelease tags from deploying to production Pages"
     );
 }
+
+/// A4-RC-004: CI must build and stage `ucc-session-agent` on the exact same SHA alongside
+/// `interop_daemon` and `ucc-import-check`, pass `-DUCC_SESSION_AGENT_BIN=` to CMake, and
+/// `tests/CMakeLists.txt` must stage it via POST_BUILD or fail with FATAL_ERROR under
+/// `UCC_STRICT_TEST_DEPS` when missing.
+#[test]
+fn a4_rc_004_ci_and_cmake_enforce_mandatory_session_agent_prerequisite() {
+    let root = workspace_root();
+
+    let build_yml = filter_hash_comment_lines(
+        &fs::read_to_string(root.join(".github/workflows/build.yml"))
+            .expect("read .github/workflows/build.yml"),
+    );
+
+    let fixtures_pos = build_yml
+        .find("\n  rust-interop-fixtures:\n")
+        .expect("build.yml must define rust-interop-fixtures job");
+    let msrv_pos = build_yml
+        .find("\n  rust-msrv:\n")
+        .expect("build.yml must define rust-msrv job");
+    let build_pos = build_yml
+        .find("\n  build:\n")
+        .expect("build.yml must define build job");
+    let badges_pos = build_yml
+        .find("\n  publish-badges:\n")
+        .expect("build.yml must define publish-badges job");
+
+    let fixtures_block = &build_yml[fixtures_pos..msrv_pos];
+    let build_block = &build_yml[build_pos..badges_pos];
+
+    assert!(
+        fixtures_block.contains("-p ucc-session-agent --bin ucc-session-agent"),
+        "rust-interop-fixtures must build `-p ucc-session-agent --bin ucc-session-agent` on the same SHA"
+    );
+    assert!(
+        fixtures_block.contains("cp target/debug/ucc-session-agent ci-interop/ucc-session-agent"),
+        "rust-interop-fixtures must stage target/debug/ucc-session-agent into ci-interop/ucc-session-agent"
+    );
+    assert!(
+        fixtures_block.contains("test -x ci-interop/ucc-session-agent"),
+        "rust-interop-fixtures must verify ci-interop/ucc-session-agent is executable via test -x"
+    );
+
+    assert!(
+        build_block.contains(
+            "chmod +x ci-interop/interop_daemon ci-interop/ucc-import-check ci-interop/ucc-session-agent"
+        ),
+        "build job must chmod +x all three CI interop prerequisites including ucc-session-agent"
+    );
+    assert!(
+        build_block.contains(r#"test -x "ci-interop/$bin""#),
+        "build job must fail fast with test -x if any CI prerequisite binary is missing or non-executable"
+    );
+    assert!(
+        build_block
+            .matches(r#"-DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent""#)
+            .count()
+            >= 3,
+        r#"build job must pass -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent" to all CMake test configure steps"#
+    );
+    assert!(
+        build_block
+            .contains(r#"UCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent""#)
+            && build_block.contains("UCC_REQUIRE_SESSION_AGENT_TEST=1"),
+        "build job CTest step must export UCC_SESSION_AGENT_BIN and UCC_REQUIRE_SESSION_AGENT_TEST=1"
+    );
+
+    let tests_cmake = filter_hash_comment_lines(
+        &fs::read_to_string(root.join("tests/CMakeLists.txt")).expect("read tests/CMakeLists.txt"),
+    );
+
+    assert!(
+        tests_cmake.contains("set(UCC_SESSION_AGENT_BIN"),
+        "tests/CMakeLists.txt must define UCC_SESSION_AGENT_BIN cache variable"
+    );
+    assert!(
+        tests_cmake.contains("add_custom_command(TARGET test_gui_audit POST_BUILD")
+            && tests_cmake.contains("$<TARGET_FILE_DIR:test_gui_audit>/ucc-session-agent"),
+        "tests/CMakeLists.txt must stage UCC_SESSION_AGENT_BIN via POST_BUILD to $<TARGET_FILE_DIR:test_gui_audit>/ucc-session-agent"
+    );
+    assert!(
+        tests_cmake.contains("elseif(UCC_STRICT_TEST_DEPS)")
+            && tests_cmake.contains(
+                r#"message(FATAL_ERROR "UCC_STRICT_TEST_DEPS=ON requires -DUCC_SESSION_AGENT_BIN=<path>"#
+            ),
+        "tests/CMakeLists.txt must fail with FATAL_ERROR under UCC_STRICT_TEST_DEPS when UCC_SESSION_AGENT_BIN is missing"
+    );
+}
