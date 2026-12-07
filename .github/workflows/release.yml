@@ -91,6 +91,8 @@ jobs:
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast | tee /tmp/sim-mode-a-tests.log
+          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-verify --test ha3_09_verifier_mutation | tee -a /tmp/sim-mode-a-tests.log
+          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-runtime --test ha3_high_assurance_tests | tee -a /tmp/sim-mode-a-tests.log
 
       - name: Run cargo audit & cargo deny check
         run: |
@@ -141,9 +143,9 @@ jobs:
           static_assert(sizeof(uwcc_heartbeat) == 24);
           UAPI_CXX_EOF
           rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
-          rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
+          rustc --edition 2021 -D warnings --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
           /tmp/uwcc_ring_buffer_test | tee /tmp/uwcc-kernel-tests.log
-          rustc --edition 2021 --test - -o /tmp/uwcc_validation_test <<EOF
+          rustc --edition 2021 -D warnings --test - -o /tmp/uwcc_validation_test <<EOF
           #[path = "${PWD}/kernel/uwcc-rs/src/validation_gen.rs"]
           mod validation_gen;
           #[path = "${PWD}/kernel/uwcc-rs/src/validation.rs"]

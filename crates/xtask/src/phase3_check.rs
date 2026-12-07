@@ -1519,13 +1519,13 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
             Component::Prefix(p) => out.push(p.as_os_str()),
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
                     out.pop();
-                } else {
-                    out.push(comp.as_os_str());
                 }
-            }
+                Some(Component::RootDir) => {}
+                _ => out.push(comp.as_os_str()),
+            },
             Component::Normal(c) => out.push(c),
         }
     }
@@ -1728,12 +1728,16 @@ fn collect_cfg_test_out_of_line_mod_targets(
     parent_file: &Path,
     comment_stripped: &str,
     force_all_mods_test: bool,
+    loaded_via_path_attr: bool,
     excluded_files: &mut BTreeSet<PathBuf>,
     excluded_dirs: &mut BTreeSet<PathBuf>,
+    path_loaded_files: &mut BTreeSet<PathBuf>,
 ) -> bool {
     let mut changed = false;
-    let file_base_dir = {
-        let parent_dir = parent_file.parent().unwrap_or_else(|| Path::new(""));
+    let parent_dir = parent_file.parent().unwrap_or_else(|| Path::new(""));
+    let file_base_dir = if loaded_via_path_attr {
+        parent_dir.to_path_buf()
+    } else {
         match parent_file.file_name().and_then(|s| s.to_str()) {
             Some("lib.rs" | "main.rs" | "mod.rs") => parent_dir.to_path_buf(),
             _ => parent_dir.join(parent_file.file_stem().unwrap_or_default()),
@@ -1744,7 +1748,7 @@ fn collect_cfg_test_out_of_line_mod_targets(
     let len = bytes.len();
     let mut i = 0usize;
     let mut brace_depth = 0usize;
-    let mut inline_mod_stack: Vec<(usize, String, bool)> = Vec::new();
+    let mut inline_mod_stack: Vec<(usize, String, bool, bool)> = Vec::new();
     let mut file_is_cfg_test = force_all_mods_test;
     let mut pending_cfg_test = false;
     let mut pending_path: Option<String> = None;
@@ -1809,7 +1813,7 @@ fn collect_cfg_test_out_of_line_mod_targets(
             brace_depth = brace_depth.saturating_sub(1);
             while inline_mod_stack
                 .last()
-                .is_some_and(|(d, _, _)| *d >= brace_depth)
+                .is_some_and(|(d, _, _, _)| *d >= brace_depth)
             {
                 inline_mod_stack.pop();
             }
@@ -1840,26 +1844,33 @@ fn collect_cfg_test_out_of_line_mod_targets(
                         if p_after < len && bytes[p_after] == b';' {
                             let is_test = pending_cfg_test
                                 || file_is_cfg_test
-                                || inline_mod_stack.iter().any(|(_, _, t)| *t);
+                                || inline_mod_stack.iter().any(|(_, _, t, _)| *t);
                             if is_test {
-                                let mut dir = file_base_dir.clone();
-                                for (_, seg, _) in &inline_mod_stack {
-                                    dir.push(seg);
-                                }
+                                let first_is_path_override = inline_mod_stack
+                                    .first()
+                                    .is_some_and(|(_, _, _, is_po)| *is_po);
                                 if let Some(path_attr) = pending_path.take() {
+                                    let mut dir =
+                                        if inline_mod_stack.is_empty() || first_is_path_override {
+                                            parent_dir.to_path_buf()
+                                        } else {
+                                            file_base_dir.clone()
+                                        };
+                                    for (_, seg, _, _) in &inline_mod_stack {
+                                        dir.push(seg);
+                                    }
                                     let target = normalize_lexical_path(&dir.join(path_attr));
                                     changed |= excluded_files.insert(target.clone());
-                                    if target.file_name().and_then(|s| s.to_str()) == Some("mod.rs")
-                                    {
-                                        if let Some(p) = target.parent() {
-                                            changed |= excluded_dirs.insert(p.to_path_buf());
-                                        }
-                                    } else if target.extension().and_then(|s| s.to_str())
-                                        == Some("rs")
-                                    {
-                                        changed |= excluded_dirs.insert(target.with_extension(""));
-                                    }
+                                    changed |= path_loaded_files.insert(target);
                                 } else {
+                                    let mut dir = if first_is_path_override {
+                                        parent_dir.to_path_buf()
+                                    } else {
+                                        file_base_dir.clone()
+                                    };
+                                    for (_, seg, _, _) in &inline_mod_stack {
+                                        dir.push(seg);
+                                    }
                                     changed |= excluded_files.insert(normalize_lexical_path(
                                         &dir.join(format!("{mod_name}.rs")),
                                     ));
@@ -1872,10 +1883,13 @@ fn collect_cfg_test_out_of_line_mod_targets(
                             i = p_after + 1;
                             continue;
                         } else if p_after < len && bytes[p_after] == b'{' {
+                            let is_path_override = pending_path.is_some();
+                            let seg = pending_path.take().unwrap_or_else(|| mod_name.to_string());
                             inline_mod_stack.push((
                                 brace_depth,
-                                mod_name.to_string(),
+                                seg,
                                 pending_cfg_test,
+                                is_path_override,
                             ));
                             brace_depth += 1;
                             pending_cfg_test = false;
@@ -1934,6 +1948,7 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
     // (including optional `#[path = "..."]`) and exclude their child files and directory trees.
     let mut excluded_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut excluded_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut path_loaded_files: BTreeSet<PathBuf> = BTreeSet::new();
     let comment_stripped_files: Vec<String> = raw_files
         .iter()
         .map(|(_, _, content)| preprocess_rust_source(content, false, false))
@@ -1943,12 +1958,15 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
         for ((norm_path, _, _), stripped) in raw_files.iter().zip(comment_stripped_files.iter()) {
             let already_excluded =
                 is_excluded_test_mod_path(norm_path, &excluded_files, &excluded_dirs);
+            let via_path_attr = path_loaded_files.contains(norm_path);
             changed |= collect_cfg_test_out_of_line_mod_targets(
                 norm_path,
                 stripped,
                 already_excluded,
+                via_path_attr,
                 &mut excluded_files,
                 &mut excluded_dirs,
+                &mut path_loaded_files,
             );
         }
         if !changed {
@@ -6216,6 +6234,78 @@ status = "verified"
                 &["tx_engine.execute", "controllers::"],
             ),
             2
+        );
+    }
+
+    #[test]
+    fn r20_wiring_check_path_attr_resolution_and_safety() {
+        assert_eq!(normalize_lexical_path(Path::new("/..")), PathBuf::from("/"));
+        assert_eq!(
+            normalize_lexical_path(Path::new("/a/../../b")),
+            PathBuf::from("/b")
+        );
+
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("crates/uccd/src/custom_dir")).unwrap();
+        fs::create_dir_all(tmp.path().join("docs/architecture")).unwrap();
+        fs::write(
+            tmp.path().join("crates/uccd/src/foo.rs"),
+            r#"
+#[cfg(test)]
+#[path = "foo_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "custom_dir"]
+mod inline_tests {
+    mod sub;
+}
+
+#[cfg(test)]
+#[path = "mod.rs"]
+mod self_ref_tests;
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("crates/uccd/src/foo_tests.rs"),
+            "pub fn t() { let _ = ProfileTxEngine::execute(tx); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("crates/uccd/src/custom_dir/sub.rs"),
+            "pub fn s() { let _ = HardwareArbiter::execute_sync(a); }\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("crates/uccd/src/prod.rs"),
+            "pub fn real_prod() { let _ = controllers::CoolingController::new(); }\n",
+        )
+        .unwrap();
+        fs::write(tmp.path().join("crates/uccd/src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            tmp.path().join(REQUIREMENTS_TRACEABILITY_REL_PATH),
+            r#"
+[[requirement]]
+id = "M16.CORE"
+release = "1.2.0"
+status = "verified"
+"#,
+        )
+        .unwrap();
+
+        let rep = run_wiring_check(tmp.path());
+        assert_eq!(
+            rep.targets[0].production_callers, 0,
+            "foo_tests.rs must be excluded"
+        );
+        assert_eq!(
+            rep.targets[1].production_callers, 1,
+            "prod.rs must NOT be excluded by #[path = mod.rs]"
+        );
+        assert_eq!(
+            rep.targets[2].production_callers, 0,
+            "custom_dir/sub.rs must be excluded"
         );
     }
 }

@@ -7129,6 +7129,24 @@ UNBLOCKED only here
                     )
                     self.assertEqual(errs_pre_rc, [], errs_pre_rc)
 
+                    # Round 20 [P2]: non-prerelease < 1.2.0 (e.g. 1.1.0) with empty evidence_refs
+                    # MUST ALSO be rejected under explicit --mode release-gate.
+                    m_pre12 = dict(m_rc)
+                    m_pre12["release_version"] = "1.1.0"
+                    m_pre12_path = td_path / "m_pre12.json"
+                    m_pre12_path.write_text(json.dumps(m_pre12), encoding="utf-8")
+                    errs_pre12_ga = check_arch_docs.check_candidate_manifest(
+                        repo_art,
+                        m_pre12_path,
+                        artifacts_dir=art_dir,
+                        expected_revision=rev,
+                        gate_mode="release-gate",
+                    )
+                    self.assertTrue(
+                        any("routes to `design`" in e and "--mode release-gate" in e for e in errs_pre12_ga),
+                        errs_pre12_ga,
+                    )
+
             # --- 6. [P2] check_repo_consistency honors trust_anchors_path in rc-gate ---
             with self.subTest("p2_rc_gate_honors_trust_anchors_path"):
                 full_repo = td_path / "full_repo_ta"
