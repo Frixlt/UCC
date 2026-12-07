@@ -4,7 +4,9 @@
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Read, Write};
 
-use crate::session::{StandSession, StandUiError, MAX_PLAY_BURST_STEPS};
+use crate::session::{
+    OperationStatus, PlaybackClock, PlaybackPhase, StandSession, StandUiError, MAX_PLAY_BURST_STEPS,
+};
 
 /// Interactive keyboard/command actions supported by the Stand TUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,6 +15,7 @@ pub enum TuiAction {
     StepBack,
     Play(usize),
     Pause,
+    Stop,
     Replay,
     Seek(usize),
     CreateBranch(String),
@@ -32,6 +35,7 @@ pub fn parse_tui_command(line: &str) -> Option<TuiAction> {
     match cmd {
         "n" | "step" if parts.next().is_none() => Some(TuiAction::StepForward),
         "pause" if parts.next().is_none() => Some(TuiAction::Pause),
+        "stop" if parts.next().is_none() => Some(TuiAction::Stop),
         "replay" if parts.next().is_none() => Some(TuiAction::Replay),
         "play" | "start" => match parts.next() {
             None => Some(TuiAction::Play(5)),
@@ -102,7 +106,7 @@ pub fn apply_tui_action(
             session.run_steps(steps)?;
             Ok(true)
         }
-        TuiAction::Pause => Ok(true),
+        TuiAction::Pause | TuiAction::Stop => Ok(true),
         TuiAction::Replay => {
             session.seek_to_step(0)?;
             Ok(true)
@@ -516,7 +520,7 @@ fn render_tui_frame_into(out: &mut String, session: &StandSession, width: usize)
     push_rule(out, '-', w);
 
     push_truncated_line(out, " Controls: [n] Step  [p] Back  [seek N] Seek", w);
-    push_truncated_line(out, "           [play N] [pause] [replay]", w);
+    push_truncated_line(out, "           [play N] [pause] [stop] [replay]", w);
     push_truncated_line(
         out,
         "           [branch NAME] Fork  [switch NAME] Switch",
@@ -536,6 +540,7 @@ fn render_tui_frame_into(out: &mut String, session: &StandSession, width: usize)
 pub struct TuiRunSummary {
     pub commands_processed: usize,
     pub playing: bool,
+    pub operation_status: OperationStatus,
     pub final_step: usize,
     pub terminal_restored: bool,
 }
@@ -628,21 +633,39 @@ fn read_bounded_tui_line<R: BufRead>(
 /// and guaranteeing terminal restoration on normal exit, I/O error, or panic.
 pub fn run_interactive_tui<R: BufRead, W: Write>(
     session: &mut StandSession,
+    input: R,
+    output: W,
+    width: usize,
+    use_ansi: bool,
+) -> io::Result<TuiRunSummary> {
+    let mut clock = PlaybackClock::new();
+    run_interactive_tui_with_clock(session, input, output, width, use_ansi, &mut clock)
+}
+
+/// Runs an interactive TUI command/render loop driven by an explicit [`PlaybackClock`]
+/// so callers and tests can observe live `Playing` transitions and trigger deterministic
+/// cooperative pause/stop without wall-clock sleeps.
+pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
+    session: &mut StandSession,
     mut input: R,
     mut output: W,
     width: usize,
     use_ansi: bool,
+    clock: &mut PlaybackClock,
 ) -> io::Result<TuiRunSummary> {
     let mut commands_processed = 0usize;
-    let mut playing = false;
     let clamped_w = width.clamp(60, 512);
 
     let guard = match TerminalGuard::enter(&mut output, use_ansi) {
         Ok(g) => g,
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+            let mut stopped = clock.status();
+            stopped.mark_stopped();
+            clock.set_status(stopped.clone());
             return Ok(TuiRunSummary {
                 commands_processed: 0,
-                playing: false,
+                playing: stopped.playing,
+                operation_status: stopped,
                 final_step: session.current_step(),
                 terminal_restored: false,
             });
@@ -650,17 +673,18 @@ pub fn run_interactive_tui<R: BufRead, W: Write>(
         Err(err) => return Err(err),
     };
 
-    let mut status_msg = String::from("READY (play/pause/replay/n/p/seek/branch/switch/q)");
+    let mut status_msg = String::from("READY (play/pause/stop/replay/n/p/seek/branch/switch/q)");
     let mut frame_buf = String::with_capacity(clamped_w * 8 + 512);
     let mut status_raw = String::with_capacity(clamped_w.max(128));
     loop {
+        let current_status = clock.status();
         let render_res: io::Result<()> = (|| {
             frame_buf.clear();
             if guard.use_ansi {
                 frame_buf.push_str(ANSI_CLEAR_HOME);
             }
             render_tui_frame_into(&mut frame_buf, session, clamped_w);
-            let state_tag = if playing { "PLAYING" } else { "PAUSED" };
+            let state_tag = current_status.phase.label();
             status_raw.clear();
             let _ = std::fmt::Write::write_fmt(&mut status_raw, format_args!("[{state_tag}] "));
             sanitize_terminal_text_into(&mut status_raw, &status_msg);
@@ -672,7 +696,10 @@ pub fn run_interactive_tui<R: BufRead, W: Write>(
         match render_res {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
-                playing = false;
+                clock.stop();
+                let mut stopped = clock.status();
+                stopped.mark_stopped();
+                clock.set_status(stopped);
                 break;
             }
             Err(err) => return Err(err),
@@ -680,16 +707,25 @@ pub fn run_interactive_tui<R: BufRead, W: Write>(
 
         let line = match read_bounded_tui_line(&mut input)? {
             None => {
-                playing = false;
+                clock.stop();
+                let mut stopped = clock.status();
+                stopped.mark_stopped();
+                clock.set_status(stopped);
                 break;
             }
             Some(Err(TuiLineError::TooLong)) => {
                 commands_processed += 1;
+                let mut failed = clock.status();
+                failed.mark_failed();
+                clock.set_status(failed);
                 status_msg = format!("ERR: command exceeds {MAX_TUI_LINE_BYTES} bytes");
                 continue;
             }
             Some(Err(TuiLineError::InvalidUtf8)) => {
                 commands_processed += 1;
+                let mut failed = clock.status();
+                failed.mark_failed();
+                clock.set_status(failed);
                 status_msg = "ERR: invalid UTF-8 input".to_string();
                 continue;
             }
@@ -698,25 +734,75 @@ pub fn run_interactive_tui<R: BufRead, W: Write>(
         commands_processed += 1;
         let trimmed = line.trim();
         match parse_tui_command(trimmed) {
-            Some(action) => {
-                match &action {
-                    TuiAction::Play(_) => playing = true,
-                    TuiAction::Pause
-                    | TuiAction::Replay
-                    | TuiAction::Seek(_)
-                    | TuiAction::StepBack
-                    | TuiAction::Quit => {
-                        playing = false;
-                    }
-                    _ => {}
+            Some(TuiAction::Play(steps)) => match session.play_steps(steps, clock) {
+                Ok(op_status) => {
+                    status_msg = format!(
+                        "OK (step={}, completed_steps={})",
+                        session.current_step(),
+                        op_status.last_completed_steps
+                    );
                 }
+                Err(err) => {
+                    status_msg = format!("ERR: {err}");
+                }
+            },
+            Some(TuiAction::Pause) => {
+                clock.pause();
+                let mut paused = clock.status();
+                paused.mark_paused();
+                clock.set_status(paused);
+                status_msg = format!("OK (step={})", session.current_step());
+            }
+            Some(TuiAction::Stop) => {
+                clock.stop();
+                let mut stopped = clock.status();
+                stopped.mark_stopped();
+                clock.set_status(stopped);
+                status_msg = format!("OK (step={})", session.current_step());
+            }
+            Some(TuiAction::Quit) => {
+                clock.stop();
+                let mut stopped = clock.status();
+                stopped.mark_stopped();
+                clock.set_status(stopped);
+                break;
+            }
+            Some(action) => {
+                let next_phase = match &action {
+                    TuiAction::StepForward => Some(PlaybackPhase::Completed),
+                    TuiAction::StepBack | TuiAction::Seek(_) => Some(PlaybackPhase::Paused),
+                    TuiAction::Replay => Some(PlaybackPhase::Idle),
+                    _ => None,
+                };
                 match apply_tui_action(session, action) {
                     Ok(true) => {
+                        let mut st = clock.status();
+                        match next_phase {
+                            Some(PlaybackPhase::Completed) => st.mark_completed(1),
+                            Some(PlaybackPhase::Paused) => st.mark_paused(),
+                            Some(PlaybackPhase::Idle) => st = OperationStatus::idle(),
+                            _ => {
+                                if st.phase == PlaybackPhase::Failed {
+                                    st.mark_idle();
+                                } else {
+                                    st.playing = false;
+                                }
+                            }
+                        }
+                        clock.set_status(st);
                         status_msg = format!("OK (step={})", session.current_step());
                     }
-                    Ok(false) => break,
+                    Ok(false) => {
+                        clock.stop();
+                        let mut stopped = clock.status();
+                        stopped.mark_stopped();
+                        clock.set_status(stopped);
+                        break;
+                    }
                     Err(err) => {
-                        playing = false;
+                        let mut failed = clock.status();
+                        failed.mark_failed();
+                        clock.set_status(failed);
                         status_msg = format!("ERR: {err}");
                     }
                 }
@@ -727,10 +813,12 @@ pub fn run_interactive_tui<R: BufRead, W: Write>(
         }
     }
 
+    let final_status = clock.status();
     let terminal_restored = guard.restore();
     Ok(TuiRunSummary {
         commands_processed,
-        playing,
+        playing: final_status.playing,
+        operation_status: final_status,
         final_step: session.current_step(),
         terminal_restored,
     })
@@ -796,8 +884,11 @@ mod tests {
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.starts_with(ANSI_ENTER_ALT_SCREEN));
         assert!(rendered.ends_with(ANSI_RESTORE_TERMINAL));
-        assert!(rendered.contains("[PLAYING]"));
+        assert!(rendered.contains("[IDLE]"));
+        assert!(rendered.contains("[COMPLETED]"));
         assert!(rendered.contains("[PAUSED]"));
+        assert!(!rendered.contains("[PLAYING]"));
+        assert_eq!(summary.operation_status.phase, PlaybackPhase::Stopped);
     }
 
     #[test]
@@ -819,7 +910,7 @@ mod tests {
         );
         let status_lines: Vec<&str> = rendered
             .lines()
-            .filter(|l| l.starts_with("[PAUSED] Unknown command:"))
+            .filter(|l| l.starts_with("[IDLE] Unknown command:"))
             .collect();
         assert_eq!(status_lines.len(), 1, "expected 1 truncated status line");
         assert!(
@@ -1054,5 +1145,95 @@ mod tests {
         );
         assert_eq!(session.current_step(), 0);
         assert_eq!(session.active_frames().len(), 1);
+    }
+
+    #[test]
+    fn interactive_tui_unified_operation_status_transitions_before_during_after() {
+        use std::sync::{Arc, Mutex};
+
+        // 1. Before (Idle) -> During (Playing via step hook) -> After (Completed, playing=false)
+        let mut session = StandSession::new(11, "tui-unified-transitions");
+        let observed = Arc::new(Mutex::new(Vec::<OperationStatus>::new()));
+        let observed_hook = Arc::clone(&observed);
+        let mut clock = PlaybackClock::new().with_step_hook(move |_step, status, _ctrl| {
+            observed_hook.lock().unwrap().push(status.clone());
+        });
+        assert_eq!(clock.status(), OperationStatus::idle());
+
+        let mut out = Vec::new();
+        let summary = run_interactive_tui_with_clock(
+            &mut session,
+            &b"play 3\nq\n"[..],
+            &mut out,
+            80,
+            false,
+            &mut clock,
+        )
+        .unwrap();
+        assert_eq!(summary.final_step, 3);
+        assert!(!summary.playing);
+        assert_eq!(summary.operation_status.phase, PlaybackPhase::Stopped);
+        assert_eq!(summary.operation_status.last_completed_steps, 3);
+
+        let during = observed.lock().unwrap();
+        assert_eq!(during.len(), 4); // steps 0, 1, 2, 3
+        for (idx, st) in during.iter().enumerate() {
+            assert_eq!(st.phase, PlaybackPhase::Playing);
+            assert!(st.playing);
+            assert_eq!(st.last_completed_steps, idx as u64);
+        }
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("[IDLE]"));
+        assert!(rendered.contains("[COMPLETED] OK (step=3, completed_steps=3)"));
+        assert!(!rendered.contains("[PLAYING]"));
+
+        // 2. Cooperative pause during playback -> Paused (playing=false, last_completed_steps=2)
+        let mut session2 = StandSession::new(11, "tui-cooperative-pause");
+        let mut clock_pause = PlaybackClock::new().with_step_hook(|step, status, ctrl| {
+            assert_eq!(status.phase, PlaybackPhase::Playing);
+            assert!(status.playing);
+            if step == 2 {
+                ctrl.pause();
+            }
+        });
+        let mut out_pause = Vec::new();
+        let summary_pause = run_interactive_tui_with_clock(
+            &mut session2,
+            &b"play 5\n"[..],
+            &mut out_pause,
+            80,
+            false,
+            &mut clock_pause,
+        )
+        .unwrap();
+        assert_eq!(summary_pause.final_step, 2);
+        assert!(!summary_pause.playing);
+        let rendered_pause = String::from_utf8(out_pause).unwrap();
+        assert!(rendered_pause.contains("[PAUSED] OK (step=2, completed_steps=2)"));
+
+        // 3. Cooperative stop during playback -> Stopped (playing=false, last_completed_steps=1)
+        let mut session3 = StandSession::new(11, "tui-cooperative-stop");
+        let mut clock_stop = PlaybackClock::new().with_step_hook(|step, status, ctrl| {
+            assert_eq!(status.phase, PlaybackPhase::Playing);
+            assert!(status.playing);
+            if step == 1 {
+                ctrl.stop();
+            }
+        });
+        let mut out_stop = Vec::new();
+        let summary_stop = run_interactive_tui_with_clock(
+            &mut session3,
+            &b"play 5\n"[..],
+            &mut out_stop,
+            80,
+            false,
+            &mut clock_stop,
+        )
+        .unwrap();
+        assert_eq!(summary_stop.final_step, 1);
+        assert!(!summary_stop.playing);
+        assert_eq!(summary_stop.operation_status.phase, PlaybackPhase::Stopped);
+        let rendered_stop = String::from_utf8(out_stop).unwrap();
+        assert!(rendered_stop.contains("[STOPPED] OK (step=1, completed_steps=1)"));
     }
 }

@@ -57,6 +57,7 @@ add_test(NAME test_pkgbuild_sha_only COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CU
 # ---------- GNOME Shell extension tests ----------
 
 option(UCC_STRICT_TEST_DEPS "Fail if optional test runners are missing" OFF)
+set(UCC_SESSION_AGENT_BIN "" CACHE FILEPATH "Explicit path to prebuilt Rust ucc-session-agent executable for Qt audit tests")
 if(UCC_STRICT_TEST_DEPS)
   set(_UCC_MISSING_TEST_DEP_LEVEL FATAL_ERROR)
 else()
@@ -138,6 +139,21 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
     target_include_directories(test_gui_audit PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/libucc-dbus)
     target_link_libraries(test_gui_audit PRIVATE ucc_gui_test_objects ucc-desktop-tray-support ucc-dbus Qt6::Widgets Qt6::Charts Qt6::Test ucc-window-activation)
     add_dependencies(test_gui_audit ucc-gui)
+    if(NOT "${UCC_SESSION_AGENT_BIN}" STREQUAL "")
+      if(NOT EXISTS "${UCC_SESSION_AGENT_BIN}" OR IS_DIRECTORY "${UCC_SESSION_AGENT_BIN}")
+        message(FATAL_ERROR "UCC_SESSION_AGENT_BIN does not point to an existing executable file: ${UCC_SESSION_AGENT_BIN}")
+      endif()
+      add_custom_command(TARGET test_gui_audit POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          "${UCC_SESSION_AGENT_BIN}"
+          "$<TARGET_FILE_DIR:test_gui_audit>/ucc-session-agent"
+        COMMENT "Staging prebuilt ucc-session-agent for test_gui_audit"
+      )
+    elseif(UCC_STRICT_TEST_DEPS)
+      message(FATAL_ERROR "UCC_STRICT_TEST_DEPS=ON requires -DUCC_SESSION_AGENT_BIN=<path> for test_gui_audit (sessionAgentRelaysOnlyNotificationEvents)")
+    else()
+      message(WARNING "UCC_SESSION_AGENT_BIN not set; sessionAgentRelaysOnlyNotificationEvents will skip locally unless ucc-session-agent is staged next to test_gui_audit")
+    endif()
     add_test(NAME test_gui_audit_profiles_cpu COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_gui_audit_test.sh $<TARGET_FILE:test_gui_audit>
       desktopPreferenceImportDoesNotContactTheDaemon
       profileRefreshRateSavesAndChargingLivesOutsideProfiles

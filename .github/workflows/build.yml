@@ -343,13 +343,15 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: rust-interop-fixtures-1.99.1
-      - name: Build interop_daemon & ucc-import-check test fixtures
+      - name: Build interop_daemon, ucc-import-check & ucc-session-agent test fixtures
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
-          cargo build -p uccd --example interop_daemon --bin ucc-import-check --locked
+          cargo build -p uccd --example interop_daemon --bin ucc-import-check -p ucc-session-agent --bin ucc-session-agent --locked
           mkdir -p ci-interop
           cp target/debug/examples/interop_daemon ci-interop/interop_daemon
           cp target/debug/ucc-import-check ci-interop/ucc-import-check
+          cp target/debug/ucc-session-agent ci-interop/ucc-session-agent
+          test -x ci-interop/ucc-session-agent
       - name: Upload Rust test fixtures
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -466,7 +468,10 @@ jobs:
       - name: Prepare runtime environment
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
-          chmod +x ci-interop/interop_daemon ci-interop/ucc-import-check
+          chmod +x ci-interop/interop_daemon ci-interop/ucc-import-check ci-interop/ucc-session-agent
+          for bin in interop_daemon ucc-import-check ucc-session-agent; do
+            test -x "ci-interop/$bin" || { echo "Missing required CI prerequisite: ci-interop/$bin" >&2; exit 1; }
+          done
           install -d -m 0700 "$XDG_RUNTIME_DIR"
 
       - name: Configure
@@ -483,6 +488,7 @@ jobs:
             -DBUILD_GNOME=ON \
             -DBUILD_TESTS=ON \
             -DUCC_STRICT_TEST_DEPS=ON \
+            -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent" \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build
@@ -503,6 +509,8 @@ jobs:
         run: |
           env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
             UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
+            UCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent" \
+            UCC_REQUIRE_SESSION_AGENT_TEST=1 \
             ctest --no-tests=error --output-on-failure --output-junit ctest-results.xml --parallel "$(nproc)"
 
       - name: Parse canonical CTest statistics (RelWithDebInfo)
@@ -528,7 +536,8 @@ jobs:
             -DUCC_WERROR=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
             -DBUILD_TESTS=ON \
-            -DUCC_STRICT_TEST_DEPS=ON
+            -DUCC_STRICT_TEST_DEPS=ON \
+            -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent"
           cmake --build build-rust-runtime --parallel "$(nproc)" --target ucc-gui test_gui_instance
           # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
           bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
@@ -545,7 +554,8 @@ jobs:
             -DUCC_READ_ONLY_PREVIEW=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
             -DBUILD_TESTS=ON \
-            -DUCC_STRICT_TEST_DEPS=ON
+            -DUCC_STRICT_TEST_DEPS=ON \
+            -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent"
           cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_regressions test_gui_instance test_app_logging ucc-gui
           # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
           bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
