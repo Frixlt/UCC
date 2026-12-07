@@ -4006,8 +4006,8 @@ UNBLOCKED only here
             self.assertIn(stand_block_old, toml_text)
             head, tail = toml_text.split(stand_block_old, 1)
             block, sep, rest = tail.partition("\n[[requirement]]")
-            block = block.replace('status = "verified"', 'status = "open"', 1)
-            block = block.replace('evidence_status = "verified"', 'evidence_status = "required"', 1)
+            block = block.replace('\nevidence_status = "verified"', '\nevidence_status = "required"', 1)
+            block = block.replace('\nstatus = "verified"', '\nstatus = "open"', 1)
             self.assertIn('status = "open"', block)
             self.assertIn('evidence_status = "required"', block)
             block = block.replace(
