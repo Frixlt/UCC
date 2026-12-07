@@ -22,9 +22,11 @@ use ucc_hardware::{
     CoolerState, PlatformBackend, PlatformBackendKind, PlatformError, PowerDeviceController,
     RgbTarget, Sysfs,
 };
+#[cfg(not(windows))]
+use ucc_lighting::HidrawDeviceTransport;
 use ucc_lighting::{
-    EcLidLogoHook, EcLightbarPowerHook, HidrawDeviceTransport, LightingError, LightingTransport,
-    SysfsLedTransport, UniwillHidTransport,
+    EcLidLogoHook, EcLightbarPowerHook, LightingError, LightingTransport, SysfsLedTransport,
+    UniwillHidTransport,
 };
 
 /// Checks whether `tuxedo-drivers` / `ite_8291` sysfs LED class nodes are present under `sys_root`.
@@ -57,17 +59,36 @@ pub fn lighting_transport_kind_for(
     sysfs: &dyn Sysfs,
     sys_root: &Path,
 ) -> LightingTransportKind {
-    if backend_kind == PlatformBackendKind::Uwcc || !has_ite_sysfs_leds(sysfs, sys_root) {
+    if matches!(
+        backend_kind,
+        PlatformBackendKind::Uwcc | PlatformBackendKind::WindowsWmi
+    ) || !has_ite_sysfs_leds(sysfs, sys_root)
+    {
         LightingTransportKind::Hidraw
     } else {
         LightingTransportKind::Sysfs
     }
 }
 
+fn build_native_hid_lighting_transport() -> UniwillHidTransport {
+    #[cfg(windows)]
+    {
+        let win_hid = Arc::new(ucc_lighting::WindowsHidTransport::new(Arc::new(
+            ucc_lighting::LiveWinHidSysApi::new(),
+        )));
+        UniwillHidTransport::new(win_hid)
+    }
+    #[cfg(not(windows))]
+    {
+        UniwillHidTransport::new(Arc::new(HidrawDeviceTransport::new()))
+    }
+}
+
 /// Selects the lighting transport for keyboard backlight and front lightbar (`M14` / `ADR-05`).
 ///
-/// Prefers direct USB `hidraw` ([`UniwillHidTransport`] + [`HidrawDeviceTransport`]) when
-/// [`PlatformBackendKind::Uwcc`] is active or when `ite_8291` sysfs LED nodes are absent,
+/// Prefers direct USB HID ([`UniwillHidTransport`] over native `WindowsHidTransport` on Windows
+/// or Linux `HidrawDeviceTransport`) when [`PlatformBackendKind::Uwcc`] or
+/// [`PlatformBackendKind::WindowsWmi`] is active, or when `ite_8291` sysfs LED nodes are absent,
 /// while preserving [`SysfsLedTransport`] when running on `tuxedo-drivers`.
 pub fn select_lighting_transport(
     backend_kind: PlatformBackendKind,
@@ -75,15 +96,13 @@ pub fn select_lighting_transport(
     sys_root: &Path,
 ) -> Arc<dyn LightingTransport> {
     match lighting_transport_kind_for(backend_kind, sysfs, sys_root) {
-        LightingTransportKind::Hidraw => Arc::new(UniwillHidTransport::new(Arc::new(
-            HidrawDeviceTransport::new(),
-        ))),
+        LightingTransportKind::Hidraw => Arc::new(build_native_hid_lighting_transport()),
         LightingTransportKind::Sysfs => Arc::new(SysfsLedTransport::default()),
     }
 }
 
 /// Selects the lighting transport and wires the EC Lightbar power rail hook (`0x0748`)
-/// to `platform` when using direct USB `hidraw` (`M14.6` / `ADR-05`).
+/// to `platform` when using direct USB HID (`M14.6` / `ADR-05`).
 pub fn select_lighting_transport_with_platform(
     platform: &Arc<dyn PlatformBackend>,
     sysfs: &dyn Sysfs,
@@ -92,8 +111,11 @@ pub fn select_lighting_transport_with_platform(
     if lighting_transport_kind_for(platform.kind(), sysfs, sys_root)
         == LightingTransportKind::Hidraw
     {
-        let transport = UniwillHidTransport::new(Arc::new(HidrawDeviceTransport::new()));
-        if platform.kind() == PlatformBackendKind::Uwcc {
+        let transport = build_native_hid_lighting_transport();
+        if matches!(
+            platform.kind(),
+            PlatformBackendKind::Uwcc | PlatformBackendKind::WindowsWmi
+        ) {
             let platform_ref = Arc::clone(platform);
             let ec_power_hook: EcLightbarPowerHook =
                 Arc::new(

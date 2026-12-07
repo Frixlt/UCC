@@ -269,6 +269,15 @@ fn lighting_transport_selection_prefers_hidraw_on_uwcc_and_preserves_sysfs_on_tu
         LightingTransportKind::Hidraw
     );
     assert!(hid_uwcc_wired.detect_keyboard().is_ok());
+
+    let win_platform: Arc<dyn PlatformBackend> =
+        make_mock_platform(PlatformBackendKind::WindowsWmi);
+    let hid_win_wired = select_lighting_transport_with_platform(&win_platform, &sysfs, root);
+    assert_eq!(
+        lighting_transport_kind_for(win_platform.kind(), &sysfs, root),
+        LightingTransportKind::Hidraw
+    );
+    assert!(hid_win_wired.detect_keyboard().is_ok());
 }
 
 #[test]
