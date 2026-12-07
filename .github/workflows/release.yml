@@ -91,8 +91,8 @@ jobs:
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast | tee /tmp/sim-mode-a-tests.log
-          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-verify --test ha3_09_verifier_mutation | tee -a /tmp/sim-mode-a-tests.log
-          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-runtime --test ha3_high_assurance_tests | tee -a /tmp/sim-mode-a-tests.log
+          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-verify --test ha3_09_verifier_mutation
+          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --locked -p ucc-sim-runtime --test ha3_high_assurance_tests
 
       - name: Run cargo audit & cargo deny check
         run: |
@@ -227,7 +227,7 @@ jobs:
               },
               "uwcc-kernel-no-std-tests": {
                   "suite": "uwcc-kernel-no-std-tests",
-                  "executable": "rustc --edition 2021 --test kernel/uwcc-rs/src/{ring_buffer,validation}.rs",
+                  "executable": "rustc --edition 2021 -D warnings --test kernel/uwcc-rs/src/{ring_buffer,validation}.rs",
                   "runner": "ubuntu-24.04",
                   **parse_rust_test_log(Path("/tmp/uwcc-kernel-tests.log")),
               },
