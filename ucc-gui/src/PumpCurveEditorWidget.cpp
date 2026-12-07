@@ -124,17 +124,30 @@ QRectF PumpCurveEditorWidget::pointRect(const Point& pt) const {
     return QRectF(c.x() - 8.0, c.y() - 8.0, 16.0, 16.0);
 }
 
-void PumpCurveEditorWidget::enforceOrdering() {
+void PumpCurveEditorWidget::enforceOrdering(int modifiedIndex) {
     // Ensure temperatures are in ascending order with minimum 1 degC gap
+    if (modifiedIndex >= 0 && modifiedIndex < m_points.size()) {
+        m_points[modifiedIndex].temp = std::clamp(m_points[modifiedIndex].temp, 20.0, 100.0);
+        for (int i = modifiedIndex - 1; i >= 0; --i) {
+            if (m_points[i].temp >= m_points[i + 1].temp) {
+                m_points[i].temp = std::max(m_points[i + 1].temp - 1.0, 20.0);
+            }
+        }
+        for (int i = modifiedIndex + 1; i < m_points.size(); ++i) {
+            if (m_points[i].temp <= m_points[i - 1].temp) {
+                m_points[i].temp = std::min(m_points[i - 1].temp + 1.0, 100.0);
+            }
+        }
+    }
     for (int i = 1; i < m_points.size(); ++i) {
-        if (m_points[i].temp <= m_points[i-1].temp) {
-            m_points[i].temp = std::min(m_points[i-1].temp + 1.0, 100.0);
+        if (m_points[i].temp <= m_points[i - 1].temp) {
+            m_points[i].temp = std::min(m_points[i - 1].temp + 1.0, 100.0);
         }
     }
     // Backward pass to fix overflows
     for (int i = m_points.size() - 2; i >= 0; --i) {
-        if (m_points[i].temp >= m_points[i+1].temp) {
-            m_points[i].temp = std::max(m_points[i+1].temp - 1.0, 20.0);
+        if (m_points[i].temp >= m_points[i + 1].temp) {
+            m_points[i].temp = std::max(m_points[i + 1].temp - 1.0, 20.0);
         }
     }
 }
@@ -507,7 +520,7 @@ void PumpCurveEditorWidget::dragTo(const QPointF& position) {
         m_points[idx].temp = static_cast<double>(qRound(std::clamp(newTemp, 20.0, 100.0)));
     }
 
-    enforceOrdering();
+    enforceOrdering(m_draggedIndex);
 
     bool changed = false;
     for (int i = 0; i < m_points.size(); ++i) {

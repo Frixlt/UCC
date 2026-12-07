@@ -17,7 +17,7 @@ use crate::ipc::{
     decode_frame_bounded, dispatch_json_rpc_with_identity_and_clock, encode_frame, CallerIdentity,
     IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, WINDOWS_NAMED_PIPE_PATH,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -263,6 +263,14 @@ pub trait NamedPipeConnection: Send {
     /// Writes one newline-delimited UTF-8 response frame.
     fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError>;
 
+    /// Returns the caller identity if it is already known before reading the first frame.
+    ///
+    /// Win32 Named Pipes require reading at least one byte before `ImpersonateNamedPipeClient`
+    /// succeeds, so `Win32NamedPipeConnection` returns `None` until the first frame is read.
+    fn pre_read_caller_identity(&self) -> Option<CallerIdentity> {
+        None
+    }
+
     /// Configures an upper bound on per-I/O wait duration for the next read/write call.
     fn set_io_timeout(&mut self, _timeout: Duration) {}
 }
@@ -320,6 +328,10 @@ impl MockNamedPipeConnection {
 impl NamedPipeConnection for MockNamedPipeConnection {
     fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
         Ok(self.caller.clone())
+    }
+
+    fn pre_read_caller_identity(&self) -> Option<CallerIdentity> {
+        Some(self.caller.clone())
     }
 
     fn read_frame(&mut self, max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
@@ -422,50 +434,178 @@ pub struct ServerStats {
 
 /// Default maximum concurrent Named Pipe client worker threads.
 pub const DEFAULT_MAX_PIPE_WORKERS: usize = 16;
+/// Default number of worker slots reserved for privileged (`SY`/`BA`) clients.
+pub const DEFAULT_PRIVILEGED_RESERVED_WORKERS: usize = 4;
+/// Default maximum concurrent active connections per unprivileged (`IU`) client/SID.
+pub const DEFAULT_MAX_CONNECTIONS_PER_UNPRIVILEGED_CLIENT: usize = 4;
+/// Default timeout waiting for the first frame on a newly accepted connection (in milliseconds),
+/// so idle/empty pipes quickly release worker slots.
+pub const FIRST_FRAME_IO_TIMEOUT_MS: u32 = 5_000;
 /// Default timeout waiting for a bounded worker slot before rejecting a new connection.
 pub const DEFAULT_WORKER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default per-connection session timeout.
 pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
 
+fn default_privileged_reserved(max_workers: usize) -> usize {
+    if max_workers <= 1 {
+        0
+    } else {
+        (max_workers / 4).max(1).min(max_workers - 1)
+    }
+}
+
+fn client_quota_key(principal: &str) -> String {
+    if let Some((_, after_sid)) = principal.split_once(":sid:") {
+        let sid = after_sid
+            .split(":pid:")
+            .next()
+            .unwrap_or(after_sid)
+            .split(":conn:")
+            .next()
+            .unwrap_or(after_sid);
+        return format!("sid:{sid}");
+    }
+    principal
+        .split(":conn:")
+        .next()
+        .unwrap_or(principal)
+        .to_string()
+}
+
+struct PoolState {
+    active_total: usize,
+    active_unprivileged: usize,
+    unprivileged_by_client: HashMap<String, usize>,
+}
+
 struct BoundedWorkerPool {
-    available: Mutex<usize>,
+    max_workers: usize,
+    max_unprivileged: usize,
+    max_per_unprivileged_client: usize,
+    state: Mutex<PoolState>,
     cvar: Condvar,
+}
+
+enum PermitKind {
+    Unidentified,
+    Privileged,
+    Unprivileged(String),
 }
 
 struct WorkerPermit<'a> {
     pool: &'a BoundedWorkerPool,
+    kind: PermitKind,
+}
+
+impl WorkerPermit<'_> {
+    fn classify(&mut self, caller: &CallerIdentity) -> Result<(), String> {
+        if !matches!(self.kind, PermitKind::Unidentified) {
+            return Ok(());
+        }
+        if caller.is_privileged {
+            self.kind = PermitKind::Privileged;
+            return Ok(());
+        }
+        let key = client_quota_key(&caller.principal);
+        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active_unprivileged >= self.pool.max_unprivileged {
+            return Err(format!(
+                "unprivileged connection pool quota ({}/{}) exhausted",
+                state.active_unprivileged, self.pool.max_unprivileged
+            ));
+        }
+        let client_active = state.unprivileged_by_client.get(&key).copied().unwrap_or(0);
+        if client_active >= self.pool.max_per_unprivileged_client {
+            return Err(format!(
+                "per-client connection quota ({}/{}) exhausted for {key}",
+                client_active, self.pool.max_per_unprivileged_client
+            ));
+        }
+        state.active_unprivileged += 1;
+        *state.unprivileged_by_client.entry(key.clone()).or_insert(0) += 1;
+        self.kind = PermitKind::Unprivileged(key);
+        Ok(())
+    }
 }
 
 impl Drop for WorkerPermit<'_> {
     fn drop(&mut self) {
-        let mut avail = self
-            .pool
-            .available
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *avail += 1;
-        self.pool.cvar.notify_one();
+        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_total = state.active_total.saturating_sub(1);
+        if let PermitKind::Unprivileged(ref key) = self.kind {
+            state.active_unprivileged = state.active_unprivileged.saturating_sub(1);
+            if let Some(count) = state.unprivileged_by_client.get_mut(key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.unprivileged_by_client.remove(key);
+                }
+            }
+        }
+        self.pool.cvar.notify_all();
     }
 }
 
 impl BoundedWorkerPool {
-    fn new(max_workers: usize) -> Self {
+    fn new(
+        max_workers: usize,
+        privileged_reserved: usize,
+        max_per_unprivileged_client: usize,
+    ) -> Self {
+        let max_workers = max_workers.max(1);
+        let reserved = if max_workers <= 1 {
+            0
+        } else {
+            privileged_reserved.min(max_workers - 1)
+        };
+        let max_unprivileged = max_workers - reserved;
+        let max_per_client = max_per_unprivileged_client.clamp(1, max_unprivileged.max(1));
         Self {
-            available: Mutex::new(max_workers.max(1)),
+            max_workers,
+            max_unprivileged,
+            max_per_unprivileged_client: max_per_client,
+            state: Mutex::new(PoolState {
+                active_total: 0,
+                active_unprivileged: 0,
+                unprivileged_by_client: HashMap::new(),
+            }),
             cvar: Condvar::new(),
         }
     }
 
+    fn can_acquire(&self, state: &PoolState, unpriv_key: Option<&str>) -> bool {
+        if state.active_total >= self.max_workers {
+            return false;
+        }
+        if let Some(key) = unpriv_key {
+            if state.active_unprivileged >= self.max_unprivileged {
+                return false;
+            }
+            let client_active = state.unprivileged_by_client.get(key).copied().unwrap_or(0);
+            if client_active >= self.max_per_unprivileged_client {
+                return false;
+            }
+        }
+        true
+    }
+
     fn acquire_timeout(
         &self,
+        caller: Option<&CallerIdentity>,
         timeout: Duration,
         clock: &dyn MonotonicClock,
         shutdown: &AtomicBool,
     ) -> Option<WorkerPermit<'_>> {
         const SHUTDOWN_SLICE: Duration = Duration::from_millis(25);
+        let unpriv_key = caller.and_then(|id| {
+            if id.is_privileged {
+                None
+            } else {
+                Some(client_quota_key(&id.principal))
+            }
+        });
         let deadline = clock.now().checked_add(timeout);
-        let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
-        while *avail == 0 {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.can_acquire(&state, unpriv_key.as_deref()) {
             if shutdown.load(Ordering::SeqCst) {
                 return None;
             }
@@ -477,15 +617,24 @@ impl BoundedWorkerPool {
             let wait_for = remaining.min(SHUTDOWN_SLICE);
             let (guard, _) = self
                 .cvar
-                .wait_timeout(avail, wait_for)
+                .wait_timeout(state, wait_for)
                 .unwrap_or_else(|e| e.into_inner());
-            avail = guard;
+            state = guard;
         }
         if shutdown.load(Ordering::SeqCst) {
             return None;
         }
-        *avail -= 1;
-        Some(WorkerPermit { pool: self })
+        state.active_total += 1;
+        let kind = match (caller, unpriv_key) {
+            (Some(_), None) => PermitKind::Privileged,
+            (Some(_), Some(key)) => {
+                state.active_unprivileged += 1;
+                *state.unprivileged_by_client.entry(key.clone()).or_insert(0) += 1;
+                PermitKind::Unprivileged(key)
+            }
+            (None, _) => PermitKind::Unidentified,
+        };
+        Some(WorkerPermit { pool: self, kind })
     }
 }
 
@@ -509,7 +658,10 @@ pub struct NamedPipeServer<T: NamedPipeTransport> {
     shutdown: Arc<AtomicBool>,
     max_frame_bytes: usize,
     max_workers: usize,
+    privileged_reserved_workers: usize,
+    max_connections_per_unprivileged_client: usize,
     worker_acquire_timeout: Duration,
+    first_frame_timeout: Duration,
     connection_timeout: Duration,
     clock: Arc<dyn MonotonicClock>,
 }
@@ -532,7 +684,11 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
             shutdown,
             max_frame_bytes: MAX_IPC_FRAME_BYTES,
             max_workers: DEFAULT_MAX_PIPE_WORKERS,
+            privileged_reserved_workers: DEFAULT_PRIVILEGED_RESERVED_WORKERS,
+            max_connections_per_unprivileged_client:
+                DEFAULT_MAX_CONNECTIONS_PER_UNPRIVILEGED_CLIENT,
             worker_acquire_timeout: DEFAULT_WORKER_ACQUIRE_TIMEOUT,
+            first_frame_timeout: Duration::from_millis(u64::from(FIRST_FRAME_IO_TIMEOUT_MS)),
             connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
             clock: default_clock(),
         }
@@ -552,8 +708,24 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
         connection_timeout: Duration,
     ) -> Self {
         self.max_workers = max_workers.max(1);
+        self.privileged_reserved_workers = default_privileged_reserved(self.max_workers);
         self.worker_acquire_timeout = worker_acquire_timeout;
         self.connection_timeout = connection_timeout;
+        self
+    }
+
+    /// Configures privileged slot reservation, per-unprivileged-client connection limit,
+    /// and first-frame read timeout.
+    pub fn with_connection_quotas(
+        mut self,
+        privileged_reserved_workers: usize,
+        max_connections_per_unprivileged_client: usize,
+        first_frame_timeout: Duration,
+    ) -> Self {
+        self.privileged_reserved_workers = privileged_reserved_workers;
+        self.max_connections_per_unprivileged_client =
+            max_connections_per_unprivileged_client.max(1);
+        self.first_frame_timeout = first_frame_timeout;
         self
     }
 
@@ -588,6 +760,14 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
         &self,
         conn: &mut T::Connection,
     ) -> Result<(usize, usize), NamedPipeError> {
+        self.serve_connection_inner(conn, None)
+    }
+
+    fn serve_connection_inner(
+        &self,
+        conn: &mut T::Connection,
+        mut permit: Option<&mut WorkerPermit<'_>>,
+    ) -> Result<(usize, usize), NamedPipeError> {
         let mut caller: Option<CallerIdentity> = None;
         let mut disconnect_guard = ClientDisconnectGuard {
             backend: self.backend.as_ref(),
@@ -595,6 +775,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
         };
         let mut requests_served = 0usize;
         let mut rejected_frames = 0usize;
+        let mut received_first_frame = false;
         let started_at = self.clock.now();
 
         while !self.is_shutdown() {
@@ -608,14 +789,43 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                 );
                 break;
             }
-            conn.set_io_timeout(remaining);
+            let read_timeout = if received_first_frame {
+                remaining
+            } else {
+                remaining.min(self.first_frame_timeout)
+            };
+            conn.set_io_timeout(read_timeout);
             match conn.read_frame(self.max_frame_bytes) {
                 Ok(None) => break,
                 Ok(Some(raw_frame)) => {
+                    received_first_frame = true;
                     let caller_ref = match caller {
                         Some(ref id) => id,
                         None => {
                             let id = conn.caller_identity()?;
+                            if let Some(p) = permit.as_deref_mut() {
+                                if let Err(reason) = p.classify(&id) {
+                                    tracing::warn!(
+                                        "Closing Named Pipe connection for '{}': {reason}",
+                                        id.principal
+                                    );
+                                    rejected_frames += 1;
+                                    let resp = IpcResponse::failure(
+                                        0,
+                                        format!("connection quota exceeded: {reason}"),
+                                    );
+                                    if let Ok(wire) = encode_frame(&resp) {
+                                        let write_remaining = self
+                                            .connection_timeout
+                                            .saturating_sub(self.clock.elapsed_since(started_at));
+                                        if !write_remaining.is_zero() {
+                                            conn.set_io_timeout(write_remaining);
+                                            let _ = conn.write_frame(&wire);
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
                             disconnect_guard.principal = Some(id.principal.clone());
                             caller.insert(id)
                         }
@@ -693,7 +903,11 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
         let connections_served = AtomicUsize::new(0);
         let requests_served = AtomicUsize::new(0);
         let rejected_frames = AtomicUsize::new(0);
-        let pool = BoundedWorkerPool::new(self.max_workers);
+        let pool = BoundedWorkerPool::new(
+            self.max_workers,
+            self.privileged_reserved_workers,
+            self.max_connections_per_unprivileged_client,
+        );
         let mut accept_err: Option<NamedPipeError> = None;
 
         std::thread::scope(|scope| {
@@ -707,7 +921,9 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                         break;
                     }
                 };
-                let Some(permit) = pool.acquire_timeout(
+                let pre_caller = conn.pre_read_caller_identity();
+                let Some(mut permit) = pool.acquire_timeout(
+                    pre_caller.as_ref(),
                     self.worker_acquire_timeout,
                     self.clock.as_ref(),
                     self.shutdown.as_ref(),
@@ -716,11 +932,22 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                         drop(conn);
                         break;
                     }
-                    tracing::warn!(
-                        "Dropping Named Pipe connection: bounded worker pool ({}) saturated after {:?}",
-                        self.max_workers,
-                        self.worker_acquire_timeout
-                    );
+                    if let Some(ref id) = pre_caller {
+                        tracing::warn!(
+                            "Dropping Named Pipe connection for '{}': worker/quota limit reached (max_workers={}, reserved_privileged={}, max_per_unprivileged_client={}) after {:?}",
+                            id.principal,
+                            self.max_workers,
+                            self.privileged_reserved_workers,
+                            self.max_connections_per_unprivileged_client,
+                            self.worker_acquire_timeout
+                        );
+                    } else {
+                        tracing::warn!(
+                            "Dropping Named Pipe connection: bounded worker pool ({}) saturated after {:?}",
+                            self.max_workers,
+                            self.worker_acquire_timeout
+                        );
+                    }
                     drop(conn);
                     continue;
                 };
@@ -729,12 +956,12 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                 let spawn_res = std::thread::Builder::new()
                     .name("uccd-pipe-worker".to_string())
                     .spawn_scoped(scope, move || {
-                        let _permit = permit;
                         let mut conn = conn;
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                self.serve_connection(&mut conn)
+                                self.serve_connection_inner(&mut conn, Some(&mut permit))
                             }));
+                        drop(permit);
                         match outcome {
                             Ok(Ok((reqs, rejected))) => {
                                 req_counter.fetch_add(reqs, Ordering::Relaxed);
@@ -1751,6 +1978,7 @@ mod win32 {
         first_instance: AtomicBool,
         next_handle: Mutex<Option<Win32Handle>>,
         shutdown_event: Arc<Win32Handle>,
+        shutting_down: AtomicBool,
     }
 
     impl Win32NamedPipeTransport {
@@ -1764,6 +1992,7 @@ mod win32 {
                 first_instance: AtomicBool::new(true),
                 next_handle: Mutex::new(None),
                 shutdown_event,
+                shutting_down: AtomicBool::new(false),
             })
         }
 
@@ -1776,6 +2005,7 @@ mod win32 {
                 first_instance: AtomicBool::new(true),
                 next_handle: Mutex::new(None),
                 shutdown_event,
+                shutting_down: AtomicBool::new(false),
             })
         }
 
@@ -1825,16 +2055,44 @@ mod win32 {
     }
 
     impl Win32NamedPipeTransport {
+        fn is_shutdown_active(&self, shutdown: Option<&AtomicBool>) -> bool {
+            self.shutting_down.load(Ordering::SeqCst)
+                || shutdown.is_some_and(|s| s.load(Ordering::SeqCst))
+        }
+
+        fn store_next_handle(
+            &self,
+            next: Win32Handle,
+            shutdown: Option<&AtomicBool>,
+            replace_existing: bool,
+        ) -> bool {
+            let mut slot = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_shutdown_active(shutdown) {
+                drop(next);
+                return false;
+            }
+            if replace_existing || slot.is_none() {
+                *slot = Some(next);
+            } else {
+                drop(next);
+            }
+            true
+        }
+
         fn accept_inner(
             &self,
             shutdown: Option<&AtomicBool>,
         ) -> Result<Option<Win32NamedPipeConnection>, NamedPipeError> {
-            if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            if self.is_shutdown_active(shutdown) {
                 self.signal_shutdown();
                 return Ok(None);
             }
             let handle = {
                 let mut slot = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
+                if self.is_shutdown_active(shutdown) {
+                    *slot = None;
+                    return Ok(None);
+                }
                 if let Some(existing) = slot.take() {
                     existing
                 } else {
@@ -1854,7 +2112,7 @@ mod win32 {
                 INFINITE_WAIT_MS
             };
             loop {
-                if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                if self.is_shutdown_active(shutdown) {
                     self.signal_shutdown();
                     return Ok(None);
                 }
@@ -1883,7 +2141,7 @@ mod win32 {
                     ) {
                         OverlappedWait::Completed(_) => break,
                         OverlappedWait::Shutdown => {
-                            if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                            if self.is_shutdown_active(shutdown) {
                                 self.signal_shutdown();
                             }
                             return Ok(None);
@@ -1896,11 +2154,9 @@ mod win32 {
                         }
                         OverlappedWait::TimedOut => continue,
                         OverlappedWait::Error(e) => {
-                            if let Ok(replacement) = self.create_pipe_instance(false) {
-                                let mut slot =
-                                    self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
-                                if slot.is_none() {
-                                    *slot = Some(replacement);
+                            if !self.is_shutdown_active(shutdown) {
+                                if let Ok(replacement) = self.create_pipe_instance(false) {
+                                    let _ = self.store_next_handle(replacement, shutdown, false);
                                 }
                             }
                             return Err(NamedPipeError::Io(format!(
@@ -1915,10 +2171,9 @@ mod win32 {
                     }
                     continue;
                 }
-                if let Ok(replacement) = self.create_pipe_instance(false) {
-                    let mut slot = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.is_none() {
-                        *slot = Some(replacement);
+                if !self.is_shutdown_active(shutdown) {
+                    if let Ok(replacement) = self.create_pipe_instance(false) {
+                        let _ = self.store_next_handle(replacement, shutdown, false);
                     }
                 }
                 return Err(NamedPipeError::Io(format!(
@@ -1926,10 +2181,18 @@ mod win32 {
                 )));
             }
 
+            if self.is_shutdown_active(shutdown) {
+                unsafe {
+                    DisconnectNamedPipe(handle.as_raw());
+                }
+                return Ok(None);
+            }
             let next = self.create_pipe_instance(false)?;
-            {
-                let mut slot = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
-                *slot = Some(next);
+            if !self.store_next_handle(next, shutdown, true) {
+                unsafe {
+                    DisconnectNamedPipe(handle.as_raw());
+                }
+                return Ok(None);
             }
 
             Ok(Some(Win32NamedPipeConnection {
@@ -1937,7 +2200,7 @@ mod win32 {
                 shutdown_event: Arc::clone(&self.shutdown_event),
                 caller: Mutex::new(None),
                 pending: Vec::new(),
-                io_timeout_ms: SERVER_IO_TIMEOUT_MS,
+                io_timeout_ms: FIRST_FRAME_IO_TIMEOUT_MS.min(SERVER_IO_TIMEOUT_MS),
             }))
         }
     }
@@ -1954,6 +2217,7 @@ mod win32 {
         }
 
         fn signal_shutdown(&self) {
+            self.shutting_down.store(true, Ordering::SeqCst);
             unsafe {
                 SetEvent(self.shutdown_event.as_raw());
             }

@@ -2822,11 +2822,15 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     m_profileLidCloseAction->setCurrentIndex( lidIdx >= 0 ? lidIdx : 0 );
   }
 
+  if ( m_brightnessSlider )
+    m_brightnessSlider->setValue( 100 );
+  if ( m_setBrightnessCheckBox )
+    m_setBrightnessCheckBox->setChecked( false );
   if ( !display.isEmpty() )
   {
-    if ( display.contains( "brightness" ) )
+    if ( m_brightnessSlider && display.contains( "brightness" ) )
       m_brightnessSlider->setValue( display["brightness"].toInt( 100 ) );
-    if ( display.contains( "useBrightness" ) )
+    if ( m_setBrightnessCheckBox && display.contains( "useBrightness" ) )
       m_setBrightnessCheckBox->setChecked( display["useBrightness"].toBool( false ) );
   }
 
@@ -2835,6 +2839,21 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   // Load description
   if ( m_descriptionEdit )
     m_descriptionEdit->setPlainText( obj["description"].toString() );
+
+  if ( m_profileFanProfileCombo && m_profileFanProfileCombo->count() > 0 )
+    m_profileFanProfileCombo->setCurrentIndex( 0 );
+  if ( m_sameFanSpeedCheckBox )
+    m_sameFanSpeedCheckBox->setChecked( true );
+  const bool defaultAutoControl = cachedAutoControlWC.value_or( true );
+  if ( m_autoWaterControlCheckBox )
+    m_autoWaterControlCheckBox->setChecked( defaultAutoControl );
+  if ( m_fanControlTab )
+  {
+    m_fanControlTab->setWaterCoolerAutoControl( defaultAutoControl );
+    m_fanControlTab->setWaterCoolerEnabled( true );
+  }
+  if ( m_dashboardTab )
+    m_dashboardTab->setWaterCoolerEnabled( true );
 
   if ( obj.contains( "fan" ) && obj["fan"].isObject() )
   {
@@ -3050,7 +3069,13 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     m_odmPowerLimit3Slider->setMaximum( hardwareLimits[2] );
   }
 
-  // Then, set slider values from profile
+  // Then, reset and set slider values from profile
+  if ( m_odmPowerLimit1Slider )
+    m_odmPowerLimit1Slider->setValue( 0 );
+  if ( m_odmPowerLimit2Slider )
+    m_odmPowerLimit2Slider->setValue( 0 );
+  if ( m_odmPowerLimit3Slider )
+    m_odmPowerLimit3Slider->setValue( 0 );
 
   if ( obj.contains( "odmPowerLimits" ) && obj["odmPowerLimits"].isObject() )
   {
@@ -3789,7 +3814,12 @@ void MainWindow::updateButtonStates( void)
 QString MainWindow::buildProfileJSON() const
 {
   const QString profileId   = m_profileCombo->currentData().toString();
-  const QString profileName = m_profileCombo->currentText();
+  const QString editedName  = ( m_profileCombo->lineEdit()
+                                ? m_profileCombo->lineEdit()->text()
+                                : m_profileCombo->currentText() ).trimmed();
+  const QString profileName = !editedName.isEmpty()
+                                ? editedName
+                                : m_profileCombo->itemText( m_profileCombo->currentIndex() );
   const QJsonObject existingObj = m_profileManager
     ? m_profileManager->profileObjectById( profileId ).value_or( QJsonObject() )
     : QJsonObject();
@@ -4060,11 +4090,12 @@ void MainWindow::onSaveClicked()
   }
 
   m_saveInProgress = true;
+  const quint64 saveGen = ++m_saveGen;
   m_profileChanged = false;
   updateButtonStates();
 
-  auto finishSave = [this, profileId]( bool ok, const QString &err ) {
-    if ( m_closing )
+  auto finishSave = [this, profileId, saveGen]( bool ok, const QString &err ) {
+    if ( m_closing || saveGen != m_saveGen )
       return;
     m_saveInProgress = false;
     if ( ok )
@@ -4087,8 +4118,8 @@ void MainWindow::onSaveClicked()
   if ( isCustom )
   {
     m_profileManager->saveProfileAsync( buildProfileJSON(), this,
-      [this, stateMapUpdates, finishSave]( bool ok, const QString &err ) {
-        if ( m_closing )
+      [this, saveGen, stateMapUpdates, finishSave]( bool ok, const QString &err ) {
+        if ( m_closing || saveGen != m_saveGen )
           return;
         if ( !ok || stateMapUpdates.empty() || !m_profileManager )
         {
@@ -4209,7 +4240,7 @@ void MainWindow::onProfileComboRenamed()
   if ( idx < 0 ) return;
 
   QString oldName = m_profileCombo->itemText( idx );
-  if ( readOnlyPreview ) {
+  if ( readOnlyPreview || m_saveInProgress || !m_UccdClient || !m_UccdClient->isConnected() ) {
     m_profileCombo->setEditText( oldName );
     return;
   }
@@ -4232,7 +4263,6 @@ void MainWindow::onProfileComboRenamed()
   QString profileId = m_profileCombo->itemData( idx ).toString();
   if ( m_profileChanged ) {
     const QSignalBlocker blocker( m_profileCombo );
-    m_profileCombo->setItemText( idx, newName );
     m_profileCombo->setEditText( newName );
     statusBar()->showMessage( QString("Profile name updated to '%1' (click Save to persist)").arg( newName ), 4000 );
     return;
@@ -4247,20 +4277,28 @@ void MainWindow::onProfileComboRenamed()
   QJsonObject obj = *objOpt;
   obj["name"] = newName;
 
+  m_saveInProgress = true;
+  const quint64 saveGen = ++m_saveGen;
+  updateButtonStates();
+
   // Save with new name asynchronously (ProfileManager matches by ID and updates the name)
   QJsonDocument out( obj );
   m_profileManager->saveProfileAsync( QString::fromUtf8( out.toJson( QJsonDocument::Compact ) ), this,
-    [this, profileId, oldName, newName]( bool ok, const QString &err ) {
-      if ( m_closing ) return;
+    [this, saveGen, profileId, oldName, newName]( bool ok, const QString &err ) {
+      if ( m_closing || saveGen != m_saveGen ) return;
+      m_saveInProgress = false;
+      updateButtonStates();
       if ( !ok ) {
-        if ( m_profileCombo->currentData().toString() == profileId )
+        if ( m_profileCombo && m_profileCombo->currentData().toString() == profileId )
           m_profileCombo->setEditText( oldName );
         statusBar()->showMessage( err.isEmpty() ? QStringLiteral( "Failed to rename profile" ) : err, 4000 );
         return;
       }
-      int newIdx = m_profileCombo->findData( profileId );
-      if ( newIdx != -1 && m_profileCombo->currentData().toString() == profileId )
-        m_profileCombo->setCurrentIndex( newIdx );
+      if ( m_profileCombo ) {
+        int newIdx = m_profileCombo->findData( profileId );
+        if ( newIdx != -1 && m_profileCombo->currentData().toString() == profileId )
+          m_profileCombo->setCurrentIndex( newIdx );
+      }
       statusBar()->showMessage( QString("Profile renamed from '%1' to '%2'").arg( oldName, newName ) );
     } );
 }
@@ -4298,15 +4336,14 @@ void MainWindow::onKeyboardProfileComboRenamed()
     return;
   }
 
-  if ( m_keyboardSaveInProgress ) {
+  if ( m_keyboardSaveInProgress || m_keyboardDeleteInProgress ) {
     m_keyboardProfileCombo->setEditText( oldName );
-    statusBar()->showMessage( QStringLiteral( "Keyboard profile save in progress; rename skipped" ), 3000 );
+    statusBar()->showMessage( QStringLiteral( "Keyboard profile operation in progress; rename skipped" ), 3000 );
     return;
   }
 
   if ( m_keyboardProfileDirty ) {
     const QSignalBlocker blocker( m_keyboardProfileCombo );
-    m_keyboardProfileCombo->setItemText( idx, newName );
     m_keyboardProfileCombo->setEditText( newName );
     statusBar()->showMessage( QString("Keyboard profile name updated to '%1' (click Save & Apply to persist)").arg( newName ), 4000 );
     return;
@@ -4608,7 +4645,11 @@ void MainWindow::onUccdConnectionChanged( bool connected )
     m_capabilitiesInFlight = false;
     m_systemInfoLoaded = false;
     m_cpuCoreCountLoaded = false;
+    ++m_saveGen;
+    m_saveInProgress = false;
+    ++m_keyboardSaveGen;
     m_keyboardSaveInProgress = false;
+    m_keyboardDeleteInProgress = false;
     ++m_muxGen;
     if ( m_muxBusy && m_muxBootModeCombo && !m_lastMuxBootMode.isEmpty() )
     {

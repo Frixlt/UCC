@@ -557,7 +557,12 @@ impl LiveUccdBackend {
                                 Err(_) => false,
                             };
                             if verified {
-                                self.lock_mutex(&self.nvml_power_cache).power_offset = Some(offset);
+                                let mut cache = self.lock_mutex(&self.nvml_power_cache);
+                                if cache.cache_epoch == epoch_before {
+                                    cache.power_offset = Some(offset);
+                                } else {
+                                    self.nvml_ctgp_reapply_pending.store(true, Ordering::SeqCst);
+                                }
                                 return Some(offset);
                             }
                             if let Some(pmw) = prev_mw {
@@ -611,14 +616,26 @@ impl LiveUccdBackend {
                 .as_ref()
                 .and_then(|s| s.dgpu.as_ref().and_then(|d| d.bdf.clone()));
             if let Some(ref bdf) = dgpu_bdf {
-                if let Ok(Some(cur_mw)) = nvml.get_power_limit_by_bdf(bdf) {
-                    let stored_base = self
-                        .lock_mutex(&self.nvml_power_cache)
-                        .default_power_limit_w
-                        .as_ref()
-                        .and_then(|(sb, w)| if sb == bdf { Some(*w) } else { None });
-                    if let Some(base_w) = stored_base {
-                        return Some(((cur_mw as f64 / 1000.0) - base_w).round() as i32);
+                let status_path = self
+                    .sys_root
+                    .join("sys/bus/pci/devices")
+                    .join(bdf)
+                    .join("power/runtime_status");
+                let dgpu_active = self
+                    .sysfs
+                    .read(&status_path)
+                    .map(|status| status.trim() == "active")
+                    .unwrap_or(true);
+                if dgpu_active {
+                    if let Ok(Some(cur_mw)) = nvml.get_power_limit_by_bdf(bdf) {
+                        let stored_base = self
+                            .lock_mutex(&self.nvml_power_cache)
+                            .default_power_limit_w
+                            .as_ref()
+                            .and_then(|(sb, w)| if sb == bdf { Some(*w) } else { None });
+                        if let Some(base_w) = stored_base {
+                            return Some(((cur_mw as f64 / 1000.0) - base_w).round() as i32);
+                        }
                     }
                 }
             }

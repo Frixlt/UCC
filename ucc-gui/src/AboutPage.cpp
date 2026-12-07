@@ -8,6 +8,7 @@
 #include "FluentTheme.hpp"
 #include "version.h"
 #include <QDialog>
+#include <QPointer>
 #include <QDialogButtonBox>
 #include <QDesktopServices>
 #include <QFile>
@@ -59,16 +60,20 @@ void entry(QVBoxLayout *layout, const QString &name, const QString &description,
 void showDocument(QWidget *parent, const QString &title, const QString &path, bool markdown) {
   QFile file(path);
   if (!file.open(QIODevice::ReadOnly)) return;
-  QDialog dialog(parent);dialog.setObjectName("aboutLicenseDialog");dialog.setWindowTitle(title);dialog.resize(760,580);
-  auto *layout = new QVBoxLayout(&dialog);layout->setContentsMargins(20,20,20,20);layout->setSpacing(16);
+  QPointer<QDialog> dialog = new QDialog(parent);
+  dialog->setObjectName("aboutLicenseDialog");
+  dialog->setWindowTitle(title);
+  dialog->resize(760,580);
+  auto *layout = new QVBoxLayout(dialog);layout->setContentsMargins(20,20,20,20);layout->setSpacing(16);
   layout->addWidget(text(title,"sectionTitle"));
   auto *browser = new QTextBrowser;browser->setObjectName("aboutLicenseText");browser->setOpenExternalLinks(true);
   const QString document = QString::fromUtf8(file.readAll());
   if (markdown) browser->setMarkdown(document);else browser->setPlainText(document);
   layout->addWidget(browser,1);
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
-  QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
-  dialog.exec();
+  QObject::connect(buttons,&QDialogButtonBox::rejected,dialog,&QDialog::reject);layout->addWidget(buttons);
+  dialog->exec();
+  if (dialog) delete dialog;
 }
 }
 QWidget *createAboutPage(QWidget *parent) {

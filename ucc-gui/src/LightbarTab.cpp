@@ -86,20 +86,22 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
   connect(reloadButton,&QPushButton::clicked,this,&LightbarTab::reload);
   connect(m_save,&QPushButton::clicked,this,&LightbarTab::save);
   connect(m_test,&QPushButton::clicked,this,[this] {
-    if(readOnlyPreview || m_saving || !m_client || !m_client->isConnected()) return;
+    if(readOnlyPreview || m_saving || m_testing || !m_client || !m_client->isConnected()) return;
     const auto gen=m_generation;
+    m_testing=true;
     m_test->setEnabled(false);
     m_client->triggerLightbarAnimationAsync(true,this,[this,gen](bool ok,const QString &) {
       if(gen!=m_generation) return;
-      m_test->setEnabled(m_available && !readOnlyPreview && !m_saving && m_client && m_client->isConnected());
+      m_testing=false;
+      m_test->setEnabled(m_available && !readOnlyPreview && !m_saving && !m_testing && m_client && m_client->isConnected());
       emit message(ok ? "Lightbar animation started" : "Animation did not start; check hardware, control enable and the current power mode");
       showStatus();
     });
   });
   if(m_client) {
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
-      if(connected) {m_saving=false;reload();}
-      else {++m_generation;m_saving=false;m_available=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lightbar status unavailable"));}
+      if(connected) {m_saving=false;m_testing=false;reload();}
+      else {++m_generation;m_saving=false;m_testing=false;m_available=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lightbar status unavailable"));}
     });
     connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_saving) reload();});
     connect(m_client,&UccdClient::powerPolicyChanged,this,[this](const QString &){if(isVisible() && !m_saving) showStatus();});
@@ -112,7 +114,7 @@ void LightbarTab::setControlsEnabled(bool enabled) {
   m_silent->setEnabled(interactive);
   m_welcome->setEnabled(interactive);
   m_save->setEnabled(interactive);
-  m_test->setEnabled(interactive);
+  m_test->setEnabled(interactive && !m_testing);
   for(auto &mode : m_modes) {
     mode.enabled->setEnabled(interactive);
     mode.animation->setEnabled(interactive);
@@ -155,6 +157,7 @@ void LightbarTab::reload() {
     setStatusText(QStringLiteral("Lightbar status unavailable"));
     return;
   }
+  m_testing=false;
   const auto gen=++m_generation;
   readUccdBatch(this,{QStringLiteral("GetLightbarSettingsJSON"),QStringLiteral("GetLightbarStatusJSON")},
     [this,gen](const QVariantMap &values) {
@@ -226,6 +229,7 @@ void LightbarTab::save() {
   auto frontOnly=collect();
   frontOnly.remove(QStringLiteral("lid_logo"));
   m_saving=true;
+  m_testing=false;
   const auto gen=++m_generation;
   setControlsEnabled(false);
   setStatusText(QStringLiteral("Saving lightbar settings..."));

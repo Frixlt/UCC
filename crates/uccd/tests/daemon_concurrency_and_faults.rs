@@ -408,6 +408,8 @@ async fn stress_1_burst_dbus_commands_no_deadlock_and_consistent_final_state() {
         }));
     }
 
+    let mutation_successes = Arc::new(AtomicUsize::new(0));
+
     // 3 concurrent profile & lighting writer tasks.
     let profile_ids = [
         PROFILE_ID_OFFICE,
@@ -416,17 +418,22 @@ async fn stress_1_burst_dbus_commands_no_deadlock_and_consistent_final_state() {
     ];
     for writer_idx in 0..3 {
         let proxy = build_proxy(&conn, bus_name.clone()).await;
+        let successes = Arc::clone(&mutation_successes);
         handles.push(tokio::spawn(async move {
             for iter in 0..10 {
                 let target = profile_ids[(writer_idx + iter) % profile_ids.len()];
-                let _ = proxy.set_active_profile(target).await.unwrap();
+                if proxy.set_active_profile(target).await.unwrap() {
+                    successes.fetch_add(1, Ordering::Relaxed);
+                }
                 let lb_json = json!({
                     "managed": false,
                     "mode": "solid",
                     "brightness": 50 + ((writer_idx * 10 + iter) % 50)
                 })
                 .to_string();
-                let _ = proxy.set_lightbar_settings_json(&lb_json).await.unwrap();
+                if proxy.set_lightbar_settings_json(&lb_json).await.unwrap() {
+                    successes.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }));
     }
@@ -435,16 +442,24 @@ async fn stress_1_burst_dbus_commands_no_deadlock_and_consistent_final_state() {
     let modes = ["ac", "bat", "auto"];
     for policy_idx in 0..3 {
         let proxy = build_proxy(&conn, bus_name.clone()).await;
+        let successes = Arc::clone(&mutation_successes);
         handles.push(tokio::spawn(async move {
             let app_name = format!("burst-app-{policy_idx}");
             for iter in 0..10 {
                 let mode = modes[(policy_idx + iter) % modes.len()];
-                let _ = proxy.set_manual_power_mode(mode).await.unwrap();
-                let _ = proxy
+                if proxy.set_manual_power_mode(mode).await.unwrap() {
+                    successes.fetch_add(1, Ordering::Relaxed);
+                }
+                if proxy
                     .register_power_request(&app_name, "burst stress", "ac")
                     .await
-                    .unwrap();
-                let _ = proxy.unregister_power_request(&app_name).await.unwrap();
+                    .unwrap()
+                {
+                    successes.fetch_add(1, Ordering::Relaxed);
+                }
+                if proxy.unregister_power_request(&app_name).await.unwrap() {
+                    successes.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }));
     }
@@ -457,6 +472,12 @@ async fn stress_1_burst_dbus_commands_no_deadlock_and_consistent_final_state() {
     tokio::time::timeout(Duration::from_secs(15), storm)
         .await
         .expect("burst D-Bus command storm timed out (possible deadlock)");
+
+    let successes = mutation_successes.load(Ordering::Relaxed);
+    assert!(
+        successes > 0,
+        "at least one concurrent D-Bus mutation must succeed during burst storm"
+    );
 
     // Verify deterministic, consistent final state after the concurrent storm settles.
     let verify_proxy = build_proxy(&conn, bus_name).await;

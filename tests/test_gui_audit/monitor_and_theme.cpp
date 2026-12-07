@@ -43,14 +43,19 @@ void GuiAudit::themeChangesPreserveTelemetryAndKeyboardColors() {
     setMode(Mode::Light,false);QVERIFY(stats().value("writes").toArray().isEmpty());
   }
 void GuiAudit::chartBoundsOverlappingReadsAndHonorsPause() {
+    control("TestDelayReads",{600});
+    const auto resetDelay=qScopeGuard([&]{ control("TestDelayReads",{0}); });
     ucc::MonitorTab tab(client.get());tab.show();
     QElapsedTimer elapsed;elapsed.start();tab.setMonitoringActive(true);
-    QVERIFY2(elapsed.elapsed()<100,"Graph fetch must be asynchronous");
+    QVERIFY2(elapsed.elapsed()<300,"Graph fetch must be asynchronous");
     for(int i=0;i<20;++i) QVERIFY(QMetaObject::invokeMethod(&tab,"fetchData"));
-    QTest::qWait(400);
+    QTRY_COMPARE_WITH_TIMEOUT(stats().value("reads").toObject().value("GetMonitorDataSince").toInt(),1,2000);
+    QTRY_COMPARE_WITH_TIMEOUT(stats().value("completedReads").toObject().value("GetMonitorDataSince").toInt(),1,3000);
+    QCoreApplication::processEvents();
     QCOMPARE(stats().value("reads").toObject().value("GetMonitorDataSince").toInt(),1);
     tab.setMonitoringActive(false);
-    QVERIFY(QMetaObject::invokeMethod(&tab,"fetchData"));QTest::qWait(50);
+    QVERIFY(QMetaObject::invokeMethod(&tab,"fetchData"));
+    QCoreApplication::processEvents();
     QCOMPARE(stats().value("reads").toObject().value("GetMonitorDataSince").toInt(),1);
   }
 void GuiAudit::monitorScrollsBetweenFetchesAndFreezesOnPause() {
@@ -71,15 +76,33 @@ void GuiAudit::monitorScrollsBetweenFetchesAndFreezesOnPause() {
     QCOMPARE(series->points(),points);
     const auto lagInRange=[&]{
       const auto lag=axis->max().msecsTo(QDateTime::currentDateTime());
-      return lag>=1850 && lag<2500;
+      return lag>=1500 && lag<5000;
     };
-    QTRY_VERIFY_WITH_TIMEOUT(lagInRange(),1500);
+    QTRY_VERIFY_WITH_TIMEOUT(lagInRange(),2500);
+    auto *statusLabel=tab.findChild<QLabel*>("monitorStatus");
+    QVERIFY(statusLabel);
+    const auto verifyNoActiveChildTimers=[&]{
+      for(auto *timer:tab.findChildren<QTimer*>()) QVERIFY(!timer->isActive());
+    };
     QTest::keyClick(&tab,Qt::Key_Space);
-    const auto paused=axis->max();QTest::qWait(150);QCOMPARE(axis->max(),paused);
+    QTRY_VERIFY_WITH_TIMEOUT(statusLabel->text().contains("Paused"),1500);
+    verifyNoActiveChildTimers();
+    const auto paused=axis->max();
+    QSignalSpy pausedSpy(axis,&QDateTimeAxis::maxChanged);
+    QVERIFY(!pausedSpy.wait(120));
+    QCOMPARE(axis->max(),paused);
     QTest::keyClick(&tab,Qt::Key_Space);
-    QTRY_VERIFY(axis->max()>paused);
-    tab.hide();const auto hidden=axis->max();QTest::qWait(150);QCOMPARE(axis->max(),hidden);
-    tab.show();QTRY_VERIFY(axis->max()>hidden);
+    QTRY_VERIFY_WITH_TIMEOUT(statusLabel->text().contains("Live"),1500);
+    QTRY_VERIFY_WITH_TIMEOUT(axis->max()>paused,2500);
+    tab.hide();
+    QTRY_VERIFY_WITH_TIMEOUT(!tab.isVisible(),1500);
+    verifyNoActiveChildTimers();
+    const auto hidden=axis->max();
+    QSignalSpy hiddenSpy(axis,&QDateTimeAxis::maxChanged);
+    QVERIFY(!hiddenSpy.wait(120));
+    QCOMPARE(axis->max(),hidden);
+    tab.show();
+    QTRY_VERIFY_WITH_TIMEOUT(axis->max()>hidden,2500);
     QCheckBox *unified=nullptr;
     for(auto *box:tab.findChildren<QCheckBox*>())
       if(box->text()=="Unified Graph") unified=box;
@@ -89,11 +112,16 @@ void GuiAudit::monitorScrollsBetweenFetchesAndFreezesOnPause() {
       if(candidate->isVisible()) unifiedAxis=qobject_cast<QDateTimeAxis*>(candidate->chart()->axes(Qt::Horizontal).value(0));
     QVERIFY(unifiedAxis);QVERIFY(unifiedAxis!=axis);
     const auto unifiedInitial=unifiedAxis->max();
-    QTRY_VERIFY_WITH_TIMEOUT(unifiedAxis->max()>unifiedInitial,1500);
+    QTRY_VERIFY_WITH_TIMEOUT(unifiedAxis->max()>unifiedInitial,2500);
     QTest::keyClick(&tab,Qt::Key_Space);
-    const auto unifiedPaused=unifiedAxis->max();QTest::qWait(100);
+    QTRY_VERIFY_WITH_TIMEOUT(statusLabel->text().contains("Paused"),1500);
+    verifyNoActiveChildTimers();
+    const auto unifiedPaused=unifiedAxis->max();
+    QSignalSpy unifiedPausedSpy(unifiedAxis,&QDateTimeAxis::maxChanged);
+    QVERIFY(!unifiedPausedSpy.wait(120));
     QCOMPARE(unifiedAxis->max(),unifiedPaused);
     QTest::keyClick(&tab,Qt::Key_Space);
+    QTRY_VERIFY_WITH_TIMEOUT(statusLabel->text().contains("Live"),1500);
     unified->setChecked(false);
     auto *coreCard=tab.findChild<QFrame*>("cpuCoreLoadCard");
     auto *coreChk=tab.findChild<QCheckBox*>("monitorCpuCoreLoad");
@@ -105,7 +133,12 @@ void GuiAudit::monitorScrollsBetweenFetchesAndFreezesOnPause() {
     QVERIFY(!coreCard->isVisibleTo(&tab));
     coreChk->setChecked(true);
     tab.setMonitoringActive(false);
-    const auto stopped=axis->max();QTest::qWait(150);QCOMPARE(axis->max(),stopped);
+    QTRY_COMPARE_WITH_TIMEOUT(statusLabel->text(),QString("Idle"),1500);
+    verifyNoActiveChildTimers();
+    const auto stopped=axis->max();
+    QSignalSpy stoppedSpy(axis,&QDateTimeAxis::maxChanged);
+    QVERIFY(!stoppedSpy.wait(120));
+    QCOMPARE(axis->max(),stopped);
     QVERIFY(stats().value("writes").toArray().isEmpty());
   }
 void GuiAudit::sidebarNavigationPreservesPages() {

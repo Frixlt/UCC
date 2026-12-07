@@ -376,6 +376,11 @@ void MonitorTab::showEvent( QShowEvent *event )
     updateStickyMarkPositions();
     sampleAndUpdateCoreLoad();
   }
+  else if ( m_lastAxisTimestamp == 0 )
+  {
+    m_lastAxisStackIndex = -1;
+    updateAxes();
+  }
 }
 
 void MonitorTab::hideEvent( QHideEvent *event )
@@ -1697,6 +1702,11 @@ void MonitorTab::updateCrosshair( const QPointF &widgetPos, bool ctrlHeld )
 
   // Map scenePos to a data-space X (timestamp)
   const QPointF dataPos = m_unifiedChart->mapToValue( scenePos );
+  if ( !std::isfinite( dataPos.x() ) || !std::isfinite( dataPos.y() ) )
+  {
+    hideCrosshair();
+    return;
+  }
   const qint64 cursorTs = static_cast< qint64 >( dataPos.x() );
 
   // Pre-count visible metrics so we can center the label stack on the cursor Y
@@ -1827,6 +1837,8 @@ void MonitorTab::crosshairClick( const QPointF &widgetPos )
     return;
 
   const QPointF dataPos = m_unifiedChart->mapToValue( scenePos );
+  if ( !std::isfinite( dataPos.x() ) || !std::isfinite( dataPos.y() ) )
+    return;
   const qint64 cursorTs = static_cast< qint64 >( dataPos.x() );
 
   if ( static_cast< int >( m_stickyMarks.size() ) >= MAX_STICKY_MARKS )
@@ -1909,6 +1921,9 @@ void MonitorTab::applyZoomRect( const QRect &viewportRect )
 
   const QPointF dataMin = m_unifiedChart->mapToValue( clampedTL );
   const QPointF dataMax = m_unifiedChart->mapToValue( clampedBR );
+  if ( !std::isfinite( dataMin.x() ) || !std::isfinite( dataMin.y() )
+       || !std::isfinite( dataMax.x() ) || !std::isfinite( dataMax.y() ) )
+    return;
 
   // dataMin.y() is the top of the rect -> higher value (Y axis is inverted in screen coords)
   // dataMax.y() is the bottom of the rect -> lower value
@@ -1916,6 +1931,9 @@ void MonitorTab::applyZoomRect( const QRect &viewportRect )
   const qreal yHi = std::max( dataMin.y(), dataMax.y() );
   const qint64 tLo = static_cast< qint64 >( std::min( dataMin.x(), dataMax.x() ) );
   const qint64 tHi = static_cast< qint64 >( std::max( dataMin.x(), dataMax.x() ) );
+
+  if ( !( tHi > tLo && yHi > yLo ) )
+    return;
 
   // Pause data fetching
   m_paused = true;

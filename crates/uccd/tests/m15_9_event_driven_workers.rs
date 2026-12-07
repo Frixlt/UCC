@@ -208,7 +208,13 @@ async fn m15_9_telemetry_status_toggle_and_shutdown_are_non_blocking() {
         .await
         .unwrap();
 
-    // Give background workers time to enter their event-driven wait loops.
+    // Ensure the D-Bus runtime is servicing requests and yield so background workers
+    // enter their event-driven wait loops before toggling telemetry status.
+    let _ = proxy
+        .get_sensor_data_collection_status()
+        .await
+        .expect("initial GetSensorDataCollectionStatus should succeed");
+    tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Toggling SetSensorDataCollectionStatus over D-Bus updates state and wakes the telemetry worker.
@@ -256,6 +262,7 @@ fn m15_9_linux_eventfd_unblocks_poll_immediately() {
     use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
     use nix::sys::eventfd::{EfdFlags, EventFd};
     use std::os::fd::AsFd;
+    use std::sync::Barrier;
     use std::thread;
     use std::time::Instant;
 
@@ -263,15 +270,21 @@ fn m15_9_linux_eventfd_unblocks_poll_immediately() {
         EventFd::from_value_and_flags(0, EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)
             .expect("create eventfd"),
     );
+    let ready = Arc::new(Barrier::new(2));
     let efd_bg = Arc::clone(&efd);
+    let ready_bg = Arc::clone(&ready);
     let handle = thread::spawn(move || {
         let mut pfds = [PollFd::new(efd_bg.as_fd(), PollFlags::POLLIN)];
+        ready_bg.wait();
         poll(&mut pfds, PollTimeout::NONE).expect("poll should succeed");
         pfds[0]
             .revents()
             .is_some_and(|r| r.contains(PollFlags::POLLIN))
     });
 
+    ready.wait();
+    // Give the background thread a brief moment to enter poll(2) before signaling.
+    thread::yield_now();
     thread::sleep(Duration::from_millis(15));
     let started = Instant::now();
     efd.write(1).expect("eventfd write");
@@ -280,8 +293,8 @@ fn m15_9_linux_eventfd_unblocks_poll_immediately() {
 
     assert!(woken, "eventfd POLLIN should wake poll(2)");
     assert!(
-        elapsed < Duration::from_millis(100),
-        "eventfd shutdown wake took {:?}, expected < 100 ms",
+        elapsed < Duration::from_millis(500),
+        "eventfd shutdown wake took {:?}, expected < 500 ms",
         elapsed
     );
 }

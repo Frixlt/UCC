@@ -80,6 +80,10 @@ if [ "$1" = "configure" ]; then
                 _ucc_keep_sleep_not_persistent=1
             fi
         fi
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
+            deb-systemd-helper purge uccd-pre-sleep.service >/dev/null 2>&1 || true
+            deb-systemd-helper unmask uccd-pre-sleep.service >/dev/null 2>&1 || true
+        fi
     fi
     # Reload D-Bus policy before dh_installsystemd starts uccd.service so
     # /usr/share/dbus-1/system.d/com.uniwill.uccd.conf is active immediately.

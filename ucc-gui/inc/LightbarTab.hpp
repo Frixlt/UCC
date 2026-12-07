@@ -34,6 +34,7 @@ private:
   std::array<Mode,3> m_modes;
   quint64 m_generation = 0;
   bool m_saving = false;
+  bool m_testing = false;
   bool m_available = false;
 };
 

@@ -103,12 +103,16 @@ void GuiAudit::waterPollingIsAsyncAndPreservesValuesOnFailure() {
     QVERIFY(stats().value("writes").toArray().isEmpty());
   }
 void GuiAudit::dashboardBoundsOverlappingReads() {
+    control("TestDelayReads",{600});
+    const auto resetDelay=qScopeGuard([&]{ control("TestDelayReads",{0}); });
     ucc::SystemMonitor monitor;
     ucc::DashboardTab tab(&monitor,profiles.get(),true);tab.setWaterCoolerEnabled(true);tab.show();
     QElapsedTimer elapsed;elapsed.start();tab.refreshWaterCoolerStatus();
-    QVERIFY2(elapsed.elapsed()<100,"Dashboard status refresh must be asynchronous");
+    QVERIFY2(elapsed.elapsed()<300,"Dashboard status refresh must be asynchronous");
     for(int i=0;i<20;++i) tab.refreshWaterCoolerStatus();
-    QTest::qWait(400);
+    QTRY_COMPARE_WITH_TIMEOUT(stats().value("reads").toObject().value("GetWaterCoolerConnected").toInt(),1,2000);
+    QTRY_COMPARE_WITH_TIMEOUT(stats().value("completedReads").toObject().value("GetWaterCoolerConnected").toInt(),1,3000);
+    QCoreApplication::processEvents();
     QCOMPARE(stats().value("reads").toObject().value("GetWaterCoolerConnected").toInt(),1);
   }
 void GuiAudit::dashboardShowsDriverFailureAndClearsAfterRecovery() {

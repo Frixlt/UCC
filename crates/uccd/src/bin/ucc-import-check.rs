@@ -106,12 +106,19 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
         }
     }
 
-    let validate_state_entry = |obj: &serde_json::Map<String, Value>| -> Result<(), String> {
+    let validate_state_entry = |obj: &serde_json::Map<String, Value>,
+                                default_brightness: Option<i64>|
+     -> Result<(), String> {
         for ch in ["red", "green", "blue", "brightness"] {
-            let v = obj
-                .get(ch)
-                .and_then(|n| n.as_i64())
-                .ok_or_else(|| format!("Invalid keyboard channel: {ch}"))?;
+            let v = match obj.get(ch) {
+                Some(n) => n
+                    .as_i64()
+                    .ok_or_else(|| format!("Invalid keyboard channel: {ch}"))?,
+                None if ch == "brightness" => {
+                    default_brightness.ok_or_else(|| format!("Invalid keyboard channel: {ch}"))?
+                }
+                None => return Err(format!("Invalid keyboard channel: {ch}")),
+            };
             let max = if ch == "brightness" {
                 effective_max_brightness
             } else {
@@ -135,15 +142,15 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
         let obj = st
             .as_object()
             .ok_or_else(|| "Invalid keyboard state entry".to_string())?;
-        validate_state_entry(obj)?;
+        validate_state_entry(obj, None)?;
     }
 
     if let Some(custom_kbd) = parsed_settings.custom_keyboard_profiles.as_ref() {
         for (id, entry) in custom_kbd {
-            let arr = if let Some(flat) = entry.json.as_array() {
-                flat
+            let (arr, default_brightness) = if let Some(flat) = entry.json.as_array() {
+                (flat, None)
             } else if let Some(obj) = entry.json.as_object() {
-                if let Some(b_val) = obj.get("brightness") {
+                let default_brightness = if let Some(b_val) = obj.get("brightness") {
                     let b = b_val.as_i64().ok_or_else(|| {
                         format!("Invalid 'brightness' in customKeyboardProfiles.{id}")
                     })?;
@@ -152,15 +159,19 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
                             "Brightness {b} out of range 0..={effective_max_brightness} in customKeyboardProfiles.{id}"
                         ));
                     }
-                }
+                    Some(b)
+                } else {
+                    None
+                };
                 let Some(states_val) = obj.get("states") else {
                     return Err(format!(
                         "Missing 'states' array in customKeyboardProfiles.{id}"
                     ));
                 };
-                states_val.as_array().ok_or_else(|| {
+                let states_arr = states_val.as_array().ok_or_else(|| {
                     format!("Invalid 'states' (expected array) in customKeyboardProfiles.{id}")
-                })?
+                })?;
+                (states_arr, default_brightness)
             } else {
                 return Err(format!(
                     "Invalid customKeyboardProfiles.{id} (expected array or object with 'states')"
@@ -176,7 +187,7 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
                 let obj = st
                     .as_object()
                     .ok_or_else(|| format!("Invalid state entry in customKeyboardProfiles.{id}"))?;
-                validate_state_entry(obj)?;
+                validate_state_entry(obj, default_brightness)?;
             }
         }
     }

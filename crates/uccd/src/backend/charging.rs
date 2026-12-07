@@ -1435,6 +1435,7 @@ impl LiveUccdBackend {
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -1449,6 +1450,13 @@ impl LiveUccdBackend {
             || !self.facade.allows_mutation()
             || self.facade.is_profile_journal_blocked()
         {
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.facade.allows_mutation()
+                && field_seq.seq.load(Ordering::SeqCst) == my_seq
+            {
+                self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+            }
             return false;
         }
         let pre_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
@@ -1557,6 +1565,7 @@ impl LiveUccdBackend {
             || self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -1572,6 +1581,13 @@ impl LiveUccdBackend {
             || !self.facade.allows_mutation()
             || self.facade.is_profile_journal_blocked()
         {
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.facade.allows_mutation()
+                && field_seq.seq.load(Ordering::SeqCst) == my_seq
+            {
+                self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+            }
             return false;
         }
         let pre_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
@@ -1747,6 +1763,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
             || !self.facade.allows_mutation()
+            || self.facade.is_profile_journal_blocked()
         {
             return false;
         }
@@ -1766,6 +1783,14 @@ impl LiveUccdBackend {
             || !self.facade.allows_mutation()
             || self.facade.is_profile_journal_blocked()
         {
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+                && self.facade.allows_mutation()
+                && field_seq.seq.load(Ordering::SeqCst) == my_seq
+            {
+                self.reconcile_platform_charging_profile(prev_hw);
+            }
             return false;
         }
         let pre_write_seq = self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -1928,18 +1953,19 @@ impl LiveUccdBackend {
             let _start_in_flight = ChargingFieldInFlightGuard::enter(start_seq_ctl);
             let _end_in_flight = ChargingFieldInFlightGuard::enter(end_seq_ctl);
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            let my_start_seq = start_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let my_end_seq = end_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let res = if self.write_aborted_by_shutdown()
+            if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.facade.allows_mutation()
                 || self.facade.is_profile_journal_blocked()
             {
-                Err(ActionError::retryable(
+                return Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
                     "charge threshold update aborted by shutdown, lifecycle, or journal block",
-                ))
-            } else {
+                ));
+            }
+            let my_start_seq = start_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let my_end_seq = end_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let res = {
                 let (inflight_start, live_start) =
                     self.snapshot_charging_u8_baseline(&start_path, true, Some(my_start_seq));
                 let (inflight_end, live_end) =

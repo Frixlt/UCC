@@ -232,6 +232,26 @@ private:
   bool m_running = false;
 };
 
+#define REQUIRE_ISOLATED_SYSTEM_BUS()                                                                \
+  do                                                                                                 \
+  {                                                                                                  \
+    if ( !QDBusConnection::systemBus().isConnected() )                                               \
+    {                                                                                                \
+      const QString sysAddr = qEnvironmentVariable( "DBUS_SYSTEM_BUS_ADDRESS" );                     \
+      const QString requireEnv = qEnvironmentVariable( "UCC_REQUIRE_DBUS_TESTS" );                   \
+      if ( requireEnv == QLatin1String( "1" ) || !sysAddr.isEmpty() )                                \
+      {                                                                                              \
+        const QString err = QDBusConnection::systemBus().lastError().message();                      \
+        QFAIL( qPrintable(                                                                           \
+          QStringLiteral(                                                                            \
+            "Isolated D-Bus system bus connection failed (DBUS_SYSTEM_BUS_ADDRESS='%1', "            \
+            "UCC_REQUIRE_DBUS_TESTS='%2'): %3" )                                                     \
+            .arg( sysAddr, requireEnv, err ) ) );                                                    \
+      }                                                                                              \
+      QSKIP( "Isolated D-Bus daemon is not available" );                                             \
+    }                                                                                                \
+  } while ( false )
+
 class TestLibUccDbusAsync : public QObject
 {
   Q_OBJECT
@@ -316,8 +336,7 @@ private slots:
 
   void asyncReadNullConsumerReceivesRealReplyOnIsolatedBus()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -341,8 +360,7 @@ private slots:
 
   void asyncReadEmptyCallbackDispatchesWithoutThrowing()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -359,8 +377,7 @@ private slots:
 
   void asyncReadDestroyedConsumerDiscardsRealReply()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -382,8 +399,7 @@ private slots:
 
   void asyncBatchNullConsumerReturnsAllMockValues()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -405,8 +421,7 @@ private slots:
 
   void lazyConnectToDaemonEmitsConnectionStatusChanged()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     ucc::UccdClient client;
     QVERIFY( !client.isConnected() );
@@ -441,8 +456,7 @@ private slots:
 
   void callBoolAsyncEnforcesAllowEmptyReplyAndTypeChecking()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -505,8 +519,7 @@ private slots:
 
   void callStringAsyncValidatesTypeAndErrors()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );
@@ -551,8 +564,7 @@ private slots:
 
   void numericParsersRejectNullAndNonNumericValues()
   {
-    if ( !QDBusConnection::systemBus().isConnected() )
-      QSKIP( "Isolated D-Bus daemon is not available" );
+    REQUIRE_ISOLATED_SYSTEM_BUS();
 
     MockUccdServer server;
     QVERIFY( server.start() );

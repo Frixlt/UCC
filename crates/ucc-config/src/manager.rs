@@ -482,6 +482,17 @@ impl ConfigManager {
         }
         if let Some(custom_fans) = &settings.custom_fan_profiles {
             for (fan_id, fan_profile) in custom_fans {
+                if fan_id.trim().is_empty() {
+                    return Err(ConfigError::Validation(
+                        "customFanProfiles key cannot be empty".to_string(),
+                    ));
+                }
+                if !fan_profile.id.is_empty() && fan_profile.id != *fan_id {
+                    return Err(ConfigError::Validation(format!(
+                        "customFanProfiles entry id '{}' does not match key '{}'",
+                        fan_profile.id, fan_id
+                    )));
+                }
                 Self::validate_custom_fan_profile_value(fan_id, &fan_profile.json)?;
             }
         }
@@ -525,6 +536,18 @@ impl ConfigManager {
                 )));
             }
         }
+        if let Some(v) = obj.get("manualFanSpeed").filter(|v| !v.is_null()) {
+            let speed = v.as_i64().ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.manualFanSpeed"
+                ))
+            })?;
+            if speed != -1 && !(0..=100).contains(&speed) {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.manualFanSpeed={speed} (expected -1 or 0..=100)"
+                )));
+            }
+        }
         fn parse_curve_coord(v: &serde_json::Value) -> Option<i64> {
             v.as_i64().or_else(|| {
                 v.as_f64()
@@ -565,11 +588,14 @@ impl ConfigManager {
                         }
                     }
                     prev_temp = Some(temp);
-                    let speed = pt.get("speed").and_then(parse_curve_coord).ok_or_else(|| {
-                        ConfigError::Validation(format!(
-                            "Invalid customFanProfiles.{fan_id}.{pump_key} speed"
-                        ))
-                    })?;
+                    let speed = pt
+                        .get("speed")
+                        .and_then(serde_json::Value::as_i64)
+                        .ok_or_else(|| {
+                            ConfigError::Validation(format!(
+                                "Invalid customFanProfiles.{fan_id}.{pump_key} speed"
+                            ))
+                        })?;
                     if !(0..=3).contains(&speed) {
                         return Err(ConfigError::Validation(format!(
                             "Invalid or forbidden customFanProfiles.{fan_id}.{pump_key} speed={speed} (expected 0..=3; V12 is forbidden)"
@@ -626,11 +652,14 @@ impl ConfigManager {
                         }
                     }
                     prev_temp = Some(temp);
-                    let speed = pt.get("speed").and_then(parse_curve_coord).ok_or_else(|| {
-                        ConfigError::Validation(format!(
-                            "Invalid customFanProfiles.{fan_id}.{fan_key} speed"
-                        ))
-                    })?;
+                    let speed = pt
+                        .get("speed")
+                        .and_then(serde_json::Value::as_i64)
+                        .ok_or_else(|| {
+                            ConfigError::Validation(format!(
+                                "Invalid customFanProfiles.{fan_id}.{fan_key} speed"
+                            ))
+                        })?;
                     if !(0..=100).contains(&speed) {
                         return Err(ConfigError::Validation(format!(
                             "customFanProfiles.{fan_id}.{fan_key} speed {speed} out of range 0..=100"

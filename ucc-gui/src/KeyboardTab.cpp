@@ -232,6 +232,9 @@ void MainWindow::applyKeyboardBacklightInfo( const QString &infoJson )
     return;
   }
 
+  m_keyboardZones = zones;
+  m_keyboardMaxBrightness = maxBrightness;
+
   if ( m_keyboardStatusLabel )
   {
     m_keyboardLightingLayout->removeWidget( m_keyboardStatusLabel );
@@ -270,8 +273,6 @@ void MainWindow::applyKeyboardBacklightInfo( const QString &infoJson )
 
   if ( zones > 1 )
   {
-    m_keyboardZones = zones;
-    m_keyboardMaxBrightness = maxBrightness;
     m_keyboardLedIds = caps["ledIds"].toArray();
     m_keyboardHardwareCalibrated =
       m_boardName == QLatin1String( "YAOSHI Series-X6AR55xY" )
@@ -336,8 +337,8 @@ void MainWindow::updateKeyboardProfileButtonStates()
 
   m_keyboardProfileCombo->setEnabled( canMutate );
   m_copyKeyboardProfileButton->setEnabled( hasProfile && canMutate );
-  m_saveKeyboardProfileButton->setEnabled( hasSelection && canMutate && !m_keyboardSaveInProgress );
-  m_removeKeyboardProfileButton->setEnabled( canRemove && canMutate );
+  m_saveKeyboardProfileButton->setEnabled( hasSelection && canMutate && !m_keyboardSaveInProgress && !m_keyboardDeleteInProgress );
+  m_removeKeyboardProfileButton->setEnabled( canRemove && canMutate && !m_keyboardSaveInProgress && !m_keyboardDeleteInProgress );
 }
 
 void MainWindow::updateKeyboardAppearanceLabels( bool updateColor, const QJsonArray *states )
@@ -798,11 +799,15 @@ void MainWindow::onCopyKeyboardProfileClicked()
 
 void MainWindow::onSaveKeyboardProfileClicked()
 {
-  if ( readOnlyPreview || m_keyboardSaveInProgress )
+  if ( readOnlyPreview || m_keyboardSaveInProgress || m_keyboardDeleteInProgress )
+    return;
+  if ( !m_UccdClient || !m_UccdClient->isConnected() )
     return;
 
   QString currentId = m_keyboardProfileCombo->currentData().toString();
-  QString currentName = m_keyboardProfileCombo->currentText().trimmed();
+  QString currentName = ( m_keyboardProfileCombo->lineEdit()
+    ? m_keyboardProfileCombo->lineEdit()->text()
+    : m_keyboardProfileCombo->currentText() ).trimmed();
 
   if ( currentName.isEmpty() )
     return;
@@ -812,14 +817,12 @@ void MainWindow::onSaveKeyboardProfileClicked()
     currentId = QUuid::createUuid().toString( QUuid::WithoutBraces );
 
   m_keyboardSaveInProgress = true;
+  const quint64 saveGen = ++m_keyboardSaveGen;
   updateKeyboardProfileButtonStates();
 
-  auto finishSave = [this, currentId, currentName]( const QString &json ) {
-    if ( m_closing )
-    {
-      m_keyboardSaveInProgress = false;
+  auto finishSave = [this, saveGen, currentId, currentName]( const QString &json ) {
+    if ( m_closing || saveGen != m_keyboardSaveGen )
       return;
-    }
     if ( json.isEmpty() )
     {
       m_keyboardSaveInProgress = false;
@@ -828,10 +831,10 @@ void MainWindow::onSaveKeyboardProfileClicked()
       return;
     }
     m_profileManager->setKeyboardProfileAsync( currentId, currentName, json, this,
-      [this, currentId, currentName, json]( bool ok, const QString &err ) {
-        m_keyboardSaveInProgress = false;
-        if ( m_closing )
+      [this, saveGen, currentId, currentName, json]( bool ok, const QString &err ) {
+        if ( m_closing || saveGen != m_keyboardSaveGen )
           return;
+        m_keyboardSaveInProgress = false;
         if ( !ok )
         {
           updateKeyboardProfileButtonStates();
@@ -913,12 +916,13 @@ void MainWindow::onSaveKeyboardProfileClicked()
   {
     const quint64 gen = m_keyboardLightingGen;
     readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
-      [this, gen, finishSave]( std::optional< QVariant > states ) {
-        if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
+      [this, gen, saveGen, finishSave]( std::optional< QVariant > states ) {
+        if ( m_closing || saveGen != m_keyboardSaveGen )
+          return;
+        if ( gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
         {
           m_keyboardSaveInProgress = false;
-          if ( !m_closing )
-            updateKeyboardProfileButtonStates();
+          updateKeyboardProfileButtonStates();
           return;
         }
         QString json;
@@ -941,10 +945,12 @@ void MainWindow::onSaveKeyboardProfileClicked()
 
 void MainWindow::onRemoveKeyboardProfileClicked()
 {
-  if ( readOnlyPreview )
+  if ( readOnlyPreview || !m_keyboardProfileCombo || !m_UccdClient || !m_UccdClient->isConnected() )
     return;
 
   QString currentId = m_keyboardProfileCombo->currentData().toString();
+  if ( currentId.isEmpty() || m_keyboardSaveInProgress || m_keyboardDeleteInProgress )
+    return;
   QString currentName = m_keyboardProfileCombo->currentText();
 
   // Check if any system profiles reference this keyboard profile
@@ -990,12 +996,19 @@ void MainWindow::onRemoveKeyboardProfileClicked()
 
   if ( reply == QMessageBox::Yes )
   {
+    if ( m_keyboardSaveInProgress || m_keyboardDeleteInProgress || !m_UccdClient || !m_UccdClient->isConnected() )
+      return;
+    m_keyboardDeleteInProgress = true;
+    const quint64 deleteGen = ++m_keyboardSaveGen;
+    updateKeyboardProfileButtonStates();
     m_profileManager->deleteKeyboardProfileAsync( currentId, this,
-      [this, currentName]( bool ok, const QString &err ) {
-        if ( m_closing )
+      [this, deleteGen, currentName]( bool ok, const QString &err ) {
+        if ( m_closing || deleteGen != m_keyboardSaveGen )
           return;
+        m_keyboardDeleteInProgress = false;
         if ( !ok )
         {
+          updateKeyboardProfileButtonStates();
           QMessageBox::warning(
             this, "Remove Failed",
             err.isEmpty() ? QStringLiteral( "Failed to remove custom keyboard profile." )

@@ -42,6 +42,7 @@ use zbus::zvariant::OwnedValue;
 struct HandoffAuditPlatform {
     inner: Arc<MockPlatformBackend>,
     auto_gate: std::sync::Mutex<Option<RecheckStartupGate>>,
+    auto_done: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
     reject_second_tdp: std::sync::atomic::AtomicBool,
     tdp_gate: std::sync::Mutex<Option<RecheckStartupGate>>,
 }
@@ -51,6 +52,7 @@ impl HandoffAuditPlatform {
         Self {
             inner,
             auto_gate: std::sync::Mutex::new(None),
+            auto_done: std::sync::Mutex::new(None),
             reject_second_tdp: std::sync::atomic::AtomicBool::new(false),
             tdp_gate: std::sync::Mutex::new(None),
         }
@@ -82,7 +84,11 @@ impl PlatformBackend for HandoffAuditPlatform {
             let _ = started.send(());
             let _ = release.recv_timeout(Duration::from_secs(8));
         }
-        self.inner.set_fans_auto()
+        let result = self.inner.set_fans_auto();
+        if let Some(done) = self.auto_done.lock().unwrap().take() {
+            let _ = done.send(());
+        }
+        result
     }
     fn read_tdp(&self, idx: usize) -> Result<i32, PlatformError> {
         self.inner.read_tdp(idx)
@@ -272,6 +278,7 @@ async fn m8_handoff_predecessor_cannot_write_fan_auto_after_successor_handoff_ti
     let name = unique_bus_name("org.test.uccd.handoff.timeout");
     let (started, entered) = std::sync::mpsc::channel();
     let (release, wait) = std::sync::mpsc::channel();
+    let (auto_done_tx, auto_done_rx) = std::sync::mpsc::channel();
     let (old, platform, _, _) = build_custom_backend(
         root.path(),
         true,
@@ -279,6 +286,7 @@ async fn m8_handoff_predecessor_cannot_write_fan_auto_after_successor_handoff_ti
         |p| {
             let wrapper = HandoffAuditPlatform::new(p);
             *wrapper.auto_gate.lock().unwrap() = Some((started, wait));
+            *wrapper.auto_done.lock().unwrap() = Some(auto_done_tx);
             Arc::new(wrapper)
         },
     );
@@ -286,15 +294,21 @@ async fn m8_handoff_predecessor_cannot_write_fan_auto_after_successor_handoff_ti
     old.shutdown(Duration::from_millis(35)).await;
     handoff_wait_gate(entered).await;
     let (next, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |_| platform.clone());
-    let next_task = tokio::spawn(start_runtime(next, name, false));
-    // Predecessor holds set_fans_auto() beyond the old 5s window? Verify successor still waits
-    // (150ms here keeps suite fast; predecessor release runs AFTER we assert successor has not activated).
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(!next_task.is_finished());
+    let mut next_task = tokio::spawn(start_runtime(next, name, false));
+    // Predecessor holds set_fans_auto(); verify successor remains blocked waiting for handoff
+    // until we explicitly release the predecessor gate.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut next_task)
+            .await
+            .is_err(),
+        "successor must remain blocked while predecessor still holds set_fans_auto()"
+    );
     let _ = release.send(());
     let next_rt = next_task.await.unwrap();
     platform.clear_journal();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Deterministically wait until the predecessor's set_fans_auto() cleanup call has finished
+    // before inspecting the journal for any late SetFansAuto writes.
+    handoff_wait_gate(auto_done_rx).await;
     let writes = platform.journal();
     next_rt.shutdown(Duration::from_secs(1)).await;
     assert!(!writes.contains(&PlatformWrite::SetFansAuto));

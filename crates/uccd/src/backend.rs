@@ -1358,7 +1358,7 @@ impl LiveUccdBackend {
                     self.restore_usb_sleep_charging_from_settings();
                 }
                 self.invalidate_power_supply_cache();
-                let applied_profile = self.reconcile_power_state_checked(true);
+                let applied_profile = self.reconcile_power_state_checked(true, false);
                 if !applied_profile
                     && self.facade.allows_mutation()
                     && !self.facade.is_profile_journal_blocked()
@@ -2377,7 +2377,7 @@ impl LiveUccdBackend {
         }
 
         let reconcile_started = self.clock.now();
-        let applied_profile = self.reconcile_power_state_checked(true);
+        let applied_profile = self.reconcile_power_state_checked(true, false);
         let reconcile_ms = self.clock.elapsed_since(reconcile_started).as_millis();
         if should_abort() {
             return;
@@ -2913,7 +2913,7 @@ impl LiveUccdBackend {
                 return;
             }
             self.invalidate_power_supply_cache();
-            self.reconcile_power_state_checked(true)
+            self.reconcile_power_state_checked(true, true)
         } else {
             false
         };
@@ -2985,7 +2985,7 @@ impl LiveUccdBackend {
             // After mark_running() re-claims Fenced ownership under sleep_op_lock, complete
             // full power-state hardware reconciliation (or expired temp-profile rollback).
             if reconcile_power && !applied_profile {
-                applied_profile = self.reconcile_power_state_checked(true);
+                applied_profile = self.reconcile_power_state_checked(true, true);
             }
             if !applied_profile {
                 let active = self.read_rw(&self.active_profile).clone();

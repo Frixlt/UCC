@@ -21,7 +21,8 @@ pub(super) fn is_builtin_profile_id(id: &str) -> bool {
             default_max_energy_save_profile().id,
         ]
     });
-    ids.iter().any(|builtin| builtin == id)
+    let trimmed = id.trim();
+    ids.iter().any(|builtin| builtin == trimmed)
 }
 
 pub(super) fn is_builtin_profile_name(name: &str) -> bool {

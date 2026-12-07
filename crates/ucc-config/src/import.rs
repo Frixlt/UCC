@@ -882,6 +882,24 @@ pub fn merge_tcc(
         None | Some(Value::Null) => {}
         Some(Value::Object(explicit_fans)) => {
             for (k, v) in explicit_fans {
+                if k.trim().is_empty() {
+                    return Err(ConfigError::Validation(
+                        "customFanProfiles object key cannot be empty".to_string(),
+                    ));
+                }
+                let entry_obj = require_object(v, "Invalid customFanProfiles entry")?;
+                if let Some(id_val) = entry_obj.get("id").filter(|id| !id.is_null()) {
+                    let id = id_val.as_str().ok_or_else(|| {
+                        ConfigError::Validation(
+                            "Invalid customFanProfiles entry id: expected string".to_string(),
+                        )
+                    })?;
+                    if !id.is_empty() && id != k {
+                        return Err(ConfigError::Validation(format!(
+                            "customFanProfiles entry id '{id}' does not match object key '{k}'"
+                        )));
+                    }
+                }
                 validate_merge_tcc_custom_fan_entry(v)?;
                 custom_fans.insert(k.clone(), v.clone());
             }
@@ -961,7 +979,9 @@ fn validate_and_normalize_display_refresh_rate(
 
 fn validate_merge_tcc_custom_fan_entry(entry: &Value) -> Result<(), ConfigError> {
     let entry_obj = require_object(entry, "Invalid customFanProfiles entry")?;
-    let raw = entry_obj.get("json").unwrap_or(entry);
+    let raw = entry_obj.get("json").ok_or_else(|| {
+        ConfigError::Validation("Missing customFanProfiles.json field".to_string())
+    })?;
     let owned_parsed;
     let fan_obj = match raw {
         Value::Object(map) => map,

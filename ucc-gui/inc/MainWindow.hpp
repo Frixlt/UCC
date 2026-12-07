@@ -316,8 +316,11 @@ namespace ucc
     QString m_currentFanProfile;
     bool m_loadedFanProfileHasWaterCooler = false;
     bool m_saveInProgress = false;
+    quint64 m_saveGen = 0;
     bool m_keyboardProfileDirty = false;
     bool m_keyboardSaveInProgress = false;
+    quint64 m_keyboardSaveGen = 0;
+    bool m_keyboardDeleteInProgress = false;
     bool m_closing = false;
     bool m_resumingFromSleep = false;
     QPointer<QDBusPendingCallWatcher> m_pendingApplyWatcher;

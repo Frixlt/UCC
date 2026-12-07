@@ -358,7 +358,9 @@ fn dbus_json_telemetry_exposes_contract_v1_live_ec_fields() {
     let sysfs = Arc::new(MockSysfs::new());
     let (backend, platform, _lighting) = build_backend(tmp.path(), sysfs);
 
-    let _ = backend.set_sensor_data_collection_status(true);
+    backend
+        .set_sensor_data_collection_status(true)
+        .expect("set_sensor_data_collection_status(true) should succeed");
     platform.set_tdp(0, 42).unwrap();
     platform.set_tdp(1, 64).unwrap();
     platform.set_tdp(2, 88).unwrap();
@@ -454,10 +456,16 @@ fn overview_and_dbus_toggles_persist_across_daemon_restart() {
         assert!(backend.get_fn_lock_status());
 
         // 5. Telemetry & history toggles
-        let _ = backend.set_sensor_data_collection_status(false);
+        backend
+            .set_sensor_data_collection_status(false)
+            .expect("set_sensor_data_collection_status(false) should succeed");
         assert!(!backend.get_sensor_data_collection_status());
-        let _ = backend.set_dgpu_d0_metrics(false);
-        let _ = backend.set_monitor_history_horizon(1800);
+        backend
+            .set_dgpu_d0_metrics(false)
+            .expect("set_dgpu_d0_metrics(false) should succeed");
+        backend
+            .set_monitor_history_horizon(1800)
+            .expect("set_monitor_history_horizon(1800) should succeed");
         assert_eq!(backend.get_monitor_history_horizon(), 1800);
     }
 
@@ -956,6 +964,7 @@ fn fn_f2_default_emits_key_prog3_for_win_lock_codes_and_lock_screen_falls_back_t
 
 #[test]
 fn concurrent_profile_power_charging_cpu_suspend_stress() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Barrier;
     use std::thread;
 
@@ -1023,17 +1032,21 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     let json_b = serde_json::to_string(&p_b).unwrap();
 
     let barrier = Arc::new(Barrier::new(6));
+    let successes = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
 
     {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&barrier);
+        let ok = Arc::clone(&successes);
         let ja = json_a.clone();
         let jb = json_b.clone();
         handles.push(thread::spawn(move || {
             bar.wait();
             for i in 0..25 {
-                let _ = b.apply_profile(if i % 2 == 0 { &ja } else { &jb });
+                if b.apply_profile(if i % 2 == 0 { &ja } else { &jb }) {
+                    ok.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }));
     }
@@ -1041,10 +1054,13 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&barrier);
+        let ok = Arc::clone(&successes);
         handles.push(thread::spawn(move || {
             bar.wait();
             for i in 0..25 {
-                let _ = b.set_manual_power_mode(if i % 3 == 0 { "ac" } else { "auto" });
+                if b.set_manual_power_mode(if i % 3 == 0 { "ac" } else { "auto" }) {
+                    ok.fetch_add(1, Ordering::Relaxed);
+                }
                 b.reconcile_power_state(false);
             }
         }));
@@ -1064,11 +1080,16 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     {
         let b = Arc::clone(&backend);
         let bar = Arc::clone(&barrier);
+        let ok = Arc::clone(&successes);
         handles.push(thread::spawn(move || {
             bar.wait();
             for i in 0..25 {
-                let _ = b.set_charge_start_threshold(30 + (i % 10));
-                let _ = b.set_charge_end_threshold(80 + (i % 15));
+                if b.set_charge_start_threshold(30 + (i % 10)) {
+                    ok.fetch_add(1, Ordering::Relaxed);
+                }
+                if b.set_charge_end_threshold(80 + (i % 15)) {
+                    ok.fetch_add(1, Ordering::Relaxed);
+                }
                 let _ = b.get_settings_json();
             }
         }));
@@ -1109,6 +1130,11 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     for h in handles {
         h.join().expect("stress worker must not panic or deadlock");
     }
+
+    assert!(
+        successes.load(Ordering::Relaxed) > 0,
+        "at least one concurrent mutation must succeed during stress test"
+    );
 
     let start = backend.get_charge_start_threshold();
     let end = backend.get_charge_end_threshold();

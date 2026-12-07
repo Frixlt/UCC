@@ -504,9 +504,15 @@ impl SessionState {
         if self.backend == RefreshBackend::Unsupported {
             return;
         }
-        if self.refresh_task.is_some() {
+        if self.refresh_task.as_ref().is_some_and(|h| !h.is_finished()) {
             self.refresh_queued = true;
             return;
+        }
+        if self.refresh_task.is_some() {
+            tracing::warn!(
+                "Previous refresh check task finished unexpectedly; clearing stale handle"
+            );
+            self.refresh_task = None;
         }
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
         let generation = self.refresh_gen;
@@ -2475,6 +2481,7 @@ async fn main() {
                     if state.pending_refresh.as_ref().is_some_and(|(id, _)| *id == args.id) {
                         state.pending_refresh = None;
                     }
+                    driver_alert.on_notification_closed(args.id);
                 }
             }
             sig_opt = next_optional_status(&mut sleep_stream) => {

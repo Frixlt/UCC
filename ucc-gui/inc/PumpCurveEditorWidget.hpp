@@ -86,7 +86,7 @@ private:
     void dragTo(const QPointF& position);
     QPointF toWidget(const Point &pt) const;
     void sortPoints();
-    void enforceOrdering();
+    void enforceOrdering(int modifiedIndex = -1);
     void ensureGridCache(const QRectF &plotRect,
                          const QColor &bgColor, const QColor &gridColor, const QColor &labelColor);
 

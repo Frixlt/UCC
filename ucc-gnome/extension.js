@@ -164,6 +164,7 @@ class UccIndicator extends PanelMenu.Button {
         this._pendingReads = new Map();
         this._inFlightWrites = new Map();
         this._slowPollQueued = false;
+        this._profilesReloadQueued = false;
         this._updatingControls = false;
         this._lastBrightnessSent = null;
         this._lastWcFanSent = null;
@@ -231,6 +232,8 @@ class UccIndicator extends PanelMenu.Button {
                 }
             } else if (!open) {
                 this._slowPollQueued = false;
+                if (this._profilesReloadQueued) this._profilesLoaded = false;
+                this._profilesReloadQueued = false;
                 this._stopTimers();
             }
         });
@@ -242,6 +245,7 @@ class UccIndicator extends PanelMenu.Button {
             this._pendingReads.clear();
             this._inFlightWrites?.clear();
             this._slowPollQueued = false;
+            this._profilesReloadQueued = false;
             this._capabilitiesLoaded = false;
             this._profilesLoaded = false;
             this._lastBrightnessSent = null;
@@ -266,6 +270,7 @@ class UccIndicator extends PanelMenu.Button {
         this._uccrcPath = GLib.build_filenamev([GLib.get_user_config_dir(), 'uccrc']);
         this._uccrcMonitor = null;
         this._startUccrcMonitor();
+        this.connect('destroy', () => this._cleanup());
     }
 
     // Popup layout
@@ -807,11 +812,9 @@ class UccIndicator extends PanelMenu.Button {
 
     /** Build a single chooser row with a radio-dot icon for the active item. */
     _makeChooserRow(name, isActive, onActivate) {
-        const row = new St.BoxLayout({
-            style_class: isActive ? 'ucc-chooser-row ucc-chooser-active' : 'ucc-chooser-row',
+        const content = new St.BoxLayout({
             x_expand: true,
-            reactive: true,
-            track_hover: true,
+            style: 'spacing: 8px;',
         });
         // Use GNOME Shell's own ornament-dot icons for a native look
         const dot = new St.Icon({
@@ -826,13 +829,18 @@ class UccIndicator extends PanelMenu.Button {
             y_align: Clutter.ActorAlign.CENTER,
             x_expand: true,
         });
-        row.add_child(dot);
-        row.add_child(label);
-        row.connect('button-press-event', (_actor, event) => {
-            if (event && typeof event.get_button === 'function' && event.get_button() !== Clutter.BUTTON_PRIMARY)
-                return Clutter.EVENT_PROPAGATE;
+        content.add_child(dot);
+        content.add_child(label);
+        const row = new St.Button({
+            style_class: isActive ? 'ucc-chooser-row ucc-chooser-active' : 'ucc-chooser-row',
+            can_focus: true,
+            x_expand: true,
+            reactive: true,
+            track_hover: true,
+            child: content,
+        });
+        row.connect('clicked', () => {
             onActivate();
-            return Clutter.EVENT_STOP;
         });
         return row;
     }
@@ -1039,6 +1047,11 @@ class UccIndicator extends PanelMenu.Button {
                 this._slowPollQueued = false;
                 this._pollSlowState();
             }
+            if (isCurrentToken && key === 'profiles' && this._profilesReloadQueued &&
+                !this._destroyed && this._client.connected && this.menu?.isOpen) {
+                this._profilesReloadQueued = false;
+                this._loadProfiles();
+            }
         }
     }
 
@@ -1093,6 +1106,13 @@ class UccIndicator extends PanelMenu.Button {
     }
 
     _loadProfiles() {
+        if (this._pendingReads.has('profiles')) {
+            if (!this._destroyed && this._client.connected) {
+                this._profilesReloadQueued = true;
+            }
+            return Promise.resolve();
+        }
+        this._profilesReloadQueued = false;
         const startProfileSeq = this._profileReqSeq ?? 0;
         const startFanProfileSeq = this._fanProfileReqSeq ?? 0;
         const startKbProfileSeq = this._kbProfileReqSeq ?? 0;
@@ -1639,20 +1659,28 @@ class UccIndicator extends PanelMenu.Button {
     // Water cooler control enable/disable (matches KDE wcConnected logic)
 
     _updateWaterCoolerControlsEnabled() {
-        const enabled = this._state.wcConnected && !this._state.wcAutoControl;
-        const wcConnected = this._state.wcConnected;
+        const enabled = Boolean(this._state.wcConnected && !this._state.wcAutoControl);
+        const wcConnected = Boolean(this._state.wcConnected);
+        const manualOpacity = enabled ? 255 : 128;
+        const wcOpacity = wcConnected ? 255 : 128;
 
         // Fan slider & pump voltage buttons: require wcConnected AND !autoControl
-        if (this._wcFanSlider && this._wcFanSlider.reactive !== enabled) {
-            this._wcFanSlider.reactive = enabled;
+        if (this._wcFanSlider) {
+            if (this._wcFanSlider.reactive !== enabled) this._wcFanSlider.reactive = enabled;
+            if (this._wcFanSlider.can_focus !== enabled) this._wcFanSlider.can_focus = enabled;
+            if (this._wcFanSlider.opacity !== manualOpacity) this._wcFanSlider.opacity = manualOpacity;
         }
         for (const btn of (this._pumpVoltageButtons ?? [])) {
             if (btn.reactive !== enabled) btn.reactive = enabled;
+            if (btn.can_focus !== enabled) btn.can_focus = enabled;
+            if (btn.opacity !== manualOpacity) btn.opacity = manualOpacity;
         }
 
         // LED toggle: requires wcConnected (enable toggle stays active)
-        if (this._wcLedSwitch && this._wcLedSwitch.reactive !== wcConnected) {
-            this._wcLedSwitch.reactive = wcConnected;
+        if (this._wcLedSwitch) {
+            if (this._wcLedSwitch.reactive !== wcConnected) this._wcLedSwitch.reactive = wcConnected;
+            if (this._wcLedSwitch.can_focus !== wcConnected) this._wcLedSwitch.can_focus = wcConnected;
+            if (this._wcLedSwitch.opacity !== wcOpacity) this._wcLedSwitch.opacity = wcOpacity;
         }
     }
 
@@ -1695,6 +1723,12 @@ class UccIndicator extends PanelMenu.Button {
                     if (!this.menu?.isOpen) {
                         return GLib.SOURCE_REMOVE;
                     }
+                    if (this._pendingReads.has('profiles')) {
+                        if (this._client.connected) {
+                            this._profilesReloadQueued = true;
+                        }
+                        return GLib.SOURCE_REMOVE;
+                    }
                     console.log('[UCC] uccrc changed, reloading profiles…');
                     this._loadProfiles();
                     return GLib.SOURCE_REMOVE;
@@ -1720,12 +1754,14 @@ class UccIndicator extends PanelMenu.Button {
         }
     }
 
-    destroy() {
+    _cleanup() {
+        if (this._destroyed) return;
         this._destroyed = true;
         this._connectionGeneration++;
         this._pendingReads.clear();
         this._inFlightWrites?.clear();
         this._slowPollQueued = false;
+        this._profilesReloadQueued = false;
         if (this._menuOpenChangedId && this.menu) {
             this.menu.disconnect(this._menuOpenChangedId);
             this._menuOpenChangedId = 0;
@@ -1742,6 +1778,11 @@ class UccIndicator extends PanelMenu.Button {
             }
             this._tabs = {};
         }
+    }
+
+    destroy() {
+        if (this._destroyed) return;
+        this._cleanup();
         super.destroy();
     }
 });  // end GObject.registerClass

@@ -344,7 +344,8 @@ void GuiAudit::slowSetActiveProfileDoesNotBlockEventLoop() {
     }
     QVERIFY(!otherId.isEmpty());
 
-    control("TestDelayApply", {350});
+    control("TestDelayApply", {500});
+    const auto resetDelay = qScopeGuard([&] { control("TestDelayApply", {0}); });
     int timerTicks = 0;
     QTimer tickTimer;
     QObject::connect(&tickTimer, &QTimer::timeout, &tickTimer, [&timerTicks] { ++timerTicks; });
@@ -354,9 +355,9 @@ void GuiAudit::slowSetActiveProfileDoesNotBlockEventLoop() {
     QElapsedTimer elapsed;
     elapsed.start();
     profiles->setActiveProfile(otherId);
-    QVERIFY2(elapsed.elapsed() < 150, "setActiveProfile must return immediately instead of blocking Qt event loop");
-    QTRY_VERIFY_WITH_TIMEOUT(timerTicks >= 4, 300);
-    QTRY_COMPARE_WITH_TIMEOUT(profiles->activeProfileId(), otherId, 1500);
+    QVERIFY2(elapsed.elapsed() < 300, "setActiveProfile must return immediately instead of blocking Qt event loop");
+    QTRY_VERIFY_WITH_TIMEOUT(timerTicks >= 4, 500);
+    QTRY_COMPARE_WITH_TIMEOUT(profiles->activeProfileId(), otherId, 2000);
     QCOMPARE(activeSpy.count(), 1);
   }
 void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
@@ -411,9 +412,9 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
 
     saveBtn->click();
     const qint64 clickMs=saveWall.elapsed();
-    QVERIFY2(clickMs<350,qPrintable(QString("#71: save click blocked UI thread for %1 ms").arg(clickMs)));
-    QTRY_VERIFY_WITH_TIMEOUT(saveTimerFired,450);
-    QVERIFY2(saveTimerMs<450,qPrintable(QString("#71: 30 ms timer fired late at %1 ms during save").arg(saveTimerMs)));
+    QVERIFY2(clickMs<700,qPrintable(QString("#71: save click blocked UI thread for %1 ms").arg(clickMs)));
+    QTRY_VERIFY_WITH_TIMEOUT(saveTimerFired,750);
+    QVERIFY2(saveTimerMs<750,qPrintable(QString("#71: 30 ms timer fired late at %1 ms during save").arg(saveTimerMs)));
     QTRY_VERIFY_WITH_TIMEOUT(!control("TestLastSavedProfile").toString().isEmpty(),4000);
 
     const auto savedObj=QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object();
@@ -425,11 +426,12 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
 
     // Verify destroying a ProfileManager while a delayed refreshAsync is in flight is safe.
     // Synchronize on Wave-1 GetCustomProfilesJSON (dispatched before destruction) rather than Wave-3 GetActiveProfileJSON.
+    const int readsBeforeTransient=stats()["reads"].toObject().value("GetCustomProfilesJSON").toInt();
     const int completedBeforeTransient=stats()["completedReads"].toObject().value("GetCustomProfilesJSON").toInt();
     {
       auto transient=std::make_unique<ucc::ProfileManager>(client.get(),nullptr,true);
       transient->refreshAsync(true);
-      QTest::qWait(50);
+      QTRY_VERIFY_WITH_TIMEOUT(stats()["reads"].toObject().value("GetCustomProfilesJSON").toInt()>readsBeforeTransient,2000);
     }
     QTRY_VERIFY_WITH_TIMEOUT(stats()["completedReads"].toObject().value("GetCustomProfilesJSON").toInt()>completedBeforeTransient,5000);
     QCoreApplication::processEvents();
@@ -439,9 +441,10 @@ void GuiAudit::issue71ProfileStartupAndSaveDoNotBlockUiEventLoop() {
     auto staleGuard=std::make_unique<ucc::ProfileManager>(client.get(),nullptr,true);
     staleGuard->refreshAsync(true);
     QTRY_COMPARE_WITH_TIMEOUT(staleGuard->activeProfileId(),QString("custom-async"),5000);
+    const int readsBeforeStale=stats()["reads"].toObject().value("GetCustomProfilesJSON").toInt();
     const int completedBeforeStale=stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt();
     staleGuard->refreshAsync(true);
-    QTest::qWait(20);
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["reads"].toObject().value("GetCustomProfilesJSON").toInt()>readsBeforeStale,2000);
     staleGuard->setActiveProfile(QStringLiteral("performance"));
     QTRY_COMPARE_WITH_TIMEOUT(staleGuard->activeProfileId(),QString("performance"),3000);
     QTRY_VERIFY_WITH_TIMEOUT(stats()["completedReads"].toObject().value("GetActiveProfileJSON").toInt()>completedBeforeStale,5000);

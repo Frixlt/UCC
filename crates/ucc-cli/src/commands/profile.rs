@@ -310,17 +310,19 @@ pub async fn run_profile(
                     ));
                 };
 
+                #[cfg(unix)]
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                #[cfg(unix)]
+                let mut sighup =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
                 client
                     .run_write_rpc_quiet(client.proxy().set_active_profile(id), json_mode)
                     .await?;
 
                 #[cfg(unix)]
                 let interrupted_code = {
-                    let mut sigterm =
-                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                            .ok();
-                    let mut sighup =
-                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
                     tokio::select! {
                         _ = tokio::time::sleep(*dur) => None,
                         _ = tokio::signal::ctrl_c() => Some(130),

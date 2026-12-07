@@ -21,6 +21,8 @@
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <cmath>
+#include <limits>
 
 namespace ucc
 {
@@ -219,7 +221,15 @@ void ProfileManager::refreshAsync( bool reloadSettings )
               {
                 const QJsonObject obj = value.toObject();
                 if ( obj.contains( QStringLiteral( "max" ) ) && obj[QStringLiteral( "max" )].isDouble() )
-                  limits.push_back( obj[QStringLiteral( "max" )].toInt() );
+                {
+                  const double d = obj[QStringLiteral( "max" )].toDouble();
+                  if ( std::isfinite( d ) && std::trunc( d ) == d
+                       && d >= static_cast< double >( std::numeric_limits< int >::min() )
+                       && d <= static_cast< double >( std::numeric_limits< int >::max() ) )
+                  {
+                    limits.push_back( static_cast< int >( d ) );
+                  }
+                }
               }
             }
             m_hardwarePowerLimits = std::move( limits );

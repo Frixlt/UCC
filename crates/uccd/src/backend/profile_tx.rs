@@ -444,6 +444,27 @@ impl LiveUccdBackend {
         }
     }
 
+    pub(super) fn txn_aborted_for_live_hw(&self, lifecycle_ok: bool) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !lifecycle_ok
+    }
+
+    fn abort_apply_on_live_hw_abort(
+        &self,
+        undo: TxUndo,
+        start_epoch: u64,
+        rollback_failed: &mut bool,
+    ) -> ApplyOutcome {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+        }
+        *rollback_failed = true;
+        self.mark_rollback_dirty_if_live_abort();
+        ApplyOutcome::Failed
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_profile_txn_inner(
         &self,
@@ -498,6 +519,18 @@ impl LiveUccdBackend {
                                 || (require_existing && !s.profiles.contains_key(&updated_prof.id))
                             {
                                 return None;
+                            }
+                            if !s.profiles.contains_key(&updated_prof.id) {
+                                let custom_count = s
+                                    .profiles
+                                    .keys()
+                                    .filter(|id| {
+                                        !super::profile_readback::is_builtin_profile_id(id)
+                                    })
+                                    .count();
+                                if custom_count >= MAX_CUSTOM_PROFILES {
+                                    return None;
+                                }
                             }
                             s.profiles
                                 .insert(updated_prof.id.clone(), updated_prof.clone());
@@ -783,7 +816,14 @@ impl LiveUccdBackend {
             .then(|| self.snapshot_unmanaged_webcam_baseline(tx_id))
             .flatten();
 
-        if self.shutting_down.load(Ordering::SeqCst) {
+        let txn_lifecycle_ok = || -> bool {
+            if allow_during_resume {
+                self.facade.allows_resume_reconcile()
+            } else {
+                self.facade.allows_mutation()
+            }
+        };
+        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
             return ApplyOutcome::Failed;
         }
 
@@ -803,8 +843,8 @@ impl LiveUccdBackend {
                     error = %err,
                     "Profile apply failed: apply_cpu_settings error"
                 );
-                if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if matches!(
@@ -826,8 +866,8 @@ impl LiveUccdBackend {
         let mut cpu_fully_applied = cpu_res.fully_applied;
         let post_phase1_cpu_seq = self.cpu_write_seq.load(Ordering::SeqCst);
 
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+            return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -853,8 +893,8 @@ impl LiveUccdBackend {
 
         if target_odm_code.is_some() && has_tdps && !hw_odm_prev_present {
             for (idx, &w) in target_tdps.iter().enumerate() {
-                if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
                 if let Some(prev_w) = undo.prev_tdps[idx] {
                     self.record_in_flight_tdp_baseline(tx_id, idx, prev_w);
@@ -863,8 +903,8 @@ impl LiveUccdBackend {
                 let set_ok = self.platform.set_tdp(idx, w).is_ok();
                 self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
                 undo.tdps_written = idx + 1;
-                if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if set_ok {
@@ -897,8 +937,8 @@ impl LiveUccdBackend {
             }
 
             if let Some(code) = target_odm_code {
-                if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
                 for (i, slot) in undo.prev_tdps.iter().enumerate() {
                     if let Some(w) = *slot {
@@ -913,9 +953,9 @@ impl LiveUccdBackend {
                 if undo.wrote_odm {
                     undo.tdps_written = undo.prev_tdps.len();
                 }
-                if self.shutting_down.load(Ordering::SeqCst) {
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
                     undo.wrote_odm = true;
-                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if odm_ok {
@@ -944,8 +984,12 @@ impl LiveUccdBackend {
                 }
 
                 for (idx, &w) in target_tdps.iter().enumerate() {
-                    if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                    if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                        return self.abort_apply_on_live_hw_abort(
+                            undo,
+                            start_epoch,
+                            rollback_failed,
+                        );
                     }
                     if let Some(prev_w) = undo.prev_tdps[idx] {
                         self.record_in_flight_tdp_baseline(tx_id, idx, prev_w);
@@ -956,8 +1000,12 @@ impl LiveUccdBackend {
                     let set_ok = self.platform.set_tdp(idx, w).is_ok();
                     self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
                     own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
-                    if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                    if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                        return self.abort_apply_on_live_hw_abort(
+                            undo,
+                            start_epoch,
+                            rollback_failed,
+                        );
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if set_ok {
@@ -991,8 +1039,8 @@ impl LiveUccdBackend {
             }
         } else {
             if let Some(code) = target_odm_code {
-                if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
                 if let Some(prev_code) = undo.hw_odm_prev {
                     self.record_in_flight_odm_baseline(tx_id, prev_code);
@@ -1008,8 +1056,8 @@ impl LiveUccdBackend {
                 post_phase2_odm_seq = self.odm_write_seq.load(Ordering::SeqCst);
                 undo.wrote_odm = true;
                 undo.tdps_written = undo.prev_tdps.len();
-                if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if odm_ok {
@@ -1039,8 +1087,12 @@ impl LiveUccdBackend {
 
             if has_tdps {
                 for (idx, &w) in target_tdps.iter().enumerate() {
-                    if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                    if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                        return self.abort_apply_on_live_hw_abort(
+                            undo,
+                            start_epoch,
+                            rollback_failed,
+                        );
                     }
                     if let Some(prev_w) = undo.prev_tdps[idx] {
                         self.record_in_flight_tdp_baseline(tx_id, idx, prev_w);
@@ -1054,8 +1106,12 @@ impl LiveUccdBackend {
                     if !undo.wrote_odm {
                         undo.tdps_written = idx + 1;
                     }
-                    if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                    if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                        return self.abort_apply_on_live_hw_abort(
+                            undo,
+                            start_epoch,
+                            rollback_failed,
+                        );
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if set_ok {
@@ -1098,8 +1154,8 @@ impl LiveUccdBackend {
             };
         }
 
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+            return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -1131,8 +1187,8 @@ impl LiveUccdBackend {
                         );
                     }
                     Err(err) => {
-                        if self.shutting_down.load(Ordering::SeqCst) {
-                            return self.abort_apply_on_shutdown(
+                        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                            return self.abort_apply_on_live_hw_abort(
                                 undo,
                                 start_epoch,
                                 rollback_failed,
@@ -1166,8 +1222,8 @@ impl LiveUccdBackend {
 
         let post_phase2_tcc_seq = self.tcc_write_seq.load(Ordering::SeqCst);
 
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+            return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -1182,8 +1238,8 @@ impl LiveUccdBackend {
             if !self.set_display_brightness_internal(profile.display.brightness) {
                 undo.wrote_brightness =
                     self.brightness_write_seq.load(Ordering::SeqCst) != pre_brightness_seq;
-                if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
                 warn!(
                     profile_id = %profile.id,
@@ -1208,16 +1264,16 @@ impl LiveUccdBackend {
             undo.wrote_brightness = true;
         }
         let post_phase2_brightness_seq = self.brightness_write_seq.load(Ordering::SeqCst);
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+            return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
         }
         if profile.webcam.use_status && self.webcam_sw_available_impl() {
             if let Some(prev_wc) = undo.prev_webcam {
                 self.record_in_flight_webcam_baseline(tx_id, prev_wc);
             }
             if !self.set_webcam_internal(profile.webcam.status) {
-                if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
                 warn!(
                     profile_id = %profile.id,
@@ -1243,6 +1299,10 @@ impl LiveUccdBackend {
         }
         let post_phase2_webcam_seq = self.webcam_write_seq.load(Ordering::SeqCst);
 
+        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+            return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
+        }
+
         // Phase 2d: Charging settings
         match self.apply_charging_settings_checked(
             committed_profile,
@@ -1255,8 +1315,8 @@ impl LiveUccdBackend {
             }
             Err(partial_rb) => {
                 undo.charging_rb = Some(*partial_rb);
-                if self.shutting_down.load(Ordering::SeqCst) {
-                    return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                    return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                     if matches!(
@@ -1292,8 +1352,8 @@ impl LiveUccdBackend {
         undo.prev_ctgp =
             target_ctgp_offset.and_then(|_| self.snapshot_unmanaged_ctgp_baseline(tx_id));
 
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+            return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -1320,8 +1380,12 @@ impl LiveUccdBackend {
                     }
                 }
                 if !recorded_baseline {
-                    if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                    if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                        return self.abort_apply_on_live_hw_abort(
+                            undo,
+                            start_epoch,
+                            rollback_failed,
+                        );
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if matches!(
@@ -1347,8 +1411,12 @@ impl LiveUccdBackend {
                     undo.wrote_ctgp = true;
                 } else {
                     undo.wrote_ctgp = undo.prev_ctgp.is_some();
-                    if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                    if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                        return self.abort_apply_on_live_hw_abort(
+                            undo,
+                            start_epoch,
+                            rollback_failed,
+                        );
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         if matches!(
@@ -1374,8 +1442,8 @@ impl LiveUccdBackend {
         }
         let post_phase2_ctgp_seq = self.ctgp_write_seq.load(Ordering::SeqCst);
 
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+            return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -1405,8 +1473,8 @@ impl LiveUccdBackend {
                         );
                     }
                     Err(err) => {
-                        if self.shutting_down.load(Ordering::SeqCst) {
-                            return self.abort_apply_on_shutdown(
+                        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                            return self.abort_apply_on_live_hw_abort(
                                 undo,
                                 start_epoch,
                                 rollback_failed,
@@ -1439,8 +1507,8 @@ impl LiveUccdBackend {
 
         let post_phase2_dynamic_boost_seq = self.dynamic_boost_write_seq.load(Ordering::SeqCst);
 
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+            return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -1461,8 +1529,12 @@ impl LiveUccdBackend {
                         undo.prev_kb = Some(s);
                     }
                     undo.wrote_kb = true;
-                    if self.shutting_down.load(Ordering::SeqCst) {
-                        return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+                    if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+                        return self.abort_apply_on_live_hw_abort(
+                            undo,
+                            start_epoch,
+                            rollback_failed,
+                        );
                     }
                     warn!(
                         profile_id = %profile.id,
@@ -1487,8 +1559,8 @@ impl LiveUccdBackend {
         }
         let post_phase2_kb_seq = self.kb_write_seq.load(Ordering::SeqCst);
 
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return self.abort_apply_on_shutdown(undo, start_epoch, rollback_failed);
+        if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
+            return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
         }
         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
             return self.reconcile_latest_recording(undo, rollback_failed);
@@ -2061,6 +2133,18 @@ impl LiveUccdBackend {
                             {
                                 return None;
                             }
+                            if !candidate.profiles.contains_key(&updated_prof.id) {
+                                let custom_count = candidate
+                                    .profiles
+                                    .keys()
+                                    .filter(|id| {
+                                        !super::profile_readback::is_builtin_profile_id(id)
+                                    })
+                                    .count();
+                                if custom_count >= MAX_CUSTOM_PROFILES {
+                                    return None;
+                                }
+                            }
                             candidate
                                 .profiles
                                 .insert(updated_prof.id.clone(), updated_prof.clone());
@@ -2371,13 +2455,17 @@ impl LiveUccdBackend {
     /// Reconciles active profile, `PowerDeviceController`, `LightbarController`, and D-Bus signals
     /// with physical power supply and `PowerPolicy` state (`M8-RECHECK-04`, `09`, `M8-PROD-09`).
     pub fn reconcile_power_state(&self, force_apply: bool) {
-        let _ = self.reconcile_power_state_checked(force_apply);
+        let _ = self.reconcile_power_state_checked(force_apply, false);
     }
 
     /// Runs power-state reconciliation and returns `true` if a full profile transaction was
     /// applied cleanly (meaning charging and initial fan tick already ran inside the transaction) (`TA-22`).
-    pub(super) fn reconcile_power_state_checked(&self, force_apply: bool) -> bool {
-        let lifecycle_ok = if force_apply {
+    pub(super) fn reconcile_power_state_checked(
+        &self,
+        force_apply: bool,
+        allow_during_resume: bool,
+    ) -> bool {
+        let lifecycle_ok = if allow_during_resume {
             self.facade.allows_resume_reconcile()
         } else {
             self.facade.allows_mutation()
@@ -2494,8 +2582,11 @@ impl LiveUccdBackend {
             if state_changed || effective_profile_changed || force_apply || !temp_matches_lease {
                 let base_id = self.base_profile_id_for_decision(&policy_state_dec);
                 ran_profile_apply = true;
-                applied_profile_now =
-                    self.apply_reconciled_lease_profile(lease_profile_id, &base_id, force_apply);
+                applied_profile_now = self.apply_reconciled_lease_profile(
+                    lease_profile_id,
+                    &base_id,
+                    allow_during_resume,
+                );
             }
         }
         if profile_pending {
@@ -2568,7 +2659,7 @@ impl LiveUccdBackend {
                     has_expected_stored.then_some(&target_profile),
                     None,
                     temp_op.clone(),
-                    force_apply,
+                    allow_during_resume,
                 ) {
                     ApplyOutcome::Committed => {
                         *self.lock_mutex(&self.reconcile_backoff) = None;

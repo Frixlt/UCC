@@ -283,19 +283,6 @@ where
         .await
 }
 
-async fn run_rpc_with_timeout_or_shutdown<F, T>(
-    shutdown_rx: &watch::Receiver<bool>,
-    timeout: Duration,
-    fut: F,
-) -> Option<Result<T, String>>
-where
-    F: Future<Output = Result<T, zbus::Error>>,
-{
-    run_rpc_raw_with_timeout_or_shutdown(shutdown_rx, timeout, fut)
-        .await
-        .map(|res| res.map_err(|e| e.to_string()))
-}
-
 async fn run_read_rpc_or_shutdown<F, T>(
     read_sem: &Semaphore,
     shutdown_rx: &watch::Receiver<bool>,
@@ -312,11 +299,11 @@ where
 async fn run_write_rpc_or_shutdown<F, T>(
     shutdown_rx: &watch::Receiver<bool>,
     fut: F,
-) -> Option<Result<T, String>>
+) -> Option<Result<T, RpcError>>
 where
     F: Future<Output = Result<T, zbus::Error>>,
 {
-    run_rpc_with_timeout_or_shutdown(shutdown_rx, write_rpc_timeout_duration(), fut).await
+    run_rpc_raw_with_timeout_or_shutdown(shutdown_rx, write_rpc_timeout_duration(), fut).await
 }
 
 fn next_wc_toggle_target(state: &DaemonSnapshot) -> bool {
@@ -350,15 +337,15 @@ enum WriteCategory {
 enum WriteRpcOutcome {
     SelectProfile {
         id: String,
-        res: Option<Result<bool, String>>,
+        res: Option<Result<bool, RpcError>>,
     },
     ToggleFanAuto {
         target_fan_auto: bool,
-        res: Option<Result<bool, String>>,
+        res: Option<Result<bool, RpcError>>,
     },
     ToggleWaterCooler {
         target: bool,
-        res: Option<Result<bool, String>>,
+        res: Option<Result<bool, RpcError>>,
         readback: Option<(bool, bool)>,
     },
 }
@@ -1301,29 +1288,64 @@ async fn main() {
         TRAY_DBUS_SERVICE
     };
 
-    let singleton_conn = match Connection::session().await {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("Error: failed to connect to session D-Bus: {err}");
-            std::process::exit(2);
+    let startup_timeout = rpc_timeout_duration();
+    let mut session_stop_rx = shutdown_rx.clone();
+    let singleton_conn = tokio::select! {
+        biased;
+        _ = session_stop_rx.wait_for(|&stop| stop) => return,
+        res = tokio::time::timeout(startup_timeout, Connection::session()) => match res {
+            Ok(Ok(c)) => c,
+            Ok(Err(err)) => {
+                eprintln!("Error: failed to connect to session D-Bus: {err}");
+                std::process::exit(2);
+            }
+            Err(_) => {
+                eprintln!("Error: timed out connecting to session D-Bus");
+                std::process::exit(2);
+            }
         }
     };
-    if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&singleton_conn).await {
+    let mut proxy_stop_rx = shutdown_rx.clone();
+    let dbus_proxy = tokio::select! {
+        biased;
+        _ = proxy_stop_rx.wait_for(|&stop| stop) => return,
+        res = tokio::time::timeout(startup_timeout, zbus::fdo::DBusProxy::new(&singleton_conn)) => match res {
+            Ok(Ok(p)) => Some(p),
+            Ok(Err(err)) => {
+                warn!("Could not build session D-Bus proxy for singleton {singleton_name}: {err}");
+                None
+            }
+            Err(_) => {
+                warn!("Timed out building session D-Bus proxy for singleton {singleton_name}");
+                None
+            }
+        }
+    };
+    if let Some(dbus_proxy) = dbus_proxy {
         let bus_name = zbus::names::WellKnownName::from_static_str_unchecked(singleton_name);
-        match dbus_proxy
-            .request_name(bus_name, zbus::fdo::RequestNameFlags::DoNotQueue.into())
-            .await
-        {
-            Ok(
+        let mut name_stop_rx = shutdown_rx.clone();
+        let name_res = tokio::select! {
+            biased;
+            _ = name_stop_rx.wait_for(|&stop| stop) => return,
+            res = tokio::time::timeout(
+                startup_timeout,
+                dbus_proxy.request_name(bus_name, zbus::fdo::RequestNameFlags::DoNotQueue.into()),
+            ) => res,
+        };
+        match name_res {
+            Ok(Ok(
                 zbus::fdo::RequestNameReply::PrimaryOwner
                 | zbus::fdo::RequestNameReply::AlreadyOwner,
-            ) => {}
-            Ok(zbus::fdo::RequestNameReply::Exists | zbus::fdo::RequestNameReply::InQueue) => {
+            )) => {}
+            Ok(Ok(zbus::fdo::RequestNameReply::Exists | zbus::fdo::RequestNameReply::InQueue)) => {
                 info!("{singleton_name} is already owned on session D-Bus; exiting");
                 return;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 warn!("Could not claim singleton name {singleton_name}: {err}");
+            }
+            Err(_) => {
+                warn!("Timed out claiming singleton name {singleton_name}");
             }
         }
     }
@@ -1477,23 +1499,33 @@ async fn main() {
     }
 
     let (tx, mut rx) = mpsc::channel(ACTION_CHANNEL_CAPACITY);
-    let handle = match spawn_tray_bounded_with_quit(
-        state.profile_names.clone(),
-        state.active_idx.unwrap_or(0),
-        connected,
-        state.wc_supported.unwrap_or(false),
-        state.wc_enabled.unwrap_or(false),
-        state.wc_connected.unwrap_or(false),
-        preview,
-        tx,
-        shutdown_tx,
-    )
-    .await
-    {
-        Ok(h) => h,
-        Err(err) => {
-            eprintln!("Error: failed to register StatusNotifierItem tray: {err}");
-            std::process::exit(1);
+    let mut tray_stop_rx = shutdown_rx.clone();
+    let handle = tokio::select! {
+        biased;
+        _ = tray_stop_rx.wait_for(|&stop| stop) => return,
+        res = tokio::time::timeout(
+            startup_timeout,
+            spawn_tray_bounded_with_quit(
+                state.profile_names.clone(),
+                state.active_idx.unwrap_or(0),
+                connected,
+                state.wc_supported.unwrap_or(false),
+                state.wc_enabled.unwrap_or(false),
+                state.wc_connected.unwrap_or(false),
+                preview,
+                tx,
+                shutdown_tx,
+            ),
+        ) => match res {
+            Ok(Ok(h)) => h,
+            Ok(Err(err)) => {
+                eprintln!("Error: failed to register StatusNotifierItem tray: {err}");
+                std::process::exit(1);
+            }
+            Err(_) => {
+                eprintln!("Error: timed out registering StatusNotifierItem tray");
+                std::process::exit(1);
+            }
         }
     };
     info!(
@@ -1723,17 +1755,21 @@ async fn main() {
                                 }
                                 Some(Err(err)) => {
                                     warn!("Failed to switch profile to {id}: {err}");
-                                    let current_idx = state.active_idx.unwrap_or(0);
-                                    if handle
-                                        .update(move |tray| {
-                                            tray.set_active_profile(current_idx);
-                                        })
-                                        .await
-                                        .is_none()
-                                    {
-                                        warn!(
-                                            "Tray handle closed while resyncing profile after error"
-                                        );
+                                    if is_disconnect_error(&err) {
+                                        mark_disconnected!(err);
+                                    } else {
+                                        let current_idx = state.active_idx.unwrap_or(0);
+                                        if handle
+                                            .update(move |tray| {
+                                                tray.set_active_profile(current_idx);
+                                            })
+                                            .await
+                                            .is_none()
+                                        {
+                                            warn!(
+                                                "Tray handle closed while resyncing profile after error"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1752,7 +1788,11 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle fan Auto/Max: {err}");
-                                update_fan_auto(&handle, fan_auto).await;
+                                if is_disconnect_error(&err) {
+                                    mark_disconnected!(err);
+                                } else {
+                                    update_fan_auto(&handle, fan_auto).await;
+                                }
                             }
                         }
                     }
@@ -1777,12 +1817,16 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle EnableWaterCooler({target}): {err}");
-                                update_water_cooler_state(
-                                    &handle,
-                                    state.wc_enabled.unwrap_or(false),
-                                    state.wc_connected.unwrap_or(false),
-                                )
-                                .await;
+                                if is_disconnect_error(&err) {
+                                    mark_disconnected!(err);
+                                } else {
+                                    update_water_cooler_state(
+                                        &handle,
+                                        state.wc_enabled.unwrap_or(false),
+                                        state.wc_connected.unwrap_or(false),
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }

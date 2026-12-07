@@ -740,6 +740,12 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
         );
     }
 
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
     let mut active_client: Option<CliClient> = None;
     let mut previous_profile_id: Option<String> = None;
 
@@ -862,10 +868,6 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
 
     #[cfg(unix)]
     let (status, interrupted_code) = {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        let mut sighup =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
         tokio::select! {
             res = child.wait() => (res, None),
             _ = tokio::signal::ctrl_c() => {
