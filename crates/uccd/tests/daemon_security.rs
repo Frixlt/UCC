@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,9 @@ use ucc_hardware::{
     PowerDeviceController, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
-use uccd::{DbusSignalEvent, LidPolicyConfig, LiveUccdBackend, UccdDependencies, WakeupPolicy};
+#[cfg(unix)]
+use uccd::WakeupPolicy;
+use uccd::{DbusSignalEvent, LidPolicyConfig, LiveUccdBackend, UccdDependencies};
 
 type CustomBackendParts = (
     Arc<LiveUccdBackend>,
@@ -174,6 +177,7 @@ fn t_daemon_04_manual_wc_controls_disable_auto_control_and_persist() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn t_daemon_05_wakeup_policy_no_double_sys_proc_join_and_wired_to_power_devices() {
     let tmp = tempfile::tempdir().unwrap();
@@ -693,6 +697,7 @@ fn t_hw_07_no_dgpu_returns_neutral_unknown_vendor() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
     let main_src =

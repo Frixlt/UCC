@@ -371,6 +371,7 @@ async fn m8_handoff_odm_write_is_not_left_applied_when_tdp_fails_on_a_backend_wi
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_handoff_nvidia_hardware_default_and_offset_survive_daemon_restart() {
     let root = tempfile::tempdir().unwrap();

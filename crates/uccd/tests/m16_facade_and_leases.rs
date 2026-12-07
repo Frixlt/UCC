@@ -4832,3 +4832,106 @@ fn r4_w5_1_base_profile_commit_emits_profile_applied_event() {
         Some(ucc_config::PROFILE_ID_QUIET)
     );
 }
+
+#[test]
+fn r4_w6_1_sync_committed_base_profile_with_emission_reports_emitted_flag() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = build_backend(tmp.path());
+    backend.activate_hardware();
+    let facade = backend.facade();
+
+    // Establish a known base/active profile and drain initial state events.
+    facade.sync_committed_base_profile(ucc_config::PROFILE_ID_OFFICE, false, false);
+    let mut state_rx = facade.event_bus().subscribe_state();
+    while state_rx.try_recv().is_ok() {}
+
+    let commit_epoch = AtomicU64::new(1);
+
+    // 1. Changing active_profile_id with a matching epoch returns (true, true) and emits ProfileApplied.
+    let (not_stale, emitted) = facade.sync_committed_base_profile_at_epoch_with_emission(
+        ucc_config::PROFILE_ID_QUIET,
+        false,
+        false,
+        Some((&commit_epoch, 1)),
+    );
+    assert_eq!((not_stale, emitted), (true, true));
+    let mut applied = Vec::new();
+    while let Ok(ev) = state_rx.try_recv() {
+        if let ucc_contracts::SystemEvent::ProfileApplied { profile_id, .. } = ev {
+            applied.push(profile_id);
+        }
+    }
+    assert_eq!(
+        applied,
+        vec![ucc_config::PROFILE_ID_QUIET.to_string()],
+        "changing active_profile_id must emit exactly one ProfileApplied"
+    );
+
+    // 2. When active_profile_id already matches (e.g. after execute_profile_tx), returns (true, false)
+    //    and emits no duplicate ProfileApplied.
+    let pre_tx_snap = facade.state_store().load();
+    let tx_report = facade.execute_profile_tx(
+        ucc_daemon_core::TxRequest {
+            target_profile_id: ucc_config::PROFILE_ID_HIGH_PERFORMANCE.to_string(),
+            generation: pre_tx_snap
+                .desired
+                .revisions
+                .profile_gen
+                .max(pre_tx_snap.applied.committed_profile_gen)
+                .saturating_add(1),
+            expected_resource_rev: pre_tx_snap.published_revision,
+            now_awake_ns: facade.clock().awake_now().as_nanos(),
+            read_only_preview: false,
+            software_only: true,
+            steps: Vec::new(),
+        },
+        || ucc_daemon_core::PersistOutcome::Durable,
+    );
+    assert_eq!(tx_report.outcome, ucc_contracts::TxOutcome::Committed);
+    while state_rx.try_recv().is_ok() {}
+
+    let (not_stale_same, emitted_same) = facade.sync_committed_base_profile_at_epoch_with_emission(
+        ucc_config::PROFILE_ID_HIGH_PERFORMANCE,
+        false,
+        false,
+        Some((&commit_epoch, 1)),
+    );
+    assert_eq!((not_stale_same, emitted_same), (true, false));
+    let mut dup_applied = 0usize;
+    while let Ok(ev) = state_rx.try_recv() {
+        if matches!(ev, ucc_contracts::SystemEvent::ProfileApplied { .. }) {
+            dup_applied += 1;
+        }
+    }
+    assert_eq!(
+        dup_applied, 0,
+        "matching active_profile_id after execute_profile_tx must not emit duplicate ProfileApplied"
+    );
+
+    // 3. Stale commit_epoch_guard returns (false, false) without mutating StateStore or emitting.
+    commit_epoch.store(2, Ordering::SeqCst);
+    let (not_stale_old, emitted_old) = facade.sync_committed_base_profile_at_epoch_with_emission(
+        ucc_config::PROFILE_ID_OFFICE,
+        false,
+        false,
+        Some((&commit_epoch, 1)),
+    );
+    assert_eq!((not_stale_old, emitted_old), (false, false));
+    assert_eq!(
+        facade.state_store().snapshot().desired.active_profile_id,
+        ucc_config::PROFILE_ID_HIGH_PERFORMANCE,
+        "stale commit_epoch_guard must not overwrite active_profile_id"
+    );
+    let mut stale_applied = 0usize;
+    while let Ok(ev) = state_rx.try_recv() {
+        if matches!(ev, ucc_contracts::SystemEvent::ProfileApplied { .. }) {
+            stale_applied += 1;
+        }
+    }
+    assert_eq!(
+        stale_applied, 0,
+        "stale commit_epoch_guard must not emit ProfileApplied"
+    );
+}

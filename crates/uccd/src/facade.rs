@@ -1218,13 +1218,19 @@ impl UccdFacade {
     /// transition (`R2-W5-1`, `R2-W5-2`).
     #[inline]
     fn is_started_degraded(&self) -> bool {
+        // Check `pending_degraded_starts` BEFORE reading `degraded_run_epoch` and
+        // `reconciled_epoch` (`R2-W7-1`) so observing `pending_degraded_starts == 0`
+        // (after `PendingDegradedGuard::drop` runs `fetch_sub(1, SeqCst)`) guarantees
+        // happens-before visibility of `degraded_run_epoch.fetch_max(...)`.
+        if self.atomics.pending_degraded_starts.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
         // Load `degraded_run_epoch` before `reconciled_epoch` with `SeqCst` so any concurrent
         // `mark_reconciled()` that sequenced `reconciled_epoch.fetch_max(epoch)` before a
-        // delayed `degraded_run_epoch.fetch_max(epoch)` is guaranteed to be observed here,
-        // and fail closed while a degraded `mark_running(true)` transition is in flight (`R2-W6-2`).
+        // delayed `degraded_run_epoch.fetch_max(epoch)` is guaranteed to be observed here (`R2-W6-2`).
         let deg = self.atomics.degraded_run_epoch.load(Ordering::SeqCst);
         let rec = self.atomics.reconciled_epoch.load(Ordering::SeqCst);
-        deg > rec || self.atomics.pending_degraded_starts.load(Ordering::SeqCst) > 0
+        deg > rec
     }
 
     /// Attempts to transition `Starting | Resuming -> Running` and claim hardware ownership,

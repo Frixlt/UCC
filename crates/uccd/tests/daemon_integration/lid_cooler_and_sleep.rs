@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ucc_config::{create_default_settings, default_high_performance_profile, ConfigManager};
 use ucc_dbus::UccdBackend;
-use ucc_hardware::{
-    CoolerPacketEncoder, PumpVoltage, RgbState, RgbTarget, ScopedSysfs, BLE_WRITE_GAP, CMD_RGB,
-};
-use uccd::{LiveUccdBackend, WakeupPolicy};
+#[cfg(unix)]
+use ucc_hardware::ScopedSysfs;
+use ucc_hardware::{CoolerPacketEncoder, PumpVoltage, RgbState, RgbTarget, BLE_WRITE_GAP, CMD_RGB};
+use uccd::LiveUccdBackend;
+#[cfg(unix)]
+use uccd::WakeupPolicy;
 
 #[tokio::test]
 async fn m8_10_lid_close_blanks_and_restores_keyboard_and_wc_led_in_ram_only() {
@@ -418,6 +420,7 @@ async fn full_27_01_sleep_state_survives_resume_until_daemon_consumes_it() {
     assert_eq!(store.load().unwrap(), None);
 }
 
+#[cfg(unix)]
 #[test]
 fn apply_wakeup_policy_skips_symlink_loops_and_non_dirs() {
     let tmp = tempfile::tempdir().unwrap();
@@ -425,7 +428,6 @@ fn apply_wakeup_policy_skips_symlink_loops_and_non_dirs() {
     std::fs::create_dir_all(pci_dev.join("power")).unwrap();
     std::fs::write(pci_dev.join("power/wakeup"), "enabled\n").unwrap();
     std::fs::write(pci_dev.join("modalias"), "pci:dummy\n").unwrap();
-    #[cfg(unix)]
     std::os::unix::fs::symlink("..", pci_dev.join("device")).unwrap();
 
     let started = Instant::now();

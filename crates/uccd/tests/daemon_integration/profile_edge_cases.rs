@@ -508,6 +508,7 @@ fn deep_08_apply_profile_refuses_charging_write_when_baseline_readback_is_unread
     assert_eq!(sysfs.get_file(&end_path).as_deref(), Some("80"));
 }
 
+#[cfg(unix)]
 #[test]
 fn deep_09_ctgp_direct_setter_rejects_noop_sysfs_and_nvml_readback() {
     let root = tempfile::tempdir().unwrap();

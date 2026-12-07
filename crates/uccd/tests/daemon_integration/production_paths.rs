@@ -123,8 +123,10 @@ impl PlatformBackend for ProdAuditPlatform {
     }
 }
 
+#[cfg(unix)]
 struct PrivatePolicyBus(std::process::Child);
 
+#[cfg(unix)]
 impl Drop for PrivatePolicyBus {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -132,6 +134,7 @@ impl Drop for PrivatePolicyBus {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_prod_daemon_starts_under_the_packaged_system_bus_policy() {
     use std::io::BufRead;
@@ -614,6 +617,7 @@ async fn m8_prod_charging_priority_uses_the_installed_driver_attribute_names() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_prod_repeating_the_same_nvidia_offset_does_not_compound_it() {
     let root = tempfile::tempdir().unwrap();

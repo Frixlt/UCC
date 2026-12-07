@@ -418,6 +418,7 @@ async fn m8_life_failed_second_tdp_pass_after_odm_does_not_confirm_profile() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_life_extreme_nvidia_offset_returns_false_without_panicking_and_keeps_dbus_responsive() {
     let root = tempfile::tempdir().unwrap();

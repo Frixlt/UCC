@@ -4,6 +4,7 @@
 //! PID lock safety, sleep-state directory permissions, and ucc-sleep hardening).
 
 use serde_json::Value;
+#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -1700,5 +1701,82 @@ fn r2_w5_1_reconciled_degraded_startup_is_not_repoisoned_by_repeated_try_mark_ru
         facade.state_store().load().transition_status,
         TransitionStatus::Converged,
         "sync_committed_base_profile must still converge PartialDegraded -> Converged after repeated try_mark_running"
+    );
+}
+
+#[test]
+fn r2_w6_1_mark_reconciled_and_pending_degraded_starts_preserve_epoch_gate() {
+    use ucc_daemon_core::{ThermalSafetyState, TransitionStatus};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, platform) = build_test_backend(tmp.path());
+    let facade = backend.facade();
+
+    // 1. Enter degraded Running; record the claimed degraded epoch.
+    assert!(facade.try_mark_running(true));
+    let degraded_epoch = facade.state_store().load().observed.arbiter_epoch;
+    assert!(
+        degraded_epoch >= 1,
+        "degraded try_mark_running(true) must claim arbiter_epoch >= 1"
+    );
+
+    // 2. Before explicit mark_reconciled(), PartialDegraded -> Converged must stay blocked.
+    facade.state_store().commit_transition(|st| {
+        st.observed.thermal_safety = ThermalSafetyState::Normal;
+        st.applied.durability_unknown = false;
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    let _ = facade.commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "before mark_reconciled(), degraded epoch gate must block temp-profile convergence"
+    );
+    facade.sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "before mark_reconciled(), degraded epoch gate must block base-profile convergence"
+    );
+
+    // 3. Explicit mark_reconciled() observing the real degraded_epoch clears the epoch gate.
+    facade.state_store().commit_transition(|st| {
+        st.observed.arbiter_epoch = degraded_epoch;
+        st.applied.mode_reapply_pending = false;
+    });
+    facade
+        .mark_reconciled()
+        .expect("mark_reconciled with real degraded_epoch must succeed");
+    facade.state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    facade.sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "explicit mark_reconciled() at degraded_epoch must allow subsequent PartialDegraded -> Converged"
+    );
+
+    // 4. Suspend -> resume into a newer degraded epoch re-engages the epoch gate.
+    let (susp_res, _) =
+        facade.suspend_with_platform(Arc::clone(&platform) as Arc<dyn PlatformBackend>, true);
+    assert!(susp_res.is_ok(), "suspend_with_platform must succeed");
+    facade.mark_resuming();
+    assert!(facade.try_mark_running(true));
+    assert!(
+        facade.state_store().load().observed.arbiter_epoch > degraded_epoch,
+        "degraded resume must claim a strictly newer arbiter_epoch"
+    );
+    facade.state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    facade.sync_committed_base_profile("office", false, false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::PartialDegraded,
+        "newer degraded Running epoch must block convergence again until explicitly reconciled"
     );
 }

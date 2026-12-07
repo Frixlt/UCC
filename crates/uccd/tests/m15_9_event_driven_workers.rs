@@ -12,6 +12,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 use ucc_config::ConfigManager;
+#[cfg(unix)]
 use ucc_dbus::UccdBackend;
 #[cfg(unix)]
 use ucc_dbus::{AllowAllAuthorizer, UccdProxy, DBUS_PATH};

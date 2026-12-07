@@ -10,10 +10,12 @@
 //! - N30: Concurrent `SaveCustomProfile` calls at 63/64 must respect `MAX_CUSTOM_PROFILES` (<= 64)
 
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -21,26 +23,31 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 use ucc_config::ConfigManager;
 use ucc_core::UccProfile;
-use ucc_dbus::{AllowAllAuthorizer, UccdBackend};
+#[cfg(unix)]
+use ucc_dbus::AllowAllAuthorizer;
+use ucc_dbus::UccdBackend;
 use ucc_hardware::{
     default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
     PlatformBackendKind, PlatformCapabilities, PowerDeviceController, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
-use uccd::{
-    DaemonRuntime, LidPolicyConfig, LiveUccdBackend, SleepState, SleepStateStore, UccdDependencies,
-};
+#[cfg(unix)]
+use uccd::DaemonRuntime;
+use uccd::{LidPolicyConfig, LiveUccdBackend, SleepState, SleepStateStore, UccdDependencies};
+#[cfg(unix)]
 use zbus::connection::Builder;
 #[cfg(unix)]
 use zbus::object_server::SignalEmitter;
 #[cfg(unix)]
 use zbus::zvariant::OwnedFd;
 
+#[cfg(unix)]
 struct PrivateDbusDaemon {
     child: Child,
     address: String,
 }
 
+#[cfg(unix)]
 impl PrivateDbusDaemon {
     fn spawn() -> Self {
         let mut child = Command::new("dbus-daemon")
@@ -61,6 +68,7 @@ impl PrivateDbusDaemon {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -644,6 +652,7 @@ fn n30_concurrent_save_custom_profile_respects_max_limit() {
 
 /// R03: `GetPrimeState` must offload subprocess waiting so a slow `prime-select` helper (sleeping
 /// up to 2s) does not stall the Tokio async worker or block concurrent independent D-Bus RPCs.
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
     use std::time::Instant;
@@ -665,7 +674,6 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
         ),
     )
     .unwrap();
-    #[cfg(unix)]
     std::fs::set_permissions(&prime_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let backend = build_backend(tmp.path(), true);

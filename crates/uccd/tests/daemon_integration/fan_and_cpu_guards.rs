@@ -604,6 +604,7 @@ async fn m8_recheck_disappearing_backlight_entry_does_not_hide_working_panel() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_recheck_supported_nvidia_offset_reaches_the_hardware_controller() {
     let root = tempfile::tempdir().unwrap();
