@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 //! High-Assurance Wave HA integration tests for `ucc-sim-runtime` (`HA3-01`, `HA3-03`,
 //! `HA3-05`, `HA3-10`, `HA3-11`, `HA3-12`).
 //!

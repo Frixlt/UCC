@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 //! Zero-dependency reproducible 8000 Hz HID input pipeline benchmark (`HA3-13`).
 
 use std::time::Instant;
