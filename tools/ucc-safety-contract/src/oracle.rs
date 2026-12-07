@@ -2239,7 +2239,7 @@ impl FourWayOracle {
                 source,
                 format!(
                     "thermal samples respected ambient floor >= {floor_c:.2} C and |dT/dt| <= {:.2} C/s",
-                    cfg.max_slew_c_per_s
+                    effective_max_slew
                 ),
                 last_ts,
             );

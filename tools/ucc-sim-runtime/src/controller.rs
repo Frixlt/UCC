@@ -90,6 +90,7 @@ pub enum TxDiagnostic {
 
 /// Controller health state (Master Plan §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ControllerHealth {
     Healthy,
     Degraded {

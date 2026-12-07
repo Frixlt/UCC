@@ -728,6 +728,7 @@ impl SafetyLimits {
         }
         if !self.thermal_ambient_min_c.is_finite()
             || !self.thermal_ambient_max_tolerance_c.is_finite()
+            || !(self.thermal_ambient_min_c - self.thermal_ambient_max_tolerance_c).is_finite()
             || !self.thermal_max_slew_c_per_s.is_finite()
             || self.thermal_ambient_min_c >= self.cpu_temp_max_c
             || self.thermal_ambient_max_tolerance_c < 0.0
