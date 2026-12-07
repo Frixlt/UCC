@@ -83,7 +83,7 @@ pub enum CatalogValidationError {
     InvalidLimits { reason: String },
 }
 
-/// Default independent safety catalog covering all 4 oracle domains (13 invariants).
+/// Default independent safety catalog covering all 4 oracle domains (21 invariants).
 ///
 /// Every entry has a non-empty `id`, a B6-compliant `SafetySource`, and a non-empty `citation`.
 pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
@@ -112,7 +112,7 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         domain: SafetyDomain::HardwarePlant,
         source: SafetySource::PhysicalLimit,
         citation: "Thermodynamic convective cooling floor: sustained heat dissipation requires non-zero airflow at >= 80 C",
-        summary: "Manual fan duty must never be 0% when CPU or dGPU temperature reaches or exceeds the critical thermal threshold, nor exceed 100%.",
+        summary: "Manual fan duty must never be 0% at critical temperature (>= 80 C), below 30% at severe temperature (>= 90 C), or exceed 100%.",
         mandatory: true,
     },
     SafetyInvariant {

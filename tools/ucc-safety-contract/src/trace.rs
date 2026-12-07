@@ -47,6 +47,40 @@ where
     }
 }
 
+fn serialize_canonical_f64<S>(val: &f64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if val.is_nan() {
+        serializer.serialize_str("NaN")
+    } else if *val == f64::INFINITY {
+        serializer.serialize_str("Infinity")
+    } else if *val == f64::NEG_INFINITY {
+        serializer.serialize_str("-Infinity")
+    } else {
+        let normalized = if *val == 0.0 { 0.0 } else { *val };
+        serializer.serialize_f64(normalized)
+    }
+}
+
+fn deserialize_canonical_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match WireOptF64::deserialize(deserializer)? {
+        WireOptF64::Null => Err(serde::de::Error::custom("unexpected null for f64")),
+        WireOptF64::Num(v) => Ok(if v == 0.0 { 0.0 } else { v }),
+        WireOptF64::NonFinite(s) => match s.as_str() {
+            "NaN" => Ok(f64::NAN),
+            "Infinity" => Ok(f64::INFINITY),
+            "-Infinity" => Ok(f64::NEG_INFINITY),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid non-finite float marker `{other}`"
+            ))),
+        },
+    }
+}
+
 /// Observed or commanded water-cooler pump voltage level (Domain 1: Hardware/Plant).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ObservedPumpVoltage {
@@ -400,8 +434,20 @@ pub struct BatteryThresholdObservation {
 /// Observed thermal causality context for `SAFE-HW-009` (Domain 1).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ThermalCausalityConfig {
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub ambient_temp_c: f64,
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub ambient_tolerance_c: f64,
+    #[serde(
+        serialize_with = "serialize_canonical_f64",
+        deserialize_with = "deserialize_canonical_f64"
+    )]
     pub max_slew_c_per_s: f64,
 }
 

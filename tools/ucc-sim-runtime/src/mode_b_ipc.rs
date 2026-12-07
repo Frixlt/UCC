@@ -322,7 +322,14 @@ fn read_json_line_outcome<T: for<'de> Deserialize<'de>>(
         .read_line(read_buf)
     {
         Ok(0) => IpcReadOutcome::Disconnected,
-        Ok(_) => {
+        Ok(n) => {
+            if n as u64 > MAX_IPC_LINE_BYTES
+                || (n as u64 == MAX_IPC_LINE_BYTES && !read_buf.ends_with('\n'))
+            {
+                return IpcReadOutcome::ProtocolError(format!(
+                    "ipc line exceeds safety cap {MAX_IPC_LINE_BYTES} bytes"
+                ));
+            }
             let trimmed = read_buf.trim();
             if trimmed.is_empty() {
                 return IpcReadOutcome::Disconnected;

@@ -54,10 +54,10 @@ impl Default for OracleState {
     }
 }
 
-/// Unified canonical Mode A `WorldSnapshot` with all 8 mandatory sections (P0-04 / C09).
 /// Hard pre-parse byte ceiling for [`WorldSnapshot::from_json`] (HA3-10 / HA3-11).
 pub const MAX_SNAPSHOT_JSON_BYTES: usize = 8 * 1024 * 1024;
 
+/// Unified canonical Mode A `WorldSnapshot` with all 8 mandatory sections (P0-04 / C09).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorldSnapshot {

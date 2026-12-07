@@ -265,7 +265,7 @@ pub extern "C" fn uwcc_rs_wmi_open_cursor() -> u64 {
 /// Peeks the next unread WMI event for a reader at `read_seq` without mutating the ring.
 ///
 /// Returns `1` if an event was copied into `out_event`, `0` if the ring is empty and
-/// the driver is ready, or `-1` if the ring is empty and the driver is shutting down.
+/// the driver is ready, `-1` if the ring is empty and shutting down, or `-EINVAL` (`-22`) on null pointers.
 ///
 /// # Safety
 ///
@@ -279,7 +279,7 @@ pub unsafe extern "C" fn uwcc_rs_wmi_peek(
     out_skipped: *mut u64,
 ) -> i32 {
     if out_event.is_null() || out_next_seq.is_null() {
-        return -22;
+        return ERRNO_EINVAL;
     }
 
     let cur_write_seq = WMI_WRITE_SEQ.load(Ordering::Acquire);
@@ -313,12 +313,18 @@ pub unsafe extern "C" fn uwcc_rs_wmi_peek(
 /// Evaluates `/dev/uwcc` poll readiness at `read_seq` lock-free via `WMI_WRITE_SEQ`.
 ///
 /// Returns `1` if unread data is available, `-1` if empty and shutting down, or `0` otherwise.
+#[inline]
+fn wmi_has_unread_at(read_seq: u64) -> bool {
+    let behind = WMI_WRITE_SEQ.load(Ordering::Acquire).wrapping_sub(read_seq);
+    behind > 0 && behind <= (1u64 << 63)
+}
+
 #[no_mangle]
 pub extern "C" fn uwcc_rs_wmi_poll_state(read_seq: u64) -> i32 {
-    if read_seq < WMI_WRITE_SEQ.load(Ordering::Acquire) {
+    if wmi_has_unread_at(read_seq) {
         1
     } else if !UWCC_READY.load(Ordering::Acquire) {
-        if read_seq < WMI_WRITE_SEQ.load(Ordering::Acquire) {
+        if wmi_has_unread_at(read_seq) {
             1
         } else {
             -1
@@ -331,7 +337,7 @@ pub extern "C" fn uwcc_rs_wmi_poll_state(read_seq: u64) -> i32 {
 /// Waitqueue predicate for blocking `read()` on `/dev/uwcc` at per-fd cursor `read_seq`.
 #[no_mangle]
 pub extern "C" fn uwcc_rs_wmi_has_data_or_shutdown_at(read_seq: u64) -> bool {
-    !UWCC_READY.load(Ordering::Acquire) || read_seq < WMI_WRITE_SEQ.load(Ordering::Acquire)
+    !UWCC_READY.load(Ordering::Acquire) || wmi_has_unread_at(read_seq)
 }
 
 /// Handles `UWCC_IOC_GET_INFO` lock-free (read-only after init).

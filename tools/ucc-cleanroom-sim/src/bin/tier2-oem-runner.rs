@@ -100,7 +100,7 @@ fn parse_args() -> Result<CliArgs, String> {
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --max-steps '{v}': {e}"))?;
                 if max_steps == 0 || max_steps > MAX_ALLOWED_STEPS {
-                    return Err("--max-steps must be > 0".to_string());
+                    return Err(format!("--max-steps must be in 1..={MAX_ALLOWED_STEPS}"));
                 }
             }
             "--diagnose" => {

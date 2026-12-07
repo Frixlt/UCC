@@ -260,8 +260,6 @@ impl DeterministicScheduler {
         Ok(key)
     }
 
-    /// Pops the next event in canonical `(t_ns, phase, microstep, source_id, seq)` order,
-    /// advancing `clock` deterministically and enforcing the same-time microstep limit.
     /// Pops the next event only if its timestamp satisfies `t_ns <= max_t_ns`.
     pub fn pop_next_if_le(
         &mut self,
@@ -277,6 +275,8 @@ impl DeterministicScheduler {
         self.pop_next(clock)
     }
 
+    /// Pops the next event in canonical `(t_ns, phase, microstep, source_id, seq)` order,
+    /// advancing `clock` deterministically and enforcing the same-time microstep limit.
     pub fn pop_next(&mut self, clock: &mut SimClock) -> Result<Option<SimEvent>, Verdict> {
         let Some((&key, _)) = self.queue.first_key_value() else {
             return Ok(None);

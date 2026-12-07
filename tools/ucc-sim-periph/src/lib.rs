@@ -550,7 +550,6 @@ impl BoundedInputPipeline {
         self.release_recoveries = self.release_recoveries.saturating_add(count);
     }
 
-    /// Produces a deterministic tail-latency & reliability report (fail-closed when empty).
     /// Releases sequence tracking state for a permanently unplugged `device_id` so long-running
     /// hotplug soak tests do not exhaust `MAX_TRACKED_DEVICES`.
     pub fn forget_device(&mut self, device_id: u32) {
@@ -562,6 +561,7 @@ impl BoundedInputPipeline {
         self.last_seq_by_device.remove(&device_id);
     }
 
+    /// Produces a deterministic tail-latency & reliability report (fail-closed when empty).
     #[must_use]
     pub fn report(&self) -> InputPipelineReport {
         if self.latencies_ns.is_empty() || self.total_processed == 0 {

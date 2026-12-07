@@ -545,12 +545,12 @@ impl BlackBoxRingBuffer {
     }
 }
 
-/// Versioned, self-describing simulation trace artifact (`STAND.TRACE`).
 /// Hard pre-parse byte cap for [`SimTrace::from_json`] to prevent DoS / memory exhaustion (HA3-10 / HA3-11).
 pub const MAX_TRACE_JSON_BYTES: usize = 2 * 1024 * 1024;
 /// Hard length cap for [`SimTrace::scenario_name`].
 pub const MAX_SCENARIO_NAME_LEN: usize = 256;
 
+/// Versioned, self-describing simulation trace artifact (`STAND.TRACE`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SimTrace {

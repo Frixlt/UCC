@@ -128,7 +128,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 ## 12. Soak Stability (`HA3-12`) & Measured Performance Benchmarks (`HA3-13`)
 
 - **Accelerated Virtual Soak (`HA3-12`)**:
-  - `ha3_12_accelerated_virtual_soak_bounded_memory_and_determinism` (2,000 ticks + ring-buffer saturation): **PASS** (`used_bytes <= 256 KiB`, `FaultEngine::fired_log` capped at 16,384 entries).
+  - `ha3_12_accelerated_virtual_soak_bounded_memory_and_determinism` (2,000 ticks + ring-buffer saturation + 20,000 `FaultEngine::check_fault` triggers): **PASS** (`used_bytes <= 256 KiB`, `FaultEngine::fired_log` capped at `<= 16,384` with strictly monotonic `seq`).
   - `ha3_12_hotplug_forget_device_prevents_tracked_device_exhaustion` (`1,088` sequential hotplug devices > `MAX_TRACKED_DEVICES = 1024`): **PASS** (`0` drops).
   - **Honesty Boundary**: Accelerated virtual-time soak verifies bounded memory and numerical stability; it **does NOT** substitute for a real 7-day hardware soak/canary (`BLOCKED` on HIL).
 - **Measured Release Benchmarks (`HA3-13`, `--bench` optimized profile, zero external deps)**:
@@ -147,7 +147,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 ## 13. Requirements Closure (`REQUIREMENTS_TRACEABILITY.toml`) & Residual Risks (`HA3-14`)
 
 - **Traceability Inventory (`1.2.0` release: 47 total requirements = `11 M16.*` + `36 STAND.*`)**:
-  - **Code & Automated Verification Ready (awaiting Agent 4 E6 signing)**: 31 requirements (`STAND.SIM`, `STAND.ORACLE`, `STAND.CAL`, `STAND.PERIPH`, `STAND.INPUT`, `STAND.TRACE`, `STAND.VERIFY`, `STAND.INTEGRATION`, `STAND.DIFF`, `STAND.MODE-B`, `M16.*` core/contract/daemon-core checks).
+  - **Code & Automated Verification Ready (awaiting Agent 4 E6 signing)**: 31 requirements (`STAND.TIER0`, `STAND.TIER1`, `STAND.ORACLE`, `STAND.TRACE`, `STAND.VERIFY`, `STAND.INTEGRATION`, `STAND.DIFF`, `STAND.MODE-B`, `M16.*` core/contract/daemon-core checks; HIL-dependent `STAND.CAL`/`STAND.PERIPH`/`STAND.INPUT` remain in the 14 `BLOCKED` HIL/hardware-gated items until physical telemetry is ingested).
   - **Stale Signed E6 Artifacts (require re-signing on current HEAD)**: 2 (`STAND.TIER2` @ `54810e2c`, `STAND.DRIVER` @ `695998f4`).
   - **Explicitly `BLOCKED` on External Hardware / OS / Runtime**: 14 (6 HIL hardware-in-the-loop measurements + 8 VM/KASAN/Windows/7-day real canary gates).
 - **Residual Risks**:
@@ -171,7 +171,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 1. **CI Gate Additions (`.github/workflows/**`)**:
    - Add `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-sim-verify --test ha3_09_verifier_mutation` as a required PR gate (`HA3-09`).
    - Add `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-sim-runtime --test ha3_high_assurance_tests` (`HA3-03`/`HA3-05`/`HA3-10`/`HA3-12`).
-   - Add `rustc --edition 2021 --test -D warnings` check for `kernel/uwcc-rs/src/{ring_buffer,validation}.rs`.
+   - Tighten existing `.github/workflows/build.yml:217-228` `rustc --edition 2021 --test` step for `kernel/uwcc-rs/src/ring_buffer.rs` and `validation.rs` (via `mod validation_gen;` harness) by adding `-D warnings`.
    - Add Linux KVM runner job executing `tools/driver-in-vm/run_driver_in_vm.py --require-debug-kernel` against a KASAN+Lockdep kernel (`STAND.DRIVER`).
    - Add optional nightly benchmark regression job running `ha3_perf_bench` and `periph_perf_bench` (`HA3-13`).
 2. **E6 Evidence Re-Signing & Closure**: Re-sign stale `STAND.TIER2` & `STAND.DRIVER` evidence and generate signed E6 attestations for the 31 code-ready `1.2.0` requirements in `REQUIREMENTS_TRACEABILITY.toml` once merged.

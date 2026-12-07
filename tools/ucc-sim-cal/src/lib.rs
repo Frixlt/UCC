@@ -499,7 +499,8 @@ fn evaluate_trajectory_into(
     let mut pred_peak_cpu = plant.cpu_temp_c;
     let mut obs_peak_cpu = samples[0].observed_cpu_temp_c;
     let mut prev_pred_cpu = plant.cpu_temp_c;
-    let mut sum_sq_deriv_err = 0.0f64;
+    let mut deriv_errs = Vec::with_capacity(samples.len().saturating_sub(1));
+    let mut max_abs_deriv = 0.0f64;
 
     for win in samples.windows(2) {
         let prev = win[0];
@@ -546,10 +547,14 @@ fn evaluate_trajectory_into(
             if dt_s > 0.0 {
                 let pred_d = (pred_cpu - prev_pred_cpu) / dt_s;
                 let obs_d = (cur.observed_cpu_temp_c - prev.observed_cpu_temp_c) / dt_s;
-                let de = pred_d - obs_d;
-                if de.is_finite() {
-                    sum_sq_deriv_err += de * de;
+                let de = (pred_d - obs_d).abs();
+                if !de.is_finite() {
+                    return Err(CalibrationError::SolverFailure(
+                        "non-finite transient derivative residual".to_owned(),
+                    ));
                 }
+                max_abs_deriv = max_abs_deriv.max(de);
+                deriv_errs.push(de);
             }
             prev_pred_cpu = pred_cpu;
         }
@@ -577,9 +582,37 @@ fn evaluate_trajectory_into(
             canonicalize_f64(max_abs * ((sq_cpu + sq_gpu) / (2.0 * n)).sqrt()),
         )
     };
-    if !rmse_cpu_c.is_finite() || !rmse_gpu_c.is_finite() || !combined_rmse_c.is_finite() {
+    let transient_deriv_rmse_c_per_s = if max_abs_deriv == 0.0 || deriv_errs.is_empty() {
+        0.0
+    } else {
+        let mut sq_d = 0.0f64;
+        for &de in &deriv_errs {
+            let sd = de / max_abs_deriv;
+            sq_d += sd * sd;
+        }
+        canonicalize_f64(max_abs_deriv * (sq_d / deriv_errs.len() as f64).sqrt())
+    };
+    let mae_cpu_c = canonicalize_f64(sum_abs_cpu / n);
+    let mae_gpu_c = canonicalize_f64(sum_abs_gpu / n);
+    let bias_cpu_c = canonicalize_f64(sum_signed_cpu / n);
+    let bias_gpu_c = canonicalize_f64(sum_signed_gpu / n);
+    let max_underprediction_cpu_c = canonicalize_f64(max_under_cpu);
+    let max_underprediction_gpu_c = canonicalize_f64(max_under_gpu);
+    let peak_temp_err_cpu_c = canonicalize_f64(pred_peak_cpu - obs_peak_cpu);
+    if !(rmse_cpu_c.is_finite()
+        && rmse_gpu_c.is_finite()
+        && combined_rmse_c.is_finite()
+        && mae_cpu_c.is_finite()
+        && mae_gpu_c.is_finite()
+        && bias_cpu_c.is_finite()
+        && bias_gpu_c.is_finite()
+        && max_underprediction_cpu_c.is_finite()
+        && max_underprediction_gpu_c.is_finite()
+        && peak_temp_err_cpu_c.is_finite()
+        && transient_deriv_rmse_c_per_s.is_finite())
+    {
         return Err(CalibrationError::SolverFailure(
-            "non-finite RMSE metric".to_owned(),
+            "non-finite trajectory metric".to_owned(),
         ));
     }
     Ok(Some(TrajectoryMetrics {
@@ -587,14 +620,14 @@ fn evaluate_trajectory_into(
         rmse_gpu_c,
         combined_rmse_c,
         max_abs_err_c: canonicalize_f64(max_abs),
-        mae_cpu_c: canonicalize_f64(sum_abs_cpu / n),
-        mae_gpu_c: canonicalize_f64(sum_abs_gpu / n),
-        bias_cpu_c: canonicalize_f64(sum_signed_cpu / n),
-        bias_gpu_c: canonicalize_f64(sum_signed_gpu / n),
-        max_underprediction_cpu_c: canonicalize_f64(max_under_cpu),
-        max_underprediction_gpu_c: canonicalize_f64(max_under_gpu),
-        peak_temp_err_cpu_c: canonicalize_f64(pred_peak_cpu - obs_peak_cpu),
-        transient_deriv_rmse_c_per_s: canonicalize_f64((sum_sq_deriv_err / n).sqrt()),
+        mae_cpu_c,
+        mae_gpu_c,
+        bias_cpu_c,
+        bias_gpu_c,
+        max_underprediction_cpu_c,
+        max_underprediction_gpu_c,
+        peak_temp_err_cpu_c,
+        transient_deriv_rmse_c_per_s,
         sample_count: samples.len(),
     }))
 }
@@ -654,7 +687,12 @@ fn assess_identifiability_validated(
                 let dg = (pg - bg).abs();
                 max_d = max_d.max(dc).max(dg);
             }
-            let rel_step = actual_delta / base_arr[i].max(1e-6);
+            let scale = if base_arr[i].abs() > 1e-6 {
+                base_arr[i].abs()
+            } else {
+                1.0
+            };
+            let rel_step = actual_delta / scale;
             if max_d == 0.0 || !rel_step.is_finite() || rel_step <= 1e-15 {
                 0.0
             } else {
@@ -761,12 +799,14 @@ pub fn calibrate_thermal_plant(
     validate_bounds_and_params(&initial, &bounds, false)?;
     validate_thresholds(&thresholds)?;
     {
-        let train_ts: std::collections::BTreeSet<u64> =
-            dataset.train.iter().map(|s| s.boot_ns).collect();
-        for h in &dataset.holdout {
-            if train_ts.contains(&h.boot_ns) {
-                return Err(CalibrationError::SplitTimestampOverlap { boot_ns: h.boot_ns });
-            }
+        let train_start = dataset.train[0].boot_ns;
+        let train_end = dataset.train[dataset.train.len() - 1].boot_ns;
+        let hold_start = dataset.holdout[0].boot_ns;
+        let hold_end = dataset.holdout[dataset.holdout.len() - 1].boot_ns;
+        if train_start <= hold_end && hold_start <= train_end {
+            return Err(CalibrationError::SplitTimestampOverlap {
+                boot_ns: train_start.max(hold_start),
+            });
         }
     }
 
@@ -1138,10 +1178,10 @@ mod tests {
         let p_gpu = 40.0f64;
         let fan_pct = 50u8;
         let pump_pct = 50u8;
+        let fan_eff = 1.0 - (-2.0 * (f64::from(fan_pct) / 100.0)).exp();
+        let pump_eff = 1.0 - (-2.0 * (f64::from(pump_pct) / 100.0)).exp();
         let r_sa = p.r_sink_to_amb_base_k_per_w
-            / (1.0
-                + p.fan_cooling_gain * (f64::from(fan_pct) / 100.0)
-                + p.pump_cooling_gain * (f64::from(pump_pct) / 100.0));
+            / (1.0 + p.fan_cooling_gain * fan_eff + p.pump_cooling_gain * pump_eff);
 
         let deriv = |y: [f64; 3]| -> [f64; 3] {
             let [tc, tg, ts] = y;
@@ -1191,11 +1231,16 @@ mod tests {
 
         let (metrics, _) = evaluate_trajectory(&p, &obs).expect("evaluate vs RK4");
         assert!(
-            metrics.rmse_cpu_c < 2.0,
+            metrics.rmse_cpu_c < 1.0,
             "RMSE vs independent RK4 too large: {}",
             metrics.rmse_cpu_c
         );
-        assert!(metrics.max_underprediction_cpu_c >= 0.0);
+        assert!(
+            metrics.max_underprediction_cpu_c > 0.0 && metrics.bias_cpu_c < 0.0,
+            "Backward Euler damping must measurably underpredict rising transient vs RK4 (bias={}, under={})",
+            metrics.bias_cpu_c,
+            metrics.max_underprediction_cpu_c
+        );
         assert!(metrics.mae_cpu_c <= metrics.rmse_cpu_c + 1e-9);
     }
 }

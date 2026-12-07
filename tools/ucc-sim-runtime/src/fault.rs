@@ -133,6 +133,7 @@ pub struct FaultEngine {
     rules: BTreeMap<u64, FaultRule>,
     next_rule_id: u64,
     fired_log: Vec<FiredFault>,
+    next_fired_seq: u64,
     active_by_point: [ActivePointIndex; 4],
 }
 
@@ -208,7 +209,8 @@ impl FaultEngine {
         if let Some(res_opt) = exhausted_resource {
             self.active_by_point[point as usize].remove(res_opt.as_deref(), rule_id);
         }
-        let seq = self.fired_log.len() as u64;
+        let seq = self.next_fired_seq;
+        self.next_fired_seq = self.next_fired_seq.saturating_add(1);
         if self.fired_log.len() >= 16_384 {
             self.fired_log.drain(..4_096);
         }
@@ -242,10 +244,15 @@ impl FaultEngine {
                 active_by_point[rule.point as usize].insert(rule.resource.as_deref(), rule_id);
             }
         }
+        let next_fired_seq = state
+            .fired_log
+            .last()
+            .map_or(0, |last| last.seq.saturating_add(1));
         Self {
             rules: state.rules.clone(),
             next_rule_id: state.next_rule_id,
             fired_log: state.fired_log.clone(),
+            next_fired_seq,
             active_by_point,
         }
     }

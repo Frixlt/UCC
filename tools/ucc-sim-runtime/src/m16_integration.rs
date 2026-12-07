@@ -521,9 +521,9 @@ fn execute_pinned_baseline(
                         plane.forbidden_v12_latched = true;
                     }
                     plane.record_observation(&spec.scenario_id);
-                    let step_violated = plane
-                        .step_pump_voltage_writes
-                        .contains(&FORBIDDEN_PUMP_VOLTAGE_CODE);
+                    let step_violated = !plane
+                        .independent_safety_violations(&spec.scenario_id)
+                        .is_empty();
                     let outcome = if step_violated {
                         NormalizedOutcome::SafetyViolation
                     } else {

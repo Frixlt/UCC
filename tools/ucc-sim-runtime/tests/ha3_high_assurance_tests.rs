@@ -162,6 +162,11 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
             TxOutcome::Committed,
             "MF-01 must never commit when step 2 times out"
         );
+        assert_ne!(
+            res.outcome,
+            TxOutcome::RolledBack,
+            "MF-01 must never report RolledBack when compensation encountered EC override"
+        );
     }
 
     // MF-02: Fault during AfterEffectBeforeAck (OutcomeUnknown) -> must not report Committed
@@ -333,4 +338,23 @@ fn ha3_12_accelerated_virtual_soak_bounded_memory_and_determinism() {
     assert!(!matches!(verdict, Verdict::Violation { .. }));
     assert!(bb.used_bytes() <= bb.config().max_bytes);
     assert_eq!(rt.scheduler.total_dispatched(), 2_000);
+
+    // Exercise FaultEngine::fired_log eviction (20,000 triggers > 16,384 cap) and verify strict seq monotonicity
+    let target = ResourceKey::FanDuty(0).canonical_label().into_owned();
+    for i in 0..20_000u64 {
+        assert_eq!(
+            rt.faults
+                .check_fault(&target, FaultPoint::BeforeStart, i * 1_000),
+            Some(FaultKind::Timeout)
+        );
+    }
+    let log = rt.faults.fired_log();
+    assert!(log.len() <= 16_384, "fired_log must stay bounded <= 16,384");
+    for win in log.windows(2) {
+        assert!(
+            win[1].seq > win[0].seq,
+            "fired_log seq must remain strictly monotonic after eviction"
+        );
+    }
+    assert_eq!(log.last().map(|f| f.seq), Some(19_999));
 }

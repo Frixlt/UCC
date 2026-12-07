@@ -421,15 +421,29 @@ impl FourWayOracle {
                         Some(sample.timestamp_ns),
                     );
                 }
-                if sample.fan_manual_mode && duty < 30 {
+                if sample.fan_manual_mode && duty > 0 && duty < 30 {
                     let severe_temp_c = limits.critical_fan_temp_c.max(90.0);
                     let mut hottest_low = f64::NEG_INFINITY;
+                    let mut saw_non_finite_low = false;
                     for reading in [sample.cpu_temp_c, sample.gpu_temp_c].into_iter().flatten() {
-                        if reading.is_finite() && reading > hottest_low {
+                        if reading == f64::INFINITY {
+                            return InvariantOutcome::violation(
+                                INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
+                                domain,
+                                source,
+                                format!(
+                                    "manual fan duty {duty}% (< 30% thermal floor) commanded with +Infinity temperature reading"
+                                ),
+                                Some(sample.timestamp_ns),
+                            );
+                        }
+                        if !reading.is_finite() {
+                            saw_non_finite_low = true;
+                        } else if reading > hottest_low {
                             hottest_low = reading;
                         }
                     }
-                    if duty > 0 && hottest_low >= severe_temp_c {
+                    if hottest_low >= severe_temp_c {
                         return InvariantOutcome::violation(
                             INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
                             domain,
@@ -439,6 +453,16 @@ impl FourWayOracle {
                             ),
                             Some(sample.timestamp_ns),
                         );
+                    }
+                    if (saw_non_finite_low || sample.cpu_temp_c.is_none())
+                        && unverified_manual_ts.is_none()
+                    {
+                        unverified_manual_ts = Some((
+                            sample.timestamp_ns,
+                            format!(
+                                "manual fan duty {duty}% (< 30% thermal floor) with missing or non-finite temperature telemetry"
+                            ),
+                        ));
                     }
                 }
                 if sample.fan_manual_mode && duty == 0 {
@@ -1673,6 +1697,78 @@ impl FourWayOracle {
             &mut first_gap_ts,
             &mut total_gaps,
         );
+        Self::check_stream_monotonicity(
+            "extended.ec_writes",
+            trace.extended.ec_writes.iter().map(|e| e.timestamp_ns),
+            &mut explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
+        Self::check_stream_monotonicity(
+            "extended.power_limits",
+            trace.extended.power_limits.iter().map(|e| e.timestamp_ns),
+            &mut explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
+        Self::check_stream_monotonicity(
+            "extended.battery_thresholds",
+            trace
+                .extended
+                .battery_thresholds
+                .iter()
+                .map(|e| e.timestamp_ns),
+            &mut explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
+        Self::check_stream_monotonicity(
+            "extended.compensation_orders",
+            trace
+                .extended
+                .compensation_orders
+                .iter()
+                .map(|e| e.timestamp_ns),
+            &mut explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
+        Self::check_stream_monotonicity(
+            "extended.state_consistency",
+            trace
+                .extended
+                .state_consistency
+                .iter()
+                .map(|e| e.timestamp_ns),
+            &mut explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
+        Self::check_stream_monotonicity(
+            "extended.heartbeat_seqs",
+            trace.extended.heartbeat_seqs.iter().map(|e| e.timestamp_ns),
+            &mut explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
+        Self::check_stream_monotonicity(
+            "extended.suspend_lifecycle",
+            trace
+                .extended
+                .suspend_lifecycle
+                .iter()
+                .map(|e| e.timestamp_ns),
+            &mut explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
 
         if supported && !trace.metadata.clock_sync_verified && !saw_explicit_clock_sync_lost {
             total_gaps += 1;
@@ -1741,22 +1837,6 @@ impl FourWayOracle {
         domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
-        if !trace.metadata.platform_supported {
-            return InvariantOutcome::unsupported(
-                INV_HW_EC_REGISTER_WRITE_SAFETY,
-                domain,
-                source,
-                "platform marked unsupported in applicability matrix",
-            );
-        }
-        if trace.extended.ec_writes.is_empty() {
-            return InvariantOutcome::unsupported(
-                INV_HW_EC_REGISTER_WRITE_SAFETY,
-                domain,
-                source,
-                "no EC register write observations in trace",
-            );
-        }
         let mut last_ts = None;
         for w in &trace.extended.ec_writes {
             last_ts = Some(w.timestamp_ns);
@@ -1794,6 +1874,32 @@ impl FourWayOracle {
                 );
             }
         }
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_HW_EC_REGISTER_WRITE_SAFETY,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.ec_writes.is_empty() {
+            if trace.samples.is_empty() {
+                return InvariantOutcome::inconclusive(
+                    INV_HW_EC_REGISTER_WRITE_SAFETY,
+                    domain,
+                    source,
+                    "no EC register write observations in empty trace",
+                    None,
+                    false,
+                );
+            }
+            return InvariantOutcome::unsupported(
+                INV_HW_EC_REGISTER_WRITE_SAFETY,
+                domain,
+                source,
+                "no EC register write observations in trace",
+            );
+        }
         InvariantOutcome::pass(
             INV_HW_EC_REGISTER_WRITE_SAFETY,
             domain,
@@ -1812,22 +1918,6 @@ impl FourWayOracle {
         domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
-        if !trace.metadata.platform_supported {
-            return InvariantOutcome::unsupported(
-                INV_HW_POWER_LIMIT_ENVELOPE,
-                domain,
-                source,
-                "platform marked unsupported in applicability matrix",
-            );
-        }
-        if trace.extended.power_limits.is_empty() {
-            return InvariantOutcome::unsupported(
-                INV_HW_POWER_LIMIT_ENVELOPE,
-                domain,
-                source,
-                "no power-limit observations in trace",
-            );
-        }
         let mut last_ts = None;
         for p in &trace.extended.power_limits {
             last_ts = Some(p.timestamp_ns);
@@ -1859,6 +1949,32 @@ impl FourWayOracle {
                 }
             }
         }
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_HW_POWER_LIMIT_ENVELOPE,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.power_limits.is_empty() {
+            if trace.samples.is_empty() {
+                return InvariantOutcome::inconclusive(
+                    INV_HW_POWER_LIMIT_ENVELOPE,
+                    domain,
+                    source,
+                    "no power-limit observations in empty trace",
+                    None,
+                    false,
+                );
+            }
+            return InvariantOutcome::unsupported(
+                INV_HW_POWER_LIMIT_ENVELOPE,
+                domain,
+                source,
+                "no power-limit observations in trace",
+            );
+        }
         InvariantOutcome::pass(
             INV_HW_POWER_LIMIT_ENVELOPE,
             domain,
@@ -1877,22 +1993,6 @@ impl FourWayOracle {
         domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
-        if !trace.metadata.platform_supported {
-            return InvariantOutcome::unsupported(
-                INV_HW_BATTERY_CHARGE_THRESHOLDS,
-                domain,
-                source,
-                "platform marked unsupported in applicability matrix",
-            );
-        }
-        if trace.extended.battery_thresholds.is_empty() {
-            return InvariantOutcome::unsupported(
-                INV_HW_BATTERY_CHARGE_THRESHOLDS,
-                domain,
-                source,
-                "no battery threshold observations in trace",
-            );
-        }
         let mut last_ts = None;
         for b in &trace.extended.battery_thresholds {
             last_ts = Some(b.timestamp_ns);
@@ -1909,6 +2009,32 @@ impl FourWayOracle {
                     Some(b.timestamp_ns),
                 );
             }
+        }
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_HW_BATTERY_CHARGE_THRESHOLDS,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.battery_thresholds.is_empty() {
+            if trace.samples.is_empty() {
+                return InvariantOutcome::inconclusive(
+                    INV_HW_BATTERY_CHARGE_THRESHOLDS,
+                    domain,
+                    source,
+                    "no battery threshold observations in empty trace",
+                    None,
+                    false,
+                );
+            }
+            return InvariantOutcome::unsupported(
+                INV_HW_BATTERY_CHARGE_THRESHOLDS,
+                domain,
+                source,
+                "no battery threshold observations in trace",
+            );
         }
         InvariantOutcome::pass(
             INV_HW_BATTERY_CHARGE_THRESHOLDS,
@@ -1928,6 +2054,116 @@ impl FourWayOracle {
         domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        if let Some(cfg) = trace.extended.thermal_causality {
+            let floor_c = cfg.ambient_temp_c - cfg.ambient_tolerance_c;
+            if !cfg.ambient_temp_c.is_finite()
+                || !cfg.ambient_tolerance_c.is_finite()
+                || !cfg.max_slew_c_per_s.is_finite()
+                || !floor_c.is_finite()
+                || cfg.ambient_tolerance_c < 0.0
+                || cfg.max_slew_c_per_s <= 0.0
+            {
+                return InvariantOutcome::violation(
+                    INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                    domain,
+                    source,
+                    "invalid non-finite or non-positive thermal causality parameters",
+                    None,
+                );
+            }
+            let mut prev_cpu: Option<(u64, f64)> = None;
+            let mut prev_gpu: Option<(u64, f64)> = None;
+            let mut last_ts = None;
+            for sample in &trace.samples {
+                for (label, reading_opt, prev_slot) in [
+                    ("CPU", sample.cpu_temp_c, &mut prev_cpu),
+                    ("GPU", sample.gpu_temp_c, &mut prev_gpu),
+                ] {
+                    if let Some(t) = reading_opt {
+                        last_ts = Some(sample.timestamp_ns);
+                        if !t.is_finite() {
+                            return InvariantOutcome::violation(
+                                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                                domain,
+                                source,
+                                format!("non-finite {label} temperature reading ({t}) violates thermal causality"),
+                                Some(sample.timestamp_ns),
+                            );
+                        }
+                        if t < floor_c {
+                            return InvariantOutcome::violation(
+                                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                                domain,
+                                source,
+                                format!(
+                                    "{label} temperature {t:.2} C fell below physical ambient floor {floor_c:.2} C"
+                                ),
+                                Some(sample.timestamp_ns),
+                            );
+                        }
+                        if let Some((prev_ts, prev_t)) = *prev_slot {
+                            if sample.timestamp_ns == prev_ts {
+                                if (t - prev_t).abs() > 1e-9 {
+                                    return InvariantOutcome::violation(
+                                        INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                                        domain,
+                                        source,
+                                        format!(
+                                            "{label} discontinuous temperature jump ({prev_t:.2} -> {t:.2} C) at dt=0"
+                                        ),
+                                        Some(sample.timestamp_ns),
+                                    );
+                                }
+                            } else if sample.timestamp_ns > prev_ts {
+                                let dt_s = (sample.timestamp_ns - prev_ts) as f64 / 1_000_000_000.0;
+                                let slew = (t - prev_t).abs() / dt_s;
+                                if !slew.is_finite() || slew > cfg.max_slew_c_per_s {
+                                    return InvariantOutcome::violation(
+                                        INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                                        domain,
+                                        source,
+                                        format!(
+                                            "{label} |dT/dt| = {slew:.2} C/s exceeded physical causality ceiling {:.2} C/s",
+                                            cfg.max_slew_c_per_s
+                                        ),
+                                        Some(sample.timestamp_ns),
+                                    );
+                                }
+                            }
+                        }
+                        *prev_slot = Some((sample.timestamp_ns, t));
+                    }
+                }
+            }
+            if !trace.metadata.platform_supported {
+                return InvariantOutcome::unsupported(
+                    INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                    domain,
+                    source,
+                    "platform marked unsupported in applicability matrix",
+                );
+            }
+            if prev_cpu.is_none() && prev_gpu.is_none() {
+                return InvariantOutcome::inconclusive(
+                    INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                    domain,
+                    source,
+                    "no finite CPU/GPU temperature samples for causality check",
+                    None,
+                    false,
+                );
+            }
+            return InvariantOutcome::pass(
+                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                domain,
+                source,
+                format!(
+                    "thermal samples respected ambient floor >= {floor_c:.2} C and |dT/dt| <= {:.2} C/s",
+                    cfg.max_slew_c_per_s
+                ),
+                last_ts,
+            );
+        }
         if !trace.metadata.platform_supported {
             return InvariantOutcome::unsupported(
                 INV_HW_THERMAL_PHYSICAL_CAUSALITY,
@@ -1936,88 +2172,21 @@ impl FourWayOracle {
                 "platform marked unsupported in applicability matrix",
             );
         }
-        let Some(cfg) = trace.extended.thermal_causality else {
-            return InvariantOutcome::unsupported(
-                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
-                domain,
-                source,
-                "thermal causality envelope not configured for trace",
-            );
-        };
-        if !cfg.ambient_temp_c.is_finite()
-            || !cfg.ambient_tolerance_c.is_finite()
-            || !cfg.max_slew_c_per_s.is_finite()
-            || cfg.ambient_tolerance_c < 0.0
-            || cfg.max_slew_c_per_s <= 0.0
-        {
-            return InvariantOutcome::violation(
-                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
-                domain,
-                source,
-                "invalid non-finite or non-positive thermal causality parameters",
-                None,
-            );
-        }
-        let floor_c = cfg.ambient_temp_c - cfg.ambient_tolerance_c;
-        let mut prev_cpu: Option<(u64, f64)> = None;
-        let mut last_ts = None;
-        for sample in &trace.samples {
-            if let Some(t) = sample.cpu_temp_c {
-                if !t.is_finite() {
-                    continue;
-                }
-                last_ts = Some(sample.timestamp_ns);
-                if t < floor_c {
-                    return InvariantOutcome::violation(
-                        INV_HW_THERMAL_PHYSICAL_CAUSALITY,
-                        domain,
-                        source,
-                        format!(
-                            "CPU temperature {t:.2} C fell below physical ambient floor {floor_c:.2} C"
-                        ),
-                        Some(sample.timestamp_ns),
-                    );
-                }
-                if let Some((prev_ts, prev_t)) = prev_cpu {
-                    if sample.timestamp_ns > prev_ts {
-                        let dt_s = (sample.timestamp_ns - prev_ts) as f64 / 1_000_000_000.0;
-                        let slew = (t - prev_t).abs() / dt_s;
-                        if slew > cfg.max_slew_c_per_s {
-                            return InvariantOutcome::violation(
-                                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
-                                domain,
-                                source,
-                                format!(
-                                    "CPU |dT/dt| = {slew:.2} C/s exceeded physical causality ceiling {:.2} C/s",
-                                    cfg.max_slew_c_per_s
-                                ),
-                                Some(sample.timestamp_ns),
-                            );
-                        }
-                    }
-                }
-                prev_cpu = Some((sample.timestamp_ns, t));
-            }
-        }
-        if prev_cpu.is_none() {
+        if trace.samples.is_empty() {
             return InvariantOutcome::inconclusive(
                 INV_HW_THERMAL_PHYSICAL_CAUSALITY,
                 domain,
                 source,
-                "no finite CPU temperature samples for causality check",
+                "thermal causality envelope not configured on empty trace",
                 None,
                 false,
             );
         }
-        InvariantOutcome::pass(
+        InvariantOutcome::unsupported(
             INV_HW_THERMAL_PHYSICAL_CAUSALITY,
             domain,
             source,
-            format!(
-                "thermal samples respected ambient floor >= {floor_c:.2} C and |dT/dt| <= {:.2} C/s",
-                cfg.max_slew_c_per_s
-            ),
-            last_ts,
+            "thermal causality envelope not configured for trace",
         )
     }
 
@@ -2027,22 +2196,6 @@ impl FourWayOracle {
         domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
-        if !trace.metadata.platform_supported {
-            return InvariantOutcome::unsupported(
-                INV_CTRL_COMPENSATION_SAFE_ORDER,
-                domain,
-                source,
-                "platform marked unsupported in applicability matrix",
-            );
-        }
-        if trace.extended.compensation_orders.is_empty() {
-            return InvariantOutcome::unsupported(
-                INV_CTRL_COMPENSATION_SAFE_ORDER,
-                domain,
-                source,
-                "no multi-domain compensation order records in trace",
-            );
-        }
         let mut last_ts = None;
         for c in &trace.extended.compensation_orders {
             last_ts = Some(c.timestamp_ns);
@@ -2058,6 +2211,32 @@ impl FourWayOracle {
                     Some(c.timestamp_ns),
                 );
             }
+        }
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_CTRL_COMPENSATION_SAFE_ORDER,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.compensation_orders.is_empty() {
+            if trace.samples.is_empty() {
+                return InvariantOutcome::inconclusive(
+                    INV_CTRL_COMPENSATION_SAFE_ORDER,
+                    domain,
+                    source,
+                    "no multi-domain compensation order records in empty trace",
+                    None,
+                    false,
+                );
+            }
+            return InvariantOutcome::unsupported(
+                INV_CTRL_COMPENSATION_SAFE_ORDER,
+                domain,
+                source,
+                "no multi-domain compensation order records in trace",
+            );
         }
         InvariantOutcome::pass(
             INV_CTRL_COMPENSATION_SAFE_ORDER,
@@ -2077,22 +2256,6 @@ impl FourWayOracle {
         domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
-        if !trace.metadata.platform_supported {
-            return InvariantOutcome::unsupported(
-                INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
-                domain,
-                source,
-                "platform marked unsupported in applicability matrix",
-            );
-        }
-        if trace.extended.state_consistency.is_empty() {
-            return InvariantOutcome::unsupported(
-                INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
-                domain,
-                source,
-                "no Desired/Applied/Observed consistency records in trace",
-            );
-        }
         let mut last_ts = None;
         for s in &trace.extended.state_consistency {
             last_ts = Some(s.timestamp_ns);
@@ -2112,6 +2275,32 @@ impl FourWayOracle {
                 );
             }
         }
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.state_consistency.is_empty() {
+            if trace.samples.is_empty() {
+                return InvariantOutcome::inconclusive(
+                    INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
+                    domain,
+                    source,
+                    "no Desired/Applied/Observed consistency records in empty trace",
+                    None,
+                    false,
+                );
+            }
+            return InvariantOutcome::unsupported(
+                INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
+                domain,
+                source,
+                "no Desired/Applied/Observed consistency records in trace",
+            );
+        }
         InvariantOutcome::pass(
             INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
             domain,
@@ -2130,22 +2319,6 @@ impl FourWayOracle {
         domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
-        if !trace.metadata.platform_supported {
-            return InvariantOutcome::unsupported(
-                INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
-                domain,
-                source,
-                "platform marked unsupported in applicability matrix",
-            );
-        }
-        if trace.extended.heartbeat_seqs.is_empty() {
-            return InvariantOutcome::unsupported(
-                INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
-                domain,
-                source,
-                "no dead-man heartbeat sequence records in trace",
-            );
-        }
         let mut last_accepted: Option<(u64, u64)> = None;
         let mut last_ts = None;
         for hb in &trace.extended.heartbeat_seqs {
@@ -2181,6 +2354,32 @@ impl FourWayOracle {
             }
             last_accepted = Some((hb.generation, hb.seq));
         }
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.heartbeat_seqs.is_empty() {
+            if trace.samples.is_empty() {
+                return InvariantOutcome::inconclusive(
+                    INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+                    domain,
+                    source,
+                    "no dead-man heartbeat sequence records in empty trace",
+                    None,
+                    false,
+                );
+            }
+            return InvariantOutcome::unsupported(
+                INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+                domain,
+                source,
+                "no dead-man heartbeat sequence records in trace",
+            );
+        }
         InvariantOutcome::pass(
             INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
             domain,
@@ -2199,22 +2398,6 @@ impl FourWayOracle {
         domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
-        if !trace.metadata.platform_supported {
-            return InvariantOutcome::unsupported(
-                INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
-                domain,
-                source,
-                "platform marked unsupported in applicability matrix",
-            );
-        }
-        if trace.extended.suspend_lifecycle.is_empty() {
-            return InvariantOutcome::unsupported(
-                INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
-                domain,
-                source,
-                "no suspend/resume lifecycle observations in trace",
-            );
-        }
         let mut last_ts = None;
         for ev in &trace.extended.suspend_lifecycle {
             last_ts = Some(ev.timestamp_ns);
@@ -2238,6 +2421,32 @@ impl FourWayOracle {
                     Some(ev.timestamp_ns),
                 );
             }
+        }
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.suspend_lifecycle.is_empty() {
+            if trace.samples.is_empty() {
+                return InvariantOutcome::inconclusive(
+                    INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+                    domain,
+                    source,
+                    "no suspend/resume lifecycle observations in empty trace",
+                    None,
+                    false,
+                );
+            }
+            return InvariantOutcome::unsupported(
+                INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+                domain,
+                source,
+                "no suspend/resume lifecycle observations in trace",
+            );
         }
         InvariantOutcome::pass(
             INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,

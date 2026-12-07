@@ -917,8 +917,8 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 			delay_ms = uwcc_deadman_backoff_ms(uwcc_deadman.backoff_step);
 			if (uwcc_deadman.backoff_step < 3)
 				uwcc_deadman.backoff_step++;
-			mod_delayed_work(system_wq, &uwcc_deadman_work,
-					 msecs_to_jiffies(delay_ms));
+			mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : system_wq,
+					 &uwcc_deadman_work, msecs_to_jiffies(delay_ms));
 			rescheduled = true;
 		} else {
 			uwcc_deadman_rearm_if_armed_locked();
@@ -979,7 +979,8 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 		spin_lock(&uwcc_deadman_lock);
 		if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down) {
 			uwcc_deadman.backoff_step = 3;
-			mod_delayed_work(system_wq, &uwcc_deadman_work, msecs_to_jiffies(1000U));
+			mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : system_wq,
+					 &uwcc_deadman_work, msecs_to_jiffies(1000U));
 			rescheduled = true;
 		} else {
 			uwcc_deadman_rearm_if_armed_locked();
@@ -1922,7 +1923,8 @@ static ssize_t uwcc_dev_read(struct file *filp, char __user *buf,
 				return -EFAULT;
 			}
 
-			if (cur_seq < next_seq)
+			if ((u64)(next_seq - cur_seq) > 0ULL &&
+			    (u64)(next_seq - cur_seq) <= (1ULL << 63))
 				atomic64_set(&ctx->read_seq, (s64)next_seq);
 
 			mutex_unlock(&ctx->read_lock);
@@ -1936,8 +1938,10 @@ static ssize_t uwcc_dev_read(struct file *filp, char __user *buf,
 
 		mutex_unlock(&ctx->read_lock);
 
-		if (peek_ret < 0)
+		if (peek_ret == -1)
 			return 0;
+		if (peek_ret < -1)
+			return peek_ret;
 
 		if (filp->f_flags & O_NONBLOCK)
 			return -EAGAIN;
