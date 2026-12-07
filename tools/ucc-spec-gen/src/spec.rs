@@ -872,9 +872,9 @@ impl HardwareSpec {
                     rule.addr
                 )));
             }
-            if lookup_writable(rule.addr) != Some(true) {
+            if lookup_writable(rule.addr).is_none() {
                 return Err(SpecError::Validation(format!(
-                    "safe_fan_auto_rule for 0x{:04X} must target a manual_fan=true register",
+                    "safe_fan_auto_rule for 0x{:04X} must target a writable register",
                     rule.addr
                 )));
             }

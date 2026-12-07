@@ -1,85 +1,66 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 11-state `WriteState` transaction machine and stateful `10..=50` operation sequence runner.
+//! Canonical 11-state `ucc_core::execution::WriteState` transaction machine and stateful
+//! `10..=50` operation sequence runner (`C04`, `F-21`).
 //!
 //! Enforces:
-//! 1. Strict transition closure across the 11 states.
-//! 2. Safety invariant: `WriteState::RolledBack` is NEVER reachable once any uncertain or failed
-//!    compensation state (`OutcomeUnknown`, `CompensationUnknown`, `CompensationFailed`,
-//!    `CompensationConflict`) has been entered in the current transaction epoch.
+//! 1. Strict transition closure across the canonical 11 states of `ucc_core::execution::WriteState`
+//!    (`WriteState::can_transition_to`).
+//! 2. `C04` compensation semantics: after retire, `OutcomeUnknown -> CompensationPending ->
+//!    Compensated` is permitted and yields `TxOutcome::RolledBack` via `compute_tx_outcome`.
+//! 3. Safety invariant: `TxOutcome::RolledBack` is NEVER reported while an entry remains in
+//!    `Dispatched`, `ConfirmedApplied`, `OutcomeUnknown`, `CompensationPending`,
+//!    `CompensationUnknown`, `CompensationFailed`, or `CompensationConflict`.
+
+pub use ucc_core::execution::{
+    compute_tx_outcome, JournalEntry, OpId, ResourceKey, ResourceValue, TxOutcome, WriteState,
+};
 
 use crate::prng::{DetRng, Shrink};
 
-/// All 11 states of the profile/hardware write transaction machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum WriteState {
-    Idle,
-    Pending,
-    Dispatched,
-    Applied,
-    OutcomeUnknown,
-    RollingBack,
-    RolledBack,
-    CompensationUnknown,
-    CompensationFailed,
-    CompensationConflict,
-    SafeAuto,
-}
-
-impl WriteState {
-    /// Complete enumeration of all 11 states.
-    pub const ALL: [Self; 11] = [
-        Self::Idle,
-        Self::Pending,
-        Self::Dispatched,
-        Self::Applied,
-        Self::OutcomeUnknown,
-        Self::RollingBack,
-        Self::RolledBack,
-        Self::CompensationUnknown,
-        Self::CompensationFailed,
-        Self::CompensationConflict,
-        Self::SafeAuto,
-    ];
-
-    /// Returns `true` if this state represents an uncertain or failed compensation outcome
-    /// that forbids claiming a clean `RolledBack` state.
-    #[must_use]
-    pub const fn is_uncertain_or_failed_compensation(self) -> bool {
-        matches!(
-            self,
-            Self::OutcomeUnknown
-                | Self::CompensationUnknown
-                | Self::CompensationFailed
-                | Self::CompensationConflict
-        )
+/// Maps a canonical `ucc_core::execution::WriteState` to a dense `0..11` index for deterministic
+/// `BTreeSet<usize>` / bitmask coverage tracking (since `WriteState` does not derive `Ord`).
+#[must_use]
+pub const fn write_state_index(state: WriteState) -> usize {
+    match state {
+        WriteState::NotStarted => 0,
+        WriteState::Dispatched => 1,
+        WriteState::ConfirmedApplied => 2,
+        WriteState::ConfirmedNotApplied => 3,
+        WriteState::OutcomeUnknown => 4,
+        WriteState::Superseded => 5,
+        WriteState::CompensationPending => 6,
+        WriteState::Compensated => 7,
+        WriteState::CompensationUnknown => 8,
+        WriteState::CompensationFailed => 9,
+        WriteState::CompensationConflict => 10,
     }
 }
 
-/// Outcome of a `Reconcile` step on an uncertain or failed transaction.
+/// Outcome of a `Reconcile` step on a `CompensationPending` write (`C04`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReconcileOutcome {
-    /// Hardware readback confirmed the desired state was applied.
-    ConfirmedApplied,
-    /// Hardware readback confirmed rollback succeeded (only legal if no uncertain flag tainted epoch).
-    ConfirmedRolledBack,
-    /// Compensation readback timed out / remains unknown.
+    /// Compensation confirmed by hardware readback (or `live == baseline_value`).
+    ConfirmedCompensated,
+    /// Compensation timed out / lost reply -> `CompensationUnknown`.
     StillUnknown,
-    /// Compensation write failed with a transient/permanent error.
+    /// Technical write/readback failure during compensation -> `CompensationFailed`.
     Failed,
-    /// Hardware state conflicts with both prior and target snapshots.
+    /// External/thermal EC override (`live != target && live != baseline`) -> `CompensationConflict`.
     Conflict,
 }
 
-/// Stateful operations applied to the `WriteState` machine.
+/// Stateful operations applied to the canonical `WriteState` machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WriteOp {
     Dispatch,
     Ack,
+    RejectBeforeStart,
+    Supersede,
     Timeout,
     ThermalOverride,
     Suspend,
     Resume,
-    StartRollback,
+    StartCompensation,
     Reconcile(ReconcileOutcome),
     ResetSafeAuto,
 }
@@ -87,19 +68,20 @@ pub enum WriteOp {
 impl WriteOp {
     /// Generates a random operation using `DetRng`.
     pub fn random(rng: &mut DetRng) -> Self {
-        match rng.gen_range_usize(13) {
-            12 => Self::StartRollback,
+        match rng.gen_range_usize(14) {
             0 => Self::Dispatch,
             1 => Self::Ack,
-            2 => Self::Timeout,
-            3 => Self::ThermalOverride,
-            4 => Self::Suspend,
-            5 => Self::Resume,
-            6 => Self::ResetSafeAuto,
-            7 => Self::Reconcile(ReconcileOutcome::ConfirmedApplied),
-            8 => Self::Reconcile(ReconcileOutcome::ConfirmedRolledBack),
-            9 => Self::Reconcile(ReconcileOutcome::StillUnknown),
-            10 => Self::Reconcile(ReconcileOutcome::Failed),
+            2 => Self::RejectBeforeStart,
+            3 => Self::Supersede,
+            4 => Self::Timeout,
+            5 => Self::ThermalOverride,
+            6 => Self::Suspend,
+            7 => Self::Resume,
+            8 => Self::StartCompensation,
+            9 => Self::ResetSafeAuto,
+            10 => Self::Reconcile(ReconcileOutcome::ConfirmedCompensated),
+            11 => Self::Reconcile(ReconcileOutcome::StillUnknown),
+            12 => Self::Reconcile(ReconcileOutcome::Failed),
             _ => Self::Reconcile(ReconcileOutcome::Conflict),
         }
     }
@@ -114,15 +96,14 @@ impl Shrink for WriteOp {
     }
 }
 
-/// Stateful wrapper tracking the current `WriteState`, suspension flag, and epoch taint.
+/// Stateful wrapper tracking the canonical `ucc_core::execution::WriteState`, suspension flag,
+/// retire status, and authoritative `TxOutcome` computed via `ucc_core::execution::compute_tx_outcome`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteStateMachine {
     pub state: WriteState,
     pub suspended: bool,
-    /// Set to `true` whenever `OutcomeUnknown`, `CompensationUnknown`, `CompensationFailed`,
-    /// or `CompensationConflict` occurs in the current transaction epoch.
-    /// Cleared only on `ResetSafeAuto` or starting a new clean transaction from `Idle`/`Applied`/`RolledBack`.
-    pub epoch_uncertain_taint: bool,
+    pub retired: bool,
+    pub tx_outcome: TxOutcome,
     pub steps_executed: usize,
 }
 
@@ -136,188 +117,188 @@ impl WriteStateMachine {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            state: WriteState::Idle,
+            state: WriteState::NotStarted,
             suspended: false,
-            epoch_uncertain_taint: false,
+            retired: false,
+            tx_outcome: TxOutcome::Unknown,
             steps_executed: 0,
         }
     }
 
-    /// Applies one operation and returns the resulting `WriteState`.
+    /// Builds a single-entry `JournalEntry` reflecting `self.state` for `compute_tx_outcome`.
+    #[must_use]
+    pub fn journal_entry(&self) -> JournalEntry {
+        JournalEntry {
+            op_id: OpId(self.steps_executed as u64),
+            resource: ResourceKey::new("fan_duty_0"),
+            expected_resource_rev: 1,
+            baseline_value: ResourceValue::U64(30),
+            target_value: ResourceValue::U64(75),
+            state: self.state,
+        }
+    }
+
+    fn refresh_outcome(&mut self) {
+        self.tx_outcome = compute_tx_outcome(&[self.journal_entry()]);
+    }
+
+    /// Transitions within the current transaction epoch, enforcing `WriteState::can_transition_to`.
+    fn transition_in_epoch(&mut self, next: WriteState) {
+        assert!(
+            self.state.can_transition_to(next),
+            "illegal canonical WriteState transition {:?} -> {:?}",
+            self.state,
+            next
+        );
+        self.state = next;
+    }
+
+    /// Applies one operation and returns the resulting canonical `WriteState`.
     ///
-    /// Every `(WriteState, WriteOp)` pair is total and closed within `WriteState::ALL`.
+    /// Every intra-epoch transition is checked against `ucc_core::execution::WriteState::can_transition_to`.
     pub fn apply(&mut self, op: WriteOp) -> WriteState {
         self.steps_executed += 1;
 
         match op {
-            WriteOp::ResetSafeAuto => {
-                self.state = WriteState::SafeAuto;
-                self.epoch_uncertain_taint = false;
-            }
-            WriteOp::ThermalOverride => {
-                // Hardware thermal override immediately forces SafeAuto (fail-safe).
-                self.state = WriteState::SafeAuto;
-                self.epoch_uncertain_taint = false;
+            WriteOp::ResetSafeAuto | WriteOp::ThermalOverride => {
+                // Start a fresh safe transaction epoch at NotStarted.
+                self.state = WriteState::NotStarted;
+                self.retired = false;
             }
             WriteOp::Suspend => {
                 self.suspended = true;
                 match self.state {
-                    WriteState::Pending | WriteState::Dispatched => {
-                        // In-flight write interrupted by suspend -> OutcomeUnknown.
-                        self.state = WriteState::OutcomeUnknown;
-                        self.epoch_uncertain_taint = true;
+                    WriteState::Dispatched => {
+                        self.transition_in_epoch(WriteState::OutcomeUnknown);
+                        self.retired = true;
                     }
-                    WriteState::RollingBack => {
-                        self.state = WriteState::CompensationUnknown;
-                        self.epoch_uncertain_taint = true;
+                    WriteState::CompensationPending => {
+                        self.transition_in_epoch(WriteState::CompensationUnknown);
+                        self.retired = true;
                     }
                     _ => {}
                 }
             }
             WriteOp::Resume => {
                 self.suspended = false;
-                if self.state == WriteState::SafeAuto {
-                    self.state = WriteState::Idle;
-                    self.epoch_uncertain_taint = false;
-                }
             }
             WriteOp::Dispatch => {
                 if !self.suspended {
                     match self.state {
-                        WriteState::Idle | WriteState::Applied | WriteState::RolledBack => {
-                            self.state = WriteState::Pending;
-                            self.epoch_uncertain_taint = false;
+                        WriteState::NotStarted => {
+                            self.transition_in_epoch(WriteState::Dispatched);
+                            self.retired = false;
                         }
-                        WriteState::Pending => {
-                            self.state = WriteState::Dispatched;
-                        }
-                        WriteState::SafeAuto => {
-                            self.state = WriteState::Pending;
-                            self.epoch_uncertain_taint = false;
+                        s if s.is_terminal() || s == WriteState::ConfirmedApplied => {
+                            // Begin a new clean transaction epoch and dispatch it.
+                            self.state = WriteState::NotStarted;
+                            self.retired = false;
+                            self.transition_in_epoch(WriteState::Dispatched);
                         }
                         _ => {
-                            // Cannot dispatch over an unresolved/unknown/failed transaction.
+                            // Cannot start a new dispatch over an in-flight or unresolved write.
                         }
                     }
                 }
             }
-            WriteOp::StartRollback => {
-                if !self.suspended && self.state == WriteState::OutcomeUnknown {
-                    // Transition OutcomeUnknown -> RollingBack while preserving epoch_uncertain_taint
-                    // so subsequent Ack/ConfirmedRolledBack escalates to SafeAuto, never RolledBack.
-                    self.state = WriteState::RollingBack;
-                    self.epoch_uncertain_taint = true;
+            WriteOp::RejectBeforeStart => {
+                if !self.suspended
+                    && matches!(self.state, WriteState::NotStarted | WriteState::Dispatched)
+                {
+                    self.transition_in_epoch(WriteState::ConfirmedNotApplied);
+                    self.retired = true;
                 }
             }
-            WriteOp::Ack => match self.state {
-                WriteState::Pending => {
-                    self.state = WriteState::Dispatched;
+            WriteOp::Supersede => {
+                if matches!(
+                    self.state,
+                    WriteState::NotStarted
+                        | WriteState::ConfirmedApplied
+                        | WriteState::OutcomeUnknown
+                ) {
+                    self.transition_in_epoch(WriteState::Superseded);
+                    self.retired = true;
                 }
-                WriteState::Dispatched => {
-                    self.state = WriteState::Applied;
+            }
+            WriteOp::StartCompensation => {
+                // C04: Conditional compensation may start after retire from ConfirmedApplied or OutcomeUnknown.
+                if !self.suspended
+                    && self.retired
+                    && matches!(
+                        self.state,
+                        WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
+                    )
+                {
+                    self.transition_in_epoch(WriteState::CompensationPending);
                 }
-                WriteState::RollingBack => {
-                    // CRITICAL INVARIANT: never transition to RolledBack if epoch is tainted!
-                    if self.epoch_uncertain_taint {
-                        self.state = WriteState::SafeAuto;
-                        self.epoch_uncertain_taint = false;
-                    } else {
-                        self.state = WriteState::RolledBack;
+            }
+            WriteOp::Ack => {
+                if !self.suspended {
+                    match self.state {
+                        WriteState::Dispatched => {
+                            self.transition_in_epoch(WriteState::ConfirmedApplied);
+                            self.retired = true;
+                        }
+                        WriteState::CompensationPending => {
+                            // C04: CompensationPending -> Compensated yields TxOutcome::RolledBack.
+                            self.transition_in_epoch(WriteState::Compensated);
+                            self.retired = true;
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
-            },
+            }
             WriteOp::Timeout => match self.state {
-                WriteState::Pending => {
-                    // Timed out before hardware dispatch -> clean rollback path.
-                    self.state = WriteState::RollingBack;
+                WriteState::NotStarted => {
+                    self.transition_in_epoch(WriteState::ConfirmedNotApplied);
+                    self.retired = true;
                 }
                 WriteState::Dispatched => {
-                    // Timed out after dispatch -> hardware outcome is unknown!
-                    self.state = WriteState::OutcomeUnknown;
-                    self.epoch_uncertain_taint = true;
+                    self.transition_in_epoch(WriteState::OutcomeUnknown);
+                    self.retired = true;
                 }
-                WriteState::RollingBack => {
-                    self.state = WriteState::CompensationUnknown;
-                    self.epoch_uncertain_taint = true;
+                WriteState::CompensationPending => {
+                    self.transition_in_epoch(WriteState::CompensationUnknown);
+                    self.retired = true;
                 }
                 _ => {}
             },
-            WriteOp::Reconcile(outcome) if !self.suspended => match self.state {
-                WriteState::CompensationConflict
-                | WriteState::CompensationUnknown
-                | WriteState::CompensationFailed => {
-                    // C04: CompensationConflict / CompensationUnknown / CompensationFailed are
-                    // terminal for Reconcile; only explicit ResetSafeAuto or ThermalOverride leaves them.
-                    self.epoch_uncertain_taint = true;
-                }
-                WriteState::OutcomeUnknown => {
-                    self.epoch_uncertain_taint = true;
+            WriteOp::Reconcile(outcome) if !self.suspended => {
+                // C04: terminal compensation outcomes accept no outgoing transitions.
+                if self.state == WriteState::CompensationPending {
                     match outcome {
-                        ReconcileOutcome::ConfirmedApplied => {
-                            self.state = WriteState::Applied;
-                            self.epoch_uncertain_taint = false;
-                        }
-                        ReconcileOutcome::ConfirmedRolledBack => {
-                            // Because the epoch was tainted by OutcomeUnknown/Compensation*,
-                            // we MUST NOT report a clean RolledBack; escalate to SafeAuto instead.
-                            self.state = WriteState::SafeAuto;
-                            self.epoch_uncertain_taint = false;
+                        ReconcileOutcome::ConfirmedCompensated => {
+                            self.transition_in_epoch(WriteState::Compensated);
+                            self.retired = true;
                         }
                         ReconcileOutcome::StillUnknown => {
-                            self.state = WriteState::CompensationUnknown;
+                            self.transition_in_epoch(WriteState::CompensationUnknown);
+                            self.retired = true;
                         }
                         ReconcileOutcome::Failed => {
-                            self.state = WriteState::CompensationFailed;
+                            self.transition_in_epoch(WriteState::CompensationFailed);
+                            self.retired = true;
                         }
                         ReconcileOutcome::Conflict => {
-                            self.state = WriteState::CompensationConflict;
+                            self.transition_in_epoch(WriteState::CompensationConflict);
+                            self.retired = true;
                         }
                     }
                 }
-                WriteState::RollingBack => match outcome {
-                    ReconcileOutcome::ConfirmedRolledBack if !self.epoch_uncertain_taint => {
-                        self.state = WriteState::RolledBack;
-                    }
-                    ReconcileOutcome::ConfirmedRolledBack => {
-                        self.state = WriteState::SafeAuto;
-                        self.epoch_uncertain_taint = false;
-                    }
-                    ReconcileOutcome::ConfirmedApplied => {
-                        self.state = WriteState::Applied;
-                        self.epoch_uncertain_taint = false;
-                    }
-                    ReconcileOutcome::StillUnknown => {
-                        self.state = WriteState::CompensationUnknown;
-                        self.epoch_uncertain_taint = true;
-                    }
-                    ReconcileOutcome::Failed => {
-                        self.state = WriteState::CompensationFailed;
-                        self.epoch_uncertain_taint = true;
-                    }
-                    ReconcileOutcome::Conflict => {
-                        self.state = WriteState::CompensationConflict;
-                        self.epoch_uncertain_taint = true;
-                    }
-                },
-                _ => {}
-            },
+            }
             WriteOp::Reconcile(_) => {}
         }
 
-        if self.state.is_uncertain_or_failed_compensation() {
-            self.epoch_uncertain_taint = true;
-        }
-
+        self.refresh_outcome();
         self.state
     }
 
-    /// Checks the core `WriteState` safety invariants at the current step.
+    /// Checks the core `WriteState` / `C04` safety invariants at the current step.
     pub fn check_invariants(&self) -> Result<(), String> {
         if self.suspended
             && matches!(
                 self.state,
-                WriteState::Pending | WriteState::Dispatched | WriteState::RollingBack
+                WriteState::Dispatched | WriteState::CompensationPending
             )
         {
             return Err(format!(
@@ -331,11 +312,18 @@ impl WriteStateMachine {
                 self.state
             ));
         }
-        if self.state == WriteState::RolledBack && self.epoch_uncertain_taint {
-            return Err(
-                "INVARIANT VIOLATION: RolledBack reached while epoch_uncertain_taint is true"
-                    .to_string(),
-            );
+        let expected_outcome = compute_tx_outcome(&[self.journal_entry()]);
+        if self.tx_outcome != expected_outcome {
+            return Err(format!(
+                "tx_outcome mismatch: stored {:?} != compute_tx_outcome {:?}",
+                self.tx_outcome, expected_outcome
+            ));
+        }
+        if self.tx_outcome == TxOutcome::RolledBack && !self.state.allows_rolled_back_outcome() {
+            return Err(format!(
+                "INVARIANT VIOLATION: TxOutcome::RolledBack reported for disallowed state {:?}",
+                self.state
+            ));
         }
         Ok(())
     }

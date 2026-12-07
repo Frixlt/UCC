@@ -19,7 +19,7 @@ use crate::scheduler::{
     SimPhase,
 };
 use crate::snapshot::{OracleState, SessionState, WorldSnapshot, WORLD_SNAPSHOT_SCHEMA_VERSION};
-use crate::solver::{BackwardEulerSolver, InfraErrorReason, Verdict};
+use crate::solver::{BackwardEulerSolver, InfraErrorReason, SolverError, Verdict};
 use crate::trace::{BlackBoxConfig, BlackBoxRingBuffer, TracePrivacyClass};
 
 /// Default initial UTC calendar epoch (2026-01-01T00:00:00Z in nanoseconds).
@@ -167,37 +167,47 @@ impl SimRuntime {
 
         match &event.payload {
             SimEventPayload::ThermalPlantStep { dt_ns, power_w } => {
+                if !self.ports.hardware.r_th_base.is_finite()
+                    || self.ports.hardware.r_th_base <= 0.0
+                    || !self.ports.hardware.c_th.is_finite()
+                    || self.ports.hardware.c_th <= 0.0
+                {
+                    let v = Verdict::from(SolverError::SolverNonConvergence {
+                        reason: "invalid hardware thermal RC parameters".to_owned(),
+                        iter: 0,
+                        residual: None,
+                    });
+                    self.record_non_pass_verdict(&v);
+                    return Err(v);
+                }
                 let dt_s = (*dt_ns as f64) * 1e-9;
-                let t_next_s = (self.clock.awake_now().as_nanos() as f64) * 1e-9;
                 let noise = self
                     .session
                     .rng_streams
                     .get_mut("plant")
                     .map(|r| (r.next_unit_f64() - 0.5) * 0.1)
                     .unwrap_or(0.0);
-                let fan_duty = self.ports.current_fan_duty_pct();
-                let next_temp = self
-                    .solver
-                    .step_thermal_plant(
-                        t_next_s,
-                        self.ports.hardware.cpu_temp_c,
-                        self.ports.hardware.ambient_temp_c,
-                        if !power_w.is_finite() || *power_w < 0.0 {
-                            *power_w
-                        } else {
-                            (*power_w + noise).max(0.0)
-                        },
-                        self.ports.hardware.r_th_base,
-                        self.ports.hardware.c_th,
-                        fan_duty,
-                        dt_s,
-                    )
-                    .map_err(|err| {
-                        let v = Verdict::from(err);
-                        self.record_non_pass_verdict(&v);
-                        v
-                    })?;
-                self.ports.set_cpu_temp(next_temp);
+                self.plant.fan_duty_pct = self.ports.current_fan_duty_pct();
+                if !self
+                    .plant
+                    .active_profiles
+                    .contains_key("worst_case_ambient")
+                {
+                    self.plant.ambient_temp_c =
+                        canonicalize_f64(self.ports.hardware.ambient_temp_c);
+                }
+                self.plant.cpu_temp_c = canonicalize_f64(self.ports.hardware.cpu_temp_c);
+                self.plant.cpu_power_w = if !power_w.is_finite() || *power_w < 0.0 {
+                    *power_w
+                } else {
+                    canonicalize_f64((*power_w + noise).max(0.0))
+                };
+                let out = self.plant.step_dt(&self.solver, dt_s).map_err(|err| {
+                    let v = Verdict::from(err);
+                    self.record_non_pass_verdict(&v);
+                    v
+                })?;
+                self.ports.set_cpu_temp(out.cpu_temp_c);
             }
             SimEventPayload::SensorSample => {
                 let t = canonicalize_f64(self.ports.hardware.cpu_temp_c);
@@ -500,5 +510,66 @@ impl SimRuntime {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::AwakeInstant;
+
+    #[test]
+    fn fan_duty_100_produces_strictly_lower_plant_cpu_temp_than_fan_duty_0() {
+        let run_with_fan_duty = |duty: i64| -> SimRuntime {
+            let mut rt = SimRuntime::new(0x0F45_0001, format!("f45_fan_{duty}"));
+            let tx = rt.execute_profile_tx(
+                &[ProfileTxStep {
+                    resource: ResourceKey::FanDuty(0),
+                    target_value: ResourceValue::Int(duty),
+                }],
+                OpDeadline::Awake(AwakeInstant(1_000_000_000)),
+            );
+            assert_eq!(tx.outcome, crate::controller::TxOutcome::Committed);
+            for step in 1..=10u64 {
+                rt.schedule(
+                    step * 1_000_000_000,
+                    SimPhase::PlantStep,
+                    0,
+                    1,
+                    SimEventPayload::ThermalPlantStep {
+                        dt_ns: 1_000_000_000,
+                        power_w: 85.0,
+                    },
+                )
+                .expect("schedule thermal step");
+            }
+            rt.schedule(
+                10_500_000_000,
+                SimPhase::OracleAudit,
+                0,
+                2,
+                SimEventPayload::OracleAudit,
+            )
+            .expect("schedule audit");
+            let verdict = rt.run_until(11_000_000_000);
+            assert_eq!(verdict, Verdict::Pass);
+            rt
+        };
+
+        let rt_fan100 = run_with_fan_duty(100);
+        let rt_fan0 = run_with_fan_duty(0);
+
+        assert_eq!(rt_fan100.plant.fan_duty_pct, 100);
+        assert_eq!(rt_fan0.plant.fan_duty_pct, 0);
+        assert_eq!(rt_fan100.plant.total_substeps, 10);
+        assert_eq!(rt_fan0.plant.total_substeps, 10);
+        assert!(
+            rt_fan100.plant.cpu_temp_c < rt_fan0.plant.cpu_temp_c,
+            "expected FanDuty=100 ({:.3} C) < FanDuty=0 ({:.3} C)",
+            rt_fan100.plant.cpu_temp_c,
+            rt_fan0.plant.cpu_temp_c
+        );
+        assert!((rt_fan100.ports.hardware.cpu_temp_c - rt_fan100.plant.cpu_temp_c).abs() < 1e-12);
+        assert!((rt_fan0.ports.hardware.cpu_temp_c - rt_fan0.plant.cpu_temp_c).abs() < 1e-12);
     }
 }

@@ -10,6 +10,10 @@ description = "Phase 0a-Clock & Phase 1 verification stack: deterministic proper
 
 [dependencies]
 ucc-core = { workspace = true }
+ucc-contracts = { workspace = true }
+ucc-daemon-core = { workspace = true }
+ucc-config = { path = "../../crates/ucc-config" }
+ucc-hardware = { path = "../../crates/ucc-hardware", default-features = false }
 ucc-sim-runtime.workspace = true
 
 [lints]

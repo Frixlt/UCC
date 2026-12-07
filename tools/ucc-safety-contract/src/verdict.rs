@@ -271,6 +271,8 @@ pub struct RunCompletenessSpec {
     pub required_witnesses: BTreeSet<String>,
     pub require_positive_control: bool,
     pub require_negative_control: bool,
+    /// Legacy caller-supplied flag retained for schema compatibility; [`crate::FourWayOracle::evaluate_scoped`]
+    /// always executes [`crate::FourWayOracle::run_negative_control_self_check`] independently (F-22).
     pub negative_control_verified: bool,
     pub origin_proof: OracleOriginProof,
 }

@@ -32,6 +32,7 @@ EXPECTED_GUEST_TESTS = (
     "deadman_c03_timeout",
     "deadman_sigkill_restore",
     "pm_suspend_resume_restore",
+    "f14_non_boost_and_tcc_no_deadman",
 )
 KVER_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 
@@ -329,8 +330,11 @@ def verify_causal_vm_restore(
         ("W", "07C6", "0004"),
         ("W", "0751", "0040"),
         ("W", "1804", "0096"),
-        ("W", "0751", "0080"),
+        ("W", "0751", "00C0"),
         ("W", "1804", "00A0"),
+        ("W", "0751", "0080"),
+        ("W", "0786", "000A"),
+        ("W", "0786", "0000"),
     ):
         if required not in tuples:
             raise RuntimeError(f"host observer missing expected event {required}; saw {tuples}")
@@ -348,9 +352,9 @@ def verify_causal_vm_restore(
     for idx, (tag, addr, val) in enumerate(tuples):
         if tag == "W":
             ival = int(val, 16)
-            was_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0xF0) != 0)
+            was_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0x40) != 0)
             ec_state[addr] = ival
-            now_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0xF0) != 0)
+            now_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0x40) != 0)
             if now_manual and manual_entered_idx is None:
                 manual_entered_idx = idx
             if now_manual:
@@ -360,7 +364,7 @@ def verify_causal_vm_restore(
             if addr == "07C6" and val == "0000":
                 prev_was_c6_zero = True
                 prev_was_c6_zero_from_manual = was_manual or (manual_entered_idx is not None)
-            elif addr == "0751" and val == "0000" and prev_was_c6_zero:
+            elif addr == "0751" and (ival & 0x40) == 0 and prev_was_c6_zero:
                 restore_pairs += 1
                 had_physical_progress = prev_was_c6_zero_from_manual and (manual_entered_idx is not None)
                 causal_episodes.append(
@@ -369,6 +373,7 @@ def verify_causal_vm_restore(
                         "manual_start_idx": manual_entered_idx,
                         "manual_c6": manual_c6_val,
                         "manual_51": manual_51_val,
+                        "restore_51": ival,
                         "physical_progress": had_physical_progress,
                     }
                 )
@@ -402,14 +407,49 @@ def verify_causal_vm_restore(
                 f"restore episode #{ep_idx + 1} at event {ep['restore_idx']} lacked physical manual->auto progress (clustered/no-op restore)"
             )
     # Verify phase-specific manual signatures appear in strict causal order:
-    # Phase 1 (timeout): 0x0751=0x40; Phase 2 (SIGKILL): 0x0751=0x80; Phase 3 (PM S3): 0x0751=0x40.
-    expected_51_seq = (0x40, 0x80, 0x40)
+    # Phase 1 (timeout): 0x0751=0x40; Phase 2 (SIGKILL): 0x0751=0xC0 (non-boost BIT(7) + boost BIT(6));
+    # Phase 3 (PM S3): 0x0751=0x40.
+    expected_51_seq = (0x40, 0xC0, 0x40)
     actual_51_seq = tuple(ep["manual_51"] & 0xC0 for ep in progress_episodes[:3])
     if actual_51_seq != expected_51_seq:
         raise RuntimeError(
             f"causal phase order mismatch on host observer: expected 0x0751 sequence "
             f"{[hex(x) for x in expected_51_seq]}, observed {[hex(x) for x in actual_51_seq]}"
         )
+    # F-14: Phase 2 SIGKILL restore must clear only BIT(6) on 0x0751 and preserve non-boost BIT(7).
+    if (progress_episodes[1]["restore_51"] & 0xC0) != 0x80:
+        raise RuntimeError(
+            f"F-14 violation: Phase 2 SIGKILL restore clobbered non-boost 0x0751 bit "
+            f"(expected 0x80 after clearing BIT(6), observed 0x{progress_episodes[1]['restore_51']:02x})"
+        )
+
+    # F-14 regression verification: non-boost 0x0751=0x80 + TCC 0x0786=0x0A persisted without
+    # clobbering 0x0751, followed by teardown (0x0786, 0x00).
+    p3_restore_idx = progress_episodes[2]["restore_idx"]
+    f14_non_boost_idx = next(
+        (i for i in range(p3_restore_idx + 1, len(tuples)) if tuples[i] == ("W", "0751", "0080")),
+        None,
+    )
+    if f14_non_boost_idx is None:
+        raise RuntimeError("F-14 violation: missing post-S3 non-boost write ('W', '0751', '0080')")
+    f14_tcc_set_idx = next(
+        (i for i in range(f14_non_boost_idx + 1, len(tuples)) if tuples[i] == ("W", "0786", "000A")),
+        None,
+    )
+    if f14_tcc_set_idx is None:
+        raise RuntimeError("F-14 violation: missing TCC write ('W', '0786', '000A') after non-boost 0x0751")
+    f14_tcc_reset_idx = next(
+        (i for i in range(f14_tcc_set_idx + 1, len(tuples)) if tuples[i] == ("W", "0786", "0000")),
+        None,
+    )
+    if f14_tcc_reset_idx is None:
+        raise RuntimeError("F-14 violation: missing TCC teardown write ('W', '0786', '0000')")
+    for i in range(f14_non_boost_idx + 1, f14_tcc_reset_idx):
+        t_tag, t_addr, t_val = tuples[i]
+        if t_tag == "W" and t_addr == "0751" and (int(t_val, 16) & 0x80) == 0:
+            raise RuntimeError(
+                f"F-14 violation: non-boost 0x0751 was clobbered to 0x{t_val} at event {i} before TCC teardown"
+            )
 
     # Cross-check guest_report phase uniqueness, order, C03 monotonic tokens, and optional causal windows.
     phase_witnesses: list[dict[str, Any]] = []
@@ -491,9 +531,14 @@ def verify_causal_vm_restore(
                 }
             )
 
+    if guest_report is not None:
+        f14_entries = [t for t in tests if t.get("name") == "f14_non_boost_and_tcc_no_deadman"]
+        if len(f14_entries) != 1 or f14_entries[0].get("passed") is not True:
+            raise RuntimeError("F-14 violation: guest_report missing passing f14_non_boost_and_tcc_no_deadman")
+
     final_c6 = ec_state.get("07C6", -1)
     final_51 = ec_state.get("0751", -1)
-    if (final_c6 & 0x07) != 0 or (final_51 & 0xF0) != 0:
+    if (final_c6 & 0x07) != 0 or (final_51 & 0x40) != 0:
         raise RuntimeError(
             f"final EC fan state not in auto mode: 0x07C6=0x{final_c6:02x} 0x0751=0x{final_51:02x}"
         )
@@ -503,6 +548,7 @@ def verify_causal_vm_restore(
         "auto_fan_restore_pairs": restore_pairs,
         "physical_progress_episodes": len(progress_episodes),
         "causal_phase_witnesses": phase_witnesses,
+        "f14_verified": True,
         "final_ec_07c6": f"0x{final_c6:02x}",
         "final_ec_0751": f"0x{final_51:02x}",
         "events": events,

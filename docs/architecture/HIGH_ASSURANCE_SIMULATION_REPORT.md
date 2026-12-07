@@ -17,7 +17,7 @@
 | `tools/ucc-sim-cal` | 3-node thermal calibration & holdout validation | Added asymmetric safety metrics (`mae`, signed `bias`, `max_underprediction_cpu/gpu_c`, `peak_temp_err_cpu_c`, `transient_deriv_rmse_c_per_s`), `SplitTimestampOverlap` leakage rejection, Jacobian pairwise collinearity cosine (`max_collinearity_cosine`), `pump_cooling_gain >= 0.0` for air-only laptops, and independent 4th-order RK4 ground-truth validation (eliminating inverse crime). |
 | `tools/ucc-cleanroom-sim` | Tier 0/1/2 IT5571 EC & ACPI `INOU0000` bridge | Fixed MCS-51 Timer 1 free-running under Timer 0 Mode 3 (including `tick_timers` fast-path guard), fixed SMFI SPI Follow Mode CS# deassert (`0xFE`) on `ECINDDR` reads, rejected empty ROM in `It5571Vm::from_rom`, added `step_thermal_autonomous_priority`, capped `tier2-oem-runner` ROM read (`256 KiB`) and `--max-steps` (`100M`), checked `0x0455` in `ver_ok`, capped `MAX_SSDT_COUNT = 64`, added differential `It5571Vm` vs `Tier2It5571Vm` + SMFI/Timer/ALU tests. |
 | `tools/ucc-sim-periph` | Virtual HID/BLE & 8000 Hz input pipeline | Added `BoundedInputPipeline::forget_device()` to prevent hotplug soak exhaustion (`MAX_TRACKED_DEVICES = 1024`) + zero-dep `periph_perf_bench`. |
-| `tools/ucc-sim-verify` | Property tests, exhaustive FSM, bug corpus, mutation verifier | Added `tests/ha3_09_verifier_mutation.rs` covering **15/15 HA3-09 mutation categories** across all **3 classes (`Production`, `Simulator`, `Oracle`)** with **0 survivors** (`100%` kill rate). |
+| `tools/ucc-sim-verify` | Property tests, exhaustive FSM, bug corpus, verifier fault-injection | Added `tests/ha3_09_verifier_mutation.rs` covering **15/15 HA3-09 negative-input / fault-injection categories** across all **3 classes (`Production`, `Simulator`, `Oracle`)** with **0 undetected scenarios** (deterministic fault-injection suite; not automated AST mutation testing via `cargo-mutants`). |
 | `kernel/uwcc-rs` & `tools/driver-in-vm` | Linux kernel driver (`no_std` Rust + C ACPI shim) & QEMU VM harness | Fixed modular `u64` wraparound in `WmiRingBuffer`, returned `-22` (`-EINVAL`) on null pointers in `uwcc_rs_wmi_peek`, silenced standalone test warning in `validation.rs`, switched suspend bounded-restore retry to `system_freezable_wq`, replaced unaligned `readw(tpnv + 0x31)` with bytewise `readb`, hardened `run_driver_in_vm.py` (`MAX_TIMEOUT_SECS`, `MAX_SERIAL_LINES`, `MAX_OBS_LOG_BYTES`, `--require-debug-kernel`, expanded `DMESG_BAD_PATTERNS`). |
 
 ---
@@ -107,14 +107,14 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 
 ---
 
-## 10. Mutation Testing of the Verifier (`HA3-09`)
+## 10. Negative-Input & Fault-Injection Suite of the Verifier (`HA3-09`)
 
 Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-sim-verify --test ha3_09_verifier_mutation`:
 
 - **Total Categories Covered**: **15 / 15** (`C01`–`C15`)
-- **Target Classes Covered**: **3 / 3** (`Production`: 9 mutants, `Simulator`: 5 mutants, `Oracle`: 1 compound mutant covering null-exec bypass & limit weakening)
-- **Kill Rate**: **15 / 15 killed (100%), 0 survivors**
-- **Complement**: `bug_reintroduction.rs` (**17/17 PASS**), `exhaustive_fsm.rs` (**2/2 PASS**, every FSM invariant kills >=1 mutant), `property_tests.rs` (**9/9 PASS**).
+- **Target Classes Covered**: **3 / 3** (`Production`: 9 fault scenarios, `Simulator`: 5 fault scenarios, `Oracle`: 1 compound fault scenario covering null-exec bypass & limit weakening)
+- **Detection Result**: **15 / 15 negative-input / fault-injection scenarios caught, 0 undetected** (explicitly a deterministic hand-authored fault-injection suite, **not** an automated AST mutation kill rate from `cargo-mutants`)
+- **Complement**: `bug_reintroduction.rs` (**17/17 PASS**, wired directly to production `ucc-core`/`ucc-contracts`/`ucc-hardware` SUTs), `exhaustive_fsm.rs` (**2/2 PASS**, aligned with canonical 11-state `WriteState`), `property_tests.rs` (**10/10 PASS**).
 
 ---
 

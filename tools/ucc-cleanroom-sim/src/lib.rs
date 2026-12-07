@@ -30,9 +30,10 @@ pub use it5571::{
     TimestampedActuatorEvent as EcTimestampedActuatorEvent, Xram,
 };
 pub use tier0_ec::{
-    fan_duty_pct_to_raw, fan_duty_raw_to_pct, EcChargeMode, EcChargingState, EcFanControlMode,
-    EcModelError, EcObservableState, EcPerfMode, RamFanChannelTable, RamFanTable, Tier0EcModel,
-    EC_FAN_DUTY_MAX_RAW,
+    fan_duty_pct_to_raw, fan_duty_raw_to_pct, validate_charge_end_pct, validate_charge_start_pct,
+    EcChargeMode, EcChargingState, EcFanControlMode, EcModelError, EcObservableState, EcPerfMode,
+    RamFanChannelTable, RamFanTable, Tier0EcModel, EC_CHARGE_END_MAX_PCT, EC_CHARGE_END_MIN_PCT,
+    EC_CHARGE_START_MAX_PCT, EC_CHARGE_START_MIN_PCT, EC_FAN_DUTY_MAX_RAW,
 };
 pub use tier1_ec::{apply_rmw, ec_bits, ec_reg, host_register_masks, Tier1EcModel};
 pub use tier2_it5571::{It5571BoardConfig, Tier2Error, Tier2It5571Vm, Tier2StepOutcome};

@@ -1,20 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
-//! Wave HA3-09: Verifier & Safety-Contract Mutation Suite (15 categories across 3 classes).
+//! Wave HA3-09: Verifier & Safety-Contract Negative Input / Fault-Injection Suite
+//! (15 fault categories across 3 target classes).
 //!
-//! Covers all 15 HA3-09 categories across 3 target classes:
+//! Scope note (`F-51`): this suite is a deterministic negative-input and fault-injection
+//! test harness for the verifier, simulator, and `FourWayOracle` safety contract — it is
+//! NOT an automated AST source-mutation testing run (such as `cargo-mutants`) and does not
+//! claim a 100% AST mutation kill rate.
+//!
+//! Covers all 15 HA3-09 negative-input / fault-injection categories across 3 target classes:
 //! - Class 1 (`Production`): exercises real `ucc_core::clock::BootTimestamp`, real
 //!   `SimRuntime::execute_profile_tx` / `ProfileTxController` fault-compensation paths, and
 //!   `FourWayOracle` safety contracts on physical/EC/power/deadman/ownership fault injections.
 //! - Class 2 (`Simulator`): exercises scheduler retro-event rejection, snapshot unknown-field
-//!   tamper detection, trace gap / seq monotonicity, fault-injection activation vs bypass mutant,
+//!   tamper detection, trace gap / seq monotonicity, fault-injection activation vs bypass check,
 //!   and `WorldSnapshot` SHA-256 drift detection under PRNG seed perturbation.
-//! - Class 3 (`Oracle`): exercises real oracle configuration mutations (omitting mandatory
+//! - Class 3 (`Oracle`): exercises oracle configuration fault checks (omitting mandatory
 //!   `TraceCompleteness` from a custom catalog still cannot bypass null-execution negative control;
 //!   weakening `SafetyLimits` fails validation; removing a hardware invariant from a custom catalog
 //!   visibly changes violation detection compared to `DEFAULT_SAFETY_CATALOG`).
 //!
-//! Meta-invariant: `covered_categories == 15 && covered_classes == 3 && survived == 0`.
+//! Meta-invariant: `covered_categories == 15 && covered_classes == 3 && undetected_faults == 0`.
 
 use std::collections::BTreeSet;
 
@@ -579,15 +585,15 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
     assert_eq!(
         categories.len(),
         15,
-        "HA3-09 requires all 15 mutation categories covered"
+        "HA3-09 requires all 15 negative-input / fault-injection categories covered"
     );
     assert_eq!(
         classes.len(),
         3,
-        "HA3-09 requires all 3 mutation classes (Production, Simulator, Oracle)"
+        "HA3-09 requires all 3 target classes (Production, Simulator, Oracle)"
     );
     assert!(
         survivors.is_empty(),
-        "HA3-09 mutation survivors detected: {survivors:?}"
+        "HA3-09 undetected negative-input / fault-injection cases: {survivors:?}"
     );
 }

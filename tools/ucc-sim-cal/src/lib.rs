@@ -540,6 +540,31 @@ fn validate_thresholds(thresholds: &CalibrationThresholds) -> Result<(), Calibra
     Ok(())
 }
 
+fn initial_heatsink_temp_qss(
+    plant: &AdversarialPlantEnvelope,
+    first_cpu: f64,
+    first_gpu: f64,
+    first_amb: f64,
+) -> Result<f64, CalibrationError> {
+    let r_sa = plant
+        .effective_sink_resistance()
+        .map_err(|e| CalibrationError::SolverFailure(format!("{e:?}")))?;
+    let g_cs = 1.0 / plant.params.r_cpu_to_sink_k_per_w;
+    let g_gs = 1.0 / plant.params.r_gpu_to_sink_k_per_w;
+    let g_sa = 1.0 / r_sa;
+    let g_sum = g_cs + g_gs + g_sa;
+    let t_sink_qss = (g_cs * first_cpu + g_gs * first_gpu + g_sa * first_amb) / g_sum;
+    if !t_sink_qss.is_finite() {
+        return Err(CalibrationError::SolverFailure(
+            "non-finite quasi-steady-state heatsink initial temperature".to_owned(),
+        ));
+    }
+    let max_die = first_cpu.max(first_gpu);
+    let lo = first_amb.min(max_die);
+    let hi = first_amb.max(max_die);
+    Ok(canonicalize_f64(t_sink_qss.clamp(lo, hi)))
+}
+
 fn evaluate_trajectory_into(
     params: &ThermalPlantParams,
     samples: &[ThermalObservation],
@@ -554,12 +579,11 @@ fn evaluate_trajectory_into(
     let mut plant = AdversarialPlantEnvelope::new(*params, first_amb);
     plant.cpu_temp_c = first_cpu;
     plant.gpu_temp_c = first_gpu;
-    let mean_die = 0.5 * first_cpu + 0.5 * first_gpu;
-    plant.heatsink_temp_c = canonicalize_f64(mean_die.min(first_amb + 20.0));
     plant.cpu_power_w = canonicalize_f64(first.cpu_power_w);
     plant.gpu_power_w = canonicalize_f64(first.gpu_power_w);
     plant.fan_duty_pct = first.fan_duty_pct;
     plant.pump_duty_pct = first.pump_duty_pct;
+    plant.heatsink_temp_c = initial_heatsink_temp_qss(&plant, first_cpu, first_gpu, first_amb)?;
     plant
         .validate_state(&solver)
         .map_err(|e| CalibrationError::SolverFailure(format!("{e:?}")))?;
@@ -1122,11 +1146,23 @@ pub fn compute_series_source_digest_sha256(
     digest_to_hex(&h.finalize())
 }
 
-/// Computes a timestamp-rebase-invariant SHA-256 digest over `(dt_from_start_ns, channels)` so
+/// Computes a timestamp-rebase-invariant SHA-256 digest over `(raw_units, dt_from_start_ns, channels)` so
 /// shifting the same trajectory to different absolute timestamps is detected (`A3-RC-002`).
 #[must_use]
-pub fn compute_relative_trajectory_digest_sha256(samples: &[ThermalObservation]) -> String {
+pub fn compute_relative_trajectory_digest_sha256(
+    samples: &[ThermalObservation],
+    raw_units: &RawUnits,
+) -> String {
     let mut h = Sha256Hasher::new();
+    for field in [
+        raw_units.time_unit.as_str(),
+        raw_units.power_unit.as_str(),
+        raw_units.temp_unit.as_str(),
+        raw_units.duty_unit.as_str(),
+    ] {
+        h.update(&(field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+    }
     let base_ns = samples.first().map_or(0, |s| s.boot_ns);
     h.update(&(samples.len() as u64).to_le_bytes());
     for s in samples {
@@ -1216,13 +1252,31 @@ fn validate_series_provenance(
             prov.interval_start_ns, prov.interval_end_ns, first_ns, last_ns
         )));
     }
-    if prov.rebased_from_start_ns.is_none() {
-        let computed = compute_series_source_digest_sha256(samples, &prov.raw_units);
-        if !prov.source_digest_sha256.eq_ignore_ascii_case(&computed) {
-            return Err(CalibrationError::InvalidProvenance(format!(
-                "{split}.source_digest_sha256 does not match immutable raw samples"
-            )));
+    let computed = if let Some(orig_start_ns) = prov.rebased_from_start_ns {
+        let mut reconstructed = Vec::with_capacity(samples.len());
+        for s in samples {
+            let offset = s.boot_ns.checked_sub(first_ns).ok_or_else(|| {
+                CalibrationError::InvalidProvenance(format!(
+                    "{split} rebased sample timestamp precedes interval start"
+                ))
+            })?;
+            let orig_boot_ns = orig_start_ns.checked_add(offset).ok_or_else(|| {
+                CalibrationError::InvalidProvenance(format!(
+                    "{split} reconstructed original timestamp overflow"
+                ))
+            })?;
+            let mut copy = *s;
+            copy.boot_ns = orig_boot_ns;
+            reconstructed.push(copy);
         }
+        compute_series_source_digest_sha256(&reconstructed, &prov.raw_units)
+    } else {
+        compute_series_source_digest_sha256(samples, &prov.raw_units)
+    };
+    if !prov.source_digest_sha256.eq_ignore_ascii_case(&computed) {
+        return Err(CalibrationError::InvalidProvenance(format!(
+            "{split}.source_digest_sha256 does not match immutable raw samples"
+        )));
     }
     Ok(())
 }
@@ -1272,8 +1326,14 @@ pub fn calibrate_thermal_plant_with_mode(
                 "train and holdout share identical immutable source_digest_sha256".to_owned(),
             ));
         }
-        let rel_train = compute_relative_trajectory_digest_sha256(&dataset.train);
-        let rel_holdout = compute_relative_trajectory_digest_sha256(&dataset.holdout);
+        let rel_train = compute_relative_trajectory_digest_sha256(
+            &dataset.train,
+            &dataset.train_provenance.raw_units,
+        );
+        let rel_holdout = compute_relative_trajectory_digest_sha256(
+            &dataset.holdout,
+            &dataset.holdout_provenance.raw_units,
+        );
         if rel_train == rel_holdout {
             return Err(CalibrationError::DependentHoldout(
                 "holdout trajectory is a timestamp-shifted duplicate of train trajectory"
@@ -1339,11 +1399,12 @@ pub fn generate_synthetic_trajectory(
     let mut plant = AdversarialPlantEnvelope::new(*truth, amb0);
     plant.cpu_temp_c = amb0 + 15.0;
     plant.gpu_temp_c = amb0 + 12.0;
-    plant.heatsink_temp_c = amb0 + 10.0;
     plant.cpu_power_w = p_cpu0;
     plant.gpu_power_w = p_gpu0;
     plant.fan_duty_pct = fan0;
     plant.pump_duty_pct = pump0;
+    plant.heatsink_temp_c =
+        initial_heatsink_temp_qss(&plant, plant.cpu_temp_c, plant.gpu_temp_c, amb0)?;
     plant
         .validate_state(&solver)
         .map_err(|e| CalibrationError::SolverFailure(format!("{e:?}")))?;
@@ -1830,5 +1891,228 @@ mod tests {
         assert_eq!(cert_rep.status, CalibrationStatus::Certified);
         assert!(cert_rep.holdout_independence_verified);
         assert!(cert_rep.thresholds_met);
+    }
+
+    #[test]
+    fn f20_rebased_holdout_tampering_is_rejected_in_certification_mode() {
+        let truth = ThermalPlantParams::default();
+        let bounds = ParameterBounds::default();
+        let thresholds = CalibrationThresholds::default();
+        let units = RawUnits::default();
+
+        let train_sched: Vec<(u64, f64, f64, f64, u8, u8)> = (0..=30)
+            .map(|k| {
+                let cpu_w = if k < 10 {
+                    30.0
+                } else if k < 20 {
+                    95.0
+                } else {
+                    55.0
+                };
+                let gpu_w = if k < 15 { 15.0 } else { 85.0 };
+                let fan = if k < 12 {
+                    35
+                } else if k < 22 {
+                    85
+                } else {
+                    55
+                };
+                let pump = if k < 8 {
+                    0
+                } else if k < 24 {
+                    75
+                } else {
+                    30
+                };
+                (k * 1_000_000_000, cpu_w, gpu_w, 25.0, fan, pump)
+            })
+            .collect();
+        let train = generate_synthetic_trajectory(&truth, &train_sched).unwrap();
+        let train_prov = SeriesProvenance {
+            acquisition_id: "acq-train-f20".to_owned(),
+            run_id: "run-train-f20".to_owned(),
+            source_digest_sha256: compute_series_source_digest_sha256(&train, &units),
+            interval_start_ns: train.first().unwrap().boot_ns,
+            interval_end_ns: train.last().unwrap().boot_ns,
+            raw_units: units.clone(),
+            rebased_from_start_ns: None,
+        };
+
+        let holdout_sched: Vec<(u64, f64, f64, f64, u8, u8)> = (0..=25)
+            .map(|k| {
+                let cpu_w = if k < 8 {
+                    70.0
+                } else if k < 18 {
+                    40.0
+                } else {
+                    105.0
+                };
+                let gpu_w = if k < 10 { 65.0 } else { 25.0 };
+                let fan = if k < 10 { 70 } else { 45 };
+                let pump = if k < 12 { 60 } else { 20 };
+                (
+                    1_000_000_000_000 + k * 1_000_000_000,
+                    cpu_w,
+                    gpu_w,
+                    24.0,
+                    fan,
+                    pump,
+                )
+            })
+            .collect();
+        let holdout = generate_synthetic_trajectory(&truth, &holdout_sched).unwrap();
+        let holdout_prov = SeriesProvenance {
+            acquisition_id: "acq-holdout-f20".to_owned(),
+            run_id: "run-holdout-f20".to_owned(),
+            source_digest_sha256: compute_series_source_digest_sha256(&holdout, &units),
+            interval_start_ns: holdout.first().unwrap().boot_ns,
+            interval_end_ns: holdout.last().unwrap().boot_ns,
+            raw_units: units.clone(),
+            rebased_from_start_ns: None,
+        };
+
+        // Legitimate rebased independent holdout must certify cleanly.
+        let (rebased_holdout, rebased_holdout_prov) =
+            rebase_trajectory_preserving_provenance(&holdout, &holdout_prov, 2_000_000_000_000)
+                .unwrap();
+        assert_eq!(
+            rebased_holdout_prov.rebased_from_start_ns,
+            Some(1_000_000_000_000)
+        );
+        let valid_rebased_ds = CertifiedCalibrationDataset {
+            train: train.clone(),
+            holdout: rebased_holdout.clone(),
+            train_provenance: train_prov.clone(),
+            holdout_provenance: rebased_holdout_prov.clone(),
+        };
+        let valid_rep = calibrate_thermal_plant_with_mode(
+            &valid_rebased_ds,
+            truth,
+            bounds,
+            thresholds,
+            5,
+            CalibrationMode::Certification,
+        )
+        .expect("untampered rebased independent holdout must certify");
+        assert_eq!(valid_rep.status, CalibrationStatus::Certified);
+
+        // Tampering with data in a rebased holdout while keeping rebased_from_start_ns = Some(...)
+        // must be strictly rejected in Certification mode.
+        let mut tampered_holdout = rebased_holdout.clone();
+        tampered_holdout[5].observed_cpu_temp_c += 1.5;
+        let tampered_ds = CertifiedCalibrationDataset {
+            train: train.clone(),
+            holdout: tampered_holdout,
+            train_provenance: train_prov.clone(),
+            holdout_provenance: rebased_holdout_prov.clone(),
+        };
+        assert!(matches!(
+            calibrate_thermal_plant_with_mode(
+                &tampered_ds,
+                truth,
+                bounds,
+                thresholds,
+                5,
+                CalibrationMode::Certification
+            ),
+            Err(CalibrationError::InvalidProvenance(_))
+        ));
+
+        // Overflowing reconstructed original timestamp must fail closed with InvalidProvenance.
+        let mut overflow_prov = rebased_holdout_prov;
+        overflow_prov.rebased_from_start_ns = Some(u64::MAX);
+        let overflow_ds = CertifiedCalibrationDataset {
+            train: train.clone(),
+            holdout: rebased_holdout,
+            train_provenance: train_prov,
+            holdout_provenance: overflow_prov,
+        };
+        assert!(matches!(
+            calibrate_thermal_plant_with_mode(
+                &overflow_ds,
+                truth,
+                bounds,
+                thresholds,
+                5,
+                CalibrationMode::Certification
+            ),
+            Err(CalibrationError::InvalidProvenance(_))
+        ));
+
+        // Relative trajectory digest must bind raw_units.
+        let mut alt_units = units.clone();
+        alt_units.temp_unit = "kelvin".to_owned();
+        assert_ne!(
+            compute_relative_trajectory_digest_sha256(&train, &units),
+            compute_relative_trajectory_digest_sha256(&train, &alt_units)
+        );
+    }
+
+    #[test]
+    fn f47_initial_heatsink_temp_follows_quasi_steady_state_balance_at_high_load() {
+        let params = ThermalPlantParams::default();
+        let solver = BackwardEulerSolver::default();
+        let amb = 25.0;
+        let first_cpu = 92.0;
+        let first_gpu = 88.0;
+        let fan_pct = 10u8;
+        let pump_pct = 0u8;
+
+        let mut plant = AdversarialPlantEnvelope::new(params, amb);
+        plant.cpu_temp_c = first_cpu;
+        plant.gpu_temp_c = first_gpu;
+        plant.cpu_power_w = 110.0;
+        plant.gpu_power_w = 120.0;
+        plant.fan_duty_pct = fan_pct;
+        plant.pump_duty_pct = pump_pct;
+
+        let r_sa = plant.effective_sink_resistance().unwrap();
+        let g_cs = 1.0 / params.r_cpu_to_sink_k_per_w;
+        let g_gs = 1.0 / params.r_gpu_to_sink_k_per_w;
+        let g_sa = 1.0 / r_sa;
+        let expected_qss =
+            (g_cs * first_cpu + g_gs * first_gpu + g_sa * amb) / (g_cs + g_gs + g_sa);
+
+        let computed_qss = initial_heatsink_temp_qss(&plant, first_cpu, first_gpu, amb).unwrap();
+        assert!(
+            computed_qss > amb + 20.0 + 15.0,
+            "QSS heatsink temp ({computed_qss}) must follow thermal balance and not cap at amb + 20"
+        );
+        assert!(
+            (computed_qss - expected_qss).abs() < 1e-12,
+            "computed_qss={computed_qss}, expected_qss={expected_qss}"
+        );
+
+        // Stepping from the QSS heatsink temperature must match evaluate_trajectory to machine precision.
+        plant.heatsink_temp_c = computed_qss;
+        let step1 = plant.step_dt(&solver, 1.0).unwrap();
+        let samples = vec![
+            ThermalObservation {
+                boot_ns: 0,
+                cpu_power_w: 110.0,
+                gpu_power_w: 120.0,
+                ambient_temp_c: amb,
+                fan_duty_pct: fan_pct,
+                pump_duty_pct: pump_pct,
+                observed_cpu_temp_c: first_cpu,
+                observed_gpu_temp_c: first_gpu,
+            },
+            ThermalObservation {
+                boot_ns: 1_000_000_000,
+                cpu_power_w: 110.0,
+                gpu_power_w: 120.0,
+                ambient_temp_c: amb,
+                fan_duty_pct: fan_pct,
+                pump_duty_pct: pump_pct,
+                observed_cpu_temp_c: step1.cpu_temp_c,
+                observed_gpu_temp_c: step1.gpu_temp_c,
+            },
+        ];
+        let (metrics, _) = evaluate_trajectory(&params, &samples).unwrap();
+        assert!(
+            metrics.max_abs_err_c < 1e-12,
+            "evaluate_trajectory should reproduce QSS-initialized step exactly, got max_abs_err_c={}",
+            metrics.max_abs_err_c
+        );
     }
 }

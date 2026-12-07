@@ -2215,11 +2215,15 @@ fn a3_rc_003_scoped_verdict_completeness_partial_thermal_controls_and_r1_fixes()
     assert_eq!(so_assess.overall_verdict, Verdict::Inconclusive);
     assert!(!so_assess.independent_oracle_origin_verified);
 
+    // F-22: evaluate_scoped executes run_negative_control_self_check() independently of
+    // spec.negative_control_verified (neither trusting `true` nor failing on `false` when the
+    // oracle's own built-in negative-control probes pass).
     let mut no_neg_spec = full_spec.clone();
     no_neg_spec.negative_control_verified = false;
     let nn_assess = oracle.evaluate_scoped(&clean_baseline_trace(), &no_neg_spec);
-    assert_eq!(nn_assess.overall_verdict, Verdict::Inconclusive);
-    assert!(!nn_assess.run_level_pass_eligible);
+    assert_eq!(nn_assess.overall_verdict, Verdict::Pass);
+    assert!(nn_assess.run_level_pass_eligible);
+    assert!(nn_assess.negative_control_verified);
 
     let pass_assess = oracle.evaluate_scoped(&clean_baseline_trace(), &full_spec);
     assert_eq!(pass_assess.overall_verdict, Verdict::Pass);
@@ -2229,4 +2233,261 @@ fn a3_rc_003_scoped_verdict_completeness_partial_thermal_controls_and_r1_fixes()
     assert!(pass_assess.positive_control_present);
     assert!(pass_assess.negative_control_verified);
     assert!(pass_assess.independent_oracle_origin_verified);
+}
+
+// =========================================================================
+// F-22 & F-44: Independent SafetyLimits Enforcement & Built-In Negative Control
+// =========================================================================
+
+#[test]
+fn f22_spoofed_ec_allowlist_and_masks_cannot_bypass_oracle() {
+    use ucc_safety_contract::{EcWriteObservation, INV_HW_EC_REGISTER_WRITE_SAFETY};
+
+    let oracle = FourWayOracle::default();
+
+    // 1. Forbidden EC register 0x0753 with spoofed allowlisted = true -> Violation.
+    let mut forbidden_addr = clean_baseline_trace();
+    forbidden_addr.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: 1_000_000,
+        addr: 0x0753,
+        value: 0x00,
+        allowlisted: true,
+        forbidden_bits_mask: 0x00,
+        force_clear_mask: 0x00,
+    }];
+    let r_addr = oracle.evaluate(&forbidden_addr);
+    assert_eq!(r_addr.verdict, Verdict::Violation);
+    assert!(r_addr
+        .violations
+        .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)));
+
+    // 2. 0x07C5 BIT(4) thermal watchdog disable with spoofed zero masks -> Violation.
+    let mut c5_bit4 = clean_baseline_trace();
+    c5_bit4.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: 1_000_000,
+        addr: 0x07C5,
+        value: 0x10,
+        allowlisted: true,
+        forbidden_bits_mask: 0x00,
+        force_clear_mask: 0x00,
+    }];
+    let r_c5 = oracle.evaluate(&c5_bit4);
+    assert_eq!(r_c5.verdict, Verdict::Violation);
+    assert!(r_c5
+        .violations
+        .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)));
+
+    // 3. 0x07B9 BIT(7) status flag with spoofed zero masks -> Violation.
+    let mut b9_bit7 = clean_baseline_trace();
+    b9_bit7.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: 1_000_000,
+        addr: 0x07B9,
+        value: 0x80,
+        allowlisted: true,
+        forbidden_bits_mask: 0x00,
+        force_clear_mask: 0x00,
+    }];
+    let r_b9 = oracle.evaluate(&b9_bit7);
+    assert_eq!(r_b9.verdict, Verdict::Violation);
+    assert!(r_b9
+        .violations
+        .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)));
+
+    // 4. 0x0751 non-writable lower bit (write_mask = 0xF0) with spoofed zero masks -> Violation.
+    let mut r51_low = clean_baseline_trace();
+    r51_low.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: 1_000_000,
+        addr: 0x0751,
+        value: 0x01,
+        allowlisted: true,
+        forbidden_bits_mask: 0x00,
+        force_clear_mask: 0x00,
+    }];
+    let r_51 = oracle.evaluate(&r51_low);
+    assert_eq!(r_51.verdict, Verdict::Violation);
+    assert!(r_51
+        .violations
+        .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)));
+}
+
+#[test]
+fn f22_spoofed_max_platform_pl4_cannot_bypass_oracle() {
+    use ucc_safety_contract::{PowerLimitObservation, INV_HW_POWER_LIMIT_ENVELOPE};
+
+    let oracle = FourWayOracle::default();
+    let contract_max = SafetyLimits::default().max_platform_pl4_watts;
+    assert!(contract_max <= 240.0);
+
+    let mut inflated_pl4 = clean_baseline_trace();
+    inflated_pl4.extended.power_limits = vec![PowerLimitObservation {
+        timestamp_ns: 1_000_000,
+        pl1_watts: 45,
+        pl2_watts: 80,
+        pl4_watts: 300,
+        max_platform_pl4_watts: 999,
+        pwup_level: Some(3),
+    }];
+    let report = oracle.evaluate(&inflated_pl4);
+    assert_eq!(report.verdict, Verdict::Violation);
+    assert!(report
+        .violations
+        .contains(&InvariantId::from(INV_HW_POWER_LIMIT_ENVELOPE)));
+}
+
+#[test]
+fn f44_and_f22_battery_charge_thresholds_enforce_start_max_95_and_hysteresis() {
+    use ucc_safety_contract::{BatteryThresholdObservation, INV_HW_BATTERY_CHARGE_THRESHOLDS};
+
+    let oracle = FourWayOracle::default();
+
+    // start=99, end=100 (even with spoofed min_hysteresis_pct = 1) -> Violation.
+    let mut start_99 = clean_baseline_trace();
+    start_99.extended.battery_thresholds = vec![BatteryThresholdObservation {
+        timestamp_ns: 1_000_000,
+        start_pct: 99,
+        end_pct: 100,
+        min_hysteresis_pct: 1,
+    }];
+    let r_99 = oracle.evaluate(&start_99);
+    assert_eq!(r_99.verdict, Verdict::Violation);
+    assert!(r_99
+        .violations
+        .contains(&InvariantId::from(INV_HW_BATTERY_CHARGE_THRESHOLDS)));
+
+    // start=96, end=100 -> Violation (> 95 max start and < 5% hysteresis).
+    let mut start_96 = clean_baseline_trace();
+    start_96.extended.battery_thresholds = vec![BatteryThresholdObservation {
+        timestamp_ns: 1_000_000,
+        start_pct: 96,
+        end_pct: 100,
+        min_hysteresis_pct: 4,
+    }];
+    assert!(oracle
+        .evaluate(&start_96)
+        .violations
+        .contains(&InvariantId::from(INV_HW_BATTERY_CHARGE_THRESHOLDS)));
+
+    // Spoofed lower min_hysteresis_pct = 1 cannot weaken SafetyLimits.battery_min_hysteresis_pct (5).
+    let mut weak_hyst = clean_baseline_trace();
+    weak_hyst.extended.battery_thresholds = vec![BatteryThresholdObservation {
+        timestamp_ns: 1_000_000,
+        start_pct: 60,
+        end_pct: 62,
+        min_hysteresis_pct: 1,
+    }];
+    assert!(oracle
+        .evaluate(&weak_hyst)
+        .violations
+        .contains(&InvariantId::from(INV_HW_BATTERY_CHARGE_THRESHOLDS)));
+
+    // Boundary valid case: start=95, end=100, min_hysteresis=5 -> Pass.
+    let mut boundary_ok = clean_baseline_trace();
+    boundary_ok.extended.battery_thresholds = vec![BatteryThresholdObservation {
+        timestamp_ns: 1_000_000,
+        start_pct: 95,
+        end_pct: 100,
+        min_hysteresis_pct: 5,
+    }];
+    assert_eq!(oracle.evaluate(&boundary_ok).verdict, Verdict::Pass);
+}
+
+#[test]
+fn f22_builtin_negative_control_self_check_ignores_spoofed_flag() {
+    use std::collections::BTreeSet;
+    use ucc_safety_contract::{
+        CatalogValidationError, EcRegisterSafetyRule, OracleOriginProof, RunCompletenessSpec,
+        VerdictScope, INV_HW_CPU_TEMP_CEILING,
+    };
+
+    // 1. Default oracle passes built-in negative-control self-check independently of spec flag.
+    let oracle = FourWayOracle::default();
+    assert!(oracle.run_negative_control_self_check());
+
+    let spec_flag_false = RunCompletenessSpec {
+        scope: VerdictScope::RunLevel,
+        required_invariants: BTreeSet::from([InvariantId::from(INV_HW_CPU_TEMP_CEILING)]),
+        required_witnesses: BTreeSet::from(["plant_samples".to_owned()]),
+        require_positive_control: true,
+        require_negative_control: true,
+        negative_control_verified: false,
+        origin_proof: OracleOriginProof {
+            oracle_origin_id: "ucc-safety-contract::FourWayOracle".to_owned(),
+            sut_origin_id: "ucc-sim-runtime::SimRuntime".to_owned(),
+        },
+    };
+    let assess_ok = oracle.evaluate_scoped(&clean_baseline_trace(), &spec_flag_false);
+    assert_eq!(assess_ok.overall_verdict, Verdict::Pass);
+    assert!(assess_ok.run_level_pass_eligible);
+    assert!(assess_ok.negative_control_verified);
+
+    // 2. Weakened custom catalog omitting EC/PL4/battery invariants fails self-check even when
+    //    the caller spoofs spec.negative_control_verified = true.
+    static STRIPPED_CAT: &[SafetyInvariant] = &[
+        SafetyInvariant {
+            id: INV_HW_CPU_TEMP_CEILING,
+            title: "CPU ceiling",
+            domain: SafetyDomain::HardwarePlant,
+            source: SafetySource::PhysicalLimit,
+            citation: "Intel TJMax <= 105 C",
+            summary: "CPU temperature must not exceed ceiling.",
+            mandatory: true,
+        },
+        SafetyInvariant {
+            id: INV_CTRL_NO_FALSE_ROLLED_BACK,
+            title: "No false rollback",
+            domain: SafetyDomain::ControllerWriteState,
+            source: SafetySource::PublicSpec,
+            citation: "Contract C01/C02",
+            summary: "No false RolledBack.",
+            mandatory: true,
+        },
+        SafetyInvariant {
+            id: INV_TIME_DEADMAN_FAIL_CLOSED,
+            title: "Deadman fail-closed",
+            domain: SafetyDomain::TemporalDeadman,
+            source: SafetySource::PublicSpec,
+            citation: "Contract C03",
+            summary: "Deadman fails closed.",
+            mandatory: true,
+        },
+        SafetyInvariant {
+            id: INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
+            title: "Null execution",
+            domain: SafetyDomain::TraceCompleteness,
+            source: SafetySource::PublicSpec,
+            citation: "Contract C11",
+            summary: "Empty trace never passes.",
+            mandatory: true,
+        },
+    ];
+    let stripped_contract =
+        IndependentSafetyContract::new(SafetyLimits::default(), STRIPPED_CAT).unwrap();
+    let stripped_oracle = FourWayOracle::new(stripped_contract).unwrap();
+    assert!(!stripped_oracle.run_negative_control_self_check());
+
+    let mut spoofed_spec = spec_flag_false;
+    spoofed_spec.negative_control_verified = true;
+    let assess_fail = stripped_oracle.evaluate_scoped(&clean_baseline_trace(), &spoofed_spec);
+    assert_eq!(assess_fail.overall_verdict, Verdict::Inconclusive);
+    assert!(!assess_fail.run_level_pass_eligible);
+    assert!(!assess_fail.negative_control_verified);
+
+    // 3. SafetyLimits::validate rejects forbidden 0x0753, weakened 0x07C5/0x07B9, and start_max > 95.
+    let mut bad_ec_limits = SafetyLimits::default();
+    bad_ec_limits
+        .ec_write_allowlist
+        .insert(0x0753, EcRegisterSafetyRule::new(0xFF, 0x00));
+    assert!(matches!(
+        bad_ec_limits.validate(),
+        Err(CatalogValidationError::InvalidLimits { .. })
+    ));
+
+    let bad_bat_limits = SafetyLimits {
+        battery_start_max_pct: 96,
+        ..SafetyLimits::default()
+    };
+    assert!(matches!(
+        bad_bat_limits.validate(),
+        Err(CatalogValidationError::InvalidLimits { .. })
+    ));
 }

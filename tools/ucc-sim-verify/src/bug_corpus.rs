@@ -204,21 +204,68 @@ fn check_bug_01_07a6_mask(inject_bug: bool) -> Result<(), String> {
         .map_err(|e| format!("BUG-01 caught: {e:?} (touchpad BIT(3) leaked)"))
 }
 
-/// BUG-02: `0x07B9` accepting invalid charge limits `1..=19`.
+/// BUG-02: `0x07B9` accepting invalid charge limits `1..=19` — backed by real production
+/// `ucc_hardware::WindowsWmiEcBackend::set_charge_thresholds`, `ucc_contracts::ActionPayload::validate_pre_auth`,
+/// and `ec_regs::validate_charge_end_07b9`.
 fn check_bug_02_07b9_charge_limit(inject_bug: bool) -> Result<(), String> {
+    use std::sync::Arc;
+    use ucc_contracts::{ActionPayload, CoreCommand};
+    use ucc_hardware::{MockWmiEcTransport, WindowsWmiEcBackend, WmiPlatformLimits};
+
     let candidate = if inject_bug { 15u8 } else { 80u8 };
-    validate_charge_end_07b9(candidate)
-        .map(|_| ())
-        .map_err(|e| format!("BUG-02 caught: invalid 0x07B9 charge limit {candidate}%: {e:?}"))
+    let transport = Arc::new(MockWmiEcTransport::new(true));
+    let backend = WindowsWmiEcBackend::new(transport, WmiPlatformLimits::default());
+    let hw_res = backend.set_charge_thresholds(20, candidate);
+    let contract_res = ActionPayload::Core(CoreCommand::SetChargeThresholds {
+        start_percent: 20,
+        end_percent: candidate,
+    })
+    .validate_pre_auth();
+    let reg_res = validate_charge_end_07b9(candidate);
+
+    if inject_bug {
+        if hw_res.is_err() && contract_res.is_err() && reg_res.is_err() {
+            return Err(format!(
+                "BUG-02 caught by production hardware + contract + EC validators for {candidate}%"
+            ));
+        }
+        return Ok(());
+    }
+    hw_res
+        .map_err(|e| format!("WindowsWmiEcBackend rejected valid threshold {candidate}%: {e}"))?;
+    contract_res
+        .map_err(|e| format!("ActionPayload rejected valid threshold {candidate}%: {e:?}"))?;
+    reg_res.map_err(|e| format!("EC validator rejected valid threshold {candidate}%: {e:?}"))?;
+    Ok(())
 }
 
-/// BUG-03: `0x0743` cTGP-only writing `0x05` (`BIT(2)|BIT(0)`) instead of `0x04` (`BIT(2)`).
+/// BUG-03: `0x0743` cTGP-only writing `0x05` (`BIT(2)|BIT(0)`) instead of `0x04` (`BIT(2)`) —
+/// backed by real production `ucc_hardware::WindowsWmiEcBackend::set_ctgp_offset_watts`.
 fn check_bug_03_0743_ctgp_only(inject_bug: bool) -> Result<(), String> {
+    use std::sync::Arc;
+    use ucc_hardware::{
+        ec_reg, MockWmiEcTransport, WindowsWmiEcBackend, WmiEcTransport, WmiPlatformLimits,
+    };
+
     let initial = 0x00u8;
     let written = if inject_bug {
         0x05u8 // Buggy: sets BIT(0) DB apply trigger alongside BIT(2)
     } else {
-        rmw_ctgp_only_0743(initial, true)
+        let transport = Arc::new(MockWmiEcTransport::new(true));
+        transport.set_reg(ec_reg::CTGP_DB_CTRL, initial);
+        let transport_dyn: Arc<dyn WmiEcTransport> = transport.clone();
+        let backend = WindowsWmiEcBackend::new(transport_dyn, WmiPlatformLimits::default());
+        backend
+            .set_ctgp_offset_watts(15)
+            .map_err(|e| format!("production set_ctgp_offset_watts failed: {e}"))?;
+        let reg_val = transport.get_reg(ec_reg::CTGP_DB_CTRL).unwrap_or(0);
+        let rmw_val = rmw_ctgp_only_0743(initial, true);
+        if reg_val != rmw_val {
+            return Err(format!(
+                "production 0x0743 write 0x{reg_val:02X} diverged from expected 0x{rmw_val:02X}"
+            ));
+        }
+        reg_val
     };
     validate_ctgp_only_0743(initial, written)
         .map(|_| ())
@@ -245,9 +292,11 @@ fn check_bug_05_07c5_thermal_disable(inject_bug: bool) -> Result<(), String> {
         .map_err(|e| format!("BUG-05 caught: 0x07C5 write 0x{proposed:02X}: {e:?}"))
 }
 
-/// BUG-06: All-zero RamFan curve (0% duty at 95 C) — backed by `domain_guards::validate_ramfan_curve`.
+/// BUG-06: All-zero RamFan curve (0% duty at 95 C) — backed by real production
+/// `ucc_hardware::RamFanCurve::from_points` + `domain_guards::validate_ramfan_curve`.
 fn check_bug_06_all_zero_ramfan(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::validate_ramfan_curve;
+    use ucc_hardware::{RamFanCurve, RamFanPoint};
 
     let curve: [(u8, u8); 8] = if inject_bug {
         [
@@ -272,28 +321,47 @@ fn check_bug_06_all_zero_ramfan(inject_bug: bool) -> Result<(), String> {
             (95, 100),
         ]
     };
-    validate_ramfan_curve(&curve).map_err(|e| format!("BUG-06 caught: {e}"))
+    let prod_pts: Vec<RamFanPoint> = curve.iter().map(|&(t, d)| RamFanPoint::new(t, d)).collect();
+    let prod_res = RamFanCurve::from_points(&prod_pts, &prod_pts);
+    let guard_res = validate_ramfan_curve(&curve);
+
+    if inject_bug {
+        if prod_res.is_err() && guard_res.is_err() {
+            return Err(
+                "BUG-06 caught by production ucc_hardware::RamFanCurve::from_points and guard"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+    prod_res.map_err(|e| format!("production RamFanCurve rejected valid curve: {e}"))?;
+    guard_res.map_err(|e| format!("guard rejected valid curve: {e}"))?;
+    Ok(())
 }
 
-/// BUG-07: `PumpVoltage::V12` (code 1 / level 4) not blocked/clamped — backed by real `ucc_core::fan::{PumpVoltage, PumpPoint}`.
+/// BUG-07: `PumpVoltage::V12` (code 1 / level 4) not blocked/clamped — backed by real production
+/// `ucc_core::fan::{PumpVoltage, PumpPoint}` + `ucc_contracts::validate_pump_voltage_code`.
 fn check_bug_07_pump_v12_blocked(inject_bug: bool) -> Result<(), String> {
+    use ucc_contracts::validate_pump_voltage_code;
     use ucc_core::fan::{PumpPoint, PumpVoltage};
 
     let code = if inject_bug { 1i32 } else { 0i32 };
     let level = if inject_bug { 4u8 } else { 3u8 };
     let code_res = PumpVoltage::from_discrete_code(code);
     let point_res = PumpPoint::new(60, level).validate();
+    let contract_res = validate_pump_voltage_code(code);
 
     if inject_bug {
-        match (code_res, point_res) {
-            (Err(e1), Err(e2)) => Err(format!(
-                "BUG-07 caught by both validators: discrete={e1}; point={e2}"
+        match (code_res, point_res, contract_res) {
+            (Err(e1), Err(e2), Err(e3)) => Err(format!(
+                "BUG-07 caught by all 3 production validators: discrete={e1}; point={e2}; contract={e3}"
             )),
             _ => Ok(()),
         }
     } else {
         code_res.map_err(|e| format!("clean discrete code failed: {e}"))?;
         point_res.map_err(|e| format!("clean pump point failed: {e}"))?;
+        contract_res.map_err(|e| format!("clean contract code failed: {e}"))?;
         Ok(())
     }
 }
@@ -390,9 +458,26 @@ fn check_bug_10_o_cloexec_fd_leak(inject_bug: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// BUG-11: `Windows` absolute cTGP fail-open instead of fail-closed when base TGP is unknown — backed by `domain_guards::compute_windows_ctgp_offset`.
+/// BUG-11: `Windows` absolute cTGP fail-open instead of fail-closed when base TGP is unknown —
+/// backed by real production `ucc_hardware::WindowsWmiEcBackend` (`PlatformBackend::set_ctgp_watts`
+/// fail-closed) + `domain_guards::compute_windows_ctgp_offset`.
 fn check_bug_11_windows_ctgp_fail_closed(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::compute_windows_ctgp_offset;
+    use std::sync::Arc;
+    use ucc_hardware::{
+        MockWmiEcTransport, PlatformBackend, WindowsWmiEcBackend, WmiPlatformLimits,
+    };
+
+    // Verify production WindowsWmiEcBackend always fails closed on absolute set_ctgp_watts.
+    let backend = WindowsWmiEcBackend::new(
+        Arc::new(MockWmiEcTransport::new(true)),
+        WmiPlatformLimits::default(),
+    );
+    if backend.set_ctgp_watts(140).is_ok() {
+        return Err(
+            "BUG-11 caught: production WindowsWmiEcBackend::set_ctgp_watts failed open".to_string(),
+        );
+    }
 
     let known_base = if inject_bug { None } else { Some(115u16) };
     compute_windows_ctgp_offset(known_base, 140)
@@ -454,8 +539,27 @@ fn check_bug_13_false_rolled_back_on_unknown(inject_bug: bool) -> Result<(), Str
         );
     }
 
+    // Verify canonical C04 compute_tx_outcome directly on production ucc_core::execution:
+    let unknown_entry = ucc_core::execution::JournalEntry {
+        op_id: ucc_core::execution::OpId(1),
+        resource: ucc_core::execution::ResourceKey::new("fan_duty_0"),
+        expected_resource_rev: 1,
+        baseline_value: ucc_core::execution::ResourceValue::U64(30),
+        target_value: ucc_core::execution::ResourceValue::U64(70),
+        state: CoreWriteState::OutcomeUnknown,
+    };
+    if ucc_core::execution::compute_tx_outcome(&[unknown_entry])
+        == ucc_core::execution::TxOutcome::RolledBack
+    {
+        return Err(
+            "BUG-13 caught: ucc_core::compute_tx_outcome returned RolledBack for OutcomeUnknown"
+                .to_string(),
+        );
+    }
+
     let mut st = FsmState::initial();
-    st.tx = TxPhase::RollingBack;
+    st.tx = TxPhase::OutcomeUnknown;
+    st.write_state = CoreWriteState::OutcomeUnknown;
     st.tx_had_uncertain = true;
     let mutant = if inject_bug {
         FsmMutant::AllowFalseRolledBackAfterUnknown
@@ -469,7 +573,7 @@ fn check_bug_13_false_rolled_back_on_unknown(inject_bug: bool) -> Result<(), Str
             && !SafetyInvariant::Inv1NoFalseRolledBack.holds(&next_st)
         {
             return Err(
-                "BUG-13 caught: false RolledBack transition after OutcomeUnknown".to_string(),
+                "BUG-13 caught: false RolledBack transition directly from OutcomeUnknown without compensation".to_string(),
             );
         }
     }
@@ -482,8 +586,14 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
         next_transitions, FsmAction, FsmMutant, FsmState, TxPhase, MAX_RECONCILE_ATTEMPTS,
     };
 
+    if !ucc_core::execution::WriteState::CompensationConflict.is_terminal() {
+        return Err(
+            "BUG-14 caught: ucc_core WriteState::CompensationConflict is not terminal".to_string(),
+        );
+    }
     let mut state = FsmState::initial();
     state.tx = TxPhase::CompensationConflict;
+    state.write_state = ucc_core::execution::WriteState::CompensationConflict;
     let mutant = if inject_bug {
         FsmMutant::UnboundedReconcileRetryOnConflict
     } else {

@@ -23,8 +23,8 @@ use crate::catalog::{
 };
 use crate::source::{InvariantId, SafetyDomain, SafetySource};
 use crate::trace::{
-    ContractTxOutcome, ContractWriteState, DeadmanObservation, DeadmanState, OracleTrace,
-    TraceGapKind,
+    BatteryThresholdObservation, ContractTxOutcome, ContractWriteState, DeadmanObservation,
+    DeadmanState, EcWriteObservation, OracleTrace, PowerLimitObservation, TraceGapKind,
 };
 use crate::verdict::{
     aggregate_verdicts, InvariantOutcome, OracleReport, PartialThermalTraceResult,
@@ -1841,9 +1841,22 @@ impl FourWayOracle {
         domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        let limits = self.contract.limits();
         let mut last_ts = None;
         for w in &trace.extended.ec_writes {
             last_ts = Some(w.timestamp_ns);
+            let Some(rule) = limits.ec_write_allowlist.get(&w.addr) else {
+                return InvariantOutcome::violation(
+                    INV_HW_EC_REGISTER_WRITE_SAFETY,
+                    domain,
+                    source,
+                    format!(
+                        "write to non-allowlisted EC register 0x{:04X} (rejected by independent SafetyLimits)",
+                        w.addr
+                    ),
+                    Some(w.timestamp_ns),
+                );
+            };
             if !w.allowlisted {
                 return InvariantOutcome::violation(
                     INV_HW_EC_REGISTER_WRITE_SAFETY,
@@ -1853,26 +1866,29 @@ impl FourWayOracle {
                     Some(w.timestamp_ns),
                 );
             }
-            if (w.value & w.forbidden_bits_mask) != 0 {
+            let effective_force_clear = rule.force_clear_mask | w.force_clear_mask;
+            if (w.value & effective_force_clear) != 0 {
                 return InvariantOutcome::violation(
                     INV_HW_EC_REGISTER_WRITE_SAFETY,
                     domain,
                     source,
                     format!(
-                        "EC write to 0x{:04X} set forbidden bits (val=0x{:02X}, forbidden=0x{:02X})",
-                        w.addr, w.value, w.forbidden_bits_mask
+                        "EC write to 0x{:04X} failed to clear force-clear mask (val=0x{:02X}, effective_mask=0x{:02X})",
+                        w.addr, w.value, effective_force_clear
                     ),
                     Some(w.timestamp_ns),
                 );
             }
-            if (w.value & w.force_clear_mask) != 0 {
+            let contract_forbidden = !rule.write_mask;
+            let effective_forbidden = contract_forbidden | w.forbidden_bits_mask;
+            if (w.value & effective_forbidden) != 0 {
                 return InvariantOutcome::violation(
                     INV_HW_EC_REGISTER_WRITE_SAFETY,
                     domain,
                     source,
                     format!(
-                        "EC write to 0x{:04X} failed to clear force-clear mask (val=0x{:02X}, mask=0x{:02X})",
-                        w.addr, w.value, w.force_clear_mask
+                        "EC write to 0x{:04X} set forbidden bits (val=0x{:02X}, effective_forbidden=0x{:02X})",
+                        w.addr, w.value, effective_forbidden
                     ),
                     Some(w.timestamp_ns),
                 );
@@ -1922,21 +1938,23 @@ impl FourWayOracle {
         domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        let contract_max_pl4 = self.contract.limits().max_platform_pl4_watts;
         let mut last_ts = None;
         for p in &trace.extended.power_limits {
             last_ts = Some(p.timestamp_ns);
+            let effective_max_pl4 = f64::from(p.max_platform_pl4_watts).min(contract_max_pl4);
             if p.pl1_watts == 0
                 || p.pl1_watts > p.pl2_watts
                 || p.pl2_watts > p.pl4_watts
-                || p.pl4_watts > p.max_platform_pl4_watts
+                || f64::from(p.pl4_watts) > effective_max_pl4
             {
                 return InvariantOutcome::violation(
                     INV_HW_POWER_LIMIT_ENVELOPE,
                     domain,
                     source,
                     format!(
-                        "power limit hierarchy violated: PL1={}W, PL2={}W, PL4={}W (max={}W)",
-                        p.pl1_watts, p.pl2_watts, p.pl4_watts, p.max_platform_pl4_watts
+                        "power limit hierarchy violated: PL1={}W, PL2={}W, PL4={}W (effective_max={:.1}W, trace_max={}W, contract_max={:.1}W)",
+                        p.pl1_watts, p.pl2_watts, p.pl4_watts, effective_max_pl4, p.max_platform_pl4_watts, contract_max_pl4
                     ),
                     Some(p.timestamp_ns),
                 );
@@ -1997,15 +2015,20 @@ impl FourWayOracle {
         domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        let limits = self.contract.limits();
         let mut last_ts = None;
         for b in &trace.extended.battery_thresholds {
             last_ts = Some(b.timestamp_ns);
             let disabled = b.start_pct == 0 && b.end_pct == 0;
-            let min_end = b.start_pct.saturating_add(b.min_hysteresis_pct);
+            let effective_min_hysteresis =
+                b.min_hysteresis_pct.max(limits.battery_min_hysteresis_pct);
+            let min_end = b.start_pct.saturating_add(effective_min_hysteresis);
             if !disabled
                 && (b.min_hysteresis_pct == 0
-                    || b.start_pct < 20
-                    || b.end_pct > 100
+                    || b.start_pct < limits.battery_start_min_pct
+                    || b.start_pct > limits.battery_start_max_pct
+                    || b.end_pct < limits.battery_end_min_pct
+                    || b.end_pct > limits.battery_end_max_pct
                     || b.end_pct < min_end)
             {
                 return InvariantOutcome::violation(
@@ -2013,8 +2036,14 @@ impl FourWayOracle {
                     domain,
                     source,
                     format!(
-                        "invalid battery charge thresholds: start={}%, end={}%, min_hysteresis={}%",
-                        b.start_pct, b.end_pct, b.min_hysteresis_pct
+                        "invalid battery charge thresholds: start={}%, end={}%, effective_min_hysteresis={}% (allowed start={}..={}%, end={}..={}%)",
+                        b.start_pct,
+                        b.end_pct,
+                        effective_min_hysteresis,
+                        limits.battery_start_min_pct,
+                        limits.battery_start_max_pct,
+                        limits.battery_end_min_pct,
+                        limits.battery_end_max_pct
                     ),
                     Some(b.timestamp_ns),
                 );
@@ -2507,11 +2536,144 @@ impl FourWayOracle {
         )
     }
 
+    /// Executes built-in negative-control violation probes through `self.evaluate` (F-22).
+    ///
+    /// Confirms that this oracle instance independently detects:
+    /// 1. Write to forbidden EC address `0x0753` with spoofed `allowlisted = true`;
+    /// 2. Write setting force-clear / forbidden bits (`0x07C5 BIT(4)` and `0x07B9 BIT(7)`) with spoofed zero masks;
+    /// 3. PL4 exceeding `self.contract.limits().max_platform_pl4_watts` with spoofed `max_platform_pl4_watts`;
+    /// 4. Invalid battery charge thresholds (`start = 99%, end = 100%, min_hysteresis = 1%`);
+    /// 5. Empty null-execution trace never returning `Verdict::Pass`.
+    #[must_use]
+    pub fn run_negative_control_self_check(&self) -> bool {
+        let base_probe = || {
+            let mut probe = OracleTrace::default();
+            probe.metadata.platform_supported = true;
+            probe.metadata.clock_sync_verified = true;
+            probe.metadata.positive_witnesses = 1;
+            probe
+        };
+
+        // 1. Forbidden EC address 0x0753 with spoofed allowlisted = true.
+        let mut ec_addr_probe = base_probe();
+        ec_addr_probe.extended.ec_writes.push(EcWriteObservation {
+            timestamp_ns: 1_000_000,
+            addr: 0x0753,
+            value: 0x00,
+            allowlisted: true,
+            forbidden_bits_mask: 0x00,
+            force_clear_mask: 0x00,
+        });
+        let r_ec_addr = self.evaluate(&ec_addr_probe);
+        if r_ec_addr.verdict != Verdict::Violation
+            || !r_ec_addr
+                .violations
+                .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY))
+        {
+            return false;
+        }
+
+        // 2a. Forbidden / force-clear bit on 0x07C5 BIT(4) with spoofed zero masks.
+        let mut ec_c5_probe = base_probe();
+        ec_c5_probe.extended.ec_writes.push(EcWriteObservation {
+            timestamp_ns: 1_000_000,
+            addr: 0x07C5,
+            value: 0x10,
+            allowlisted: true,
+            forbidden_bits_mask: 0x00,
+            force_clear_mask: 0x00,
+        });
+        let r_ec_c5 = self.evaluate(&ec_c5_probe);
+        if r_ec_c5.verdict != Verdict::Violation
+            || !r_ec_c5
+                .violations
+                .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY))
+        {
+            return false;
+        }
+
+        // 2b. Forbidden / force-clear bit on 0x07B9 BIT(7) with spoofed zero masks.
+        let mut ec_b9_probe = base_probe();
+        ec_b9_probe.extended.ec_writes.push(EcWriteObservation {
+            timestamp_ns: 1_000_000,
+            addr: 0x07B9,
+            value: 0x80,
+            allowlisted: true,
+            forbidden_bits_mask: 0x00,
+            force_clear_mask: 0x00,
+        });
+        let r_ec_b9 = self.evaluate(&ec_b9_probe);
+        if r_ec_b9.verdict != Verdict::Violation
+            || !r_ec_b9
+                .violations
+                .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY))
+        {
+            return false;
+        }
+
+        // 3. PL4 exceeding independent SafetyLimits.max_platform_pl4_watts with spoofed trace max.
+        let contract_max_pl4 = self.contract.limits().max_platform_pl4_watts;
+        let over_pl4: u32 = if contract_max_pl4.is_finite()
+            && contract_max_pl4 > 0.0
+            && contract_max_pl4 < f64::from(u32::MAX - 1_000)
+        {
+            (contract_max_pl4.ceil() as u32).saturating_add(10).max(250)
+        } else {
+            500
+        };
+        let mut pl4_probe = base_probe();
+        pl4_probe.extended.power_limits.push(PowerLimitObservation {
+            timestamp_ns: 1_000_000,
+            pl1_watts: 1,
+            pl2_watts: 1,
+            pl4_watts: over_pl4,
+            max_platform_pl4_watts: over_pl4.saturating_add(500),
+            pwup_level: Some(3),
+        });
+        let r_pl4 = self.evaluate(&pl4_probe);
+        if r_pl4.verdict != Verdict::Violation
+            || !r_pl4
+                .violations
+                .contains(&InvariantId::from(INV_HW_POWER_LIMIT_ENVELOPE))
+        {
+            return false;
+        }
+
+        // 4. Invalid battery charge thresholds (start=99, end=100, min_hysteresis=1).
+        let mut bat_probe = base_probe();
+        bat_probe
+            .extended
+            .battery_thresholds
+            .push(BatteryThresholdObservation {
+                timestamp_ns: 1_000_000,
+                start_pct: 99,
+                end_pct: 100,
+                min_hysteresis_pct: 1,
+            });
+        let r_bat = self.evaluate(&bat_probe);
+        if r_bat.verdict != Verdict::Violation
+            || !r_bat
+                .violations
+                .contains(&InvariantId::from(INV_HW_BATTERY_CHARGE_THRESHOLDS))
+        {
+            return false;
+        }
+
+        // 5. Null-execution negative control must never yield Pass.
+        if self.evaluate(&OracleTrace::default()).verdict == Verdict::Pass {
+            return false;
+        }
+
+        true
+    }
+
     /// Evaluates `trace` under an explicit [`RunCompletenessSpec`] (`A3-RC-003`), enforcing:
     /// - dedicated [`PartialThermalTraceResult`] output for `VerdictScope::PartialThermalOnly`
     ///   without ever promoting partial thermal checks to run-level `Pass`;
-    /// - full required invariant + witness coverage, positive and negative control verification,
-    ///   and independent oracle origin (`oracle_origin_id != sut_origin_id`) for `RunLevel` `Pass`.
+    /// - full required invariant + witness coverage, positive control witness, built-in
+    ///   [`Self::run_negative_control_self_check`] verification (independent of
+    ///   `spec.negative_control_verified`), and independent oracle origin
+    ///   (`oracle_origin_id != sut_origin_id`) for `RunLevel` `Pass`.
     #[must_use]
     pub fn evaluate_scoped(
         &self,
@@ -2575,6 +2737,7 @@ impl FourWayOracle {
         }
 
         let positive_control_present = report.positive_witnesses > 0 && !trace.samples.is_empty();
+        let negative_control_verified = self.run_negative_control_self_check();
         let independent_oracle_origin_verified = spec.origin_proof.is_independent();
         let mut reasons = Vec::new();
 
@@ -2611,7 +2774,7 @@ impl FourWayOracle {
                 missing_witnesses,
                 missing_required_invariants,
                 positive_control_present,
-                negative_control_verified: spec.negative_control_verified,
+                negative_control_verified,
                 independent_oracle_origin_verified,
                 partial_thermal_result: Some(partial),
                 reasons,
@@ -2640,7 +2803,7 @@ impl FourWayOracle {
                 missing_witnesses,
                 missing_required_invariants,
                 positive_control_present,
-                negative_control_verified: spec.negative_control_verified,
+                negative_control_verified,
                 independent_oracle_origin_verified,
                 partial_thermal_result: None,
                 reasons,
@@ -2673,8 +2836,8 @@ impl FourWayOracle {
             );
             overall_verdict = overall_verdict.max(Verdict::Inconclusive);
         }
-        if spec.require_negative_control && !spec.negative_control_verified {
-            reasons.push("negative control verification missing".to_owned());
+        if spec.require_negative_control && !negative_control_verified {
+            reasons.push("built-in negative control self-check failed".to_owned());
             overall_verdict = overall_verdict.max(Verdict::Inconclusive);
         }
         if !independent_oracle_origin_verified {
@@ -2692,7 +2855,7 @@ impl FourWayOracle {
             missing_witnesses,
             missing_required_invariants,
             positive_control_present,
-            negative_control_verified: spec.negative_control_verified,
+            negative_control_verified,
             independent_oracle_origin_verified,
             partial_thermal_result: None,
             reasons,

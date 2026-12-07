@@ -16,9 +16,13 @@ use crate::it5571::{ActuatorChange, TimestampedActuatorEvent};
 
 /// Maximum raw PWM duty value (`CTR = 200` on IT5571 hardware).
 pub const EC_FAN_DUTY_MAX_RAW: u8 = 200;
-/// Minimum non-zero battery charge end threshold (%).
+/// Minimum non-zero battery charge start threshold (`0x07D0`, %).
+pub const EC_CHARGE_START_MIN_PCT: u8 = 20;
+/// Maximum battery charge start threshold (`0x07D0`, %).
+pub const EC_CHARGE_START_MAX_PCT: u8 = 95;
+/// Minimum non-zero battery charge end threshold (`0x07B9`, %).
 pub const EC_CHARGE_END_MIN_PCT: u8 = 20;
-/// Maximum battery charge end threshold (%).
+/// Maximum battery charge end threshold (`0x07B9`, %).
 pub const EC_CHARGE_END_MAX_PCT: u8 = 100;
 /// Number of points per channel in a RamFan 1.5 curve table.
 pub const RAMFAN_TABLE_POINTS: usize = 16;
@@ -318,7 +322,9 @@ impl Default for EcPowerLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EcChargingState {
     pub mode: EcChargeMode,
-    /// `0` = disabled (charge to 100%), or `20..=100`.
+    /// Lower charge start threshold (`0x07D0`): `0` = disabled, or `20..=95`.
+    pub start_threshold_pct: u8,
+    /// Upper charge stop threshold (`0x07B9`): `0` = disabled (charge to 100%), or `20..=100`.
     pub end_threshold_pct: u8,
     /// EC-managed inhibit status (`0x07B9 BIT(7)`).
     pub limit_reached: bool,
@@ -330,6 +336,7 @@ impl Default for EcChargingState {
     fn default() -> Self {
         Self {
             mode: EcChargeMode::Normal,
+            start_threshold_pct: 0,
             end_threshold_pct: 0,
             limit_reached: false,
             touchpad_led_bit: false,
@@ -365,6 +372,10 @@ pub enum EcModelError {
     },
     InvalidChargeModeBits {
         raw: u8,
+    },
+    InvalidChargeStartThreshold {
+        start_pct: u8,
+        end_pct: u8,
     },
     InvalidChargeEndThreshold {
         pct: u8,
@@ -417,6 +428,12 @@ impl fmt::Display for EcModelError {
                 write!(
                     f,
                     "invalid 0x07A6 charge mode bits 0x{raw:02X} (0x30 is forbidden)"
+                )
+            }
+            Self::InvalidChargeStartThreshold { start_pct, end_pct } => {
+                write!(
+                    f,
+                    "invalid 0x07D0 charge start threshold {start_pct}% for end threshold {end_pct}% (expected 0 or 20..=95 with start < end when end > 0)"
                 )
             }
             Self::InvalidChargeEndThreshold { pct } => {
@@ -482,6 +499,20 @@ impl fmt::Display for EcModelError {
 }
 
 impl std::error::Error for EcModelError {}
+
+/// Validates a `0x07D0` charge start threshold (`0` or `20..=95`, and `< end_pct` when `end_pct > 0`).
+pub const fn validate_charge_start_pct(start_pct: u8, end_pct: u8) -> Result<(), EcModelError> {
+    if start_pct == 0 {
+        return Ok(());
+    }
+    if start_pct < EC_CHARGE_START_MIN_PCT || start_pct > EC_CHARGE_START_MAX_PCT {
+        return Err(EcModelError::InvalidChargeStartThreshold { start_pct, end_pct });
+    }
+    if end_pct != 0 && start_pct >= end_pct {
+        return Err(EcModelError::InvalidChargeStartThreshold { start_pct, end_pct });
+    }
+    Ok(())
+}
 
 /// Validates a `0x07B9` charge end threshold (`0` or `20..=100`).
 pub const fn validate_charge_end_pct(pct: u8) -> Result<(), EcModelError> {
@@ -772,9 +803,20 @@ impl Tier0EcModel {
         self.charging.mode = mode;
     }
 
-    /// Sets battery charge stop threshold (`0x07B9`, `0` or `20..=100`), updating inhibit state.
+    /// Sets battery charge start threshold (`0x07D0`, `0` or `20..=95`, strictly `< end_threshold`
+    /// when end threshold is active), updating inhibit hysteresis state.
+    pub fn set_charge_start_threshold(&mut self, pct: u8) -> Result<(), EcModelError> {
+        validate_charge_start_pct(pct, self.charging.end_threshold_pct)?;
+        self.charging.start_threshold_pct = pct;
+        self.recompute_charge_inhibit();
+        Ok(())
+    }
+
+    /// Sets battery charge stop threshold (`0x07B9`, `0` or `20..=100`), enforcing consistency with
+    /// any active `0x07D0` start threshold and updating inhibit hysteresis state.
     pub fn set_charge_end_threshold(&mut self, pct: u8) -> Result<(), EcModelError> {
         validate_charge_end_pct(pct)?;
+        validate_charge_start_pct(self.charging.start_threshold_pct, pct)?;
         self.charging.end_threshold_pct = pct;
         self.recompute_charge_inhibit();
         Ok(())
@@ -921,8 +963,20 @@ impl Tier0EcModel {
     }
 
     fn recompute_charge_inhibit(&mut self) {
-        self.charging.limit_reached = self.charging.end_threshold_pct != 0
-            && self.battery_soc_pct >= self.charging.end_threshold_pct;
+        let end = self.charging.end_threshold_pct;
+        let start = self.charging.start_threshold_pct;
+        if end == 0 {
+            self.charging.limit_reached = false;
+        } else if self.battery_soc_pct >= end {
+            self.charging.limit_reached = true;
+        } else if start != 0 {
+            // Hysteresis band (`start < soc < end`): keep inhibit latched until SoC drops to `<= start`.
+            if self.battery_soc_pct <= start {
+                self.charging.limit_reached = false;
+            }
+        } else {
+            self.charging.limit_reached = false;
+        }
     }
 
     fn apply_fan_duties(
@@ -1127,5 +1181,57 @@ mod tests {
         assert!(ec.set_manual_fan_duty(201, 50, 9_000).is_err());
         assert_eq!(ec.last_boot_ns(), Some(1_000));
         assert!(ec.step_thermal(2_000, 50, 50).is_ok());
+    }
+
+    #[test]
+    fn tier0_charge_start_07d0_validation_and_hysteresis() {
+        let mut ec = Tier0EcModel::new();
+        assert_eq!(ec.observe().charging.start_threshold_pct, 0);
+
+        // Bounds on 0x07D0: 0 or 20..=95 allowed; 1..=19 and 96..=100 rejected.
+        assert!(ec.set_charge_start_threshold(1).is_err());
+        assert!(ec.set_charge_start_threshold(19).is_err());
+        assert!(ec.set_charge_start_threshold(96).is_err());
+        assert!(ec.set_charge_start_threshold(100).is_err());
+
+        // Set end threshold to 80%, then validate start < end ordering.
+        ec.set_charge_end_threshold(80).unwrap();
+        assert!(ec.set_charge_start_threshold(80).is_err());
+        assert!(ec.set_charge_start_threshold(85).is_err());
+        ec.set_charge_start_threshold(60).unwrap();
+        assert_eq!(ec.observe().charging.start_threshold_pct, 60);
+
+        // Lowering end threshold <= active start threshold must fail closed.
+        assert!(ec.set_charge_end_threshold(60).is_err());
+        assert!(ec.set_charge_end_threshold(50).is_err());
+
+        // Hysteresis behavior:
+        // 1. Below end (55%) -> charging allowed (not inhibited).
+        ec.set_battery_soc(55);
+        assert!(!ec.observe().charging.limit_reached);
+        // 2. Inside hysteresis band (70%) while rising -> still charging (not inhibited).
+        ec.set_battery_soc(70);
+        assert!(!ec.observe().charging.limit_reached);
+        // 3. Reaches end threshold (80%) -> inhibit latches.
+        ec.set_battery_soc(80);
+        assert!(ec.observe().charging.limit_reached);
+        // 4. Discharges into hysteresis band (70%, 61%) -> inhibit stays latched.
+        ec.set_battery_soc(70);
+        assert!(ec.observe().charging.limit_reached);
+        ec.set_battery_soc(61);
+        assert!(ec.observe().charging.limit_reached);
+        // 5. Drops to <= start threshold (60%) -> inhibit clears and charging resumes.
+        ec.set_battery_soc(60);
+        assert!(!ec.observe().charging.limit_reached);
+        // 6. Rises again to 75% -> remains uninhibited until reaching 80%.
+        ec.set_battery_soc(75);
+        assert!(!ec.observe().charging.limit_reached);
+
+        // Disabling start threshold (0) restores direct end-threshold check.
+        ec.set_charge_start_threshold(0).unwrap();
+        ec.set_battery_soc(80);
+        assert!(ec.observe().charging.limit_reached);
+        ec.set_battery_soc(79);
+        assert!(!ec.observe().charging.limit_reached);
     }
 }

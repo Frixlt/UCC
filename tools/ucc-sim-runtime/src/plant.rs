@@ -1098,6 +1098,69 @@ impl AdversarialPlantEnvelope {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn step_rk4_3node_precomputed(
+        p: ThermalPlantParams,
+        cpu_power_w: f64,
+        gpu_power_w: f64,
+        ambient_temp_c: f64,
+        g_cs: f64,
+        g_gs: f64,
+        g_sa: f64,
+        cpu_temp_c: f64,
+        gpu_temp_c: f64,
+        heatsink_temp_c: f64,
+        dt_s: f64,
+    ) -> Result<(f64, f64, f64), SolverError> {
+        let inv_cc = 1.0 / p.c_cpu_j_per_k;
+        let inv_cg = 1.0 / p.c_gpu_j_per_k;
+        let inv_cs = 1.0 / p.c_sink_j_per_k;
+        let deriv = |tc: f64, tg: f64, ts: f64| -> (f64, f64, f64) {
+            let q_cs = g_cs * (tc - ts);
+            let q_gs = g_gs * (tg - ts);
+            let q_sa = g_sa * (ts - ambient_temp_c);
+            (
+                (cpu_power_w - q_cs) * inv_cc,
+                (gpu_power_w - q_gs) * inv_cg,
+                (q_cs + q_gs - q_sa) * inv_cs,
+            )
+        };
+
+        let k1 = deriv(cpu_temp_c, gpu_temp_c, heatsink_temp_c);
+        let half_dt = 0.5 * dt_s;
+        let k2 = deriv(
+            cpu_temp_c + half_dt * k1.0,
+            gpu_temp_c + half_dt * k1.1,
+            heatsink_temp_c + half_dt * k1.2,
+        );
+        let k3 = deriv(
+            cpu_temp_c + half_dt * k2.0,
+            gpu_temp_c + half_dt * k2.1,
+            heatsink_temp_c + half_dt * k2.2,
+        );
+        let k4 = deriv(
+            cpu_temp_c + dt_s * k3.0,
+            gpu_temp_c + dt_s * k3.1,
+            heatsink_temp_c + dt_s * k3.2,
+        );
+        let scale = dt_s / 6.0;
+        let t_c = cpu_temp_c + scale * (k1.0 + 2.0 * k2.0 + 2.0 * k3.0 + k4.0);
+        let t_g = gpu_temp_c + scale * (k1.1 + 2.0 * k2.1 + 2.0 * k3.1 + k4.1);
+        let t_s = heatsink_temp_c + scale * (k1.2 + 2.0 * k2.2 + 2.0 * k3.2 + k4.2);
+        if !t_c.is_finite() || !t_g.is_finite() || !t_s.is_finite() {
+            return Err(SolverError::SolverNonConvergence {
+                reason: "non-finite RK4 thermal margin state".to_owned(),
+                iter: 0,
+                residual: None,
+            });
+        }
+        Ok((
+            canonicalize_f64(t_c),
+            canonicalize_f64(t_g),
+            canonicalize_f64(t_s),
+        ))
+    }
+
     /// Computes `thermal_margin` (seconds until either CPU reaches `critical_cpu_c` or
     /// dGPU reaches `critical_gpu_c` under the current envelope/adversarial profile) and
     /// checks Contract `C03`:
@@ -1169,9 +1232,14 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        let min_tau = (self.params.r_cpu_to_sink_k_per_w * self.params.c_cpu_j_per_k)
-            .min(self.params.r_gpu_to_sink_k_per_w * self.params.c_gpu_j_per_k);
-        let eff_step_s = step_s.min((0.1 * min_tau).max(1e-3));
+        let p = self.params;
+        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
+        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
+        let g_sa = 1.0 / r_sink_amb;
+        let min_tau = (p.r_cpu_to_sink_k_per_w * p.c_cpu_j_per_k)
+            .min(p.r_gpu_to_sink_k_per_w * p.c_gpu_j_per_k)
+            .min(p.c_sink_j_per_k / (g_cs + g_gs + g_sa));
+        let eff_step_s = step_s.min((0.05 * min_tau).max(1e-3));
         let needed_steps = (max_horizon_s / eff_step_s).ceil();
         if !needed_steps.is_finite() || needed_steps > 1_000_000.0 {
             return Err(SolverError::SolverNonConvergence {
@@ -1184,10 +1252,6 @@ impl AdversarialPlantEnvelope {
         }
         let max_steps = needed_steps as u64;
 
-        let p = self.params;
-        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
-        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
-        let g_sa = 1.0 / r_sink_amb;
         let mut probe_cpu = self.cpu_temp_c;
         let mut probe_gpu = self.gpu_temp_c;
         let mut probe_sink = self.heatsink_temp_c;
@@ -1197,12 +1261,13 @@ impl AdversarialPlantEnvelope {
         for step_idx in 0..max_steps {
             let prev_cpu = probe_cpu;
             let prev_gpu = probe_gpu;
+            let prev_sink = probe_sink;
             let next_elapsed = (((step_idx + 1) as f64) * eff_step_s).min(max_horizon_s);
             let dt = next_elapsed - elapsed_s;
             if dt <= 0.0 {
                 break;
             }
-            let (next_cpu, next_gpu, next_sink) = Self::step_3node_precomputed(
+            let (next_cpu, next_gpu, next_sink) = Self::step_rk4_3node_precomputed(
                 p,
                 self.cpu_power_w,
                 self.gpu_power_w,
@@ -1213,7 +1278,6 @@ impl AdversarialPlantEnvelope {
                 probe_cpu,
                 probe_gpu,
                 probe_sink,
-                solver,
                 dt,
             )?;
             probe_cpu = next_cpu;
@@ -1223,31 +1287,47 @@ impl AdversarialPlantEnvelope {
             let cpu_hit = probe_cpu >= critical_cpu_c;
             let gpu_hit = probe_gpu >= critical_gpu_c;
             if cpu_hit || gpu_hit {
-                let cpu_frac = if cpu_hit && probe_cpu > prev_cpu {
-                    ((critical_cpu_c - prev_cpu) / (probe_cpu - prev_cpu)).clamp(0.0, 1.0)
+                // Bisect the crossing sub-interval with RK4 so concave-rising curves never
+                // overestimate crossing time, then subtract a tight RK4 discretization guard.
+                let mut lo = 0.0_f64;
+                let mut hi = dt;
+                let mut hit_node = if gpu_hit && !cpu_hit {
+                    ThermalNode::Gpu
                 } else {
-                    1.0
+                    ThermalNode::Cpu
                 };
-                let gpu_frac = if gpu_hit && probe_gpu > prev_gpu {
-                    ((critical_gpu_c - prev_gpu) / (probe_gpu - prev_gpu)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                if !cpu_frac.is_finite() || !gpu_frac.is_finite() {
-                    return Err(SolverError::SolverNonConvergence {
-                        reason: "non-finite thermal margin interpolation fraction".to_owned(),
-                        iter: 0,
-                        residual: None,
-                    });
+                for _ in 0..24 {
+                    let mid = 0.5 * (lo + hi);
+                    let (mid_cpu, mid_gpu, _) = Self::step_rk4_3node_precomputed(
+                        p,
+                        self.cpu_power_w,
+                        self.gpu_power_w,
+                        self.ambient_temp_c,
+                        g_cs,
+                        g_gs,
+                        g_sa,
+                        prev_cpu,
+                        prev_gpu,
+                        prev_sink,
+                        mid,
+                    )?;
+                    let mid_cpu_hit = mid_cpu >= critical_cpu_c;
+                    let mid_gpu_hit = mid_gpu >= critical_gpu_c;
+                    if mid_cpu_hit || mid_gpu_hit {
+                        hi = mid;
+                        hit_node = match (mid_cpu_hit, mid_gpu_hit) {
+                            (false, true) => ThermalNode::Gpu,
+                            (true, _) => ThermalNode::Cpu,
+                            (false, false) => unreachable!(),
+                        };
+                    } else {
+                        lo = mid;
+                    }
                 }
-                let (frac, node) = match (cpu_hit, gpu_hit) {
-                    (true, true) if cpu_frac <= gpu_frac => (cpu_frac, ThermalNode::Cpu),
-                    (true, true) => (gpu_frac, ThermalNode::Gpu),
-                    (true, false) => (cpu_frac, ThermalNode::Cpu),
-                    (false, true) => (gpu_frac, ThermalNode::Gpu),
-                    (false, false) => unreachable!(),
-                };
-                let next_elapsed_hit = canonicalize_f64(elapsed_s + dt * frac);
+                let t_lo = elapsed_s + lo;
+                let ratio = eff_step_s / min_tau;
+                let rk4_guard_s = (t_lo * ratio * ratio * ratio * ratio).max(1e-6);
+                let next_elapsed_hit = canonicalize_f64((t_lo - rk4_guard_s).max(0.0));
                 if !next_elapsed_hit.is_finite() {
                     return Err(SolverError::SolverNonConvergence {
                         reason: "non-finite thermal margin elapsed_s".to_owned(),
@@ -1256,7 +1336,7 @@ impl AdversarialPlantEnvelope {
                     });
                 }
                 elapsed_s = next_elapsed_hit;
-                critical_node = Some(node);
+                critical_node = Some(hit_node);
                 break;
             }
 
@@ -1529,5 +1609,111 @@ mod tests {
 
         plant.dust_resistance_multiplier = 0.5;
         assert!(plant.effective_sink_resistance().is_err());
+    }
+
+    #[test]
+    fn f47_thermal_margin_is_strictly_conservative_vs_fine_rk4_reference() {
+        let solver = BackwardEulerSolver::default();
+        let mut plant = AdversarialPlantEnvelope {
+            cpu_temp_c: 78.0,
+            gpu_temp_c: 72.0,
+            heatsink_temp_c: 65.0,
+            ..Default::default()
+        };
+        plant.apply_profile(AdversarialProfile::WorstCaseAmbient {
+            ambient_temp_c: 42.0,
+        });
+        plant.apply_profile(AdversarialProfile::FanStuckZero);
+        plant.apply_profile(AdversarialProfile::SuddenLoadStep {
+            cpu_power_w: 145.0,
+            gpu_power_w: 150.0,
+        });
+
+        let critical_cpu_c = 105.0;
+        let critical_gpu_c = 95.0;
+
+        // Compute fine-grid independent RK4 reference crossing time with dt = 1e-4 s.
+        let p = plant.params;
+        let r_sa = plant.effective_sink_resistance().unwrap();
+        let g_cs = 1.0 / p.r_cpu_to_sink_k_per_w;
+        let g_gs = 1.0 / p.r_gpu_to_sink_k_per_w;
+        let g_sa = 1.0 / r_sa;
+        let dt_ref = 1e-4_f64;
+        let mut tc = plant.cpu_temp_c;
+        let mut tg = plant.gpu_temp_c;
+        let mut ts = plant.heatsink_temp_c;
+        let mut t_ref = 0.0_f64;
+        let mut ref_crossing_s = None;
+        for step in 0..600_000u64 {
+            let (ntc, ntg, nts) = AdversarialPlantEnvelope::step_rk4_3node_precomputed(
+                p,
+                plant.cpu_power_w,
+                plant.gpu_power_w,
+                plant.ambient_temp_c,
+                g_cs,
+                g_gs,
+                g_sa,
+                tc,
+                tg,
+                ts,
+                dt_ref,
+            )
+            .unwrap();
+            let next_t = ((step + 1) as f64) * dt_ref;
+            let cpu_hit = ntc >= critical_cpu_c;
+            let gpu_hit = ntg >= critical_gpu_c;
+            if cpu_hit || gpu_hit {
+                let cpu_frac = if cpu_hit && ntc > tc {
+                    ((critical_cpu_c - tc) / (ntc - tc)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let gpu_frac = if gpu_hit && ntg > tg {
+                    ((critical_gpu_c - tg) / (ntg - tg)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let frac = match (cpu_hit, gpu_hit) {
+                    (true, true) => cpu_frac.min(gpu_frac),
+                    (true, false) => cpu_frac,
+                    (false, true) => gpu_frac,
+                    (false, false) => unreachable!(),
+                };
+                ref_crossing_s = Some(t_ref + frac * dt_ref);
+                break;
+            }
+            tc = ntc;
+            tg = ntg;
+            ts = nts;
+            t_ref = next_t;
+        }
+        let reference_rk4_crossing_time_s =
+            ref_crossing_s.expect("reference RK4 must cross critical threshold");
+
+        for step_s in [0.25_f64, 0.1_f64, 0.05_f64] {
+            let reported = plant
+                .evaluate_thermal_margin(
+                    &solver,
+                    15.0,
+                    1.5,
+                    2.0,
+                    critical_cpu_c,
+                    critical_gpu_c,
+                    step_s,
+                    60.0,
+                )
+                .unwrap();
+            assert!(reported.critical_node.is_some());
+            assert!(
+                reported.thermal_margin_s <= reference_rk4_crossing_time_s,
+                "step_s={step_s}: reported margin ({}) exceeded fine RK4 reference ({reference_rk4_crossing_time_s})",
+                reported.thermal_margin_s
+            );
+            assert!(
+                reference_rk4_crossing_time_s - reported.thermal_margin_s < 1e-3,
+                "step_s={step_s}: reported margin ({}) too far below reference ({reference_rk4_crossing_time_s})",
+                reported.thermal_margin_s
+            );
+        }
     }
 }
