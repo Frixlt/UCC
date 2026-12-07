@@ -571,9 +571,15 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          PKGS=(arch-pages-site/arch/x86_64/*.pkg.tar.zst)
+          SIGS=(arch-pages-site/arch/x86_64/*.pkg.tar.zst.sig)
+          if ! { [ "${#PKGS[@]}" -eq 2 ] && [ "${#SIGS[@]}" -eq 2 ]; }; then
+            echo "Expected 2 Arch packages and 2 signatures, found ${#PKGS[@]} package(s) and ${#SIGS[@]} signature(s)." >&2
+            exit 1
+          fi
           ASSETS=(
-            arch-pages-site/arch/x86_64/*.pkg.tar.zst
-            arch-pages-site/arch/x86_64/*.pkg.tar.zst.sig
+            "${PKGS[@]}"
+            "${SIGS[@]}"
             arch-pages-site/arch/x86_64/ucc-rusted.gpg
             arch-pages-site/arch/x86_64/KEY_FINGERPRINT.txt
           )

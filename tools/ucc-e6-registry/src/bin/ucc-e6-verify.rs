@@ -129,7 +129,7 @@ fn read_seed_secret(
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(ucc_e6_registry::unix_nofollow_nonblock_flags());
         }
-        let file = opts
+        let mut file = opts
             .open(path)
             .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?;
         let meta = file
@@ -138,16 +138,22 @@ fn read_seed_secret(
         if !meta.is_file() {
             return Err(format!("{file_flag} `{path}` must be a regular file"));
         }
-        let mut buf = Zeroizing::new(Vec::with_capacity(MAX_SEED_FILE_BYTES + 1));
-        file.take(MAX_SEED_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?;
-        if buf.len() > MAX_SEED_FILE_BYTES {
+        let mut buf = Zeroizing::new([0u8; MAX_SEED_FILE_BYTES + 1]);
+        let mut len = 0usize;
+        while len < buf.len() {
+            match file.read(&mut buf[len..]) {
+                Ok(0) => break,
+                Ok(n) => len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("failed to read {file_flag} `{path}`: {e}")),
+            }
+        }
+        if len > MAX_SEED_FILE_BYTES {
             return Err(format!(
                 "{file_flag} `{path}` exceeds maximum allowed size of {MAX_SEED_FILE_BYTES} bytes"
             ));
         }
-        let raw = std::str::from_utf8(&buf).map_err(|_| {
+        let raw = std::str::from_utf8(&buf[..len]).map_err(|_| {
             format!("invalid seed in {file_flag} `{path}`: file is not valid UTF-8")
         })?;
         return decode_hex_fixed_zeroizing::<SEED_LEN>(raw.trim(), file_flag)
@@ -855,5 +861,40 @@ mod tests {
                 "unexpected symlink seed error: {err_symlink}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_seed_secret_rejects_fifo_without_blocking() {
+        let dir = TempDirGuard::new("ucc_e6_cli_seed_fifo");
+        let fifo_path = dir.path().join("seed.fifo");
+        let status = match std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+        {
+            Ok(status) => status,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => panic!("failed to invoke mkfifo: {e}"),
+        };
+        if !status.success() {
+            return;
+        }
+
+        let mut flags = BTreeMap::new();
+        flags.insert(
+            "--ed25519-seed-file".to_string(),
+            fifo_path.to_string_lossy().into_owned(),
+        );
+        let start = std::time::Instant::now();
+        let err = read_seed_secret(&flags, "--ed25519-seed-file", "UCC_E6_UNUSED_ENV")
+            .expect_err("FIFO seed path must be rejected fail-closed");
+        assert!(
+            err.contains("must be a regular file") && err.contains("--ed25519-seed-file"),
+            "unexpected FIFO seed error: {err}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "FIFO rejection must complete without blocking"
+        );
     }
 }

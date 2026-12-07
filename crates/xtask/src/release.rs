@@ -227,7 +227,7 @@ fn first_shell_token_span(s: &str) -> Result<Option<(usize, usize)>, String> {
         }
         return Ok(Some((start, i)));
     }
-    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b')' {
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b')' && bytes[i] != b';' {
         i += 1;
     }
     Ok((start < i).then_some((start, i)))
@@ -251,18 +251,18 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     let mut release_var_count = 0usize;
     for line in &mut lines {
         let code = crate::strip_toml_comment(line);
-        let indent_len = code.len() - code.trim_start().len();
-        let indent = &code[..indent_len];
-        let code_trimmed_end = code.trim_end();
-        let ws_before_comment = &code[code_trimmed_end.len()..];
         let comment_suffix = &line[code.len()..];
-        let trimmed = &code_trimmed_end[indent_len..];
-        if trimmed.starts_with("_release_sha256=") {
-            *line = if comment_suffix.is_empty() {
-                format!("{indent}_release_sha256='{normalized}'")
+        if let Some(rest) = code.strip_prefix("_release_sha256=") {
+            let tok_end = if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                0
             } else {
-                format!("{indent}_release_sha256='{normalized}'{ws_before_comment}{comment_suffix}")
+                match first_shell_token_span(rest)? {
+                    Some((_, end)) => end,
+                    None => 0,
+                }
             };
+            let trailing = &rest[tok_end..];
+            *line = format!("_release_sha256='{normalized}'{trailing}{comment_suffix}");
             release_var_count += 1;
         }
     }
@@ -706,6 +706,30 @@ prepare() {
         assert!(
             dup_sha256.contains("Duplicate --sha256 flag"),
             "expected duplicate --sha256 error, got: {dup_sha256}"
+        );
+    }
+
+    #[test]
+    fn rewrite_pkgbuild_release_sha256_only_matches_col0_and_preserves_trailing_commands() {
+        let content = concat!(
+            "pkgname=ucc-rusted\n",
+            "_release_sha256='SKIP'; export _release_sha256 # keep comment\n",
+            "build() {\n",
+            "  _release_sha256='local-value'\n",
+            "}\n",
+        );
+        let updated = rewrite_pkgbuild_sha256(content, SAMPLE_HASH_A).unwrap();
+        assert_eq!(
+            updated,
+            format!(
+                "pkgname=ucc-rusted\n_release_sha256='{SAMPLE_HASH_A}'; export _release_sha256 # keep comment\nbuild() {{\n  _release_sha256='local-value'\n}}\n"
+            )
+        );
+
+        let unquoted = "pkgname=ucc-rusted\n_release_sha256=SKIP; echo ok # note\n";
+        assert_eq!(
+            rewrite_pkgbuild_sha256(unquoted, SAMPLE_HASH_A).unwrap(),
+            format!("pkgname=ucc-rusted\n_release_sha256='{SAMPLE_HASH_A}'; echo ok # note\n")
         );
     }
 }

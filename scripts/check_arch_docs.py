@@ -241,7 +241,7 @@ LEAK_GUARD_CLEANROOM_PREFIX = "tools/cleanroom-stubs/"
 LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
 _ASCII_LOWER_TABLE = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
 _IASL_COMMENT_RE = re.compile(
-    rb'"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|//[^\r\n]*|/\*.*?\*/',
+    rb'"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])\'|//[^\r\n]*|/\*.*?\*/',
     re.DOTALL,
 )
 _DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
@@ -1297,8 +1297,6 @@ def _decompress_png_metadata_chunk(
     try:
         dec = zlib.decompressobj()
         decompressed = dec.decompress(compressed, max_output)
-        if not dec.eof and len(decompressed) < max_output:
-            decompressed += dec.flush(max_output - len(decompressed))
     except zlib.error:
         return False, None
     if not dec.eof or dec.unused_data:
@@ -1307,13 +1305,13 @@ def _decompress_png_metadata_chunk(
 
 
 def _scan_png_compressed_metadata_for_leaks(
-    data: bytes, *, metadata_budget: list[int] | None = None
+    data: bytes, *, metadata_budget: list[int] | None = None, start_offset: int = 0
 ) -> str | None:
     """Scan PNG zTXt/iCCP/compressed iTXt chunks for ACPI/ASL leaks or oversized uncompressed metadata."""
-    if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
-        return None
-    offset = 8
     total = len(data)
+    if start_offset < 0 or total - start_offset < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n", start_offset):
+        return None
+    offset = start_offset + 8
     metadata_bytes = metadata_budget[0] if metadata_budget is not None else 0
     while offset + 12 <= total:
         length = struct.unpack_from(">I", data, offset)[0]
@@ -2347,6 +2345,7 @@ def check_firmware_leak_guard(
                 errors.append(
                     f"Leak-Guard (B5): ACPI `DSDT`/`SSDT` token forbidden in cleanroom stubs: `{rel_posix}`."
                 )
+        outer_png_validated = False
         if is_binary and len(data) >= LEAK_GUARD_MAX_BINARY_BYTES:
             if not rel_posix.startswith(LEAK_GUARD_ALLOWED_BINARY_DIRS):
                 errors.append(
@@ -2358,6 +2357,8 @@ def check_firmware_leak_guard(
                 errors.append(
                     f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) in allowed directory lacks allowlisted image extension/magic bytes: `{rel_posix}`."
                 )
+            elif suffix == ".png":
+                outer_png_validated = True
 
         if is_binary:
             acpi_sig = _find_acpi_binary_signature(data)
@@ -2365,20 +2366,20 @@ def check_firmware_leak_guard(
                 errors.append(
                     f"Leak-Guard (B5): ACPI `{acpi_sig}` binary table header detected: `{rel_posix}`."
                 )
-            if len(data) < LEAK_GUARD_MAX_BINARY_BYTES or suffix not in (".png", ".ico", ".icns"):
-                png_sig = b"\x89PNG\r\n\x1a\n"
-                png_pos = data.find(png_sig)
-                if png_pos != -1:
-                    png_meta_budget = [0]
-                    while png_pos != -1:
-                        png_meta_err = _scan_png_compressed_metadata_for_leaks(
-                            data if png_pos == 0 else data[png_pos:],
-                            metadata_budget=png_meta_budget,
-                        )
-                        if png_meta_err is not None:
-                            errors.append(f"Leak-Guard (B5): {png_meta_err}: `{rel_posix}`.")
-                            break
-                        png_pos = data.find(png_sig, png_pos + len(png_sig))
+            png_sig = b"\x89PNG\r\n\x1a\n"
+            png_pos = data.find(png_sig, len(png_sig) if outer_png_validated else 0)
+            if png_pos != -1:
+                png_meta_budget = [0]
+                while png_pos != -1:
+                    png_meta_err = _scan_png_compressed_metadata_for_leaks(
+                        data,
+                        metadata_budget=png_meta_budget,
+                        start_offset=png_pos,
+                    )
+                    if png_meta_err is not None:
+                        errors.append(f"Leak-Guard (B5): {png_meta_err}: `{rel_posix}`.")
+                        break
+                    png_pos = data.find(png_sig, png_pos + len(png_sig))
 
         # Strip NUL bytes, ASCII-lowercase, and strip IASL /* ... */ and // comments (string-aware).
         asl_raw, asl_stripped = _normalize_asl_bytes(data, has_nul=has_nul)
@@ -2483,63 +2484,93 @@ def check_repo_consistency(
 
     if toml_data is not None:
         errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
-        if mode == "design" and ((repo_root / TRUST_ANCHORS_REL).exists() or (repo_root / TRUST_ANCHORS_REL).is_symlink()):
-            resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
-            if resolved_ta is None:
-                errors.append(f"Design evidence check: trust anchors `{TRUST_ANCHORS_REL}` does not resolve inside repo root.")
+        if mode == "design":
+            reqs = toml_data.get("requirement")
+            has_evidence_refs = False
+            if isinstance(reqs, list):
+                for req in reqs:
+                    if not isinstance(req, dict):
+                        continue
+                    if req.get("evidence_status") == "verified" or req.get("status") == "verified":
+                        has_evidence_refs = True
+                        break
+                    ev_list = req.get("evidence")
+                    if isinstance(ev_list, list):
+                        for item in ev_list:
+                            if not isinstance(item, str):
+                                continue
+                            item_s = item.strip()
+                            if item_s.startswith("evidence:") or _extract_signed_evidence_rel(item_s) is not None:
+                                has_evidence_refs = True
+                                break
+                    if has_evidence_refs:
+                        break
+            ta_candidate = repo_root / TRUST_ANCHORS_REL
+            if not (ta_candidate.exists() or ta_candidate.is_symlink()):
+                if has_evidence_refs:
+                    errors.append(
+                        f"Design evidence check: missing trust anchors `{TRUST_ANCHORS_REL}` required to verify referenced evidence."
+                    )
             else:
-                design_anchors, design_anchor_errs = _load_trust_anchors(resolved_ta)
-                if design_anchor_errs:
-                    errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)
+                resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
+                if resolved_ta is None:
+                    errors.append(f"Design evidence check: trust anchors `{TRUST_ANCHORS_REL}` does not resolve inside repo root.")
                 else:
-                    max_rank = max(RELEASE_ORDER.values())
-                    design_sha_cache: dict[Path, str] = {}
-                    reqs = toml_data.get("requirement")
-                    if isinstance(reqs, list):
-                        for req in reqs:
-                            if not isinstance(req, dict):
-                                continue
-                            req_id = req.get("id", "<unknown>")
-                            req_rel = req.get("release")
-                            if not isinstance(req_rel, str) or req_rel not in RELEASE_ORDER:
-                                continue
-                            evidence = req.get("evidence")
-                            if not isinstance(evidence, list):
-                                continue
-                            req_is_verified = (
-                                req.get("status") == "verified"
-                                or req.get("evidence_status") == "verified"
-                            )
-                            for item in evidence:
-                                if not isinstance(item, str):
+                    design_anchors, design_anchor_errs = _load_trust_anchors(resolved_ta)
+                    if design_anchor_errs:
+                        errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)
+                    else:
+                        max_rank = max(RELEASE_ORDER.values())
+                        design_sha_cache: dict[Path, str] = {}
+                        if isinstance(reqs, list):
+                            for req in reqs:
+                                if not isinstance(req, dict):
                                     continue
-                                item_stripped = item.strip()
-                                ev_rel = _extract_signed_evidence_rel(item_stripped)
-                                if ev_rel is None:
-                                    if req_is_verified and item_stripped.startswith("evidence:"):
-                                        raw_ev = item_stripped[len("evidence:") :].strip()
-                                        errors.append(
-                                            f"Design evidence check `{req_id}` (`{raw_ev}`): evidence path must end with `.evidence.json` and resolve inside repo root."
-                                        )
+                                req_id = req.get("id", "<unknown>")
+                                req_rel = req.get("release")
+                                if not isinstance(req_rel, str) or req_rel not in RELEASE_ORDER:
                                     continue
-                                errors.extend(
-                                    _verify_signed_evidence_record(
-                                        req_id=req_id,
-                                        req_rank=RELEASE_ORDER[req_rel],
-                                        target_release=req_rel,
-                                        target_rank=max_rank,
-                                        evidence_rel=ev_rel,
-                                        repo_root=repo_root,
-                                        anchors=design_anchors,
-                                        expected_revision=None,
-                                        has_git=False,
-                                        git_cache={},
-                                        artifact_sha_cache=design_sha_cache,
-                                        verify_revision=False,
-                                        verify_signature=False,
-                                        prefix_label="Design evidence check",
-                                    )
+                                evidence = req.get("evidence")
+                                if not isinstance(evidence, list):
+                                    continue
+                                req_is_verified = (
+                                    req.get("status") == "verified"
+                                    or req.get("evidence_status") == "verified"
                                 )
+                                for item in evidence:
+                                    if not isinstance(item, str):
+                                        continue
+                                    item_stripped = item.strip()
+                                    ev_rel = _extract_signed_evidence_rel(item_stripped)
+                                    if ev_rel is None:
+                                        if req_is_verified:
+                                            raw_ev = (
+                                                item_stripped[len("evidence:") :].strip()
+                                                if item_stripped.startswith("evidence:")
+                                                else item_stripped
+                                            )
+                                            errors.append(
+                                                f"Design evidence check `{req_id}` (`{raw_ev}`): evidence path must end with `.evidence.json` and resolve inside repo root."
+                                            )
+                                        continue
+                                    errors.extend(
+                                        _verify_signed_evidence_record(
+                                            req_id=req_id,
+                                            req_rank=RELEASE_ORDER[req_rel],
+                                            target_release=req_rel,
+                                            target_rank=max_rank,
+                                            evidence_rel=ev_rel,
+                                            repo_root=repo_root,
+                                            anchors=design_anchors,
+                                            expected_revision=None,
+                                            has_git=False,
+                                            git_cache={},
+                                            artifact_sha_cache=design_sha_cache,
+                                            verify_revision=False,
+                                            verify_signature=False,
+                                            prefix_label="Design evidence check",
+                                        )
+                                    )
 
     # 4. Verify all gate IDs referenced in Master Plan, Migration Plan & v1.1 ADRs/Feasibility exist in FINAL_ROADMAP.md
     migration_text = (repo_root / MIGRATION_REL).read_text(encoding="utf-8")

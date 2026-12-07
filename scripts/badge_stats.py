@@ -168,91 +168,7 @@ def parse_ctest_junit(xml_text: str, *, require_passing: bool = True) -> CTestSt
 _RUST_CHAR_LITERAL_RE = re.compile(
     r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\r\n])'"
 )
-_RUST_COMMENT_TOKEN_RE = re.compile(r'//|/\*|"|\'|(?:[bc])?r#*"')
 _RUST_ZBUS_TOKEN_RE = re.compile(r'//|/\*|#\[zbus\(|#\[cfg\(test\)\]|"|\'|(?:[bc])?r#*"|[()]')
-
-
-def _strip_rust_comments(text: str) -> str:
-    """Remove Rust `//` line comments and (possibly nested) `/* ... */` block comments."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        m = _RUST_COMMENT_TOKEN_RE.search(text, i)
-        if m is None:
-            out.append(text[i:])
-            break
-        if m.start() > i:
-            out.append(text[i : m.start()])
-        i = m.start()
-        ch = text[i]
-        prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
-
-        # Rust raw string literals: [bc]?r(#*)"..."\1
-        if not prev_is_ident and (
-            ch == "r" or (ch in ("b", "c") and i + 1 < n and text[i + 1] == "r")
-        ):
-            prefix_end = i + 1 if ch == "r" else i + 2
-            j = prefix_end
-            while j < n and text[j] == "#":
-                j += 1
-            if j < n and text[j] == '"':
-                hashes = j - prefix_end
-                closing = '"' + ("#" * hashes)
-                end_idx = text.find(closing, j + 1)
-                if end_idx == -1:
-                    out.append(text[i:])
-                    i = n
-                else:
-                    end_pos = end_idx + len(closing)
-                    out.append(text[i:end_pos])
-                    i = end_pos
-                continue
-
-        # Rust char and byte-char literals: '(?:\\.|[^'\\])'
-        if ch == "'":
-            char_match = _RUST_CHAR_LITERAL_RE.match(text, i)
-            if char_match is not None:
-                out.append(char_match.group(0))
-                i = char_match.end()
-                continue
-
-        if ch == '"':
-            out.append(ch)
-            i += 1
-            while i < n:
-                c = text[i]
-                out.append(c)
-                i += 1
-                if c == "\\" and i < n:
-                    out.append(text[i])
-                    i += 1
-                elif c == '"':
-                    break
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            i += 2
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    if text[i] == "\n":
-                        out.append("\n")
-                    i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
 
 
 def _clean_rust_for_zbus(text: str) -> str:
@@ -633,6 +549,8 @@ def _resolve_commit_sha(repo_dir: str, sha: str) -> str:
 def cmd_check_freshness(args: argparse.Namespace) -> int:
     meta_path = Path(args.existing_meta)
     existing_meta = None
+    if meta_path.exists() and not meta_path.is_file():
+        raise ValueError(f"Invalid existing_meta ({meta_path}): expected regular file")
     if meta_path.is_file():
         existing_meta = _load_json_dict(meta_path, "existing_meta")
 

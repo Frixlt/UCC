@@ -31,7 +31,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{
@@ -936,7 +936,7 @@ impl DurableTrustFloor {
     /// OS-level exclusive sidecar file lock (`create_new` + `write` + `sync_all` + `rename` +
     /// parent dir `sync_all`).
     pub fn save_atomic(&self, path: &Path) -> Result<(), RegistryError> {
-        type PathLockMap = Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>;
+        type PathLockMap = Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>;
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         static SAVE_LOCKS: OnceLock<PathLockMap> = OnceLock::new();
         self.validate_fields()?;
@@ -961,17 +961,28 @@ impl DurableTrustFloor {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        let canonical_parent = fs::canonicalize(parent).map_err(|e| RegistryError::IoError {
+            reason: format!(
+                "failed to canonicalize parent directory {}: {e}",
+                parent.display()
+            ),
+        })?;
         let mut lock_name = OsString::from(".");
         lock_name.push(file_name);
         lock_name.push(".lock");
-        let lock_path = parent.join(lock_name);
+        let lock_path = parent.join(&lock_name);
+        let lock_key = canonical_parent.join(lock_name);
         let path_lock = {
             let table = SAVE_LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
             let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(
-                map.entry(lock_path.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
+            map.retain(|_, w| w.strong_count() > 0);
+            if let Some(existing) = map.get(&lock_key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(Mutex::new(()));
+                map.insert(lock_key, Arc::downgrade(&fresh));
+                fresh
+            }
         };
         let _save_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(meta) = fs::symlink_metadata(&lock_path) {
@@ -6633,6 +6644,164 @@ mod tests {
             Err(RegistryError::FingerprintMismatch {
                 key_id: k1.key_id().to_string(),
             })
+        );
+    }
+
+    #[test]
+    fn insert_verified_record_rejects_duplicate_record_id_without_advancing_epoch() {
+        let signer =
+            MaintainerSigner::from_seed_refs("dup-rec-signer", &[0xe7u8; 32], &[0xf7u8; 32])
+                .unwrap();
+        let mut reg = TrustedE6Registry::new();
+        reg.register_public_key(
+            signer.key_id(),
+            "release-maintainer",
+            signer.ed25519_public_key_hex(),
+            signer.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+
+        let rec1 = signer
+            .sign_record(
+                "rec-dup-001",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                reg.registry_epoch(),
+                "initial record",
+            )
+            .unwrap();
+        reg.insert_verified_record(rec1.clone())
+            .expect("initial insert_verified_record must succeed");
+        let epoch_after_first = reg.registry_epoch();
+        assert_eq!(reg.records().len(), 1);
+
+        let rec2 = signer
+            .sign_record(
+                "rec-dup-001",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                epoch_after_first,
+                "duplicate record_id at newer epoch",
+            )
+            .unwrap();
+        assert_eq!(
+            reg.insert_verified_record(rec2),
+            Err(RegistryError::DuplicateRecordId {
+                record_id: "rec-dup-001".to_string(),
+            })
+        );
+        assert_eq!(
+            reg.registry_epoch(),
+            epoch_after_first,
+            "registry_epoch must remain unchanged on DuplicateRecordId"
+        );
+        assert_eq!(reg.records().len(), 1);
+        assert_eq!(reg.records().get("rec-dup-001"), Some(&rec1));
+    }
+
+    #[test]
+    fn durable_trust_floor_save_atomic_serializes_concurrent_aliased_paths() {
+        let dir = TempDirGuard::new("ucc_e6_floor_concurrent_alias");
+        let subdir = dir.path().join("sub");
+        fs::create_dir(&subdir).unwrap();
+        let canonical_path = dir.path().join("trust_floor.json");
+        let dot_aliased_path = dir.path().join(".").join("trust_floor.json");
+        let parent_aliased_path = subdir.join("..").join("trust_floor.json");
+        assert_ne!(canonical_path.as_os_str(), dot_aliased_path.as_os_str());
+        assert_ne!(canonical_path, parent_aliased_path);
+
+        let threads = 9usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+
+        let outcomes: Vec<Result<(), RegistryError>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for idx in 0..threads {
+                let path = match idx % 3 {
+                    0 => canonical_path.as_path(),
+                    1 => dot_aliased_path.as_path(),
+                    _ => parent_aliased_path.as_path(),
+                };
+                let bar = std::sync::Arc::clone(&barrier);
+                handles.push(s.spawn(move || {
+                    let floor =
+                        DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, idx as u64 + 1).unwrap();
+                    bar.wait();
+                    floor.save_atomic(path)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let mut ok_count = 0usize;
+        for res in outcomes {
+            match res {
+                Ok(()) => ok_count += 1,
+                Err(RegistryError::RollbackDetected { .. }) => {}
+                Err(other) => {
+                    panic!("unexpected concurrent aliased save_atomic error: {other:?}")
+                }
+            }
+        }
+        assert!(ok_count >= 1, "at least one concurrent save must succeed");
+
+        let final_floor = DurableTrustFloor::load(&canonical_path).unwrap();
+        assert_eq!(final_floor.last_registry_epoch, threads as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_trust_floor_load_and_save_atomic_reject_fifo_without_blocking() {
+        let dir = TempDirGuard::new("ucc_e6_floor_fifo");
+        let fifo_floor_path = dir.path().join("trust_floor.json");
+        let status = match std::process::Command::new("mkfifo")
+            .arg(&fifo_floor_path)
+            .status()
+        {
+            Ok(status) => status,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("failed to invoke mkfifo: {e}"),
+        };
+        if !status.success() {
+            return;
+        }
+
+        let floor = DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, 2).unwrap();
+        let start = std::time::Instant::now();
+        assert!(matches!(
+            DurableTrustFloor::load(&fifo_floor_path),
+            Err(RegistryError::IoError { ref reason })
+                if reason.contains("is not a regular file")
+        ));
+        assert!(matches!(
+            floor.save_atomic(&fifo_floor_path),
+            Err(RegistryError::IoError { ref reason })
+                if reason.contains("is not a regular file")
+        ));
+
+        let dir_lock_fifo = TempDirGuard::new("ucc_e6_floor_lock_fifo");
+        let fifo_lock_path = dir_lock_fifo.path().join(".trust_floor.json.lock");
+        let lock_status = std::process::Command::new("mkfifo")
+            .arg(&fifo_lock_path)
+            .status()
+            .expect("mkfifo already verified available");
+        assert!(lock_status.success(), "mkfifo for lock path must succeed");
+        let floor_under_fifo_lock = dir_lock_fifo.path().join("trust_floor.json");
+        assert!(matches!(
+            floor.save_atomic(&floor_under_fifo_lock),
+            Err(RegistryError::IoError { ref reason })
+                if reason.contains("is not a regular file")
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "FIFO rejection must complete without blocking"
         );
     }
 }

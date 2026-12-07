@@ -191,9 +191,11 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     let mut loaded_files: Vec<(String, String, Option<String>)> =
         Vec::with_capacity(rs_files.len());
     let mut alias_pairs: Vec<(String, String)> = Vec::new();
-    let mut transparent_generics: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
-    let mut generic_apps: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut transparent_generics: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<usize>,
+    > = std::collections::BTreeMap::new();
+    let mut generic_apps: Vec<GenericAliasApp> = Vec::new();
     for path in &rs_files {
         let rel_str = path
             .strip_prefix(repo_root)
@@ -219,7 +221,7 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
             Err(err) => io_errors.push(format!("{rel_str}: {err}")),
         }
     }
-    finalize_generic_alias_apps(&mut alias_pairs, &transparent_generics, &generic_apps);
+    finalize_generic_alias_apps(&mut alias_pairs, &mut transparent_generics, &generic_apps);
     let global_instant_aliases = resolve_instant_aliases(&alias_pairs);
 
     let mut violations = Vec::new();
@@ -285,23 +287,33 @@ fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn line_has_clock_hygiene_marker_in_comment(line: &str) -> bool {
-    if !line.contains(CLOCK_HYGIENE_ALLOW_MARKER) {
+fn line_has_clock_hygiene_marker_in_comment(raw_line: &str, stripped_line: &str) -> bool {
+    if !raw_line.contains(CLOCK_HYGIENE_ALLOW_MARKER) {
         return false;
     }
-    let raw_count = line.matches(CLOCK_HYGIENE_ALLOW_MARKER).count();
-    let stripped = preprocess_rust_source(line, false, false);
-    let stripped_count = stripped.matches(CLOCK_HYGIENE_ALLOW_MARKER).count();
+    let raw_count = raw_line.matches(CLOCK_HYGIENE_ALLOW_MARKER).count();
+    let stripped_count = stripped_line.matches(CLOCK_HYGIENE_ALLOW_MARKER).count();
     raw_count > stripped_count
 }
 
-fn has_clock_hygiene_marker(lines: &[&str], start_line: usize, end_line: usize) -> bool {
-    if start_line == 0 || start_line > lines.len() {
+fn has_clock_hygiene_marker(
+    raw_lines: &[&str],
+    stripped_lines: &[&str],
+    start_line: usize,
+    end_line: usize,
+) -> bool {
+    if start_line == 0 || start_line > raw_lines.len() {
         return false;
     }
-    let last_line = end_line.clamp(start_line, lines.len());
-    for line in &lines[start_line - 1..last_line] {
-        if line_has_clock_hygiene_marker_in_comment(line) {
+    let last_line = end_line.clamp(start_line, raw_lines.len());
+    for (idx, raw_line) in raw_lines
+        .iter()
+        .enumerate()
+        .take(last_line)
+        .skip(start_line - 1)
+    {
+        let stripped_line = stripped_lines.get(idx).copied().unwrap_or("");
+        if line_has_clock_hygiene_marker_in_comment(raw_line, stripped_line) {
             return true;
         }
     }
@@ -309,11 +321,12 @@ fn has_clock_hygiene_marker(lines: &[&str], start_line: usize, end_line: usize) 
     let mut idx = start_line - 1;
     while idx > 0 {
         idx -= 1;
-        let trimmed = lines[idx].trim();
-        if trimmed.is_empty() {
+        if raw_lines[idx].trim().is_empty() {
             continue;
         }
-        return line_has_clock_hygiene_marker_in_comment(trimmed);
+        let raw_line = raw_lines[idx];
+        let stripped_line = stripped_lines.get(idx).copied().unwrap_or("");
+        return line_has_clock_hygiene_marker_in_comment(raw_line, stripped_line);
     }
     false
 }
@@ -523,7 +536,9 @@ fn extract_type_param_names(header: &str) -> Vec<String> {
             continue;
         }
         if let Some((first, _)) = read_rust_ident(p.as_bytes(), 0) {
-            if first != "const" {
+            if first == "const" {
+                params.push(String::new());
+            } else {
                 params.push(first.to_string());
             }
         }
@@ -651,14 +666,24 @@ fn extract_type_rhs_target(raw_rhs: &str) -> Option<TypeRhsTarget<'_>> {
     }
 }
 
+struct GenericAliasApp {
+    alias_name: String,
+    type_params: Vec<String>,
+    ctor: String,
+    args: Vec<String>,
+}
+
 fn record_type_alias_rhs(
     alias_name: &str,
     type_params: &[String],
     rhs: &str,
     active_impl_target: Option<&str>,
     pairs: &mut Vec<(String, String)>,
-    transparent_generics: &mut std::collections::BTreeMap<String, usize>,
-    generic_apps: &mut Vec<(String, String, Vec<String>)>,
+    transparent_generics: &mut std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<usize>,
+    >,
+    generic_apps: &mut Vec<GenericAliasApp>,
 ) {
     let Some(target) = extract_type_rhs_target(rhs) else {
         return;
@@ -677,16 +702,18 @@ fn record_type_alias_rhs(
                         generic_apps,
                     );
                 }
-            } else if let Some(param_idx) = type_params.iter().position(|p| p == tok) {
-                transparent_generics.insert(alias_name.to_string(), param_idx);
+            } else if let Some(param_idx) =
+                type_params.iter().position(|p| !p.is_empty() && p == tok)
+            {
+                transparent_generics
+                    .entry(alias_name.to_string())
+                    .or_default()
+                    .insert(param_idx);
             } else if !tok.is_empty() && tok != alias_name {
                 pairs.push((alias_name.to_string(), tok.to_string()));
             }
         }
         TypeRhsTarget::Applied(ctor, args) => {
-            if !ctor.is_empty() && ctor != alias_name && !type_params.iter().any(|p| p == ctor) {
-                pairs.push((alias_name.to_string(), ctor.to_string()));
-            }
             let resolved_args: Vec<String> = args
                 .into_iter()
                 .map(|arg| {
@@ -697,42 +724,134 @@ fn record_type_alias_rhs(
                     }
                 })
                 .collect();
-            generic_apps.push((alias_name.to_string(), ctor.to_string(), resolved_args));
+            generic_apps.push(GenericAliasApp {
+                alias_name: alias_name.to_string(),
+                type_params: type_params.to_vec(),
+                ctor: ctor.to_string(),
+                args: resolved_args,
+            });
         }
     }
 }
 
 fn finalize_generic_alias_apps(
     pairs: &mut Vec<(String, String)>,
-    transparent_generics: &std::collections::BTreeMap<String, usize>,
-    generic_apps: &[(String, String, Vec<String>)],
+    transparent_generics: &mut std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<usize>,
+    >,
+    generic_apps: &[GenericAliasApp],
 ) {
-    for (alias_name, ctor, args) in generic_apps {
-        let mut cur_ctor = ctor.clone();
-        let mut cur_args = args.clone();
-        for _ in 0..16 {
-            let Some(&param_idx) = transparent_generics.get(&cur_ctor) else {
-                break;
-            };
-            let Some(arg_str) = cur_args.get(param_idx) else {
-                break;
-            };
-            let Some(parsed) = extract_type_rhs_target(arg_str) else {
-                break;
-            };
-            match parsed {
-                TypeRhsTarget::Simple(tok) => {
-                    if !tok.is_empty() && tok != alias_name {
-                        pairs.push((alias_name.clone(), tok.to_string()));
+    // Fixed-point loop propagating transparent generic aliases through direct alias `pairs`
+    // (e.g. `use m::Id as IdAlias`) and multi-step `generic_apps` (e.g. `type Wrap<T> = Id<T>`)
+    // before resolving concrete applications.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (alias, target) in pairs.iter() {
+            if let Some(indices) = transparent_generics.get(target).cloned() {
+                let entry = transparent_generics.entry(alias.clone()).or_default();
+                for idx in indices {
+                    if entry.insert(idx) {
+                        changed = true;
                     }
-                    break;
                 }
-                TypeRhsTarget::Applied(next_ctor, next_args) => {
-                    if !next_ctor.is_empty() && next_ctor != alias_name {
-                        pairs.push((alias_name.clone(), next_ctor.to_string()));
+            }
+        }
+        for app in generic_apps {
+            if app.type_params.is_empty() {
+                continue;
+            }
+            let mut worklist: Vec<(String, Vec<String>, usize)> =
+                vec![(app.ctor.clone(), app.args.clone(), 0)];
+            while let Some((cur_ctor, cur_args, depth)) = worklist.pop() {
+                if depth >= 16 {
+                    continue;
+                }
+                let Some(indices) = transparent_generics.get(&cur_ctor).cloned() else {
+                    continue;
+                };
+                for param_idx in indices {
+                    let Some(arg_str) = cur_args.get(param_idx) else {
+                        continue;
+                    };
+                    let Some(parsed) = extract_type_rhs_target(arg_str) else {
+                        continue;
+                    };
+                    match parsed {
+                        TypeRhsTarget::Simple(tok) => {
+                            if let Some(outer_idx) = app
+                                .type_params
+                                .iter()
+                                .position(|p| !p.is_empty() && p == tok)
+                            {
+                                if transparent_generics
+                                    .entry(app.alias_name.clone())
+                                    .or_default()
+                                    .insert(outer_idx)
+                                {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        TypeRhsTarget::Applied(next_ctor, next_args) => {
+                            worklist.push((
+                                next_ctor.to_string(),
+                                next_args.into_iter().map(String::from).collect(),
+                                depth + 1,
+                            ));
+                        }
                     }
-                    cur_ctor = next_ctor.to_string();
-                    cur_args = next_args.into_iter().map(String::from).collect();
+                }
+            }
+        }
+    }
+
+    for app in generic_apps {
+        if !app.ctor.is_empty()
+            && app.ctor != app.alias_name
+            && !app.type_params.iter().any(|p| p == &app.ctor)
+        {
+            pairs.push((app.alias_name.clone(), app.ctor.clone()));
+        }
+        let mut worklist: Vec<(String, Vec<String>, usize)> =
+            vec![(app.ctor.clone(), app.args.clone(), 0)];
+        while let Some((cur_ctor, cur_args, depth)) = worklist.pop() {
+            if depth >= 16 {
+                continue;
+            }
+            let Some(indices) = transparent_generics.get(&cur_ctor) else {
+                continue;
+            };
+            for &param_idx in indices {
+                let Some(arg_str) = cur_args.get(param_idx) else {
+                    continue;
+                };
+                let Some(parsed) = extract_type_rhs_target(arg_str) else {
+                    continue;
+                };
+                match parsed {
+                    TypeRhsTarget::Simple(tok) => {
+                        if !tok.is_empty()
+                            && tok != app.alias_name
+                            && !app.type_params.iter().any(|p| p == tok)
+                        {
+                            pairs.push((app.alias_name.clone(), tok.to_string()));
+                        }
+                    }
+                    TypeRhsTarget::Applied(next_ctor, next_args) => {
+                        if !next_ctor.is_empty()
+                            && next_ctor != app.alias_name
+                            && !app.type_params.iter().any(|p| p == next_ctor)
+                        {
+                            pairs.push((app.alias_name.clone(), next_ctor.to_string()));
+                        }
+                        worklist.push((
+                            next_ctor.to_string(),
+                            next_args.into_iter().map(String::from).collect(),
+                            depth + 1,
+                        ));
+                    }
                 }
             }
         }
@@ -749,14 +868,17 @@ fn collect_instant_alias_pairs(preprocessed: &str, pairs: &mut Vec<(String, Stri
         &mut transparent_generics,
         &mut generic_apps,
     );
-    finalize_generic_alias_apps(pairs, &transparent_generics, &generic_apps);
+    finalize_generic_alias_apps(pairs, &mut transparent_generics, &generic_apps);
 }
 
 fn collect_instant_alias_info(
     preprocessed: &str,
     pairs: &mut Vec<(String, String)>,
-    transparent_generics: &mut std::collections::BTreeMap<String, usize>,
-    generic_apps: &mut Vec<(String, String, Vec<String>)>,
+    transparent_generics: &mut std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<usize>,
+    >,
+    generic_apps: &mut Vec<GenericAliasApp>,
 ) {
     let bytes = preprocessed.as_bytes();
     let len = bytes.len();
@@ -1234,6 +1356,10 @@ fn scan_rust_source_for_instant_now(
         return;
     }
     let mut lines: Option<Vec<&str>> = None;
+    let comment_stripped = content
+        .contains(CLOCK_HYGIENE_ALLOW_MARKER)
+        .then(|| preprocess_rust_source(content, false, false));
+    let mut comment_stripped_lines: Option<Vec<&str>> = None;
     let preprocessed_owned;
     let preprocessed = match preprocessed_opt {
         Some(p) => p,
@@ -1504,11 +1630,18 @@ fn scan_rust_source_for_instant_now(
                                 line_num + bytes[end..p2].iter().filter(|&&b| b == b'\n').count();
                             let allowed = in_real_clock_impl_until_depth.is_some()
                                 || in_monotonic_now_until_depth.is_some()
-                                || has_clock_hygiene_marker(
-                                    lines.get_or_insert_with(|| content.lines().collect()),
-                                    line_num,
-                                    method_line,
-                                );
+                                || comment_stripped.as_deref().is_some_and(|stripped| {
+                                    let raw_lines =
+                                        lines.get_or_insert_with(|| content.lines().collect());
+                                    let s_lines = comment_stripped_lines
+                                        .get_or_insert_with(|| stripped.lines().collect());
+                                    has_clock_hygiene_marker(
+                                        raw_lines,
+                                        s_lines,
+                                        line_num,
+                                        method_line,
+                                    )
+                                });
                             if !allowed {
                                 let lines_ref =
                                     lines.get_or_insert_with(|| content.lines().collect());
@@ -1637,11 +1770,13 @@ fn scan_rust_source_for_instant_now(
                     if preceded_by_dot && followed_by_paren {
                         let allowed = in_real_clock_impl_until_depth.is_some()
                             || in_monotonic_now_until_depth.is_some()
-                            || has_clock_hygiene_marker(
-                                lines.get_or_insert_with(|| content.lines().collect()),
-                                line_num,
-                                line_num,
-                            );
+                            || comment_stripped.as_deref().is_some_and(|stripped| {
+                                let raw_lines =
+                                    lines.get_or_insert_with(|| content.lines().collect());
+                                let s_lines = comment_stripped_lines
+                                    .get_or_insert_with(|| stripped.lines().collect());
+                                has_clock_hygiene_marker(raw_lines, s_lines, line_num, line_num)
+                            });
                         if !allowed {
                             let lines_ref = lines.get_or_insert_with(|| content.lines().collect());
                             let snippet = lines_ref
@@ -1724,12 +1859,12 @@ fn extract_toml_array_strings(segment: &str, out: &mut Vec<String>) -> bool {
     false
 }
 
-fn parse_workspace_members_from_toml(content: &str) -> Vec<String> {
+fn parse_workspace_array_from_toml(content: &str, key: &str) -> Vec<String> {
     let mut section: Vec<String> = Vec::new();
-    let mut in_members = false;
-    let mut members = Vec::new();
+    let mut in_array = false;
+    let mut values = Vec::new();
     for (_, stmt) in decode_toml_statements(content) {
-        if !in_members && stmt.starts_with('[') && stmt.ends_with(']') {
+        if !in_array && stmt.starts_with('[') && stmt.ends_with(']') {
             if stmt.starts_with("[[") && stmt.ends_with("]]") {
                 section = vec!["[[".to_string()];
             } else {
@@ -1737,23 +1872,23 @@ fn parse_workspace_members_from_toml(content: &str) -> Vec<String> {
             }
             continue;
         }
-        if !in_members {
+        if !in_array {
             let Some((lhs, rhs)) = split_once_outside_quotes(&stmt, '=') else {
                 continue;
             };
             let lhs_segs = split_toml_key_segments(lhs);
-            let is_members_key = (section.len() == 1
+            let is_target_key = (section.len() == 1
                 && section[0] == "workspace"
                 && lhs_segs.len() == 1
-                && lhs_segs[0] == "members")
+                && lhs_segs[0] == key)
                 || (section.is_empty()
                     && lhs_segs.len() == 2
                     && lhs_segs[0] == "workspace"
-                    && lhs_segs[1] == "members");
-            if is_members_key {
+                    && lhs_segs[1] == key);
+            if is_target_key {
                 if let Some(after_bracket) = rhs.trim_start().strip_prefix('[') {
-                    if !extract_toml_array_strings(after_bracket, &mut members) {
-                        in_members = true;
+                    if !extract_toml_array_strings(after_bracket, &mut values) {
+                        in_array = true;
                     }
                 }
             } else if section.is_empty() && lhs_segs.len() == 1 && lhs_segs[0] == "workspace" {
@@ -1765,20 +1900,28 @@ fn parse_workspace_members_from_toml(content: &str) -> Vec<String> {
                     for entry in split_toml_inline_commas(body) {
                         if let Some((ek, ev)) = split_once_outside_quotes(entry.trim(), '=') {
                             let e_segs = split_toml_key_segments(ek);
-                            if e_segs.len() == 1 && e_segs[0] == "members" {
+                            if e_segs.len() == 1 && e_segs[0] == key {
                                 if let Some(after_bracket) = ev.trim_start().strip_prefix('[') {
-                                    extract_toml_array_strings(after_bracket, &mut members);
+                                    extract_toml_array_strings(after_bracket, &mut values);
                                 }
                             }
                         }
                     }
                 }
             }
-        } else if extract_toml_array_strings(&stmt, &mut members) {
-            in_members = false;
+        } else if extract_toml_array_strings(&stmt, &mut values) {
+            in_array = false;
         }
     }
-    members
+    values
+}
+
+fn parse_workspace_members_from_toml(content: &str) -> Vec<String> {
+    parse_workspace_array_from_toml(content, "members")
+}
+
+fn parse_workspace_exclude_from_toml(content: &str) -> Vec<String> {
+    parse_workspace_array_from_toml(content, "exclude")
 }
 
 fn glob_segment_matches(pattern: &str, text: &str) -> bool {
@@ -2423,9 +2566,38 @@ fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
             expand_workspace_member_pattern(ws_root, &segments, &mut dirs)?;
         }
     }
-    dirs.sort();
-    dirs.dedup();
-    Ok(dirs.len())
+    let mut excluded_dirs = Vec::new();
+    for excl in parse_workspace_exclude_from_toml(&raw) {
+        let normalized = excl.replace('\\', "/");
+        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            continue;
+        }
+        if segments
+            .iter()
+            .any(|s| *s == "**" || s.contains('*') || s.contains('?'))
+        {
+            expand_workspace_member_pattern(ws_root, &segments, &mut excluded_dirs)?;
+        } else {
+            let mut target = ws_root.to_path_buf();
+            for seg in segments {
+                target.push(seg);
+            }
+            if check_dir_not_symlink(&target)? {
+                excluded_dirs.push(target);
+            }
+        }
+    }
+    let canonicalize_dir = |p: PathBuf| -> PathBuf { fs::canonicalize(&p).unwrap_or(p) };
+    let excluded: Vec<PathBuf> = excluded_dirs.into_iter().map(canonicalize_dir).collect();
+    let mut canonical_dirs: Vec<PathBuf> = dirs
+        .into_iter()
+        .map(canonicalize_dir)
+        .filter(|d| !excluded.iter().any(|ex| d.starts_with(ex)))
+        .collect();
+    canonical_dirs.sort();
+    canonical_dirs.dedup();
+    Ok(canonical_dirs.len())
 }
 
 /// Validates all required fields of `specs/perf-baseline-v1.0.json`.
@@ -3332,6 +3504,8 @@ fn preprocess_rust_source_impl(
     let mut pending_in_pipe = false;
     let mut in_cfg_test = false;
     let mut cfg_test_depth = 0usize;
+    let mut cfg_test_is_inner = false;
+    let mut cfg_test_until_eof = false;
     let mut last_two_code_bytes: (u8, u8) = (0, 0);
 
     let try_raw_str = |pos: usize| -> Option<usize> {
@@ -3678,46 +3852,58 @@ fn preprocess_rust_source_impl(
         let attr_open_bracket = if strip_cfg_test && !in_cfg_test && bytes[i] == b'#' {
             let mut next = i + 1;
             let mut gap_needs_norm = false;
-            while next < len {
-                if bytes[next].is_ascii_whitespace() {
-                    if bytes[next] == 0x0B || bytes[next] == 0x0C {
-                        gap_needs_norm = true;
-                    }
-                    next += 1;
-                } else if next + 1 < len && bytes[next] == b'/' && bytes[next + 1] == b'/' {
-                    gap_needs_norm = true;
-                    next += 2;
-                    while next < len && bytes[next] != b'\n' {
-                        next += 1;
-                    }
-                } else if next + 1 < len && bytes[next] == b'/' && bytes[next + 1] == b'*' {
-                    gap_needs_norm = true;
-                    next += 2;
-                    let mut cdepth = 1usize;
-                    while next < len && cdepth > 0 {
-                        if next + 1 < len && bytes[next] == b'/' && bytes[next + 1] == b'*' {
-                            cdepth += 1;
-                            next += 2;
-                        } else if next + 1 < len && bytes[next] == b'*' && bytes[next + 1] == b'/' {
-                            cdepth -= 1;
-                            next += 2;
-                        } else {
-                            next += 1;
+            let mut is_inner_attr = false;
+            let skip_attr_gap = |pos: &mut usize, gap_norm: &mut bool| {
+                while *pos < len {
+                    if bytes[*pos].is_ascii_whitespace() {
+                        if bytes[*pos] == 0x0B || bytes[*pos] == 0x0C {
+                            *gap_norm = true;
                         }
+                        *pos += 1;
+                    } else if *pos + 1 < len && bytes[*pos] == b'/' && bytes[*pos + 1] == b'/' {
+                        *gap_norm = true;
+                        *pos += 2;
+                        while *pos < len && bytes[*pos] != b'\n' {
+                            *pos += 1;
+                        }
+                    } else if *pos + 1 < len && bytes[*pos] == b'/' && bytes[*pos + 1] == b'*' {
+                        *gap_norm = true;
+                        *pos += 2;
+                        let mut cdepth = 1usize;
+                        while *pos < len && cdepth > 0 {
+                            if *pos + 1 < len && bytes[*pos] == b'/' && bytes[*pos + 1] == b'*' {
+                                cdepth += 1;
+                                *pos += 2;
+                            } else if *pos + 1 < len
+                                && bytes[*pos] == b'*'
+                                && bytes[*pos + 1] == b'/'
+                            {
+                                cdepth -= 1;
+                                *pos += 2;
+                            } else {
+                                *pos += 1;
+                            }
+                        }
+                    } else {
+                        break;
                     }
-                } else {
-                    break;
                 }
+            };
+            skip_attr_gap(&mut next, &mut gap_needs_norm);
+            if next < len && bytes[next] == b'!' {
+                is_inner_attr = true;
+                next += 1;
+                skip_attr_gap(&mut next, &mut gap_needs_norm);
             }
             if next < len && bytes[next] == b'[' {
-                Some((next, gap_needs_norm))
+                Some((next, gap_needs_norm, is_inner_attr))
             } else {
                 None
             }
         } else {
             None
         };
-        if let Some((bracket_pos, gap_needs_norm)) = attr_open_bracket {
+        if let Some((bracket_pos, gap_needs_norm, is_inner_attr)) = attr_open_bracket {
             let start = i;
             let mut j = bracket_pos + 1;
             let mut bracket_depth = 1usize;
@@ -3809,12 +3995,25 @@ fn preprocess_rust_source_impl(
                         matched
                     };
                 if is_cfg_test {
-                    pending_cfg_test = true;
-                    pending_depth = brace_depth;
-                    pending_paren = paren_depth;
-                    pending_bracket = bracket_depth_code;
-                    pending_angle = angle_depth;
-                    pending_in_pipe = in_pipe_params;
+                    if is_inner_attr {
+                        pending_cfg_test = false;
+                        in_cfg_test = true;
+                        cfg_test_is_inner = true;
+                        if brace_depth == 0 {
+                            cfg_test_until_eof = true;
+                            cfg_test_depth = 0;
+                        } else {
+                            cfg_test_until_eof = false;
+                            cfg_test_depth = brace_depth - 1;
+                        }
+                    } else {
+                        pending_cfg_test = true;
+                        pending_depth = brace_depth;
+                        pending_paren = paren_depth;
+                        pending_bracket = bracket_depth_code;
+                        pending_angle = angle_depth;
+                        pending_in_pipe = in_pipe_params;
+                    }
                     push_masked_both(&mut out_unmasked, &mut out_masked, &bytes[start..j]);
                 } else if !needs_norm {
                     if let Some(buf) = out_unmasked.as_mut() {
@@ -3911,51 +4110,64 @@ fn preprocess_rust_source_impl(
                 in_pipe_params = false;
             }
             brace_depth = brace_depth.saturating_sub(1);
-            if strip_cfg_test && in_cfg_test && brace_depth <= cfg_test_depth {
+            let mut preserve_closing_brace = false;
+            if strip_cfg_test && in_cfg_test && !cfg_test_until_eof && brace_depth <= cfg_test_depth
+            {
                 in_cfg_test = false;
-                let mut la = i + 1;
-                while la < len {
-                    if bytes[la].is_ascii_whitespace() || bytes[la] == 0x0B || bytes[la] == 0x0C {
-                        la += 1;
-                    } else if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'/' {
-                        la += 2;
-                        while la < len && bytes[la] != b'\n' {
+                if cfg_test_is_inner {
+                    cfg_test_is_inner = false;
+                    preserve_closing_brace = true;
+                } else {
+                    let mut la = i + 1;
+                    while la < len {
+                        if bytes[la].is_ascii_whitespace() || bytes[la] == 0x0B || bytes[la] == 0x0C
+                        {
                             la += 1;
-                        }
-                    } else if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'*' {
-                        la += 2;
-                        let mut cdepth = 1usize;
-                        while la < len && cdepth > 0 {
-                            if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'*' {
-                                cdepth += 1;
-                                la += 2;
-                            } else if la + 1 < len && bytes[la] == b'*' && bytes[la + 1] == b'/' {
-                                cdepth -= 1;
-                                la += 2;
-                            } else {
+                        } else if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'/' {
+                            la += 2;
+                            while la < len && bytes[la] != b'\n' {
                                 la += 1;
                             }
+                        } else if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'*' {
+                            la += 2;
+                            let mut cdepth = 1usize;
+                            while la < len && cdepth > 0 {
+                                if la + 1 < len && bytes[la] == b'/' && bytes[la + 1] == b'*' {
+                                    cdepth += 1;
+                                    la += 2;
+                                } else if la + 1 < len && bytes[la] == b'*' && bytes[la + 1] == b'/'
+                                {
+                                    cdepth -= 1;
+                                    la += 2;
+                                } else {
+                                    la += 1;
+                                }
+                            }
+                        } else {
+                            break;
                         }
-                    } else {
-                        break;
                     }
-                }
-                let next_is_else = la + 4 <= len
-                    && &bytes[la..la + 4] == b"else"
-                    && (la + 4 == len || !is_ident_continue(bytes[la + 4]));
-                if next_is_else {
-                    pending_cfg_test = true;
-                    pending_depth = brace_depth;
-                    pending_paren = paren_depth;
-                    pending_bracket = bracket_depth_code;
-                    pending_angle = angle_depth;
-                    pending_in_pipe = in_pipe_params;
+                    let next_is_else = la + 4 <= len
+                        && &bytes[la..la + 4] == b"else"
+                        && (la + 4 == len || !is_ident_continue(bytes[la + 4]));
+                    if next_is_else {
+                        pending_cfg_test = true;
+                        pending_depth = brace_depth;
+                        pending_paren = paren_depth;
+                        pending_bracket = bracket_depth_code;
+                        pending_angle = angle_depth;
+                        pending_in_pipe = in_pipe_params;
+                    }
                 }
             }
             push_byte_both(
                 &mut out_unmasked,
                 &mut out_masked,
-                if was_in_cfg { b' ' } else { b },
+                if was_in_cfg && !preserve_closing_brace {
+                    b' '
+                } else {
+                    b
+                },
             );
             i += 1;
             continue;
@@ -4655,9 +4867,6 @@ fn check_no_symlinks_and_collect_rs_files(
     }
     paths.sort();
     for path in paths {
-        if skip_dir.is_some_and(|skip| path == skip) {
-            continue;
-        }
         let rel = path
             .strip_prefix(repo_root)
             .unwrap_or(&path)
@@ -4668,6 +4877,9 @@ fn check_no_symlinks_and_collect_rs_files(
                 violations.push(format!(
                     "{rel}: symlinks are forbidden inside `tools/ucc-safety-contract`"
                 ));
+            }
+            Ok(_) if skip_dir.is_some_and(|skip| path == skip) => {
+                continue;
             }
             Ok(meta) if meta.file_type().is_dir() => {
                 check_no_symlinks_and_collect_rs_files(
@@ -5873,6 +6085,36 @@ fn is_in_type_decl_or_fn_param_context(prod_masked: &str, abs: usize) -> bool {
     false
 }
 
+fn code_contains_ident_pair(code: &str, first: &str, second: &str) -> bool {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if is_ident_start(bytes[i]) {
+            let is_raw = i + 2 < len
+                && bytes[i] == b'r'
+                && bytes[i + 1] == b'#'
+                && is_ident_start(bytes[i + 2]);
+            let Some((tok, end)) = read_rust_ident(bytes, i) else {
+                i += 1;
+                continue;
+            };
+            if !is_raw && tok == first {
+                let next = skip_ws(bytes, end);
+                if let Some((next_tok, _)) = read_rust_ident(bytes, next) {
+                    if next_tok == second {
+                        return true;
+                    }
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn scan_safety_contract_source(
     rel_path: &str,
     content: &str,
@@ -5905,17 +6147,11 @@ fn scan_safety_contract_source_preprocessed(
         ));
     }
 
-    let mut has_safety_source = false;
-    let mut has_safety_invariant = false;
+    let has_safety_source = code_contains_ident_pair(prod_masked, "enum", "SafetySource");
+    let has_safety_invariant = code_contains_ident_pair(prod_masked, "struct", "SafetyInvariant");
 
     for (idx, line) in prod_masked.lines().enumerate() {
         let line_no = idx + 1;
-        if line.contains("enum SafetySource") {
-            has_safety_source = true;
-        }
-        if line.contains("struct SafetyInvariant") {
-            has_safety_invariant = true;
-        }
         if code_contains_ident(line, "FirmwareDisassembly") {
             violations.push(format!(
                 "{rel_path}:{line_no}: forbidden SafetySource `FirmwareDisassembly` (Contract C11 / B6)"
@@ -10409,6 +10645,234 @@ type ClockWrap = MyClock<std::time::Instant>;
             lines,
             vec![2, 3, 5],
             "string literal markers must not suppress Instant::now() while real comments still allow it: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round10_multi_step_transparent_generic_and_use_alias() {
+        let src = r#"mod m {
+    pub type Id<T> = T;
+}
+use m::Id as IdAlias;
+type Wrap<T> = Id<T>;
+type WrapSecond<A, B> = Id<B>;
+type Clock1 = Wrap<std::time::Instant>;
+type Clock2 = IdAlias<std::time::Instant>;
+type Clock3 = WrapSecond<u32, std::time::Instant>;
+type NotClock = WrapSecond<std::time::Instant, u32>;
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("Clock1"),
+            "multi-step Wrap<T> = Id<T> must resolve Clock1: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("Clock2"),
+            "use m::Id as IdAlias must resolve Clock2: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("Clock3"),
+            "WrapSecond<u32, Instant> must resolve Clock3: {aliases:?}"
+        );
+        assert!(
+            !aliases.contains("NotClock"),
+            "WrapSecond<Instant, u32> must not falsely resolve NotClock: {aliases:?}"
+        );
+    }
+
+    #[test]
+    fn round10_const_generic_before_type_param() {
+        let src = r#"type Id<const N: usize, T> = T;
+type Clock = Id<0, std::time::Instant>;
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("Clock"),
+            "const generic before type param must align indices and resolve Clock: {aliases:?}"
+        );
+    }
+
+    #[test]
+    fn round10_multiline_string_spoof_clock_hygiene_marker() {
+        let src = concat!(
+            "pub fn spoof() {\n",
+            "    let _ = \"line1\n",
+            "// CLOCK_HYGIENE: RealClock adapter\n",
+            "\";\n",
+            "    let _ = std::time::Instant::now();\n",
+            "    let _ = \"line1\n",
+            "// CLOCK_HYGIENE: RealClock adapter\"; let _ = std::time::Instant::now();\n",
+            "    // CLOCK_HYGIENE: RealClock adapter\n",
+            "    let _ = std::time::Instant::now();\n",
+            "}\n",
+        );
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/test.rs",
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![5, 7],
+            "multiline string literal marker must not suppress Instant::now(): {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round10_transparent_generic_same_name_multi_index() {
+        let src = r#"mod a {
+    pub type Pick<A, B> = A;
+}
+mod b {
+    pub type Pick<A, B> = B;
+}
+type C1 = a::Pick<std::time::Instant, u32>;
+type C2 = b::Pick<u32, std::time::Instant>;
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("C1") && aliases.contains("C2"),
+            "same-named transparent generics in different modules must both resolve: {aliases:?}"
+        );
+    }
+
+    #[test]
+    fn round10_inner_attr_cfg_test_masks_scope_and_eof() {
+        let scoped = r#"mod inner {
+    #![cfg(test)]
+    fn test_only() {
+        let _ = std::time::Instant::now();
+    }
+}
+pub fn prod() {
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/scoped.rs",
+            scoped,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![8],
+            "inner #![cfg(test)] must mask only inner mod and preserve prod(): {violations:?}"
+        );
+
+        let top_level = r#"# ! [ cfg(test) ]
+fn a() {
+    let _ = std::time::Instant::now();
+}
+fn b() {
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut top_violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/top.rs",
+            top_level,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut top_violations,
+        );
+        assert!(
+            top_violations.is_empty(),
+            "top-level #![cfg(test)] must mask until EOF: {top_violations:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round10_symlink_target_dir_rejected_before_skip() {
+        let tmp = TempDir::new().unwrap();
+        let real_dir = tmp.path().join("outside");
+        fs::create_dir_all(&real_dir).unwrap();
+        let target_link = tmp.path().join("target");
+        std::os::unix::fs::symlink(&real_dir, &target_link).unwrap();
+        let mut violations = Vec::new();
+        let mut rs_files = Vec::new();
+        check_no_symlinks_and_collect_rs_files(
+            tmp.path(),
+            tmp.path(),
+            Some(&target_link),
+            &mut violations,
+            &mut rs_files,
+        )
+        .unwrap();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("symlinks are forbidden")),
+            "symlinked target dir must be flagged before skip_dir: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round10_tokenized_safety_source_and_invariant() {
+        let multiline = "pub enum\n    SafetySource {}\npub struct\n    SafetyInvariant {}\n";
+        let mut violations = Vec::new();
+        let (has_src, has_inv, _) = scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            multiline,
+            &mut violations,
+        );
+        assert!(
+            has_src && has_inv,
+            "multiline enum SafetySource / struct SafetyInvariant must match"
+        );
+
+        let fake = "pub enum SafetySourceFake {}\npub struct SafetyInvariantExtra {}\n";
+        let mut fake_violations = Vec::new();
+        let (fake_src, fake_inv, _) = scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            fake,
+            &mut fake_violations,
+        );
+        assert!(
+            !fake_src && !fake_inv,
+            "SafetySourceFake / SafetyInvariantExtra must not falsely match"
+        );
+    }
+
+    #[test]
+    fn round10_count_workspace_crates_exclude_and_canonicalize() {
+        let tmp = TempDir::new().unwrap();
+        for name in ["a", "b", "c"] {
+            let cdir = tmp.path().join("crates").join(name);
+            fs::create_dir_all(&cdir).unwrap();
+            fs::write(
+                cdir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+        }
+        let ws_toml = tmp.path().join("Cargo.toml");
+        fs::write(
+            &ws_toml,
+            "[workspace]\nmembers = [\"crates/a\", \"./crates/a\", \"crates/*\"]\nexclude = [\"crates/c\"]\n",
+        )
+        .unwrap();
+        let count = count_workspace_crates(&ws_toml).unwrap();
+        assert_eq!(
+            count, 2,
+            "count_workspace_crates must canonicalize duplicates and subtract excluded crates"
         );
     }
 }

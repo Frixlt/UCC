@@ -872,6 +872,7 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
         "Cargo.toml",
         "tools/Cargo.toml",
         "CMakeLists.txt",
+        "libucc-dbus/CMakeLists.txt",
         "PKGBUILD",
         "ucc.spec",
         "package.nix",

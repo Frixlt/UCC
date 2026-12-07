@@ -471,11 +471,11 @@ fn json_escape(input: &str) -> String {
 fn parse_prepare_deployment_args(args: &[String]) -> Result<PrepareDeploymentArgs, String> {
     let mut build_dir = None;
     let mut data_dir = None;
-    let mut tcc_dir = PathBuf::from("/etc/tcc");
-    let mut tcc_archive = PathBuf::from("/opt/tuxedo-control-center/resources/app.asar");
+    let mut tcc_dir = None;
+    let mut tcc_archive = None;
     let mut normal_tests = None;
     let mut preview_tests = None;
-    let mut sysfs_leds = PathBuf::from("/sys/class/leds");
+    let mut sysfs_leds = None;
     let mut allow_gui_audit_failure = false;
     let mut output_dir = None;
 
@@ -483,36 +483,63 @@ fn parse_prepare_deployment_args(args: &[String]) -> Result<PrepareDeploymentArg
     while i < args.len() {
         match args[i].as_str() {
             "--build" => {
+                if build_dir.is_some() {
+                    return Err("Duplicate --build flag".to_string());
+                }
                 i += 1;
                 build_dir = Some(PathBuf::from(args.get(i).ok_or("--build requires a path")?));
             }
             "--data" => {
+                if data_dir.is_some() {
+                    return Err("Duplicate --data flag".to_string());
+                }
                 i += 1;
                 data_dir = Some(PathBuf::from(args.get(i).ok_or("--data requires a path")?));
             }
             "--tcc-dir" => {
+                if tcc_dir.is_some() {
+                    return Err("Duplicate --tcc-dir flag".to_string());
+                }
                 i += 1;
-                tcc_dir = PathBuf::from(args.get(i).ok_or("--tcc-dir requires a path")?);
+                tcc_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--tcc-dir requires a path")?,
+                ));
             }
             "--tcc-archive" => {
+                if tcc_archive.is_some() {
+                    return Err("Duplicate --tcc-archive flag".to_string());
+                }
                 i += 1;
-                tcc_archive = PathBuf::from(args.get(i).ok_or("--tcc-archive requires a path")?);
+                tcc_archive = Some(PathBuf::from(
+                    args.get(i).ok_or("--tcc-archive requires a path")?,
+                ));
             }
             "--normal-tests" => {
+                if normal_tests.is_some() {
+                    return Err("Duplicate --normal-tests flag".to_string());
+                }
                 i += 1;
                 normal_tests = Some(PathBuf::from(
                     args.get(i).ok_or("--normal-tests requires a path")?,
                 ));
             }
             "--preview-tests" => {
+                if preview_tests.is_some() {
+                    return Err("Duplicate --preview-tests flag".to_string());
+                }
                 i += 1;
                 preview_tests = Some(PathBuf::from(
                     args.get(i).ok_or("--preview-tests requires a path")?,
                 ));
             }
             "--sysfs-leds" => {
+                if sysfs_leds.is_some() {
+                    return Err("Duplicate --sysfs-leds flag".to_string());
+                }
                 i += 1;
-                sysfs_leds = PathBuf::from(args.get(i).ok_or("--sysfs-leds requires a path")?);
+                sysfs_leds = Some(PathBuf::from(
+                    args.get(i).ok_or("--sysfs-leds requires a path")?,
+                ));
             }
             "--allow-gui-audit-failure" => allow_gui_audit_failure = true,
             other if other.starts_with('-') => {
@@ -531,11 +558,12 @@ fn parse_prepare_deployment_args(args: &[String]) -> Result<PrepareDeploymentArg
     Ok(PrepareDeploymentArgs {
         build_dir: build_dir.ok_or("--build is required")?,
         data_dir: data_dir.ok_or("--data is required")?,
-        tcc_dir,
-        tcc_archive,
+        tcc_dir: tcc_dir.unwrap_or_else(|| PathBuf::from("/etc/tcc")),
+        tcc_archive: tcc_archive
+            .unwrap_or_else(|| PathBuf::from("/opt/tuxedo-control-center/resources/app.asar")),
         normal_tests: normal_tests.ok_or("--normal-tests is required")?,
         preview_tests: preview_tests.ok_or("--preview-tests is required")?,
-        sysfs_leds,
+        sysfs_leds: sysfs_leds.unwrap_or_else(|| PathBuf::from("/sys/class/leds")),
         allow_gui_audit_failure,
         output_dir: output_dir.ok_or("output directory is required")?,
     })
@@ -544,26 +572,35 @@ fn parse_prepare_deployment_args(args: &[String]) -> Result<PrepareDeploymentArg
 fn run_deploy_cli(args: &[String], runner: &SystemCommandRunner) -> Result<(), String> {
     let mut install: Option<PathBuf> = None;
     let mut rollback: Option<PathBuf> = None;
-    let mut root = PathBuf::from("/");
+    let mut root: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--install" => {
+                if install.is_some() {
+                    return Err("Duplicate --install flag".to_string());
+                }
                 i += 1;
                 install = Some(PathBuf::from(
                     args.get(i).ok_or("--install requires a path")?,
                 ));
             }
             "--rollback" => {
+                if rollback.is_some() {
+                    return Err("Duplicate --rollback flag".to_string());
+                }
                 i += 1;
                 rollback = Some(PathBuf::from(
                     args.get(i).ok_or("--rollback requires a path")?,
                 ));
             }
             "--root" => {
+                if root.is_some() {
+                    return Err("Duplicate --root flag".to_string());
+                }
                 i += 1;
-                root = PathBuf::from(args.get(i).ok_or("--root requires a path")?);
+                root = Some(PathBuf::from(args.get(i).ok_or("--root requires a path")?));
             }
             other => return Err(format!("Unknown deploy argument: {other}")),
         }
@@ -574,6 +611,7 @@ fn run_deploy_cli(args: &[String], runner: &SystemCommandRunner) -> Result<(), S
         return Err("Specify exactly one of --install <bundle> or --rollback <backup>".to_string());
     }
 
+    let root = root.unwrap_or_else(|| PathBuf::from("/"));
     let root = fs::canonicalize(&root)
         .map_err(|e| format!("Failed resolving root {}: {e}", root.display()))?;
     if root != Path::new("/") {
@@ -611,30 +649,40 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
     let mut source: Option<PathBuf> = None;
     let mut preferences: Option<PathBuf> = None;
     let mut user_unit_dir: Option<PathBuf> = None;
-    let mut home: Option<PathBuf> = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let mut home_flag: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--source" => {
+                if source.is_some() {
+                    return Err("Duplicate --source flag".to_string());
+                }
                 i += 1;
                 source = Some(PathBuf::from(
                     args.get(i).ok_or("--source requires a path")?,
                 ));
             }
             "--preferences" => {
+                if preferences.is_some() {
+                    return Err("Duplicate --preferences flag".to_string());
+                }
                 i += 1;
                 preferences = Some(PathBuf::from(
                     args.get(i).ok_or("--preferences requires a path")?,
                 ));
             }
             "--home" => {
+                if home_flag.is_some() {
+                    return Err("Duplicate --home flag".to_string());
+                }
                 i += 1;
-                home = Some(PathBuf::from(args.get(i).ok_or("--home requires a path")?));
+                home_flag = Some(PathBuf::from(args.get(i).ok_or("--home requires a path")?));
             }
             "--user-unit-dir" => {
+                if user_unit_dir.is_some() {
+                    return Err("Duplicate --user-unit-dir flag".to_string());
+                }
                 i += 1;
                 user_unit_dir = Some(PathBuf::from(
                     args.get(i).ok_or("--user-unit-dir requires a path")?,
@@ -656,9 +704,15 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
     }
     let action = positional[0].as_str();
     let state_dir = PathBuf::from(&positional[1]);
-    let home = home.ok_or_else(|| {
-        "HOME environment variable is not set; pass --home <dir> explicitly".to_string()
-    })?;
+    let home = home_flag
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .ok_or_else(|| {
+            "HOME environment variable is not set; pass --home <dir> explicitly".to_string()
+        })?;
     let mut transition = DesktopTransition::new(&state_dir, &home, runner);
     if let Some(dir) = user_unit_dir {
         transition = transition.with_user_unit_dir(dir);
@@ -694,18 +748,26 @@ fn parse_capture_gallery_args(
     repo_root: &Path,
 ) -> Result<CaptureGalleryArgs, String> {
     let mut build_dir = None;
-    let mut output_dir = repo_root.join("screenshots/current");
+    let mut output_dir = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--build" => {
+                if build_dir.is_some() {
+                    return Err("Duplicate --build flag".to_string());
+                }
                 i += 1;
                 build_dir = Some(PathBuf::from(args.get(i).ok_or("--build requires a path")?));
             }
             "--output" => {
+                if output_dir.is_some() {
+                    return Err("Duplicate --output flag".to_string());
+                }
                 i += 1;
-                output_dir = PathBuf::from(args.get(i).ok_or("--output requires a path")?);
+                output_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--output requires a path")?,
+                ));
             }
             other => return Err(format!("Unknown capture-gallery argument: {other}")),
         }
@@ -714,7 +776,7 @@ fn parse_capture_gallery_args(
 
     Ok(CaptureGalleryArgs {
         build_dir: build_dir.ok_or("--build is required")?,
-        output_dir,
+        output_dir: output_dir.unwrap_or_else(|| repo_root.join("screenshots/current")),
     })
 }
 
@@ -812,7 +874,10 @@ fn generate_sbom_json_from_lock(lock_raw: &str, app_version: &str) -> String {
     push_json_escaped(&mut out, app_version);
     out.push_str("\"\n    }\n  },\n  \"components\": [\n");
     for (idx, pkg) in pkgs.iter().enumerate() {
-        let mut purl = format!("pkg:cargo/{}@{}", pkg.name, pkg.version);
+        let mut purl = String::from("pkg:cargo/");
+        push_purl_percent_encoded(&mut purl, pkg.name);
+        purl.push('@');
+        push_purl_percent_encoded(&mut purl, pkg.version);
         if nv_counts
             .get(&(pkg.name, pkg.version))
             .copied()
@@ -1397,12 +1462,18 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
                 let code = xtask::strip_toml_comment(line).trim();
                 if let Some(rest) = code.strip_prefix("set(").and_then(|r| r.strip_suffix(')')) {
                     let inner = rest.trim();
-                    if let Some(val) = inner.strip_prefix("_ucc_dbus_ver") {
+                    if let Some(val) = inner
+                        .strip_prefix("_ucc_dbus_ver")
+                        .filter(|v| v.starts_with(char::is_whitespace))
+                    {
                         let parsed = parse_quoted_string_strict(val)?;
                         if parsed != "${CMAKE_PROJECT_VERSION}" {
                             base = Some(parsed);
                         }
-                    } else if let Some(val) = inner.strip_prefix("_ucc_dbus_prerelease") {
+                    } else if let Some(val) = inner
+                        .strip_prefix("_ucc_dbus_prerelease")
+                        .filter(|v| v.starts_with(char::is_whitespace))
+                    {
                         let parsed = parse_quoted_string_strict(val)?;
                         if !parsed.is_empty() {
                             pre = Some(parsed);
@@ -1473,17 +1544,9 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             Ok(ver.replace('~', "-"))
         }
         ManifestKind::PackageNix => {
-            for line in content.lines() {
-                let code = strip_nix_comment(line);
-                if let Some(pos) = find_nix_version_param(code) {
-                    let rest = &code[pos + "version ? \"".len()..];
-                    let end_q = rest
-                        .find('"')
-                        .ok_or_else(|| "Unterminated version string in package.nix".to_string())?;
-                    return Ok(rest[..end_q].to_string());
-                }
-            }
-            Err("Missing version parameter in package.nix".to_string())
+            let (start, end) = find_nix_version_value_span(content)?
+                .ok_or_else(|| "Missing version parameter in package.nix".to_string())?;
+            Ok(content[start..end].to_string())
         }
         ManifestKind::DebianChangelog => {
             let first = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
@@ -1501,6 +1564,11 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
                     if stripped.contains('-') {
                         return Err(format!(
                             "Invalid Debian native version '{stripped}' in debian/changelog: must not contain '-'"
+                        ));
+                    }
+                    if stripped.matches('~').count() > 1 {
+                        return Err(format!(
+                            "Invalid Debian native version '{stripped}' in debian/changelog: must contain at most one '~'"
                         ));
                     }
                     return Ok(stripped.replace('~', "-"));
@@ -1545,68 +1613,115 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
     }
 }
 
-fn strip_nix_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut in_double = false;
-    let mut in_indented = false;
-    while i < len {
-        if in_double {
-            if bytes[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_double = false;
-            }
-            i += 1;
-        } else if in_indented {
-            if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
-                if i + 2 < len && matches!(bytes[i + 2], b'\'' | b'$') {
-                    i += 3;
-                    continue;
-                }
-                if i + 2 < len && bytes[i + 2] == b'\\' {
-                    i += 4;
-                    continue;
-                }
-                in_indented = false;
-                i += 2;
-                continue;
-            }
-            i += 1;
-        } else if bytes[i] == b'"' {
-            in_double = true;
-            i += 1;
-        } else if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
-            in_indented = true;
-            i += 2;
-        } else if bytes[i] == b'#' {
-            return &line[..i];
-        } else {
-            i += 1;
-        }
-    }
-    line
-}
-
 fn is_nix_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'\'')
 }
 
-fn find_nix_version_param(code: &str) -> Option<usize> {
-    const NEEDLE: &str = "version ? \"";
-    let bytes = code.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(rel) = code[search_from..].find(NEEDLE) {
-        let pos = search_from + rel;
-        if pos == 0 || !is_nix_ident_char(bytes[pos - 1]) {
-            return Some(pos);
+/// Multi-line Nix lexer that skips `/* ... */` block comments, `# ...` line comments,
+/// `"..."` strings (with `\"` / `\\`), and `''...''` indented strings (with `'''` / `''$` / `''\`)
+/// before matching `version ? "..."` and returning the inner value byte span `(start, end)`.
+fn find_nix_version_value_span(content: &str) -> Result<Option<(usize, usize)>, String> {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // Line comment `# ...`
+        if bytes[i] == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
         }
-        search_from = pos + NEEDLE.len();
+        // Block comment `/* ... */`
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+            continue;
+        }
+        // Double-quoted string `"..."`
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Indented string `''...''`
+        if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
+            i += 2;
+            while i < len {
+                if i + 1 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' {
+                    if i + 2 < len && matches!(bytes[i + 2], b'\'' | b'$') {
+                        i += 3;
+                        continue;
+                    }
+                    if i + 2 < len && bytes[i + 2] == b'\\' {
+                        i = (i + 4).min(len);
+                        continue;
+                    }
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Identifier token
+        if is_nix_ident_char(bytes[i]) {
+            let ident_start = i;
+            while i < len && is_nix_ident_char(bytes[i]) {
+                i += 1;
+            }
+            if &content[ident_start..i] == "version" {
+                let mut j = i;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'?' {
+                    j += 1;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'"' {
+                        let val_start = j + 1;
+                        let mut k = val_start;
+                        while k < len {
+                            if bytes[k] == b'\\' {
+                                k = (k + 2).min(len);
+                                continue;
+                            }
+                            if bytes[k] == b'\n' {
+                                return Err(
+                                    "Unterminated version string in package.nix".to_string()
+                                );
+                            }
+                            if bytes[k] == b'"' {
+                                return Ok(Some((val_start, k)));
+                            }
+                            k += 1;
+                        }
+                        return Err("Unterminated version string in package.nix".to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
     }
-    None
+
+    Ok(None)
 }
 
 fn split_semver_prerelease(version: &str) -> (&str, Option<&str>) {
@@ -1668,6 +1783,13 @@ fn rewrite_manifest_version(
         }
         return Ok(out);
     }
+    if matches!(kind, ManifestKind::PackageNix) {
+        let (start, end) = find_nix_version_value_span(content)?
+            .ok_or_else(|| "Could not update version in package.nix".to_string())?;
+        let mut out = content.to_string();
+        out.replace_range(start..end, new_version);
+        return Ok(out);
+    }
 
     let trailing_nl = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(ToString::to_string).collect();
@@ -1717,7 +1839,10 @@ fn rewrite_manifest_version(
                     .and_then(|r| r.strip_suffix(')'))
                 {
                     let inner = rest.trim();
-                    if let Some(val) = inner.strip_prefix("_ucc_dbus_ver") {
+                    if let Some(val) = inner
+                        .strip_prefix("_ucc_dbus_ver")
+                        .filter(|v| v.starts_with(char::is_whitespace))
+                    {
                         let parsed = parse_quoted_string_strict(val)?;
                         if parsed != "${CMAKE_PROJECT_VERSION}" {
                             let leading_ws = &code[..code.len() - code.trim_start().len()];
@@ -1728,7 +1853,10 @@ fn rewrite_manifest_version(
                             );
                             replaced_base = Some(idx);
                         }
-                    } else if let Some(val) = inner.strip_prefix("_ucc_dbus_prerelease") {
+                    } else if let Some(val) = inner
+                        .strip_prefix("_ucc_dbus_prerelease")
+                        .filter(|v| v.starts_with(char::is_whitespace))
+                    {
                         let _ = parse_quoted_string_strict(val)?;
                         let leading_ws = &code[..code.len() - code.trim_start().len()];
                         *line = format_with_preserved_comment(
@@ -1818,28 +1946,7 @@ fn rewrite_manifest_version(
                 lines.insert(ver_idx, format!("%global dist_version {new_version}"));
             }
         }
-        ManifestKind::PackageNix => {
-            let mut found = false;
-            for line in &mut lines {
-                let code = strip_nix_comment(line);
-                if let Some(pos) = find_nix_version_param(code) {
-                    let prefix = &code[..pos + "version ? \"".len()];
-                    let rest = &code[pos + "version ? \"".len()..];
-                    let end_q = rest
-                        .find('"')
-                        .ok_or_else(|| "Unterminated version string in package.nix".to_string())?;
-                    let suffix = &rest[end_q..];
-                    let comment_suffix = &line[code.len()..];
-                    let updated = format!("{prefix}{new_version}{suffix}{comment_suffix}");
-                    *line = updated;
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return Err("Could not update version in package.nix".to_string());
-            }
-        }
+        ManifestKind::PackageNix => unreachable!(),
         ManifestKind::DebianChangelog => {
             let current = parse_manifest_version(ManifestKind::DebianChangelog, content)?;
             if format_tilde_version(&current) == format_tilde_version(new_version) {
@@ -2117,7 +2224,7 @@ mod tests {
     #[test]
     fn live_repo_manifests_have_matching_versions() {
         let versions = check_versions_in_root(&repo_root())
-            .expect("all 9 repo manifests must match on valid SemVer");
+            .expect("all 10 repo manifests must match on valid SemVer");
         assert_eq!(versions.len(), 10);
     }
 
@@ -2787,5 +2894,119 @@ mod tests {
         }
         assert!(!is_rpm_spec_section_boundary("%global dist_version 1.3.0"));
         assert!(!is_rpm_spec_section_boundary("%build_id"));
+    }
+
+    #[test]
+    fn debian_changelog_rejects_multiple_tildes() {
+        let invalid = "ucc (1.2.0~rc~1) unstable; urgency=medium\n\n  * Bad.\n";
+        let err = parse_manifest_version(ManifestKind::DebianChangelog, invalid).unwrap_err();
+        assert!(
+            err.contains("at most one '~'"),
+            "expected multiple-tilde error, got: {err}"
+        );
+
+        let valid = "ucc (1.2.0~rc.1) unstable; urgency=medium\n\n  * Good.\n";
+        assert_eq!(
+            parse_manifest_version(ManifestKind::DebianChangelog, valid).unwrap(),
+            "1.2.0-rc.1"
+        );
+    }
+
+    #[test]
+    fn package_nix_skips_block_comments_and_indented_strings() {
+        let nix = concat!(
+            "/* version ? \"0.0.0\", */\n",
+            "/*\n",
+            "  version ? \"9.9.9\",\n",
+            "*/\n",
+            "{ desc ? ''\n",
+            "    '''\n",
+            "    ''\\$var\n",
+            "    version ? \"8.8.8\",\n",
+            "  '',\n",
+            "  quoted ? \"version ? \\\"7.7.7\\\"\",\n",
+            "  version ? \"1.2.0\",\n",
+            "}: {}\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::PackageNix, nix).unwrap(),
+            "1.2.0"
+        );
+        let rewritten = rewrite_manifest_version(ManifestKind::PackageNix, nix, "1.3.0").unwrap();
+        assert!(rewritten.contains("/* version ? \"0.0.0\", */"));
+        assert!(rewritten.contains("version ? \"9.9.9\","));
+        assert!(rewritten.contains("version ? \"8.8.8\","));
+        assert!(rewritten.contains("version ? \"1.3.0\","));
+    }
+
+    #[test]
+    fn generate_sbom_json_percent_encodes_purl_name_and_build_metadata() {
+        let lock = concat!(
+            "[[package]]\n",
+            "name = \"meta-crate\"\n",
+            "version = \"1.2.3+build.42\"\n",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        );
+        let sbom = generate_sbom_json_from_lock(lock, "1.2.0");
+        assert_eq!(maintenance::verify_cyclonedx_sbom_json(&sbom).unwrap(), 1);
+        assert!(
+            sbom.contains("\"purl\": \"pkg:cargo/meta-crate@1.2.3%2Bbuild.42\""),
+            "expected percent-encoded '+' in purl, got:\n{sbom}"
+        );
+    }
+
+    #[test]
+    fn libucc_dbus_cmake_ignores_prefix_colliding_variables() {
+        let cmake = concat!(
+            "set( _ucc_dbus_ver_major \"9\" )\n",
+            "set( _ucc_dbus_ver \"1.2.0\" )\n",
+            "set( _ucc_dbus_prerelease_extra \"ignored\" )\n",
+            "set( _ucc_dbus_prerelease \"rc.1\" )\n",
+        );
+        assert_eq!(
+            parse_manifest_version(ManifestKind::LibUccDbusCMakeLists, cmake).unwrap(),
+            "1.2.0-rc.1"
+        );
+        let rewritten =
+            rewrite_manifest_version(ManifestKind::LibUccDbusCMakeLists, cmake, "1.3.0").unwrap();
+        assert!(rewritten.contains("set( _ucc_dbus_ver_major \"9\" )"));
+        assert!(rewritten.contains("set( _ucc_dbus_ver \"1.3.0\" )"));
+        assert!(rewritten.contains("set( _ucc_dbus_prerelease_extra \"ignored\" )"));
+        assert!(rewritten.contains("set( _ucc_dbus_prerelease \"\" )"));
+    }
+
+    #[test]
+    fn cli_parsers_reject_duplicate_single_valued_flags() {
+        let err = parse_prepare_deployment_args(&[
+            "--build".to_string(),
+            "/a".to_string(),
+            "--build".to_string(),
+            "/b".to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(err, "Duplicate --build flag");
+
+        let err = parse_capture_gallery_args(
+            &[
+                "--output".to_string(),
+                "/a".to_string(),
+                "--output".to_string(),
+                "/b".to_string(),
+            ],
+            Path::new("/repo"),
+        )
+        .unwrap_err();
+        assert_eq!(err, "Duplicate --output flag");
+
+        let err = maintenance::parse_import_offline_args(&[
+            "data".to_string(),
+            "out".to_string(),
+            "--capabilities".to_string(),
+            "a.json".to_string(),
+            "--capabilities".to_string(),
+            "b.json".to_string(),
+        ])
+        .unwrap_err();
+        assert_eq!(err, "Duplicate --capabilities flag");
     }
 }

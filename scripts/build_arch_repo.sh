@@ -259,8 +259,7 @@ atomic_write_cmd() {
     rm -f "$tmp_file"
     return 1
   fi
-  chmod 0644 "$tmp_file"
-  if ! mv -f "$tmp_file" "$dest"; then
+  if ! chmod 0644 "$tmp_file" || ! mv -f "$tmp_file" "$dest"; then
     rm -f "$tmp_file"
     return 1
   fi
@@ -761,7 +760,7 @@ verify_pacman_db_contents() {
     fi
 
     files_entry="${entry%/desc}/files"
-    if ! grep -Fxq "$files_entry" <<<"$files_tar_listing"; then
+    if ! grep -Fxq -- "$files_entry" <<<"$files_tar_listing"; then
       echo "ERROR: missing '${files_entry}' in ucc-rusted.files.tar.gz" >&2
       exit 1
     fi

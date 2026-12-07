@@ -198,17 +198,24 @@ class DbusAndSpdxTests(unittest.TestCase):
                 String::new()
             }
         """
-        stripped = badge_stats._strip_rust_comments(sample)
-        self.assertIn('r"// not a comment"', stripped)
-        self.assertIn('r#"// still not /* a comment */ "#', stripped)
-        self.assertIn('br#"/* keep */"#', stripped)
-        self.assertIn('cr##"keep "# // inside"##', stripped)
-        self.assertNotIn("real line comment", stripped)
-        self.assertNotIn("real block", stripped)
-        self.assertNotIn("CommentedAfterChar", stripped)
-        self.assertNotIn("CommentedAfterEscapedQuote", stripped)
-        self.assertNotIn("CommentedAfterHexQuote", stripped)
-        self.assertNotIn("CommentedAfterUniQuote", stripped)
+        cleaned = badge_stats._clean_rust_for_zbus(sample)
+        self.assertIn('let raw1 = "";', cleaned)
+        self.assertIn('let raw2 = "";', cleaned)
+        self.assertIn('let raw3 = "";', cleaned)
+        self.assertIn('let raw4 = "";', cleaned)
+        self.assertIn("let q = '\"';", cleaned)
+        self.assertIn("let bq = b'\"';", cleaned)
+        self.assertIn(r"let esc = '\'';", cleaned)
+        self.assertIn(r"let hex_q = '\x22';", cleaned)
+        self.assertIn(r"let uni_q = '\u{22}';", cleaned)
+        self.assertIn('#[zbus(signal)]', cleaned)
+        self.assertIn('#[zbus(name = "RealMethod")]', cleaned)
+        self.assertNotIn("real line comment", cleaned)
+        self.assertNotIn("real block", cleaned)
+        self.assertNotIn("CommentedAfterChar", cleaned)
+        self.assertNotIn("CommentedAfterEscapedQuote", cleaned)
+        self.assertNotIn("CommentedAfterHexQuote", cleaned)
+        self.assertNotIn("CommentedAfterUniQuote", cleaned)
 
         stats = badge_stats.parse_dbus_interface(sample)
         self.assertEqual(stats.methods, 1)
@@ -1063,6 +1070,184 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             run_generate(valid_rust, valid_ctest, ["not", "a", "dict"]),
             1,
         )
+        # Invalid rust.suites <= 0 and rust.passed <= 0
+        self.assertEqual(
+            run_generate({**valid_rust, "suites": 0}, valid_ctest, valid_repo),
+            1,
+        )
+        self.assertEqual(
+            run_generate({**valid_rust, "passed": 0}, valid_ctest, valid_repo),
+            1,
+        )
+        # Invalid dbus (methods <= 0, signals <= 0, non-dict)
+        self.assertEqual(
+            run_generate(
+                valid_rust,
+                valid_ctest,
+                {**valid_repo, "dbus": {"methods": 0, "signals": 2}},
+            ),
+            1,
+        )
+        self.assertEqual(
+            run_generate(
+                valid_rust,
+                valid_ctest,
+                {**valid_repo, "dbus": {"methods": 10, "signals": 0}},
+            ),
+            1,
+        )
+        self.assertEqual(
+            run_generate(valid_rust, valid_ctest, {**valid_repo, "dbus": "not-a-dict"}),
+            1,
+        )
+        # Invalid spdx (total <= 0, covered > total, non-dict)
+        self.assertEqual(
+            run_generate(
+                valid_rust,
+                valid_ctest,
+                {**valid_repo, "spdx": {"covered": 0, "total": 0}},
+            ),
+            1,
+        )
+        self.assertEqual(
+            run_generate(
+                valid_rust,
+                valid_ctest,
+                {**valid_repo, "spdx": {"covered": 6, "total": 5}},
+            ),
+            1,
+        )
+        self.assertEqual(
+            run_generate(valid_rust, valid_ctest, {**valid_repo, "spdx": ["not", "a", "dict"]}),
+            1,
+        )
+        # Directory passed to --existing-meta in check-freshness
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_dir = Path(tmp) / "meta_dir"
+            meta_dir.mkdir()
+            self.assertEqual(
+                badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_dir),
+                        "--commit-sha",
+                        "1111111111111111111111111111111111111111",
+                        "--commit-timestamp",
+                        "1700000500",
+                        "--run-number",
+                        "1",
+                    ]
+                ),
+                1,
+            )
+
+    def test_cli_allow_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # parse-rust --allow-failures
+            rust_log = tmp_dir / "cargo.log"
+            rust_out = tmp_dir / "rust.json"
+            rust_log.write_text(
+                "test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                badge_stats.main(["parse-rust", "--log", str(rust_log)]),
+                1,
+            )
+            self.assertEqual(
+                badge_stats.main(
+                    ["parse-rust", "--log", str(rust_log), "--out", str(rust_out), "--allow-failures"]
+                ),
+                0,
+            )
+            rust_data = json.loads(rust_out.read_text(encoding="utf-8"))
+            self.assertEqual(rust_data["passed"], 3)
+            self.assertEqual(rust_data["failed"], 1)
+
+            # parse-ctest --allow-failures
+            junit_xml = tmp_dir / "ctest.xml"
+            ctest_out = tmp_dir / "ctest.json"
+            junit_xml.write_text(
+                '<testsuite tests="2" failures="1" errors="0" skipped="0">'
+                '<testcase name="t1"/><testcase name="t2"><failure message="boom"/></testcase>'
+                "</testsuite>\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                badge_stats.main(["parse-ctest", "--junit", str(junit_xml)]),
+                1,
+            )
+            self.assertEqual(
+                badge_stats.main(
+                    ["parse-ctest", "--junit", str(junit_xml), "--out", str(ctest_out), "--allow-failures"]
+                ),
+                0,
+            )
+            ctest_data = json.loads(ctest_out.read_text(encoding="utf-8"))
+            self.assertEqual(ctest_data["passed"], 1)
+            self.assertEqual(ctest_data["failed"], 1)
+
+            # scan-repo --allow-missing-spdx
+            repo_dir = tmp_dir / "repo"
+            iface = repo_dir / "crates/ucc-dbus/src/interface.rs"
+            iface.parent.mkdir(parents=True)
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith("GIT_")
+            }
+            clean_env.update(
+                {
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_TERMINAL_PROMPT": "0",
+                }
+            )
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "init", "-q"],
+                check=True,
+                env=clean_env,
+            )
+            iface.write_text(
+                "// SPDX-License-Identifier: GPL-3.0-or-later\n"
+                "#[zbus(signal)]\n"
+                "async fn sig();\n"
+                '#[zbus(name = "Ping")]\n'
+                "async fn ping(&self) {}\n",
+                encoding="utf-8",
+            )
+            missing_spdx = repo_dir / "crates/ucc-dbus/src/no_header.rs"
+            missing_spdx.write_text("pub fn helper() {}\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "add", "."],
+                check=True,
+                env=clean_env,
+            )
+            repo_out = tmp_dir / "repo.json"
+
+            self.assertEqual(
+                badge_stats.main(["scan-repo", "--repo-root", str(repo_dir)]),
+                1,
+            )
+            self.assertEqual(
+                badge_stats.main(
+                    [
+                        "scan-repo",
+                        "--repo-root",
+                        str(repo_dir),
+                        "--out",
+                        str(repo_out),
+                        "--allow-missing-spdx",
+                    ]
+                ),
+                0,
+            )
+            repo_data = json.loads(repo_out.read_text(encoding="utf-8"))
+            self.assertEqual(repo_data["dbus"], {"methods": 1, "signals": 1})
+            self.assertEqual(repo_data["spdx"]["covered"], 1)
+            self.assertEqual(repo_data["spdx"]["total"], 2)
+            self.assertEqual(repo_data["spdx"]["missing_count"], 1)
 
     def test_malformed_existing_meta_types(self) -> None:
         with self.assertRaises(ValueError):

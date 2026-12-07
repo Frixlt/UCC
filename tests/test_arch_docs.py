@@ -3508,5 +3508,145 @@ UNBLOCKED only here
             bad_jp2c = struct.pack(">I", 8 + len(bad_cs)) + b"jp2c" + bad_cs
             self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_nc3 + bad_jp2c))
 
+
+    def test_r10_r6_asl_paired_single_quotes_embedded_png_in_large_images_and_design_evidence_guards(self) -> None:
+        # (a) Paired single quotes around commented ASL must not suppress comment stripping
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "paired_squote_def.txt").write_text(
+                "It's a Definition" + 'Block /* obf */ ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {} ' + "isn't it\n",
+                encoding="utf-8",
+            )
+            (repo / "paired_squote_ec.txt").write_text(
+                "It's an Operation" + "Region (/* ) */ EC0, EmbeddedControl, 0x00, 0x100) isn't it\n",
+                encoding="utf-8",
+            )
+            errs_sq = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=["paired_squote_def.txt", "paired_squote_ec.txt"],
+            )
+            self.assertTrue(
+                any("DefinitionBlock" in e and "paired_squote_def.txt" in e for e in errs_sq),
+                errs_sq,
+            )
+            self.assertTrue(
+                any("EmbeddedControl" in e and "paired_squote_ec.txt" in e for e in errs_sq),
+                errs_sq,
+            )
+
+        # (b) Embedded PNG with zTXt / iCCP / compressed iTXt inside >= 64 KiB .png, .ico, and .icns
+        ihdr_1x1 = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat_1x1 = zlib.compress(b"\x00\x10\x20\x30", level=9)
+        asl_secret = b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {}'
+
+        def make_embed_png(chunk_type: bytes, payload: bytes) -> bytes:
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", ihdr_1x1)
+                + _png_chunk(chunk_type, payload)
+                + _png_chunk(b"IDAT", idat_1x1)
+                + _png_chunk(b"IEND", b"")
+            )
+
+        ztxt_png = make_embed_png(b"zTXt", b"note\x00\x00" + zlib.compress(asl_secret))
+        iccp_png = make_embed_png(b"iCCP", b"sRGB\x00\x00" + zlib.compress(asl_secret))
+        itxt_png = make_embed_png(b"iTXt", b"note\x00\x01\x00en\x00\x00" + zlib.compress(asl_secret))
+
+        # Build a valid >= 64 KiB outer PNG (256x256 RGB with level-0 stored IDAT) carrying an embedded PNG in tEXt
+        ihdr_256 = struct.pack(">IIBBBBB", 256, 256, 8, 2, 0, 0, 0)
+        raw_256 = (b"\x00" + (b"\x11\x22\x33" * 256)) * 256
+        idat_256 = zlib.compress(raw_256, level=0)
+
+        def make_big_outer_png(embedded: bytes) -> bytes:
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", ihdr_256)
+                + _png_chunk(b"tEXt", b"embed\x00" + embedded)
+                + _png_chunk(b"IDAT", idat_256)
+                + _png_chunk(b"IEND", b"")
+            )
+
+        big_png = make_big_outer_png(ztxt_png)
+        self.assertGreaterEqual(len(big_png), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertTrue(check_arch_docs._is_valid_png_structure(big_png, check_acpi=False))
+
+        outer_for_ico = make_big_outer_png(iccp_png)
+        big_ico = (
+            struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(outer_for_ico), 22)
+            + outer_for_ico
+        )
+        self.assertGreaterEqual(len(big_ico), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertTrue(check_arch_docs._is_valid_ico_structure(big_ico, check_acpi=False))
+
+        outer_for_icns = make_big_outer_png(itxt_png)
+        ic08_entry = b"ic08" + struct.pack(">I", 8 + len(outer_for_icns)) + outer_for_icns
+        big_icns = b"icns" + struct.pack(">I", 8 + len(ic08_entry)) + ic08_entry
+        self.assertGreaterEqual(len(big_icns), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertTrue(check_arch_docs._is_valid_icns_structure(big_icns, check_acpi=False))
+
+        # Also verify start_offset scanning handles repeated PNG signatures without slicing
+        repeated_sigs = (b"\x89PNG\r\n\x1a\n" * 512) + ztxt_png
+        self.assertIsNotNone(
+            check_arch_docs._scan_png_compressed_metadata_for_leaks(
+                repeated_sigs, start_offset=512 * 8
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "assets").mkdir()
+            (repo / "assets/big_embed.png").write_bytes(big_png)
+            (repo / "assets/big_embed.ico").write_bytes(big_ico)
+            (repo / "assets/big_embed.icns").write_bytes(big_icns)
+            errs_big = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=[
+                    "assets/big_embed.png",
+                    "assets/big_embed.ico",
+                    "assets/big_embed.icns",
+                ],
+            )
+            self.assertTrue(any("zTXt" in e and "big_embed.png" in e for e in errs_big), errs_big)
+            self.assertTrue(any("iCCP" in e and "big_embed.ico" in e for e in errs_big), errs_big)
+            self.assertTrue(any("iTXt" in e and "big_embed.icns" in e for e in errs_big), errs_big)
+
+        # (c) mode="design" with deleted evidence/trust_anchors.json while .evidence.json is referenced
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "design_missing_ta"
+            _copy_minimal_repo_fixture(copy_root)
+            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
+            (copy_root / check_arch_docs.TRUST_ANCHORS_REL).unlink()
+            errs_missing_ta = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("missing trust anchors" in e for e in errs_missing_ta),
+                errs_missing_ta,
+            )
+
+        # (d) mode="design" verified requirement with non-.evidence.json path without evidence: prefix
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "design_bad_suffix_no_prefix"
+            _copy_minimal_repo_fixture(copy_root)
+            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
+            toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
+            toml_text = toml_path.read_text(encoding="utf-8")
+            stand_block_old = 'id = "STAND.DRIVER"\n'
+            self.assertIn(stand_block_old, toml_text)
+            head, tail = toml_text.split(stand_block_old, 1)
+            tail = tail.replace('status = "open"', 'status = "verified"', 1)
+            tail = tail.replace('evidence_status = "required"', 'evidence_status = "verified"', 1)
+            tail = tail.replace(
+                "evidence:evidence/STAND.DRIVER.evidence.json",
+                "evidence/STAND.DRIVER.json",
+                1,
+            )
+            toml_path.write_text(head + stand_block_old + tail, encoding="utf-8")
+            errs_no_prefix = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("must end with `.evidence.json`" in e and "STAND.DRIVER" in e for e in errs_no_prefix),
+                errs_no_prefix,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

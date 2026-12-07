@@ -436,10 +436,17 @@ document.getElementById('btnSeek').addEventListener('click', () => {
   act({action:'seek',step:Number(raw)});
 });
 document.getElementById('btnBranch').addEventListener('click', () => act({action:'branch',name:document.getElementById('branchName').value}));
-document.getElementById('btnSwitch').addEventListener('click', () => act({action:'switch',name:document.getElementById('branchSelect').value}));
+document.getElementById('btnSwitch').addEventListener('click', () => {
+  const name = document.getElementById('branchSelect').value;
+  if (!name) return;
+  act({action:'switch',name});
+});
 document.getElementById('btnFaultClear').addEventListener('click', () => act({action:'fault_clear'}));
 document.getElementById('btnProfileReset').addEventListener('click', () => act({action:'profile_reset'}));
-refresh();
+setActionButtonsDisabled(true);
+refresh().finally(() => {
+  if (inFlightActions === 0) setActionButtonsDisabled(false);
+});
 </script>
 </body>
 </html>
@@ -2630,6 +2637,8 @@ mod tests {
         assert!(INTERACTIVE_GUI_HTML.contains("async function refresh(preserveErr)"));
         assert!(INTERACTIVE_GUI_HTML.contains("if (!preserveErr) errEl.textContent = '';"));
         assert!(INTERACTIVE_GUI_HTML.contains("await refresh(true);"));
+        assert!(INTERACTIVE_GUI_HTML.contains("if (!name) return;"));
+        assert!(INTERACTIVE_GUI_HTML.contains("refresh().finally(() => {"));
     }
 
     #[test]
@@ -2663,7 +2672,7 @@ mod tests {
         assert_eq!(inline_script_csp_hash(), computed_script);
         assert_eq!(
             inline_script_csp_hash(),
-            "'sha256-Ti+AHGGoQL2pnKoukSn45pPiVfs776GcMpwsTQHGuKw='"
+            "'sha256-rUPIjr7hV+aUfYoyqqjghTWRnKjPoJo5ZYpMsPT6GQo='"
         );
 
         let style = extract_inline_style_body(INTERACTIVE_GUI_HTML);
@@ -2734,10 +2743,10 @@ mod tests {
         );
     }
 
-    fn http_request_with_eof(addr: SocketAddr, req: &str) -> (String, String) {
+    fn http_request_with_eof(addr: SocketAddr, req: &[u8]) -> (String, String) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
-        let _ = s.write_all(req.as_bytes());
+        let _ = s.write_all(req);
         let _ = s.flush();
         let _ = s.shutdown(std::net::Shutdown::Write);
         let mut resp = String::new();
@@ -2760,22 +2769,28 @@ mod tests {
         let oversized_header_sum = format!(
             "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pad-1: {chunk_val}\r\nX-Pad-2: {chunk_val}\r\nX-Pad-3: {chunk_val}\r\nX-Pad-4: {chunk_val}\r\n\r\n"
         );
-        let cases: [(&str, String, &str, &str); 7] = [
+        let mut non_utf8_header =
+            format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Bad: ").into_bytes();
+        non_utf8_header.push(0xFF);
+        non_utf8_header.extend_from_slice(b"\r\n\r\n");
+        let cases: [(&str, Vec<u8>, &str, &str); 9] = [
             (
                 "431_oversized_request_line",
-                format!("GET /{oversized_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+                format!("GET /{oversized_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .into_bytes(),
                 "HTTP/1.1 431 Request Header Fields Too Large",
                 "request line too large",
             ),
             (
                 "431_oversized_header_sum",
-                oversized_header_sum,
+                oversized_header_sum.into_bytes(),
                 "HTTP/1.1 431 Request Header Fields Too Large",
                 "request headers exceed limit",
             ),
             (
                 "400_unsupported_http_version",
-                format!("GET /api/state HTTP/2.0\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+                format!("GET /api/state HTTP/2.0\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .into_bytes(),
                 "HTTP/1.1 400 Bad Request",
                 "unsupported HTTP version",
             ),
@@ -2783,7 +2798,8 @@ mod tests {
                 "400_header_without_colon",
                 format!(
                     "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nMalformedHeaderWithoutColon\r\n\r\n"
-                ),
+                )
+                .into_bytes(),
                 "HTTP/1.1 400 Bad Request",
                 "malformed header syntax",
             ),
@@ -2791,13 +2807,14 @@ mod tests {
                 "400_invalid_header_name_token",
                 format!(
                     "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nBad Header: value\r\n\r\n"
-                ),
+                )
+                .into_bytes(),
                 "HTTP/1.1 400 Bad Request",
                 "invalid header name",
             ),
             (
                 "400_premature_eof_in_headers",
-                format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"),
+                format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n").into_bytes(),
                 "HTTP/1.1 400 Bad Request",
                 "premature EOF in HTTP headers",
             ),
@@ -2805,9 +2822,25 @@ mod tests {
                 "400_truncated_post_body",
                 format!(
                     "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{{\"action\":\"step\"}}"
-                ),
+                )
+                .into_bytes(),
                 "HTTP/1.1 400 Bad Request",
                 "incomplete request body",
+            ),
+            (
+                "400_non_utf8_header_bytes",
+                non_utf8_header,
+                "HTTP/1.1 400 Bad Request",
+                "malformed HTTP header",
+            ),
+            (
+                "400_del_control_char_in_header_value",
+                format!(
+                    "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Del: bad\x7Fval\r\n\r\n"
+                )
+                .into_bytes(),
+                "HTTP/1.1 400 Bad Request",
+                "invalid control character in header value",
             ),
         ];
 

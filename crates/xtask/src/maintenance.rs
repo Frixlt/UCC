@@ -584,30 +584,45 @@ pub fn parse_import_offline_args(args: &[String]) -> Result<ImportOfflineArgs, S
     while i < args.len() {
         match args[i].as_str() {
             "--capabilities" => {
+                if capabilities.is_some() {
+                    return Err("Duplicate --capabilities flag".to_string());
+                }
                 i += 1;
                 capabilities = Some(PathBuf::from(
                     args.get(i).ok_or("--capabilities requires a path")?,
                 ));
             }
             "--settings" => {
+                if settings.is_some() {
+                    return Err("Duplicate --settings flag".to_string());
+                }
                 i += 1;
                 settings = Some(PathBuf::from(
                     args.get(i).ok_or("--settings requires a path")?,
                 ));
             }
             "--tcc-dir" => {
+                if tcc_dir.is_some() {
+                    return Err("Duplicate --tcc-dir flag".to_string());
+                }
                 i += 1;
                 tcc_dir = Some(PathBuf::from(
                     args.get(i).ok_or("--tcc-dir requires a path")?,
                 ));
             }
             "--tcc-archive" => {
+                if tcc_archive.is_some() {
+                    return Err("Duplicate --tcc-archive flag".to_string());
+                }
                 i += 1;
                 tcc_archive = Some(PathBuf::from(
                     args.get(i).ok_or("--tcc-archive requires a path")?,
                 ));
             }
             "--brightness" => {
+                if brightness.is_some() {
+                    return Err("Duplicate --brightness flag".to_string());
+                }
                 i += 1;
                 let raw = args.get(i).ok_or("--brightness requires an integer")?;
                 brightness = Some(
@@ -1476,6 +1491,22 @@ impl<'a> DeploymentManager<'a> {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
             if canonical_root == Path::new("/") {
+                let deployments_meta =
+                    fs::symlink_metadata(&canonical_deployments).map_err(|e| {
+                        format!(
+                            "Failed inspecting deployments directory {}: {e}",
+                            canonical_deployments.display()
+                        )
+                    })?;
+                let deployments_mode = deployments_meta.permissions().mode() & 0o777;
+                if deployments_meta.uid() != 0 || (deployments_mode & 0o022) != 0 {
+                    return Err(format!(
+                        "Refusing untrusted deployments directory {} (uid={}, mode={:04o}; expected uid=0 without group/other write bits)",
+                        canonical_deployments.display(),
+                        deployments_meta.uid(),
+                        deployments_mode
+                    ));
+                }
                 let mode = backup_meta.permissions().mode() & 0o777;
                 if backup_meta.uid() != 0 || (mode & 0o022) != 0 {
                     return Err(format!(
