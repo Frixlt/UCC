@@ -1188,6 +1188,7 @@ impl StandSession {
         }
         Self::validate_profile(&profile)?;
         self.runtime.plant.apply_profile(profile);
+        self.runtime.ports.hardware.ambient_temp_c = self.runtime.plant.ambient_temp_c;
         self.commit_live_mutation_to_cursor();
         Ok(())
     }
@@ -1205,6 +1206,7 @@ impl StandSession {
             || plant.nominal_power_w.is_some();
         if has_active_override {
             self.runtime.plant.reset_profiles();
+            self.runtime.ports.hardware.ambient_temp_c = self.runtime.plant.ambient_temp_c;
             self.commit_live_mutation_to_cursor();
         }
     }
@@ -1367,5 +1369,37 @@ mod tests {
         assert_eq!(control.signal(), PlaybackSignal::Continue);
         assert!(!control.is_paused());
         assert!(!control.is_stopped());
+    }
+
+    #[test]
+    fn apply_and_reset_adversarial_profile_sync_hardware_ambient_temp_immediately() {
+        let mut session = StandSession::new(42, "ambient-sync");
+        assert_eq!(
+            session.active_frames()[session.current_step()]
+                .snapshot
+                .hardware_state
+                .ambient_temp_c,
+            25.0
+        );
+        session
+            .apply_adversarial_profile(AdversarialProfile::WorstCaseAmbient {
+                ambient_temp_c: 42.0,
+            })
+            .expect("valid WorstCaseAmbient profile");
+        assert_eq!(
+            session.active_frames()[session.current_step()]
+                .snapshot
+                .hardware_state
+                .ambient_temp_c,
+            42.0
+        );
+        session.reset_profiles();
+        assert_eq!(
+            session.active_frames()[session.current_step()]
+                .snapshot
+                .hardware_state
+                .ambient_temp_c,
+            25.0
+        );
     }
 }

@@ -14,14 +14,91 @@ use ucc_config::{
     default_quiet_profile,
 };
 use ucc_core::{ProfileState, UccProfile, VALID_MODE_BUTTON_ACTIONS};
+use ucc_daemon_core::{ArbiterPriority, HardwareDomain, HardwareHealth};
 use ucc_dbus::interface::MAX_DBUS_JSON_PAYLOAD_BYTES;
 use ucc_dbus::UccdBackend;
 use ucc_hardware::{CoolerMode, CoolerState, DeviceVendor, MetricsHistoryStore};
 use zbus::zvariant::OwnedValue;
 
 const MAX_STATE_MAP_JSON_BYTES: usize = 64 * 1024;
+const ARBITER_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl LiveUccdBackend {
+    /// Executes a synchronous hardware mutation under `HardwareArbiter::execute_sync` so
+    /// `in_flight` tracking and `PhysicalConflictSet` bus serialization (`Ec` / `HidLighting` /
+    /// `SysfsDevice`) are enforced across concurrent writers without requiring `op` to be
+    /// `'static` (`R10-1`, `F-01`).
+    ///
+    /// Returns `None` without running `op` when the domain is `Poisoned`, ownership is
+    /// `Fenced`/`Revoking`, or the arbiter rejects/times out the admission.
+    fn run_arbited_write<T>(
+        &self,
+        domain: HardwareDomain,
+        priority: ArbiterPriority,
+        op: impl FnOnce() -> T,
+    ) -> Option<T> {
+        if self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned {
+            return None;
+        }
+        if matches!(
+            self.facade.arbiter().ownership(),
+            ucc_contracts::OwnershipState::Free
+        ) {
+            return self.facade.allows_mutation().then(op);
+        }
+
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let arbiter = self.facade.arbiter();
+            let handle = match std::thread::Builder::new()
+                .name(format!("uccd-arb-{}", domain.as_str()))
+                .spawn_scoped(scope, move || {
+                    arbiter.execute_sync(
+                        domain,
+                        priority,
+                        None,
+                        ARBITER_WRITE_TIMEOUT,
+                        move |token| {
+                            if token.is_cancelled() {
+                                return false;
+                            }
+                            if ready_tx.send(()).is_err() {
+                                return false;
+                            }
+                            done_rx.recv().is_ok()
+                        },
+                    )
+                }) {
+                Ok(h) => h,
+                Err(_) => return None,
+            };
+
+            if ready_rx.recv().is_err() {
+                let _ = handle.join();
+                return None;
+            }
+
+            struct ArbiterReleaseGuard(Option<std::sync::mpsc::SyncSender<()>>);
+            impl Drop for ArbiterReleaseGuard {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+
+            let release_guard = ArbiterReleaseGuard(Some(done_tx));
+            let out = op();
+            drop(release_guard);
+
+            match handle.join() {
+                Ok(Ok(true)) => Some(out),
+                _ => None,
+            }
+        })
+    }
+
     /// Maps platform performance profile to CONTRACT.md §2.3 `pmscMode` label.
     pub(super) fn read_pmsc_mode_label(&self) -> Option<&'static str> {
         if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
@@ -355,7 +432,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.set_mux_boot_mode_impl(mode)
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || self.set_mux_boot_mode_impl(mode),
+        )
+        .unwrap_or(false)
     }
 
     fn tuxedo_wmi_available(&self) -> bool {
@@ -504,82 +586,89 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self
-            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
-            .is_err()
-        {
-            return false;
-        }
-        let prev_hw = self.platform.read_webcam().ok();
-        if self
-            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
-            .is_err()
-        {
-            return false;
-        }
-        if !self.set_webcam_internal(enabled) {
-            return false;
-        }
-        let persisted = self.persist_active_profile_and_settings(
-            |_| {},
-            |prof| {
-                prof.webcam.use_status = true;
-                prof.webcam.status = enabled;
-            },
-        );
-        if !persisted {
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_ec_poisoned()
-            {
-                if let Some(prev_enabled) = prev_hw {
-                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
-                    let rb_res = self.platform.set_webcam(prev_enabled);
-                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
-                    if let Err(err) = rb_res {
-                        tracing::warn!(
-                            prev_enabled,
-                            error = %err,
-                            "set_webcam: failed rolling back hardware webcam state"
-                        );
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                {
+                    return false;
+                }
+                let prev_hw = self.platform.read_webcam().ok();
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                {
+                    return false;
+                }
+                if !self.set_webcam_internal(enabled) {
+                    return false;
+                }
+                let persisted = self.persist_active_profile_and_settings(
+                    |_| {},
+                    |prof| {
+                        prof.webcam.use_status = true;
+                        prof.webcam.status = enabled;
+                    },
+                );
+                if !persisted {
+                    if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.is_ec_poisoned()
+                    {
+                        if let Some(prev_enabled) = prev_hw {
+                            self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                            let rb_res = self.platform.set_webcam(prev_enabled);
+                            self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                            if let Err(err) = rb_res {
+                                tracing::warn!(
+                                    prev_enabled,
+                                    error = %err,
+                                    "set_webcam: failed rolling back hardware webcam state"
+                                );
+                            }
+                        }
+                    }
+                    return false;
+                }
+                let (changed, updated) = {
+                    let mut active = self.write_rw(&self.active_profile);
+                    let prev = active.webcam.clone();
+                    active.webcam.use_status = true;
+                    active.webcam.status = enabled;
+                    let changed = active.webcam != prev;
+                    (changed, active.clone())
+                };
+                self.sync_latest_committed_profile(&updated);
+                {
+                    let mut latest = self.lock_mutex(&self.latest_committed_profile);
+                    if let Some(ref mut rec) = *latest {
+                        rec.hw_webcam = Some(enabled);
                     }
                 }
-            }
-            return false;
-        }
-        let (changed, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.webcam.clone();
-            active.webcam.use_status = true;
-            active.webcam.status = enabled;
-            let changed = active.webcam != prev;
-            (changed, active.clone())
-        };
-        self.sync_latest_committed_profile(&updated);
-        {
-            let mut latest = self.lock_mutex(&self.latest_committed_profile);
-            if let Some(ref mut rec) = *latest {
-                rec.hw_webcam = Some(enabled);
-            }
-        }
-        {
-            let mut baselines = self.lock_mutex(&self.in_flight_webcam_baselines);
-            for (_, base) in baselines.iter_mut() {
-                *base = enabled;
-            }
-        }
-        drop(_reconcile_guard);
-        if self.facade.is_profile_journal_blocked() {
-            return false;
-        }
-        if changed {
-            self.emit_profile_changed(&updated);
-        }
-        true
+                {
+                    let mut baselines = self.lock_mutex(&self.in_flight_webcam_baselines);
+                    for (_, base) in baselines.iter_mut() {
+                        *base = enabled;
+                    }
+                }
+                drop(_reconcile_guard);
+                if self.facade.is_profile_journal_blocked() {
+                    return false;
+                }
+                if changed {
+                    self.emit_profile_changed(&updated);
+                }
+                true
+            },
+        )
+        .unwrap_or(false)
     }
 
     fn get_display_brightness(&self) -> i32 {
@@ -601,32 +690,39 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self
-            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
-            .is_err()
-        {
-            return false;
-        }
-        if !self.set_display_brightness_internal(brightness) {
-            return false;
-        }
-        {
-            let mut latest = self.lock_mutex(&self.latest_committed_profile);
-            if let Some(ref mut rec) = *latest {
-                rec.hw_brightness = Some(brightness);
-            }
-        }
-        {
-            let mut baselines = self.lock_mutex(&self.in_flight_brightness_baselines);
-            for (_, base) in baselines.iter_mut() {
-                *base = brightness;
-            }
-        }
-        true
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                {
+                    return false;
+                }
+                if !self.set_display_brightness_internal(brightness) {
+                    return false;
+                }
+                {
+                    let mut latest = self.lock_mutex(&self.latest_committed_profile);
+                    if let Some(ref mut rec) = *latest {
+                        rec.hw_brightness = Some(brightness);
+                    }
+                }
+                {
+                    let mut baselines = self.lock_mutex(&self.in_flight_brightness_baselines);
+                    for (_, base) in baselines.iter_mut() {
+                        *base = brightness;
+                    }
+                }
+                true
+            },
+        )
+        .unwrap_or(false)
     }
 
     fn get_dgpu_info_values_json(&self) -> String {
@@ -778,7 +874,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.set_lightbar_settings_json_impl(json_str)
+        self.run_arbited_write(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            || self.set_lightbar_settings_json_impl(json_str),
+        )
+        .unwrap_or(false)
     }
 
     fn trigger_lightbar_animation(&self, force: bool) -> bool {
@@ -788,37 +889,44 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        if self.is_vendor_unsupported() {
-            return false;
-        }
-        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-        if self
-            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
-            .is_err()
-        {
-            self.lightbar_animating.store(false, Ordering::SeqCst);
-            return false;
-        }
-        let started = if force {
-            lb.trigger(true)
-        } else {
-            lb.set_dnd_active(false);
-            match lb.trigger_notification() {
-                Ok(started) => started,
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Desktop notification lightbar trigger failed"
-                    );
-                    false
+        self.run_arbited_write(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                if self.is_vendor_unsupported() {
+                    return false;
                 }
-            }
-        };
-        self.set_lightbar_animating(lb.is_animating());
-        started
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                {
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
+                    return false;
+                }
+                let started = if force {
+                    lb.trigger(true)
+                } else {
+                    lb.set_dnd_active(false);
+                    match lb.trigger_notification() {
+                        Ok(started) => started,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Desktop notification lightbar trigger failed"
+                            );
+                            false
+                        }
+                    }
+                };
+                self.set_lightbar_animating(lb.is_animating());
+                started
+            },
+        )
+        .unwrap_or(false)
     }
 
     fn trigger_lightbar_notification(&self, dnd_active: bool) -> bool {
@@ -828,41 +936,48 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        if self.is_vendor_unsupported() {
-            return false;
-        }
-        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-        if self
-            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
-            .is_err()
-        {
-            self.lightbar_animating.store(false, Ordering::SeqCst);
-            return false;
-        }
-        struct DndResetGuard<'a>(&'a mut ucc_lighting::LightbarController);
-        impl Drop for DndResetGuard<'_> {
-            fn drop(&mut self) {
-                self.0.set_dnd_active(false);
-            }
-        }
-        lb.set_dnd_active(dnd_active);
-        let dnd_guard = DndResetGuard(&mut lb);
-        let started = match dnd_guard.0.trigger_notification() {
-            Ok(started) => started,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "Desktop notification lightbar trigger failed"
-                );
-                false
-            }
-        };
-        drop(dnd_guard);
-        self.set_lightbar_animating(lb.is_animating());
-        started
+        self.run_arbited_write(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                if self.is_vendor_unsupported() {
+                    return false;
+                }
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                {
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
+                    return false;
+                }
+                struct DndResetGuard<'a>(&'a mut ucc_lighting::LightbarController);
+                impl Drop for DndResetGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.set_dnd_active(false);
+                    }
+                }
+                lb.set_dnd_active(dnd_active);
+                let dnd_guard = DndResetGuard(&mut lb);
+                let started = match dnd_guard.0.trigger_notification() {
+                    Ok(started) => started,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Desktop notification lightbar trigger failed"
+                        );
+                        false
+                    }
+                };
+                drop(dnd_guard);
+                self.set_lightbar_animating(lb.is_animating());
+                started
+            },
+        )
+        .unwrap_or(false)
     }
 
     fn set_manual_power_mode(&self, mode_val: &str) -> bool {
@@ -950,6 +1065,12 @@ impl UccdBackend for LiveUccdBackend {
         if !self.facade.allows_mutation() {
             return false;
         }
+        if self
+            .run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || ())
+            .is_none()
+        {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -985,6 +1106,12 @@ impl UccdBackend for LiveUccdBackend {
 
     fn apply_profile(&self, profile_json: &str) -> bool {
         if !self.facade.allows_mutation() {
+            return false;
+        }
+        if self
+            .run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || ())
+            .is_none()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1040,7 +1167,10 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.set_fan_profile_cpu_impl(points_json)
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.set_fan_profile_cpu_impl(points_json)
+        })
+        .unwrap_or(false)
     }
 
     fn set_fan_profile_dgpu(&self, points_json: &str) -> bool {
@@ -1050,7 +1180,10 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.set_fan_profile_dgpu_impl(points_json)
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.set_fan_profile_dgpu_impl(points_json)
+        })
+        .unwrap_or(false)
     }
 
     fn apply_fan_profiles(&self, fan_profiles_json: &str) -> bool {
@@ -1060,7 +1193,10 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.apply_fan_profiles_impl(fan_profiles_json)
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.apply_fan_profiles_impl(fan_profiles_json)
+        })
+        .unwrap_or(false)
     }
 
     fn revert_fan_profiles(&self) -> bool {
@@ -1070,7 +1206,10 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.revert_fan_profiles_impl()
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.revert_fan_profiles_impl()
+        })
+        .unwrap_or(false)
     }
 
     fn has_temporary_fan_curves(&self) -> bool {
@@ -1202,7 +1341,10 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.save_custom_fan_profile_impl(name, name, json_str)
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.save_custom_fan_profile_impl(name, name, json_str)
+        })
+        .unwrap_or(false)
     }
 
     fn get_settings_json(&self) -> String {
@@ -1529,7 +1671,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.set_keyboard_backlight_states_json_impl(keyboard_backlight_states_json)
+        self.run_arbited_write(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            || self.set_keyboard_backlight_states_json_impl(keyboard_backlight_states_json),
+        )
+        .unwrap_or(false)
     }
 
     fn get_custom_keyboard_profiles_json(&self) -> String {
@@ -1678,48 +1825,56 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        let desc = profile_descriptor.trim();
-        if desc.is_empty() {
-            return false;
-        }
-        let Some((avail_path, current_path)) = self.charging_profile_paths() else {
-            if self
-                .check_mutation_gate(MutationGatePolicy::PreLock)
-                .is_err()
-            {
-                return false;
-            }
-            let avail = self.platform.charging_profiles_available();
-            if !avail.iter().any(|p| p == desc) {
-                return false;
-            }
-            let (inflight_prof, live_prof) = self.snapshot_platform_charging_profile_baseline(None);
-            let Some(prev_hw) = inflight_prof.or(live_prof) else {
-                return false;
-            };
-            return self.commit_platform_charging_profile(desc, &prev_hw);
-        };
-        let avail = self.read_whitespace_tokens(&avail_path);
-        if !avail.iter().any(|p| p == desc) {
-            return false;
-        }
-        let (inflight_prof, live_prof) = self.snapshot_charging_token_baseline(
-            &current_path,
-            super::charging::ChargingTokenKind::ChargingProfile,
-            None,
-        );
-        let Some(prev_hw) = inflight_prof.or(live_prof) else {
-            return false;
-        };
-        self.commit_direct_charging_token(
-            &current_path,
-            super::charging::ChargingTokenKind::ChargingProfile,
-            desc,
-            &prev_hw,
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                let desc = profile_descriptor.trim();
+                if desc.is_empty() {
+                    return false;
+                }
+                let Some((avail_path, current_path)) = self.charging_profile_paths() else {
+                    if self
+                        .check_mutation_gate(MutationGatePolicy::PreLock)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    let avail = self.platform.charging_profiles_available();
+                    if !avail.iter().any(|p| p == desc) {
+                        return false;
+                    }
+                    let (inflight_prof, live_prof) =
+                        self.snapshot_platform_charging_profile_baseline(None);
+                    let Some(prev_hw) = inflight_prof.or(live_prof) else {
+                        return false;
+                    };
+                    return self.commit_platform_charging_profile(desc, &prev_hw);
+                };
+                let avail = self.read_whitespace_tokens(&avail_path);
+                if !avail.iter().any(|p| p == desc) {
+                    return false;
+                }
+                let (inflight_prof, live_prof) = self.snapshot_charging_token_baseline(
+                    &current_path,
+                    super::charging::ChargingTokenKind::ChargingProfile,
+                    None,
+                );
+                let Some(prev_hw) = inflight_prof.or(live_prof) else {
+                    return false;
+                };
+                self.commit_direct_charging_token(
+                    &current_path,
+                    super::charging::ChargingTokenKind::ChargingProfile,
+                    desc,
+                    &prev_hw,
+                )
+            },
         )
+        .unwrap_or(false)
     }
 
     fn get_charging_priorities_available(&self) -> String {
@@ -1747,34 +1902,41 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        let desc = priority_descriptor.trim();
-        if desc.is_empty() {
-            return false;
-        }
-        let Some((avail_path, current_path)) = self.charging_priority_paths() else {
-            return false;
-        };
-        let avail = self.read_whitespace_tokens(&avail_path);
-        if !avail.iter().any(|p| p == desc) {
-            return false;
-        }
-        let (inflight_prio, live_prio) = self.snapshot_charging_token_baseline(
-            &current_path,
-            super::charging::ChargingTokenKind::ChargingPriority,
-            None,
-        );
-        let Some(prev_hw) = inflight_prio.or(live_prio) else {
-            return false;
-        };
-        self.commit_direct_charging_token(
-            &current_path,
-            super::charging::ChargingTokenKind::ChargingPriority,
-            desc,
-            &prev_hw,
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                let desc = priority_descriptor.trim();
+                if desc.is_empty() {
+                    return false;
+                }
+                let Some((avail_path, current_path)) = self.charging_priority_paths() else {
+                    return false;
+                };
+                let avail = self.read_whitespace_tokens(&avail_path);
+                if !avail.iter().any(|p| p == desc) {
+                    return false;
+                }
+                let (inflight_prio, live_prio) = self.snapshot_charging_token_baseline(
+                    &current_path,
+                    super::charging::ChargingTokenKind::ChargingPriority,
+                    None,
+                );
+                let Some(prev_hw) = inflight_prio.or(live_prio) else {
+                    return false;
+                };
+                self.commit_direct_charging_token(
+                    &current_path,
+                    super::charging::ChargingTokenKind::ChargingPriority,
+                    desc,
+                    &prev_hw,
+                )
+            },
         )
+        .unwrap_or(false)
     }
 
     fn get_charge_start_available_thresholds(&self) -> String {
@@ -1843,6 +2005,16 @@ impl UccdBackend for LiveUccdBackend {
         else {
             return false;
         };
+        if self
+            .run_arbited_write(
+                HardwareDomain::SysfsDevice,
+                ArbiterPriority::P2Interactive,
+                || (),
+            )
+            .is_none()
+        {
+            return false;
+        }
         self.commit_direct_charging_u8(&path, true, value as u8, prev_hw)
     }
 
@@ -1882,6 +2054,16 @@ impl UccdBackend for LiveUccdBackend {
         else {
             return false;
         };
+        if self
+            .run_arbited_write(
+                HardwareDomain::SysfsDevice,
+                ArbiterPriority::P2Interactive,
+                || (),
+            )
+            .is_none()
+        {
+            return false;
+        }
         self.commit_direct_charging_u8(&path, false, value as u8, prev_hw)
     }
 
@@ -1902,34 +2084,41 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        let trimmed = type_val.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let Some(bat) = self.discover_battery_dir() else {
-            return false;
-        };
-        let path = bat.join("charge_type");
-        if !self.sysfs.exists(&path) {
-            return false;
-        }
-        let (inflight_ct, live_ct) = self.snapshot_charging_token_baseline(
-            &path,
-            super::charging::ChargingTokenKind::ChargeType,
-            None,
-        );
-        let Some(prev_hw) = inflight_ct.or(live_ct) else {
-            return false;
-        };
-        self.commit_direct_charging_token(
-            &path,
-            super::charging::ChargingTokenKind::ChargeType,
-            trimmed,
-            &prev_hw,
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                let trimmed = type_val.trim();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                let Some(bat) = self.discover_battery_dir() else {
+                    return false;
+                };
+                let path = bat.join("charge_type");
+                if !self.sysfs.exists(&path) {
+                    return false;
+                }
+                let (inflight_ct, live_ct) = self.snapshot_charging_token_baseline(
+                    &path,
+                    super::charging::ChargingTokenKind::ChargeType,
+                    None,
+                );
+                let Some(prev_hw) = inflight_ct.or(live_ct) else {
+                    return false;
+                };
+                self.commit_direct_charging_token(
+                    &path,
+                    super::charging::ChargingTokenKind::ChargeType,
+                    trimmed,
+                    &prev_hw,
+                )
+            },
         )
+        .unwrap_or(false)
     }
 
     fn get_fn_lock_supported(&self) -> bool {
@@ -1965,6 +2154,10 @@ impl UccdBackend for LiveUccdBackend {
     fn set_fn_lock_status(&self, status: bool) -> Result<(), String> {
         self.check_mutation_gate(MutationGatePolicy::PreLock)
             .map_err(str::to_string)?;
+        self.run_arbited_write(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            || {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Err("Hardware control is unavailable".to_string());
         };
@@ -2049,6 +2242,9 @@ impl UccdBackend for LiveUccdBackend {
             return Err("Fn-Lock settings durability uncertain".to_string());
         }
         Ok(())
+            },
+        )
+        .unwrap_or_else(|| Err("Hardware control is unavailable".to_string()))
     }
 
     fn set_sensor_data_collection_status(&self, status: bool) -> Result<(), String> {
@@ -2164,7 +2360,10 @@ impl UccdBackend for LiveUccdBackend {
         if !self.get_nvidia_power_ctrl_available() {
             return false;
         }
-        self.set_nvidia_power_offset_impl(offset)
+        self.run_arbited_write(HardwareDomain::Nvml, ArbiterPriority::P2Interactive, || {
+            self.set_nvidia_power_offset_impl(offset)
+        })
+        .unwrap_or(false)
     }
 
     fn get_available_governors(&self) -> String {
@@ -2218,49 +2417,56 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
-        if !self.water_cooler_available.load(Ordering::SeqCst) {
-            return false;
-        }
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self
-            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
-            .is_err()
-        {
-            return false;
-        }
-        let persisted = self.persist_active_profile_and_settings(
-            |s| {
-                s.water_cooler_enabled = Some(enable);
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                if !self.water_cooler_available.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                {
+                    return false;
+                }
+                let persisted = self.persist_active_profile_and_settings(
+                    |s| {
+                        s.water_cooler_enabled = Some(enable);
+                    },
+                    |prof| {
+                        prof.fan.enable_water_cooler = enable;
+                    },
+                );
+                if !persisted || self.facade.is_profile_journal_blocked() {
+                    return false;
+                }
+                self.water_cooler_user_disabled
+                    .store(!enable, Ordering::SeqCst);
+                let prev_enabled = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
+                let (prev_profile_enabled, updated) = {
+                    let mut active = self.write_rw(&self.active_profile);
+                    let prev = active.fan.enable_water_cooler;
+                    active.fan.enable_water_cooler = enable;
+                    (prev, active.clone())
+                };
+                self.sync_latest_committed_profile(&updated);
+                if prev_profile_enabled != enable {
+                    self.emit_profile_changed(&updated);
+                }
+                if prev_enabled != enable {
+                    self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
+                        status: if enable { "enabled" } else { "disabled" }.to_string(),
+                    });
+                }
+                !self.facade.is_profile_journal_blocked()
             },
-            |prof| {
-                prof.fan.enable_water_cooler = enable;
-            },
-        );
-        if !persisted || self.facade.is_profile_journal_blocked() {
-            return false;
-        }
-        self.water_cooler_user_disabled
-            .store(!enable, Ordering::SeqCst);
-        let prev_enabled = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
-        let (prev_profile_enabled, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.fan.enable_water_cooler;
-            active.fan.enable_water_cooler = enable;
-            (prev, active.clone())
-        };
-        self.sync_latest_committed_profile(&updated);
-        if prev_profile_enabled != enable {
-            self.emit_profile_changed(&updated);
-        }
-        if prev_enabled != enable {
-            self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
-                status: if enable { "enabled" } else { "disabled" }.to_string(),
-            });
-        }
-        !self.facade.is_profile_journal_blocked()
+        )
+        .unwrap_or(false)
     }
 
     fn is_water_cooler_enabled(&self) -> bool {
@@ -2274,7 +2480,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.set_water_cooler_fan_speed_impl(duty_cycle_percent)
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.set_water_cooler_fan_speed_impl(duty_cycle_percent),
+        )
+        .unwrap_or(false)
     }
 
     fn set_water_cooler_pump_voltage(&self, voltage: i32) -> bool {
@@ -2284,7 +2495,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.set_water_cooler_pump_voltage_impl(voltage)
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.set_water_cooler_pump_voltage_impl(voltage),
+        )
+        .unwrap_or(false)
     }
 
     fn set_water_cooler_led_color(&self, red: i32, green: i32, blue: i32, mode_val: i32) -> bool {
@@ -2294,7 +2510,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.set_water_cooler_led_color_impl(red, green, blue, mode_val)
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.set_water_cooler_led_color_impl(red, green, blue, mode_val),
+        )
+        .unwrap_or(false)
     }
 
     fn turn_off_water_cooler_led(&self) -> bool {
@@ -2304,7 +2525,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.turn_off_water_cooler_led_impl()
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.turn_off_water_cooler_led_impl(),
+        )
+        .unwrap_or(false)
     }
 
     fn turn_off_water_cooler_fan(&self) -> bool {
@@ -2314,7 +2540,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.turn_off_water_cooler_fan_impl()
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.turn_off_water_cooler_fan_impl(),
+        )
+        .unwrap_or(false)
     }
 
     fn turn_off_water_cooler_pump(&self) -> bool {
@@ -2324,7 +2555,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.turn_off_water_cooler_pump_impl()
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.turn_off_water_cooler_pump_impl(),
+        )
+        .unwrap_or(false)
     }
 
     fn is_water_cooler_auto_control_enabled(&self) -> bool {
@@ -2338,7 +2574,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.set_water_cooler_auto_control_impl(enabled)
+        self.run_arbited_write(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P2Interactive,
+            || self.set_water_cooler_auto_control_impl(enabled),
+        )
+        .unwrap_or(false)
     }
 
     fn get_water_cooler_supported(&self) -> bool {
@@ -2409,7 +2650,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_mode_button_action(&self, action: String) -> bool {
-        self.set_mode_button_action_impl(&action)
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.set_mode_button_action_impl(&action)
+        })
+        .unwrap_or(false)
     }
 
     fn get_hotkey_actions_json(&self) -> String {
@@ -2417,7 +2661,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_hotkey_action(&self, key: String, action: String) -> bool {
-        self.set_hotkey_action_impl(&key, &action)
+        self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            self.set_hotkey_action_impl(&key, &action)
+        })
+        .unwrap_or(false)
     }
 
     fn on_client_disconnected(&self, sender: &str) {
@@ -3150,7 +3397,18 @@ impl LiveUccdBackend {
             CoreCommand::SetChargeThresholds {
                 start_percent,
                 end_percent,
-            } => self.set_charge_thresholds_pair(*start_percent, *end_percent),
+            } => self
+                .run_arbited_write(
+                    HardwareDomain::SysfsDevice,
+                    ArbiterPriority::P2Interactive,
+                    || self.set_charge_thresholds_pair(*start_percent, *end_percent),
+                )
+                .unwrap_or_else(|| {
+                    Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "hardware controller rejected or failed command",
+                    ))
+                }),
             CoreCommand::SetMuxBootMode { mode } => {
                 let mode_str = match mode {
                     0 => "mshybrid",
@@ -3267,7 +3525,7 @@ impl LiveUccdBackend {
                         self.enable_water_cooler(*enabled)
                     }
                     CoreCommand::SetModeButtonAction { action } => {
-                        self.set_mode_button_action_impl(action)
+                        self.set_mode_button_action(action.clone())
                     }
                     CoreCommand::SetSensorDataCollectionStatus { enabled } => {
                         self.set_sensor_data_collection_status_impl(*enabled)

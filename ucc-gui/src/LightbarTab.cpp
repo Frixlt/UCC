@@ -120,8 +120,10 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
     });
     connect(m_client,&UccdClient::powerPolicyChanged,this,[this](const QString &){
       if(m_op.busy) return;
-      m_statusOp.invalidateReads();
-      if(isVisible()) showStatus();
+      if(isVisible()) {
+        m_statusOp.invalidateReads();
+        showStatus();
+      }
     });
   }
   reload();
@@ -180,7 +182,6 @@ void LightbarTab::reload(bool preserveDirty) {
     setStatusText(QStringLiteral("Lightbar status unavailable"));
     return;
   }
-  m_testOp.reset();
   const auto gen=m_op.beginRead();
   const auto statusGen=m_statusOp.beginRead();
   readUccdBatch(this,{QStringLiteral("GetLightbarSettingsJSON"),QStringLiteral("GetLightbarStatusJSON")},

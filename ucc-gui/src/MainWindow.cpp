@@ -1387,6 +1387,7 @@ void MainWindow::connectSignals()
   } );
 
   const auto manualCoolerChanged = [this](bool automatic, const QString &message) {
+    ++m_wcAutoControlReadGen;
     if (m_fanControlTab)
       m_fanControlTab->setWaterCoolerAutoControl(automatic);
     if (m_currentLoadedProfile == m_profileManager->activeProfileId()) {
@@ -2785,9 +2786,10 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     ( m_initializing && isActiveProfile ) ? m_profileManager->activeAutoControlWC() : std::nullopt;
   if ( isActiveProfile && !m_initializing && m_UccdClient && m_UccdClient->isConnected() )
   {
+    const quint64 wcAutoGen = ++m_wcAutoControlReadGen;
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
-      [this, loadGen]( std::optional< QVariant > value ) {
-        if ( m_closing || loadGen != m_profileLoadGen || m_profileChanged || m_saveOp.busy || !value )
+      [this, loadGen, wcAutoGen]( std::optional< QVariant > value ) {
+        if ( m_closing || loadGen != m_profileLoadGen || wcAutoGen != m_wcAutoControlReadGen || m_profileChanged || m_saveOp.busy || !value )
           return;
         const auto runtimeFan = QJsonDocument::fromJson( value->toString().toUtf8() ).object()["fan"].toObject();
         if ( runtimeFan.contains( "autoControlWC" ) )
@@ -3153,12 +3155,14 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   int maxPower = 0;
   if ( m_ctgpSlider && hasValidCtgpRange( defaultPower, maxPower ) )
   {
-    int ctgpOffset = obj.value( "nvidiaCTGPOffset" ).toInt( 0 );
+    const int sliderMin = std::max( 0, defaultPower - 50 );
+    const int sliderMax = std::min( maxPower, defaultPower + 100 );
+    const int ctgpOffset = std::clamp( obj.value( "nvidiaCTGPOffset" ).toInt( 0 ), -50, 100 );
 
     m_ctgpSlider->blockSignals( true );
-    m_ctgpSlider->setMinimum( defaultPower );
-    m_ctgpSlider->setMaximum( maxPower );
-    m_ctgpSlider->setValue( std::clamp( defaultPower + ctgpOffset, defaultPower, maxPower ) );
+    m_ctgpSlider->setMinimum( sliderMin );
+    m_ctgpSlider->setMaximum( sliderMax );
+    m_ctgpSlider->setValue( std::clamp( defaultPower + ctgpOffset, sliderMin, sliderMax ) );
     m_ctgpSlider->blockSignals( false );
     m_ctgpValueLabel->setText( QString::number( m_ctgpSlider->value() ) + " W" );
   }
@@ -3635,13 +3639,15 @@ void MainWindow::fetchStartupCapabilities()
 
     if ( m_ctgpSlider && ctgpValid && !m_currentLoadedProfile.isEmpty() )
     {
+      const int sliderMin = std::max( 0, defaultPower - 50 );
+      const int sliderMax = std::min( maxPower, defaultPower + 100 );
       const QSignalBlocker blocked( m_ctgpSlider );
-      m_ctgpSlider->setMinimum( defaultPower );
-      m_ctgpSlider->setMaximum( maxPower );
+      m_ctgpSlider->setMinimum( sliderMin );
+      m_ctgpSlider->setMaximum( sliderMax );
       if ( loadedProfileObj )
       {
-        const int ctgpOffset = loadedProfileObj->value( "nvidiaCTGPOffset" ).toInt( 0 );
-        m_ctgpSlider->setValue( std::clamp( defaultPower + ctgpOffset, defaultPower, maxPower ) );
+        const int ctgpOffset = std::clamp( loadedProfileObj->value( "nvidiaCTGPOffset" ).toInt( 0 ), -50, 100 );
+        m_ctgpSlider->setValue( std::clamp( defaultPower + ctgpOffset, sliderMin, sliderMax ) );
       }
       if ( m_ctgpValueLabel )
         m_ctgpValueLabel->setText( QString::number( m_ctgpSlider->value() ) + " W" );
@@ -4005,8 +4011,10 @@ QString MainWindow::buildProfileJSON() const
   int ctgpMaxPower = 0;
   if ( m_ctgpSlider && hasValidCtgpRange( ctgpDefaultPower, ctgpMaxPower ) )
   {
-    int sliderValue = std::clamp( m_ctgpSlider->value(), ctgpDefaultPower, ctgpMaxPower );
-    int ctgpOffset = sliderValue - ctgpDefaultPower;
+    const int sliderMin = std::max( 0, ctgpDefaultPower - 50 );
+    const int sliderMax = std::min( ctgpMaxPower, ctgpDefaultPower + 100 );
+    const int sliderValue = std::clamp( m_ctgpSlider->value(), sliderMin, sliderMax );
+    const int ctgpOffset = std::clamp( sliderValue - ctgpDefaultPower, -50, 100 );
     profileObj["nvidiaCTGPOffset"] = ctgpOffset;
   }
   else if ( existingObj.contains( "nvidiaCTGPOffset" ) )
@@ -4697,6 +4705,7 @@ void MainWindow::resetAllAsyncOpsOnDisconnect()
   ++m_governorReadGen;
   ++m_eppReadGen;
   ++m_wcEnableReadGen;
+  ++m_wcAutoControlReadGen;
 
   m_applyOp.reset();
   if ( m_pendingApplyWatcher )

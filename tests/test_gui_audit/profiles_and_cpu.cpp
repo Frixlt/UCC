@@ -178,7 +178,7 @@ void GuiAudit::ctgpSliderGuardsUnavailableAndInvertedBounds() {
 #else
     QTRY_VERIFY(slider->isEnabled());
 #endif
-    QTRY_COMPARE(slider->minimum(),80);
+    QTRY_COMPARE(slider->minimum(),30);
     QTRY_COMPARE(slider->maximum(),175);
     QTRY_COMPARE(slider->value(),100);
   }

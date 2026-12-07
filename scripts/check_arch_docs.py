@@ -2123,6 +2123,14 @@ def check_candidate_manifest(
         errors.append(
             f"candidate manifest prerelease `release_version` `{effective_rv}` is not allowed under `--mode release-gate` (must use `--mode rc-gate`)."
         )
+    elif (
+        gate_mode == "release-gate"
+        and routed_mode_from_rv is not None
+        and routed_mode_from_rv != "release-gate"
+    ):
+        errors.append(
+            f"candidate manifest `release_version` `{effective_rv}` routes to `{routed_mode_from_rv}` and is not allowed under `--mode release-gate`."
+        )
     is_ga_release = (
         effective_gate_mode != "rc-gate"
         and routed_mode_from_rv == "release-gate"

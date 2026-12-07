@@ -252,10 +252,17 @@ where
         action: Some(cli::ChargingAction::SetThresholds { start, end }),
     } = &command
     {
-        if !(20..=95).contains(start) || !(20..=100).contains(end) || *start >= *end {
+        if !ucc_dbus::CHARGE_START_THRESHOLD_RANGE.contains(start)
+            || !ucc_dbus::CHARGE_END_THRESHOLD_RANGE.contains(end)
+            || *start >= *end
+        {
             return format::err_json(
                 &format!(
-                    "invalid charging thresholds ({start}, {end}): expected start (20..=95) and end (20..=100) with start < end"
+                    "invalid charging thresholds ({start}, {end}): expected start ({}..={}) and end ({}..={}) with start < end",
+                    ucc_dbus::CHARGE_START_THRESHOLD_RANGE.start(),
+                    ucc_dbus::CHARGE_START_THRESHOLD_RANGE.end(),
+                    ucc_dbus::CHARGE_END_THRESHOLD_RANGE.start(),
+                    ucc_dbus::CHARGE_END_THRESHOLD_RANGE.end(),
                 ),
                 cli.json,
                 1,

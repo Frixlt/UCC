@@ -152,11 +152,36 @@ struct CliJournalRecordLine {
     schema_version: u16,
     tx_id: u64,
     checksum_fnv64: u64,
+    #[serde(default)]
+    boot_id: Option<String>,
     entry: ucc_contracts::JournalEntry,
 }
 
 const MAX_JOURNAL_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const EXPECTED_TX_JOURNAL_SCHEMA_VERSION: u16 = 1;
+
+const fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_boot_id_hex(s: &str) -> Option<[u8; 16]> {
+    let raw = s.as_bytes();
+    if raw.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        let hi = decode_hex_nibble(raw[i * 2])?;
+        let lo = decode_hex_nibble(raw[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
 
 fn journal_fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -168,12 +193,23 @@ fn journal_fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 fn verify_journal_checksum(rec: &CliJournalRecordLine) -> bool {
+    let boot_id_bytes = match rec.boot_id.as_deref() {
+        Some(hex) => match parse_boot_id_hex(hex) {
+            Some(bytes) => Some(bytes),
+            None => return false,
+        },
+        None => None,
+    };
     let Ok(entry_json) = serde_json::to_vec(&rec.entry) else {
         return false;
     };
-    let mut payload = Vec::with_capacity(10 + entry_json.len());
+    let boot_len = if boot_id_bytes.is_some() { 16 } else { 0 };
+    let mut payload = Vec::with_capacity(10 + boot_len + entry_json.len());
     payload.extend_from_slice(&rec.schema_version.to_le_bytes());
     payload.extend_from_slice(&rec.tx_id.to_le_bytes());
+    if let Some(ref bid) = boot_id_bytes {
+        payload.extend_from_slice(bid);
+    }
     payload.extend_from_slice(&entry_json);
     journal_fnv1a_64(&payload) == rec.checksum_fnv64
 }
@@ -1186,5 +1222,67 @@ mod tests {
             is_live_system_config_target(None),
             is_live_system_config_target(Some(&resolved))
         );
+    }
+
+    #[test]
+    fn test_journal_checksum_with_and_without_boot_id() {
+        let entry = ucc_contracts::JournalEntry {
+            op_id: ucc_contracts::OpId(1),
+            resource: ucc_contracts::ResourceKey::new("fan:0"),
+            expected_resource_rev: 0,
+            baseline_value: ucc_contracts::ResourceValue::U64(0),
+            target_value: ucc_contracts::ResourceValue::U64(50),
+            state: ucc_contracts::WriteState::ConfirmedApplied,
+        };
+        let entry_json = serde_json::to_vec(&entry).unwrap();
+        let entry_str = std::str::from_utf8(&entry_json).unwrap();
+        let schema_version: u16 = EXPECTED_TX_JOURNAL_SCHEMA_VERSION;
+        let tx_id: u64 = 42;
+
+        // Legacy record without boot_id.
+        let mut legacy_payload = Vec::new();
+        legacy_payload.extend_from_slice(&schema_version.to_le_bytes());
+        legacy_payload.extend_from_slice(&tx_id.to_le_bytes());
+        legacy_payload.extend_from_slice(&entry_json);
+        let legacy_csum = journal_fnv1a_64(&legacy_payload);
+        let legacy_line = format!(
+            "{{\"schema_version\":{schema_version},\"tx_id\":{tx_id},\"checksum_fnv64\":{legacy_csum},\"entry\":{entry_str}}}"
+        );
+        let legacy_rec: CliJournalRecordLine = serde_json::from_str(&legacy_line).unwrap();
+        assert!(legacy_rec.boot_id.is_none());
+        assert!(verify_journal_checksum(&legacy_rec));
+
+        // New record with 32-char hex boot_id matching daemon journal_io.rs byte order.
+        let boot_bytes: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let boot_hex = "0123456789abcdeffedcba9876543210";
+        let mut boot_payload = Vec::new();
+        boot_payload.extend_from_slice(&schema_version.to_le_bytes());
+        boot_payload.extend_from_slice(&tx_id.to_le_bytes());
+        boot_payload.extend_from_slice(&boot_bytes);
+        boot_payload.extend_from_slice(&entry_json);
+        let boot_csum = journal_fnv1a_64(&boot_payload);
+        let boot_line = format!(
+            "{{\"schema_version\":{schema_version},\"tx_id\":{tx_id},\"checksum_fnv64\":{boot_csum},\"boot_id\":\"{boot_hex}\",\"entry\":{entry_str}}}"
+        );
+        let boot_rec: CliJournalRecordLine = serde_json::from_str(&boot_line).unwrap();
+        assert_eq!(boot_rec.boot_id.as_deref(), Some(boot_hex));
+        assert!(verify_journal_checksum(&boot_rec));
+
+        // Invalid boot_id hex length or non-hex digits must fail verification.
+        let mut bad_len = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
+        bad_len.boot_id = Some("0123".to_string());
+        assert!(!verify_journal_checksum(&bad_len));
+
+        let mut bad_hex = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
+        bad_hex.boot_id = Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".to_string());
+        assert!(!verify_journal_checksum(&bad_hex));
+
+        // Tampered boot_id with valid hex must fail checksum verification.
+        let mut tampered = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
+        tampered.boot_id = Some("00000000000000000000000000000000".to_string());
+        assert!(!verify_journal_checksum(&tampered));
     }
 }

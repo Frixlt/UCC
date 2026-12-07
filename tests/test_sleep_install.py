@@ -566,25 +566,11 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix='ucc-rpm-hooks-') as tmp:
             root = Path(tmp)
-            stub_bin = root / 'bin'
-            stub_bin.mkdir()
             log_file = root / 'calls.log'
             fake_systemd_dir = root / 'run/systemd/system'
 
-            systemctl_stub = stub_bin / 'systemctl'
-            systemctl_stub.write_text(
-                '#!/bin/sh\nprintf "systemctl %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 0\n'
-            )
-            systemctl_stub.chmod(0o755)
-
-            rm_stub = stub_bin / 'rm'
-            rm_stub.write_text(
-                '#!/bin/sh\nprintf "rm %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 99\n'
-            )
-            rm_stub.chmod(0o755)
-
             env = _sanitized_bash_env({
-                'PATH': f'{stub_bin}:/usr/bin:/bin',
+                'PATH': '/usr/bin:/bin',
                 'UCC_HOOK_LOG': str(log_file),
             })
 

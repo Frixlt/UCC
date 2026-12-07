@@ -782,6 +782,7 @@ where
         ucc_dbus::WINDOWS_NAMED_PIPE_PATH,
         ucc_dbus::WINDOWS_PIPE_SDDL,
     )?;
+    transport.prepare_first_instance()?;
     info!(
         pipe = ucc_dbus::WINDOWS_NAMED_PIPE_PATH,
         "Serving Windows Named Pipe IPC with hardened SDDL"

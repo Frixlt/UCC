@@ -872,8 +872,10 @@ impl LiveUccdBackend {
     /// Runs one synchronous fan control tick and records fan snapshots + auto WC target updates.
     pub fn tick_fans_once(&self) -> FanTickSnapshot {
         let watchdog_fenced_recovery = self.thermal_watchdog_fenced.load(Ordering::SeqCst)
-            && self.facade.state_store().load().observed.lifecycle
-                == ucc_contracts::LifecycleState::Running;
+            && matches!(
+                self.facade.state_store().load().observed.lifecycle,
+                ucc_contracts::LifecycleState::Running | ucc_contracts::LifecycleState::Resuming
+            );
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
@@ -998,11 +1000,21 @@ impl LiveUccdBackend {
                 && !self.shutting_down.load(Ordering::SeqCst)
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
-                && self.facade.state_store().load().observed.lifecycle
-                    == ucc_contracts::LifecycleState::Running
-                && self.facade.arbiter().claim_ownership().is_ok()
             {
-                self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+                let lifecycle = self.facade.state_store().load().observed.lifecycle;
+                let recovered = match lifecycle {
+                    ucc_contracts::LifecycleState::Resuming => self.facade.try_mark_running(
+                        self.is_vendor_unsupported()
+                            || self.startup_degraded.load(Ordering::SeqCst),
+                    ),
+                    ucc_contracts::LifecycleState::Running => {
+                        self.facade.arbiter().claim_ownership().is_ok()
+                    }
+                    _ => false,
+                };
+                if recovered {
+                    self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+                }
             }
         }
         if matches!(
@@ -1013,11 +1025,43 @@ impl LiveUccdBackend {
             tick.fallback_auto = true;
         }
 
-        // A1-RC-004: Kernel dead-man lease renewal is performed exclusively inside
-        // `FanController::tick_cancellable` via `PlatformBackend::heartbeat_deadman_with_proof`
-        // after a confirmed fresh sensor read and confirmed fan-write outcome (never before
-        // sensor reads or via raw `heartbeat_deadman()`). When `enabled` is false (including
-        // `SensorInvalid` / `Emergency` thermal override block), no `ThermalCycleProof` is minted.
+        // A1-RC-004 / R2-2: When manual fan control is enabled, `FanController::tick_cancellable`
+        // renews the kernel dead-man lease after confirmed sensor reads + fan writes; keep
+        // `deadman_cycle_seq` advancing in lockstep. When `!enabled` (e.g. `fan_control_enabled == false`
+        // while another EC control holds a dead-man lease), renew via `heartbeat_deadman_with_proof`
+        // ONLY after a confirmed fresh thermal cycle with `ThermalSafetyState::Normal`.
+        if enabled {
+            if Self::cooling_cycle_confirms_deadman_renewal(
+                true,
+                self.capabilities.device.number_of_fans,
+                &tick,
+                thermal_safety,
+            ) {
+                self.deadman_cycle_seq.fetch_add(1, Ordering::SeqCst);
+            }
+        } else if !watchdog_fenced_recovery
+            && !self.shutting_down.load(Ordering::SeqCst)
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.is_ec_poisoned()
+            && self.facade.allows_mutation()
+            && thermal_safety == ucc_daemon_core::ThermalSafetyState::Normal
+            && Self::cooling_cycle_confirms_deadman_renewal(
+                false,
+                self.capabilities.device.number_of_fans,
+                &tick,
+                thermal_safety,
+            )
+        {
+            if let Some(owner_gen) = self.platform.deadman_owner_generation() {
+                let seq = self
+                    .deadman_cycle_seq
+                    .fetch_add(1, Ordering::SeqCst)
+                    .saturating_add(1);
+                if let Some(proof) = ucc_hardware::ThermalCycleProof::issue(owner_gen, seq) {
+                    let _ = self.platform.heartbeat_deadman_with_proof(proof);
+                }
+            }
+        }
 
         let num_fans = tick
             .speeds_percent
@@ -1296,11 +1340,8 @@ impl LiveUccdBackend {
             .desired_pump_target()
         {
             PumpTarget::Unset => -1,
-            PumpTarget::Voltage(PumpVoltage::V11) => 0,
-            PumpTarget::Voltage(PumpVoltage::V12) => 1,
-            PumpTarget::Voltage(PumpVoltage::V7) => 2,
-            PumpTarget::Voltage(PumpVoltage::V8) => 3,
-            PumpTarget::Voltage(PumpVoltage::Off) => 4,
+            PumpTarget::Voltage(v) => ucc_core::SafePumpVoltage::from_hw_code(v as u8)
+                .map_or(-1, ucc_core::SafePumpVoltage::to_discrete_code),
         }
     }
 
@@ -1331,15 +1372,14 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        let Ok(core_v) = ucc_core::PumpVoltage::from_discrete_code(voltage) else {
+        let Ok(safe_v) = ucc_core::SafePumpVoltage::from_discrete_code(voltage) else {
             return false;
         };
-        let hw_v = match core_v {
-            ucc_core::PumpVoltage::V11 => PumpVoltage::V11,
-            ucc_core::PumpVoltage::V12 => PumpVoltage::V12,
-            ucc_core::PumpVoltage::V7 => PumpVoltage::V7,
-            ucc_core::PumpVoltage::V8 => PumpVoltage::V8,
-            ucc_core::PumpVoltage::Off => PumpVoltage::Off,
+        let hw_v = match safe_v {
+            ucc_core::SafePumpVoltage::V11 => PumpVoltage::V11,
+            ucc_core::SafePumpVoltage::V7 => PumpVoltage::V7,
+            ucc_core::SafePumpVoltage::V8 => PumpVoltage::V8,
+            ucc_core::SafePumpVoltage::Off => PumpVoltage::Off,
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         if self.write_aborted_by_shutdown()

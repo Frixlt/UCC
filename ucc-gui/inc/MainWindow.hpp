@@ -292,6 +292,7 @@ namespace ucc
     quint64 m_governorReadGen = 0;
     quint64 m_eppReadGen = 0;
     quint64 m_wcEnableReadGen = 0;
+    quint64 m_wcAutoControlReadGen = 0;
     QSlider *m_keyboardBrightnessSlider = nullptr;
     QLabel *m_keyboardBrightnessValueLabel = nullptr;
     QPushButton *m_keyboardColorButton = nullptr;

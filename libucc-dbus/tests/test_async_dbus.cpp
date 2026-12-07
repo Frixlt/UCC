@@ -758,6 +758,10 @@ private slots:
     qputenv( "UCCD_DBUS_SERVICE", customService.toUtf8() );
     qputenv( "UCCD_DBUS_SESSION", "0" );
 
+    const ucc::ResolvedDbusTarget sysTarget = ucc::resolveDbusTarget();
+    QCOMPARE( sysTarget.serviceName, customService );
+    QVERIFY( !sysTarget.useSession );
+
     QObject consumer;
     bool sysDone = false;
     std::optional< QVariant > sysVal;
@@ -775,23 +779,37 @@ private slots:
     QCOMPARE( sysVal->toString(), QStringLiteral( "cycle_profiles" ) );
     QCOMPARE( server.object()->modeButtonGetCalls.load(), 1 );
 
-    // Switching UCCD_DBUS_SESSION=1 must route readUccdAsync away from the system bus
-    // (when session bus is distinct from the isolated system bus).
-    if ( qEnvironmentVariable( "DBUS_SESSION_BUS_ADDRESS" )
-         != qEnvironmentVariable( "DBUS_SYSTEM_BUS_ADDRESS" ) )
+    // Switching UCCD_DBUS_SESSION=1 must resolve to the session bus and run readUccdAsync
+    // unconditionally (even when CTest aliases DBUS_SESSION_BUS_ADDRESS == DBUS_SYSTEM_BUS_ADDRESS).
+    qputenv( "UCCD_DBUS_SESSION", "1" );
+    const ucc::ResolvedDbusTarget sessTarget = ucc::resolveDbusTarget();
+    QCOMPARE( sessTarget.serviceName, customService );
+    QVERIFY( sessTarget.useSession );
+
+    bool sessDone = false;
+    std::optional< QVariant > sessVal = QVariant( QStringLiteral( "sentinel" ) );
+    ucc::readUccdAsync(
+      &consumer,
+      QStringLiteral( "GetModeButtonAction" ),
+      {},
+      [&]( std::optional< QVariant > v ) {
+        sessDone = true;
+        sessVal = std::move( v );
+      } );
+    QTRY_VERIFY_WITH_TIMEOUT( sessDone, 3000 );
+
+    const bool sharedSessionAndSystemBus =
+      !qEnvironmentVariable( "DBUS_SESSION_BUS_ADDRESS" ).isEmpty()
+      && qEnvironmentVariable( "DBUS_SESSION_BUS_ADDRESS" )
+           == qEnvironmentVariable( "DBUS_SYSTEM_BUS_ADDRESS" );
+    if ( sharedSessionAndSystemBus )
     {
-      qputenv( "UCCD_DBUS_SESSION", "1" );
-      bool sessDone = false;
-      std::optional< QVariant > sessVal = QVariant( QStringLiteral( "sentinel" ) );
-      ucc::readUccdAsync(
-        &consumer,
-        QStringLiteral( "GetModeButtonAction" ),
-        {},
-        [&]( std::optional< QVariant > v ) {
-          sessDone = true;
-          sessVal = std::move( v );
-        } );
-      QTRY_VERIFY_WITH_TIMEOUT( sessDone, 3000 );
+      QVERIFY( sessVal.has_value() );
+      QCOMPARE( sessVal->toString(), QStringLiteral( "cycle_profiles" ) );
+      QCOMPARE( server.object()->modeButtonGetCalls.load(), 2 );
+    }
+    else
+    {
       QVERIFY( !sessVal.has_value() );
       QCOMPARE( server.object()->modeButtonGetCalls.load(), 1 );
     }

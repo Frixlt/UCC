@@ -333,7 +333,10 @@ impl UccdFacade {
         initial_capabilities: CapabilitySnapshot,
         read_only_preview: bool,
     ) -> Self {
-        let journal = Arc::new(TxJournal::new(journal_path));
+        let journal = Arc::new(TxJournal::new_with_boot_id(
+            journal_path,
+            hw_clock.boot_id(),
+        ));
         Self::from_hardware_clock_with_journal(
             hw_clock,
             journal,
@@ -356,16 +359,37 @@ impl UccdFacade {
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
         let capabilities = Arc::new(CapabilityRegistry::new(initial_capabilities));
         let event_bus = Arc::new(EventBus::new());
-        let executor = Arc::new(ActionExecutor::with_hardware_port(
-            Arc::clone(&state_store),
-            Arc::clone(&lease_manager),
-            Arc::clone(&arbiter),
-            Arc::clone(&capabilities),
-            Arc::clone(&event_bus),
-            Arc::clone(&clock),
-            read_only_preview,
-            Arc::new(ScopedLiveHardwarePort),
-        ));
+        let make_executor = || {
+            ActionExecutor::with_hardware_port(
+                Arc::clone(&state_store),
+                Arc::clone(&lease_manager),
+                Arc::clone(&arbiter),
+                Arc::clone(&capabilities),
+                Arc::clone(&event_bus),
+                Arc::clone(&clock),
+                read_only_preview,
+                Arc::new(ScopedLiveHardwarePort),
+            )
+        };
+        let sidecar_path = journal.path().with_file_name("idempotency_unresolved.json");
+        let executor = if !read_only_preview
+            && sidecar_path
+                .parent()
+                .is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            match make_executor().with_idempotency_store(sidecar_path) {
+                Ok(exec) => Arc::new(exec),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "Failed to attach durable idempotency sidecar; falling back to in-memory cache"
+                    );
+                    Arc::new(make_executor())
+                }
+            }
+        } else {
+            Arc::new(make_executor())
+        };
         let lifecycle = Arc::new(LifecycleCoordinator::new(
             Arc::clone(&arbiter),
             Arc::clone(&state_store),
@@ -373,7 +397,7 @@ impl UccdFacade {
         ));
         let tx_engine = Arc::new(ProfileTxEngine::new(Arc::clone(&state_store), journal));
         let telemetry_store = Arc::new(TelemetryStore::new(Arc::clone(&state_store)));
-        telemetry_store.arm_watchdog(clock.awake_now().as_nanos());
+        telemetry_store.arm_watchdog_boot(clock.awake_now().as_nanos(), clock.boot_now());
         let post_replay = state_store.snapshot();
         let blocked = post_replay.applied.durability_unknown
             || (post_replay.applied.mode_reapply_pending
@@ -408,7 +432,8 @@ impl UccdFacade {
     #[must_use]
     pub fn get_active_leases_json(&self, viewer: &str, viewer_uid: Option<u32>) -> String {
         let now_ns = self.clock.awake_now().as_nanos();
-        let (generation, leases) = self.lease_manager.active_leases(now_ns);
+        let now_boot = self.clock.boot_now();
+        let (generation, leases) = self.lease_manager.active_leases_dual(now_ns, now_boot);
         let mut dto = ucc_contracts::GetActiveLeasesResponseDto {
             contract_version: CONTRACT_VERSION,
             generation,
@@ -590,7 +615,7 @@ impl UccdFacade {
         let needs_session_bound_gen = ucc_dbus::interface::acquires_session_bound(&request);
         let gen = if needs_session_bound_gen {
             self.lease_manager
-                .active_leases(self.clock.awake_now().as_nanos())
+                .active_leases_dual(self.clock.awake_now().as_nanos(), self.clock.boot_now())
                 .1
                 .into_iter()
                 .find_map(|h| {
@@ -696,8 +721,9 @@ impl UccdFacade {
     #[must_use]
     pub fn active_temp_profile_lease_target(&self) -> Option<String> {
         let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
         self.lease_manager
-            .effective_lease(&LeaseResource::TempProfile, now_ns)
+            .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
             .and_then(|h| {
                 h.payload
                     .get("profile_id")
@@ -713,7 +739,8 @@ impl UccdFacade {
     #[must_use]
     pub fn pending_expired_temp_profile_target(&self, base_profile_id: &str) -> Option<String> {
         let now_ns = self.clock.awake_now().as_nanos();
-        self.compute_pending_temp_profile_target(now_ns, base_profile_id)
+        let now_boot = self.clock.boot_now();
+        self.compute_pending_temp_profile_target(now_ns, now_boot, base_profile_id)
     }
 
     /// Lazily resolves `base_profile_id` only when an active state transition or reconciliation is
@@ -725,10 +752,11 @@ impl UccdFacade {
         base_profile_id_fn: impl FnOnce() -> String,
     ) -> Option<(String, String)> {
         let now_ns = self.clock.awake_now().as_nanos();
-        // `effective_lease` prunes expired leases in-place under a single mutex acquisition.
+        let now_boot = self.clock.boot_now();
+        // `effective_lease_dual` prunes expired Awake and Boot leases in-place under a single mutex acquisition.
         let active_lease_target = self
             .lease_manager
-            .effective_lease(&LeaseResource::TempProfile, now_ns)
+            .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
             .and_then(|h| {
                 h.payload
                     .get("profile_id")
@@ -768,19 +796,23 @@ impl UccdFacade {
         &self,
         base_profile_id: &str,
     ) -> Option<String> {
-        let _removed = self.lease_manager.revoke_power_state_bound();
         let now_ns = self.clock.awake_now().as_nanos();
-        self.compute_pending_temp_profile_target(now_ns, base_profile_id)
+        let now_boot = self.clock.boot_now();
+        let _removed = self
+            .lease_manager
+            .revoke_power_state_bound_dual(now_ns, now_boot);
+        self.compute_pending_temp_profile_target(now_ns, now_boot, base_profile_id)
     }
 
     fn compute_pending_temp_profile_target(
         &self,
         now_ns: u64,
+        now_boot: BootTimestamp,
         base_profile_id: &str,
     ) -> Option<String> {
         let active_lease_target = self
             .lease_manager
-            .effective_lease(&LeaseResource::TempProfile, now_ns)
+            .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
             .and_then(|h| {
                 h.payload
                     .get("profile_id")
@@ -850,6 +882,7 @@ impl UccdFacade {
         }
         drop(snap);
         let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
         let commit_res = self.state_store.try_commit_transition_result(None, |st| {
             if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
                 if epoch_src.load(Ordering::SeqCst) != expected_epoch {
@@ -867,7 +900,7 @@ impl UccdFacade {
             }
             let active_lease_target = self
                 .lease_manager
-                .effective_lease(&LeaseResource::TempProfile, now_ns)
+                .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
                 .and_then(|h| {
                     h.payload
                         .get("profile_id")
@@ -897,7 +930,10 @@ impl UccdFacade {
                 if *st.transition_status != TransitionStatus::Unknown {
                     *st.transition_status = TransitionStatus::PartialDegraded;
                 }
-            } else if *st.transition_status == TransitionStatus::PartialDegraded {
+            } else if *st.transition_status == TransitionStatus::PartialDegraded
+                || (*st.transition_status == TransitionStatus::Unknown
+                    && !st.applied.durability_unknown)
+            {
                 *st.transition_status = TransitionStatus::Converged;
             }
             Ok(Some(target_id.to_string()))
@@ -947,6 +983,7 @@ impl UccdFacade {
             }
         }
         let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
         let mut rejected_stale_epoch = false;
         let commit_res = self.state_store.try_commit_transition_result(None, |st| {
             if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
@@ -956,13 +993,15 @@ impl UccdFacade {
                 }
             }
             if revoke_profile_bound_leases {
-                let _ = self
-                    .lease_manager
-                    .revoke_profile_bound(&LeaseResource::TempProfile);
+                let _ = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
+                    &LeaseResource::TempProfile,
+                    now_ns,
+                    now_boot,
+                );
             }
             let active_lease_target = self
                 .lease_manager
-                .effective_lease(&LeaseResource::TempProfile, now_ns)
+                .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot)
                 .and_then(|h| {
                     h.payload
                         .get("profile_id")
@@ -998,7 +1037,10 @@ impl UccdFacade {
                     if *st.transition_status != TransitionStatus::Unknown {
                         *st.transition_status = TransitionStatus::PartialDegraded;
                     }
-                } else if *st.transition_status == TransitionStatus::PartialDegraded {
+                } else if *st.transition_status == TransitionStatus::PartialDegraded
+                    || (*st.transition_status == TransitionStatus::Unknown
+                        && !st.applied.durability_unknown)
+                {
                     *st.transition_status = TransitionStatus::Converged;
                 }
             } else {
@@ -1088,15 +1130,37 @@ impl UccdFacade {
 
     /// Marks the core lifecycle as running after startup hardware activation or resume.
     pub fn mark_running(&self, degraded: bool) {
+        let _ = self.try_mark_running(degraded);
+    }
+
+    /// Attempts to transition `Starting | Resuming -> Running` and claim hardware ownership,
+    /// returning `true` when the transition succeeded (`R2-1`).
+    pub fn try_mark_running(&self, degraded: bool) -> bool {
         self.telemetry_store
-            .arm_watchdog(self.clock.awake_now().as_nanos());
-        if let Err(err) = self.lifecycle.mark_running(degraded) {
-            if matches!(err, ucc_daemon_core::lifecycle::LifecycleError::EcPoisoned) {
-                tracing::warn!("UccdFacade::mark_running blocked by EC poisoned latch: {err}");
-            } else {
-                tracing::debug!("UccdFacade::mark_running transition skipped: {err}");
+            .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
+        match self.lifecycle.mark_running(degraded) {
+            Ok(_) => true,
+            Err(err) => {
+                if matches!(err, ucc_daemon_core::lifecycle::LifecycleError::EcPoisoned) {
+                    tracing::warn!("UccdFacade::mark_running blocked by EC poisoned latch: {err}");
+                } else if matches!(
+                    err,
+                    ucc_daemon_core::lifecycle::LifecycleError::ResumePreconditionFailed { .. }
+                ) {
+                    tracing::warn!(
+                        "UccdFacade::mark_running blocked by resume precondition: {err}"
+                    );
+                } else {
+                    tracing::debug!("UccdFacade::mark_running transition skipped: {err}");
+                }
+                false
             }
         }
+    }
+
+    /// Explicitly marks the core lifecycle `TransitionStatus::Converged` after full reconciliation (`F-13`).
+    pub fn mark_reconciled(&self) -> Result<(), ucc_daemon_core::lifecycle::LifecycleError> {
+        self.lifecycle.mark_reconciled()
     }
 
     /// Transitions the core lifecycle to `Suspended` via the real `PlatformP0SafetyPort` (`#37`, `#64`).
@@ -1114,6 +1178,8 @@ impl UccdFacade {
         >,
         bool,
     ) {
+        self.lifecycle
+            .record_suspend_clock(self.clock.awake_now(), self.clock.boot_now());
         let port = Arc::new(PlatformP0SafetyPort::new(platform, skip_hardware));
         let res = self.lifecycle.suspend(Arc::clone(&port));
         let ran_p0_triad = port.ran_fans_auto();
@@ -1141,7 +1207,7 @@ impl UccdFacade {
     /// Transitions the core lifecycle to `Resuming` on wake (`PrepareForSleep(false)`).
     pub fn mark_resuming(&self) {
         self.telemetry_store
-            .arm_watchdog(self.clock.awake_now().as_nanos());
+            .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
         if let Err(err) = self.lifecycle.begin_resume() {
             tracing::debug!("UccdFacade::mark_resuming transition skipped: {err}");
         }
@@ -1213,25 +1279,32 @@ impl UccdFacade {
         &self.telemetry_store
     }
 
-    /// Records fresh CPU/GPU thermal sensor readings into `TelemetryStore` (`HA09-2`).
+    /// Records fresh CPU/GPU thermal sensor readings into `TelemetryStore` (`HA09-2`, `F-05`).
     pub fn record_thermal_sample(&self, cpu_temp_c: Option<f64>, gpu_temp_c: Option<f64>) {
         let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
         let sampled_committed_gen = self.state_store.load().applied.committed_gen;
-        let _ = self.telemetry_store.publish_sample(TelemetrySampleInput {
-            sample_started_at_ns: now_ns,
-            sampled_committed_gen,
-            cancelled: false,
-            cpu_temp_c,
-            gpu_temp_c,
-            ..TelemetrySampleInput::default()
-        });
+        let _ = self.telemetry_store.publish_sample_with_boot(
+            TelemetrySampleInput {
+                sample_started_at_ns: now_ns,
+                sampled_committed_gen,
+                cancelled: false,
+                cpu_temp_c,
+                gpu_temp_c,
+                ..TelemetrySampleInput::default()
+            },
+            now_boot,
+        );
     }
 
-    /// Evaluates the 3-second thermal sensor watchdog at the current awake clock instant,
-    /// invoking `on_escalate` once on transition into `ThermalSafetyState::SensorInvalid` (`HA09-2`).
+    /// Evaluates the 3-second thermal sensor watchdog across both awake and boot clocks,
+    /// invoking `on_escalate` once on transition into `ThermalSafetyState::SensorInvalid` (`HA09-2`, `F-05`).
     pub fn evaluate_sensor_watchdog_with<F: FnOnce()>(&self, on_escalate: F) -> ThermalSafetyState {
-        self.telemetry_store
-            .evaluate_sensor_watchdog_with(self.clock.awake_now().as_nanos(), on_escalate)
+        self.telemetry_store.evaluate_sensor_watchdog_dual_with(
+            self.clock.awake_now().as_nanos(),
+            self.clock.boot_now(),
+            on_escalate,
+        )
     }
 
     /// Returns the current `ThermalSafetyState` from `StateStore` (`HA09-2`).

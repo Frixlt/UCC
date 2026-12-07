@@ -90,9 +90,12 @@ void GuiAudit::displayingManualControlsMustNotStopCooling() {
     QVERIFY(tempIdx >= 0);
     QCOMPARE(ledCombo->itemData(tempIdx).toInt(), static_cast<int>(ucc::RGBState::Temperature));
 #ifndef UCC_READ_ONLY_PREVIEW
+    QCOMPARE(stats()["lastWaterCoolerLedMode"].toInt(), -1);
     ledCombo->setCurrentIndex(tempIdx);
     QCOMPARE(ucc::FanControlTab::dbusLedModeForState(static_cast<ucc::RGBState>(ledCombo->currentData().toInt())), 0);
     QTRY_VERIFY_WITH_TIMEOUT(stats().value("writes").toArray().contains(QStringLiteral("SetWaterCoolerLEDColor")), 2000);
+    QCOMPARE(stats()["lastWaterCoolerLedMode"].toInt(), 0);
+    QVERIFY(stats()["lastWaterCoolerLedMode"].toInt() != static_cast<int>(ucc::RGBState::Temperature));
     QCOMPARE(ledCombo->currentIndex(), tempIdx);
 #endif
   }

@@ -191,6 +191,8 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
       m_op.reset();
       m_statusOp.reset();
+      m_lastStatusObject=QJsonObject();
+      m_hasLastStatus=false;
       if(connected) {
         reloadAsync();
       } else {
@@ -234,6 +236,8 @@ void PowerDevicesTab::reloadAsync() {
   if(!m_client || !m_client->isConnected()) {
     m_op.reset();
     m_statusOp.reset();
+    m_lastStatusObject=QJsonObject();
+    m_hasLastStatus=false;
     m_available=false;
     setControlsEnabled(false);
     m_status->setText(QStringLiteral("Service unavailable"));
@@ -250,9 +254,13 @@ void PowerDevicesTab::reloadAsync() {
         ? QJsonDocument::fromJson(settingsIt.value().toString().toUtf8())
         : QJsonDocument();
       applySettingsDocument(document);
-      if(m_available && m_statusOp.isCurrentRead(statusGen)) {
-        if(const auto statusIt=values.constFind(QStringLiteral("GetPowerDeviceStatusJSON")); statusIt!=values.constEnd())
-          showStatus(statusIt.value().toString());
+      if(m_available) {
+        if(m_statusOp.isCurrentRead(statusGen)) {
+          if(const auto statusIt=values.constFind(QStringLiteral("GetPowerDeviceStatusJSON")); statusIt!=values.constEnd())
+            applyStatusObject(QJsonDocument::fromJson(statusIt.value().toString().toUtf8()).object());
+        } else if(m_hasLastStatus) {
+          applyStatusObject(m_lastStatusObject);
+        }
       }
     });
 }
@@ -476,6 +484,12 @@ void PowerDevicesTab::showStatus(const QString &json) {
   if(m_op.busy || !m_available || !m_client || !m_client->isConnected()) return;
   m_statusOp.invalidateReads();
   const auto status=QJsonDocument::fromJson(json.toUtf8()).object();
+  applyStatusObject(status);
+}
+
+void PowerDevicesTab::applyStatusObject(const QJsonObject &status) {
+  m_lastStatusObject=status;
+  m_hasLastStatus=true;
   if(status.isEmpty()) {
     const QString emptyText=QStringLiteral("No application results yet");
     if(m_status->text()!=emptyText) m_status->setText(emptyText);

@@ -6,7 +6,10 @@ use super::LiveUccdBackend;
 use super::{ChargingFieldInFlightGuard, ChargingFieldSeq};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use ucc_core::UccProfile;
+use ucc_core::{
+    UccProfile, CHARGE_END_THRESHOLD_MAX, CHARGE_END_THRESHOLD_MIN, CHARGE_START_THRESHOLD_MAX,
+    CHARGE_START_THRESHOLD_MIN,
+};
 
 #[derive(Debug, Clone, Copy)]
 enum InFlightChargingBaselineKind {
@@ -1920,11 +1923,14 @@ impl LiveUccdBackend {
                 "daemon is shutting down or hardware operations are fenced",
             ));
         };
-        if !(20..=95).contains(&start) || !(20..=100).contains(&end) || start >= end {
+        if !(CHARGE_START_THRESHOLD_MIN..=CHARGE_START_THRESHOLD_MAX).contains(&start)
+            || !(CHARGE_END_THRESHOLD_MIN..=CHARGE_END_THRESHOLD_MAX).contains(&end)
+            || start >= end
+        {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::ValidationError,
                 format!(
-                    "invalid charge threshold pair start={start} (20..=95), end={end} (20..=100), start < end required"
+                    "invalid charge threshold pair start={start} ({CHARGE_START_THRESHOLD_MIN}..={CHARGE_START_THRESHOLD_MAX}), end={end} ({CHARGE_END_THRESHOLD_MIN}..={CHARGE_END_THRESHOLD_MAX}), start < end required"
                 ),
             ));
         }

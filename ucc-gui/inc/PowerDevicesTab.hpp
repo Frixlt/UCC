@@ -35,6 +35,7 @@ private:
   void save();
   void scan();
   void showStatus(const QString &json);
+  void applyStatusObject(const QJsonObject &status);
   void filter();
   UccdClient *m_client;
   QJsonObject m_settings;
@@ -49,6 +50,8 @@ private:
   QPushButton *m_save = nullptr,*m_scan = nullptr;
   AsyncOpSlot m_op;
   AsyncOpSlot m_statusOp;
+  QJsonObject m_lastStatusObject;
+  bool m_hasLastStatus = false;
   bool m_available = false;
 };
 }

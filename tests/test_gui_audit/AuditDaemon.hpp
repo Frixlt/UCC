@@ -56,6 +56,7 @@ class AuditDaemon : public QDBusVirtualObject {
   int chargeStart=40,chargeEnd=80;
   int applyDelayMs=0,readDelayMs=0,profileReadDelayMs=0;
   int inFlight=0,maxInFlight=0;
+  int lastWaterCoolerLedR=-1,lastWaterCoolerLedG=-1,lastWaterCoolerLedB=-1,lastWaterCoolerLedMode=-1;
   quint64 resetGen=0;
   static bool isProfileReadMethod(const QString &m) {
     return m=="GetActiveProfileJSON" || m=="GetDefaultProfilesJSON" || m=="GetCustomProfilesJSON"
@@ -135,8 +136,8 @@ public:
     else if (chargeWindowTest && method=="GetChargeType") {result=chargeType;}
     else if (chargeWindowTest && method=="GetChargeStartThreshold") {result=chargeStart;}
     else if (chargeWindowTest && method=="GetChargeEndThreshold") {result=chargeEnd;}
-    else if (method=="TestStats") result=QString::fromUtf8(QJsonDocument(QJsonObject{{"writes",writes},{"reads",reads},{"completedReads",completedReads},{"inFlight",inFlight},{"maxInFlight",maxInFlight}}).toJson());
-    else if (method=="TestReset") { customProfile.clear();customFanProfiles.clear();builtinFanProfiles.clear();lastSavedProfile.clear();chargingMode="stationary";writes={};reads={};completedReads={};runtimeProfile.clear();driverHealth.clear();lastAppliedProfile.clear();lastDeviceSettings.clear();lastLightbar.clear();failReads=false;failControl=false;legacyLightbar=false;visualFixture=false;coolerAuto=false;coolerEnabled=false;chargeWindowTest=false;ctgpTest=false;ctgpSupported=false;ctgpAvailable=false;ctgpDefault=0;ctgpMax=0;chargeStart=40;chargeEnd=80;applyDelayMs=0;readDelayMs=0;profileReadDelayMs=0;inFlight=0;maxInFlight=0;++resetGen;deviceSupported=false;chargeType="Custom";result=true; }
+    else if (method=="TestStats") result=QString::fromUtf8(QJsonDocument(QJsonObject{{"writes",writes},{"reads",reads},{"completedReads",completedReads},{"inFlight",inFlight},{"maxInFlight",maxInFlight},{"lastWaterCoolerLedMode",lastWaterCoolerLedMode},{"lastWaterCoolerLedColor",QJsonArray{lastWaterCoolerLedR,lastWaterCoolerLedG,lastWaterCoolerLedB}}}).toJson());
+    else if (method=="TestReset") { customProfile.clear();customFanProfiles.clear();builtinFanProfiles.clear();lastSavedProfile.clear();chargingMode="stationary";writes={};reads={};completedReads={};runtimeProfile.clear();driverHealth.clear();lastAppliedProfile.clear();lastDeviceSettings.clear();lastLightbar.clear();failReads=false;failControl=false;legacyLightbar=false;visualFixture=false;coolerAuto=false;coolerEnabled=false;chargeWindowTest=false;ctgpTest=false;ctgpSupported=false;ctgpAvailable=false;ctgpDefault=0;ctgpMax=0;chargeStart=40;chargeEnd=80;applyDelayMs=0;readDelayMs=0;profileReadDelayMs=0;inFlight=0;maxInFlight=0;lastWaterCoolerLedR=-1;lastWaterCoolerLedG=-1;lastWaterCoolerLedB=-1;lastWaterCoolerLedMode=-1;++resetGen;deviceSupported=false;chargeType="Custom";result=true; }
     else if (method=="TestDelayApply") { applyDelayMs=msg.arguments().value(0).toInt();result=true; }
     else if (method=="TestDelayReads") { readDelayMs=msg.arguments().value(0).toInt();result=true; }
     else if (method=="TestDelayProfileReads") { profileReadDelayMs=msg.arguments().value(0).toInt();result=true; }
@@ -157,6 +158,7 @@ public:
       if(method=="SetChargingProfile") chargingMode=msg.arguments().value(0).toString();
       if(method=="SetLightbarSettingsJSON") lastLightbar=msg.arguments().value(0).toString();
       if(method=="SetPowerDeviceSettingsJSON") lastDeviceSettings=msg.arguments().value(0).toString();
+      if(method=="SetWaterCoolerLEDColor") {lastWaterCoolerLedR=msg.arguments().value(0).toInt();lastWaterCoolerLedG=msg.arguments().value(1).toInt();lastWaterCoolerLedB=msg.arguments().value(2).toInt();lastWaterCoolerLedMode=msg.arguments().value(3).toInt();}
       writes.append(method);if(method=="ApplyProfile") lastAppliedProfile=msg.arguments().value(0).toString();bus.send(msg.createReply(true));return true;
     } else if (method=="IsDeviceSupported") result=deviceSupported;
     else if (method.endsWith("Supported") || method=="GetWebcamSWStatus" || method=="GetFnLockStatus" || method=="IsWaterCoolerEnabled") result=false;
