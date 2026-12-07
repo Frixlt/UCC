@@ -22,8 +22,11 @@ pub const CLOCK_HYGIENE_TARGETS: &[&str] = &[
 /// Inline/preceding-line marker that explicitly permits a `RealClock` adapter call.
 pub const CLOCK_HYGIENE_ALLOW_MARKER: &str = "// CLOCK_HYGIENE: RealClock adapter";
 
+/// Explicit clock boundary adapter module containing `RealClock`.
+pub const CLOCK_BOUNDARY_ADAPTER_REL: &str = "crates/ucc-hardware/src/traits.rs";
+
 /// Relative path of the `RealClock` trait implementation module.
-const REAL_CLOCK_TRAITS_REL_PATH: &str = "crates/ucc-hardware/src/traits.rs";
+const REAL_CLOCK_TRAITS_REL_PATH: &str = CLOCK_BOUNDARY_ADAPTER_REL;
 
 /// Simulation-only crates forbidden from appearing in the root production `Cargo.lock`.
 pub const FORBIDDEN_SIM_CRATES: &[&str] = &[
@@ -101,6 +104,328 @@ pub struct BaselineCheckReport {
     pub kernel_uwcc_rs_present: bool,
     pub spec_valid: bool,
     pub errors: Vec<String>,
+}
+
+/// Cargo target metadata discovered via `cargo metadata --no-deps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TargetInventory {
+    pub name: String,
+    pub kinds: Vec<String>,
+    pub src_path: PathBuf,
+}
+
+/// Cargo workspace package metadata discovered via `cargo metadata --no-deps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PackageInventory {
+    pub name: String,
+    pub manifest_path: PathBuf,
+    pub crate_root: PathBuf,
+    pub features: Vec<String>,
+    pub targets: Vec<TargetInventory>,
+}
+
+/// Single source-of-truth workspace inventory loaded from `cargo metadata`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkspaceInventory {
+    pub workspace_root: PathBuf,
+    pub packages: Vec<PackageInventory>,
+}
+
+fn parse_workspace_inventory_json(root: &Value) -> Result<WorkspaceInventory, String> {
+    let root_obj = root
+        .as_object()
+        .ok_or_else(|| "cargo metadata root JSON must be an object".to_string())?;
+
+    let workspace_root_str = root_obj
+        .get("workspace_root")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "cargo metadata missing non-empty string `workspace_root`".to_string())?;
+    let workspace_root = PathBuf::from(workspace_root_str);
+
+    let member_filter: Option<std::collections::BTreeSet<&str>> =
+        match root_obj.get("workspace_members") {
+            Some(val) => {
+                let arr = val.as_array().ok_or_else(|| {
+                    "cargo metadata `workspace_members` must be an array".to_string()
+                })?;
+                let mut set = std::collections::BTreeSet::new();
+                for item in arr {
+                    let id = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                        "cargo metadata `workspace_members` entries must be non-empty strings"
+                            .to_string()
+                    })?;
+                    set.insert(id);
+                }
+                Some(set)
+            }
+            None => None,
+        };
+
+    let raw_packages = root_obj
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "cargo metadata missing array `packages`".to_string())?;
+
+    let mut packages = Vec::new();
+    for raw_pkg in raw_packages {
+        let pkg_obj = raw_pkg
+            .as_object()
+            .ok_or_else(|| "cargo metadata package entry must be an object".to_string())?;
+
+        if let Some(ref members) = member_filter {
+            let pkg_id = pkg_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "cargo metadata package entry missing non-empty string `id`".to_string()
+                })?;
+            if !members.contains(pkg_id) {
+                continue;
+            }
+        }
+
+        let name = pkg_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "cargo metadata package entry missing non-empty string `name`".to_string()
+            })?
+            .to_string();
+
+        let manifest_path_str = pkg_obj
+            .get("manifest_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!("cargo metadata package `{name}` missing non-empty `manifest_path`")
+            })?;
+        let manifest_path = PathBuf::from(manifest_path_str);
+        let crate_root = manifest_path
+            .parent()
+            .ok_or_else(|| {
+                format!(
+                    "cargo metadata package `{name}` manifest_path has no parent directory: {}",
+                    manifest_path.display()
+                )
+            })?
+            .to_path_buf();
+
+        let features_obj = pkg_obj
+            .get("features")
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("cargo metadata package `{name}` missing object `features`"))?;
+        let mut features: Vec<String> = features_obj.keys().cloned().collect();
+        features.sort();
+
+        let raw_targets = pkg_obj
+            .get("targets")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("cargo metadata package `{name}` missing array `targets`"))?;
+        let mut targets = Vec::with_capacity(raw_targets.len());
+        for raw_target in raw_targets {
+            let target_obj = raw_target.as_object().ok_or_else(|| {
+                format!("cargo metadata package `{name}` target entry must be an object")
+            })?;
+            let target_name = target_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!("cargo metadata package `{name}` target missing non-empty `name`")
+                })?
+                .to_string();
+            let raw_kinds = target_obj
+                .get("kind")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    format!("cargo metadata package `{name}` target `{target_name}` missing array `kind`")
+                })?;
+            let mut kinds = Vec::with_capacity(raw_kinds.len());
+            for raw_kind in raw_kinds {
+                let kind = raw_kind
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "cargo metadata package `{name}` target `{target_name}` has invalid `kind` entry"
+                        )
+                    })?
+                    .to_string();
+                kinds.push(kind);
+            }
+            if kinds.is_empty() {
+                return Err(format!(
+                    "cargo metadata package `{name}` target `{target_name}` has empty `kind` array"
+                ));
+            }
+            let src_path_str = target_obj
+                .get("src_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "cargo metadata package `{name}` target `{target_name}` missing non-empty `src_path`"
+                    )
+                })?;
+            targets.push(TargetInventory {
+                name: target_name,
+                kinds,
+                src_path: PathBuf::from(src_path_str),
+            });
+        }
+
+        packages.push(PackageInventory {
+            name,
+            manifest_path,
+            crate_root,
+            features,
+            targets,
+        });
+    }
+
+    if packages.is_empty() {
+        return Err("cargo metadata returned zero workspace member packages".to_string());
+    }
+
+    packages.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.manifest_path.cmp(&b.manifest_path))
+    });
+
+    Ok(WorkspaceInventory {
+        workspace_root,
+        packages,
+    })
+}
+
+/// Loads the canonical targets and features inventory for a Cargo workspace or package
+/// using `cargo metadata --format-version 1 --no-deps --manifest-path <manifest_path>`.
+///
+/// Fails closed if `cargo metadata` exits non-zero or emits malformed JSON.
+pub fn load_workspace_inventory(manifest_path: &Path) -> Result<WorkspaceInventory, String> {
+    if !manifest_path.is_file() {
+        return Err(format!(
+            "manifest path does not exist or is not a file: {}",
+            manifest_path.display()
+        ));
+    }
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+    let output = std::process::Command::new(&cargo)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--manifest-path",
+        ])
+        .arg(manifest_path)
+        .output()
+        .map_err(|err| {
+            format!(
+                "failed to execute `cargo metadata` for {}: {err}",
+                manifest_path.display()
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "`cargo metadata` failed for {} ({}):
+stdout: {}
+stderr: {}",
+            manifest_path.display(),
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+
+    let stdout = String::from_utf8(output.stdout).map_err(|err| {
+        format!(
+            "`cargo metadata` emitted non-UTF-8 output for {}: {err}",
+            manifest_path.display()
+        )
+    })?;
+    let json: Value = serde_json::from_str(&stdout).map_err(|err| {
+        format!(
+            "`cargo metadata` emitted malformed JSON for {}: {err}",
+            manifest_path.display()
+        )
+    })?;
+
+    parse_workspace_inventory_json(&json)
+}
+
+/// Runs compiler/Clippy semantic lint enforcement (`clippy::disallowed_types` and
+/// `clippy::disallowed_methods`) against `manifest_path` using `clippy_conf_dir`
+/// (`CLIPPY_CONF_DIR`) and an isolated `CARGO_TARGET_DIR`.
+pub fn run_semantic_clippy_check(
+    manifest_path: &Path,
+    clippy_conf_dir: &Path,
+    extra_args: &[&str],
+    target_dir: &Path,
+) -> Result<(), String> {
+    let _inventory = load_workspace_inventory(manifest_path)?;
+    if !clippy_conf_dir.is_dir() {
+        return Err(format!(
+            "clippy config directory does not exist or is not a directory: {}",
+            clippy_conf_dir.display()
+        ));
+    }
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+    let mut cmd = std::process::Command::new(&cargo);
+    cmd.arg("clippy")
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .arg("--offline")
+        .args(extra_args)
+        .args([
+            "--",
+            "-D",
+            "clippy::disallowed_types",
+            "-D",
+            "clippy::disallowed_methods",
+        ])
+        .env("CLIPPY_CONF_DIR", clippy_conf_dir)
+        .env("CARGO_TARGET_DIR", target_dir);
+    if std::env::var_os("CARGO_INCREMENTAL").is_none() {
+        cmd.env("CARGO_INCREMENTAL", "0");
+    }
+    if std::env::var_os("RUSTFLAGS").is_none() {
+        cmd.env("RUSTFLAGS", "-C debuginfo=0");
+    }
+
+    let output = cmd.output().map_err(|err| {
+        format!(
+            "failed to execute `cargo clippy` for {}: {err}",
+            manifest_path.display()
+        )
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "`cargo clippy` semantic check failed for {} ({}):
+stdout:
+{}
+stderr:
+{}",
+            manifest_path.display(),
+            output.status,
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+
+    Ok(())
 }
 
 /// Runs all `arch-check` rules against `repo_root`.
@@ -12341,6 +12666,44 @@ pub fn bad_amp_mut(inv: &mut SafetyInvariant) {
         assert!(
             err.contains("symlink is forbidden"),
             "unexpected error for symlinked intermediate exclude dir: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_workspace_inventory_json_fails_closed_on_malformed_payloads() {
+        assert!(parse_workspace_inventory_json(&serde_json::json!({})).is_err());
+        assert!(parse_workspace_inventory_json(&serde_json::json!({
+            "workspace_root": "/tmp/ws",
+            "packages": []
+        }))
+        .is_err());
+        assert!(parse_workspace_inventory_json(&serde_json::json!({
+            "workspace_root": "/tmp/ws",
+            "packages": [{"name": "a"}]
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn load_workspace_inventory_fails_closed_on_missing_manifest() {
+        let tmp = TempDir::new().expect("tempdir");
+        let missing = tmp.path().join("Cargo.toml");
+        assert!(load_workspace_inventory(&missing).is_err());
+    }
+
+    #[test]
+    fn clock_boundary_adapter_rel_points_to_real_clock_module() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let adapter_path = repo.join(CLOCK_BOUNDARY_ADAPTER_REL);
+        let content = fs::read_to_string(&adapter_path)
+            .expect("CLOCK_BOUNDARY_ADAPTER_REL must exist in live repo");
+        assert!(
+            content.contains("pub struct RealClock"),
+            "{CLOCK_BOUNDARY_ADAPTER_REL} must define `pub struct RealClock`"
         );
     }
 }

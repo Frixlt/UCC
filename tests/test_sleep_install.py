@@ -435,6 +435,204 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             self.assertEqual(regular_pacsave.read_text(), 'should-not-replace-symlink\n')
 
 
+    def test_debian_postrm_abort_upgrade_and_remove_preserve_settings(self):
+        _require_tools(self, 'sh', reason='sh required')
+        postrm = SOURCE / 'debian/ucc.postrm'
+        with tempfile.TemporaryDirectory(prefix='ucc-deb-postrm-') as tmp:
+            root = Path(tmp)
+            stub_bin = root / 'bin'
+            stub_bin.mkdir()
+            log_file = root / 'calls.log'
+
+            systemctl_stub = stub_bin / 'systemctl'
+            systemctl_stub.write_text(
+                '#!/bin/sh\nprintf "systemctl %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 0\n'
+            )
+            systemctl_stub.chmod(0o755)
+
+            rm_stub = stub_bin / 'rm'
+            rm_stub.write_text(
+                '#!/bin/sh\nprintf "rm %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 99\n'
+            )
+            rm_stub.chmod(0o755)
+
+            env = _sanitized_bash_env({
+                'PATH': f'{stub_bin}:/usr/bin:/bin',
+                'UCC_HOOK_LOG': str(log_file),
+            })
+
+            for action in ('abort-upgrade', 'upgrade', 'failed-upgrade', 'abort-install'):
+                log_file.write_text('')
+                subprocess.run(
+                    ['sh', str(postrm), action, '1.1.3-1'],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=30,
+                )
+                self.assertEqual(
+                    log_file.read_text(),
+                    '',
+                    f'debian/ucc.postrm {action} must not invoke rm or systemctl',
+                )
+
+            log_file.write_text('')
+            subprocess.run(
+                ['sh', str(postrm), 'remove'],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            remove_log = log_file.read_text()
+            self.assertNotIn('rm ', remove_log, 'debian/ucc.postrm remove must not delete /etc/ucc')
+            if os.path.isdir('/run/systemd/system'):
+                self.assertIn('systemctl reload dbus.service', remove_log)
+
+    def test_rpm_preun_and_postun_upgrade_vs_uninstall_branches(self):
+        spec_text = (SOURCE / 'ucc.spec').read_text(encoding='utf-8')
+        preun_body = spec_text.split('\n%preun\n', 1)[1].split('\n%postun\n', 1)[0]
+        postun_body = spec_text.split('\n%postun\n', 1)[1].split('\n%files\n', 1)[0]
+
+        def _rewrite_macros(body: str) -> str:
+            out_lines = []
+            for line in body.splitlines():
+                stripped = line.strip()
+                if stripped.startswith('%systemd_'):
+                    macro, _, rest = stripped.partition(' ')
+                    out_lines.append(f'rpm_macro_{macro[1:]} {rest}'.rstrip())
+                else:
+                    out_lines.append(line)
+            return '\n'.join(out_lines)
+
+        macro_stubs = '\n'.join([
+            'rpm_macro_systemd_preun() { printf "macro:systemd_preun %s\n" "$*" >> "$UCC_HOOK_LOG"; }',
+            'rpm_macro_systemd_user_preun() { printf "macro:systemd_user_preun %s\n" "$*" >> "$UCC_HOOK_LOG"; }',
+            'rpm_macro_systemd_postun_with_restart() { printf "macro:systemd_postun_with_restart %s\n" "$*" >> "$UCC_HOOK_LOG"; }',
+            'rpm_macro_systemd_postun() { printf "macro:systemd_postun %s\n" "$*" >> "$UCC_HOOK_LOG"; }',
+            'rpm_macro_systemd_user_postun() { printf "macro:systemd_user_postun %s\n" "$*" >> "$UCC_HOOK_LOG"; }',
+        ])
+
+        with tempfile.TemporaryDirectory(prefix='ucc-rpm-hooks-') as tmp:
+            root = Path(tmp)
+            stub_bin = root / 'bin'
+            stub_bin.mkdir()
+            log_file = root / 'calls.log'
+
+            systemctl_stub = stub_bin / 'systemctl'
+            systemctl_stub.write_text(
+                '#!/bin/sh\nprintf "systemctl %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 0\n'
+            )
+            systemctl_stub.chmod(0o755)
+
+            rm_stub = stub_bin / 'rm'
+            rm_stub.write_text(
+                '#!/bin/sh\nprintf "rm %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 99\n'
+            )
+            rm_stub.chmod(0o755)
+
+            env = _sanitized_bash_env({
+                'PATH': f'{stub_bin}:/usr/bin:/bin',
+                'UCC_HOOK_LOG': str(log_file),
+            })
+
+            # %preun on upgrade ($1=1) and uninstall ($1=0)
+            preun_script = f'set -e\n{macro_stubs}\n{_rewrite_macros(preun_body)}\n'
+            for count in ('1', '0'):
+                log_file.write_text('')
+                subprocess.run(
+                    ['bash', '-c', preun_script, 'rpm-preun', count],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=30,
+                )
+                logged = log_file.read_text()
+                self.assertIn('macro:systemd_preun uccd.service uccd-pre-sleep.service uccd-sleep.service', logged)
+                self.assertIn('macro:systemd_user_preun ucc-desktop-tray.service ucc-session-agent.service', logged)
+                self.assertNotIn('rm ', logged)
+
+            # %postun on upgrade/rollback ($1=1): must NOT reload dbus as uninstall
+            postun_script = f'set -e\n{macro_stubs}\n{_rewrite_macros(postun_body)}\n'
+            log_file.write_text('')
+            subprocess.run(
+                ['bash', '-c', postun_script, 'rpm-postun', '1'],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            upgrade_log = log_file.read_text()
+            self.assertNotIn('systemctl reload dbus.service', upgrade_log)
+            self.assertNotIn('rm ', upgrade_log)
+            self.assertIn('macro:systemd_postun_with_restart uccd.service', upgrade_log)
+            self.assertIn('macro:systemd_postun uccd-sleep.service', upgrade_log)
+            self.assertIn('macro:systemd_user_postun ucc-desktop-tray.service ucc-session-agent.service', upgrade_log)
+
+            # %postun on uninstall ($1=0): reloads dbus when systemd is running, never calls rm
+            log_file.write_text('')
+            subprocess.run(
+                ['bash', '-c', postun_script, 'rpm-postun', '0'],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            uninstall_log = log_file.read_text()
+            self.assertNotIn('rm ', uninstall_log)
+            if os.path.isdir('/run/systemd/system'):
+                self.assertIn('systemctl reload dbus.service', uninstall_log)
+            self.assertIn('macro:systemd_postun_with_restart uccd.service', uninstall_log)
+
+    def test_dkms_install_hooks_execute_safely_on_install_upgrade_remove(self):
+        dkms_install = SOURCE / 'kernel/uwcc-rs/packaging/arch/uwcc-dkms.install'
+        with tempfile.TemporaryDirectory(prefix='ucc-dkms-hooks-') as tmp:
+            root = Path(tmp)
+            stub_bin = root / 'bin'
+            stub_bin.mkdir()
+            log_file = root / 'calls.log'
+
+            udevadm_stub = stub_bin / 'udevadm'
+            udevadm_stub.write_text(
+                '#!/bin/sh\nprintf "udevadm %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 0\n'
+            )
+            udevadm_stub.chmod(0o755)
+
+            for forbidden in ('rm', 'rmmod', 'modprobe'):
+                stub = stub_bin / forbidden
+                stub.write_text(
+                    f'#!/bin/sh\nprintf "{forbidden} %s\n" "$*" >> "$UCC_HOOK_LOG"\nexit 99\n'
+                )
+                stub.chmod(0o755)
+
+            env = _sanitized_bash_env({
+                'PATH': f'{stub_bin}:/usr/bin:/bin',
+                'UCC_HOOK_LOG': str(log_file),
+            })
+
+            for hook in ('post_install', 'post_upgrade', 'post_remove'):
+                log_file.write_text('')
+                subprocess.run(
+                    ['bash', '-c', f'set -e; source "$1"; {hook} 1.1.3-1 1.1.2-1', 'dkms-test', str(dkms_install)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=30,
+                )
+                logged = log_file.read_text()
+                for forbidden in ('rm ', 'rmmod ', 'modprobe '):
+                    self.assertNotIn(forbidden, logged)
+                if os.path.isdir('/run/systemd/system'):
+                    self.assertIn('udevadm control --reload-rules', logged)
+                    self.assertIn('udevadm trigger --subsystem-match=misc --sysname-match=uwcc', logged)
+                    self.assertIn('udevadm trigger --subsystem-match=hidraw', logged)
+
 class PkgbuildParallelismTest(unittest.TestCase):
     def setUp(self):
         _require_tools(self, 'bash', 'nproc', reason='bash and nproc required')

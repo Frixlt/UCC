@@ -20,8 +20,9 @@ use serde::Serialize;
 
 use crate::arch_check::{
     self, check_dir_not_symlink, check_path_no_symlinks, collect_all_rs_files,
-    decode_toml_statements, expand_workspace_member_pattern, parse_toml_string_field,
-    preprocess_rust_source, split_once_outside_quotes, split_toml_key_segments,
+    decode_toml_statements, expand_workspace_member_pattern, load_workspace_inventory,
+    parse_toml_string_field, preprocess_rust_source, run_semantic_clippy_check,
+    split_once_outside_quotes, split_toml_key_segments, WorkspaceInventory,
 };
 
 const MAX_DAEMON_CORE_NON_TEST_LOC: usize = 800;
@@ -2870,6 +2871,26 @@ fn check_requirements_traceability_present(repo_root: &Path) -> Phase3GateReport
             )],
         },
     }
+}
+
+/// Loads the canonical `cargo metadata` inventory for the isolated `tools/` workspace.
+pub fn load_tools_workspace_inventory(repo_root: &Path) -> Result<WorkspaceInventory, String> {
+    load_workspace_inventory(&repo_root.join("tools/Cargo.toml"))
+}
+
+/// Runs compiler/Clippy semantic lint enforcement against the isolated `tools/` workspace
+/// using `tools/clippy.toml` and an isolated `CARGO_TARGET_DIR`.
+pub fn run_tools_semantic_clippy_check(
+    repo_root: &Path,
+    extra_args: &[&str],
+    target_dir: &Path,
+) -> Result<(), String> {
+    run_semantic_clippy_check(
+        &repo_root.join("tools/Cargo.toml"),
+        &repo_root.join("tools"),
+        extra_args,
+        target_dir,
+    )
 }
 
 /// Runs all 5 Phase 3 (`v1.2.0`) architectural gates.

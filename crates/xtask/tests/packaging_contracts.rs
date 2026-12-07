@@ -1166,3 +1166,252 @@ fn uwcc_dkms_uapi_v1_minimum_version_floor_consistent_across_packaging() {
         "uwcc-dkms UAPI v1 minimum version floor must be >= 1.1.3 across PKGBUILD, ucc.spec, and debian/control (got {pkgbuild_floor})"
     );
 }
+
+#[test]
+fn a4_rc_004_qualified_packages_enforce_install_upgrade_rollback_hooks() {
+    let root = repo_root();
+
+    // 1. Arch Linux package (PKGBUILD + ucc.install)
+    let arch_pkgbuild = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("PKGBUILD")).expect("PKGBUILD must exist"),
+    );
+    assert!(
+        arch_pkgbuild.contains("install=ucc.install"),
+        "PKGBUILD must declare install=ucc.install lifecycle script"
+    );
+    assert!(
+        arch_pkgbuild.contains("backup=(")
+            && arch_pkgbuild.contains("etc/xdg/autostart/ucc-desktop-tray.desktop")
+            && arch_pkgbuild.contains("etc/xdg/autostart/ucc-session-agent.desktop"),
+        "PKGBUILD must mark autostart desktop files in backup=(...) to preserve user overrides"
+    );
+
+    let arch_install = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("ucc.install")).expect("ucc.install must exist"),
+    );
+    for hook in [
+        "post_install()",
+        "pre_upgrade()",
+        "post_upgrade()",
+        "pre_remove()",
+        "post_remove()",
+    ] {
+        assert!(
+            arch_install.contains(hook),
+            "ucc.install must define lifecycle hook {hook}"
+        );
+    }
+    for preservation_marker in [
+        "ucc_preserve_settings",
+        "ucc_restore_settings",
+        "ucc_recover_pacsave_configs",
+        "ucc_migrate_sleep_hook",
+        "systemctl is-active --quiet uccd.service",
+    ] {
+        assert!(
+            arch_install.contains(preservation_marker),
+            "ucc.install missing settings/state preservation guard: {preservation_marker}"
+        );
+    }
+    assert!(
+        !arch_install.contains("rm -rf /etc/ucc")
+            && !arch_install.contains(r#"rm -rf "$package_root/etc/ucc""#),
+        "ucc.install must never wipe /etc/ucc user settings during remove or rollback"
+    );
+
+    // 2. RPM package (ucc.spec)
+    let spec = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("ucc.spec")).expect("ucc.spec must exist"),
+    );
+    for req in [
+        "Requires(post): systemd",
+        "Requires(preun): systemd",
+        "Requires(postun): systemd",
+        "%config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-desktop-tray.desktop",
+        "%config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-session-agent.desktop",
+        "%dir %{_sysconfdir}/ucc",
+    ] {
+        assert!(
+            spec.contains(req),
+            "ucc.spec missing lifecycle/config-preservation directive: {req}"
+        );
+    }
+    let post_idx = spec.find("\n%post\n").expect("ucc.spec must define %post");
+    let preun_idx = spec
+        .find("\n%preun\n")
+        .expect("ucc.spec must define %preun");
+    let postun_idx = spec
+        .find("\n%postun\n")
+        .expect("ucc.spec must define %postun");
+    let files_idx = spec
+        .find("\n%files\n")
+        .expect("ucc.spec must define %files");
+    assert!(
+        post_idx < preun_idx && preun_idx < postun_idx && postun_idx < files_idx,
+        "ucc.spec lifecycle sections must appear in order: %post < %preun < %postun < %files"
+    );
+    let spec_post = &spec[post_idx..preun_idx];
+    let spec_preun = &spec[preun_idx..postun_idx];
+    let spec_postun = &spec[postun_idx..files_idx];
+
+    for marker in [
+        r#"if [ "$1" -ge 2 ] && [ -d /run/systemd/system ]; then"#,
+        "masked|masked-runtime",
+        "%systemd_post uccd.service uccd-sleep.service",
+        "%systemd_user_post ucc-desktop-tray.service ucc-session-agent.service",
+    ] {
+        assert!(
+            spec_post.contains(marker),
+            "ucc.spec %post missing install/upgrade guard: {marker}"
+        );
+    }
+    for marker in [
+        "%systemd_preun uccd.service uccd-pre-sleep.service uccd-sleep.service",
+        "%systemd_user_preun ucc-desktop-tray.service ucc-session-agent.service",
+    ] {
+        assert!(
+            spec_preun.contains(marker),
+            "ucc.spec %preun missing upgrade-safe systemd preun macro: {marker}"
+        );
+    }
+    for marker in [
+        r#"if [ "$1" -eq 0 ] && [ -d /run/systemd/system ]; then"#,
+        "%systemd_postun_with_restart uccd.service",
+        "%systemd_postun uccd-sleep.service",
+        "%systemd_user_postun ucc-desktop-tray.service ucc-session-agent.service",
+    ] {
+        assert!(
+            spec_postun.contains(marker),
+            "ucc.spec %postun missing uninstall/upgrade rollback handling: {marker}"
+        );
+    }
+    assert!(
+        !spec_preun.contains("rm -rf") && !spec_postun.contains("rm -rf"),
+        "ucc.spec %preun/%postun must not delete /etc/ucc user settings"
+    );
+
+    // 3. Debian package (debian/ucc.postinst, debian/ucc.postrm, debian/rules)
+    let deb_postinst_raw = std::fs::read_to_string(root.join("debian/ucc.postinst"))
+        .expect("debian/ucc.postinst must exist");
+    let deb_postrm_raw = std::fs::read_to_string(root.join("debian/ucc.postrm"))
+        .expect("debian/ucc.postrm must exist");
+    let deb_rules = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("debian/rules")).expect("debian/rules must exist"),
+    );
+
+    assert!(
+        deb_postinst_raw.contains("#DEBHELPER#"),
+        "debian/ucc.postinst must include #DEBHELPER# for debhelper install/upgrade/abort-upgrade hooks"
+    );
+    assert!(
+        deb_postrm_raw.contains("#DEBHELPER#"),
+        "debian/ucc.postrm must include #DEBHELPER# for debhelper remove/purge/abort-upgrade hooks"
+    );
+    let deb_postinst = filter_hash_comment_lines(&deb_postinst_raw);
+    let deb_postrm = filter_hash_comment_lines(&deb_postrm_raw);
+
+    for marker in [
+        "set -e",
+        r#"if [ "$1" = "configure" ]; then"#,
+        r#"if [ -n "$2" ]; then"#,
+        "masked|masked-runtime",
+        "_ucc_keep_sleep_not_persistent",
+        "_ucc_restore_sleep_runtime",
+        "systemctl reload dbus.service",
+    ] {
+        assert!(
+            deb_postinst.contains(marker),
+            "debian/ucc.postinst missing configure/upgrade guard: {marker}"
+        );
+    }
+    assert!(
+        !deb_postinst.contains("rm -rf /etc/ucc"),
+        "debian/ucc.postinst must never wipe /etc/ucc"
+    );
+
+    for marker in [
+        "set -e",
+        r#"if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then"#,
+        r#"if [ "$1" = "purge" ]; then"#,
+        "systemctl reload dbus.service",
+    ] {
+        assert!(
+            deb_postrm.contains(marker),
+            "debian/ucc.postrm missing remove/purge lifecycle branch: {marker}"
+        );
+    }
+    let purge_idx = deb_postrm
+        .find(r#"if [ "$1" = "purge" ]; then"#)
+        .expect("debian/ucc.postrm must isolate purge cleanup");
+    let before_purge = &deb_postrm[..purge_idx];
+    assert!(
+        !before_purge.contains("rm -rf /etc/ucc") && !before_purge.contains("/etc/ucc"),
+        "debian/ucc.postrm must only delete /etc/ucc inside the explicit purge branch, preserving settings on remove/abort-upgrade"
+    );
+
+    for marker in [
+        "override_dh_installsystemd:",
+        "dh_installsystemd uccd.service",
+        "dh_installsystemd --no-start uccd-sleep.service",
+        "dh_installsystemd --no-enable --no-start uccd-pre-sleep.service",
+        "override_dh_installsystemduser:",
+        "dh_installsystemduser --no-enable --no-start",
+    ] {
+        assert!(
+            deb_rules.contains(marker),
+            "debian/rules missing debhelper systemd prerm/postinst/postrm wiring: {marker}"
+        );
+    }
+
+    // 4. Kernel DKMS package (kernel/uwcc-rs/packaging/arch/PKGBUILD + uwcc-dkms.install)
+    let dkms_pkgbuild = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"))
+            .expect("kernel/uwcc-rs/packaging/arch/PKGBUILD must exist"),
+    );
+    assert!(
+        dkms_pkgbuild.contains("install=uwcc-dkms.install"),
+        "kernel/uwcc-rs/packaging/arch/PKGBUILD must declare install=uwcc-dkms.install"
+    );
+    let dkms_install = filter_hash_comment_lines(
+        &std::fs::read_to_string(root.join("kernel/uwcc-rs/packaging/arch/uwcc-dkms.install"))
+            .expect("kernel/uwcc-rs/packaging/arch/uwcc-dkms.install must exist"),
+    );
+    for hook in [
+        "_reload_udev()",
+        "post_install()",
+        "post_upgrade()",
+        "post_remove()",
+        "[ -d /run/systemd/system ] && command -v udevadm",
+        "[ -d /sys/module/uwcc_rs ]",
+    ] {
+        assert!(
+            dkms_install.contains(hook),
+            "kernel/uwcc-rs/packaging/arch/uwcc-dkms.install missing lifecycle hook/guard: {hook}"
+        );
+    }
+    assert!(
+        !dkms_install.contains("rmmod")
+            && !dkms_install.contains("modprobe -r")
+            && !dkms_install.contains("/etc/ucc"),
+        "uwcc-dkms.install must not forcefully unload active kernel module or touch /etc/ucc"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+
+        for (shell, rel) in [
+            ("bash", "ucc.install"),
+            ("bash", "kernel/uwcc-rs/packaging/arch/uwcc-dkms.install"),
+            ("sh", "debian/ucc.postinst"),
+            ("sh", "debian/ucc.postrm"),
+        ] {
+            let status = Command::new(shell)
+                .arg("-n")
+                .arg(root.join(rel))
+                .status()
+                .unwrap_or_else(|e| panic!("failed to syntax-check {rel} with {shell} -n: {e}"));
+            assert!(status.success(), "{shell} -n syntax check failed for {rel}");
+        }
+    }
+}
