@@ -664,7 +664,9 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 	if (uwcc_deadman.restore_pending &&
 	    uwcc_deadman.restore_epoch == epoch &&
 	    !uwcc_deadman.shutting_down)
-		mod_delayed_work(system_wq, &uwcc_deadman_work, 0);
+		mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq
+							 : system_wq,
+				 &uwcc_deadman_work, 0);
 	spin_unlock(&uwcc_deadman_lock);
 }
 

@@ -1158,13 +1158,13 @@ fn parse_json_manifest(input: &str) -> Result<LocalFwManifest, ManifestError> {
     let ssdts = match obj.remove("ssdts") {
         None => Vec::new(),
         Some(JsonValue::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
             if items.len() > MAX_SSDT_COUNT {
                 return Err(ManifestError::ParseError(format!(
                     "ssdts count {} exceeds safety cap {MAX_SSDT_COUNT}",
                     items.len()
                 )));
             }
+            let mut out = Vec::with_capacity(items.len());
             for item in items {
                 out.push(extract_json_artifact(item, "ssdts")?);
             }

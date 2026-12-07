@@ -548,7 +548,7 @@ impl FourWayOracle {
             INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
             domain,
             source,
-            "no 0% manual fan duty observed at or above critical temperature",
+            "no unsafe (<30%) manual fan duty observed at or above critical temperature",
             last_ts,
         )
     }
@@ -1656,7 +1656,7 @@ impl FourWayOracle {
             }
         }
 
-        // Independently verify monotonic timestamps across all 5 timestamped trace streams.
+        // Independently verify monotonic timestamps across all 12 timestamped trace streams.
         Self::check_stream_monotonicity(
             "samples",
             trace.samples.iter().map(|s| s.timestamp_ns),

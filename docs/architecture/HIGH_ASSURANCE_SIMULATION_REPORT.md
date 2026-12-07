@@ -78,7 +78,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 
 - **Asymmetric Safety Metrics**: `TrajectoryMetrics` now tracks `mae_cpu_c`, `mae_gpu_c`, signed `bias_cpu_c` / `bias_gpu_c`, safety-critical `max_underprediction_cpu_c` / `max_underprediction_gpu_c` (`max(obs - pred, 0)`), `peak_temp_err_cpu_c`, and `transient_deriv_rmse_c_per_s`.
 - **Leakage Prevention & Identifiability**: `calibrate_thermal_plant` rejects overlapping `boot_ns` timestamps between `train` and `holdout` (`SplitTimestampOverlap`), allows `pump_cooling_gain >= 0.0` for air-only platforms, and reports full 8-parameter Jacobian pairwise collinearity (`max_collinearity_cosine`) alongside 1D finite-difference sensitivity.
-- **Independent ODE Cross-Check**: `ha3_06_independent_rk4_reference_quantifies_backward_euler_underprediction` verifies Backward Euler against a 4th-order RK4 integrator (`h = 10 ms`), confirming bounded RMSE (`< 2.0 C`) while explicitly surfacing Backward Euler's numerical damping underprediction bias.
+- **Independent ODE Cross-Check**: `ha3_06_independent_rk4_reference_quantifies_backward_euler_underprediction` verifies Backward Euler against a 4th-order RK4 integrator (`h = 10 ms`), confirming bounded RMSE (`< 1.0 C`) while explicitly surfacing Backward Euler's numerical damping underprediction bias.
 
 ---
 
@@ -102,7 +102,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
   - `ring_buffer.rs`: modular `wrapping_sub`/`wrapping_add` arithmetic across `u64::MAX`.
   - `uwcc_rs.rs`: `uwcc_rs_wmi_peek` returns `-22` (`-EINVAL`) on null output pointers + wrap-safe cursor fast-path.
   - `acpi_shim.c`: `system_freezable_wq` for deferred restore during `suspending`; bytewise `readb` composition replacing unaligned `readw(tpnv + 0x31)`.
-  - `run_driver_in_vm.py`: bounded `--timeout <= 600s`, `MAX_SERIAL_LINES = 200_000`, `MAX_OBS_LOG_BYTES = 16 MiB`, `--require-debug-kernel`, and expanded `DMESG_BAD_PATTERNS` (`KASAN`, `KCSAN`, `UBSAN`, `lockdep`, `possible circular locking`, `soft lockup`, `hard LOCKUP`, `BUG: sleeping function`, `slab-out-of-bounds`, `use-after-free`).
+  - `run_driver_in_vm.py`: bounded `--timeout <= 600s`, `MAX_SERIAL_LINES = 200_000`, `MAX_OBS_LOG_BYTES = 16 MiB`, `--require-debug-kernel`, and expanded `DMESG_BAD_PATTERNS` (`BUG: KASAN:`, `BUG: KCSAN:`, `UBSAN:`, `lockdep_rcu_suspicious`, `possible circular locking`, `soft lockup`, `hard LOCKUP`, `BUG: sleeping function`, `slab-out-of-bounds`, `use-after-free`).
 - **Explicitly `BLOCKED` in Sandbox**: Live QEMU/KVM `driver-in-vm` boot, out-of-tree Kbuild compilation, KASAN/KCSAN/UBSAN/Lockdep/KCOV/Syzkaller runs (`qemu-system-x86_64`, `/dev/kvm`, `/usr/lib/modules`, `clang`, `syzkaller` are absent in this container).
 
 ---

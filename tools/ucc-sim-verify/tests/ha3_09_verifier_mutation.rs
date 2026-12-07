@@ -464,7 +464,7 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
     }
 
     // 15. C15 Oracle mutation: custom catalog omitting TraceCompleteness still fails null-exec,
-    //         and weakened SafetyLimits (cpu_temp_max_c = 150.0) measurably alters violation detection (Oracle)
+    //         and weakened SafetyLimits (sensor_min_valid_temp_c = 0.0) measurably alters violation detection (Oracle)
     {
         // Mutant A: custom oracle catalog completely omits TraceCompleteness invariants
         static NO_TRACE_CATALOG: &[SafetyInvariant] = &[SafetyInvariant {
