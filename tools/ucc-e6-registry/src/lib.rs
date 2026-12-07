@@ -1251,32 +1251,6 @@ impl UpgradeBundleV2ToV3 {
         out
     }
 
-    /// Verifies a `v2 -> v3` upgrade envelope against the trusted legacy v2 Ed25519 public key
-    /// and current legacy epoch, returning a fresh v3 [`TrustedE6Registry`] initialized at
-    /// `self.registry_epoch` with all new v3 anchors and preserved revocation state.
-    ///
-    /// # Security Warning
-    ///
-    /// This convenience method passes an **empty** `known_v2_keys` map and therefore assumes
-    /// there is no prior history of revoked or retired legacy v2 keys beyond the single
-    /// `trusted_v2_key_id` continuity anchor. Because it cannot detect stripped v2 revocations,
-    /// callers migrating from an existing v2 registry **MUST** call
-    /// [`Self::verify_and_upgrade_with_known_v2`] with all previously known v2 key records instead.
-    pub fn verify_and_upgrade(
-        &self,
-        trusted_v2_key_id: &str,
-        trusted_v2_ed25519_pk_hex: &str,
-        current_v2_epoch: u64,
-    ) -> Result<TrustedE6Registry, RegistryError> {
-        let empty = BTreeMap::new();
-        self.verify_and_upgrade_with_known_v2(
-            trusted_v2_key_id,
-            trusted_v2_ed25519_pk_hex,
-            current_v2_epoch,
-            &empty,
-        )
-    }
-
     /// Verifies a `v2 -> v3` upgrade envelope while enforcing continuity against all previously
     /// known legacy v2 key records in `known_v2_keys` so no known or revoked v2 key can be
     /// stripped from `self.keys` or downgraded from `Revoked`.
@@ -2052,8 +2026,21 @@ impl TrustedE6Registry {
         Ok(())
     }
 
-    /// Verifies a [`SignedEvidenceRecord`] using only public trust anchors in `self`.
+    /// Verifies a [`SignedEvidenceRecord`] strictly against active, non-expired public trust
+    /// anchors at `self.registry_epoch`, consistent with [`Self::insert_verified_record`] and
+    /// [`Self::capability_coverage`].
     pub fn verify_record(&self, record: &SignedEvidenceRecord) -> Result<(), RegistryError> {
+        verify_record_against_keys(record, &self.keys, self.registry_epoch, true)
+    }
+
+    /// Verifies a historical [`SignedEvidenceRecord`] against public trust anchors as of its
+    /// signing epoch (`record.registry_epoch`), allowing keys that were later rotated out or
+    /// expired after `record.registry_epoch` while still rejecting revoked keys and
+    /// out-of-bounds epochs.
+    pub fn verify_record_at_signing_epoch(
+        &self,
+        record: &SignedEvidenceRecord,
+    ) -> Result<(), RegistryError> {
         verify_record_against_keys(record, &self.keys, self.registry_epoch, false)
     }
 
@@ -2890,94 +2877,7 @@ pub fn encode_hex(bytes: &[u8]) -> String {
 
 #[cfg(unix)]
 pub const fn unix_nofollow_nonblock_flags() -> i32 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        0x0100 | 0x0004
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100000 | 0o4000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    {
-        0x20000 | 0x4000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "mips32r6",
-            target_arch = "mips64r6"
-        )
-    ))]
-    {
-        0x20000 | 0x0080
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))]
-    {
-        0o400000 | 0o4000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "sparc",
-                target_arch = "sparc64",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "mips32r6",
-                target_arch = "mips64r6",
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "s390x",
-                target_arch = "loongarch64"
-            )
-        )
-    )))]
-    {
-        compile_error!("unsupported Unix target for O_NOFOLLOW | O_NONBLOCK flags");
-    }
+    libc::O_NOFOLLOW | libc::O_NONBLOCK
 }
 
 #[cfg(test)]
@@ -3365,8 +3265,20 @@ mod tests {
             encode_hex(&legacy_v2_sk.sign(&payload).to_bytes());
         upgrade.v3_self_attestation_signature = new_v3.sign_payload_hybrid(&payload).unwrap();
 
+        let mut known_v2_keys = BTreeMap::new();
+        known_v2_keys.insert(
+            "v2-root".to_string(),
+            LegacySigningKeyRecordV2 {
+                key_id: "v2-root".to_string(),
+                ed25519_public_key_hex: legacy_v2_pk_hex.clone(),
+                status: KeyStatus::Active,
+                created_at_epoch: 1,
+                revocation_reason: None,
+            },
+        );
+
         let upgraded = upgrade
-            .verify_and_upgrade("v2-root", &legacy_v2_pk_hex, 2)
+            .verify_and_upgrade_with_known_v2("v2-root", &legacy_v2_pk_hex, 2, &known_v2_keys)
             .unwrap();
         assert_eq!(upgraded.registry_epoch(), 3);
         assert_eq!(upgraded.min_schema_version(), 3);
@@ -3382,7 +3294,12 @@ mod tests {
                 .ml_dsa_87_signature_hex,
         );
         assert!(matches!(
-            bad_upgrade.verify_and_upgrade("v2-root", &legacy_v2_pk_hex, 2),
+            bad_upgrade.verify_and_upgrade_with_known_v2(
+                "v2-root",
+                &legacy_v2_pk_hex,
+                2,
+                &known_v2_keys,
+            ),
             Err(RegistryError::InvalidSignature { .. })
         ));
 
@@ -3400,7 +3317,12 @@ mod tests {
         revoked_v2_upgrade.v3_self_attestation_signature =
             new_v3.sign_payload_hybrid(&rev_payload).unwrap();
         assert!(matches!(
-            revoked_v2_upgrade.verify_and_upgrade("v2-root", &legacy_v2_pk_hex, 2),
+            revoked_v2_upgrade.verify_and_upgrade_with_known_v2(
+                "v2-root",
+                &legacy_v2_pk_hex,
+                2,
+                &known_v2_keys,
+            ),
             Err(RegistryError::KeyRevoked { .. })
         ));
 
@@ -3417,7 +3339,12 @@ mod tests {
         early_rot_upgrade.v3_self_attestation_signature =
             new_v3.sign_payload_hybrid(&early_payload).unwrap();
         assert!(matches!(
-            early_rot_upgrade.verify_and_upgrade("v2-root", &legacy_v2_pk_hex, 2),
+            early_rot_upgrade.verify_and_upgrade_with_known_v2(
+                "v2-root",
+                &legacy_v2_pk_hex,
+                2,
+                &known_v2_keys,
+            ),
             Err(RegistryError::IllegalKeyTransition { .. })
         ));
 
@@ -3446,7 +3373,12 @@ mod tests {
         reused_upgrade.v3_self_attestation_signature =
             reused_v3.sign_payload_hybrid(&reused_payload).unwrap();
         assert!(matches!(
-            reused_upgrade.verify_and_upgrade("v2-root", &legacy_v2_pk_hex, 2),
+            reused_upgrade.verify_and_upgrade_with_known_v2(
+                "v2-root",
+                &legacy_v2_pk_hex,
+                2,
+                &known_v2_keys,
+            ),
             Err(RegistryError::DuplicatePublicKey { .. })
         ));
     }
@@ -3882,8 +3814,32 @@ mod tests {
             encode_hex(&v2_anchor_sk.sign(&payload).to_bytes());
         upgrade.v3_self_attestation_signature = v3_signer.sign_payload_hybrid(&payload).unwrap();
 
+        let mut known_v2_keys = BTreeMap::new();
+        known_v2_keys.insert(
+            "maint-v2-root".to_string(),
+            LegacySigningKeyRecordV2 {
+                key_id: "maint-v2-root".to_string(),
+                ed25519_public_key_hex: v2_anchor_pk_hex.clone(),
+                status: KeyStatus::Active,
+                created_at_epoch: 1,
+                revocation_reason: None,
+            },
+        );
+        known_v2_keys.insert(
+            "maint-v2-revoked".to_string(),
+            LegacySigningKeyRecordV2 {
+                key_id: "maint-v2-revoked".to_string(),
+                ed25519_public_key_hex: v2_revoked_pk_hex.clone(),
+                status: KeyStatus::Revoked {
+                    revoked_at_epoch: 3,
+                },
+                created_at_epoch: 1,
+                revocation_reason: Some("compromised legacy v2 key".to_string()),
+            },
+        );
+
         let mut reg = upgrade
-            .verify_and_upgrade("maint-v2-root", &v2_anchor_pk_hex, 4)
+            .verify_and_upgrade_with_known_v2("maint-v2-root", &v2_anchor_pk_hex, 4, &known_v2_keys)
             .expect("valid v2->v3 upgrade");
 
         // Reusing revoked legacy v2 key_id must fail in register_public_key and rotate_key.
@@ -5106,8 +5062,9 @@ mod tests {
         .unwrap();
         assert_eq!(reg.registry_epoch(), 2);
 
-        // Record signed at exact rotated_at_epoch (1): historical verify_record succeeds,
-        // live insert_verified_record rejects with KeyNotActive.
+        // Record signed at exact rotated_at_epoch (1): strict verify_record and
+        // insert_verified_record both reject with KeyNotActive, while historical
+        // verify_record_at_signing_epoch succeeds.
         let rec_at_rot = k_old
             .sign_record(
                 "rec-at-rot",
@@ -5120,8 +5077,15 @@ mod tests {
                 "signed at rotated_at_epoch boundary",
             )
             .unwrap();
-        reg.verify_record(&rec_at_rot)
-            .expect("verify_record must accept historical record at rotated_at_epoch");
+        assert_eq!(
+            reg.verify_record(&rec_at_rot),
+            Err(RegistryError::KeyNotActive {
+                key_id: k_old.key_id().to_string(),
+            })
+        );
+        reg.verify_record_at_signing_epoch(&rec_at_rot).expect(
+            "verify_record_at_signing_epoch must accept historical record at rotated_at_epoch",
+        );
         assert_eq!(
             reg.insert_verified_record(rec_at_rot),
             Err(RegistryError::KeyNotActive {
@@ -5129,8 +5093,9 @@ mod tests {
             })
         );
 
-        // Record signed after rotated_at_epoch (2 > 1): verify_record rejects with
-        // RecordEpochOutOfBounds, insert_verified_record rejects with KeyNotActive.
+        // Record signed after rotated_at_epoch (2 > 1): strict verify_record and
+        // insert_verified_record reject with KeyNotActive, while historical
+        // verify_record_at_signing_epoch rejects with RecordEpochOutOfBounds.
         let rec_after_rot = k_old
             .sign_record(
                 "rec-after-rot",
@@ -5145,6 +5110,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             reg.verify_record(&rec_after_rot),
+            Err(RegistryError::KeyNotActive {
+                key_id: k_old.key_id().to_string(),
+            })
+        );
+        assert_eq!(
+            reg.verify_record_at_signing_epoch(&rec_after_rot),
             Err(RegistryError::RecordEpochOutOfBounds {
                 record_id: "rec-after-rot".to_string(),
                 key_id: k_old.key_id().to_string(),
@@ -5157,6 +5128,80 @@ mod tests {
                 key_id: k_old.key_id().to_string(),
             })
         );
+    }
+
+    #[test]
+    fn expired_key_at_current_registry_epoch_is_rejected_by_both_verify_record_and_capability_coverage(
+    ) {
+        let k_exp =
+            MaintainerSigner::from_seed_refs("exp-parity-1", &[0xc1u8; 32], &[0xd1u8; 32]).unwrap();
+        let k_other =
+            MaintainerSigner::from_seed_refs("exp-parity-2", &[0xc2u8; 32], &[0xd2u8; 32]).unwrap();
+
+        let mut reg = TrustedE6Registry::new();
+        // Epoch 1: register k_exp expiring at epoch 2.
+        reg.register_public_key(
+            k_exp.key_id(),
+            "release-maintainer",
+            k_exp.ed25519_public_key_hex(),
+            k_exp.ml_dsa_87_public_key_hex(),
+            Some(2),
+            vec![],
+        )
+        .unwrap();
+
+        // Sign and insert record at epoch 1 (registry advances to epoch 2, still <= 2).
+        let rec = k_exp
+            .sign_record(
+                "rec-exp-parity",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                1,
+                "signed while key is active",
+            )
+            .unwrap();
+        reg.verify_record(&rec).unwrap();
+        reg.insert_verified_record(rec.clone()).unwrap();
+        assert_eq!(reg.registry_epoch(), 2);
+        reg.verify_record(&rec).unwrap();
+        assert_eq!(
+            reg.capability_coverage("core.fan.set_duty", &sample_hw(), EvidenceLevel::E6)
+                .unwrap()
+                .map(|r| r.record_id.as_str()),
+            Some("rec-exp-parity")
+        );
+
+        // Registering k_other advances registry_epoch to 3 (> k_exp's expires_at_epoch 2).
+        reg.register_public_key(
+            k_other.key_id(),
+            "release-maintainer",
+            k_other.ed25519_public_key_hex(),
+            k_other.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(reg.registry_epoch(), 3);
+
+        // Both strict verify_record and capability_coverage must reject the expired key.
+        assert_eq!(
+            reg.verify_record(&rec),
+            Err(RegistryError::KeyExpired {
+                key_id: k_exp.key_id().to_string(),
+                expires_at_epoch: 2,
+                target_epoch: 3,
+            })
+        );
+        assert_eq!(
+            reg.capability_coverage("core.fan.set_duty", &sample_hw(), EvidenceLevel::E0)
+                .unwrap(),
+            None
+        );
+        // Historical verification at signing epoch (1 <= 2) remains available explicitly.
+        reg.verify_record_at_signing_epoch(&rec).unwrap();
     }
 
     #[test]

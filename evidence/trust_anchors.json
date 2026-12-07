@@ -1,5 +1,7 @@
 {
   "schema_version": 3,
+  "registry_epoch": 1,
+  "trust_floor_epoch": 1,
   "signers": [
     {
       "key_id": "maintainer-hil-signer-v1",
@@ -11,7 +13,9 @@
       "allowed_workflows": [
         "local-hil-tier2-attestation",
         "local-driver-in-vm-attestation"
-      ]
+      ],
+      "created_at_epoch": 1,
+      "expires_at_epoch": 1000
     }
   ]
 }

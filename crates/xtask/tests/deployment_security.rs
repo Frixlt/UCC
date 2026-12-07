@@ -533,9 +533,9 @@ fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
         "release.yml dist job must stamp PKGBUILD with the tarball sha256 and upload dist/PKGBUILD"
     );
     assert!(
-        publish_block.contains("needs: [dist]")
+        (publish_block.contains("needs: [dist]") || publish_block.contains("needs: [dist,"))
             && publish_block.contains("if: github.ref_type == 'tag'"),
-        "release.yml publish job must require needs: [dist] and trigger only on tags"
+        "release.yml publish job must require dist in needs and trigger only on tags"
     );
     assert!(
         publish_block.contains("contents: write") && publish_block.contains("pull-requests: write"),

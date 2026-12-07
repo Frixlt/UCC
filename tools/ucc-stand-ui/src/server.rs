@@ -71,6 +71,7 @@ impl StandFixturePreset {
 /// Interactive GUI state payload returned by `GET /api/state` and `POST /api/action`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InteractiveGuiState {
+    pub state_rev: u64,
     pub fixture: StandFixturePreset,
     pub seed: u64,
     pub seed_str: String,
@@ -117,6 +118,7 @@ fn default_play_steps() -> usize {
 pub struct InteractiveGuiController {
     fixture: StandFixturePreset,
     custom_session: bool,
+    state_rev: u64,
     playback_clock: PlaybackClock,
     session: StandSession,
 }
@@ -126,6 +128,7 @@ impl InteractiveGuiController {
         Self {
             fixture,
             custom_session: false,
+            state_rev: 0,
             playback_clock: PlaybackClock::new(),
             session: StandSession::new(fixture.seed(), fixture.label()),
         }
@@ -137,6 +140,7 @@ impl InteractiveGuiController {
         Self {
             fixture: matched.unwrap_or(StandFixturePreset::ModeABaseline),
             custom_session: matched.is_none(),
+            state_rev: 0,
             playback_clock: PlaybackClock::new(),
             session,
         }
@@ -159,10 +163,16 @@ impl InteractiveGuiController {
         self.playback_clock.status()
     }
 
+    /// Returns the server-side monotonic state revision counter.
+    pub fn state_rev(&self) -> u64 {
+        self.state_rev
+    }
+
     pub fn snapshot(&self) -> InteractiveGuiState {
         let seed = self.session.seed();
         let operation_status = self.playback_clock.status();
         InteractiveGuiState {
+            state_rev: self.state_rev,
             fixture: self.fixture,
             seed,
             seed_str: seed.to_string(),
@@ -173,25 +183,32 @@ impl InteractiveGuiController {
         }
     }
 
+    fn preserve_non_failed_phase_synced(&self) {
+        let mut st = self.playback_clock.status();
+        if st.phase == PlaybackPhase::Failed {
+            st.mark_idle();
+        } else {
+            st.playing = false;
+        }
+        self.playback_clock.set_status_synced(st);
+    }
+
     /// Applies an interactive GUI action atomically (pre-validating frame capacity for `Play`
     /// and transitioning [`OperationStatus`] to `Failed` with `playing: false` on any error).
     pub fn apply(&mut self, req: GuiActionRequest) -> Result<InteractiveGuiState, StandUiError> {
         let res: Result<(), StandUiError> = (|| match req {
             GuiActionRequest::Step => {
                 self.session.step_forward()?;
-                self.playback_clock.reset_signals();
                 let mut st = self.playback_clock.status();
                 st.mark_completed(1);
-                self.playback_clock.set_status(st);
+                self.playback_clock.set_status_synced(st);
                 Ok(())
             }
             GuiActionRequest::Back => {
                 self.session.step_back()?;
-                self.playback_clock.reset_signals();
-                self.playback_clock.pause();
                 let mut st = self.playback_clock.status();
                 st.mark_paused();
-                self.playback_clock.set_status(st);
+                self.playback_clock.set_status_synced(st);
                 Ok(())
             }
             GuiActionRequest::Play { steps } => {
@@ -199,81 +216,48 @@ impl InteractiveGuiController {
                 Ok(())
             }
             GuiActionRequest::Pause => {
-                self.playback_clock.reset_signals();
-                self.playback_clock.pause();
                 let mut st = self.playback_clock.status();
                 st.mark_paused();
-                self.playback_clock.set_status(st);
+                self.playback_clock.set_status_synced(st);
                 Ok(())
             }
             GuiActionRequest::Stop => {
-                self.playback_clock.stop();
                 let mut st = self.playback_clock.status();
                 st.mark_stopped();
-                self.playback_clock.set_status(st);
+                self.playback_clock.set_status_synced(st);
                 Ok(())
             }
             GuiActionRequest::Replay => {
                 self.session.seek_to_step(0)?;
-                self.playback_clock.reset_signals();
-                self.playback_clock.set_status(OperationStatus::idle());
+                self.playback_clock
+                    .set_status_synced(OperationStatus::idle());
                 Ok(())
             }
             GuiActionRequest::Seek { step } => {
                 self.session.seek_to_step(step)?;
-                self.playback_clock.reset_signals();
-                self.playback_clock.pause();
                 let mut st = self.playback_clock.status();
                 st.mark_paused();
-                self.playback_clock.set_status(st);
+                self.playback_clock.set_status_synced(st);
                 Ok(())
             }
             GuiActionRequest::Branch { name } => {
                 self.session.create_branch(name)?;
-                self.playback_clock.reset_signals();
-                let mut st = self.playback_clock.status();
-                if st.phase == PlaybackPhase::Failed {
-                    st.mark_idle();
-                } else {
-                    st.playing = false;
-                }
-                self.playback_clock.set_status(st);
+                self.preserve_non_failed_phase_synced();
                 Ok(())
             }
             GuiActionRequest::Switch { name } => {
                 self.session.switch_branch(&name)?;
-                self.playback_clock.reset_signals();
-                let mut st = self.playback_clock.status();
-                if st.phase == PlaybackPhase::Failed {
-                    st.mark_idle();
-                } else {
-                    st.playing = false;
-                }
-                self.playback_clock.set_status(st);
+                self.preserve_non_failed_phase_synced();
                 Ok(())
             }
             GuiActionRequest::FaultClear => {
                 self.session.clear_faults();
-                self.playback_clock.reset_signals();
-                let mut st = self.playback_clock.status();
-                if st.phase == PlaybackPhase::Failed {
-                    st.mark_idle();
-                } else {
-                    st.playing = false;
-                }
-                self.playback_clock.set_status(st);
+                self.preserve_non_failed_phase_synced();
                 Ok(())
             }
             GuiActionRequest::ProfileReset => {
                 self.session.reset_profiles();
-                self.playback_clock.reset_signals();
-                let mut st = self.playback_clock.status();
-                if st.phase == PlaybackPhase::Failed {
-                    st.mark_idle();
-                } else {
-                    st.playing = false;
-                }
-                self.playback_clock.set_status(st);
+                self.preserve_non_failed_phase_synced();
                 Ok(())
             }
             GuiActionRequest::SelectFixture { fixture } => {
@@ -285,15 +269,16 @@ impl InteractiveGuiController {
                     .with_step_dt_ns(step_dt_ns);
                 self.fixture = fixture;
                 self.custom_session = false;
-                self.playback_clock.reset_signals();
-                self.playback_clock.set_status(OperationStatus::idle());
+                self.playback_clock
+                    .set_status_synced(OperationStatus::idle());
                 Ok(())
             }
         })();
+        self.state_rev = self.state_rev.saturating_add(1);
         if let Err(err) = res {
             let mut failed = self.playback_clock.status();
             failed.mark_failed();
-            self.playback_clock.set_status(failed);
+            self.playback_clock.set_status_synced(failed);
             return Err(err);
         }
         Ok(self.snapshot())
@@ -353,6 +338,7 @@ function stripBidi(s) {
   return String(s).replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '');
 }
 let reqSeq = 0;
+let lastAppliedStateRev = 0;
 let actionQueue = Promise.resolve();
 let inFlightActions = 0;
 function setActionButtonsDisabled(disabled) {
@@ -367,14 +353,19 @@ async function refresh(preserveErr) {
   if (!preserveErr) errEl.textContent = '';
   try {
     const res = await fetch('/api/state');
-    if (seq !== reqSeq) return;
     let data = null;
     try {
       data = await res.json();
     } catch (_) {
       data = null;
     }
-    if (seq !== reqSeq) return;
+    if (data && typeof data.state_rev === 'number') {
+      if (data.state_rev < lastAppliedStateRev) return;
+      if (data.state_rev === lastAppliedStateRev && seq !== reqSeq) return;
+      lastAppliedStateRev = data.state_rev;
+    } else if (seq !== reqSeq) {
+      return;
+    }
     if (!res.ok) {
       errEl.textContent = stripBidi((data && data.error) || `Refresh failed (${res.status})`);
       return;
@@ -399,14 +390,19 @@ async function runAction(payload) {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload)
     });
-    if (seq !== reqSeq) return;
     let data = null;
     try {
       data = await res.json();
     } catch (_) {
       data = null;
     }
-    if (seq !== reqSeq) return;
+    if (data && typeof data.state_rev === 'number') {
+      if (data.state_rev < lastAppliedStateRev) return;
+      if (data.state_rev === lastAppliedStateRev && seq !== reqSeq) return;
+      lastAppliedStateRev = data.state_rev;
+    } else if (seq !== reqSeq) {
+      return;
+    }
     if (!res.ok) {
       errEl.textContent = stripBidi((data && data.error) || `Action failed (${res.status})`);
       if (data && typeof data.playing === 'boolean') {
@@ -1360,7 +1356,7 @@ fn handle_http_connection_with_timeout(
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         guard
                             .apply(req)
-                            .map_err(|err| (err, guard.operation_status()))
+                            .map_err(|err| (err, guard.operation_status(), guard.state_rev()))
                     };
                     match apply_res {
                         Ok(state) => {
@@ -1368,9 +1364,10 @@ fn handle_http_connection_with_timeout(
                                 .map_err(|e| io::Error::other(e.to_string()))?;
                             write_resp("200 OK", "application/json", &out)
                         }
-                        Err((err, err_status)) => {
+                        Err((err, err_status, state_rev)) => {
                             let out = serde_json::to_vec(&serde_json::json!({
                                 "error": err.to_string(),
+                                "state_rev": state_rev,
                                 "playing": err_status.playing,
                                 "operation_status": err_status
                             }))
@@ -3001,7 +2998,7 @@ mod tests {
         assert_eq!(inline_script_csp_hash(), computed_script);
         assert_eq!(
             inline_script_csp_hash(),
-            "'sha256-R/sh/CELDp+r2e4AzBtuDKZzrOfQR4BEOre7k7EatDo='"
+            "'sha256-egOvhnV8utaVoM916oHat1eC/vQ5dOwLreq9AOsIED8='"
         );
 
         let style = extract_inline_style_body(INTERACTIVE_GUI_HTML);
@@ -3821,7 +3818,7 @@ Content-Length: {}
         assert_eq!(control.signal(), PlaybackSignal::Continue);
 
         // Also verify Back and Seek clear a prior Stop signal when entering Paused,
-        // and Branch/Switch/FaultClear/ProfileReset clear prior signals.
+        // while Branch/Switch/FaultClear/ProfileReset preserve Paused/Stopped phase & signal sync.
         ctrl.apply(GuiActionRequest::Stop).unwrap();
         assert_eq!(control.signal(), PlaybackSignal::Stop);
         ctrl.apply(GuiActionRequest::Back).unwrap();
@@ -3834,26 +3831,160 @@ Content-Length: {}
         assert_eq!(ctrl.operation_status().phase, PlaybackPhase::Paused);
         assert_eq!(control.signal(), PlaybackSignal::Pause);
 
-        ctrl.apply(GuiActionRequest::Stop).unwrap();
-        ctrl.apply(GuiActionRequest::Branch {
-            name: "sync-branch".to_owned(),
-        })
-        .unwrap();
-        assert_eq!(control.signal(), PlaybackSignal::Continue);
+        for (is_stop, expected_phase, expected_signal, branch_name) in [
+            (
+                true,
+                PlaybackPhase::Stopped,
+                PlaybackSignal::Stop,
+                "sync-branch-stopped",
+            ),
+            (
+                false,
+                PlaybackPhase::Paused,
+                PlaybackSignal::Pause,
+                "sync-branch-paused",
+            ),
+        ] {
+            let set_phase = |c: &mut InteractiveGuiController| {
+                if is_stop {
+                    c.apply(GuiActionRequest::Stop).unwrap();
+                } else {
+                    c.apply(GuiActionRequest::Pause).unwrap();
+                }
+            };
 
-        ctrl.apply(GuiActionRequest::Stop).unwrap();
-        ctrl.apply(GuiActionRequest::Switch {
-            name: "main".to_owned(),
-        })
-        .unwrap();
-        assert_eq!(control.signal(), PlaybackSignal::Continue);
+            set_phase(&mut ctrl);
+            let st_branch = ctrl
+                .apply(GuiActionRequest::Branch {
+                    name: branch_name.to_owned(),
+                })
+                .unwrap();
+            assert_eq!(st_branch.operation_status.phase, expected_phase);
+            assert_eq!(control.signal(), expected_signal);
 
-        ctrl.apply(GuiActionRequest::Stop).unwrap();
-        ctrl.apply(GuiActionRequest::FaultClear).unwrap();
-        assert_eq!(control.signal(), PlaybackSignal::Continue);
+            set_phase(&mut ctrl);
+            let st_switch = ctrl
+                .apply(GuiActionRequest::Switch {
+                    name: "main".to_owned(),
+                })
+                .unwrap();
+            assert_eq!(st_switch.operation_status.phase, expected_phase);
+            assert_eq!(control.signal(), expected_signal);
 
+            set_phase(&mut ctrl);
+            let st_fault = ctrl.apply(GuiActionRequest::FaultClear).unwrap();
+            assert_eq!(st_fault.operation_status.phase, expected_phase);
+            assert_eq!(control.signal(), expected_signal);
+
+            set_phase(&mut ctrl);
+            let st_prof = ctrl.apply(GuiActionRequest::ProfileReset).unwrap();
+            assert_eq!(st_prof.operation_status.phase, expected_phase);
+            assert_eq!(control.signal(), expected_signal);
+        }
+
+        // Transitioning to Failed from Stopped or Paused clears stale Pause/Stop flags.
         ctrl.apply(GuiActionRequest::Stop).unwrap();
-        ctrl.apply(GuiActionRequest::ProfileReset).unwrap();
+        assert_eq!(control.signal(), PlaybackSignal::Stop);
+        assert!(ctrl.apply(GuiActionRequest::Seek { step: 999 }).is_err());
+        assert_eq!(ctrl.operation_status().phase, PlaybackPhase::Failed);
         assert_eq!(control.signal(), PlaybackSignal::Continue);
+        assert!(!control.is_paused());
+        assert!(!control.is_stopped());
+
+        ctrl.apply(GuiActionRequest::Pause).unwrap();
+        assert_eq!(control.signal(), PlaybackSignal::Pause);
+        assert!(ctrl
+            .apply(GuiActionRequest::Switch {
+                name: "does-not-exist".to_owned(),
+            })
+            .is_err());
+        assert_eq!(ctrl.operation_status().phase, PlaybackPhase::Failed);
+        assert_eq!(control.signal(), PlaybackSignal::Continue);
+        assert!(!control.is_paused());
+        assert!(!control.is_stopped());
+
+        // Recovering from Failed via FaultClear returns to Idle with cleared signals.
+        let st_recover = ctrl.apply(GuiActionRequest::FaultClear).unwrap();
+        assert_eq!(st_recover.operation_status.phase, PlaybackPhase::Idle);
+        assert_eq!(control.signal(), PlaybackSignal::Continue);
+    }
+
+    #[test]
+    fn json_api_state_rev_increases_monotonically_and_gui_guards_stale_revs() {
+        let controller = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let mut server =
+            InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), controller).unwrap();
+        let addr = server.local_addr().unwrap();
+        let port = addr.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let server_thread = thread::spawn(move || server.serve_until(&stop_flag).unwrap());
+
+        let get_state = || {
+            let (head, body) = http_request(
+                addr,
+                &format!(
+                    "GET /api/state HTTP/1.1
+Host: 127.0.0.1:{port}
+
+"
+                ),
+            );
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+            serde_json::from_str::<InteractiveGuiState>(&body).unwrap()
+        };
+        let post_action = |payload: &str| {
+            http_request(
+                addr,
+                &format!(
+                    "POST /api/action HTTP/1.1
+Host: 127.0.0.1:{port}
+Content-Type: application/json
+Content-Length: {}
+
+{payload}",
+                    payload.len()
+                ),
+            )
+        };
+
+        let st0 = get_state();
+        assert_eq!(st0.state_rev, 0);
+
+        let (h1, b1) = post_action(r#"{"action":"step"}"#);
+        assert!(h1.starts_with("HTTP/1.1 200 OK"), "{h1}");
+        let st1: InteractiveGuiState = serde_json::from_str(&b1).unwrap();
+        assert_eq!(st1.state_rev, 1);
+
+        let (h2, b2) = post_action(r#"{"action":"pause"}"#);
+        assert!(h2.starts_with("HTTP/1.1 200 OK"), "{h2}");
+        let st2: InteractiveGuiState = serde_json::from_str(&b2).unwrap();
+        assert_eq!(st2.state_rev, 2);
+
+        let (h3, b3) = post_action(r#"{"action":"stop"}"#);
+        assert!(h3.starts_with("HTTP/1.1 200 OK"), "{h3}");
+        let st3: InteractiveGuiState = serde_json::from_str(&b3).unwrap();
+        assert_eq!(st3.state_rev, 3);
+
+        // Failed action also increments state_rev and returns it in the error JSON.
+        let (h4, b4) = post_action(r#"{"action":"seek","step":999}"#);
+        assert!(h4.starts_with("HTTP/1.1 400 Bad Request"), "{h4}");
+        let err_json: serde_json::Value = serde_json::from_str(&b4).unwrap();
+        assert_eq!(err_json["state_rev"].as_u64(), Some(4));
+        assert_eq!(
+            err_json["operation_status"]["phase"].as_str(),
+            Some("failed")
+        );
+
+        // Subsequent GET /api/state reflects the latest state_rev without incrementing it.
+        let st_after = get_state();
+        assert_eq!(st_after.state_rev, 4);
+
+        stop.store(true, Ordering::Release);
+        server_thread.join().unwrap();
+
+        assert!(INTERACTIVE_GUI_HTML.contains("let lastAppliedStateRev = 0;"));
+        assert!(INTERACTIVE_GUI_HTML.contains("if (data.state_rev < lastAppliedStateRev) return;"));
+        assert!(INTERACTIVE_GUI_HTML.contains("lastAppliedStateRev = data.state_rev;"));
     }
 }

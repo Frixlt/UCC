@@ -56,6 +56,20 @@ pub const PERF_BASELINE_SPEC_REL_PATH: &str = "specs/perf-baseline-v1.0.json";
 /// Minimum required workspace crate count invariant.
 pub const MIN_WORKSPACE_CRATES: usize = 10;
 
+/// Canonical versioned manifest paths tracked by `xtask check-versions` and `baseline-check`.
+pub const VERSIONED_MANIFEST_REL_PATHS: &[&str] = &[
+    "Cargo.toml",
+    "tools/Cargo.toml",
+    "CMakeLists.txt",
+    "libucc-dbus/CMakeLists.txt",
+    "PKGBUILD",
+    "ucc.spec",
+    "package.nix",
+    "debian/changelog",
+    "kernel/uwcc-rs/dkms.conf",
+    "kernel/uwcc-rs/packaging/arch/PKGBUILD",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClockViolation {
     pub file: String,
@@ -90,10 +104,21 @@ pub struct SimDepsLockReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NoHardcodedONofollowReport {
+    pub rule: &'static str,
+    pub passed: bool,
+    pub files_scanned: usize,
+    pub violations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ArchCheckReport {
     pub passed: bool,
     pub clock_hygiene: ClockHygieneReport,
     pub no_sim_deps_in_prod_lock: SimDepsLockReport,
+    pub no_hardcoded_o_nofollow_octal: NoHardcodedONofollowReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -101,6 +126,7 @@ pub struct BaselineCheckReport {
     pub passed: bool,
     pub spec_path: String,
     pub workspace_crates: usize,
+    pub versioned_manifests: usize,
     pub kernel_uwcc_rs_present: bool,
     pub spec_valid: bool,
     pub errors: Vec<String>,
@@ -307,6 +333,7 @@ fn parse_workspace_inventory_json(root: &Value) -> Result<WorkspaceInventory, St
 ///
 /// Fails closed if `cargo metadata` exits non-zero or emits malformed JSON.
 pub fn load_workspace_inventory(manifest_path: &Path) -> Result<WorkspaceInventory, String> {
+    check_existing_ancestors_no_symlinks(manifest_path, "manifest_path")?;
     if !check_file_not_symlink(manifest_path)? {
         return Err(format!(
             "manifest path does not exist or is not a file: {}",
@@ -360,6 +387,7 @@ stderr: {}",
     })?;
 
     let inventory = parse_workspace_inventory_json(&json)?;
+    check_existing_ancestors_no_symlinks(&inventory.workspace_root, "workspace_root")?;
     if !check_dir_not_symlink(&inventory.workspace_root)? {
         return Err(format!(
             "workspace root does not exist or is not a directory: {}",
@@ -446,9 +474,34 @@ fn validate_workspace_member_path(
 
 fn check_existing_ancestors_no_symlinks(path: &Path, label: &str) -> Result<(), String> {
     let mut cur = PathBuf::new();
+    let mut saw_non_parent = false;
+    let mut saw_not_found = false;
     for comp in path.components() {
-        cur.push(comp);
-        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                saw_non_parent = true;
+                cur.push(comp);
+                continue;
+            }
+            Component::CurDir => {
+                cur.push(comp);
+                continue;
+            }
+            Component::ParentDir => {
+                if saw_not_found || saw_non_parent {
+                    return Err(format!(
+                        "{label} contains disallowed parent-dir traversal (`..`): {}",
+                        path.display()
+                    ));
+                }
+                cur.push(comp);
+            }
+            Component::Normal(_) => {
+                saw_non_parent = true;
+                cur.push(comp);
+            }
+        }
+        if saw_not_found {
             continue;
         }
         match fs::symlink_metadata(&cur) {
@@ -457,7 +510,9 @@ fn check_existing_ancestors_no_symlinks(path: &Path, label: &str) -> Result<(), 
                     return Err(format!("{label} symlink is forbidden: {}", cur.display()));
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                saw_not_found = true;
+            }
             Err(err) => {
                 return Err(format!(
                     "symlink_metadata failed for {label} {}: {err}",
@@ -576,21 +631,171 @@ stderr:
 
 /// Runs all `arch-check` rules against `repo_root`.
 pub fn run_arch_check(repo_root: &Path) -> ArchCheckReport {
-    let (clock_hygiene, no_sim_deps_in_prod_lock) = std::thread::scope(|s| {
-        let clock_handle = s.spawn(|| check_clock_hygiene(repo_root));
-        let lock_report = check_no_sim_deps_in_prod_lock(repo_root);
-        let clock_report = match clock_handle.join() {
-            Ok(report) => report,
-            Err(payload) => std::panic::resume_unwind(payload),
-        };
-        (clock_report, lock_report)
-    });
-    let passed = clock_hygiene.passed && no_sim_deps_in_prod_lock.passed;
+    let (clock_hygiene, no_sim_deps_in_prod_lock, no_hardcoded_o_nofollow_octal) =
+        std::thread::scope(|s| {
+            let clock_handle = s.spawn(|| check_clock_hygiene(repo_root));
+            let octal_handle = s.spawn(|| check_no_hardcoded_o_nofollow_octal(repo_root));
+            let lock_report = check_no_sim_deps_in_prod_lock(repo_root);
+            let clock_report = match clock_handle.join() {
+                Ok(report) => report,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            let octal_report = match octal_handle.join() {
+                Ok(report) => report,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            (clock_report, lock_report, octal_report)
+        });
+    let passed = clock_hygiene.passed
+        && no_sim_deps_in_prod_lock.passed
+        && no_hardcoded_o_nofollow_octal.passed;
     ArchCheckReport {
         passed,
         clock_hygiene,
         no_sim_deps_in_prod_lock,
+        no_hardcoded_o_nofollow_octal,
     }
+}
+
+/// Scans production Rust sources under `crates/*/src` for hardcoded x86_64 octal
+/// `O_NOFOLLOW` literals (`0o400000`, `0o400_000`, etc.) instead of `libc::O_NOFOLLOW`
+/// or `nix::fcntl::OFlag::O_NOFOLLOW` (Hard Invariant #8 / F-52).
+pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofollowReport {
+    const RULE: &str = "NO_HARDCODED_O_NOFOLLOW_OCTAL";
+    let crates_dir = repo_root.join("crates");
+    let mut rs_files = Vec::new();
+    let mut violations = Vec::new();
+
+    match check_path_no_symlinks(repo_root, "crates") {
+        Ok(Some(meta)) if meta.is_dir() => match fs::read_dir(&crates_dir) {
+            Ok(entries) => {
+                let mut dirs = Vec::new();
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => match entry.file_name().into_string() {
+                            Ok(name) => dirs.push(name),
+                            Err(raw) => violations.push(format!(
+                                "crates: non-UTF-8 directory entry is forbidden: {}",
+                                raw.to_string_lossy()
+                            )),
+                        },
+                        Err(err) => violations.push(format!("crates: dir entry error: {err}")),
+                    }
+                }
+                dirs.sort();
+                for name in dirs {
+                    let rel_src = format!("crates/{name}/src");
+                    let abs_src = repo_root.join(&rel_src);
+                    match check_path_no_symlinks(repo_root, &rel_src) {
+                        Ok(Some(m)) if m.is_dir() => {
+                            if let Err(err) = collect_prod_rs_files(&abs_src, &mut rs_files) {
+                                violations.push(format!("{rel_src}: {err}"));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => violations.push(format!("{rel_src}: {err}")),
+                    }
+                }
+            }
+            Err(err) => {
+                return NoHardcodedONofollowReport {
+                    rule: RULE,
+                    passed: false,
+                    files_scanned: 0,
+                    violations,
+                    error: Some(format!("crates: read_dir failed: {err}")),
+                };
+            }
+        },
+        Ok(_) => {
+            return NoHardcodedONofollowReport {
+                rule: RULE,
+                passed: false,
+                files_scanned: 0,
+                violations,
+                error: Some("crates: directory missing".to_string()),
+            };
+        }
+        Err(err) => {
+            return NoHardcodedONofollowReport {
+                rule: RULE,
+                passed: false,
+                files_scanned: 0,
+                violations,
+                error: Some(format!("crates: {err}")),
+            };
+        }
+    }
+
+    rs_files.sort();
+    for file in &rs_files {
+        let rel = file
+            .strip_prefix(repo_root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        match fs::read_to_string(file) {
+            Ok(content) => {
+                let cleaned = preprocess_rust_source(&content, true, true);
+                for (idx, line) in cleaned.lines().enumerate() {
+                    if line_contains_hardcoded_o_nofollow_octal(line) {
+                        violations.push(format!(
+                            "{rel}:{}: hardcoded x86_64 octal `0o400000` is forbidden in `crates/`; use `libc::O_NOFOLLOW` or `nix::fcntl::OFlag::O_NOFOLLOW`",
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+            Err(err) => violations.push(format!("{rel}: failed reading file: {err}")),
+        }
+    }
+
+    NoHardcodedONofollowReport {
+        rule: RULE,
+        passed: violations.is_empty(),
+        files_scanned: rs_files.len(),
+        violations,
+        error: None,
+    }
+}
+
+fn line_contains_hardcoded_o_nofollow_octal(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 2 < len {
+        if bytes[i] == b'0' && matches!(bytes[i + 1], b'o' | b'O') {
+            let left_ok = i == 0 || !is_ident_continue(bytes[i - 1]);
+            if left_ok {
+                let mut j = i + 2;
+                let mut digits = String::new();
+                while j < len && (matches!(bytes[j], b'0'..=b'7' | b'_')) {
+                    if bytes[j] != b'_' {
+                        digits.push(bytes[j] as char);
+                    }
+                    j += 1;
+                }
+                let mut end = j;
+                if end < len && matches!(bytes[end], b'i' | b'u') {
+                    while end < len && is_ident_continue(bytes[end]) {
+                        end += 1;
+                    }
+                }
+                let right_ok = end == len || !is_ident_continue(bytes[end]);
+                if right_ok && !digits.is_empty() {
+                    if let Ok(val) = u64::from_str_radix(&digits, 8) {
+                        if val == 0x20000 {
+                            return true;
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Scans production code in [`CLOCK_HYGIENE_TARGETS`] for direct `Instant::now`
@@ -3099,7 +3304,7 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
     let mut errors = Vec::new();
     let spec_path = repo_root.join(PERF_BASELINE_SPEC_REL_PATH);
 
-    // 1. Workspace crate count invariant (>= 10 workspace crates)
+    // 1. Workspace crate count invariant
     let workspace_crates = match count_workspace_crates(&repo_root.join("Cargo.toml")) {
         Ok(count) => {
             if count < MIN_WORKSPACE_CRATES {
@@ -3114,6 +3319,16 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
             0
         }
     };
+
+    // 1b. Count actual versioned manifests present in repo_root
+    let mut versioned_manifests = 0usize;
+    for rel in VERSIONED_MANIFEST_REL_PATHS {
+        match check_path_no_symlinks(repo_root, rel) {
+            Ok(Some(meta)) if meta.is_file() => versioned_manifests += 1,
+            Ok(_) => {}
+            Err(err) => errors.push(err),
+        }
+    }
 
     // 2. kernel/uwcc-rs presence invariant
     let kernel_dir = repo_root.join("kernel/uwcc-rs");
@@ -3132,12 +3347,41 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
         }
     };
 
-    // 3. specs/perf-baseline-v1.0.json presence & schema validity
+    // 3. specs/perf-baseline-v1.0.json presence, schema validity, and strict count parity (F-54)
     let spec_valid = match check_path_no_symlinks(repo_root, PERF_BASELINE_SPEC_REL_PATH) {
         Ok(Some(meta)) if meta.is_file() => match fs::read_to_string(&spec_path) {
             Ok(raw) => match serde_json::from_str::<Value>(&raw) {
                 Ok(json) => {
                     let mut schema_errors = validate_perf_baseline_schema(&json);
+                    if let Some(counts) = json.get("workspace_counts").and_then(Value::as_object) {
+                        if let Some(spec_crates) =
+                            counts.get("workspace_crates").and_then(Value::as_u64)
+                        {
+                            if workspace_crates > 0 && spec_crates != workspace_crates as u64 {
+                                schema_errors.push(format!(
+                                    "Baseline mismatch: `workspace_counts.workspace_crates` ({spec_crates}) != actual workspace crates ({workspace_crates})"
+                                ));
+                            }
+                        }
+                        if let Some(spec_manifests) =
+                            counts.get("versioned_manifests").and_then(Value::as_u64)
+                        {
+                            if spec_manifests != versioned_manifests as u64 {
+                                schema_errors.push(format!(
+                                    "Baseline mismatch: `workspace_counts.versioned_manifests` ({spec_manifests}) != actual versioned manifests ({versioned_manifests})"
+                                ));
+                            }
+                        }
+                        if let Some(crates_table) = counts.get("crates").and_then(Value::as_object)
+                        {
+                            if workspace_crates > 0 && crates_table.len() != workspace_crates {
+                                schema_errors.push(format!(
+                                    "Baseline mismatch: `workspace_counts.crates` has {} entries, expected {workspace_crates}",
+                                    crates_table.len()
+                                ));
+                            }
+                        }
+                    }
                     let ok = schema_errors.is_empty();
                     errors.append(&mut schema_errors);
                     ok
@@ -3175,6 +3419,7 @@ pub fn run_baseline_check(repo_root: &Path) -> BaselineCheckReport {
         passed: errors.is_empty(),
         spec_path: PERF_BASELINE_SPEC_REL_PATH.to_string(),
         workspace_crates,
+        versioned_manifests,
         kernel_uwcc_rs_present,
         spec_valid,
         errors,
@@ -3385,6 +3630,15 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
                 )),
                 None => errors
                     .push("Missing numeric field `workspace_counts.workspace_crates`".to_string()),
+            }
+            match counts.get("versioned_manifests").and_then(Value::as_u64) {
+                Some(n) if n >= 1 => {}
+                Some(n) => errors.push(format!(
+                    "Invalid `workspace_counts.versioned_manifests`: {n} < 1"
+                )),
+                None => errors.push(
+                    "Missing numeric field `workspace_counts.versioned_manifests`".to_string(),
+                ),
             }
         }
         _ => errors.push("Missing or empty object field `workspace_counts`".to_string()),
@@ -5412,7 +5666,7 @@ fn check_safety_contract_isolation_with_preloaded(
                 let is_top_level_test_file = rel
                     .strip_prefix("tools/ucc-safety-contract/tests/")
                     .is_some_and(|rest| !rest.contains('/'));
-                let has_code_include = code_contains_ident(&code_only, "include")
+                let has_code_include = code_contains_include_macro_or_import(&code_only)
                     || code_contains_ident(&code_only, "include_bytes")
                     || code_compact.contains("#[path=")
                     || code_compact.contains("#![path=")
@@ -7035,6 +7289,65 @@ fn code_contains_ident_pair(code: &str, first: &str, second: &str) -> bool {
     false
 }
 
+/// Returns `true` if preprocessed Rust code invokes the `include!` macro
+/// (including `std::include!`, `core::include!`, whitespace before `!`, or `r#include!`)
+/// or imports `include` via path (`::include` or inside a `use ...;` statement),
+/// while allowing benign local/field identifiers such as `let include = true;`.
+fn code_contains_include_macro_or_import(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if is_ident_start(bytes[i]) {
+            let token_start = i;
+            let (ident, after) = if i + 2 < len
+                && bytes[i] == b'r'
+                && bytes[i + 1] == b'#'
+                && is_ident_start(bytes[i + 2])
+            {
+                let mut end = i + 3;
+                while end < len && is_ident_continue(bytes[end]) {
+                    end += 1;
+                }
+                (&code[i + 2..end], end)
+            } else {
+                let mut end = i + 1;
+                while end < len && is_ident_continue(bytes[end]) {
+                    end += 1;
+                }
+                (&code[i..end], end)
+            };
+            if ident == "include" {
+                let mut next = after;
+                while next < len && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                if next < len && bytes[next] == b'!' {
+                    return true;
+                }
+                let prev_trimmed = code[..token_start].trim_end();
+                if prev_trimmed.ends_with("::") {
+                    return true;
+                }
+                let stmt_prefix = match prev_trimmed.rfind([';', '}']) {
+                    Some(stmt_start) => prev_trimmed[stmt_start + 1..].trim_start(),
+                    None => prev_trimmed.trim_start(),
+                };
+                if stmt_prefix.starts_with("use ")
+                    || stmt_prefix.starts_with("pub use ")
+                    || (stmt_prefix.starts_with("pub(") && stmt_prefix.contains(" use "))
+                {
+                    return true;
+                }
+            }
+            i = after;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn scan_safety_contract_source(
     rel_path: &str,
     content: &str,
@@ -7055,10 +7368,7 @@ fn scan_safety_contract_source_preprocessed(
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .replace("r#", "");
-    if prod_compact.contains("include!(")
-        || prod_compact.contains("include![")
-        || prod_compact.contains("include!{")
-        || code_contains_ident(prod_masked, "include")
+    if code_contains_include_macro_or_import(prod_masked)
         || prod_compact.contains("#[path=")
         || prod_compact.contains("#![path=")
         || (prod_compact.contains("cfg_attr(") && prod_compact.contains("path="))
@@ -7729,6 +8039,76 @@ fn tighten_bounds_from_safety_contract(
     }
 }
 
+const DEADMAN_STRUCT_LITERAL_TYPES: &[&str] = &["SafetyLimits", "DeadmanBudget", "Deadman"];
+
+fn enclosing_open_brace(bytes: &[u8], pos: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = pos;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn trailing_ident_before(content: &str, pos: usize) -> Option<&str> {
+    let prefix = content[..pos].trim_end();
+    if prefix.is_empty() {
+        return None;
+    }
+    let bytes = prefix.as_bytes();
+    let end = bytes.len();
+    let mut start = end;
+    while start > 0 && is_ident_continue(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    Some(&prefix[start..end])
+}
+
+fn is_in_target_deadman_struct_literal(prod_content: &str, field_pos: usize) -> bool {
+    let bytes = prod_content.as_bytes();
+    let Some(open_brace) = enclosing_open_brace(bytes, field_pos) else {
+        return false;
+    };
+    let Some(struct_ident) = trailing_ident_before(prod_content, open_brace) else {
+        return false;
+    };
+    if DEADMAN_STRUCT_LITERAL_TYPES.contains(&struct_ident) {
+        return true;
+    }
+    if struct_ident == "Self" {
+        let mut cursor = open_brace;
+        while let Some(outer_brace) = enclosing_open_brace(bytes, cursor) {
+            let header_end = outer_brace;
+            let header_start = prod_content[..header_end]
+                .rfind([';', '{', '}'])
+                .map_or(0, |idx| idx + 1);
+            let header = prod_content[header_start..header_end].trim();
+            if code_contains_ident(header, "impl")
+                && DEADMAN_STRUCT_LITERAL_TYPES
+                    .iter()
+                    .any(|ty| code_contains_ident(header, ty))
+            {
+                return true;
+            }
+            cursor = outer_brace;
+        }
+    }
+    false
+}
+
 fn parse_all_rust_field_u64(prod_content: &str, field_name: &str) -> Vec<u64> {
     let mut vals = Vec::new();
     let bytes = prod_content.as_bytes();
@@ -7750,6 +8130,9 @@ fn parse_all_rust_field_u64(prod_content: &str, field_name: &str) -> Vec<u64> {
             continue;
         }
         if colon + 1 < bytes.len() && bytes[colon + 1] == b':' {
+            continue;
+        }
+        if !is_in_target_deadman_struct_literal(prod_content, abs) {
             continue;
         }
         let rest = prod_content[colon + 1..].trim_start();
@@ -8675,6 +9058,7 @@ mod tests {
   },
   "workspace_counts": {
     "workspace_crates": 10,
+    "versioned_manifests": 1,
     "rust_source_files": 274
   }
 }"#
@@ -12825,6 +13209,152 @@ pub fn bad_amp_mut(inv: &mut SafetyInvariant) {
         assert!(
             content.contains("pub struct RealClock"),
             "{CLOCK_BOUNDARY_ADAPTER_REL} must define `pub struct RealClock`"
+        );
+    }
+
+    #[test]
+    fn f52_no_hardcoded_o_nofollow_octal_positive_and_negative() {
+        let ok_dir = TempDir::new().expect("tempdir ok");
+        write_file(
+            ok_dir.path(),
+            "crates/demo/src/lib.rs",
+            "pub const fn flags() -> i32 { libc::O_NOFOLLOW }\n// comment mentioning 0o400000 is ok\npub const MSG: &str = \"0o400000\";\n",
+        );
+        let ok_report = check_no_hardcoded_o_nofollow_octal(ok_dir.path());
+        assert!(ok_report.passed, "expected pass: {ok_report:?}");
+        assert_eq!(ok_report.files_scanned, 1);
+
+        let bad_dir = TempDir::new().expect("tempdir bad");
+        write_file(
+            bad_dir.path(),
+            "crates/demo/src/lib.rs",
+            "pub const fn flags() -> i32 { 0o400000 }\n",
+        );
+        let bad_report = check_no_hardcoded_o_nofollow_octal(bad_dir.path());
+        assert!(!bad_report.passed, "expected fail on hardcoded 0o400000");
+        assert!(
+            bad_report.violations.iter().any(|v| v.contains("0o400000")),
+            "expected 0o400000 diagnostic: {:?}",
+            bad_report.violations
+        );
+    }
+
+    #[test]
+    fn f52_scan_safety_contract_allows_include_var_rejects_include_macro() {
+        let ok_src = r#"
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: &'static str }
+pub fn filter(items: &[u8]) -> bool {
+    let include = !items.is_empty();
+    include
+}
+pub const INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::PhysicalLimit,
+    citation: "Intel Core Ultra 200HX Datasheet Vol.1 §5.2 TjMax=105C",
+};
+"#;
+        let mut ok_v = Vec::new();
+        scan_safety_contract_source("tools/ucc-safety-contract/src/lib.rs", ok_src, &mut ok_v);
+        assert!(
+            ok_v.is_empty(),
+            "`let include = ...;` must not false-positive: {ok_v:?}"
+        );
+
+        for bad_call in [
+            r#"include!("evil.rs");"#,
+            r#"include ! ("evil.rs");"#,
+            r#"std::include!("evil.rs");"#,
+            r#"core::include!("evil.rs");"#,
+        ] {
+            let mut bad_v = Vec::new();
+            scan_safety_contract_source(
+                "tools/ucc-safety-contract/src/lib.rs",
+                bad_call,
+                &mut bad_v,
+            );
+            assert!(
+                bad_v.iter().any(|v| v.contains("include!")),
+                "`{bad_call}` must be rejected: {bad_v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn f52_parse_all_rust_field_u64_ignores_unrelated_structs() {
+        let src = r#"
+struct Unrelated { deadman_max_ms: u64 }
+pub fn decoy() -> Unrelated {
+    Unrelated { deadman_max_ms: 999_999 }
+}
+pub const BUDGET: DeadmanBudget = DeadmanBudget { deadman_max_ms: 15_000 };
+impl Default for SafetyLimits {
+    fn default() -> Self {
+        Self { deadman_max_ms: 30_000 }
+    }
+}
+"#;
+        let vals = parse_all_rust_field_u64(src, "deadman_max_ms");
+        assert_eq!(vals, vec![15_000, 30_000]);
+    }
+
+    #[test]
+    fn r17_check_existing_ancestors_rejects_parent_dir_after_not_found() {
+        let tmp = TempDir::new().expect("tempdir");
+        let traversal = tmp.path().join("nonexistent").join("..").join("target");
+        let err = check_existing_ancestors_no_symlinks(&traversal, "target_dir")
+            .expect_err("`nonexistent/../target` must be rejected");
+        assert!(
+            err.contains("parent-dir traversal"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn f54_baseline_check_rejects_workspace_crate_and_versioned_manifest_mismatch() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(dir.path(), "Cargo.toml", &minimal_workspace_toml(12));
+        for i in 0..12 {
+            write_file(
+                dir.path(),
+                &format!("crates/c{i}/Cargo.toml"),
+                &format!("[package]\nname = \"c{i}\"\nversion = \"0.1.0\"\n"),
+            );
+        }
+        fs::create_dir_all(dir.path().join("kernel/uwcc-rs")).expect("create kernel dir");
+        write_file(
+            dir.path(),
+            PERF_BASELINE_SPEC_REL_PATH,
+            valid_baseline_json(),
+        );
+        let rep = run_baseline_check(dir.path());
+        assert!(!rep.passed, "crate count mismatch must fail baseline-check");
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.contains("workspace_counts.workspace_crates")),
+            "expected workspace_crates mismatch error, got: {:?}",
+            rep.errors
+        );
+
+        let mismatched_manifests = valid_baseline_json()
+            .replace("\"workspace_crates\": 10", "\"workspace_crates\": 12")
+            .replace("\"versioned_manifests\": 1", "\"versioned_manifests\": 5");
+        write_file(
+            dir.path(),
+            PERF_BASELINE_SPEC_REL_PATH,
+            &mismatched_manifests,
+        );
+        let rep2 = run_baseline_check(dir.path());
+        assert!(
+            !rep2.passed,
+            "versioned_manifests mismatch must fail baseline-check"
+        );
+        assert!(
+            rep2.errors
+                .iter()
+                .any(|e| e.contains("workspace_counts.versioned_manifests")),
+            "expected versioned_manifests mismatch error, got: {:?}",
+            rep2.errors
         );
     }
 }

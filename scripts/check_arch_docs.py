@@ -8,7 +8,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import struct
@@ -644,7 +644,8 @@ EVIDENCE_SIGNATURE_ALGORITHM = "hybrid-ed25519-ml-dsa-87"
 TRUST_ANCHORS_REL = "evidence/trust_anchors.json"
 CANDIDATE_MANIFEST_SCHEMA_VERSION = 1
 CANDIDATE_MANIFEST_SCHEMA_REL = "evidence/candidate_manifest.schema.json"
-CANDIDATE_ARTIFACT_KINDS: frozenset[str] = frozenset({"package", "driver", "tarball", "binary"})
+SUITE_REPORT_SCHEMA_VERSION = 1
+CANDIDATE_ARTIFACT_KINDS: frozenset[str] = frozenset({"package", "driver", "tarball", "binary", "report"})
 _CANDIDATE_MANIFEST_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "schema_version",
@@ -655,6 +656,7 @@ _CANDIDATE_MANIFEST_ALLOWED_KEYS: frozenset[str] = frozenset(
         "toolchain",
         "artifacts",
         "required_suites",
+        "suite_report_path",
         "reused_components",
         "evidence_refs",
     }
@@ -844,6 +846,24 @@ def _load_trust_anchors(path: Path) -> tuple[dict[str, dict], list[str]]:
         return {}, [
             f"unsupported trust anchors schema_version `{raw.get('schema_version') if isinstance(raw, dict) else None}` in `{path}` (expected {EVIDENCE_SCHEMA_VERSION}; legacy v1/v2 anchors rejected fail-closed)."
         ]
+    registry_epoch = raw.get("registry_epoch")
+    trust_floor_epoch = raw.get("trust_floor_epoch")
+    top_errors: list[str] = []
+    if type(registry_epoch) is not int or registry_epoch < 1:
+        top_errors.append(
+            f"trust anchors `{path}` missing valid integer `registry_epoch` >= 1 (got `{registry_epoch}`)."
+        )
+    if type(trust_floor_epoch) is not int or trust_floor_epoch < 1:
+        top_errors.append(
+            f"trust anchors `{path}` missing valid integer `trust_floor_epoch` >= 1 (got `{trust_floor_epoch}`)."
+        )
+    if not top_errors and registry_epoch < trust_floor_epoch:
+        top_errors.append(
+            f"trust anchors `{path}` rollback rejected: `registry_epoch` ({registry_epoch}) < `trust_floor_epoch` ({trust_floor_epoch})."
+        )
+    if top_errors:
+        return {}, top_errors
+
     signers_list = raw.get("signers")
     if not isinstance(signers_list, list) or not signers_list:
         return {}, [f"trust anchors `{path}` must contain a non-empty `signers` list."]
@@ -886,12 +906,43 @@ def _load_trust_anchors(path: Path) -> tuple[dict[str, dict], list[str]]:
         if status not in ("active", "revoked"):
             errors.append(f"trust anchors `{path}` signer `{key_id}` has invalid status `{status}`.")
             continue
+        created_at = entry.get("created_at_epoch")
+        expires_at = entry.get("expires_at_epoch")
+        if type(created_at) is not int or created_at < 1:
+            errors.append(
+                f"trust anchors `{path}` signer `{key_id}` missing valid integer `created_at_epoch` >= 1."
+            )
+            continue
+        if type(expires_at) is not int or expires_at < 1:
+            errors.append(
+                f"trust anchors `{path}` signer `{key_id}` missing valid integer `expires_at_epoch` >= 1."
+            )
+            continue
+        if created_at > expires_at:
+            errors.append(
+                f"trust anchors `{path}` signer `{key_id}` has `created_at_epoch` ({created_at}) > `expires_at_epoch` ({expires_at})."
+            )
+            continue
+        if status == "revoked":
+            revoked_at = entry.get("revoked_at_epoch")
+            if type(revoked_at) is not int or revoked_at < created_at:
+                errors.append(
+                    f"trust anchors `{path}` revoked signer `{key_id}` missing valid integer `revoked_at_epoch` >= `created_at_epoch`."
+                )
+                continue
+        elif registry_epoch > expires_at:
+            errors.append(
+                f"trust anchors `{path}` signer `{key_id}` is expired (`registry_epoch` {registry_epoch} > `expires_at_epoch` {expires_at})."
+            )
+            continue
         if "allowed_workflows" in entry and entry["allowed_workflows"] is not None:
             wfs = entry["allowed_workflows"]
             if not isinstance(wfs, list) or not all(isinstance(w, str) and w.strip() for w in wfs):
                 errors.append(f"trust anchors `{path}` signer `{key_id}` has invalid `allowed_workflows`.")
                 continue
-        anchors[key_id] = entry
+        entry_copy = dict(entry)
+        entry_copy["_registry_epoch"] = registry_epoch
+        anchors[key_id] = entry_copy
     return anchors, errors
 
 
@@ -916,6 +967,24 @@ def _resolve_repo_relative_file(repo_root: Path, rel_path: str) -> Path | None:
         return None
 
 
+def _normalize_rel_path(rel_path: str) -> str | None:
+    """Normalize a repo/artifact-relative POSIX path, rejecting NUL, backslashes, absolute paths, and `..`."""
+    if (
+        not isinstance(rel_path, str)
+        or not rel_path
+        or "\x00" in rel_path
+        or "\\" in rel_path
+        or rel_path.startswith("/")
+        or Path(rel_path).is_absolute()
+        or ".." in PurePosixPath(rel_path).parts
+    ):
+        return None
+    norm = posixpath.normpath(rel_path)
+    if not norm or norm in (".", "..") or norm.startswith("/") or norm.startswith("../"):
+        return None
+    return norm
+
+
 def _clean_git_env() -> dict[str, str]:
     """Return a copy of os.environ stripped of GIT_* overrides with isolated config."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -925,32 +994,23 @@ def _clean_git_env() -> dict[str, str]:
     return env
 
 
-def _verify_git_commit_ancestor(repo_root: Path, revision: str, cache: dict[str, bool]) -> bool:
+def _verify_git_head_revision(repo_root: Path, revision: str, cache: dict[str, bool]) -> bool:
+    """Verify exact equality with `git rev-parse HEAD` (fail-closed; no silent ancestor fallback)."""
     if revision in cache:
         return cache[revision]
     git_env = _clean_git_env()
     safe_dir = f"safe.directory={repo_root.resolve()}"
     try:
-        cat = subprocess.run(
-            ["git", "-c", safe_dir, "-C", str(repo_root), "cat-file", "-t", revision],
+        proc = subprocess.run(
+            ["git", "-c", safe_dir, "-C", str(repo_root), "rev-parse", "--verify", "HEAD"],
             capture_output=True,
             text=True,
             check=False,
             timeout=30,
             env=git_env,
         )
-        if cat.returncode != 0 or cat.stdout.strip() != "commit":
-            cache[revision] = False
-            return False
-        anc = subprocess.run(
-            ["git", "-c", safe_dir, "-C", str(repo_root), "merge-base", "--is-ancestor", revision, "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-            env=git_env,
-        )
-        ok = anc.returncode == 0
+        head_sha = proc.stdout.strip()
+        ok = proc.returncode == 0 and bool(HEX_40_RE.match(head_sha)) and revision == head_sha
     except (OSError, subprocess.TimeoutExpired):
         ok = False
     cache[revision] = ok
@@ -1022,9 +1082,9 @@ def _verify_signed_evidence_record(
                         f"{prefix}: tested_source_tree_sha `{tested_sha}` != expected `{expected_revision}`."
                     )
             elif has_git:
-                if not _verify_git_commit_ancestor(repo_root, tested_sha, git_cache):
+                if not _verify_git_head_revision(repo_root, tested_sha, git_cache):
                     errs.append(
-                        f"{prefix}: tested_source_tree_sha `{tested_sha}` is not a verified Git commit ancestor of HEAD."
+                        f"{prefix}: tested_source_tree_sha `{tested_sha}` != Git HEAD (exact HEAD revision required; ancestor fallback rejected)."
                     )
             else:
                 errs.append(
@@ -1035,8 +1095,10 @@ def _verify_signed_evidence_record(
             if rev != expected_revision:
                 errs.append(f"{prefix}: release_revision `{rev}` != expected `{expected_revision}`.")
         elif has_git:
-            if not _verify_git_commit_ancestor(repo_root, rev, git_cache):
-                errs.append(f"{prefix}: release_revision `{rev}` is not a verified Git commit ancestor of HEAD.")
+            if not _verify_git_head_revision(repo_root, rev, git_cache):
+                errs.append(
+                    f"{prefix}: release_revision `{rev}` != Git HEAD (exact HEAD revision required; ancestor fallback rejected)."
+                )
         else:
             errs.append(f"{prefix}: cannot verify `release_revision` without a Git repository or `--expected-revision`.")
 
@@ -1083,6 +1145,13 @@ def _verify_signed_evidence_record(
         anchor = anchors[signer_id]
         if anchor.get("status") != "active":
             errs.append(f"{prefix}: signer `{signer_id}` is not active (status=`{anchor.get('status')}`).")
+        else:
+            reg_ep = anchor.get("_registry_epoch")
+            exp_ep = anchor.get("expires_at_epoch")
+            if type(reg_ep) is int and type(exp_ep) is int and reg_ep > exp_ep:
+                errs.append(
+                    f"{prefix}: signer `{signer_id}` is expired (`registry_epoch` {reg_ep} > `expires_at_epoch` {exp_ep})."
+                )
         allowed_wfs = anchor.get("allowed_workflows")
         if allowed_wfs is not None and (not isinstance(allowed_wfs, list) or workflow not in allowed_wfs):
             errs.append(f"{prefix}: signer `{signer_id}` is not authorized for workflow `{workflow}`.")
@@ -1115,12 +1184,12 @@ def _is_fake_or_doc_only_evidence(item_stripped: str) -> bool:
 
 
 def _extract_signed_evidence_rel(item_stripped: str) -> str | None:
-    """Extract repo-relative `.evidence.json` path from an evidence entry, or None if not a signed evidence ref."""
+    """Extract repo-relative `evidence/*.evidence.json` path from an evidence entry, or None if not a signed evidence ref."""
     if item_stripped.startswith("evidence:"):
         cand = item_stripped[len("evidence:") :].strip()
     else:
         cand = item_stripped
-    if cand.endswith(".evidence.json"):
+    if cand.startswith("evidence/") and cand.endswith(".evidence.json"):
         return cand
     return None
 
@@ -1337,17 +1406,23 @@ def _verify_candidate_evidence_ref(
         rel_ok = rec_rel == expected_release_version or (
             governing_line is not None and rec_rel == governing_line
         )
-        if not rel_ok and allow_earlier_release_line and governing_line in RELEASE_ORDER:
-            target_rank = RELEASE_ORDER[governing_line]
-            rec_line: str | None = None
-            if rec_rel in RELEASE_ORDER:
-                rec_line = rec_rel
-            elif not rec_rel.startswith("v"):
-                m_rel = SEMVER_RELEASE_RE.match(rec_rel)
-                if m_rel is not None and m_rel.group("prerelease") is None:
-                    rec_line = _governing_release_line(rec_rel)
-            if rec_line in RELEASE_ORDER and RELEASE_ORDER[rec_line] <= target_rank:
-                rel_ok = True
+        if not rel_ok and allow_earlier_release_line:
+            if not rec_rel.startswith("v"):
+                m_rel = SEMVER_RELEASE_RE.match(rec_rel.strip())
+                m_tgt = SEMVER_RELEASE_RE.match(expected_release_version.strip())
+                if m_rel is not None and m_tgt is not None and m_rel.group("prerelease") is None:
+                    evidence_semver = (
+                        int(m_rel.group("major")),
+                        int(m_rel.group("minor")),
+                        int(m_rel.group("patch")),
+                    )
+                    target_semver = (
+                        int(m_tgt.group("major")),
+                        int(m_tgt.group("minor")),
+                        int(m_tgt.group("patch")),
+                    )
+                    if evidence_semver <= target_semver:
+                        rel_ok = True
         if not rel_ok:
             errs.append(
                 f"{prefix}: target_release `{rec_rel}` != manifest release_version `{expected_release_version}`."
@@ -1366,9 +1441,8 @@ def _verify_candidate_evidence_ref(
     else:
         rev_valid = True
 
-    tested_sha_present = "tested_source_tree_sha" in rec and rec["tested_source_tree_sha"] is not None
-    tested_sha = rec.get("tested_source_tree_sha")
-    if tested_sha_present:
+    if "tested_source_tree_sha" in rec:
+        tested_sha = rec.get("tested_source_tree_sha")
         if not isinstance(tested_sha, str) or not HEX_40_RE.match(tested_sha):
             errs.append(f"{prefix}: invalid 40-hex `tested_source_tree_sha`.")
         elif expected_source_tree_sha is not None and tested_sha != expected_source_tree_sha:
@@ -1395,16 +1469,12 @@ def _verify_candidate_evidence_ref(
     if not isinstance(art_rel, str) or not art_rel.strip() or not isinstance(art_sha, str) or not HEX_64_RE.match(art_sha):
         errs.append(f"{prefix}: missing valid `artifact_path` / 64-hex `artifact_sha256`.")
     else:
+        norm_art_rel = _normalize_rel_path(art_rel)
         matched_art: dict | None = None
-        if artifact_by_rel is not None and art_rel in artifact_by_rel:
-            matched_art = artifact_by_rel[art_rel]
-        elif artifact_by_name is not None:
-            if art_rel in artifact_by_name:
-                matched_art = artifact_by_name[art_rel]
-            else:
-                art_basename = Path(art_rel).name
-                if art_basename in artifact_by_name:
-                    matched_art = artifact_by_name[art_basename]
+        if artifact_by_rel is not None and norm_art_rel is not None and norm_art_rel in artifact_by_rel:
+            matched_art = artifact_by_rel[norm_art_rel]
+        elif artifact_by_name is not None and art_rel in artifact_by_name:
+            matched_art = artifact_by_name[art_rel]
 
         if matched_art is not None and artifacts_dir is not None:
             art_path = _resolve_repo_relative_file(artifacts_dir, art_rel)
@@ -1467,6 +1537,13 @@ def _verify_candidate_evidence_ref(
         anchor = anchors[signer_id]
         if anchor.get("status") != "active":
             errs.append(f"{prefix}: signer `{signer_id}` is not active (status=`{anchor.get('status')}`).")
+        else:
+            reg_ep = anchor.get("_registry_epoch")
+            exp_ep = anchor.get("expires_at_epoch")
+            if type(reg_ep) is int and type(exp_ep) is int and reg_ep > exp_ep:
+                errs.append(
+                    f"{prefix}: signer `{signer_id}` is expired (`registry_epoch` {reg_ep} > `expires_at_epoch` {exp_ep})."
+                )
         allowed_wfs = anchor.get("allowed_workflows")
         if allowed_wfs is not None and (not isinstance(allowed_wfs, list) or workflow not in allowed_wfs):
             errs.append(f"{prefix}: signer `{signer_id}` is not authorized for workflow `{workflow}`.")
@@ -1498,6 +1575,7 @@ def check_candidate_manifest(
     expected_revision: str | None = None,
     verify_bin: Path | None = None,
     trust_anchors_path: Path | None = None,
+    gate_mode: str | None = None,
 ) -> list[str]:
     """Fail-closed validation of an immutable release candidate manifest (A4-RC-001)."""
     if not manifest_path.is_file():
@@ -1584,6 +1662,7 @@ def check_candidate_manifest(
     artifact_sha_cache: dict[Path, str] = {}
     artifact_by_rel: dict[str, dict] = {}
     artifact_by_name: dict[str, dict] = {}
+    verified_artifact_paths: dict[str, Path] = {}
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
         errors.append("candidate manifest `artifacts` must be a non-empty array.")
@@ -1632,15 +1711,35 @@ def check_candidate_manifest(
             if "path" in art:
                 if not isinstance(art_path_rel, str) or not art_path_rel.strip():
                     errors.append(f"candidate manifest artifact `{art_label}` `path` must be a non-empty string.")
-                elif art_path_rel in seen_art_paths:
-                    errors.append(f"candidate manifest duplicate artifact path `{art_path_rel}`.")
                 else:
-                    seen_art_paths.add(art_path_rel)
-                    artifact_by_rel[art_path_rel] = art
-                    lookup_rel = art_path_rel
+                    norm_art_path = _normalize_rel_path(art_path_rel)
+                    if norm_art_path is None:
+                        errors.append(
+                            f"candidate manifest artifact `{art_label}` has invalid or escaping `path`: `{art_path_rel}`."
+                        )
+                    elif norm_art_path in seen_art_paths:
+                        errors.append(
+                            f"candidate manifest duplicate artifact path `{art_path_rel}` (normalized `{norm_art_path}`)."
+                        )
+                    else:
+                        seen_art_paths.add(norm_art_path)
+                        artifact_by_rel[norm_art_path] = art
+                        lookup_rel = norm_art_path
             elif artifacts_dir is not None:
                 if isinstance(name, str) and name.strip():
-                    lookup_rel = name
+                    norm_name_path = _normalize_rel_path(name)
+                    if norm_name_path is None:
+                        errors.append(
+                            f"candidate manifest artifact `{art_label}` has invalid or escaping fallback path `{name}`."
+                        )
+                    elif norm_name_path in seen_art_paths:
+                        errors.append(
+                            f"candidate manifest duplicate artifact path `{name}` (normalized `{norm_name_path}`)."
+                        )
+                    else:
+                        seen_art_paths.add(norm_name_path)
+                        artifact_by_rel[norm_name_path] = art
+                        lookup_rel = norm_name_path
             else:
                 errors.append(
                     f"candidate manifest artifact `{art_label}` omits `path` and no `--artifacts-dir` was provided."
@@ -1668,7 +1767,12 @@ def check_candidate_manifest(
                                 f"candidate manifest artifact `{art_label}` (`{lookup_rel}`): SHA-256 mismatch "
                                 f"(declared `{art_sha}`, actual `{actual_sha}`)."
                             )
+                        else:
+                            verified_artifact_paths[lookup_rel] = resolved_art
+                            if isinstance(name, str) and name.strip():
+                                verified_artifact_paths.setdefault(name, resolved_art)
 
+    parsed_required_suites: list[tuple[str, int, int, int]] = []
     required_suites = manifest.get("required_suites")
     if not isinstance(required_suites, list) or not required_suites:
         errors.append("candidate manifest `required_suites` must be a non-empty array.")
@@ -1722,6 +1826,14 @@ def check_candidate_manifest(
                     errors.append(
                         f"candidate manifest suite `{s_label}` has skipped={skipped} > 0 without explicit non-empty `skip_reasons`."
                     )
+            if (
+                isinstance(suite_name, str)
+                and suite_name.strip()
+                and type(passed) is int
+                and type(failed) is int
+                and type(skipped) is int
+            ):
+                parsed_required_suites.append((suite_name, passed, failed, skipped))
 
     if "reused_components" in manifest:
         reused_components = manifest["reused_components"]
@@ -1733,12 +1845,116 @@ def check_candidate_manifest(
 
     effective_rv = release_version if release_version is not None else rv_valid
     is_ga_release = False
+    routed_mode_from_rv: str | None = None
     if effective_rv is not None:
         try:
-            routed_mode, _, routed_pre = resolve_release_gate_routing(effective_rv)
-            is_ga_release = routed_mode == "release-gate" and not routed_pre
+            routed_mode_from_rv, _, routed_pre = resolve_release_gate_routing(effective_rv)
+            is_ga_release = routed_mode_from_rv == "release-gate" and not routed_pre
         except ValueError:
             is_ga_release = False
+
+    effective_gate_mode = gate_mode if gate_mode is not None else (routed_mode_from_rv or "release-gate")
+
+    if (
+        effective_gate_mode == "rc-gate"
+        and expected_revision is None
+        and source_sha_valid is not None
+        and (repo_root / ".git").exists()
+    ):
+        if not _verify_git_head_revision(repo_root, source_sha_valid, {}):
+            errors.append(
+                f"candidate manifest `source_tree_sha` `{source_sha_valid}` != Git HEAD (exact HEAD revision required in rc-gate)."
+            )
+
+    if "suite_report_path" not in manifest or manifest.get("suite_report_path") is None:
+        if effective_gate_mode in ("rc-gate", "release-gate"):
+            errors.append(
+                f"candidate manifest missing required `suite_report_path` for `{effective_gate_mode}`."
+            )
+    else:
+        srp_raw = manifest.get("suite_report_path")
+        if not isinstance(srp_raw, str) or not srp_raw.strip():
+            errors.append("candidate manifest `suite_report_path` must be a non-empty string.")
+        else:
+            norm_srp = _normalize_rel_path(srp_raw)
+            if norm_srp is None:
+                errors.append(f"candidate manifest invalid `suite_report_path`: `{srp_raw}`.")
+            elif norm_srp not in verified_artifact_paths:
+                errors.append(
+                    f"candidate manifest `suite_report_path` `{srp_raw}` must be listed in `artifacts` with a verified SHA-256 digest."
+                )
+            else:
+                srp_file = verified_artifact_paths[norm_srp]
+                try:
+                    report_obj = json.loads(srp_file.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    errors.append(
+                        f"candidate manifest `suite_report_path` `{srp_raw}` is not valid JSON ({exc})."
+                    )
+                else:
+                    if (
+                        not isinstance(report_obj, dict)
+                        or type(report_obj.get("schema_version")) is not int
+                        or report_obj.get("schema_version") != SUITE_REPORT_SCHEMA_VERSION
+                    ):
+                        errors.append(
+                            f"candidate manifest `suite_report_path` `{srp_raw}` has unsupported schema_version "
+                            f"(expected {SUITE_REPORT_SCHEMA_VERSION})."
+                        )
+                    else:
+                        rep_suites = report_obj.get("suites")
+                        if not isinstance(rep_suites, list) or not rep_suites:
+                            errors.append(
+                                f"candidate manifest `suite_report_path` `{srp_raw}` must contain a non-empty `suites` array."
+                            )
+                        else:
+                            report_by_name: dict[str, tuple[int, int, int]] = {}
+                            for r_idx, r_entry in enumerate(rep_suites):
+                                if not isinstance(r_entry, dict):
+                                    errors.append(
+                                        f"candidate manifest suite report `{srp_raw}` `suites[{r_idx}]` must be an object."
+                                    )
+                                    continue
+                                r_name = r_entry.get("name")
+                                r_passed = r_entry.get("passed")
+                                r_failed = r_entry.get("failed")
+                                r_skipped = r_entry.get("skipped")
+                                if not isinstance(r_name, str) or not r_name.strip():
+                                    errors.append(
+                                        f"candidate manifest suite report `{srp_raw}` `suites[{r_idx}]` missing non-empty `name`."
+                                    )
+                                    continue
+                                if r_name in report_by_name:
+                                    errors.append(
+                                        f"candidate manifest suite report `{srp_raw}` duplicate suite name `{r_name}`."
+                                    )
+                                    continue
+                                if (
+                                    type(r_passed) is not int
+                                    or r_passed < 0
+                                    or type(r_failed) is not int
+                                    or r_failed < 0
+                                    or type(r_skipped) is not int
+                                    or r_skipped < 0
+                                ):
+                                    errors.append(
+                                        f"candidate manifest suite report `{srp_raw}` suite `{r_name}` has invalid integer counts."
+                                    )
+                                    continue
+                                report_by_name[r_name] = (r_passed, r_failed, r_skipped)
+                            for s_name, s_passed, s_failed, s_skipped in parsed_required_suites:
+                                if s_name not in report_by_name:
+                                    errors.append(
+                                        f"candidate manifest suite `{s_name}` not found in hashed suite report `{srp_raw}`."
+                                    )
+                                else:
+                                    rep_counts = report_by_name[s_name]
+                                    if rep_counts != (s_passed, s_failed, s_skipped):
+                                        errors.append(
+                                            f"candidate manifest suite `{s_name}` counts mismatch against hashed suite report `{srp_raw}` "
+                                            f"(manifest passed={s_passed}, failed={s_failed}, skipped={s_skipped}; "
+                                            f"report passed={rep_counts[0]}, failed={rep_counts[1]}, skipped={rep_counts[2]})."
+                                        )
 
     evidence_refs = manifest.get("evidence_refs")
     if not isinstance(evidence_refs, list):
@@ -3218,10 +3434,10 @@ def check_repo_consistency(
 ) -> list[str]:
     errors: list[str] = []
 
-    if mode not in ("design", "release-gate"):
-        return [f"Unsupported mode `{mode}` (expected `design` or `release-gate`)."]
+    if mode not in ("design", "rc-gate", "release-gate"):
+        return [f"Unsupported mode `{mode}` (expected `design`, `rc-gate`, or `release-gate`)."]
     if mode == "design" and target_release is not None:
-        return ["`target_release` is only valid when `mode` is `release-gate`."]
+        return ["`target_release` is only valid when `mode` is `rc-gate` or `release-gate`."]
 
     # 0. Mandatory architecture & migration files MUST exist
     missing_files = [rel for rel in MANDATORY_FILES if not (repo_root / rel).is_file()]
@@ -3538,6 +3754,7 @@ def check_repo_consistency(
                 expected_revision=expected_revision,
                 verify_bin=pqc_verifier_bin,
                 trust_anchors_path=trust_anchors_path,
+                gate_mode=mode,
             )
         )
 
@@ -3555,10 +3772,12 @@ SEMVER_RELEASE_RE = re.compile(
 def resolve_release_gate_routing(version: str) -> tuple[str, str | None, bool]:
     """Resolve `(mode, target_release, is_prerelease)` from a release version or tag.
 
-    Prerelease versions (e.g. `1.2.0-rc.1`, `v1.2.0-rc.1`, `2.0.0-alpha.1`) route to
-    `design` so RC staging can run and produce hardware soak evidence without being
-    deadlocked by the GA gate. Final GA versions (`>= 1.2.0`) strictly require
-    `release-gate` for their target release line (`1.2.0` or `2.0.0`).
+    Prerelease versions `>= 1.2.0-rc.*` (prerelease with `major >= 2` or
+    `major == 1 and minor >= 2`) route to `rc-gate` (never `design`) so RC staging
+    enforces design invariants, candidate-manifest revision/suite-report binding,
+    and strict cryptographic verification of any provided evidence_refs. Final GA
+    versions (`>= 1.2.0`) strictly require `release-gate` for their target release
+    line (`1.2.0` or `2.0.0`).
     """
     m = SEMVER_RELEASE_RE.match(version.strip())
     if not m:
@@ -3567,6 +3786,10 @@ def resolve_release_gate_routing(version: str) -> tuple[str, str | None, bool]:
     minor = int(m.group("minor"))
     is_prerelease = m.group("prerelease") is not None
     if is_prerelease:
+        if major >= 2:
+            return ("rc-gate", "2.0.0", True)
+        if major == 1 and minor >= 2:
+            return ("rc-gate", "1.2.0", True)
         return ("design", None, True)
     if major >= 2:
         return ("release-gate", "2.0.0", False)
@@ -3582,9 +3805,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", default=".")
     parser.add_argument(
         "--mode",
-        choices=("design", "release-gate", "auto"),
+        choices=("design", "rc-gate", "release-gate", "auto"),
         default="design",
-        help="Check mode: `design` verifies architectural consistency; `release-gate` enforces signed/SHA release evidence; `auto` routes by --release-version.",
+        help="Check mode: `design` verifies architectural consistency; `rc-gate` enforces RC invariants & candidate manifest; `release-gate` enforces signed/SHA release evidence; `auto` routes by --release-version.",
     )
     parser.add_argument(
         "--target-release",
@@ -3627,7 +3850,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--artifacts-dir requires --candidate-manifest")
     if args.mode == "design":
         if args.target_release is not None:
-            parser.error("--target-release is only valid with --mode release-gate")
+            parser.error("--target-release is only valid with --mode rc-gate or --mode release-gate")
         if args.release_version is not None:
             parser.error("--release-version is only valid with --mode auto")
         if args.trust_anchors is not None:
@@ -3637,10 +3860,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.pqc_verifier is not None:
             parser.error("--pqc-verifier is not valid with --mode design")
         if args.candidate_manifest is not None:
-            parser.error("--candidate-manifest is only valid with --mode release-gate or --mode auto")
+            parser.error("--candidate-manifest is only valid with --mode rc-gate, --mode release-gate, or --mode auto")
         effective_mode = "design"
         effective_target = None
         is_prerelease = False
+    elif args.mode == "rc-gate":
+        if args.release_version is not None:
+            parser.error("--release-version is only valid with --mode auto")
+        effective_mode = "rc-gate"
+        effective_target = args.target_release
+        is_prerelease = True
     elif args.mode == "release-gate":
         if args.release_version is not None:
             parser.error("--release-version is only valid with --mode auto")
@@ -3691,6 +3920,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_revision=args.expected_revision,
             verify_bin=pqc_resolved,
             trust_anchors_path=ta_resolved,
+            gate_mode="release-gate",
         )
     else:
         errors = check_repo_consistency(
@@ -3715,6 +3945,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Candidate manifest gate ({cm_resolved.name}): PASS")
     elif effective_mode == "release-gate":
         print(f"Release evidence gate ({effective_target}): PASS")
+    elif effective_mode == "rc-gate":
+        if args.release_version is not None:
+            print(
+                f"RC gate ({effective_target or 'rc'}, prerelease staging for {args.release_version}): PASS"
+            )
+        else:
+            print(f"RC gate ({effective_target or 'candidate'}): PASS")
     elif is_prerelease:
         print(
             f"Architecture docs consistency check (K-1 design, prerelease staging for {args.release_version}): OK"
