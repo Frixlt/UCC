@@ -99,15 +99,12 @@ jobs:
             . -> target
             tools -> tools/target
       # Intentional Linux-only exclusions (tracked in #46):
-      # - ucc-hardware (and downstream ucc-lighting, uccd): contains unconditional Linux sysfs/ioctl
-      #   modules in crates/ucc-hardware/src/lib.rs; Windows hardware/service seam contract tests run
-      #   in build.yml (rust-primary) on push/pull_request (and manually via workflow_dispatch in
-      #   linux-contract-tests) until those modules are #[cfg(target_os = "linux")]-gated.
+      # - uccd: pending Agent 2 Windows service/Named Pipe isolation from Linux-only D-Bus modules.
       # - ucc-desktop, ucc-session-agent: Linux XDG/SNI/systemd user session daemons.
-      - name: Cross-check Windows-supported crates (including CLI & Phase 3 tools) for Windows GNU
+      - name: Cross-check Windows-supported crates (including hardware, lighting, CLI & Phase 3 tools) for Windows GNU
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
-          cargo check -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --target x86_64-pc-windows-gnu --locked
+          cargo check -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-hardware -p ucc-lighting -p ucc-cli --target x86_64-pc-windows-gnu --locked
           cargo check --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --target x86_64-pc-windows-gnu --locked
 
   windows-msvc-check:
@@ -144,18 +141,17 @@ jobs:
             . -> target
             tools -> tools/target
       # Intentional Linux-only exclusions (tracked in #46):
-      # - ucc-hardware / ucc-lighting / uccd: pending #[cfg(target_os = "linux")] gating of
-      #   Linux sysfs/ioctl modules in crates/ucc-hardware/src/lib.rs.
+      # - uccd: pending Agent 2 Windows service/Named Pipe isolation from Linux-only D-Bus modules.
       # - ucc-desktop / ucc-session-agent: Linux-only XDG/SNI/systemd user session binaries.
-      - name: Clippy on Windows MSVC (portable core, IPC, contracts, daemon-core, CLI)
+      - name: Clippy on Windows MSVC (portable core, IPC, contracts, daemon-core, hardware, lighting, CLI)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
-        run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-cli --all-targets --locked -- -D warnings
+        run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-hardware -p ucc-lighting -p ucc-cli --all-targets --locked -- -D warnings
       - name: Test portable crates & Windows-supported CLI tests on Windows MSVC
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
         run: |
-          cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --locked --no-fail-fast
+          cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-hardware -p ucc-lighting --locked --no-fail-fast
           cargo test -p ucc-cli --lib --bins --test cli_tests --test cli_fan_payload_validation --test cli_v1_2_commands --locked --no-fail-fast
       - name: Smoke-test Windows ucc-cli binary
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
