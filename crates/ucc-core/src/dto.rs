@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 /// Legacy coordinate entry for fan speed or pump curve point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegacyFanPointDto {
+    #[serde(deserialize_with = "crate::fan::deserialize_rounded_temp")]
     pub temp: i32,
     pub speed: i32,
 }

@@ -828,7 +828,7 @@ impl ProcessRunner for RealProcessRunner {
         let mut stdout_bytes = Vec::new();
         let mut stderr_bytes = Vec::new();
         let mut status = None;
-        let deadline = Instant::now() + REAL_PROCESS_TIMEOUT;
+        let deadline = RealClock::monotonic_now() + REAL_PROCESS_TIMEOUT;
 
         loop {
             drain_nonblocking_pipe(
@@ -860,7 +860,7 @@ impl ProcessRunner for RealProcessRunner {
                 break;
             }
 
-            let now = Instant::now();
+            let now = RealClock::monotonic_now();
             if now >= deadline {
                 drop(stdout_pipe);
                 drop(stderr_pipe);
@@ -953,11 +953,11 @@ impl ProcessRunner for RealProcessRunner {
             });
         }
 
-        let deadline = Instant::now() + REAL_PROCESS_TIMEOUT;
+        let deadline = RealClock::monotonic_now() + REAL_PROCESS_TIMEOUT;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() >= deadline => {
+                Ok(None) if RealClock::monotonic_now() >= deadline => {
                     terminate_child_tree(&mut child);
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -976,7 +976,7 @@ impl ProcessRunner for RealProcessRunner {
             }
         };
 
-        let rem = deadline.saturating_duration_since(Instant::now());
+        let rem = deadline.saturating_duration_since(RealClock::monotonic_now());
         let stdout_bytes = stdout_rx.recv_timeout(rem).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -986,7 +986,7 @@ impl ProcessRunner for RealProcessRunner {
                 ),
             )
         })?;
-        let rem = deadline.saturating_duration_since(Instant::now());
+        let rem = deadline.saturating_duration_since(RealClock::monotonic_now());
         let stderr_bytes = stderr_rx.recv_timeout(rem).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,

@@ -216,9 +216,48 @@ impl PumpVoltage {
     }
 }
 
+/// Deserializes an integer or finite floating-point temperature (rounded half-away-from-zero
+/// to `i32`), preserving compatibility with legacy Qt curve editors that emit float coordinates.
+pub(crate) fn deserialize_rounded_temp<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct RoundedTempVisitor;
+
+    impl serde::de::Visitor<'_> for RoundedTempVisitor {
+        type Value = i32;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an integer or finite floating-point temperature")
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            i32::try_from(v).map_err(|_| E::custom(format!("temperature {v} out of i32 range")))
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            i32::try_from(v).map_err(|_| E::custom(format!("temperature {v} out of i32 range")))
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            if !v.is_finite() {
+                return Err(E::custom("temperature must be finite"));
+            }
+            let rounded = v.round();
+            if rounded < f64::from(i32::MIN) || rounded > f64::from(i32::MAX) {
+                return Err(E::custom(format!("temperature {v} out of i32 range")));
+            }
+            Ok(rounded as i32)
+        }
+    }
+
+    deserializer.deserialize_any(RoundedTempVisitor)
+}
+
 /// Single temperature/pump speed level coordinate point in a pump curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PumpPoint {
+    #[serde(deserialize_with = "deserialize_rounded_temp")]
     pub temp: i32,
     /// Pump speed discrete level: 0=Off, 1=V7, 2=V8, 3=V11 (level 4/V12 is forbidden)
     pub speed: u8,
