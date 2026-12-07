@@ -42,7 +42,7 @@ pub use named_pipe::{Win32NamedPipeClient, Win32NamedPipeConnection, Win32NamedP
 pub use proxy::{UccdLegacyProxy, UccdProxy};
 
 /// Single source of truth for the maximum JSON payload / IPC frame size in bytes (256 KiB).
-pub const MAX_JSON_PAYLOAD_BYTES: usize = 256 * 1024;
+pub const MAX_JSON_PAYLOAD_BYTES: usize = ucc_contracts::MAX_ACTION_REQUEST_BYTES;
 /// Single source of truth for the maximum byte length of short D-Bus / IPC identifiers (64 bytes).
 pub const MAX_IDENTIFIER_BYTES: usize = 64;
 /// Single source of truth for the allowed NVIDIA cTGP power offset range in watts (`-50..=100`).
@@ -50,6 +50,10 @@ pub const NVIDIA_POWER_OFFSET_MIN_W: i32 = -50;
 pub const NVIDIA_POWER_OFFSET_MAX_W: i32 = 100;
 pub const NVIDIA_POWER_OFFSET_RANGE: std::ops::RangeInclusive<i32> =
     NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W;
+/// Single source of truth for the allowed battery charge start threshold range (`20..=95`).
+pub const CHARGE_START_THRESHOLD_RANGE: std::ops::RangeInclusive<i32> = 20..=95;
+/// Single source of truth for the allowed battery charge end threshold range (`20..=100`).
+pub const CHARGE_END_THRESHOLD_RANGE: std::ops::RangeInclusive<i32> = 20..=100;
 
 pub const DBUS_SERVICE: &str = "com.uniwill.uccd";
 pub const DBUS_SERVICE_ALT: &str = "de.uniwill.uccd";

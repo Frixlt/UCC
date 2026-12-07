@@ -501,7 +501,7 @@ fn prop_production_config_and_hardware_validators_agree_on_bounds() {
                 end_threshold: Some(end),
                 ..ChargingPolicy::default()
             };
-            let expected_policy_ok = start <= 100 && end <= 100 && start < end;
+            let expected_policy_ok = (20..=95).contains(&start) && (20..=100).contains(&end) && start < end;
             if policy.validate().is_ok() != expected_policy_ok {
                 return Err(format!(
                     "ChargingPolicy::validate mismatch for ({start}, {end})"

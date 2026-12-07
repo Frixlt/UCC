@@ -957,20 +957,30 @@ impl LiveUccdBackend {
         }
         let thermal_safety = self.facade.evaluate_sensor_watchdog_with(|| {
             let mut fc = self.lock_mutex(&self.fan_controller);
-            if self.shutdown_wait_expired.load(Ordering::SeqCst)
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.is_ec_poisoned()
-            {
+            let should_fence_and_restore = {
+                let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                {
+                    false
+                } else {
+                    // F-28 / R2-2: Engage P0 arbiter fence atomically under `fence_transition_lock`
+                    // before restoring firmware auto so concurrent suspend or P1-P4 mutations
+                    // cannot race with emergency fan restoration or overwrite `Revoking`.
+                    let _ = self
+                        .facade
+                        .arbiter()
+                        .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                    self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+                    true
+                }
+            };
+            if !should_fence_and_restore {
                 tick.fallback_auto = true;
                 return;
             }
-            // F-28: Engage P0 arbiter fence before restoring firmware auto so concurrent
-            // P1-P4 hardware mutations cannot race with emergency fan restoration.
-            let _ = self
-                .facade
-                .arbiter()
-                .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
-            self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
             if let Err(err) = fc.restore_auto(self.platform.as_ref()) {
                 warn!(
                     %err,
@@ -982,14 +992,18 @@ impl LiveUccdBackend {
         });
         if thermal_safety == ucc_daemon_core::ThermalSafetyState::Normal
             && self.thermal_watchdog_fenced.load(Ordering::SeqCst)
-            && !self.shutting_down.load(Ordering::SeqCst)
-            && !self.cooler_suspending.load(Ordering::SeqCst)
-            && !self.is_ec_poisoned()
-            && self.facade.state_store().load().observed.lifecycle
-                == ucc_contracts::LifecycleState::Running
-            && self.facade.arbiter().claim_ownership().is_ok()
         {
-            self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+            let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+            if self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                && !self.shutting_down.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+                && self.facade.state_store().load().observed.lifecycle
+                    == ucc_contracts::LifecycleState::Running
+                && self.facade.arbiter().claim_ownership().is_ok()
+            {
+                self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+            }
         }
         if matches!(
             thermal_safety,
@@ -1040,8 +1054,10 @@ impl LiveUccdBackend {
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 if !self.shutting_down.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
                     && self.water_cooler_enabled.load(Ordering::SeqCst)
-                    && self.facade.allows_mutation()
+                    && (self.facade.allows_mutation()
+                        || self.thermal_watchdog_fenced.load(Ordering::SeqCst))
                 {
                     let _ = cooler.apply_profile_temperature(&fan_profile, max_temp);
                 }

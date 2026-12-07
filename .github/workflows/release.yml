@@ -324,6 +324,7 @@ jobs:
           import json
           import os
           import re
+          import subprocess
           import tomllib
           from pathlib import Path
 
@@ -379,6 +380,38 @@ jobs:
               int(semver_match.group("major")) >= 2
               or (int(semver_match.group("major")) == 1 and int(semver_match.group("minor")) >= 2)
           )
+          def is_evidence_revision_current(ev_sha: object, head_sha: str) -> bool:
+              if not isinstance(ev_sha, str):
+                  return False
+              norm_ev = ev_sha.strip().lower()
+              norm_head = head_sha.strip().lower()
+              if not re.fullmatch(r"[0-9a-f]{40}", norm_ev):
+                  return False
+              if norm_ev == norm_head:
+                  return True
+              anc = subprocess.run(
+                  ["git", "merge-base", "--is-ancestor", norm_ev, norm_head],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if anc.returncode != 0:
+                  return False
+              diff = subprocess.run(
+                  ["git", "diff", "--name-only", "-z", f"{norm_ev}..{norm_head}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if diff.returncode != 0:
+                  return False
+              changed = [p for p in diff.stdout.split("\0") if p]
+              return all(
+                  p.startswith("evidence/")
+                  or p == "docs/architecture/REQUIREMENTS_TRACEABILITY.toml"
+                  for p in changed
+              )
+
           evidence_refs = []
           for ev_path in sorted(Path("evidence").rglob("*.evidence.json")):
               if not ev_path.is_file():
@@ -388,7 +421,7 @@ jobs:
               except Exception:
                   continue
               ev_sha = ev_rec.get("tested_source_tree_sha") or ev_rec.get("release_revision")
-              if ev_sha == source_tree_sha:
+              if is_evidence_revision_current(ev_sha, source_tree_sha):
                   evidence_refs.append(ev_path.as_posix())
           if not is_ga_12_plus and not evidence_refs:
               evidence_refs = []
@@ -935,8 +968,8 @@ jobs:
 
   publish-arch-repo:
     name: Sign & deploy Arch pacman repository to GitHub Pages
-    needs: [publish, arch-packages]
-    if: "!cancelled() && needs.arch-packages.result == 'success' && ((github.event_name == 'push' && github.ref_type == 'tag' && needs.publish.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_arch_repo && github.ref == 'refs/heads/main'))"
+    needs: [publish, arch-packages, gui-and-ctest, rust-msrv, windows-msvc-check]
+    if: "!cancelled() && needs.arch-packages.result == 'success' && ((github.event_name == 'push' && github.ref_type == 'tag' && needs.publish.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_arch_repo && github.ref == 'refs/heads/main' && needs.gui-and-ctest.result == 'success' && needs.rust-msrv.result == 'success' && needs.windows-msvc-check.result == 'success'))"
     concurrency:
       group: arch-pacman-pages
       cancel-in-progress: false

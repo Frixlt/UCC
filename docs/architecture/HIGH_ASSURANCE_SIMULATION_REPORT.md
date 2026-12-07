@@ -30,7 +30,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 2. **Elimination of `m16_integration.rs` B6 Leak**: `SimulatedHardwarePlane::independent_safety_violations` previously checked `ucc_contracts::FORBIDDEN_PUMP_VOLTAGE_CODE` directly; it now evaluates `ucc_safety_contract::FourWayOracle` on `ObservedPumpVoltage::RawCode`.
 3. **Elimination of Thermal Calibration Inverse Crime**: `ucc-sim-cal` previously validated Backward Euler only against Backward Euler synthetic trajectories. Added `ha3_06_independent_rk4_reference_quantifies_backward_euler_underprediction` using an independent 4th-order Runge-Kutta (`h = 10 ms`) ODE integrator.
 4. **Remaining Known Circularity / Refinement Gaps** (documented honestly):
-   - `ucc-sim-verify/src/bug_corpus.rs` exercises real production crates on 3/16 bugs (`BUG-07`, `BUG-13`, `BUG-16`); the remaining 13 bugs validate shadow models.
+   - `ucc-sim-verify/src/bug_corpus.rs` exercises real production crates on 9/16 bugs (`BUG-02`, `BUG-03`, `BUG-06`, `BUG-07`, `BUG-11`, `BUG-13`, `BUG-14`, `BUG-15`, `BUG-16`); the remaining 7 bugs validate EC/shadow models.
    - `SimRuntime` maintains both a 1-node legacy `ThermalPlantStep` and the 3-node `AdversarialPlantEnvelope`; all high-assurance thermal margin evaluations (`evaluate_thermal_margin`, `ucc-sim-cal`) use the 3-node coupled model.
 
 ---
@@ -88,7 +88,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 | :--- | :--- | :--- |
 | MCS-51 255-opcode ISA, cycle counts, PSW (`CY/AC/OV/P`), `0xA5` fail-closed | **CONFIRMED** | Exhaustive `match`, differential `It5571Vm` vs `Tier2It5571Vm` parity verified on `cleanroom_ec_8051.asm` |
 | Timer 0 Mode 3 + Timer 1 free-run & SMFI SPI Follow Mode CS# (`0xFE`) | **CONFIRMED** | Fixed in `tier2_it5571.rs` and covered by unit tests |
-| `specs/hardware/uniwill/n133mro62.toml` <-> `kernel/uwcc-rs/src/validation_gen.rs` <-> `kernel/uwcc-rs/src/validation.rs` | **CONFIRMED** | Zero-diff + exhaustive 65,536 x 256 parity test (`24/24` `ucc-spec-gen` tests PASS) |
+| `specs/hardware/uniwill/n133mro62.toml` <-> `kernel/uwcc-rs/src/validation_gen.rs` <-> `kernel/uwcc-rs/src/validation.rs` | **CONFIRMED** | Zero-diff + exhaustive 65,536 x 256 parity test (`25/25` `ucc-spec-gen` tests PASS) |
 | `Tier1EcModel` window (`0x0400..=0x0FFF`) vs legacy PWM `0x1804`/`0x1809` | **KNOWN BOUNDARY** | `Tier1EcModel` models `0x0400..=0x0FFF` XRAM; legacy `0x1804`/`0x1809` remain outside Tier 1 |
 | IT5571 SoC peripherals (`INTC`, `KBC`, `PMC1..5`, `GPIO`, `PWM/Tach`, `ADC`, `SMBus`, `ETWD`, `eSPI/PECI`), `MPAGE`/`MCCR`, extended SFRs | **UNKNOWN / UNVERIFIED** | Flat XDATA RAM without hardware FSMs; requires OEM datasheet / HIL |
 | Dynamic OEM ROM runtime thermal/fan loop beyond 9 static ID/cap bytes | **UNVERIFIED (HIL-gated)** | `tier2-oem-runner` validates 9 static bytes against out-of-repo HIL snapshot |
@@ -161,7 +161,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 ## 14. Structured Handoffs (Agent 1, Agent 2, Agent 4) & v1.3.0–v2.0.0 Roadmap
 
 ### Handoff for Agent 1 (Core / Contracts / Safety Invariants)
-1. **Production Bug Corpus Wiring**: Wire the remaining 13/16 bugs in `tools/ucc-sim-verify/src/bug_corpus.rs` to real `crates/ucc-core` / `crates/ucc-hardware` production entrypoints instead of shadow models where feasible.
+1. **Production Bug Corpus Wiring**: Wire the remaining 7/16 bugs in `tools/ucc-sim-verify/src/bug_corpus.rs` to real `crates/ucc-core` / `crates/ucc-hardware` production entrypoints instead of shadow models where feasible.
 2. **Formal Proof Targets**: Add Kani harnesses for `ucc-core` `WriteState` / `BootTimestamp` fencing and Loom concurrency tests for `ucc-daemon-core` `LeaseManager` / `HardwareArbiter`.
 
 ### Handoff for Agent 2 (Daemon / Hardware / UI / Packaging)

@@ -226,7 +226,7 @@ fn ucc_sleep_ignores_ucc_systemctl_override_outside_test_builds() {
         "UCC_SYSTEMCTL must be ignored when allow_test_override is false"
     );
     assert!(
-        prod == "/usr/bin/systemctl" || prod == "systemctl",
+        prod == "/usr/bin/systemctl" || prod == "/bin/systemctl",
         "Unexpected production systemctl path: {prod}"
     );
 

@@ -1552,7 +1552,7 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
             "{label}: set_charge_end_threshold must be blocked"
         );
         assert!(
-            !backend.set_mux_boot_mode("dgpu"),
+            !backend.set_mux_boot_mode("dgpu_only"),
             "{label}: set_mux_boot_mode must be blocked"
         );
         assert!(
@@ -1881,18 +1881,28 @@ fn f35_read_getters_are_strictly_read_only_without_hardware_mutations() {
         payload: ucc_contracts::ActionPayload::Core(
             ucc_contracts::CoreCommand::RegisterPowerRequest {
                 app_id: "short-ttl-app".to_string(),
-                mode: "battery".to_string(),
+                mode: "bat".to_string(),
                 ttl_ms: Some(500),
             },
         ),
         lease: None,
     };
-    let _ = backend.execute_action_json(
-        &serde_json::to_string(&power_req).unwrap(),
-        ":1.90",
-        Some(1000),
-        ucc_contracts::PrivilegeLevel::Control,
-        false,
+    let power_resp: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json(
+            &serde_json::to_string(&power_req).unwrap(),
+            ":1.90",
+            Some(1000),
+            ucc_contracts::PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+    assert!(
+        matches!(
+            power_resp.outcome,
+            ucc_contracts::ActionOutcome::Applied { .. }
+        ),
+        "RegisterPowerRequest must return Applied, got: {:?}",
+        power_resp.outcome
     );
 
     let temp_req = ucc_contracts::ActionRequest {
@@ -1909,12 +1919,37 @@ fn f35_read_getters_are_strictly_read_only_without_hardware_mutations() {
             ttl_ms: Some(500),
         }),
     };
-    let _ = backend.execute_action_json(
-        &serde_json::to_string(&temp_req).unwrap(),
-        ":1.90",
-        Some(1000),
-        ucc_contracts::PrivilegeLevel::Control,
-        false,
+    let temp_resp: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(&backend.execute_action_json(
+            &serde_json::to_string(&temp_req).unwrap(),
+            ":1.90",
+            Some(1000),
+            ucc_contracts::PrivilegeLevel::Control,
+            false,
+        ))
+        .unwrap();
+    assert!(
+        matches!(
+            temp_resp.outcome,
+            ucc_contracts::ActionOutcome::Applied { .. }
+        ),
+        "SetTempProfile must return Applied, got: {:?}",
+        temp_resp.outcome
+    );
+
+    // Verify both entries are active before advancing the clock.
+    let policy_before: Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert!(
+        policy_before["registered_apps"]
+            .as_array()
+            .is_some_and(|apps| apps.iter().any(|r| r["name"] == "short-ttl-app")),
+        "short-ttl-app must be present in registered_apps before TTL expiry: {policy_before}"
+    );
+    let leases_before: ucc_contracts::GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json(":1.90", Some(1000))).unwrap();
+    assert!(
+        !leases_before.leases.is_empty(),
+        "temporary profile lease must be present before TTL expiry"
     );
 
     // Advance awake clock past both TTLs so entries are expired.

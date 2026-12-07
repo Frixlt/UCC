@@ -7,10 +7,8 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use ucc_hardware::TelemetrySnapshot;
 
-/// Minimum allowed NVIDIA GPU power offset in watts (SSOT: `CoreCommand::SetNvidiaPowerOffset`).
-pub const NVIDIA_POWER_OFFSET_MIN_W: i32 = -50;
-/// Maximum allowed NVIDIA GPU power offset in watts (SSOT: `CoreCommand::SetNvidiaPowerOffset`).
-pub const NVIDIA_POWER_OFFSET_MAX_W: i32 = 100;
+/// Allowed NVIDIA GPU power offset bounds in watts (SSOT: `ucc_dbus`).
+pub use ucc_dbus::{NVIDIA_POWER_OFFSET_MAX_W, NVIDIA_POWER_OFFSET_MIN_W};
 
 /// Unified NVIDIA power-limit baseline, applied offset, and invalidation epoch under one lock.
 #[derive(Debug, Default)]

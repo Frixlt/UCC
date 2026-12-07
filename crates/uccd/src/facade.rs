@@ -587,19 +587,7 @@ impl UccdFacade {
                 uid: uid.unwrap_or(u32::MAX),
             }
         };
-        let needs_session_bound_gen = matches!(
-            &request.payload,
-            ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::AcquireLease {
-                scope: ucc_contracts::LeaseScope::SessionBound,
-                ..
-            })
-        ) || (matches!(
-            &request.payload,
-            ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::SetTempProfile { .. })
-        ) && request
-            .lease
-            .as_ref()
-            .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound));
+        let needs_session_bound_gen = ucc_dbus::interface::acquires_session_bound(&request);
         let gen = if needs_session_bound_gen {
             self.lease_manager
                 .active_leases(self.clock.awake_now().as_nanos())

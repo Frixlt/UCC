@@ -153,10 +153,11 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
       endif()
     else()
       # Auto-discover a freshly built ucc-session-agent strictly within the
-      # repository build tree (target/release, then target/debug). Never search $PATH.
+      # repository build tree (preferring the newer of target/release and
+      # target/debug, with target/release winning ties). Never search $PATH.
       foreach(_ucc_agent_candidate IN ITEMS
-        "${CMAKE_SOURCE_DIR}/target/release/ucc-session-agent"
         "${CMAKE_SOURCE_DIR}/target/debug/ucc-session-agent"
+        "${CMAKE_SOURCE_DIR}/target/release/ucc-session-agent"
       )
         if(EXISTS "${_ucc_agent_candidate}" AND NOT IS_DIRECTORY "${_ucc_agent_candidate}")
           if(UNIX)
@@ -165,8 +166,11 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
               continue()
             endif()
           endif()
-          set(_ucc_session_agent_bin "${_ucc_agent_candidate}")
-          break()
+          if("${_ucc_session_agent_bin}" STREQUAL "")
+            set(_ucc_session_agent_bin "${_ucc_agent_candidate}")
+          elseif("${_ucc_agent_candidate}" IS_NEWER_THAN "${_ucc_session_agent_bin}")
+            set(_ucc_session_agent_bin "${_ucc_agent_candidate}")
+          endif()
         endif()
       endforeach()
     endif()

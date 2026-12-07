@@ -48,6 +48,7 @@ private:
   QLineEdit *m_search = nullptr;
   QPushButton *m_save = nullptr,*m_scan = nullptr;
   AsyncOpSlot m_op;
+  AsyncOpSlot m_statusOp;
   bool m_available = false;
 };
 }

@@ -796,18 +796,30 @@ void MainWindow::connectFanControlTab()
   // Bidirectional water-cooler enable checkbox sync
   // FanControlTab toggle -> D-Bus + sync dashboard checkbox
   connect( m_fanControlTab, &FanControlTab::waterCoolerEnableChanged,
-           m_dashboardTab, &DashboardTab::setWaterCoolerEnabled );
+           this, [this]( bool enabled ) {
+             ++m_wcEnableReadGen;
+             if ( m_dashboardTab )
+               m_dashboardTab->setWaterCoolerEnabled( enabled );
+           } );
   connect( m_fanControlTab, &FanControlTab::waterCoolerEnableBusyChanged,
-           m_dashboardTab, &DashboardTab::setWaterCoolerEnableBusy );
+           this, [this]( bool busy ) {
+             ++m_wcEnableReadGen;
+             if ( m_dashboardTab )
+               m_dashboardTab->setWaterCoolerEnableBusy( busy );
+           } );
   // DashboardTab toggle -> FanControlTab async handler (syncs back via waterCoolerEnableChanged)
   connect( m_dashboardTab, &DashboardTab::waterCoolerEnableChanged,
            this, [this]( bool enabled ) {
+             ++m_wcEnableReadGen;
              m_fanControlTab->sendWaterCoolerEnable( enabled );
            } );
   connect( m_dashboardTab, &DashboardTab::waterCoolerEnableSynced,
            this, [this]( bool enabled ) {
              if ( m_fanControlTab && !m_fanControlTab->isWaterCoolerEnableBusy() )
+             {
+               ++m_wcEnableReadGen;
                m_fanControlTab->setWaterCoolerEnabled( enabled );
+             }
            } );
   connect( m_fanControlTab, &FanControlTab::removeRequested,
            this, &MainWindow::onRemoveFanProfileClicked );
@@ -1375,10 +1387,11 @@ void MainWindow::connectSignals()
   } );
 
   const auto manualCoolerChanged = [this](bool automatic, const QString &message) {
+    if (m_fanControlTab)
+      m_fanControlTab->setWaterCoolerAutoControl(automatic);
     if (m_currentLoadedProfile == m_profileManager->activeProfileId()) {
       const QSignalBlocker blocker(m_autoWaterControlCheckBox);
       m_autoWaterControlCheckBox->setChecked(automatic);
-      m_fanControlTab->setWaterCoolerAutoControl(automatic);
     }
     statusBar()->showMessage(message,5000);
   };
@@ -2863,12 +2876,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   if ( m_autoWaterControlCheckBox )
     m_autoWaterControlCheckBox->setChecked( defaultAutoControl );
   if ( m_fanControlTab )
-  {
     m_fanControlTab->setWaterCoolerAutoControl( defaultAutoControl );
-    m_fanControlTab->setWaterCoolerEnabled( true );
-  }
-  if ( m_dashboardTab )
-    m_dashboardTab->setWaterCoolerEnabled( true );
 
   if ( obj.contains( "fan" ) && obj["fan"].isObject() )
   {
@@ -2913,14 +2921,17 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     const bool profileWcEnable = fanObj["enableWaterCooler"].toBool( true );
     if ( !( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() ) )
     {
-      m_fanControlTab->setWaterCoolerEnabled( profileWcEnable );
-      m_dashboardTab->setWaterCoolerEnabled( profileWcEnable );
+      if ( m_fanControlTab )
+        m_fanControlTab->setWaterCoolerEnabled( profileWcEnable );
+      if ( m_dashboardTab )
+        m_dashboardTab->setWaterCoolerEnabled( profileWcEnable );
     }
     if ( m_UccdClient && m_UccdClient->isConnected() )
     {
+      const quint64 wcGen = ++m_wcEnableReadGen;
       readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {},
-        [this, loadGen]( std::optional< QVariant > value ) {
-          if ( m_closing || loadGen != m_profileLoadGen || !value )
+        [this, loadGen, wcGen]( std::optional< QVariant > value ) {
+          if ( m_closing || loadGen != m_profileLoadGen || wcGen != m_wcEnableReadGen || !value )
             return;
           if ( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() )
             return;
@@ -2932,13 +2943,22 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         } );
     }
   }
-
-  else if ( cachedAutoControlWC.has_value() )
+  else
   {
-    if ( m_autoWaterControlCheckBox )
-      m_autoWaterControlCheckBox->setChecked( *cachedAutoControlWC );
-    if ( m_fanControlTab )
-      m_fanControlTab->setWaterCoolerAutoControl( *cachedAutoControlWC );
+    if ( !( m_fanControlTab && m_fanControlTab->isWaterCoolerEnableBusy() ) )
+    {
+      if ( m_fanControlTab )
+        m_fanControlTab->setWaterCoolerEnabled( true );
+      if ( m_dashboardTab )
+        m_dashboardTab->setWaterCoolerEnabled( true );
+    }
+    if ( cachedAutoControlWC.has_value() )
+    {
+      if ( m_autoWaterControlCheckBox )
+        m_autoWaterControlCheckBox->setChecked( *cachedAutoControlWC );
+      if ( m_fanControlTab )
+        m_fanControlTab->setWaterCoolerAutoControl( *cachedAutoControlWC );
+    }
   }
 
   // Load CPU settings (nested in cpu object)
@@ -4676,6 +4696,7 @@ void MainWindow::resetAllAsyncOpsOnDisconnect()
   ++m_kbInfoReadGen;
   ++m_governorReadGen;
   ++m_eppReadGen;
+  ++m_wcEnableReadGen;
 
   m_applyOp.reset();
   if ( m_pendingApplyWatcher )

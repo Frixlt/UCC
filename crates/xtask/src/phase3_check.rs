@@ -1348,13 +1348,56 @@ pub struct WiringCheckReport {
     pub error: Option<String>,
 }
 
+fn tokenize_rust_wiring(src: &str) -> Vec<&str> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(&src[start..i]);
+            continue;
+        }
+        if i + 1 < len && b == b':' && bytes[i + 1] == b':' {
+            tokens.push(&src[i..i + 2]);
+            i += 2;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        let end = i + ch.len_utf8();
+        tokens.push(&src[i..end]);
+        i = end;
+    }
+    tokens
+}
+
 fn count_pattern_occurrences(haystack: &str, patterns: &[&str]) -> usize {
+    let hay_tokens = tokenize_rust_wiring(haystack);
     let mut total = 0usize;
     for pat in patterns {
-        let mut pos = 0usize;
-        while let Some(rel) = haystack[pos..].find(pat) {
-            total += 1;
-            pos += rel + pat.len();
+        let pat_tokens = tokenize_rust_wiring(pat);
+        let pat_len = pat_tokens.len();
+        if pat_len == 0 || pat_len > hay_tokens.len() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + pat_len <= hay_tokens.len() {
+            if hay_tokens[i..i + pat_len] == pat_tokens[..] {
+                total += 1;
+                i += pat_len;
+            } else {
+                i += 1;
+            }
         }
     }
     total
@@ -1388,7 +1431,9 @@ fn parse_traceability_v1_2_0(content: &str) -> TraceabilityReleaseSummary {
         other: 0,
     };
 
+    let stmts = combine_multiline_toml_statements(content);
     let mut in_req = false;
+    let mut in_requirement_subtable = false;
     let mut cur_release: Option<String> = None;
     let mut cur_status: Option<String> = None;
 
@@ -1407,36 +1452,43 @@ fn parse_traceability_v1_2_0(content: &str) -> TraceabilityReleaseSummary {
         *st = None;
     };
 
-    for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line == "[[requirement]]" {
-            if in_req {
-                flush(&mut summary, &mut cur_release, &mut cur_status);
+    for (_, stmt) in stmts {
+        if let Some(inner) = stmt.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+            let segs = split_toml_key_segments(inner);
+            if segs.len() > 1 && segs[0] == "requirement" && in_req {
+                in_requirement_subtable = true;
+                continue;
             }
-            in_req = true;
-            continue;
-        }
-        if line.starts_with('[') {
             if in_req {
                 flush(&mut summary, &mut cur_release, &mut cur_status);
                 in_req = false;
             }
-            continue;
-        }
-        if !in_req {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            let val = v.trim().trim_matches('"');
-            match key {
-                "release" => cur_release = Some(val.to_string()),
-                "status" => cur_status = Some(val.to_string()),
-                _ => {}
+            in_requirement_subtable = false;
+            if segs.len() == 1 && segs[0] == "requirement" {
+                in_req = true;
             }
+            continue;
+        }
+        if stmt.starts_with('[') && stmt.ends_with(']') {
+            let segs = split_toml_key_segments(&stmt[1..stmt.len() - 1]);
+            if segs.len() > 1 && segs[0] == "requirement" && in_req {
+                in_requirement_subtable = true;
+                continue;
+            }
+            if in_req {
+                flush(&mut summary, &mut cur_release, &mut cur_status);
+                in_req = false;
+            }
+            in_requirement_subtable = false;
+            continue;
+        }
+        if !in_req || in_requirement_subtable {
+            continue;
+        }
+        if let Some(v) = parse_toml_string_field(&stmt, "release") {
+            cur_release = Some(v);
+        } else if let Some(v) = parse_toml_string_field(&stmt, "status") {
+            cur_status = Some(v);
         }
     }
     if in_req {
@@ -5450,5 +5502,121 @@ status = "open"
         assert_eq!(ok_rep.traceability_v1_2_0.verified, 1);
         assert_eq!(ok_rep.traceability_v1_2_0.open, 0);
         assert!(ok_rep.blockers.is_empty());
+    }
+
+    #[test]
+    fn r18_parse_traceability_v1_2_0_handles_spaced_headers_single_quotes_multiline_and_subtables()
+    {
+        let toml = r#"
+[[ requirement ]]
+id = 'M16.ONE'
+release = '1.2.0'
+status = 'open'
+evidence = [
+  "line1",
+  "line2",
+]
+
+[requirement.metadata]
+status = "verified"
+release = "2.0.0"
+
+[[requirement.notes]]
+status = "verified"
+
+[[ requirement ]]
+id = "M16.TWO"
+release = '''1.2.0'''
+status = """verified"""
+"#;
+        let summary = parse_traceability_v1_2_0(toml);
+        assert_eq!(
+            summary.total, 2,
+            "expected both v1.2.0 entries: {summary:?}"
+        );
+        assert_eq!(
+            summary.open, 1,
+            "single-quoted open must not be overwritten by subtable"
+        );
+        assert_eq!(summary.verified, 1, "multiline verified must be parsed");
+        assert_eq!(summary.other, 0);
+    }
+
+    #[test]
+    fn r18_wiring_check_token_matcher_handles_multiline_chains_and_rejects_partial_idents() {
+        // False positives that raw substring `str::find` used to match must be rejected.
+        let decoy_code = r#"
+pub fn decoys(fake_tx_engine: &Dummy, fake_arbiter: &Dummy) {
+    let _ = fake_tx_engine.execute(1);
+    let _ = fake_tx_engine().execute(1);
+    let _ = other_controllers::init();
+    let _ = fake_arbiter.execute_sync();
+    let _ = arbiter.execute_sync_extra();
+    let _ = MyProfileTxEngine::execute();
+    let _ = ProfileTxEngine::execute_other();
+    let _ = MyHardwareArbiter::execute_sync();
+}
+"#;
+        assert_eq!(
+            count_pattern_occurrences(
+                decoy_code,
+                &[
+                    "ProfileTxEngine::execute",
+                    "tx_engine.execute(",
+                    "tx_engine().execute(",
+                ],
+            ),
+            0
+        );
+        assert_eq!(count_pattern_occurrences(decoy_code, &["controllers::"]), 0);
+        assert_eq!(
+            count_pattern_occurrences(
+                decoy_code,
+                &[
+                    "HardwareArbiter::execute_sync",
+                    "arbiter.execute_sync",
+                    "arbiter().execute_sync",
+                ],
+            ),
+            0
+        );
+
+        // Multi-line chained calls with whitespace/newlines around `.` and `::` must match.
+        let multiline_code = r#"
+pub fn wired(&self, tx: Tx) {
+    let _ = self.tx_engine
+        .execute(tx);
+    let _ = crate::controllers
+        ::CoolingController::new();
+    let _ = self.arbiter()
+        .execute_sync();
+}
+"#;
+        assert_eq!(
+            count_pattern_occurrences(
+                multiline_code,
+                &[
+                    "ProfileTxEngine::execute",
+                    "tx_engine.execute(",
+                    "tx_engine().execute(",
+                ],
+            ),
+            1
+        );
+        assert_eq!(
+            count_pattern_occurrences(multiline_code, &["controllers::"]),
+            1
+        );
+        assert_eq!(
+            count_pattern_occurrences(
+                multiline_code,
+                &[
+                    "HardwareArbiter::execute_sync",
+                    "arbiter.execute_sync",
+                    "arbiter().execute_sync",
+                ],
+            ),
+            1
+        );
     }
 }
