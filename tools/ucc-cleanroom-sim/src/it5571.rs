@@ -208,6 +208,9 @@ pub struct It5571Vm {
 impl It5571Vm {
     /// Constructs a VM from raw 8051 ROM bytes (enforcing `<= 1 KiB`).
     pub fn from_rom(rom: Vec<u8>) -> Result<Self, It5571Error> {
+        if rom.is_empty() {
+            return Err(It5571Error::ProgramCounterOutOfBounds { pc: 0, rom_len: 0 });
+        }
         if rom.len() > MAX_CLEANROOM_IMAGE_BYTES {
             return Err(It5571Error::ImageTooLarge {
                 size: rom.len(),

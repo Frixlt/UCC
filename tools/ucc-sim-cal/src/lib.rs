@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use ucc_sim_runtime::math::canonicalize_f64;
+use ucc_sim_runtime::math::{canonicalize_f64, digest_to_hex, Sha256Hasher};
 use ucc_sim_runtime::plant::{AdversarialPlantEnvelope, ThermalPlantParams};
 use ucc_sim_runtime::solver::BackwardEulerSolver;
 
@@ -54,11 +54,77 @@ pub struct ThermalObservation {
     pub observed_gpu_temp_c: f64,
 }
 
+/// Canonical raw measurement units recorded alongside every acquisition series (`A3-RC-002`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawUnits {
+    pub time_unit: String,
+    pub power_unit: String,
+    pub temp_unit: String,
+    pub duty_unit: String,
+}
+
+impl Default for RawUnits {
+    fn default() -> Self {
+        Self {
+            time_unit: "ns".to_owned(),
+            power_unit: "W".to_owned(),
+            temp_unit: "degC".to_owned(),
+            duty_unit: "pct".to_owned(),
+        }
+    }
+}
+
+/// Immutable acquisition/run provenance for a calibration trajectory (`A3-RC-002`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeriesProvenance {
+    pub acquisition_id: String,
+    pub run_id: String,
+    pub source_digest_sha256: String,
+    pub interval_start_ns: u64,
+    pub interval_end_ns: u64,
+    pub raw_units: RawUnits,
+    #[serde(default)]
+    pub rebased_from_start_ns: Option<u64>,
+}
+
+/// Calibration acceptance mode (`A3-RC-002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CalibrationMode {
+    /// Diagnostic fit without verifiable holdout independence; produces `DiagnosticOnly` status.
+    Diagnostic,
+    /// Certification mode requiring verified independent acquisition/run provenance and content.
+    Certification,
+}
+
+/// Honest calibration acceptance status (`A3-RC-002`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CalibrationStatus {
+    /// Holdout independence verified and all acceptance thresholds met.
+    Certified,
+    /// Numerical fit completed without certification-grade holdout independence verification.
+    #[default]
+    DiagnosticOnly,
+    /// Holdout independence verified, but accuracy/underprediction/identifiability thresholds failed.
+    Rejected,
+}
+
 /// Independent train and holdout trajectories (`G-PLANT`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CalibrationDataset {
     pub train: Vec<ThermalObservation>,
     pub holdout: Vec<ThermalObservation>,
+}
+
+/// Certification-grade dataset pairing train/holdout series with immutable provenance (`A3-RC-002`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertifiedCalibrationDataset {
+    pub train: Vec<ThermalObservation>,
+    pub holdout: Vec<ThermalObservation>,
+    pub train_provenance: SeriesProvenance,
+    pub holdout_provenance: SeriesProvenance,
 }
 
 /// Physical min/max bounds for all 8 `ThermalPlantParams` fields.
@@ -79,7 +145,7 @@ impl Default for ParameterBounds {
                 r_gpu_to_sink_k_per_w: 0.05,
                 r_sink_to_amb_base_k_per_w: 0.20,
                 fan_cooling_gain: 0.5,
-                pump_cooling_gain: 0.1,
+                pump_cooling_gain: 0.0,
             },
             max: ThermalPlantParams {
                 c_cpu_j_per_k: 80.0,
@@ -113,6 +179,12 @@ pub struct CalibrationThresholds {
         deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
     )]
     pub max_holdout_abs_err_c: f64,
+    /// Maximum allowed safety-critical underprediction (`max(obs - pred, 0)`) on holdout (deg C).
+    #[serde(
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub max_holdout_underprediction_c: f64,
     /// Minimum required L2 sensitivity norm (deg C per relative parameter step) to consider a parameter identifiable.
     #[serde(
         serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
@@ -127,6 +199,7 @@ impl Default for CalibrationThresholds {
             max_train_rmse_c: 1.5,
             max_holdout_rmse_c: 2.0,
             max_holdout_abs_err_c: 3.5,
+            max_holdout_underprediction_c: 2.0,
             min_parameter_sensitivity: 1e-3,
         }
     }
@@ -155,6 +228,62 @@ pub struct TrajectoryMetrics {
         deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
     )]
     pub max_abs_err_c: f64,
+    /// Mean Absolute Error on CPU temperature (deg C).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub mae_cpu_c: f64,
+    /// Mean Absolute Error on GPU temperature (deg C).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub mae_gpu_c: f64,
+    /// Mean signed bias (`pred - obs`) on CPU temperature (negative = underprediction).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub bias_cpu_c: f64,
+    /// Mean signed bias (`pred - obs`) on GPU temperature (negative = underprediction).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub bias_gpu_c: f64,
+    /// Worst-case safety-critical CPU underprediction `max(obs - pred, 0.0)` (deg C).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub max_underprediction_cpu_c: f64,
+    /// Worst-case safety-critical GPU underprediction `max(obs - pred, 0.0)` (deg C).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub max_underprediction_gpu_c: f64,
+    /// Peak CPU temperature error `pred_peak - obs_peak` (deg C).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub peak_temp_err_cpu_c: f64,
+    /// RMSE of transient CPU dT/dt (deg C / s).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub transient_deriv_rmse_c_per_s: f64,
     pub sample_count: usize,
 }
 
@@ -218,6 +347,13 @@ pub struct IdentifiabilityReport {
         deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
     )]
     pub max_sensitivity: f64,
+    /// Maximum pairwise |cos(theta)| among non-zero parameter Jacobian columns (1.0 = collinear).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub max_collinearity_cosine: f64,
     pub identifiable: bool,
 }
 
@@ -235,6 +371,10 @@ pub struct CalibrationReport {
     pub declared_uncertainty_c: f64,
     pub thresholds_met: bool,
     pub iterations: usize,
+    #[serde(default)]
+    pub status: CalibrationStatus,
+    #[serde(default)]
+    pub holdout_independence_verified: bool,
 }
 
 /// Fail-closed calibration errors.
@@ -263,6 +403,12 @@ pub enum CalibrationError {
     InvalidThresholds(&'static str),
     #[error("invalid schedule: {0}")]
     InvalidSchedule(&'static str),
+    #[error("train and holdout splits share overlapping boot_ns timestamp {boot_ns}")]
+    SplitTimestampOverlap { boot_ns: u64 },
+    #[error("invalid series provenance: {0}")]
+    InvalidProvenance(String),
+    #[error("holdout series is not independent of train series: {0}")]
+    DependentHoldout(String),
 }
 
 const PARAM_NAMES: [&str; 8] = [
@@ -383,6 +529,7 @@ fn validate_thresholds(thresholds: &CalibrationThresholds) -> Result<(), Calibra
         thresholds.max_train_rmse_c,
         thresholds.max_holdout_rmse_c,
         thresholds.max_holdout_abs_err_c,
+        thresholds.max_holdout_underprediction_c,
         thresholds.min_parameter_sensitivity,
     ];
     if vals.iter().any(|v| !v.is_finite() || *v <= 0.0) {
@@ -401,13 +548,16 @@ fn evaluate_trajectory_into(
 ) -> Result<Option<TrajectoryMetrics>, CalibrationError> {
     let solver = BackwardEulerSolver::default();
     let first = samples[0];
-    let mut plant = AdversarialPlantEnvelope::new(*params, first.ambient_temp_c);
-    plant.cpu_temp_c = first.observed_cpu_temp_c;
-    plant.gpu_temp_c = first.observed_gpu_temp_c;
-    let mean_die = 0.5 * first.observed_cpu_temp_c + 0.5 * first.observed_gpu_temp_c;
-    plant.heatsink_temp_c = mean_die.min(first.ambient_temp_c + 20.0);
-    plant.cpu_power_w = first.cpu_power_w;
-    plant.gpu_power_w = first.gpu_power_w;
+    let first_amb = canonicalize_f64(first.ambient_temp_c);
+    let first_cpu = canonicalize_f64(first.observed_cpu_temp_c);
+    let first_gpu = canonicalize_f64(first.observed_gpu_temp_c);
+    let mut plant = AdversarialPlantEnvelope::new(*params, first_amb);
+    plant.cpu_temp_c = first_cpu;
+    plant.gpu_temp_c = first_gpu;
+    let mean_die = 0.5 * first_cpu + 0.5 * first_gpu;
+    plant.heatsink_temp_c = canonicalize_f64(mean_die.min(first_amb + 20.0));
+    plant.cpu_power_w = canonicalize_f64(first.cpu_power_w);
+    plant.gpu_power_w = canonicalize_f64(first.gpu_power_w);
     plant.fan_duty_pct = first.fan_duty_pct;
     plant.pump_duty_pct = first.pump_duty_pct;
     plant
@@ -425,6 +575,17 @@ fn evaluate_trajectory_into(
         errs.reserve(samples.len() - 1);
     }
     let mut max_abs = 0.0f64;
+    let mut max_under_cpu = 0.0f64;
+    let mut max_under_gpu = 0.0f64;
+    let mut pred_peak_cpu = plant.cpu_temp_c;
+    let mut obs_peak_cpu = samples[0].observed_cpu_temp_c;
+    let mut prev_pred_cpu = plant.cpu_temp_c;
+    let mut deriv_errs = if compute_metrics {
+        Vec::with_capacity(samples.len().saturating_sub(1))
+    } else {
+        Vec::new()
+    };
+    let mut max_abs_deriv = 0.0f64;
 
     for win in samples.windows(2) {
         let prev = win[0];
@@ -445,15 +606,38 @@ fn evaluate_trajectory_into(
         }
 
         if let Some(errs) = errs_scratch.as_deref_mut() {
-            let err_cpu = (pred_cpu - cur.observed_cpu_temp_c).abs();
-            let err_gpu = (pred_gpu - cur.observed_gpu_temp_c).abs();
+            let signed_cpu = pred_cpu - cur.observed_cpu_temp_c;
+            let signed_gpu = pred_gpu - cur.observed_gpu_temp_c;
+            let err_cpu = signed_cpu.abs();
+            let err_gpu = signed_gpu.abs();
             if !err_cpu.is_finite() || !err_gpu.is_finite() {
                 return Err(CalibrationError::SolverFailure(
                     "non-finite trajectory residual".to_owned(),
                 ));
             }
-            errs.push((err_cpu, err_gpu));
+            errs.push((signed_cpu, signed_gpu));
             max_abs = max_abs.max(err_cpu).max(err_gpu);
+            if signed_cpu < 0.0 {
+                max_under_cpu = max_under_cpu.max(-signed_cpu);
+            }
+            if signed_gpu < 0.0 {
+                max_under_gpu = max_under_gpu.max(-signed_gpu);
+            }
+            pred_peak_cpu = pred_peak_cpu.max(pred_cpu);
+            obs_peak_cpu = obs_peak_cpu.max(cur.observed_cpu_temp_c);
+            if dt_s > 0.0 {
+                let pred_d = (pred_cpu - prev_pred_cpu) / dt_s;
+                let obs_d = (cur.observed_cpu_temp_c - prev.observed_cpu_temp_c) / dt_s;
+                let de = (pred_d - obs_d).abs();
+                if !de.is_finite() {
+                    return Err(CalibrationError::SolverFailure(
+                        "non-finite transient derivative residual".to_owned(),
+                    ));
+                }
+                max_abs_deriv = max_abs_deriv.max(de);
+                deriv_errs.push(de);
+            }
+            prev_pred_cpu = pred_cpu;
         }
     }
 
@@ -462,26 +646,63 @@ fn evaluate_trajectory_into(
     }
     let errs = errs_scratch.as_deref().map_or(&[][..], Vec::as_slice);
     let n = (samples.len() - 1) as f64;
-    let (rmse_cpu_c, rmse_gpu_c, combined_rmse_c) = if max_abs == 0.0 {
-        (0.0, 0.0, 0.0)
+    let (rmse_cpu_c, rmse_gpu_c, combined_rmse_c, mae_cpu_c, mae_gpu_c, bias_cpu_c, bias_gpu_c) =
+        if max_abs == 0.0 {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        } else {
+            let mut sq_cpu = 0.0f64;
+            let mut sq_gpu = 0.0f64;
+            let mut abs_cpu = 0.0f64;
+            let mut abs_gpu = 0.0f64;
+            let mut signed_cpu_acc = 0.0f64;
+            let mut signed_gpu_acc = 0.0f64;
+            for &(rc, rg) in errs {
+                let sc = rc / max_abs;
+                let sg = rg / max_abs;
+                sq_cpu += sc * sc;
+                sq_gpu += sg * sg;
+                abs_cpu += sc.abs();
+                abs_gpu += sg.abs();
+                signed_cpu_acc += sc;
+                signed_gpu_acc += sg;
+            }
+            (
+                canonicalize_f64(max_abs * (sq_cpu / n).sqrt()),
+                canonicalize_f64(max_abs * (sq_gpu / n).sqrt()),
+                canonicalize_f64(max_abs * ((sq_cpu + sq_gpu) / (2.0 * n)).sqrt()),
+                canonicalize_f64(max_abs * (abs_cpu / n)),
+                canonicalize_f64(max_abs * (abs_gpu / n)),
+                canonicalize_f64(max_abs * (signed_cpu_acc / n)),
+                canonicalize_f64(max_abs * (signed_gpu_acc / n)),
+            )
+        };
+    let transient_deriv_rmse_c_per_s = if max_abs_deriv == 0.0 || deriv_errs.is_empty() {
+        0.0
     } else {
-        let mut sq_cpu = 0.0f64;
-        let mut sq_gpu = 0.0f64;
-        for &(ec, eg) in errs {
-            let sc = ec / max_abs;
-            let sg = eg / max_abs;
-            sq_cpu += sc * sc;
-            sq_gpu += sg * sg;
+        let mut sq_d = 0.0f64;
+        for &de in &deriv_errs {
+            let sd = de / max_abs_deriv;
+            sq_d += sd * sd;
         }
-        (
-            canonicalize_f64(max_abs * (sq_cpu / n).sqrt()),
-            canonicalize_f64(max_abs * (sq_gpu / n).sqrt()),
-            canonicalize_f64(max_abs * ((sq_cpu + sq_gpu) / (2.0 * n)).sqrt()),
-        )
+        canonicalize_f64(max_abs_deriv * (sq_d / deriv_errs.len() as f64).sqrt())
     };
-    if !rmse_cpu_c.is_finite() || !rmse_gpu_c.is_finite() || !combined_rmse_c.is_finite() {
+    let max_underprediction_cpu_c = canonicalize_f64(max_under_cpu);
+    let max_underprediction_gpu_c = canonicalize_f64(max_under_gpu);
+    let peak_temp_err_cpu_c = canonicalize_f64(pred_peak_cpu - obs_peak_cpu);
+    if !(rmse_cpu_c.is_finite()
+        && rmse_gpu_c.is_finite()
+        && combined_rmse_c.is_finite()
+        && mae_cpu_c.is_finite()
+        && mae_gpu_c.is_finite()
+        && bias_cpu_c.is_finite()
+        && bias_gpu_c.is_finite()
+        && max_underprediction_cpu_c.is_finite()
+        && max_underprediction_gpu_c.is_finite()
+        && peak_temp_err_cpu_c.is_finite()
+        && transient_deriv_rmse_c_per_s.is_finite())
+    {
         return Err(CalibrationError::SolverFailure(
-            "non-finite RMSE metric".to_owned(),
+            "non-finite trajectory metric".to_owned(),
         ));
     }
     Ok(Some(TrajectoryMetrics {
@@ -489,6 +710,14 @@ fn evaluate_trajectory_into(
         rmse_gpu_c,
         combined_rmse_c,
         max_abs_err_c: canonicalize_f64(max_abs),
+        mae_cpu_c,
+        mae_gpu_c,
+        bias_cpu_c,
+        bias_gpu_c,
+        max_underprediction_cpu_c,
+        max_underprediction_gpu_c,
+        peak_temp_err_cpu_c,
+        transient_deriv_rmse_c_per_s,
         sample_count: samples.len(),
     }))
 }
@@ -514,7 +743,8 @@ fn assess_identifiability_validated(
 ) -> Result<IdentifiabilityReport, CalibrationError> {
     let mut base_preds = Vec::with_capacity(samples.len());
     let _ = evaluate_trajectory_into(params, samples, Some(&mut base_preds), None)?;
-    let mut pert_preds = Vec::with_capacity(samples.len());
+    let mut plus_preds = Vec::with_capacity(samples.len());
+    let mut minus_preds = Vec::with_capacity(samples.len());
     let base_arr = params_to_array(params);
     let min_arr = params_to_array(&bounds.min);
     let max_arr = params_to_array(&bounds.max);
@@ -523,41 +753,88 @@ fn assess_identifiability_validated(
     let mut unidentifiable_params = Vec::new();
     let mut min_s = f64::INFINITY;
     let mut max_s = 0.0f64;
+    let mut jacobian_cols: [Vec<f64>; 8] = std::array::from_fn(|_| Vec::new());
 
     for i in 0..8 {
-        let delta = (base_arr[i] * 0.05).max(1e-3);
-        let mut perturbed = base_arr;
+        let delta = (base_arr[i].abs() * 1e-5).max(1e-6);
         let plus = (base_arr[i] + delta).min(max_arr[i]);
         let minus = (base_arr[i] - delta).max(min_arr[i]);
-        let actual_delta = if (plus - base_arr[i]).abs() >= (base_arr[i] - minus).abs() {
-            perturbed[i] = plus;
-            plus - base_arr[i]
+        let can_plus = (plus - base_arr[i]) > 1e-12;
+        let can_minus = (base_arr[i] - minus) > 1e-12;
+
+        let (lo_preds, hi_preds, span) = if can_plus && can_minus {
+            let mut p_plus = base_arr;
+            p_plus[i] = plus;
+            let mut p_minus = base_arr;
+            p_minus[i] = minus;
+            let _ = evaluate_trajectory_into(
+                &array_to_params(p_plus),
+                samples,
+                Some(&mut plus_preds),
+                None,
+            )?;
+            let _ = evaluate_trajectory_into(
+                &array_to_params(p_minus),
+                samples,
+                Some(&mut minus_preds),
+                None,
+            )?;
+            (&minus_preds, &plus_preds, plus - minus)
+        } else if can_plus {
+            let mut p_plus = base_arr;
+            p_plus[i] = plus;
+            let _ = evaluate_trajectory_into(
+                &array_to_params(p_plus),
+                samples,
+                Some(&mut plus_preds),
+                None,
+            )?;
+            (&base_preds, &plus_preds, plus - base_arr[i])
+        } else if can_minus {
+            let mut p_minus = base_arr;
+            p_minus[i] = minus;
+            let _ = evaluate_trajectory_into(
+                &array_to_params(p_minus),
+                samples,
+                Some(&mut minus_preds),
+                None,
+            )?;
+            (&minus_preds, &base_preds, base_arr[i] - minus)
         } else {
-            perturbed[i] = minus;
-            base_arr[i] - minus
+            (&base_preds, &base_preds, 0.0)
         };
-        let sens = if actual_delta <= 1e-12 {
+
+        let sens = if span <= 1e-12 {
             0.0
         } else {
-            let p_params = array_to_params(perturbed);
-            let _ = evaluate_trajectory_into(&p_params, samples, Some(&mut pert_preds), None)?;
             let mut max_d = 0.0f64;
-            for ((bc, bg), (pc, pg)) in base_preds.iter().zip(pert_preds.iter()).skip(1) {
-                let dc = (pc - bc).abs();
-                let dg = (pg - bg).abs();
+            for ((lc, lg), (hc, hg)) in lo_preds.iter().zip(hi_preds.iter()).skip(1) {
+                let dc = (hc - lc).abs();
+                let dg = (hg - lg).abs();
                 max_d = max_d.max(dc).max(dg);
             }
-            let rel_step = actual_delta / base_arr[i].max(1e-6);
+            let scale = if base_arr[i].abs() > 1e-6 {
+                base_arr[i].abs()
+            } else {
+                1.0
+            };
+            let rel_step = span / scale;
             if max_d == 0.0 || !rel_step.is_finite() || rel_step <= 1e-15 {
                 0.0
             } else {
                 let mut sum_sq = 0.0f64;
-                for ((bc, bg), (pc, pg)) in base_preds.iter().zip(pert_preds.iter()).skip(1) {
-                    let sc = (pc - bc) / max_d;
-                    let sg = (pg - bg) / max_d;
+                let col = &mut jacobian_cols[i];
+                col.reserve((lo_preds.len().saturating_sub(1)) * 2);
+                for ((lc, lg), (hc, hg)) in lo_preds.iter().zip(hi_preds.iter()).skip(1) {
+                    let dc = hc - lc;
+                    let dg = hg - lg;
+                    let sc = dc / max_d;
+                    let sg = dg / max_d;
+                    col.push(sc);
+                    col.push(sg);
                     sum_sq += sc * sc + sg * sg;
                 }
-                let n = (base_preds.len().saturating_sub(1)).max(1) as f64;
+                let n = (lo_preds.len().saturating_sub(1)).max(1) as f64;
                 let val = canonicalize_f64((max_d * (sum_sq / (2.0 * n)).sqrt()) / rel_step);
                 if !val.is_finite() {
                     return Err(CalibrationError::SolverFailure(
@@ -579,12 +856,86 @@ fn assess_identifiability_validated(
     if !min_s.is_finite() {
         min_s = 0.0;
     }
+
+    // Build column-normalized 8x8 Gram matrix G = J_hat^T J_hat and check both pairwise
+    // collinearity and full multi-parameter rank via Cholesky pivots (> 1e-8).
+    let mut norms = [0.0f64; 8];
+    let mut all_cols_valid = true;
+    for i in 0..8 {
+        if jacobian_cols[i].is_empty() {
+            all_cols_valid = false;
+            continue;
+        }
+        let n_i = jacobian_cols[i].iter().map(|&u| u * u).sum::<f64>().sqrt();
+        if !n_i.is_finite() || n_i <= 1e-12 {
+            all_cols_valid = false;
+        } else {
+            norms[i] = n_i;
+        }
+    }
+
+    let mut gram = [[0.0f64; 8]; 8];
+    let mut max_collinearity_cosine = 0.0f64;
+    for i in 0..8 {
+        if norms[i] <= 1e-12 {
+            continue;
+        }
+        gram[i][i] = 1.0;
+        for j in (i + 1)..8 {
+            if norms[j] <= 1e-12 || jacobian_cols[j].len() != jacobian_cols[i].len() {
+                continue;
+            }
+            let dot: f64 = jacobian_cols[i]
+                .iter()
+                .zip(jacobian_cols[j].iter())
+                .map(|(&a, &b)| a * b)
+                .sum();
+            let signed_cos = (dot / (norms[i] * norms[j])).clamp(-1.0, 1.0);
+            if signed_cos.is_finite() {
+                gram[i][j] = signed_cos;
+                gram[j][i] = signed_cos;
+                let abs_cos = signed_cos.abs();
+                if abs_cos > max_collinearity_cosine {
+                    max_collinearity_cosine = abs_cos;
+                }
+            }
+        }
+    }
+
+    let mut full_rank = all_cols_valid;
+    if full_rank {
+        let mut l = [[0.0f64; 8]; 8];
+        for i in 0..8 {
+            for j in 0..=i {
+                let mut sum = gram[i][j];
+                for (&lik, &ljk) in l[i].iter().zip(l[j].iter()).take(j) {
+                    sum -= lik * ljk;
+                }
+                if i == j {
+                    if !sum.is_finite() || sum <= 1e-8 {
+                        full_rank = false;
+                        break;
+                    }
+                    l[i][j] = sum.sqrt();
+                } else {
+                    l[i][j] = sum / l[j][j];
+                }
+            }
+            if !full_rank {
+                break;
+            }
+        }
+    }
+
     Ok(IdentifiabilityReport {
         sensitivities,
-        identifiable: unidentifiable_params.is_empty(),
+        identifiable: unidentifiable_params.is_empty()
+            && full_rank
+            && max_collinearity_cosine < 0.99999,
         unidentifiable_params,
         min_sensitivity: canonicalize_f64(min_s),
         max_sensitivity: canonicalize_f64(max_s),
+        max_collinearity_cosine: canonicalize_f64(max_collinearity_cosine),
     })
 }
 
@@ -618,6 +969,17 @@ pub fn calibrate_thermal_plant(
     validate_split("holdout", &dataset.holdout)?;
     validate_bounds_and_params(&initial, &bounds, false)?;
     validate_thresholds(&thresholds)?;
+    {
+        let train_start = dataset.train[0].boot_ns;
+        let train_end = dataset.train[dataset.train.len() - 1].boot_ns;
+        let hold_start = dataset.holdout[0].boot_ns;
+        let hold_end = dataset.holdout[dataset.holdout.len() - 1].boot_ns;
+        if train_start <= hold_end && hold_start <= train_end {
+            return Err(CalibrationError::SplitTimestampOverlap {
+                boot_ns: train_start.max(hold_start),
+            });
+        }
+    }
 
     let min_arr = params_to_array(&bounds.min);
     let max_arr = params_to_array(&bounds.max);
@@ -697,9 +1059,13 @@ pub fn calibrate_thermal_plant(
             "non-finite declared_uncertainty_c".to_owned(),
         ));
     }
+    let max_holdout_underpred = holdout_metrics
+        .max_underprediction_cpu_c
+        .max(holdout_metrics.max_underprediction_gpu_c);
     let thresholds_met = best_train.combined_rmse_c <= thresholds.max_train_rmse_c
         && holdout_metrics.combined_rmse_c <= thresholds.max_holdout_rmse_c
         && holdout_metrics.max_abs_err_c <= thresholds.max_holdout_abs_err_c
+        && max_holdout_underpred <= thresholds.max_holdout_underprediction_c
         && identifiability.identifiable;
 
     Ok(CalibrationReport {
@@ -710,7 +1076,229 @@ pub fn calibrate_thermal_plant(
         declared_uncertainty_c,
         thresholds_met,
         iterations,
+        status: CalibrationStatus::DiagnosticOnly,
+        holdout_independence_verified: false,
     })
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Computes an immutable canonical SHA-256 digest over a raw trajectory and its units (`A3-RC-002`).
+#[must_use]
+pub fn compute_series_source_digest_sha256(
+    samples: &[ThermalObservation],
+    raw_units: &RawUnits,
+) -> String {
+    let mut h = Sha256Hasher::new();
+    for field in [
+        raw_units.time_unit.as_str(),
+        raw_units.power_unit.as_str(),
+        raw_units.temp_unit.as_str(),
+        raw_units.duty_unit.as_str(),
+    ] {
+        h.update(&(field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+    }
+    h.update(&(samples.len() as u64).to_le_bytes());
+    for s in samples {
+        h.update(&s.boot_ns.to_le_bytes());
+        h.update(&canonicalize_f64(s.cpu_power_w).to_bits().to_le_bytes());
+        h.update(&canonicalize_f64(s.gpu_power_w).to_bits().to_le_bytes());
+        h.update(&canonicalize_f64(s.ambient_temp_c).to_bits().to_le_bytes());
+        h.update(&[s.fan_duty_pct, s.pump_duty_pct]);
+        h.update(
+            &canonicalize_f64(s.observed_cpu_temp_c)
+                .to_bits()
+                .to_le_bytes(),
+        );
+        h.update(
+            &canonicalize_f64(s.observed_gpu_temp_c)
+                .to_bits()
+                .to_le_bytes(),
+        );
+    }
+    digest_to_hex(&h.finalize())
+}
+
+/// Computes a timestamp-rebase-invariant SHA-256 digest over `(dt_from_start_ns, channels)` so
+/// shifting the same trajectory to different absolute timestamps is detected (`A3-RC-002`).
+#[must_use]
+pub fn compute_relative_trajectory_digest_sha256(samples: &[ThermalObservation]) -> String {
+    let mut h = Sha256Hasher::new();
+    let base_ns = samples.first().map_or(0, |s| s.boot_ns);
+    h.update(&(samples.len() as u64).to_le_bytes());
+    for s in samples {
+        let dt_ns = s.boot_ns.saturating_sub(base_ns);
+        h.update(&dt_ns.to_le_bytes());
+        h.update(&canonicalize_f64(s.cpu_power_w).to_bits().to_le_bytes());
+        h.update(&canonicalize_f64(s.gpu_power_w).to_bits().to_le_bytes());
+        h.update(&canonicalize_f64(s.ambient_temp_c).to_bits().to_le_bytes());
+        h.update(&[s.fan_duty_pct, s.pump_duty_pct]);
+        h.update(
+            &canonicalize_f64(s.observed_cpu_temp_c)
+                .to_bits()
+                .to_le_bytes(),
+        );
+        h.update(
+            &canonicalize_f64(s.observed_gpu_temp_c)
+                .to_bits()
+                .to_le_bytes(),
+        );
+    }
+    digest_to_hex(&h.finalize())
+}
+
+/// Rebases a trajectory's `boot_ns` timestamps to start at `new_start_boot_ns` while strictly
+/// preserving `acquisition_id`, `run_id`, immutable `source_digest_sha256`, `raw_units`, and
+/// recording `rebased_from_start_ns` (`A3-RC-002`).
+pub fn rebase_trajectory_preserving_provenance(
+    samples: &[ThermalObservation],
+    provenance: &SeriesProvenance,
+    new_start_boot_ns: u64,
+) -> Result<(Vec<ThermalObservation>, SeriesProvenance), CalibrationError> {
+    validate_split("rebase", samples)?;
+    let old_start = samples[0].boot_ns;
+    let mut rebased = Vec::with_capacity(samples.len());
+    for s in samples {
+        let offset = s.boot_ns.saturating_sub(old_start);
+        let new_ts = new_start_boot_ns.checked_add(offset).ok_or_else(|| {
+            CalibrationError::InvalidProvenance("rebased timestamp overflow".to_owned())
+        })?;
+        let mut copy = *s;
+        copy.boot_ns = new_ts;
+        rebased.push(copy);
+    }
+    let mut new_prov = provenance.clone();
+    new_prov.interval_start_ns = rebased[0].boot_ns;
+    new_prov.interval_end_ns = rebased[rebased.len() - 1].boot_ns;
+    if new_prov.rebased_from_start_ns.is_none() {
+        new_prov.rebased_from_start_ns = Some(old_start);
+    }
+    Ok((rebased, new_prov))
+}
+
+fn validate_series_provenance(
+    split: &'static str,
+    samples: &[ThermalObservation],
+    prov: &SeriesProvenance,
+) -> Result<(), CalibrationError> {
+    if prov.acquisition_id.trim().is_empty() {
+        return Err(CalibrationError::InvalidProvenance(format!(
+            "{split}.acquisition_id must not be empty"
+        )));
+    }
+    if prov.run_id.trim().is_empty() {
+        return Err(CalibrationError::InvalidProvenance(format!(
+            "{split}.run_id must not be empty"
+        )));
+    }
+    if !is_valid_sha256_hex(&prov.source_digest_sha256) {
+        return Err(CalibrationError::InvalidProvenance(format!(
+            "{split}.source_digest_sha256 must be a 64-char hex SHA-256 digest"
+        )));
+    }
+    if prov.raw_units.time_unit.trim().is_empty()
+        || prov.raw_units.power_unit.trim().is_empty()
+        || prov.raw_units.temp_unit.trim().is_empty()
+        || prov.raw_units.duty_unit.trim().is_empty()
+    {
+        return Err(CalibrationError::InvalidProvenance(format!(
+            "{split}.raw_units fields must not be empty"
+        )));
+    }
+    let first_ns = samples[0].boot_ns;
+    let last_ns = samples[samples.len() - 1].boot_ns;
+    if prov.interval_start_ns != first_ns || prov.interval_end_ns != last_ns {
+        return Err(CalibrationError::InvalidProvenance(format!(
+            "{split} provenance interval [{}..{}] does not match samples [{}..{}]",
+            prov.interval_start_ns, prov.interval_end_ns, first_ns, last_ns
+        )));
+    }
+    if prov.rebased_from_start_ns.is_none() {
+        let computed = compute_series_source_digest_sha256(samples, &prov.raw_units);
+        if !prov.source_digest_sha256.eq_ignore_ascii_case(&computed) {
+            return Err(CalibrationError::InvalidProvenance(format!(
+                "{split}.source_digest_sha256 does not match immutable raw samples"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Calibrates `ThermalPlantParams` under an explicit [`CalibrationMode`] (`A3-RC-002`).
+///
+/// - In [`CalibrationMode::Certification`], requires verified independent `acquisition_id`,
+///   `run_id`, immutable `source_digest_sha256`, matching `raw_units`, non-overlapping intervals,
+///   and distinct relative-time trajectory content (rejecting rebased copies of the train series).
+/// - In [`CalibrationMode::Diagnostic`], computes numerical fit metrics with honest
+///   [`CalibrationStatus::DiagnosticOnly`] status (`holdout_independence_verified = false`).
+pub fn calibrate_thermal_plant_with_mode(
+    dataset: &CertifiedCalibrationDataset,
+    initial: ThermalPlantParams,
+    bounds: ParameterBounds,
+    thresholds: CalibrationThresholds,
+    max_iterations: usize,
+    mode: CalibrationMode,
+) -> Result<CalibrationReport, CalibrationError> {
+    validate_split("train", &dataset.train)?;
+    validate_split("holdout", &dataset.holdout)?;
+
+    if mode == CalibrationMode::Certification {
+        validate_series_provenance("train", &dataset.train, &dataset.train_provenance)?;
+        validate_series_provenance("holdout", &dataset.holdout, &dataset.holdout_provenance)?;
+        if dataset.train_provenance.raw_units != dataset.holdout_provenance.raw_units {
+            return Err(CalibrationError::InvalidProvenance(
+                "train and holdout raw_units must match".to_owned(),
+            ));
+        }
+        if dataset.train_provenance.acquisition_id == dataset.holdout_provenance.acquisition_id {
+            return Err(CalibrationError::DependentHoldout(
+                "train and holdout share identical acquisition_id".to_owned(),
+            ));
+        }
+        if dataset.train_provenance.run_id == dataset.holdout_provenance.run_id {
+            return Err(CalibrationError::DependentHoldout(
+                "train and holdout share identical run_id".to_owned(),
+            ));
+        }
+        if dataset
+            .train_provenance
+            .source_digest_sha256
+            .eq_ignore_ascii_case(&dataset.holdout_provenance.source_digest_sha256)
+        {
+            return Err(CalibrationError::DependentHoldout(
+                "train and holdout share identical immutable source_digest_sha256".to_owned(),
+            ));
+        }
+        let rel_train = compute_relative_trajectory_digest_sha256(&dataset.train);
+        let rel_holdout = compute_relative_trajectory_digest_sha256(&dataset.holdout);
+        if rel_train == rel_holdout {
+            return Err(CalibrationError::DependentHoldout(
+                "holdout trajectory is a timestamp-shifted duplicate of train trajectory"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    let plain = CalibrationDataset {
+        train: dataset.train.clone(),
+        holdout: dataset.holdout.clone(),
+    };
+    let mut report = calibrate_thermal_plant(&plain, initial, bounds, thresholds, max_iterations)?;
+    if mode == CalibrationMode::Certification {
+        report.holdout_independence_verified = true;
+        report.status = if report.thresholds_met {
+            CalibrationStatus::Certified
+        } else {
+            CalibrationStatus::Rejected
+        };
+    } else {
+        report.holdout_independence_verified = false;
+        report.status = CalibrationStatus::DiagnosticOnly;
+    }
+    Ok(report)
 }
 
 /// Generates a synthetic deterministic trajectory from `truth` for testing/self-verification.
@@ -948,5 +1536,299 @@ mod tests {
         let (m, _) = evaluate_trajectory(&truth, &extreme).unwrap();
         assert!(m.rmse_cpu_c.is_finite());
         assert!(m.combined_rmse_c.is_finite());
+    }
+
+    #[test]
+    fn ha3_06_rejects_overlapping_train_and_holdout_timestamps() {
+        let truth = ThermalPlantParams::default();
+        let train = generate_synthetic_trajectory(
+            &truth,
+            &[
+                (0, 45.0, 20.0, 25.0, 40, 20),
+                (5_000_000_000, 80.0, 40.0, 25.0, 70, 50),
+            ],
+        )
+        .expect("train");
+        let ds = CalibrationDataset {
+            train: train.clone(),
+            holdout: train,
+        };
+        let err = calibrate_thermal_plant(
+            &ds,
+            truth,
+            ParameterBounds::default(),
+            CalibrationThresholds::default(),
+            5,
+        )
+        .expect_err("overlapping train/holdout must be rejected");
+        assert!(matches!(
+            err,
+            CalibrationError::SplitTimestampOverlap { .. }
+        ));
+    }
+
+    #[test]
+    fn ha3_06_independent_rk4_reference_quantifies_backward_euler_underprediction() {
+        let p = ThermalPlantParams::default();
+        let amb = 25.0f64;
+        let p_cpu = 95.0f64;
+        let p_gpu = 40.0f64;
+        let fan_pct = 50u8;
+        let pump_pct = 50u8;
+        let fan_eff = 1.0 - (-2.0 * (f64::from(fan_pct) / 100.0)).exp();
+        let pump_eff = 1.0 - (-2.0 * (f64::from(pump_pct) / 100.0)).exp();
+        let r_sa = p.r_sink_to_amb_base_k_per_w
+            / (1.0 + p.fan_cooling_gain * fan_eff + p.pump_cooling_gain * pump_eff);
+
+        let deriv = |y: [f64; 3]| -> [f64; 3] {
+            let [tc, tg, ts] = y;
+            let dc = (p_cpu - (tc - ts) / p.r_cpu_to_sink_k_per_w) / p.c_cpu_j_per_k;
+            let dg = (p_gpu - (tg - ts) / p.r_gpu_to_sink_k_per_w) / p.c_gpu_j_per_k;
+            let ds = ((tc - ts) / p.r_cpu_to_sink_k_per_w + (tg - ts) / p.r_gpu_to_sink_k_per_w
+                - (ts - amb) / r_sa)
+                / p.c_sink_j_per_k;
+            [dc, dg, ds]
+        };
+
+        let mut y = [amb, amb, amb];
+        let mut obs = Vec::new();
+        let h = 0.01f64;
+        for sec in 0..=20u64 {
+            obs.push(ThermalObservation {
+                boot_ns: sec * 1_000_000_000,
+                cpu_power_w: p_cpu,
+                gpu_power_w: p_gpu,
+                ambient_temp_c: amb,
+                fan_duty_pct: fan_pct,
+                pump_duty_pct: pump_pct,
+                observed_cpu_temp_c: y[0],
+                observed_gpu_temp_c: y[1],
+            });
+            for _ in 0..100 {
+                let k1 = deriv(y);
+                let y2 = [
+                    y[0] + 0.5 * h * k1[0],
+                    y[1] + 0.5 * h * k1[1],
+                    y[2] + 0.5 * h * k1[2],
+                ];
+                let k2 = deriv(y2);
+                let y3 = [
+                    y[0] + 0.5 * h * k2[0],
+                    y[1] + 0.5 * h * k2[1],
+                    y[2] + 0.5 * h * k2[2],
+                ];
+                let k3 = deriv(y3);
+                let y4 = [y[0] + h * k3[0], y[1] + h * k3[1], y[2] + h * k3[2]];
+                let k4 = deriv(y4);
+                for idx in 0..3 {
+                    y[idx] += (h / 6.0) * (k1[idx] + 2.0 * k2[idx] + 2.0 * k3[idx] + k4[idx]);
+                }
+            }
+        }
+
+        let (metrics, _) = evaluate_trajectory(&p, &obs).expect("evaluate vs RK4");
+        assert!(
+            metrics.rmse_cpu_c < 1.0,
+            "RMSE vs independent RK4 too large: {}",
+            metrics.rmse_cpu_c
+        );
+        assert!(
+            metrics.max_underprediction_cpu_c > 0.0 && metrics.bias_cpu_c < 0.0,
+            "Backward Euler damping must measurably underpredict rising transient vs RK4 (bias={}, under={})",
+            metrics.bias_cpu_c,
+            metrics.max_underprediction_cpu_c
+        );
+        assert!(metrics.mae_cpu_c <= metrics.rmse_cpu_c + 1e-9);
+    }
+
+    #[test]
+    fn r4_identifiability_rejects_two_way_and_three_way_structural_collinearity() {
+        let truth = ThermalPlantParams::default();
+        let bounds = ParameterBounds::default();
+
+        let sched_2way: Vec<(u64, f64, f64, f64, u8, u8)> = (0..=40)
+            .map(|k| {
+                (
+                    k * 1_000_000_000,
+                    60.0 + (k % 5) as f64 * 10.0,
+                    30.0,
+                    25.0,
+                    100,
+                    100,
+                )
+            })
+            .collect();
+        let obs_2way = generate_synthetic_trajectory(&truth, &sched_2way).unwrap();
+        let id_2way = assess_identifiability(&truth, &bounds, &obs_2way, 1e-3).unwrap();
+        assert!(
+            !id_2way.identifiable,
+            "constant fan+pump schedule must be flagged structurally unidentifiable, got {id_2way:?}"
+        );
+
+        let sched_3way: Vec<(u64, f64, f64, f64, u8, u8)> = (0..=40)
+            .map(|k| {
+                let pump = if k < 20 { 30 } else { 90 };
+                (
+                    k * 1_000_000_000,
+                    50.0 + (k % 4) as f64 * 15.0,
+                    25.0 + (k % 3) as f64 * 10.0,
+                    25.0,
+                    80,
+                    pump,
+                )
+            })
+            .collect();
+        let obs_3way = generate_synthetic_trajectory(&truth, &sched_3way).unwrap();
+        let id_3way = assess_identifiability(&truth, &bounds, &obs_3way, 1e-3).unwrap();
+        assert!(
+            !id_3way.identifiable,
+            "3-way collinear constant-fan / varying-pump schedule must be rejected by Gram rank check, got {id_3way:?}"
+        );
+    }
+
+    #[test]
+    fn a3_rc_002_certified_holdout_independence_provenance_rebasing_and_diagnostic_status() {
+        let truth = ThermalPlantParams::default();
+        let bounds = ParameterBounds::default();
+        let thresholds = CalibrationThresholds::default();
+        let units = RawUnits::default();
+
+        let train_sched: Vec<(u64, f64, f64, f64, u8, u8)> = (0..=30)
+            .map(|k| {
+                let cpu_w = if k < 10 {
+                    30.0
+                } else if k < 20 {
+                    95.0
+                } else {
+                    55.0
+                };
+                let gpu_w = if k < 15 { 15.0 } else { 85.0 };
+                let fan = if k < 12 {
+                    35
+                } else if k < 22 {
+                    85
+                } else {
+                    55
+                };
+                let pump = if k < 8 {
+                    0
+                } else if k < 24 {
+                    75
+                } else {
+                    30
+                };
+                (k * 1_000_000_000, cpu_w, gpu_w, 25.0, fan, pump)
+            })
+            .collect();
+        let train = generate_synthetic_trajectory(&truth, &train_sched).unwrap();
+        let train_prov = SeriesProvenance {
+            acquisition_id: "acq-train-001".to_owned(),
+            run_id: "run-train-001".to_owned(),
+            source_digest_sha256: compute_series_source_digest_sha256(&train, &units),
+            interval_start_ns: train.first().unwrap().boot_ns,
+            interval_end_ns: train.last().unwrap().boot_ns,
+            raw_units: units.clone(),
+            rebased_from_start_ns: None,
+        };
+
+        let (rebased_holdout, rebased_prov) =
+            rebase_trajectory_preserving_provenance(&train, &train_prov, 500_000_000_000).unwrap();
+        assert_eq!(rebased_prov.acquisition_id, train_prov.acquisition_id);
+        assert_eq!(rebased_prov.run_id, train_prov.run_id);
+        assert_eq!(
+            rebased_prov.source_digest_sha256,
+            train_prov.source_digest_sha256
+        );
+        assert_eq!(rebased_prov.rebased_from_start_ns, Some(0));
+
+        let forged_holdout_prov = SeriesProvenance {
+            acquisition_id: "acq-forged-002".to_owned(),
+            run_id: "run-forged-002".to_owned(),
+            source_digest_sha256: compute_series_source_digest_sha256(&rebased_holdout, &units),
+            interval_start_ns: rebased_holdout.first().unwrap().boot_ns,
+            interval_end_ns: rebased_holdout.last().unwrap().boot_ns,
+            raw_units: units.clone(),
+            rebased_from_start_ns: None,
+        };
+        let shifted_dup_ds = CertifiedCalibrationDataset {
+            train: train.clone(),
+            holdout: rebased_holdout.clone(),
+            train_provenance: train_prov.clone(),
+            holdout_provenance: forged_holdout_prov,
+        };
+        assert!(matches!(
+            calibrate_thermal_plant_with_mode(
+                &shifted_dup_ds,
+                truth,
+                bounds,
+                thresholds,
+                5,
+                CalibrationMode::Certification
+            ),
+            Err(CalibrationError::DependentHoldout(_))
+        ));
+
+        let diag_rep = calibrate_thermal_plant_with_mode(
+            &shifted_dup_ds,
+            truth,
+            bounds,
+            thresholds,
+            5,
+            CalibrationMode::Diagnostic,
+        )
+        .expect("diagnostic mode succeeds with restricted status");
+        assert_eq!(diag_rep.status, CalibrationStatus::DiagnosticOnly);
+        assert!(!diag_rep.holdout_independence_verified);
+
+        let holdout_sched: Vec<(u64, f64, f64, f64, u8, u8)> = (0..=25)
+            .map(|k| {
+                let cpu_w = if k < 8 {
+                    70.0
+                } else if k < 18 {
+                    40.0
+                } else {
+                    105.0
+                };
+                let gpu_w = if k < 10 { 65.0 } else { 25.0 };
+                let fan = if k < 10 { 70 } else { 45 };
+                let pump = if k < 12 { 60 } else { 20 };
+                (
+                    1_000_000_000_000 + k * 1_000_000_000,
+                    cpu_w,
+                    gpu_w,
+                    24.0,
+                    fan,
+                    pump,
+                )
+            })
+            .collect();
+        let holdout = generate_synthetic_trajectory(&truth, &holdout_sched).unwrap();
+        let holdout_prov = SeriesProvenance {
+            acquisition_id: "acq-holdout-002".to_owned(),
+            run_id: "run-holdout-002".to_owned(),
+            source_digest_sha256: compute_series_source_digest_sha256(&holdout, &units),
+            interval_start_ns: holdout.first().unwrap().boot_ns,
+            interval_end_ns: holdout.last().unwrap().boot_ns,
+            raw_units: units,
+            rebased_from_start_ns: None,
+        };
+        let cert_ds = CertifiedCalibrationDataset {
+            train,
+            holdout,
+            train_provenance: train_prov,
+            holdout_provenance: holdout_prov,
+        };
+        let cert_rep = calibrate_thermal_plant_with_mode(
+            &cert_ds,
+            truth,
+            bounds,
+            thresholds,
+            5,
+            CalibrationMode::Certification,
+        )
+        .expect("independent holdout must certify");
+        assert_eq!(cert_rep.status, CalibrationStatus::Certified);
+        assert!(cert_rep.holdout_independence_verified);
+        assert!(cert_rep.thresholds_met);
     }
 }

@@ -409,15 +409,14 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
             if next_paren == cleaned_paren:
                 break
             cleaned_paren = next_paren
-        is_explicit_transition = EXPLICIT_TRANSITION_RE.search(line) is not None
+        cleaned = cleaned_paren.replace("`", "").replace("*", "")
+        is_explicit_transition = EXPLICIT_TRANSITION_RE.search(cleaned) is not None
         if not is_explicit_transition:
             if writestate_re is None or not (
                 writestate_re.search(line) is not None
                 and TRANSITION_RHS_CHECK_RE.search(cleaned_paren) is not None
             ):
                 continue
-
-        cleaned = cleaned_paren.replace("`", "").replace("*", "")
 
         seen_bad_states: set[str] = set()
 
@@ -643,6 +642,32 @@ EVIDENCE_SCHEMA_VERSION = 3
 EVIDENCE_SIGNING_DOMAIN = "UCC-RELEASE-EVIDENCE-V3"
 EVIDENCE_SIGNATURE_ALGORITHM = "hybrid-ed25519-ml-dsa-87"
 TRUST_ANCHORS_REL = "evidence/trust_anchors.json"
+CANDIDATE_MANIFEST_SCHEMA_VERSION = 1
+CANDIDATE_MANIFEST_SCHEMA_REL = "evidence/candidate_manifest.schema.json"
+CANDIDATE_ARTIFACT_KINDS: frozenset[str] = frozenset({"package", "driver", "tarball", "binary"})
+_CANDIDATE_MANIFEST_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "release_version",
+        "source_tree_sha",
+        "target_triple",
+        "features",
+        "toolchain",
+        "artifacts",
+        "required_suites",
+        "reused_components",
+        "evidence_refs",
+    }
+)
+_CANDIDATE_ARTIFACT_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"name", "kind", "target", "sha256", "path"}
+)
+_CANDIDATE_SUITE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"suite", "executable", "runner", "passed", "failed", "skipped", "skip_reasons"}
+)
+_CANDIDATE_REUSED_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"component_id", "source_tree_sha", "component_digest", "equivalence_basis", "evidence_ref"}
+)
 HEX_40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 HEX_64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 HEX_128_RE = re.compile(r"\A[0-9a-f]{128}\Z")
@@ -681,6 +706,9 @@ def canonical_evidence_payload(record: dict) -> bytes:
         _lp_bytes(str(record["artifact_sha256"]).encode("utf-8")),
         _lp_bytes(str(record["signer_key_id"]).encode("utf-8")),
     ]
+    if record.get("tested_source_tree_sha") is not None:
+        parts.append(_lp_bytes(b"tested_source_tree_sha"))
+        parts.append(_lp_bytes(str(record["tested_source_tree_sha"]).encode("utf-8")))
     return b"".join(parts)
 
 
@@ -1209,6 +1237,531 @@ def check_release_evidence_gate(
         errors.append(
             f"BLOCKED [{target_release}]: zero requirements matched target release `{target_release}`."
         )
+
+    return errors
+
+
+def _verify_candidate_evidence_ref(
+    *,
+    label: str,
+    evidence_rel: str,
+    repo_root: Path,
+    artifacts_dir: Path | None,
+    anchors: dict[str, dict],
+    expected_release_version: str | None,
+    expected_source_tree_sha: str | None,
+    expected_target_triple: str | None,
+    expected_component_digest: str | None = None,
+    artifact_by_rel: dict[str, dict] | None = None,
+    artifact_by_name: dict[str, dict] | None = None,
+    verify_bin: Path | None = None,
+    artifact_sha_cache: dict[Path, str] | None = None,
+) -> list[str]:
+    """Verify a signed hybrid ML-DSA-87 + Ed25519 evidence record bound to a candidate manifest or reused component."""
+    prefix = f"{label} (`{evidence_rel}`)"
+    if (
+        not isinstance(evidence_rel, str)
+        or not evidence_rel.startswith("evidence/")
+        or not evidence_rel.endswith(".evidence.json")
+    ):
+        return [f"{prefix}: evidence reference must be a relative `evidence/*.evidence.json` path."]
+    ev_path = _resolve_repo_relative_file(repo_root, evidence_rel)
+    if ev_path is None:
+        return [f"{prefix}: evidence file does not exist or escapes repo root."]
+    try:
+        rec = json.loads(ev_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"{prefix}: invalid evidence JSON ({exc})."]
+    if not isinstance(rec, dict):
+        return [f"{prefix}: evidence record must be a JSON object."]
+
+    errs: list[str] = []
+    sv = rec.get("schema_version")
+    if type(sv) is not int or sv != EVIDENCE_SCHEMA_VERSION:
+        errs.append(
+            f"{prefix}: unsupported schema_version `{sv}` (expected {EVIDENCE_SCHEMA_VERSION})."
+        )
+    req_id = rec.get("requirement_id")
+    if not isinstance(req_id, str) or not req_id.strip():
+        errs.append(f"{prefix}: missing non-empty `requirement_id`.")
+
+    rec_rel = rec.get("target_release")
+    if not isinstance(rec_rel, str) or not rec_rel.strip():
+        errs.append(f"{prefix}: missing non-empty `target_release`.")
+    elif expected_release_version is not None and rec_rel != expected_release_version:
+        errs.append(
+            f"{prefix}: target_release `{rec_rel}` != manifest release_version `{expected_release_version}`."
+        )
+
+    workflow = rec.get("workflow")
+    if not isinstance(workflow, str) or not workflow.strip():
+        errs.append(f"{prefix}: missing producing `workflow`.")
+    if rec.get("status") != "passed":
+        errs.append(f"{prefix}: status is `{rec.get('status')}` (must be `passed`).")
+
+    rev = rec.get("release_revision")
+    if not isinstance(rev, str) or not HEX_40_RE.match(rev):
+        errs.append(f"{prefix}: invalid 40-hex `release_revision`.")
+        rev_valid = False
+    else:
+        rev_valid = True
+
+    tested_sha_present = "tested_source_tree_sha" in rec and rec["tested_source_tree_sha"] is not None
+    tested_sha = rec.get("tested_source_tree_sha")
+    if tested_sha_present:
+        if not isinstance(tested_sha, str) or not HEX_40_RE.match(tested_sha):
+            errs.append(f"{prefix}: invalid 40-hex `tested_source_tree_sha`.")
+        elif expected_source_tree_sha is not None and tested_sha != expected_source_tree_sha:
+            errs.append(
+                f"{prefix}: tested_source_tree_sha `{tested_sha}` != expected source_tree_sha `{expected_source_tree_sha}`."
+            )
+    elif rev_valid and expected_source_tree_sha is not None and rev != expected_source_tree_sha:
+        errs.append(
+            f"{prefix}: release_revision `{rev}` != expected source_tree_sha `{expected_source_tree_sha}` "
+            "(post-source-tree evidence must bind via `tested_source_tree_sha`)."
+        )
+
+    rec_target = rec.get("target_triple")
+    if rec_target is not None:
+        if not isinstance(rec_target, str) or not rec_target.strip():
+            errs.append(f"{prefix}: `target_triple` must be a non-empty string when present.")
+        elif expected_target_triple is not None and rec_target != expected_target_triple:
+            errs.append(
+                f"{prefix}: target_triple `{rec_target}` != manifest target_triple `{expected_target_triple}`."
+            )
+
+    art_rel = rec.get("artifact_path")
+    art_sha = rec.get("artifact_sha256")
+    if not isinstance(art_rel, str) or not art_rel.strip() or not isinstance(art_sha, str) or not HEX_64_RE.match(art_sha):
+        errs.append(f"{prefix}: missing valid `artifact_path` / 64-hex `artifact_sha256`.")
+    else:
+        art_path = _resolve_repo_relative_file(repo_root, art_rel)
+        if art_path is None and artifacts_dir is not None:
+            art_path = _resolve_repo_relative_file(artifacts_dir, art_rel)
+        if art_path is None:
+            errs.append(f"{prefix}: artifact `{art_rel}` does not exist or escapes root.")
+        else:
+            try:
+                if artifact_sha_cache is not None and art_path in artifact_sha_cache:
+                    actual_sha = artifact_sha_cache[art_path]
+                else:
+                    with open(art_path, "rb") as art_fh:
+                        actual_sha = hashlib.file_digest(art_fh, "sha256").hexdigest()
+                    if artifact_sha_cache is not None:
+                        artifact_sha_cache[art_path] = actual_sha
+            except OSError as exc:
+                errs.append(f"{prefix}: unable to read artifact `{art_rel}` ({exc}).")
+            else:
+                if actual_sha != art_sha:
+                    errs.append(
+                        f"{prefix}: artifact SHA-256 mismatch for `{art_rel}` (declared `{art_sha}`, actual `{actual_sha}`)."
+                    )
+
+        if expected_component_digest is not None:
+            if art_sha != expected_component_digest:
+                errs.append(
+                    f"{prefix}: evidence artifact_sha256 `{art_sha}` != reused component_digest `{expected_component_digest}`."
+                )
+            rec_comp_digest = rec.get("component_digest")
+            if rec_comp_digest is not None and rec_comp_digest != expected_component_digest:
+                errs.append(
+                    f"{prefix}: evidence component_digest `{rec_comp_digest}` != reused component_digest `{expected_component_digest}`."
+                )
+
+        matched_art: dict | None = None
+        if artifact_by_rel is not None and art_rel in artifact_by_rel:
+            matched_art = artifact_by_rel[art_rel]
+        elif artifact_by_name is not None:
+            if art_rel in artifact_by_name:
+                matched_art = artifact_by_name[art_rel]
+            else:
+                art_basename = Path(art_rel).name
+                if art_basename in artifact_by_name:
+                    matched_art = artifact_by_name[art_basename]
+        if matched_art is not None and matched_art.get("sha256") != art_sha:
+            errs.append(
+                f"{prefix}: evidence artifact_sha256 `{art_sha}` != manifest artifact `{matched_art.get('name')}` sha256 `{matched_art.get('sha256')}`."
+            )
+
+    signer_id = rec.get("signer_key_id")
+    alg = rec.get("signature_algorithm")
+    ed_sig_hex = rec.get("ed25519_signature_hex")
+    ml_sig_hex = rec.get("ml_dsa_87_signature_hex")
+    if (
+        alg != EVIDENCE_SIGNATURE_ALGORITHM
+        or not isinstance(ed_sig_hex, str)
+        or not HEX_128_RE.match(ed_sig_hex)
+        or not isinstance(ml_sig_hex, str)
+        or not HEX_9254_RE.match(ml_sig_hex)
+    ):
+        errs.append(f"{prefix}: missing or invalid `{EVIDENCE_SIGNATURE_ALGORITHM}` hybrid signature.")
+    elif not isinstance(signer_id, str) or signer_id not in anchors:
+        errs.append(f"{prefix}: untrusted signer `{signer_id}`.")
+    else:
+        anchor = anchors[signer_id]
+        if anchor.get("status") != "active":
+            errs.append(f"{prefix}: signer `{signer_id}` is not active (status=`{anchor.get('status')}`).")
+        allowed_wfs = anchor.get("allowed_workflows")
+        if allowed_wfs is not None and (not isinstance(allowed_wfs, list) or workflow not in allowed_wfs):
+            errs.append(f"{prefix}: signer `{signer_id}` is not authorized for workflow `{workflow}`.")
+        if not errs:
+            payload = canonical_evidence_payload(rec)
+            ok, verify_err = _verify_hybrid_pqc_signature_detailed(
+                anchor["ed25519_public_key_hex"],
+                anchor["ml_dsa_87_public_key_hex"],
+                payload,
+                ed_sig_hex,
+                ml_sig_hex,
+                repo_root=repo_root,
+                pqc_verifier_bin=verify_bin,
+            )
+            if not ok:
+                suffix = f" ({verify_err})" if verify_err else ""
+                errs.append(
+                    f"{prefix}: hybrid ML-DSA-87 + Ed25519 signature verification failed for signer `{signer_id}`{suffix}."
+                )
+    return errs
+
+
+def check_candidate_manifest(
+    repo_root: Path,
+    manifest_path: Path,
+    *,
+    artifacts_dir: Path | None = None,
+    release_version: str | None = None,
+    verify_bin: Path | None = None,
+    trust_anchors_path: Path | None = None,
+) -> list[str]:
+    """Fail-closed validation of an immutable release candidate manifest (A4-RC-001)."""
+    if not manifest_path.is_file():
+        return [f"candidate manifest not found: `{manifest_path}`."]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"invalid candidate manifest JSON `{manifest_path}`: {exc}."]
+    if not isinstance(manifest, dict):
+        return [f"candidate manifest `{manifest_path}` must be a JSON object."]
+
+    errors: list[str] = []
+    unknown_keys = sorted(set(manifest.keys()) - _CANDIDATE_MANIFEST_ALLOWED_KEYS)
+    if unknown_keys:
+        errors.append(
+            f"candidate manifest `{manifest_path}` contains unsupported top-level key(s): {', '.join(unknown_keys)}."
+        )
+
+    sv = manifest.get("schema_version")
+    if type(sv) is not int or sv != CANDIDATE_MANIFEST_SCHEMA_VERSION:
+        errors.append(
+            f"candidate manifest unsupported schema_version `{sv}` (expected {CANDIDATE_MANIFEST_SCHEMA_VERSION})."
+        )
+
+    rv = manifest.get("release_version")
+    rv_valid: str | None = None
+    if not isinstance(rv, str) or rv.startswith("v") or not SEMVER_RELEASE_RE.match(rv):
+        errors.append(f"candidate manifest invalid semver `release_version`: `{rv}`.")
+    else:
+        rv_valid = rv
+        if release_version is not None and rv != release_version:
+            errors.append(
+                f"candidate manifest `release_version` `{rv}` != expected `{release_version}`."
+            )
+
+    source_sha = manifest.get("source_tree_sha")
+    source_sha_valid: str | None = None
+    if not isinstance(source_sha, str) or not HEX_40_RE.match(source_sha):
+        errors.append(f"candidate manifest invalid 40-hex `source_tree_sha`: `{source_sha}`.")
+    else:
+        source_sha_valid = source_sha
+
+    target_triple = manifest.get("target_triple")
+    target_triple_valid: str | None = None
+    if not isinstance(target_triple, str) or not target_triple.strip():
+        errors.append(f"candidate manifest missing non-empty `target_triple`.")
+    else:
+        target_triple_valid = target_triple
+
+    features = manifest.get("features")
+    if not isinstance(features, list):
+        errors.append("candidate manifest `features` must be an array of strings.")
+    else:
+        seen_features: set[str] = set()
+        for idx, feat in enumerate(features):
+            if not isinstance(feat, str) or not feat.strip():
+                errors.append(f"candidate manifest `features[{idx}]` must be a non-empty string.")
+            elif feat in seen_features:
+                errors.append(f"candidate manifest duplicate feature `{feat}`.")
+            else:
+                seen_features.add(feat)
+
+    toolchain = manifest.get("toolchain")
+    if not isinstance(toolchain, dict):
+        errors.append("candidate manifest `toolchain` must be an object.")
+    else:
+        tc_rust = toolchain.get("rust")
+        tc_cmake = toolchain.get("cmake_build_type")
+        if not isinstance(tc_rust, str) or not tc_rust.strip():
+            errors.append("candidate manifest `toolchain.rust` must be a non-empty string.")
+        if not isinstance(tc_cmake, str) or not tc_cmake.strip():
+            errors.append("candidate manifest `toolchain.cmake_build_type` must be a non-empty string.")
+
+    artifact_sha_cache: dict[Path, str] = {}
+    artifact_by_rel: dict[str, dict] = {}
+    artifact_by_name: dict[str, dict] = {}
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        errors.append("candidate manifest `artifacts` must be a non-empty array.")
+    else:
+        seen_art_names: set[str] = set()
+        seen_art_paths: set[str] = set()
+        for idx, art in enumerate(artifacts):
+            if not isinstance(art, dict):
+                errors.append(f"candidate manifest `artifacts[{idx}]` must be an object.")
+                continue
+            art_unknown = sorted(set(art.keys()) - _CANDIDATE_ARTIFACT_ALLOWED_KEYS)
+            if art_unknown:
+                errors.append(
+                    f"candidate manifest `artifacts[{idx}]` has unsupported key(s): {', '.join(art_unknown)}."
+                )
+            name = art.get("name")
+            kind = art.get("kind")
+            art_target = art.get("target")
+            art_sha = art.get("sha256")
+            art_path_rel = art.get("path")
+            art_label = name if isinstance(name, str) and name.strip() else f"artifacts[{idx}]"
+
+            if not isinstance(name, str) or not name.strip():
+                errors.append(f"candidate manifest `artifacts[{idx}]` missing non-empty `name`.")
+            elif name in seen_art_names:
+                errors.append(f"candidate manifest duplicate artifact name `{name}`.")
+            else:
+                seen_art_names.add(name)
+                artifact_by_name[name] = art
+
+            if not isinstance(kind, str) or kind not in CANDIDATE_ARTIFACT_KINDS:
+                errors.append(
+                    f"candidate manifest artifact `{art_label}` has invalid `kind` `{kind}` "
+                    f"(expected one of {sorted(CANDIDATE_ARTIFACT_KINDS)})."
+                )
+            if not isinstance(art_target, str) or not art_target.strip():
+                errors.append(f"candidate manifest artifact `{art_label}` missing non-empty `target`.")
+            elif target_triple_valid is not None and art_target != target_triple_valid:
+                errors.append(
+                    f"candidate manifest artifact `{art_label}` target `{art_target}` != manifest target_triple `{target_triple_valid}`."
+                )
+            if not isinstance(art_sha, str) or not HEX_64_RE.match(art_sha):
+                errors.append(f"candidate manifest artifact `{art_label}` has invalid 64-hex `sha256`.")
+
+            has_path = "path" in art and art_path_rel is not None
+            lookup_rel: str | None = None
+            if has_path:
+                if not isinstance(art_path_rel, str) or not art_path_rel.strip():
+                    errors.append(f"candidate manifest artifact `{art_label}` `path` must be a non-empty string.")
+                elif art_path_rel in seen_art_paths:
+                    errors.append(f"candidate manifest duplicate artifact path `{art_path_rel}`.")
+                else:
+                    seen_art_paths.add(art_path_rel)
+                    artifact_by_rel[art_path_rel] = art
+                    lookup_rel = art_path_rel
+            elif artifacts_dir is not None and isinstance(name, str) and name.strip():
+                lookup_rel = name
+
+            if lookup_rel is not None:
+                base_dir = artifacts_dir if artifacts_dir is not None else repo_root
+                resolved_art = _resolve_repo_relative_file(base_dir, lookup_rel)
+                if resolved_art is None:
+                    errors.append(
+                        f"candidate manifest artifact `{art_label}` (`{lookup_rel}`): file does not exist or escapes root `{base_dir}`."
+                    )
+                elif isinstance(art_sha, str) and HEX_64_RE.match(art_sha):
+                    try:
+                        with open(resolved_art, "rb") as fh:
+                            actual_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+                        artifact_sha_cache[resolved_art] = actual_sha
+                    except OSError as exc:
+                        errors.append(
+                            f"candidate manifest artifact `{art_label}` (`{lookup_rel}`): unable to read file ({exc})."
+                        )
+                    else:
+                        if actual_sha != art_sha:
+                            errors.append(
+                                f"candidate manifest artifact `{art_label}` (`{lookup_rel}`): SHA-256 mismatch "
+                                f"(declared `{art_sha}`, actual `{actual_sha}`)."
+                            )
+
+    required_suites = manifest.get("required_suites")
+    if not isinstance(required_suites, list) or not required_suites:
+        errors.append("candidate manifest `required_suites` must be a non-empty array.")
+    else:
+        for idx, suite_entry in enumerate(required_suites):
+            if not isinstance(suite_entry, dict):
+                errors.append(f"candidate manifest `required_suites[{idx}]` must be an object.")
+                continue
+            s_unknown = sorted(set(suite_entry.keys()) - _CANDIDATE_SUITE_ALLOWED_KEYS)
+            if s_unknown:
+                errors.append(
+                    f"candidate manifest `required_suites[{idx}]` has unsupported key(s): {', '.join(s_unknown)}."
+                )
+            suite_name = suite_entry.get("suite")
+            executable = suite_entry.get("executable")
+            runner = suite_entry.get("runner")
+            passed = suite_entry.get("passed")
+            failed = suite_entry.get("failed")
+            skipped = suite_entry.get("skipped")
+            skip_reasons = suite_entry.get("skip_reasons")
+            s_label = suite_name if isinstance(suite_name, str) and suite_name.strip() else f"required_suites[{idx}]"
+
+            if not isinstance(suite_name, str) or not suite_name.strip():
+                errors.append(f"candidate manifest `required_suites[{idx}]` missing non-empty `suite`.")
+            if not isinstance(executable, str) or not executable.strip():
+                errors.append(f"candidate manifest suite `{s_label}` missing non-empty `executable`.")
+            if not isinstance(runner, str) or not runner.strip():
+                errors.append(f"candidate manifest suite `{s_label}` missing non-empty `runner`.")
+            if type(passed) is not int or passed <= 0:
+                errors.append(f"candidate manifest suite `{s_label}` `passed` must be an integer > 0 (got `{passed}`).")
+            if type(failed) is not int or failed != 0:
+                errors.append(f"candidate manifest suite `{s_label}` `failed` must be 0 (got `{failed}`).")
+            if type(skipped) is not int or skipped < 0:
+                errors.append(f"candidate manifest suite `{s_label}` `skipped` must be an integer >= 0 (got `{skipped}`).")
+            if not isinstance(skip_reasons, list):
+                errors.append(f"candidate manifest suite `{s_label}` `skip_reasons` must be an array of strings.")
+            else:
+                valid_reasons = 0
+                for r_idx, reason in enumerate(skip_reasons):
+                    if (
+                        not isinstance(reason, str)
+                        or not reason.strip()
+                        or PLACEHOLDER_TOKEN_RE.search(reason) is not None
+                    ):
+                        errors.append(
+                            f"candidate manifest suite `{s_label}` `skip_reasons[{r_idx}]` must be a non-empty, non-placeholder string."
+                        )
+                    else:
+                        valid_reasons += 1
+                if type(skipped) is int and skipped > 0 and valid_reasons == 0:
+                    errors.append(
+                        f"candidate manifest suite `{s_label}` has skipped={skipped} > 0 without explicit non-empty `skip_reasons`."
+                    )
+
+    reused_components = manifest.get("reused_components", [])
+    if reused_components is None:
+        reused_components = []
+    if not isinstance(reused_components, list):
+        errors.append("candidate manifest `reused_components` must be an array when present.")
+        reused_components = []
+
+    evidence_refs = manifest.get("evidence_refs")
+    if not isinstance(evidence_refs, list):
+        errors.append("candidate manifest `evidence_refs` must be an array of relative paths.")
+        evidence_refs = []
+
+    needs_trust_anchors = bool(evidence_refs) or bool(reused_components)
+    anchors: dict[str, dict] = {}
+    anchors_ok = True
+    if needs_trust_anchors:
+        if trust_anchors_path is not None:
+            anchors, anchor_errs = _load_trust_anchors(trust_anchors_path)
+        else:
+            resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
+            if resolved_ta is None:
+                anchor_errs = [
+                    f"trust anchors file `{TRUST_ANCHORS_REL}` does not resolve inside repo root."
+                ]
+            else:
+                anchors, anchor_errs = _load_trust_anchors(resolved_ta)
+        if anchor_errs:
+            anchors_ok = False
+            errors.extend(f"candidate manifest: {e}" for e in anchor_errs)
+
+    seen_ev_refs: set[str] = set()
+    for idx, ev_rel in enumerate(evidence_refs):
+        if not isinstance(ev_rel, str) or not ev_rel.strip():
+            errors.append(f"candidate manifest `evidence_refs[{idx}]` must be a non-empty string.")
+            continue
+        if ev_rel in seen_ev_refs:
+            errors.append(f"candidate manifest duplicate evidence_ref `{ev_rel}`.")
+            continue
+        seen_ev_refs.add(ev_rel)
+        if anchors_ok:
+            errors.extend(
+                _verify_candidate_evidence_ref(
+                    label="candidate manifest evidence",
+                    evidence_rel=ev_rel,
+                    repo_root=repo_root,
+                    artifacts_dir=artifacts_dir,
+                    anchors=anchors,
+                    expected_release_version=rv_valid,
+                    expected_source_tree_sha=source_sha_valid,
+                    expected_target_triple=target_triple_valid,
+                    artifact_by_rel=artifact_by_rel,
+                    artifact_by_name=artifact_by_name,
+                    verify_bin=verify_bin,
+                    artifact_sha_cache=artifact_sha_cache,
+                )
+            )
+
+    seen_comp_ids: set[str] = set()
+    for idx, comp in enumerate(reused_components):
+        if not isinstance(comp, dict):
+            errors.append(f"candidate manifest `reused_components[{idx}]` must be an object.")
+            continue
+        c_unknown = sorted(set(comp.keys()) - _CANDIDATE_REUSED_ALLOWED_KEYS)
+        if c_unknown:
+            errors.append(
+                f"candidate manifest `reused_components[{idx}]` has unsupported key(s): {', '.join(c_unknown)}."
+            )
+        comp_id = comp.get("component_id")
+        comp_sha = comp.get("source_tree_sha")
+        comp_digest = comp.get("component_digest")
+        eq_basis = comp.get("equivalence_basis")
+        comp_ev_ref = comp.get("evidence_ref")
+        c_label = comp_id if isinstance(comp_id, str) and comp_id.strip() else f"reused_components[{idx}]"
+
+        if not isinstance(comp_id, str) or not comp_id.strip():
+            errors.append(f"candidate manifest `reused_components[{idx}]` missing non-empty `component_id`.")
+        elif comp_id in seen_comp_ids:
+            errors.append(f"candidate manifest duplicate reused component_id `{comp_id}`.")
+        else:
+            seen_comp_ids.add(comp_id)
+
+        comp_sha_valid: str | None = None
+        if not isinstance(comp_sha, str) or not HEX_40_RE.match(comp_sha):
+            errors.append(f"candidate manifest reused component `{c_label}` invalid 40-hex `source_tree_sha`.")
+        else:
+            comp_sha_valid = comp_sha
+
+        comp_digest_valid: str | None = None
+        if not isinstance(comp_digest, str) or not HEX_64_RE.match(comp_digest):
+            errors.append(f"candidate manifest reused component `{c_label}` invalid 64-hex `component_digest`.")
+        else:
+            comp_digest_valid = comp_digest
+
+        if (
+            not isinstance(eq_basis, str)
+            or not eq_basis.strip()
+            or PLACEHOLDER_TOKEN_RE.search(eq_basis) is not None
+        ):
+            errors.append(
+                f"candidate manifest reused component `{c_label}` missing non-empty, non-placeholder `equivalence_basis`."
+            )
+
+        if not isinstance(comp_ev_ref, str) or not comp_ev_ref.strip():
+            errors.append(f"candidate manifest reused component `{c_label}` missing non-empty `evidence_ref`.")
+        elif anchors_ok:
+            errors.extend(
+                _verify_candidate_evidence_ref(
+                    label=f"candidate manifest reused component `{c_label}`",
+                    evidence_rel=comp_ev_ref,
+                    repo_root=repo_root,
+                    artifacts_dir=artifacts_dir,
+                    anchors=anchors,
+                    expected_release_version=rv_valid,
+                    expected_source_tree_sha=comp_sha_valid,
+                    expected_target_triple=target_triple_valid,
+                    expected_component_digest=comp_digest_valid,
+                    verify_bin=verify_bin,
+                    artifact_sha_cache=artifact_sha_cache,
+                )
+            )
 
     return errors
 
@@ -2563,6 +3116,9 @@ def check_repo_consistency(
     trust_anchors_path: Path | None = None,
     expected_revision: str | None = None,
     pqc_verifier_bin: Path | None = None,
+    candidate_manifest_path: Path | None = None,
+    artifacts_dir: Path | None = None,
+    release_version: str | None = None,
 ) -> list[str]:
     errors: list[str] = []
 
@@ -2875,6 +3431,19 @@ def check_repo_consistency(
         elif toml_data is not None:
             errors.extend(check_release_evidence_gate(toml_data, target_release, repo_root=repo_root, trust_anchors_path=trust_anchors_path, expected_revision=expected_revision, pqc_verifier_bin=pqc_verifier_bin))
 
+    # 10. Optional immutable candidate manifest verification (A4-RC-001)
+    if candidate_manifest_path is not None:
+        errors.extend(
+            check_candidate_manifest(
+                repo_root,
+                candidate_manifest_path,
+                artifacts_dir=artifacts_dir,
+                release_version=release_version if release_version is not None else target_release,
+                verify_bin=pqc_verifier_bin,
+                trust_anchors_path=trust_anchors_path,
+            )
+        )
+
     return errors
 
 
@@ -2946,7 +3515,19 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional path to `ucc-e6-verify` binary for hybrid ML-DSA-87 + Ed25519 verification.",
     )
+    parser.add_argument(
+        "--candidate-manifest",
+        default=None,
+        help="Optional path to immutable candidate-manifest.json (schema_version=1) for release-gate/auto verification.",
+    )
+    parser.add_argument(
+        "--artifacts-dir",
+        default=None,
+        help="Optional directory containing built candidate artifacts referenced by --candidate-manifest.",
+    )
     args = parser.parse_args(argv)
+    if args.artifacts_dir is not None and args.candidate_manifest is None:
+        parser.error("--artifacts-dir requires --candidate-manifest")
     if args.mode == "design":
         if args.target_release is not None:
             parser.error("--target-release is only valid with --mode release-gate")
@@ -2958,13 +3539,15 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--expected-revision is not valid with --mode design")
         if args.pqc_verifier is not None:
             parser.error("--pqc-verifier is not valid with --mode design")
+        if args.candidate_manifest is not None:
+            parser.error("--candidate-manifest is only valid with --mode release-gate or --mode auto")
         effective_mode = "design"
         effective_target = None
         is_prerelease = False
     elif args.mode == "release-gate":
         if args.release_version is not None:
             parser.error("--release-version is only valid with --mode auto")
-        if not args.target_release:
+        if not args.target_release and not args.candidate_manifest:
             parser.error("--target-release is required with --mode release-gate")
         effective_mode = "release-gate"
         effective_target = args.target_release
@@ -2986,16 +3569,43 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--trust-anchors must be a non-empty path")
     if args.pqc_verifier is not None and not args.pqc_verifier.strip():
         parser.error("--pqc-verifier must be a non-empty path")
+    if args.candidate_manifest is not None and not args.candidate_manifest.strip():
+        parser.error("--candidate-manifest must be a non-empty path")
+    if args.artifacts_dir is not None and not args.artifacts_dir.strip():
+        parser.error("--artifacts-dir must be a non-empty path")
     if args.expected_revision is not None and not HEX_40_RE.match(args.expected_revision):
         parser.error("--expected-revision must be a 40-character lowercase hex Git commit SHA")
-    errors = check_repo_consistency(
-        Path(args.repo_root).resolve(),
-        mode=effective_mode,
-        target_release=effective_target,
-        trust_anchors_path=Path(args.trust_anchors).resolve() if args.trust_anchors is not None else None,
-        expected_revision=args.expected_revision,
-        pqc_verifier_bin=Path(args.pqc_verifier).resolve() if args.pqc_verifier is not None else None,
+
+    repo_root_resolved = Path(args.repo_root).resolve()
+    ta_resolved = Path(args.trust_anchors).resolve() if args.trust_anchors is not None else None
+    pqc_resolved = Path(args.pqc_verifier).resolve() if args.pqc_verifier is not None else None
+    cm_resolved = Path(args.candidate_manifest).resolve() if args.candidate_manifest is not None else None
+    art_dir_resolved = Path(args.artifacts_dir).resolve() if args.artifacts_dir is not None else None
+    norm_release_version = (
+        args.release_version.strip().lstrip("v") if args.release_version is not None else None
     )
+
+    if effective_mode == "release-gate" and effective_target is None and cm_resolved is not None:
+        errors = check_candidate_manifest(
+            repo_root_resolved,
+            cm_resolved,
+            artifacts_dir=art_dir_resolved,
+            release_version=norm_release_version,
+            verify_bin=pqc_resolved,
+            trust_anchors_path=ta_resolved,
+        )
+    else:
+        errors = check_repo_consistency(
+            repo_root_resolved,
+            mode=effective_mode,
+            target_release=effective_target,
+            trust_anchors_path=ta_resolved,
+            expected_revision=args.expected_revision,
+            pqc_verifier_bin=pqc_resolved,
+            candidate_manifest_path=cm_resolved,
+            artifacts_dir=art_dir_resolved,
+            release_version=norm_release_version,
+        )
     if errors:
         for err in errors:
             print(
@@ -3003,7 +3613,9 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
         return 1
-    if effective_mode == "release-gate":
+    if effective_mode == "release-gate" and effective_target is None and cm_resolved is not None:
+        print(f"Candidate manifest gate ({cm_resolved.name}): PASS")
+    elif effective_mode == "release-gate":
         print(f"Release evidence gate ({effective_target}): PASS")
     elif is_prerelease:
         print(

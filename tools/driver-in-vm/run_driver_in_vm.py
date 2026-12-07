@@ -36,16 +36,41 @@ EXPECTED_GUEST_TESTS = (
 KVER_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 
 OBS_LINE_RE = re.compile(r"^UWCC_OBS:([A-Z]) ([0-9A-F]{4}) ([0-9A-F]{4})$")
+MAX_TIMEOUT_SECS = 600
+MAX_SERIAL_LINES = 200_000
+MAX_SERIAL_BYTES = 32 * 1024 * 1024
+MAX_OBS_LOG_BYTES = 16 * 1024 * 1024
 DMESG_BAD_PATTERNS = [
     "BUG:",
     "Oops:",
     "WARNING: CPU:",
     "Call Trace:",
     "general protection fault",
-    "KASAN",
-    "UBSAN",
-    "lockdep",
+    "BUG: KASAN:",
+    "BUG: KCSAN:",
+    "UBSAN:",
+    "KFENCE:",
+    "KMSAN:",
+    "ACPI Error:",
+    "AE_AML_",
+    "detected stalls",
+    "blocked for more than",
+    "possible circular locking",
+    "lockdep_rcu_suspicious",
+    "soft lockup",
+    "hard LOCKUP",
+    "BUG: sleeping function",
+    "slab-out-of-bounds",
+    "use-after-free",
+    "Kernel panic",
+    "INFO: possible irq lock inversion",
+    "INFO: inconsistent lock state",
+    "INFO: suspicious RCU usage",
+    "BUG: unable to handle",
+    "NULL pointer dereference",
 ]
+MAX_QMP_BUF_BYTES = 1024 * 1024
+MAX_QMP_MESSAGES = 1000
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -101,7 +126,7 @@ def resolve_busybox() -> pathlib.Path:
 
 
 def discover_elf_deps(binary: pathlib.Path) -> list[tuple[pathlib.Path, str]]:
-    res = subprocess.run(["ldd", str(binary)], capture_output=True, text=True)
+    res = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, timeout=15)
     combined = f"{res.stdout}\n{res.stderr}"
     if "not a dynamic executable" in combined or "statically linked" in combined:
         return []
@@ -159,6 +184,7 @@ def create_cpio_newc(staging: pathlib.Path, out_gz: pathlib.Path) -> None:
         ["cpio", "-o", "-H", "newc", "--quiet"],
         cwd=staging,
         input=cpio_input.encode("utf-8"),
+        timeout=60,
     )
     with out_gz.open("wb") as raw_f:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz:
@@ -262,21 +288,35 @@ poweroff -f
 
 def extract_between(text: str, begin_marker: str, end_marker: str) -> str:
     b = text.find(begin_marker)
-    e = text.find(end_marker)
-    if b == -1 or e == -1 or e <= b:
+    if b == -1:
+        raise RuntimeError(f"missing markers {begin_marker} .. {end_marker} in guest serial output")
+    e = text.find(end_marker, b + len(begin_marker))
+    if e == -1 or e <= b:
         raise RuntimeError(f"missing markers {begin_marker} .. {end_marker} in guest serial output")
     return text[b + len(begin_marker) : e].strip()
 
 
-def parse_and_verify_observer_log(obs_path: pathlib.Path) -> dict[str, Any]:
-    raw_lines = [ln.strip() for ln in obs_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-    events: list[dict[str, str]] = []
-    for ln in raw_lines:
-        m = OBS_LINE_RE.match(ln)
-        if not m:
-            raise RuntimeError(f"unexpected host observer line on port 0x502: {ln!r}")
-        events.append({"tag": m.group(1), "addr": m.group(2), "val": m.group(3)})
+EXPECTED_RESTORE_PHASES = (
+    "deadman_c03_timeout",
+    "deadman_sigkill_restore",
+    "pm_suspend_resume_restore",
+)
+TOKEN_KV_RE = re.compile(r"\b(tok[1-5])=(\d+)\b")
 
+
+def verify_causal_vm_restore(
+    events: list[dict[str, str]],
+    guest_report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Causally links each verified VM restore phase to independent host EC observer events (A3-RC-004).
+
+    Rejects:
+    - clustered restore pairs without intervening manual fan activation;
+    - duplicate phase markers in guest_report;
+    - out-of-window restore events (when explicit causal windows are supplied);
+    - wrong phase or non-monotonic C03 token ordering;
+    - absence of physical manual->auto EC state progress.
+    """
     tuples = [(e["tag"], e["addr"], e["val"]) for e in events]
     for required in (
         ("P", "0000", "0003"),
@@ -295,30 +335,165 @@ def parse_and_verify_observer_log(obs_path: pathlib.Path) -> dict[str, Any]:
         if required not in tuples:
             raise RuntimeError(f"host observer missing expected event {required}; saw {tuples}")
 
-    # Count distinct autonomous auto-fan restore sequences emitted by uwcc-rs:
-    # uwcc_ec_restore_fan_auto_locked writes 0x07C6 <- 0x00 followed by 0x0751 <- 0x00.
+    # Track physical EC state transitions and causal manual->auto restore episodes.
+    ec_state: dict[str, int] = {"07C6": 0, "0751": 0}
     restore_pairs = 0
-    ec_state: dict[str, int] = {}
+    causal_episodes: list[dict[str, Any]] = []
+    manual_entered_idx: int | None = None
+    manual_c6_val = 0
+    manual_51_val = 0
     prev_was_c6_zero = False
-    for tag, addr, val in tuples:
+    prev_was_c6_zero_from_manual = False
+
+    for idx, (tag, addr, val) in enumerate(tuples):
         if tag == "W":
-            ec_state[addr] = int(val, 16)
+            ival = int(val, 16)
+            was_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0xF0) != 0)
+            ec_state[addr] = ival
+            now_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0xF0) != 0)
+            if now_manual and manual_entered_idx is None:
+                manual_entered_idx = idx
+            if now_manual:
+                manual_c6_val = ec_state.get("07C6", 0)
+                manual_51_val = ec_state.get("0751", 0)
+
             if addr == "07C6" and val == "0000":
                 prev_was_c6_zero = True
+                prev_was_c6_zero_from_manual = was_manual or (manual_entered_idx is not None)
             elif addr == "0751" and val == "0000" and prev_was_c6_zero:
                 restore_pairs += 1
+                had_physical_progress = prev_was_c6_zero_from_manual and (manual_entered_idx is not None)
+                causal_episodes.append(
+                    {
+                        "restore_idx": idx,
+                        "manual_start_idx": manual_entered_idx,
+                        "manual_c6": manual_c6_val,
+                        "manual_51": manual_51_val,
+                        "physical_progress": had_physical_progress,
+                    }
+                )
+                manual_entered_idx = None
+                manual_c6_val = 0
+                manual_51_val = 0
                 prev_was_c6_zero = False
+                prev_was_c6_zero_from_manual = False
             else:
                 prev_was_c6_zero = False
+                prev_was_c6_zero_from_manual = False
         else:
             prev_was_c6_zero = False
+            prev_was_c6_zero_from_manual = False
 
     if restore_pairs < 4:
         raise RuntimeError(f"expected >= 4 auto-fan restore pairs on host observer, observed {restore_pairs}")
 
+    # Every one of the first 3 tested phases MUST demonstrate physical manual->auto progress
+    # (rejects clustered pairs and no-op restores over already-auto EC state).
+    progress_episodes = [ep for ep in causal_episodes if ep["physical_progress"]]
+    if len(progress_episodes) < len(EXPECTED_RESTORE_PHASES):
+        raise RuntimeError(
+            f"clustered or no-progress restore pairs detected: only {len(progress_episodes)} "
+            f"of {len(EXPECTED_RESTORE_PHASES)} required manual->auto physical progress episodes observed"
+        )
+    # Reject clustered duplicate restores inside the first 3 episodes.
+    for ep_idx, ep in enumerate(causal_episodes[: len(EXPECTED_RESTORE_PHASES)]):
+        if not ep["physical_progress"]:
+            raise RuntimeError(
+                f"restore episode #{ep_idx + 1} at event {ep['restore_idx']} lacked physical manual->auto progress (clustered/no-op restore)"
+            )
+    # Verify phase-specific manual signatures appear in strict causal order:
+    # Phase 1 (timeout): 0x0751=0x40; Phase 2 (SIGKILL): 0x0751=0x80; Phase 3 (PM S3): 0x0751=0x40.
+    expected_51_seq = (0x40, 0x80, 0x40)
+    actual_51_seq = tuple(ep["manual_51"] & 0xC0 for ep in progress_episodes[:3])
+    if actual_51_seq != expected_51_seq:
+        raise RuntimeError(
+            f"causal phase order mismatch on host observer: expected 0x0751 sequence "
+            f"{[hex(x) for x in expected_51_seq]}, observed {[hex(x) for x in actual_51_seq]}"
+        )
+
+    # Cross-check guest_report phase uniqueness, order, C03 monotonic tokens, and optional causal windows.
+    phase_witnesses: list[dict[str, Any]] = []
+    if guest_report is not None:
+        tests = guest_report.get("tests")
+        if not isinstance(tests, list):
+            raise RuntimeError("guest_report.tests must be a list")
+        seen_names: set[str] = set()
+        phase_positions: dict[str, int] = {}
+        tokens: dict[str, int] = {}
+        for pos, item in enumerate(tests):
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise RuntimeError(f"malformed guest_report test entry at index {pos}")
+            name = item["name"]
+            if name in seen_names:
+                raise RuntimeError(f"duplicate phase marker in guest_report: {name!r}")
+            seen_names.add(name)
+            if name in EXPECTED_RESTORE_PHASES:
+                phase_positions[name] = pos
+                detail = str(item.get("detail", ""))
+                for k, v in TOKEN_KV_RE.findall(detail):
+                    if k in tokens:
+                        raise RuntimeError(f"duplicate C03 token marker {k!r} in guest_report")
+                    tokens[k] = int(v)
+
+        # Verify strict phase order in guest_report.
+        for req_phase in EXPECTED_RESTORE_PHASES:
+            if req_phase not in phase_positions:
+                raise RuntimeError(f"missing required restore phase {req_phase!r} in guest_report")
+        ordered_pos = [phase_positions[p] for p in EXPECTED_RESTORE_PHASES]
+        if ordered_pos != sorted(ordered_pos):
+            raise RuntimeError(
+                f"wrong restore phase order in guest_report: {phase_positions}"
+            )
+
+        # Verify strict monotonic C03 token progression tok1 < tok2 < tok3 < tok4 < tok5 when present.
+        present_tok_keys = [k for k in ("tok1", "tok2", "tok3", "tok4", "tok5") if k in tokens]
+        if len(present_tok_keys) < 5:
+            raise RuntimeError(
+                f"incomplete C03 causal tokens in guest_report (expected tok1..tok5, got {present_tok_keys})"
+            )
+        tok_vals = [tokens[k] for k in ("tok1", "tok2", "tok3", "tok4", "tok5")]
+        if not all(tok_vals[i] < tok_vals[i + 1] for i in range(len(tok_vals) - 1)):
+            raise RuntimeError(f"non-monotonic C03 token sequence in guest_report: {tokens}")
+
+        # Verify optional explicit causal windows (if emitted/supplied).
+        windows = guest_report.get("causal_windows")
+        if windows is not None:
+            if not isinstance(windows, dict):
+                raise RuntimeError("guest_report.causal_windows must be a dict")
+            for idx_p, phase_name in enumerate(EXPECTED_RESTORE_PHASES):
+                win = windows.get(phase_name)
+                if not isinstance(win, dict):
+                    raise RuntimeError(f"missing causal window for phase {phase_name!r}")
+                lo = win.get("start_event_idx")
+                hi = win.get("end_event_idx")
+                if not isinstance(lo, int) or not isinstance(hi, int) or lo > hi:
+                    raise RuntimeError(f"invalid causal window bounds for {phase_name!r}: {win}")
+                r_idx = progress_episodes[idx_p]["restore_idx"]
+                if not (lo <= r_idx <= hi):
+                    raise RuntimeError(
+                        f"out-of-window restore for {phase_name!r}: restore_idx={r_idx} not in [{lo}, {hi}]"
+                    )
+
+        phase_token_map = {
+            "deadman_c03_timeout": tokens["tok1"],
+            "deadman_sigkill_restore": tokens["tok3"],
+            "pm_suspend_resume_restore": tokens["tok4"],
+        }
+        for idx_p, phase_name in enumerate(EXPECTED_RESTORE_PHASES):
+            ep = progress_episodes[idx_p]
+            phase_witnesses.append(
+                {
+                    "phase": phase_name,
+                    "c03_token": phase_token_map[phase_name],
+                    "manual_start_idx": ep["manual_start_idx"],
+                    "restore_idx": ep["restore_idx"],
+                    "physical_progress": True,
+                }
+            )
+
     final_c6 = ec_state.get("07C6", -1)
     final_51 = ec_state.get("0751", -1)
-    if (final_c6 & 0x04) != 0 or (final_51 & 0xC0) != 0:
+    if (final_c6 & 0x07) != 0 or (final_51 & 0xF0) != 0:
         raise RuntimeError(
             f"final EC fan state not in auto mode: 0x07C6=0x{final_c6:02x} 0x0751=0x{final_51:02x}"
         )
@@ -326,18 +501,36 @@ def parse_and_verify_observer_log(obs_path: pathlib.Path) -> dict[str, Any]:
     return {
         "total_events": len(events),
         "auto_fan_restore_pairs": restore_pairs,
+        "physical_progress_episodes": len(progress_episodes),
+        "causal_phase_witnesses": phase_witnesses,
         "final_ec_07c6": f"0x{final_c6:02x}",
         "final_ec_0751": f"0x{final_51:02x}",
         "events": events,
     }
 
 
+def parse_and_verify_observer_log(
+    obs_path: pathlib.Path,
+    guest_report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    raw_lines = [ln.strip() for ln in obs_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    events: list[dict[str, str]] = []
+    for ln in raw_lines:
+        m = OBS_LINE_RE.match(ln)
+        if not m:
+            raise RuntimeError(f"unexpected host observer line on port 0x502: {ln!r}")
+        events.append({"tag": m.group(1), "addr": m.group(2), "val": m.group(3)})
+    return verify_causal_vm_restore(events, guest_report=guest_report)
+
+
 def qmp_suspend_wakeup_watcher(
     qmp_sock: pathlib.Path,
     stop_ev: threading.Event,
     qmp_state: dict[str, Any],
+    state_lock: threading.Lock,
+    connect_timeout_s: float = 30.0,
 ) -> None:
-    deadline = time.monotonic() + 8.0
+    deadline = time.monotonic() + connect_timeout_s
     sock: socket.socket | None = None
     while not stop_ev.is_set() and time.monotonic() < deadline:
         if qmp_sock.exists():
@@ -354,17 +547,20 @@ def qmp_suspend_wakeup_watcher(
             time.sleep(0.05)
 
     if sock is None:
-        qmp_state["error"] = "timed out waiting for QMP socket"
+        with state_lock:
+            qmp_state["error"] = "timed out waiting for QMP socket"
         return
 
     try:
         with sock:
-            sock.settimeout(None)
+            sock.settimeout(5.0)
             buf = b""
             greeted = False
             quit_sent = False
             while not stop_ev.is_set():
-                if greeted and not quit_sent and qmp_state.get("request_quit"):
+                with state_lock:
+                    req_quit = bool(qmp_state.get("request_quit"))
+                if greeted and not quit_sent and req_quit:
                     sock.sendall(b'{"execute":"quit"}\n')
                     quit_sent = True
                 rdy, _, _ = select.select([sock], [], [], 0.1)
@@ -374,6 +570,10 @@ def qmp_suspend_wakeup_watcher(
                 if not chunk:
                     break
                 buf += chunk
+                if len(buf) > MAX_QMP_BUF_BYTES:
+                    with state_lock:
+                        qmp_state["error"] = f"QMP line buffer exceeded {MAX_QMP_BUF_BYTES} bytes"
+                    return
                 while b"\n" in buf:
                     raw_line, buf = buf.split(b"\n", 1)
                     line = raw_line.decode("utf-8", errors="replace").strip()
@@ -381,24 +581,32 @@ def qmp_suspend_wakeup_watcher(
                         continue
                     if not greeted:
                         greeted = True
-                        qmp_state["greeting"] = line
+                        with state_lock:
+                            qmp_state["greeting"] = line
                         sock.sendall(b'{"execute":"qmp_capabilities"}\n')
                         continue
-                    qmp_state.setdefault("messages", []).append(line)
+                    with state_lock:
+                        msgs = qmp_state.setdefault("messages", [])
+                        if len(msgs) < MAX_QMP_MESSAGES:
+                            msgs.append(line)
                     try:
                         msg = json.loads(line)
                     except json.JSONDecodeError:
                         continue
                     ev = msg.get("event")
                     if ev == "SUSPEND":
-                        qmp_state["suspend_observed"] = True
-                        time.sleep(0.5)
+                        with state_lock:
+                            qmp_state["suspend_observed"] = True
+                        if stop_ev.wait(0.5):
+                            break
                         sock.sendall(b'{"execute":"system_wakeup"}\n')
                     elif ev == "WAKEUP":
-                        qmp_state["wakeup_observed"] = True
+                        with state_lock:
+                            qmp_state["wakeup_observed"] = True
     except OSError as exc:
         if not stop_ev.is_set():
-            qmp_state["error"] = str(exc)
+            with state_lock:
+                qmp_state["error"] = str(exc)
 
 
 def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
@@ -437,13 +645,14 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             ["make", "-j2", f"KVER={kver}", f"KDIR={kdir}", "modules"],
             cwd=modbuild,
             check=True,
+            timeout=300,
         )
         uwcc_ko = modbuild / "uwcc_rs.ko"
         uwcc_ko_sha256 = sha256_file(uwcc_ko)
 
         # 2. Decompress wmi.ko from matching host kernel package
         wmi_ko = workdir / "wmi.ko"
-        wmi_bytes = subprocess.check_output(["zstd", "-dc", str(wmi_zst)])
+        wmi_bytes = subprocess.check_output(["zstd", "-dc", str(wmi_zst)], timeout=60)
         wmi_ko.write_bytes(wmi_bytes)
 
         # 3. Compile clean-room ACPI SSDT AML with iasl (wrap table header in workdir)
@@ -458,7 +667,7 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             "}\n"
         )
         asl_copy.write_text(asl_wrapped, encoding="utf-8")
-        subprocess.run(["iasl", "-p", str(workdir / "uwcc_vm_ssdt"), str(asl_copy)], check=True)
+        subprocess.run(["iasl", "-p", str(workdir / "uwcc_vm_ssdt"), str(asl_copy)], check=True, timeout=60)
         aml_path = workdir / "uwcc_vm_ssdt.aml"
         ssdt_sha256 = sha256_file(aml_path)
 
@@ -477,6 +686,7 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
                 str(PROBE_C_PATH),
             ],
             check=True,
+            timeout=60,
         )
 
         # 5. Build initramfs
@@ -522,6 +732,7 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             ]
         )
 
+        state_lock = threading.Lock()
         qmp_state: dict[str, Any] = {
             "suspend_observed": False,
             "wakeup_observed": False,
@@ -529,9 +740,10 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             "error": None,
         }
         qmp_stop = threading.Event()
+        qmp_connect_timeout = min(30.0, max(8.0, float(args.timeout) / 2.0))
         qmp_thread = threading.Thread(
             target=qmp_suspend_wakeup_watcher,
-            args=(qmp_sock, qmp_stop, qmp_state),
+            args=(qmp_sock, qmp_stop, qmp_state, state_lock, qmp_connect_timeout),
             daemon=True,
         )
         qmp_thread.start()
@@ -546,17 +758,32 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             errors="replace",
         )
         serial_lines: list[str] = []
-        done_seen_at: list[float] = []
+        serial_bytes = 0
+        serial_truncated = False
+        saw_init_done = False
+        saw_power_down = False
+        done_seen_at: float | None = None
 
         def _drain_serial() -> None:
+            nonlocal serial_bytes, serial_truncated, saw_init_done, saw_power_down, done_seen_at
             assert proc.stdout is not None
-            for ln in proc.stdout:
-                serial_lines.append(ln)
-                if (
-                    "===UWCC_DRIVER_VM_INIT_DONE:" in ln
-                    or ("reboot: Power down" in ln and any("===UWCC_DRIVER_VM_INIT_DONE:" in x for x in serial_lines))
-                ) and not done_seen_at and ("reboot: Power down" in ln or any("reboot: Power down" in x for x in serial_lines)):
-                    done_seen_at.append(time.monotonic())
+            while True:
+                ln = proc.stdout.readline(65536)
+                if not ln:
+                    break
+                with state_lock:
+                    if "===UWCC_DRIVER_VM_INIT_DONE:" in ln:
+                        saw_init_done = True
+                    if "reboot: Power down" in ln:
+                        saw_power_down = True
+                    if saw_init_done and saw_power_down and done_seen_at is None:
+                        done_seen_at = time.monotonic()
+                    ln_bytes = len(ln.encode("utf-8", errors="replace"))
+                    if len(serial_lines) < MAX_SERIAL_LINES and serial_bytes + ln_bytes <= MAX_SERIAL_BYTES:
+                        serial_lines.append(ln)
+                        serial_bytes += ln_bytes
+                    else:
+                        serial_truncated = True
 
         serial_thread = threading.Thread(target=_drain_serial, daemon=True)
         serial_thread.start()
@@ -565,17 +792,51 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             deadline = time.monotonic() + float(args.timeout)
             while proc.poll() is None:
                 now = time.monotonic()
-                if done_seen_at and (now - done_seen_at[0]) >= 1.5 and not qmp_state["request_quit"]:
-                    qmp_state["request_quit"] = True
+                if obs_log.exists() and obs_log.stat().st_size > MAX_OBS_LOG_BYTES:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise RuntimeError(
+                        f"observer log exceeded {MAX_OBS_LOG_BYTES}-byte live safety cap"
+                    )
+                with state_lock:
+                    qmp_err = qmp_state["error"]
+                    done_ts = done_seen_at
+                    is_truncated = serial_truncated
+                    if done_ts is not None and (now - done_ts) >= 1.5 and not qmp_state["request_quit"]:
+                        qmp_state["request_quit"] = True
+                if is_truncated:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise RuntimeError(
+                        f"VM serial output exceeded cap ({MAX_SERIAL_LINES} lines / {MAX_SERIAL_BYTES} bytes)"
+                    )
+                if qmp_err:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise RuntimeError(f"QMP watcher failed during VM run: {qmp_err}")
                 if now >= deadline:
                     proc.kill()
-                    proc.wait(timeout=5)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                     serial_thread.join(timeout=2.0)
                     qmp_stop.set()
                     qmp_thread.join(timeout=2.0)
-                    tail = "\n".join("".join(serial_lines).splitlines()[-80:])
+                    with state_lock:
+                        tail = "\n".join("".join(serial_lines).splitlines()[-80:])
+                        qmp_snap = dict(qmp_state)
                     raise RuntimeError(
-                        f"QEMU timed out after {args.timeout}s (qmp={qmp_state}). Tail:\n{tail}"
+                        f"QEMU timed out after {args.timeout}s (qmp={qmp_snap}). Tail:\n{tail}"
                     )
                 time.sleep(0.1)
         finally:
@@ -588,7 +849,12 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             serial_thread.join(timeout=2.0)
             qmp_stop.set()
             qmp_thread.join(timeout=2.0)
-        serial_out = "".join(serial_lines)
+        with state_lock:
+            if serial_truncated:
+                raise RuntimeError(
+                    f"VM serial output exceeded cap ({MAX_SERIAL_LINES} lines / {MAX_SERIAL_BYTES} bytes)"
+                )
+            serial_out = "".join(serial_lines)
         if proc.returncode != 0:
             tail = "\n".join(serial_out.splitlines()[-80:])
             raise RuntimeError(f"QEMU exited with code {proc.returncode}. Tail:\n{tail}")
@@ -636,15 +902,26 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"kernel dmesg reported unsafe diagnostics {bad_hits}:\n{dmesg_text}")
         if "uwcc_rs: dead-man switch restored automatic EC fan control" not in dmesg_text:
             raise RuntimeError("expected dead-man auto-restore log missing from guest dmesg")
+        if getattr(args, "require_debug_kernel", False):
+            debug_markers = (
+                "kasan: KernelAddressSanitizer initialized",
+                "Lock dependency validator:",
+            )
+            if not any(m in dmesg_text for m in debug_markers):
+                raise RuntimeError("debug kernel required (--require-debug-kernel) but KASAN/lockdep markers absent in dmesg")
+        if obs_log.stat().st_size > MAX_OBS_LOG_BYTES:
+            raise RuntimeError(f"observer log exceeds safety bound ({MAX_OBS_LOG_BYTES} bytes)")
 
-        if not qmp_state["suspend_observed"] or not qmp_state["wakeup_observed"]:
-            raise RuntimeError(f"QMP ACPI S3 SUSPEND/WAKEUP witness incomplete: {qmp_state}")
+        with state_lock:
+            qmp_snap_final = dict(qmp_state)
+        if not qmp_snap_final["suspend_observed"] or not qmp_snap_final["wakeup_observed"]:
+            raise RuntimeError(f"QMP ACPI S3 SUSPEND/WAKEUP witness incomplete: {qmp_snap_final}")
 
-        observer_summary = parse_and_verify_observer_log(obs_log)
+        observer_summary = parse_and_verify_observer_log(obs_log, guest_report=guest_report)
         observer_summary["qmp_acpi_s3_suspend_observed"] = True
         observer_summary["qmp_acpi_s3_wakeup_observed"] = True
 
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True, timeout=15).strip()
         summary: dict[str, Any] = {
             "schema_version": 1,
             "requirement_id": "STAND.DRIVER",
@@ -652,7 +929,7 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             "host_device_passthrough": False,
             "git_revision": revision,
             "guest_kernel_release": kver,
-            "qemu_version": subprocess.check_output([str(qemu_bin), "--version"], env=qemu_env, text=True)
+            "qemu_version": subprocess.check_output([str(qemu_bin), "--version"], env=qemu_env, text=True, timeout=15)
             .splitlines()[0]
             .strip(),
             "qemu_accel": accel,
@@ -714,19 +991,19 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=90, help="QEMU timeout in seconds")
     parser.add_argument("--report-out", type=pathlib.Path, default=None, help="Path to write deterministic JSON report")
     parser.add_argument("--keep-workdir", action="store_true", help="Keep temporary VM build directory for debugging")
+    parser.add_argument("--require-debug-kernel", action="store_true", help="Fail if guest dmesg does not show KASAN/lockdep debug kernel markers")
     args = parser.parse_args()
-    if args.timeout <= 0:
-        parser.error("--timeout must be a positive integer")
+    if args.timeout <= 0 or args.timeout > MAX_TIMEOUT_SECS:
+        parser.error(f"--timeout must be between 1 and {MAX_TIMEOUT_SECS} seconds")
 
     try:
         summary = run_driver_in_vm(args)
+        text = json.dumps(summary, indent=2) + "\n"
+        if args.report_out is not None:
+            _write_report_atomic(args.report_out, text)
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-
-    text = json.dumps(summary, indent=2) + "\n"
-    if args.report_out is not None:
-        _write_report_atomic(args.report_out, text)
     print(
         f"PASS STAND.DRIVER: {len(summary['guest_report']['tests'])} guest suites, "
         f"{summary['independent_host_observer']['auto_fan_restore_pairs']} independent EC auto-restore pairs, "

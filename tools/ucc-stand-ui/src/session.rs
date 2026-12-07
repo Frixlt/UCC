@@ -2,7 +2,9 @@
 //! Interactive Simulation Stand session (`STAND.TUI`, `STAND.GUI`, `STAND.REPLAY`, `STAND.TIME-TRAVEL`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -63,6 +65,332 @@ pub enum StandUiError {
     UnknownFaultId(u64),
     #[error("invalid action parameter: {0}")]
     InvalidActionParameter(String),
+}
+
+/// Unified operation/playback lifecycle phase shared by GUI (`server.rs`) and TUI (`tui.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackPhase {
+    Idle,
+    Playing,
+    Paused,
+    Completed,
+    Stopped,
+    Failed,
+}
+
+impl PlaybackPhase {
+    /// Returns `true` only while playback is actively executing steps.
+    pub const fn is_playing(self) -> bool {
+        matches!(self, Self::Playing)
+    }
+
+    /// Canonical uppercase status badge label for TUI and GUI surfaces.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::Playing => "PLAYING",
+            Self::Paused => "PAUSED",
+            Self::Completed => "COMPLETED",
+            Self::Stopped => "STOPPED",
+            Self::Failed => "FAILED",
+        }
+    }
+}
+
+/// Unified operation status snapshot shared across GUI JSON (`/api/state`) and TUI status bars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationStatus {
+    pub phase: PlaybackPhase,
+    pub playing: bool,
+    pub last_completed_steps: u64,
+}
+
+impl OperationStatus {
+    pub const fn idle() -> Self {
+        Self {
+            phase: PlaybackPhase::Idle,
+            playing: false,
+            last_completed_steps: 0,
+        }
+    }
+
+    pub const fn playing(completed_steps: u64) -> Self {
+        Self {
+            phase: PlaybackPhase::Playing,
+            playing: true,
+            last_completed_steps: completed_steps,
+        }
+    }
+
+    pub const fn completed(completed_steps: u64) -> Self {
+        Self {
+            phase: PlaybackPhase::Completed,
+            playing: false,
+            last_completed_steps: completed_steps,
+        }
+    }
+
+    pub const fn paused(completed_steps: u64) -> Self {
+        Self {
+            phase: PlaybackPhase::Paused,
+            playing: false,
+            last_completed_steps: completed_steps,
+        }
+    }
+
+    pub const fn stopped(completed_steps: u64) -> Self {
+        Self {
+            phase: PlaybackPhase::Stopped,
+            playing: false,
+            last_completed_steps: completed_steps,
+        }
+    }
+
+    pub const fn failed(completed_steps: u64) -> Self {
+        Self {
+            phase: PlaybackPhase::Failed,
+            playing: false,
+            last_completed_steps: completed_steps,
+        }
+    }
+
+    pub fn begin_playing(&mut self) {
+        self.phase = PlaybackPhase::Playing;
+        self.playing = true;
+        self.last_completed_steps = 0;
+    }
+
+    pub fn record_step(&mut self) {
+        self.last_completed_steps = self.last_completed_steps.saturating_add(1);
+    }
+
+    pub fn mark_completed(&mut self, completed_steps: u64) {
+        self.phase = PlaybackPhase::Completed;
+        self.playing = false;
+        self.last_completed_steps = completed_steps;
+    }
+
+    pub fn mark_paused(&mut self) {
+        self.phase = PlaybackPhase::Paused;
+        self.playing = false;
+    }
+
+    pub fn mark_stopped(&mut self) {
+        self.phase = PlaybackPhase::Stopped;
+        self.playing = false;
+    }
+
+    pub fn mark_failed(&mut self) {
+        self.phase = PlaybackPhase::Failed;
+        self.playing = false;
+    }
+
+    pub fn mark_idle(&mut self) {
+        self.phase = PlaybackPhase::Idle;
+        self.playing = false;
+    }
+}
+
+impl Default for OperationStatus {
+    fn default() -> Self {
+        Self::idle()
+    }
+}
+
+/// Cooperative signal observed by [`PlaybackClock`] between deterministic playback steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackSignal {
+    Continue,
+    Pause,
+    Stop,
+}
+
+struct PlaybackControlInner {
+    paused: AtomicBool,
+    stopped: AtomicBool,
+    status: Mutex<OperationStatus>,
+}
+
+/// Cloneable cooperative pause/stop/resume control handle shared with [`PlaybackClock`].
+#[derive(Clone)]
+pub struct PlaybackControl {
+    inner: Arc<PlaybackControlInner>,
+}
+
+impl fmt::Debug for PlaybackControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlaybackControl")
+            .field("paused", &self.is_paused())
+            .field("stopped", &self.is_stopped())
+            .field("status", &self.status())
+            .finish()
+    }
+}
+
+impl Default for PlaybackControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlaybackControl {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(PlaybackControlInner {
+                paused: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+                status: Mutex::new(OperationStatus::idle()),
+            }),
+        }
+    }
+
+    /// Requests cooperative pause on the next playback step boundary.
+    pub fn pause(&self) {
+        self.inner.paused.store(true, Ordering::Release);
+    }
+
+    /// Clears a pending pause request so playback may continue or resume.
+    pub fn resume(&self) {
+        self.inner.paused.store(false, Ordering::Release);
+        self.inner.stopped.store(false, Ordering::Release);
+    }
+
+    /// Requests cooperative stop on the next playback step boundary.
+    pub fn stop(&self) {
+        self.inner.stopped.store(true, Ordering::Release);
+        self.inner.paused.store(false, Ordering::Release);
+    }
+
+    /// Clears both pause and stop flags before starting a fresh playback burst.
+    pub fn reset_signals(&self) {
+        self.inner.paused.store(false, Ordering::Release);
+        self.inner.stopped.store(false, Ordering::Release);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.inner.paused.load(Ordering::Acquire)
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.inner.stopped.load(Ordering::Acquire)
+    }
+
+    /// Evaluates the current cooperative control signal (`Stop` takes precedence over `Pause`).
+    pub fn signal(&self) -> PlaybackSignal {
+        if self.is_stopped() {
+            PlaybackSignal::Stop
+        } else if self.is_paused() {
+            PlaybackSignal::Pause
+        } else {
+            PlaybackSignal::Continue
+        }
+    }
+
+    /// Returns a snapshot of the live unified [`OperationStatus`].
+    pub fn status(&self) -> OperationStatus {
+        self.inner
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Publishes an updated unified [`OperationStatus`].
+    pub fn set_status(&self, status: OperationStatus) {
+        *self
+            .inner
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
+    }
+}
+
+type StepPacingHook = Box<dyn FnMut(u64, &OperationStatus, &PlaybackControl) + Send>;
+
+/// Deterministic step-clock and cooperative playback coordinator shared by GUI and TUI.
+pub struct PlaybackClock {
+    control: PlaybackControl,
+    step_hook: Option<StepPacingHook>,
+}
+
+impl fmt::Debug for PlaybackClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlaybackClock")
+            .field("control", &self.control)
+            .field("has_step_hook", &self.step_hook.is_some())
+            .finish()
+    }
+}
+
+impl Default for PlaybackClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlaybackClock {
+    pub fn new() -> Self {
+        Self {
+            control: PlaybackControl::new(),
+            step_hook: None,
+        }
+    }
+
+    pub fn with_control(control: PlaybackControl) -> Self {
+        Self {
+            control,
+            step_hook: None,
+        }
+    }
+
+    /// Attaches a deterministic step-pacing hook invoked at step 0 (on entering `Playing`)
+    /// and after each completed step before checking the cooperative pause/stop signal.
+    pub fn with_step_hook<F>(mut self, hook: F) -> Self
+    where
+        F: FnMut(u64, &OperationStatus, &PlaybackControl) + Send + 'static,
+    {
+        self.step_hook = Some(Box::new(hook));
+        self
+    }
+
+    /// Returns a cloneable [`PlaybackControl`] handle for observing status or signaling pause/stop/resume.
+    pub fn control(&self) -> PlaybackControl {
+        self.control.clone()
+    }
+
+    pub fn pause(&self) {
+        self.control.pause();
+    }
+
+    pub fn resume(&self) {
+        self.control.resume();
+    }
+
+    pub fn stop(&self) {
+        self.control.stop();
+    }
+
+    pub fn reset_signals(&self) {
+        self.control.reset_signals();
+    }
+
+    pub fn status(&self) -> OperationStatus {
+        self.control.status()
+    }
+
+    pub fn set_status(&self, status: OperationStatus) {
+        self.control.set_status(status);
+    }
+
+    /// Publishes `status`, runs the deterministic step hook (if any), and returns the cooperative signal.
+    pub fn on_step(&mut self, completed_steps: u64, status: &OperationStatus) -> PlaybackSignal {
+        self.control.set_status(status.clone());
+        if let Some(hook) = self.step_hook.as_mut() {
+            hook(completed_steps, status, &self.control);
+        }
+        self.control.signal()
+    }
 }
 
 /// Captured immutable frame in a branch timeline.
@@ -521,6 +849,97 @@ impl StandSession {
             }
         }
         Ok(())
+    }
+
+    /// Executes a bounded interactive playback burst of `steps` using the shared [`PlaybackClock`],
+    /// transitioning cleanly through `Playing` -> `Completed` / `Paused` / `Stopped` / `Failed`
+    /// without leaving `playing == true` after completion and preserving atomic rollback on error.
+    pub fn play_steps(
+        &mut self,
+        steps: usize,
+        clock: &mut PlaybackClock,
+    ) -> Result<OperationStatus, StandUiError> {
+        if steps == 0 {
+            let mut failed = clock.status();
+            failed.mark_failed();
+            clock.set_status(failed);
+            return Err(StandUiError::InvalidActionParameter(
+                "play steps must be >= 1".to_owned(),
+            ));
+        }
+        if steps > MAX_PLAY_BURST_STEPS {
+            let mut failed = clock.status();
+            failed.mark_failed();
+            clock.set_status(failed);
+            return Err(StandUiError::InvalidActionParameter(format!(
+                "play steps {steps} exceeds maximum burst ({MAX_PLAY_BURST_STEPS})"
+            )));
+        }
+        if let Err(err) = self.ensure_frame_capacity_for_steps(steps) {
+            let mut failed = clock.status();
+            failed.mark_failed();
+            clock.set_status(failed);
+            return Err(err);
+        }
+
+        let (orig_cursor, orig_frames_len) = {
+            let branch = self
+                .branches
+                .get(&self.active_branch)
+                .expect("active branch must exist");
+            (branch.cursor, branch.frames.len())
+        };
+
+        clock.reset_signals();
+        let mut status = OperationStatus::playing(0);
+        match clock.on_step(0, &status) {
+            PlaybackSignal::Continue => {}
+            PlaybackSignal::Pause => {
+                status.mark_paused();
+                clock.set_status(status.clone());
+                return Ok(status);
+            }
+            PlaybackSignal::Stop => {
+                status.mark_stopped();
+                clock.set_status(status.clone());
+                return Ok(status);
+            }
+        }
+
+        for step_idx in 1..=steps {
+            if let Err(err) = self.step_forward() {
+                let branch = self
+                    .branches
+                    .get_mut(&self.active_branch)
+                    .expect("active branch must exist");
+                let restored = SimRuntime::try_restore(&branch.frames[orig_cursor].snapshot)
+                    .map_err(StandUiError::RestoreFailed)?;
+                self.runtime = restored;
+                branch.frames.truncate(orig_frames_len);
+                branch.cursor = orig_cursor;
+                let failed = OperationStatus::failed(0);
+                clock.set_status(failed);
+                return Err(err);
+            }
+            status.record_step();
+            match clock.on_step(step_idx as u64, &status) {
+                PlaybackSignal::Continue => {}
+                PlaybackSignal::Pause => {
+                    status.mark_paused();
+                    clock.set_status(status.clone());
+                    return Ok(status);
+                }
+                PlaybackSignal::Stop => {
+                    status.mark_stopped();
+                    clock.set_status(status.clone());
+                    return Ok(status);
+                }
+            }
+        }
+
+        status.mark_completed(steps as u64);
+        clock.set_status(status.clone());
+        Ok(status)
     }
 
     /// Seeks to any recorded `step` index on the active branch, restoring bit-exact `WorldSnapshot`.

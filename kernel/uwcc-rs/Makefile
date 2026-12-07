@@ -102,6 +102,7 @@ endif
 install: modules_install
 
 dkms-install:
+	@test -n "$(PACKAGE_VERSION)" || { echo "ERROR: PACKAGE_VERSION is empty" >&2; exit 1; }
 	install -d "$(DKMS_SRC_DIR)/include/uapi" "$(DKMS_SRC_DIR)/src"
 	install -m 0644 "$(SRC_DIR)/Kbuild" "$(SRC_DIR)/Makefile" "$(SRC_DIR)/dkms.conf" "$(DKMS_SRC_DIR)/"
 	install -m 0644 "$(SRC_DIR)/include/uapi/uwcc.h" "$(DKMS_SRC_DIR)/include/uapi/"
@@ -118,5 +119,6 @@ dkms-install:
 	dkms install -m "$(PACKAGE_NAME)" -v "$(PACKAGE_VERSION)" -k "$(KVER)"
 
 dkms-remove:
+	@test -n "$(PACKAGE_VERSION)" || { echo "ERROR: PACKAGE_VERSION is empty" >&2; exit 1; }
 	dkms remove -m "$(PACKAGE_NAME)" -v "$(PACKAGE_VERSION)" --all || true
 	rm -rf "$(DKMS_SRC_DIR)"

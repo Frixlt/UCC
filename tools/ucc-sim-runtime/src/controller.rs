@@ -211,6 +211,20 @@ impl ProfileTxController {
         let tx_id = self.state.next_tx_id;
         self.state.next_tx_id = self.state.next_tx_id.saturating_add(1);
 
+        if self.state.health == ControllerHealth::Poisoned {
+            self.state.last_tx_entries.clear();
+            self.state.last_tx_outcome = Some(TxOutcome::Rejected);
+            return ProfileTxReport {
+                tx_id,
+                outcome: TxOutcome::Rejected,
+                entries: Vec::new(),
+                diagnostics: vec![TxDiagnostic::DispatchRejected {
+                    resource: ResourceKey::FanMode,
+                    reason: "controller is poisoned; rejecting transaction".to_owned(),
+                }],
+            };
+        }
+
         if steps.is_empty() {
             let mut diagnostics = Vec::new();
             if !auth.authorized {
@@ -647,7 +661,7 @@ impl ProfileTxController {
         ports: &mut SimExecutionPorts,
         ec_stuck_in_d_state: bool,
     ) -> ControllerHealth {
-        if ec_stuck_in_d_state {
+        if self.state.health == ControllerHealth::Poisoned || ec_stuck_in_d_state {
             self.state.health = ControllerHealth::Poisoned;
             self.state.thermal_state = ThermalSafetyState::Unknown;
             return self.state.health;

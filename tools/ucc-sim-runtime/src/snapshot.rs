@@ -12,15 +12,39 @@ use serde::{Deserialize, Serialize};
 use crate::controller::ControllerState;
 use crate::fault::FaultState;
 use crate::math::{digest_to_hex, DetRng, Sha256Hasher};
-use crate::ports::{ExecutionState, HardwareState, PersistenceState};
+use crate::plant::{AdversarialPlantEnvelope, PLANT_SNAPSHOT_RESOURCE_KEY};
+use crate::ports::{ExecutionState, HardwareState, PersistenceState, ResourceKey};
 use crate::scheduler::SchedulerState;
 use crate::solver::Verdict;
+use crate::trace::BlackBoxRingBuffer;
 
-/// Schema version embedded in every `WorldSnapshot` for forward/backward compatibility checks.
-pub const WORLD_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+/// Legacy partial snapshot schema version supported strictly for read-only inspection / migration.
+pub const WORLD_SNAPSHOT_LEGACY_SCHEMA_VERSION: u32 = 1;
+
+/// Schema version embedded in every complete `WorldSnapshot` checkpoint (A3-RC-001).
+pub const WORLD_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+
+/// Completeness classification of a deserialized [`WorldSnapshot`] (A3-RC-001).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CheckpointCompleteness {
+    /// Full v2 checkpoint containing validated plant, scheduler, clock, fault, and replay states.
+    Complete,
+    /// Legacy v1 partial snapshot suitable only for inspection or migration, never deterministic continuation.
+    LegacyPartial { missing_sections: Vec<String> },
+}
+
+/// Result of inspecting a snapshot JSON payload via [`WorldSnapshot::inspect_json`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotInspection {
+    pub snapshot: WorldSnapshot,
+    pub completeness: CheckpointCompleteness,
+    pub continuation_allowed: bool,
+}
 
 /// Active session and deterministic PRNG lineage stored in `WorldSnapshot::session_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionState {
     pub seed: u64,
     pub scenario_id: String,
@@ -30,6 +54,7 @@ pub struct SessionState {
 
 /// Oracle invariant audit state stored in `WorldSnapshot::oracle_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleState {
     pub verdict: Verdict,
     pub audits_performed: u64,
@@ -54,8 +79,18 @@ impl Default for OracleState {
     }
 }
 
-/// Unified canonical Mode A `WorldSnapshot` with all 8 mandatory sections (P0-04 / C09).
+/// Hard pre-parse byte ceiling for [`WorldSnapshot::from_json`] (HA3-10 / HA3-11).
+pub const MAX_SNAPSHOT_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+/// Unified canonical Mode A `WorldSnapshot` checkpoint (P0-04 / C09 / A3-RC-001).
+///
+/// Schema v2 embeds `plant_state` and `replay_state` as first-class mandatory sections.
+/// Both fields carry `#[serde(default)]` strictly so legacy v1 partial snapshots can be
+/// loaded through [`WorldSnapshot::inspect_json`] with an explicit
+/// [`CheckpointCompleteness::LegacyPartial`] status; [`WorldSnapshot::from_json`] and
+/// `SimRuntime::try_restore` fail closed unless all sections are present and validated.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorldSnapshot {
     pub schema_version: u32,
     pub hardware_state: HardwareState,
@@ -66,6 +101,10 @@ pub struct WorldSnapshot {
     pub fault_state: FaultState,
     pub session_state: SessionState,
     pub oracle_state: OracleState,
+    #[serde(default)]
+    pub plant_state: Option<AdversarialPlantEnvelope>,
+    #[serde(default)]
+    pub replay_state: Option<BlackBoxRingBuffer>,
 }
 
 impl WorldSnapshot {
@@ -86,5 +125,119 @@ impl WorldSnapshot {
     /// Computes the lowercase 64-character hex SHA-256 digest of the canonical snapshot.
     pub fn digest_sha256_hex(&self) -> String {
         digest_to_hex(&self.digest_sha256())
+    }
+
+    /// Validates that this snapshot is a complete v2 checkpoint eligible for deterministic
+    /// continuation (`SimRuntime::try_restore`). Fails closed on legacy v1 snapshots, missing
+    /// `plant_state` or `replay_state`, conflicting legacy embedded plant keys, invalid plant
+    /// parameters/temperatures, duplicate scheduler keys, or invalid fault state.
+    pub fn validate_complete(&self) -> Result<(), String> {
+        if self.schema_version != WORLD_SNAPSHOT_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported WorldSnapshot schema_version {} for deterministic continuation (expected {WORLD_SNAPSHOT_SCHEMA_VERSION}; use inspect_json for legacy v{WORLD_SNAPSHOT_LEGACY_SCHEMA_VERSION} inspection)",
+                self.schema_version
+            ));
+        }
+        if self
+            .hardware_state
+            .resources
+            .contains_key(&ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()))
+        {
+            return Err(format!(
+                "v{WORLD_SNAPSHOT_SCHEMA_VERSION} WorldSnapshot must not carry legacy embedded resource key {PLANT_SNAPSHOT_RESOURCE_KEY}"
+            ));
+        }
+        let plant = self.plant_state.as_ref().ok_or_else(|| {
+            "incomplete WorldSnapshot: missing mandatory plant_state section".to_owned()
+        })?;
+        plant
+            .params
+            .validate()
+            .map_err(|e| format!("invalid plant_state.params in WorldSnapshot: {e}"))?;
+        if !plant.cpu_temp_c.is_finite()
+            || !plant.gpu_temp_c.is_finite()
+            || !plant.heatsink_temp_c.is_finite()
+            || !plant.ambient_temp_c.is_finite()
+            || !plant.cpu_power_w.is_finite()
+            || !plant.gpu_power_w.is_finite()
+            || plant.fan_duty_pct > 100
+            || plant.pump_duty_pct > 100
+        {
+            return Err("invalid plant_state runtime values in WorldSnapshot".to_owned());
+        }
+        if self.replay_state.is_none() {
+            return Err(
+                "incomplete WorldSnapshot: missing mandatory replay_state section".to_owned(),
+            );
+        }
+        self.scheduler_state.validate()?;
+        self.fault_state.validate()?;
+        Ok(())
+    }
+
+    /// Parses and inspects a snapshot JSON payload, explicitly supporting legacy v1 partial
+    /// snapshots for read-only inspection or migration with an honest
+    /// [`CheckpointCompleteness::LegacyPartial`] status (`continuation_allowed = false`).
+    pub fn inspect_json(raw: &str) -> Result<SnapshotInspection, String> {
+        if raw.len() > MAX_SNAPSHOT_JSON_BYTES {
+            return Err(format!(
+                "WorldSnapshot JSON payload {} bytes exceeds ceiling {MAX_SNAPSHOT_JSON_BYTES} bytes",
+                raw.len()
+            ));
+        }
+        let snap: Self = serde_json::from_str(raw)
+            .map_err(|e| format!("WorldSnapshot deserialization failed: {e}"))?;
+        match snap.schema_version {
+            WORLD_SNAPSHOT_SCHEMA_VERSION => {
+                snap.validate_complete()?;
+                Ok(SnapshotInspection {
+                    snapshot: snap,
+                    completeness: CheckpointCompleteness::Complete,
+                    continuation_allowed: true,
+                })
+            }
+            WORLD_SNAPSHOT_LEGACY_SCHEMA_VERSION => {
+                snap.scheduler_state.validate()?;
+                snap.fault_state.validate()?;
+                let mut missing = Vec::new();
+                let has_legacy_plant = snap
+                    .hardware_state
+                    .resources
+                    .contains_key(&ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()));
+                if snap.plant_state.is_none() && !has_legacy_plant {
+                    missing.push("plant_state".to_owned());
+                } else if snap.plant_state.is_none() {
+                    missing.push("plant_state(first_class_v2)".to_owned());
+                }
+                if snap.replay_state.is_none() {
+                    missing.push("replay_state".to_owned());
+                }
+                Ok(SnapshotInspection {
+                    snapshot: snap,
+                    completeness: CheckpointCompleteness::LegacyPartial {
+                        missing_sections: missing,
+                    },
+                    continuation_allowed: false,
+                })
+            }
+            other => Err(format!(
+                "unsupported WorldSnapshot schema_version {other} (expected {WORLD_SNAPSHOT_SCHEMA_VERSION} or legacy {WORLD_SNAPSHOT_LEGACY_SCHEMA_VERSION})"
+            )),
+        }
+    }
+
+    /// Parses and schema-checks a complete v2 canonical JSON [`WorldSnapshot`] with a pre-parse
+    /// byte cap and strict unknown-field rejection (`#[serde(deny_unknown_fields)]`).
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_SNAPSHOT_JSON_BYTES {
+            return Err(format!(
+                "WorldSnapshot JSON payload {} bytes exceeds ceiling {MAX_SNAPSHOT_JSON_BYTES} bytes",
+                raw.len()
+            ));
+        }
+        let snap: Self = serde_json::from_str(raw)
+            .map_err(|e| format!("WorldSnapshot deserialization failed: {e}"))?;
+        snap.validate_complete()?;
+        Ok(snap)
     }
 }

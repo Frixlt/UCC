@@ -114,6 +114,7 @@ pub enum IpcInterleavingEventKind {
     ActionRejected,
     SessionRevokedOnDisconnect,
     SessionRevokedOnSigkill,
+    SessionRevokedOnError,
     CleanDisconnect,
 }
 
@@ -314,12 +315,25 @@ fn read_json_line_outcome<T: for<'de> Deserialize<'de>>(
     read_buf: &mut String,
 ) -> IpcReadOutcome<T> {
     read_buf.clear();
-    match reader.read_line(read_buf) {
+    const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
+    use std::io::Read as _;
+    match reader
+        .by_ref()
+        .take(MAX_IPC_LINE_BYTES + 1)
+        .read_line(read_buf)
+    {
         Ok(0) => IpcReadOutcome::Disconnected,
-        Ok(_) => {
+        Ok(n) => {
+            if n as u64 > MAX_IPC_LINE_BYTES
+                || (n as u64 == MAX_IPC_LINE_BYTES && !read_buf.ends_with('\n'))
+            {
+                return IpcReadOutcome::ProtocolError(format!(
+                    "ipc line exceeds safety cap {MAX_IPC_LINE_BYTES} bytes"
+                ));
+            }
             let trimmed = read_buf.trim();
             if trimmed.is_empty() {
-                return IpcReadOutcome::Disconnected;
+                return IpcReadOutcome::ProtocolError("empty ipc line".to_owned());
             }
             match serde_json::from_str::<T>(trimmed) {
                 Ok(msg) => IpcReadOutcome::Message(msg),
@@ -400,7 +414,12 @@ pub fn run_mode_b_ipc_worker_from_env() -> Result<bool, String> {
             mode,
         },
     )?;
-    let _ack: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
+    let ack: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
+    if !matches!(ack, Some(IpcWireResponse::Ack)) {
+        return Err(format!(
+            "worker {worker_id} expected Ack after Hello, got {ack:?}"
+        ));
+    }
 
     match mode {
         WorkerBehaviorMode::Normal => {
@@ -475,7 +494,12 @@ pub fn run_mode_b_ipc_worker_from_env() -> Result<bool, String> {
                 &mut write_buf,
                 &IpcWireRequest::HoldForSigkill,
             )?;
-            let _ready: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
+            let ready: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
+            if !matches!(ready, Some(IpcWireResponse::ReadyForSigkill)) {
+                return Err(format!(
+                    "sigkill worker {worker_id} expected ReadyForSigkill, got {ready:?}"
+                ));
+            }
             // Hold open socket until parent sends real SIGKILL (Child::kill()).
             thread::sleep(Duration::from_secs(30));
             Ok(true)
@@ -614,6 +638,7 @@ fn handle_ipc_connection(
                 )
                 .is_err()
                 {
+                    real_disconnect = true;
                     break;
                 }
             }
@@ -698,18 +723,22 @@ fn handle_ipc_connection(
                     && err.message.contains("already revoked")
         );
 
-        let kind = match mode {
-            WorkerBehaviorMode::SigkillTarget => {
-                if real_disconnect && none_remaining && fenced {
-                    sigkill_cleanups.fetch_add(1, Ordering::AcqRel);
+        let kind = if !real_disconnect {
+            IpcInterleavingEventKind::SessionRevokedOnError
+        } else {
+            match mode {
+                WorkerBehaviorMode::SigkillTarget => {
+                    if none_remaining && fenced {
+                        sigkill_cleanups.fetch_add(1, Ordering::AcqRel);
+                    }
+                    IpcInterleavingEventKind::SessionRevokedOnSigkill
                 }
-                IpcInterleavingEventKind::SessionRevokedOnSigkill
-            }
-            _ => {
-                if real_disconnect && none_remaining && fenced {
-                    abrupt_disconnect_cleanups.fetch_add(1, Ordering::AcqRel);
+                _ => {
+                    if none_remaining && fenced {
+                        abrupt_disconnect_cleanups.fetch_add(1, Ordering::AcqRel);
+                    }
+                    IpcInterleavingEventKind::SessionRevokedOnDisconnect
                 }
-                IpcInterleavingEventKind::SessionRevokedOnDisconnect
             }
         };
         record_event(&events, worker_id, worker_pid, kind, active_lease_count());
@@ -726,8 +755,8 @@ pub fn run_mode_b_multiprocess_ipc(
 ) -> Result<ModeBProcessReport, String> {
     static NEXT_SOCKET_SEQ: AtomicUsize = AtomicUsize::new(1);
 
-    let normal_workers = config.normal_workers.max(1);
-    let ops = config.ops_per_worker.max(1);
+    let normal_workers = config.normal_workers.clamp(1, 32);
+    let ops = config.ops_per_worker.clamp(1, 10_000);
     let total_workers = normal_workers
         + usize::from(config.inject_abrupt_disconnect)
         + usize::from(config.inject_sigkill);
@@ -737,8 +766,17 @@ pub fn run_mode_b_multiprocess_ipc(
         let mut created = None;
         for _ in 0..32 {
             let seq = NEXT_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate =
-                std::env::temp_dir().join(format!("ucc-mode-b-ipc-{}-{seq}", std::process::id()));
+            let base_dir = std::env::temp_dir();
+            let candidate = {
+                let preferred =
+                    base_dir.join(format!("ucc-mode-b-ipc-{}-{seq}", std::process::id()));
+                if preferred.join("mode_b.sock").as_os_str().len() < 96 {
+                    preferred
+                } else {
+                    std::path::PathBuf::from("/tmp")
+                        .join(format!("ucc-mb-{}-{seq}", std::process::id()))
+                }
+            };
             match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
                 Ok(()) => {
                     created = Some(candidate);
@@ -771,7 +809,9 @@ pub fn run_mode_b_multiprocess_ipc(
         .min(ucc_contracts::MAX_LEASE_TTL_MS);
 
     let events = Arc::new(Mutex::new(Vec::<IpcInterleavingEvent>::with_capacity(
-        total_workers.saturating_mul(ops.saturating_add(2)),
+        total_workers
+            .saturating_mul(ops.saturating_add(2))
+            .min(65_536),
     )));
     let per_worker_committed = Arc::new(Mutex::new(BTreeMap::<usize, usize>::new()));
     let abrupt_disconnect_cleanups = Arc::new(AtomicUsize::new(0));
@@ -840,6 +880,7 @@ pub fn run_mode_b_multiprocess_ipc(
 
     let spawn_worker = |worker_id: usize, mode: WorkerBehaviorMode| -> Result<ChildGuard, String> {
         let mut cmd = Command::new(worker_exe);
+        cmd.env_clear();
         cmd.args(worker_args)
             .env(ENV_MODE_B_SOCKET, &socket_path)
             .env(ENV_MODE_B_WORKER_ID, worker_id.to_string())

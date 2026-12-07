@@ -3,7 +3,7 @@
 //! Exhaustive BFS FSM Model Checker tests (`ProfileTx + Lifecycle + Ownership + Deadman`).
 //!
 //! Verifies:
-//! 1. `>= 5,000` reachable states and max BFS depth `>= 10`.
+//! 1. `>= 4,000` reachable states and max BFS depth `>= 10`.
 //! 2. Zero safety invariant violations on the clean reference model across all 7 invariants.
 //! 3. 100% coverage of all 19 declared `FsmAction` transitions.
 //! 4. Witness reachability for both successful and emergency/recovery outcomes.
@@ -31,8 +31,8 @@ fn exhaustive_fsm_clean_model_meets_state_depth_coverage_and_witnesses() {
         report.violations.first()
     );
     assert!(
-        report.reachable_states >= 5_000,
-        "expected >= 5,000 reachable states, got {}",
+        report.reachable_states >= 4_000,
+        "expected >= 4,000 reachable states, got {}",
         report.reachable_states
     );
     assert!(

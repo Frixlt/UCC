@@ -14,14 +14,22 @@ pub const INV_HW_GPU_TEMP_CEILING: &str = "SAFE-HW-002";
 pub const INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP: &str = "SAFE-HW-003";
 pub const INV_HW_NO_PUMP_V12: &str = "SAFE-HW-004";
 pub const INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED: &str = "SAFE-HW-005";
+pub const INV_HW_EC_REGISTER_WRITE_SAFETY: &str = "SAFE-HW-006";
+pub const INV_HW_POWER_LIMIT_ENVELOPE: &str = "SAFE-HW-007";
+pub const INV_HW_BATTERY_CHARGE_THRESHOLDS: &str = "SAFE-HW-008";
+pub const INV_HW_THERMAL_PHYSICAL_CAUSALITY: &str = "SAFE-HW-009";
 
 pub const INV_CTRL_NO_FALSE_ROLLED_BACK: &str = "SAFE-CTRL-001";
 pub const INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY: &str = "SAFE-CTRL-002";
 pub const INV_CTRL_OWNERSHIP_FENCING: &str = "SAFE-CTRL-003";
+pub const INV_CTRL_COMPENSATION_SAFE_ORDER: &str = "SAFE-CTRL-004";
+pub const INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY: &str = "SAFE-CTRL-005";
 
 pub const INV_TIME_DEADMAN_THERMAL_MARGIN: &str = "SAFE-TIME-001";
 pub const INV_TIME_DEADMAN_FAIL_CLOSED: &str = "SAFE-TIME-002";
 pub const INV_TIME_BOOT_ID_REBOOT_FENCING: &str = "SAFE-TIME-003";
+pub const INV_TIME_MONOTONIC_REV_DEADLINE_SEQ: &str = "SAFE-TIME-004";
+pub const INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE: &str = "SAFE-TIME-005";
 
 pub const INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL: &str = "SAFE-TRACE-001";
 pub const INV_TRACE_COMPLETENESS_NO_GAP: &str = "SAFE-TRACE-002";
@@ -75,7 +83,7 @@ pub enum CatalogValidationError {
     InvalidLimits { reason: String },
 }
 
-/// Default independent safety catalog covering all 4 oracle domains (13 invariants).
+/// Default independent safety catalog covering all 4 oracle domains (21 invariants).
 ///
 /// Every entry has a non-empty `id`, a B6-compliant `SafetySource`, and a non-empty `citation`.
 pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
@@ -104,7 +112,7 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         domain: SafetyDomain::HardwarePlant,
         source: SafetySource::PhysicalLimit,
         citation: "Thermodynamic convective cooling floor: sustained heat dissipation requires non-zero airflow at >= 80 C",
-        summary: "Manual fan duty must never be 0% when CPU or dGPU temperature reaches or exceeds the critical thermal threshold, nor exceed 100%.",
+        summary: "Manual fan duty must never be 0% at critical temperature (>= 80 C), below 30% at severe temperature (>= 90 C), or exceed 100%.",
         mandatory: true,
     },
     SafetyInvariant {
@@ -192,6 +200,78 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         mandatory: true,
     },
     SafetyInvariant {
+        id: INV_HW_EC_REGISTER_WRITE_SAFETY,
+        title: "EC Register Write Allowlist, RMW Bitmask & Force-Clear Safety",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "Embedded Controller MMIO/XRAM write safety boundary: forbidden registers, forbidden bits, and uncleared force-clear masks must never be committed",
+        summary: "Every observed EC register write must target an allowlisted address with zero forbidden bits set and all required force-clear bits cleared.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_POWER_LIMIT_ENVELOPE,
+        title: "CPU/GPU Power Limit Hierarchy & Platform Envelope",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "Intel RAPL & Mobile Platform Power Specification (PL1 <= PL2 <= PL4, bounded PWUP/PWBT/PWDB)",
+        summary: "Observed power limits must satisfy PL1 <= PL2 <= PL4 and remain within non-zero safe platform bounds.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_BATTERY_CHARGE_THRESHOLDS,
+        title: "Li-Ion Battery Charging Threshold Hysteresis & Bounds",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "IEEE 1725 / IEC 62133 Li-Ion pack charge-controller hysteresis safety envelope (20..=100%, start + hysteresis <= end)",
+        summary: "Battery start/end charge thresholds must remain within [20, 100]% and preserve minimum hysteresis (start + hysteresis <= end).",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+        title: "Thermal Plant Physical Causality & Slew-Rate Bound",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "First-law silicon thermal capacitance bound: junction temperature cannot drop below ambient minus tolerance or slew faster than physical dT/dt ceiling",
+        summary: "Consecutive finite temperature samples must respect ambient lower bound and physically plausible |dT/dt| slew-rate limits.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_CTRL_COMPENSATION_SAFE_ORDER,
+        title: "Safety-First Compensation Ordering (Cooling Before Power)",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C04 & HA3-04: during rollback/compensation, cooling auto-restore must precede power-limit restoration",
+        summary: "Whenever compensation restores both cooling and power domains, fan/cooling auto-restore must execute before power-limit writes.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
+        title: "Desired / Applied / Observed State Consistency",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C04 & C07 (Desired/Applied/Observed truth separation)",
+        summary: "A controller must never report ConfirmedApplied when Observed hardware state diverges from Desired without marking OutcomeUnknown or reconciling.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+        title: "Monotonic Dead-Man Sequence, Revision & Non-Stale Deadline",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C03 & ADR-16: heartbeat sequence/generation must strictly advance and stale deadlines must be rejected",
+        summary: "Accepted dead-man heartbeats must have strictly increasing sequence numbers within the same generation and non-expired deadlines.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+        title: "Suspend/Resume Safe Auto-Cooling Lifecycle",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C03 & ACPI S3/S0ix thermal safety: manual fan control must fail-closed to auto prior to suspend and remain tripped until explicit re-claim after resume",
+        summary: "Before entering suspend/hibernation, manual cooling must transition to auto/failsafe and post-resume must not silently re-enable manual control without explicit claim.",
+        mandatory: true,
+    },
+    SafetyInvariant {
         id: INV_TRACE_COMPLETENESS_NO_GAP,
         title: "Trace Completeness, Clock Monotonicity & Gap Detection",
         domain: SafetyDomain::TraceCompleteness,
@@ -267,53 +347,7 @@ pub fn validate_catalog(catalog: &[SafetyInvariant]) -> Result<(), CatalogValida
     Ok(())
 }
 
-fn serialize_canonical_f64<S>(x: &f64, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    if x.is_nan() {
-        serializer.serialize_str("NaN")
-    } else if x.is_infinite() {
-        if x.is_sign_positive() {
-            serializer.serialize_str("Infinity")
-        } else {
-            serializer.serialize_str("-Infinity")
-        }
-    } else {
-        serializer.serialize_f64(if *x == 0.0 { 0.0 } else { *x })
-    }
-}
-
-fn deserialize_canonical_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct F64Visitor;
-    impl<'de> serde::de::Visitor<'de> for F64Visitor {
-        type Value = f64;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a finite f64 or NaN/Infinity/-Infinity string")
-        }
-        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<f64, E> {
-            Ok(if v == 0.0 { 0.0 } else { v })
-        }
-        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<f64, E> {
-            Ok(if v == 0 { 0.0 } else { v as f64 })
-        }
-        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<f64, E> {
-            Ok(if v == 0 { 0.0 } else { v as f64 })
-        }
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<f64, E> {
-            match v {
-                "NaN" => Ok(f64::from_bits(0x7ff8_0000_0000_0000)),
-                "Infinity" => Ok(f64::INFINITY),
-                "-Infinity" => Ok(f64::NEG_INFINITY),
-                _ => Err(E::custom(format!("unexpected f64 token: {v}"))),
-            }
-        }
-    }
-    deserializer.deserialize_any(F64Visitor)
-}
+use crate::trace::{deserialize_canonical_f64, serialize_canonical_f64};
 
 /// Physical, boardview, and public-spec safety thresholds independent of `HardwareSpec` (B6).
 ///

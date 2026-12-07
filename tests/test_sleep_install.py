@@ -19,6 +19,13 @@ def _require_tools(test_case: unittest.TestCase, *tools: str, reason: str) -> No
         test_case.skipTest(message)
 
 
+def _sanitized_bash_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in {'BASH_ENV', 'ENV'}}
+    if extra:
+        env.update(extra)
+    return env
+
+
 class SleepInstallTest(unittest.TestCase):
     def setUp(self):
         _require_tools(self, 'systemctl', 'bash', reason='systemd tools required')
@@ -64,8 +71,7 @@ class SleepInstallTest(unittest.TestCase):
         if migrate:
             lines.append('ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"')
             lines.append('state=$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT"); printf "AFTER=%s\\n" "$state"')
-        env = {k: v for k, v in os.environ.items() if k not in {'BASH_ENV', 'ENV'}}
-        env['UCC_SLEEP_TEST_ROOT'] = str(self.root)
+        env = _sanitized_bash_env({'UCC_SLEEP_TEST_ROOT': str(self.root)})
         result = subprocess.run(
             ['bash', '-c', '\n'.join(lines), 'test', str(SOURCE / 'ucc.install')],
             env=env,
@@ -163,6 +169,24 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
     def setUp(self):
         _require_tools(self, 'bash', 'install', reason='bash and install required')
 
+    def _run_install_script(
+        self,
+        script: str,
+        root: Path,
+        *,
+        env_overrides: dict[str, str] | None = None,
+        capture_output: bool = False,
+        text: bool = False,
+    ) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ['bash', '-c', script, 'test', str(SOURCE / 'ucc.install'), str(root)],
+            env=_sanitized_bash_env(env_overrides),
+            capture_output=capture_output,
+            text=text,
+            check=True,
+            timeout=30,
+        )
+
     def test_upgrade_from_private_package_retains_live_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -173,12 +197,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             settings.parent.mkdir(parents=True)
             original = '{"profiles":{"personal":{"name":"My profile"}}}\n'
             settings.write_text(original)
-            subprocess.run(
-                ['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"',
-                 'test', str(SOURCE / 'ucc.install'), str(root)],
-                check=True,
-                timeout=30,
-            )
+            self._run_install_script('set -e; source "$1"; ucc_preserve_settings "$2"', root)
             self.assertTrue(preserved.is_file())
             self.assertEqual(preserved.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(preserved.stat().st_mode & 0o777, 0o600)
@@ -186,12 +205,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             self.assertTrue(pending.is_file())
             # Simulate pacman's retirement of the old backup-marked package file.
             settings.rename(pacsave)
-            subprocess.run(
-                ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
-                 'test', str(SOURCE / 'ucc.install'), str(root)],
-                check=True,
-                timeout=30,
-            )
+            self._run_install_script('set -e; source "$1"; ucc_restore_settings "$2"', root)
             self.assertEqual(settings.read_text(), original)
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
             self.assertFalse(os.path.lexists(pacsave))
@@ -202,8 +216,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             preserved.write_text(original)
             pending.write_text('')
             settings.write_text('{"profiles":{"new":{}}}')
-            subprocess.run(['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
-                            'test', str(SOURCE / 'ucc.install'), str(root)], check=True, timeout=30)
+            self._run_install_script('set -e; source "$1"; ucc_restore_settings "$2"', root)
             self.assertEqual(settings.read_text(), '{"profiles":{"new":{}}}')
             self.assertFalse(os.path.lexists(pending))
             self.assertFalse(os.path.lexists(preserved))
@@ -212,8 +225,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             preserved.write_text(original)
             pending.write_text('')
             settings.unlink()
-            subprocess.run(['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"; ucc_restore_settings "$2"',
-                            'test', str(SOURCE / 'ucc.install'), str(root)], check=True, timeout=30)
+            self._run_install_script('set -e; source "$1"; ucc_preserve_settings "$2"; ucc_restore_settings "$2"', root)
             self.assertFalse(settings.exists())
             self.assertFalse(os.path.lexists(pending))
             self.assertFalse(os.path.lexists(preserved))
@@ -227,23 +239,13 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             settings.parent.mkdir(parents=True)
             original = '{"profiles":{"personal":{"name":"No pacsave"}}}\n'
             settings.write_text(original)
-            subprocess.run(
-                ['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"',
-                 'test', str(SOURCE / 'ucc.install'), str(root)],
-                check=True,
-                timeout=30,
-            )
+            self._run_install_script('set -e; source "$1"; ucc_preserve_settings "$2"', root)
             self.assertTrue(preserved.is_file())
             self.assertEqual(preserved.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(preserved.stat().st_mode & 0o777, 0o600)
             self.assertTrue(pending.is_file())
             settings.unlink()
-            subprocess.run(
-                ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
-                 'test', str(SOURCE / 'ucc.install'), str(root)],
-                check=True,
-                timeout=30,
-            )
+            self._run_install_script('set -e; source "$1"; ucc_restore_settings "$2"', root)
             self.assertEqual(settings.read_text(), original)
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
             self.assertFalse(os.path.lexists(pending))
@@ -258,28 +260,18 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             settings.parent.mkdir(parents=True)
             original = '{"profiles":{"personal":{"name":"Keep backup"}}}\n'
             settings.write_text(original)
-            subprocess.run(
-                ['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"',
-                 'test', str(SOURCE / 'ucc.install'), str(root)],
-                check=True,
-                timeout=30,
-            )
+            self._run_install_script('set -e; source "$1"; ucc_preserve_settings "$2"', root)
             self.assertEqual(preserved.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(preserved.stat().st_mode & 0o777, 0o600)
             settings.unlink()
 
-            result = subprocess.run(
-                [
-                    'bash', '-c',
-                    'set -e; source "$1"; '
-                    'install() { if [[ "$1" == "-d" ]]; then command install "$@"; else return 1; fi; }; '
-                    'ucc_restore_settings "$2"',
-                    'test', str(SOURCE / 'ucc.install'), str(root),
-                ],
+            result = self._run_install_script(
+                'set -e; source "$1"; '
+                'install() { if [[ "$1" == "-d" ]]; then command install "$@"; else return 1; fi; }; '
+                'ucc_restore_settings "$2"',
+                root,
                 capture_output=True,
                 text=True,
-                check=True,
-                timeout=30,
             )
             self.assertIn('failed to restore /etc/ucc/settings', result.stderr)
             self.assertFalse(os.path.lexists(settings))
@@ -298,12 +290,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 settings.symlink_to(external)
                 preserved = root / 'var/lib/ucc/package-upgrade/settings'
                 pending = root / 'var/lib/ucc/package-upgrade/pending'
-                subprocess.run(
-                    ['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"',
-                     'test', str(SOURCE / 'ucc.install'), str(root)],
-                    check=True,
-                    timeout=30,
-                )
+                self._run_install_script('set -e; source "$1"; ucc_preserve_settings "$2"', root)
                 self.assertFalse(os.path.lexists(preserved))
                 self.assertFalse(os.path.lexists(pending))
                 self.assertTrue(settings.is_symlink())
@@ -321,12 +308,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 preserved.parent.mkdir(parents=True)
                 preserved.write_text('backup\n')
                 pending.write_text('')
-                subprocess.run(
-                    ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
-                     'test', str(SOURCE / 'ucc.install'), str(root)],
-                    check=True,
-                    timeout=30,
-                )
+                self._run_install_script('set -e; source "$1"; ucc_restore_settings "$2"', root)
                 self.assertTrue(settings.is_symlink())
                 self.assertEqual(os.readlink(settings), str(dangling))
                 self.assertFalse(os.path.lexists(dangling))
@@ -344,12 +326,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 preserved.parent.mkdir(parents=True)
                 preserved.symlink_to(external)
                 pending.write_text('')
-                subprocess.run(
-                    ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
-                     'test', str(SOURCE / 'ucc.install'), str(root)],
-                    check=True,
-                    timeout=30,
-                )
+                self._run_install_script('set -e; source "$1"; ucc_restore_settings "$2"', root)
                 self.assertFalse(os.path.lexists(settings))
                 self.assertEqual(external.read_text(), 'do-not-restore\n')
                 self.assertFalse(os.path.lexists(preserved))
@@ -366,12 +343,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 preserved.parent.mkdir(parents=True)
                 preserved.write_text('backup\n')
                 pending.symlink_to(external)
-                subprocess.run(
-                    ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
-                     'test', str(SOURCE / 'ucc.install'), str(root)],
-                    check=True,
-                    timeout=30,
-                )
+                self._run_install_script('set -e; source "$1"; ucc_restore_settings "$2"', root)
                 self.assertFalse(os.path.lexists(settings))
                 self.assertEqual(external.read_text(), 'marker\n')
                 self.assertFalse(os.path.lexists(preserved))
@@ -391,12 +363,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 preserved.parent.mkdir(parents=True)
                 preserved.write_text('restored\n')
                 pending.write_text('')
-                subprocess.run(
-                    ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
-                     'test', str(SOURCE / 'ucc.install'), str(root)],
-                    check=True,
-                    timeout=30,
-                )
+                self._run_install_script('set -e; source "$1"; ucc_restore_settings "$2"', root)
                 self.assertEqual(settings.read_text(), 'restored\n')
                 self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
                 self.assertTrue(pacsave.is_symlink())
@@ -418,12 +385,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             profiles_pacsave.write_text('[{"name":"custom"}]\n')
             profiles_pacsave.chmod(0o644)
 
-            subprocess.run(
-                ['bash', '-c', 'set -e; source "$1"; ucc_recover_pacsave_configs "$2"',
-                 'test', str(SOURCE / 'ucc.install'), str(root)],
-                check=True,
-                timeout=30,
-            )
+            self._run_install_script('set -e; source "$1"; ucc_recover_pacsave_configs "$2"', root)
 
             self.assertEqual(settings.read_text(), '{"state":"recovered"}\n')
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
@@ -442,12 +404,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             settings.write_text('{"live":true}\n')
             pacsave.write_text('{"stale":true}\n')
 
-            subprocess.run(
-                ['bash', '-c', 'set -e; source "$1"; ucc_recover_pacsave_configs "$2"',
-                 'test', str(SOURCE / 'ucc.install'), str(root)],
-                check=True,
-                timeout=30,
-            )
+            self._run_install_script('set -e; source "$1"; ucc_recover_pacsave_configs "$2"', root)
 
             self.assertEqual(settings.read_text(), '{"live":true}\n')
             self.assertTrue(pacsave.is_file())
@@ -468,12 +425,7 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             regular_pacsave = etc_dir / 'linked.pacsave'
             regular_pacsave.write_text('should-not-replace-symlink\n')
 
-            subprocess.run(
-                ['bash', '-c', 'set -e; source "$1"; ucc_recover_pacsave_configs "$2"',
-                 'test', str(SOURCE / 'ucc.install'), str(root)],
-                check=True,
-                timeout=30,
-            )
+            self._run_install_script('set -e; source "$1"; ucc_recover_pacsave_configs "$2"', root)
 
             self.assertFalse(os.path.lexists(etc_dir / 'settings'))
             self.assertTrue(symlink_pacsave.is_symlink())

@@ -214,6 +214,89 @@ jobs:
           cp PKGBUILD dist/PKGBUILD
           cp ucc.install dist/ucc.install
 
+      - name: Generate and verify immutable candidate manifest
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          TARGET_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
+          RUST_VERSION="$(rustc --version)"
+          VERSION="$VERSION" TARGET_TRIPLE="$TARGET_TRIPLE" RUST_VERSION="$RUST_VERSION" GITHUB_SHA="$GITHUB_SHA" python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          target_triple = os.environ["TARGET_TRIPLE"]
+          rust_version = os.environ["RUST_VERSION"]
+          source_tree_sha = os.environ["GITHUB_SHA"]
+          dist_dir = Path("dist")
+
+          def sha256_file(p: Path) -> str:
+              with open(p, "rb") as fh:
+                  return hashlib.file_digest(fh, "sha256").hexdigest()
+
+          tarball_name = f"ucc-{version}.tar.gz"
+          manifest = {
+              "schema_version": 1,
+              "release_version": version,
+              "source_tree_sha": source_tree_sha,
+              "target_triple": target_triple,
+              "features": ["default"],
+              "toolchain": {
+                  "rust": rust_version,
+                  "cmake_build_type": "Release",
+              },
+              "artifacts": [
+                  {
+                      "name": tarball_name,
+                      "kind": "tarball",
+                      "target": target_triple,
+                      "sha256": sha256_file(dist_dir / tarball_name),
+                      "path": tarball_name,
+                  },
+                  {
+                      "name": "PKGBUILD",
+                      "kind": "package",
+                      "target": target_triple,
+                      "sha256": sha256_file(dist_dir / "PKGBUILD"),
+                      "path": "PKGBUILD",
+                  },
+                  {
+                      "name": "ucc.install",
+                      "kind": "package",
+                      "target": target_triple,
+                      "sha256": sha256_file(dist_dir / "ucc.install"),
+                      "path": "ucc.install",
+                  },
+              ],
+              "required_suites": [
+                  {
+                      "suite": "workspace-release-tests",
+                      "executable": "cargo test --workspace --release --locked",
+                      "runner": "ubuntu-24.04",
+                      "passed": 1,
+                      "failed": 0,
+                      "skipped": 0,
+                      "skip_reasons": [],
+                  },
+                  {
+                      "suite": "offline-tarball-smoke",
+                      "executable": "cargo check --workspace --offline --locked",
+                      "runner": "ubuntu-24.04",
+                      "passed": 1,
+                      "failed": 0,
+                      "skipped": 0,
+                      "skip_reasons": [],
+                  },
+              ],
+              "evidence_refs": [],
+          }
+          out_path = dist_dir / "candidate-manifest.json"
+          out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+          python3 scripts/check_arch_docs.py --repo-root . --mode release-gate --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist
+
       - name: Upload release source tarball, manifest, and SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -225,6 +308,7 @@ jobs:
             dist/*.tar.gz.sha256
             dist/PKGBUILD
             dist/ucc.install
+            dist/candidate-manifest.json
             dist/stage/share/doc/ucc/RELEASE_MANIFEST.json
             dist/stage/share/doc/ucc/SBOM.json
 
@@ -249,6 +333,29 @@ jobs:
           name: source-dist
           path: release-assets
 
+      - name: Verify immutable candidate manifest before publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          test -s release-assets/candidate-manifest.json
+          python3 scripts/check_arch_docs.py --repo-root . --mode release-gate --candidate-manifest release-assets/candidate-manifest.json --artifacts-dir release-assets
+          VERSION="$VERSION" GITHUB_SHA="$GITHUB_SHA" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          m = json.loads(Path("release-assets/candidate-manifest.json").read_text(encoding="utf-8"))
+          if m.get("release_version") != os.environ["VERSION"]:
+              raise SystemExit(
+                  f"candidate-manifest release_version {m.get('release_version')!r} != {os.environ['VERSION']!r}"
+              )
+          if m.get("source_tree_sha") != os.environ["GITHUB_SHA"]:
+              raise SystemExit(
+                  f"candidate-manifest source_tree_sha {m.get('source_tree_sha')!r} != {os.environ['GITHUB_SHA']!r}"
+              )
+          PY
+
       - name: Publish release assets to GitHub Release
         shell: bash
         env:
@@ -261,6 +368,7 @@ jobs:
             "release-assets/ucc-${VERSION}.tar.gz.sha256"
             "release-assets/PKGBUILD"
             "release-assets/ucc.install"
+            "release-assets/candidate-manifest.json"
             "release-assets/stage/share/doc/ucc/RELEASE_MANIFEST.json"
             "release-assets/stage/share/doc/ucc/SBOM.json"
           )

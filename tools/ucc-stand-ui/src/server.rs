@@ -15,7 +15,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::gui::{build_gui_frame_model, GuiFrameModel};
-use crate::session::{StandSession, StandUiError, MAX_PLAY_BURST_STEPS};
+#[cfg(test)]
+use crate::session::MAX_PLAY_BURST_STEPS;
+use crate::session::{
+    OperationStatus, PlaybackClock, PlaybackControl, PlaybackPhase, StandSession, StandUiError,
+};
 
 const MAX_HTTP_HEAD_BYTES: usize = 8 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
@@ -72,6 +76,7 @@ pub struct InteractiveGuiState {
     pub seed_str: String,
     pub custom_session: bool,
     pub playing: bool,
+    pub operation_status: OperationStatus,
     pub model: GuiFrameModel,
 }
 
@@ -86,6 +91,7 @@ pub enum GuiActionRequest {
         steps: usize,
     },
     Pause,
+    Stop,
     Replay,
     Seek {
         step: usize,
@@ -111,7 +117,7 @@ fn default_play_steps() -> usize {
 pub struct InteractiveGuiController {
     fixture: StandFixturePreset,
     custom_session: bool,
-    playing: bool,
+    playback_clock: PlaybackClock,
     session: StandSession,
 }
 
@@ -120,7 +126,7 @@ impl InteractiveGuiController {
         Self {
             fixture,
             custom_session: false,
-            playing: false,
+            playback_clock: PlaybackClock::new(),
             session: StandSession::new(fixture.seed(), fixture.label()),
         }
     }
@@ -131,79 +137,135 @@ impl InteractiveGuiController {
         Self {
             fixture: matched.unwrap_or(StandFixturePreset::ModeABaseline),
             custom_session: matched.is_none(),
-            playing: false,
+            playback_clock: PlaybackClock::new(),
             session,
         }
     }
 
+    /// Attaches a custom deterministic [`PlaybackClock`] for cooperative pause/stop
+    /// and step-boundary observation.
+    pub fn with_playback_clock(mut self, playback_clock: PlaybackClock) -> Self {
+        self.playback_clock = playback_clock;
+        self
+    }
+
+    /// Returns a cloneable [`PlaybackControl`] handle linked to this controller's clock.
+    pub fn playback_control(&self) -> PlaybackControl {
+        self.playback_clock.control()
+    }
+
+    /// Returns the live unified [`OperationStatus`] shared with `/api/state`.
+    pub fn operation_status(&self) -> OperationStatus {
+        self.playback_clock.status()
+    }
+
     pub fn snapshot(&self) -> InteractiveGuiState {
         let seed = self.session.seed();
+        let operation_status = self.playback_clock.status();
         InteractiveGuiState {
             fixture: self.fixture,
             seed,
             seed_str: seed.to_string(),
             custom_session: self.custom_session,
-            playing: self.playing,
+            playing: operation_status.playing,
+            operation_status,
             model: build_gui_frame_model(&self.session),
         }
     }
 
     /// Applies an interactive GUI action atomically (pre-validating frame capacity for `Play`
-    /// and resetting `playing` to `false` on any error).
+    /// and transitioning [`OperationStatus`] to `Failed` with `playing: false` on any error).
     pub fn apply(&mut self, req: GuiActionRequest) -> Result<InteractiveGuiState, StandUiError> {
         let res: Result<(), StandUiError> = (|| match req {
             GuiActionRequest::Step => {
                 self.session.step_forward()?;
+                let mut st = self.playback_clock.status();
+                st.mark_completed(1);
+                self.playback_clock.set_status(st);
                 Ok(())
             }
             GuiActionRequest::Back => {
                 self.session.step_back()?;
-                self.playing = false;
+                self.playback_clock.pause();
+                let mut st = self.playback_clock.status();
+                st.mark_paused();
+                self.playback_clock.set_status(st);
                 Ok(())
             }
             GuiActionRequest::Play { steps } => {
-                if steps == 0 {
-                    return Err(StandUiError::InvalidActionParameter(
-                        "play steps must be >= 1".to_owned(),
-                    ));
-                }
-                if steps > MAX_PLAY_BURST_STEPS {
-                    return Err(StandUiError::InvalidActionParameter(format!(
-                        "play steps {steps} exceeds maximum burst ({MAX_PLAY_BURST_STEPS})"
-                    )));
-                }
-                self.session.run_steps(steps)?;
-                self.playing = true;
+                self.session.play_steps(steps, &mut self.playback_clock)?;
                 Ok(())
             }
             GuiActionRequest::Pause => {
-                self.playing = false;
+                self.playback_clock.pause();
+                let mut st = self.playback_clock.status();
+                st.mark_paused();
+                self.playback_clock.set_status(st);
+                Ok(())
+            }
+            GuiActionRequest::Stop => {
+                self.playback_clock.stop();
+                let mut st = self.playback_clock.status();
+                st.mark_stopped();
+                self.playback_clock.set_status(st);
                 Ok(())
             }
             GuiActionRequest::Replay => {
                 self.session.seek_to_step(0)?;
-                self.playing = false;
+                self.playback_clock.reset_signals();
+                self.playback_clock.set_status(OperationStatus::idle());
                 Ok(())
             }
             GuiActionRequest::Seek { step } => {
                 self.session.seek_to_step(step)?;
-                self.playing = false;
+                self.playback_clock.pause();
+                let mut st = self.playback_clock.status();
+                st.mark_paused();
+                self.playback_clock.set_status(st);
                 Ok(())
             }
             GuiActionRequest::Branch { name } => {
                 self.session.create_branch(name)?;
+                let mut st = self.playback_clock.status();
+                if st.phase == PlaybackPhase::Failed {
+                    st.mark_idle();
+                } else {
+                    st.playing = false;
+                }
+                self.playback_clock.set_status(st);
                 Ok(())
             }
             GuiActionRequest::Switch { name } => {
                 self.session.switch_branch(&name)?;
+                let mut st = self.playback_clock.status();
+                if st.phase == PlaybackPhase::Failed {
+                    st.mark_idle();
+                } else {
+                    st.playing = false;
+                }
+                self.playback_clock.set_status(st);
                 Ok(())
             }
             GuiActionRequest::FaultClear => {
                 self.session.clear_faults();
+                let mut st = self.playback_clock.status();
+                if st.phase == PlaybackPhase::Failed {
+                    st.mark_idle();
+                } else {
+                    st.playing = false;
+                }
+                self.playback_clock.set_status(st);
                 Ok(())
             }
             GuiActionRequest::ProfileReset => {
                 self.session.reset_profiles();
+                let mut st = self.playback_clock.status();
+                if st.phase == PlaybackPhase::Failed {
+                    st.mark_idle();
+                } else {
+                    st.playing = false;
+                }
+                self.playback_clock.set_status(st);
                 Ok(())
             }
             GuiActionRequest::SelectFixture { fixture } => {
@@ -215,12 +277,15 @@ impl InteractiveGuiController {
                     .with_step_dt_ns(step_dt_ns);
                 self.fixture = fixture;
                 self.custom_session = false;
-                self.playing = false;
+                self.playback_clock.reset_signals();
+                self.playback_clock.set_status(OperationStatus::idle());
                 Ok(())
             }
         })();
         if let Err(err) = res {
-            self.playing = false;
+            let mut failed = self.playback_clock.status();
+            failed.mark_failed();
+            self.playback_clock.set_status(failed);
             return Err(err);
         }
         Ok(self.snapshot())
@@ -259,6 +324,7 @@ pub const INTERACTIVE_GUI_HTML: &str = r#"<!DOCTYPE html>
   <button id="btnLoadFixture" type="button">Load Fixture</button>
   <button id="btnPlay" type="button">Play (+5)</button>
   <button id="btnPause" type="button">Pause</button>
+  <button id="btnStop" type="button">Stop</button>
   <button id="btnStep" type="button">Step</button>
   <button id="btnBack" type="button">Back</button>
   <button id="btnReplay" type="button">Replay (0)</button>
@@ -336,6 +402,10 @@ async function runAction(payload) {
       errEl.textContent = stripBidi((data && data.error) || `Action failed (${res.status})`);
       if (data && typeof data.playing === 'boolean') {
         updatePlayingCard(data.playing);
+      }
+      if (data && data.operation_status && data.operation_status.phase) {
+        const el = document.getElementById('playingValue');
+        if (el) el.textContent = stripBidi(String(data.operation_status.phase).toUpperCase());
       }
       await refresh(true);
       return;
@@ -415,7 +485,7 @@ function render(state) {
     makeCard('Fixture / Seed', state.custom_session ? `custom (seed ${seedLabel})` : `${state.fixture} (seed ${seedLabel})`),
     makeCard('Branch', insp.active_branch),
     makeCard('Step / Total', `${insp.current_step} / ${Math.max(0, insp.total_steps - 1)}`),
-    makeCard('Playing', state.playing ? 'RUNNING' : 'PAUSED', 'playingValue'),
+    makeCard('Status', (state.operation_status && state.operation_status.phase) ? String(state.operation_status.phase).toUpperCase() : (state.playing ? 'RUNNING' : 'PAUSED'), 'playingValue'),
     makeCard('Oracle', typeof insp.verdict === 'string' ? insp.verdict : Object.keys(insp.verdict || {})[0] || JSON.stringify(insp.verdict))
   );
   document.getElementById('inspector').textContent = stripBidi(JSON.stringify(state.model, null, 2));
@@ -426,6 +496,7 @@ document.getElementById('btnLoadFixture').addEventListener('click', () => {
 });
 document.getElementById('btnPlay').addEventListener('click', () => act({action:'play',steps:5}));
 document.getElementById('btnPause').addEventListener('click', () => act({action:'pause'}));
+document.getElementById('btnStop').addEventListener('click', () => act({action:'stop'}));
 document.getElementById('btnStep').addEventListener('click', () => act({action:'step'}));
 document.getElementById('btnBack').addEventListener('click', () => act({action:'back'}));
 document.getElementById('btnReplay').addEventListener('click', () => act({action:'replay'}));
@@ -454,56 +525,75 @@ refresh().finally(() => {
 </html>
 "#;
 
+struct ConnectionLimiterState {
+    reserved: usize,
+    accepted: usize,
+}
+
 #[derive(Clone)]
 struct ConnectionLimiter {
-    state: Arc<(Mutex<usize>, Condvar)>,
+    state: Arc<(Mutex<ConnectionLimiterState>, Condvar)>,
     max_concurrent: usize,
 }
 
 struct ConnectionSlot {
-    state: Arc<(Mutex<usize>, Condvar)>,
+    state: Arc<(Mutex<ConnectionLimiterState>, Condvar)>,
+    accepted: bool,
 }
 
 impl ConnectionLimiter {
     fn new(max_concurrent: usize) -> Self {
         Self {
-            state: Arc::new((Mutex::new(0), Condvar::new())),
+            state: Arc::new((
+                Mutex::new(ConnectionLimiterState {
+                    reserved: 0,
+                    accepted: 0,
+                }),
+                Condvar::new(),
+            )),
             max_concurrent: max_concurrent.max(1),
         }
     }
 
     fn acquire(&self) -> ConnectionSlot {
         let (lock, cvar) = &*self.state;
-        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active >= self.max_concurrent {
-            active = cvar
-                .wait(active)
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.reserved >= self.max_concurrent {
+            state = cvar
+                .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        *active += 1;
-        #[cfg(test)]
-        cvar.notify_all();
+        state.reserved += 1;
         ConnectionSlot {
             state: Arc::clone(&self.state),
+            accepted: false,
         }
     }
 
     fn wait_until_idle(&self) {
         let (lock, cvar) = &*self.state;
-        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active > 0 {
-            active = cvar
-                .wait(active)
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.reserved > 0 || state.accepted > 0 {
+            state = cvar
+                .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        let (lock, _) = &*self.state;
+        lock.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accepted
     }
 
     #[cfg(test)]
     fn wait_until_active_at_least(&self, target: usize, timeout: Duration) -> bool {
         let (lock, cvar) = &*self.state;
         let deadline = Instant::now() + timeout;
-        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active < target {
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.accepted < target {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
@@ -511,10 +601,10 @@ impl ConnectionLimiter {
                 return false;
             }
             let (guard, wait_res) = cvar
-                .wait_timeout(active, remaining)
+                .wait_timeout(state, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            active = guard;
-            if wait_res.timed_out() && *active < target {
+            state = guard;
+            if wait_res.timed_out() && state.accepted < target {
                 return false;
             }
         }
@@ -522,11 +612,28 @@ impl ConnectionLimiter {
     }
 }
 
+impl ConnectionSlot {
+    fn mark_accepted(&mut self) {
+        if self.accepted {
+            return;
+        }
+        let (lock, _cvar) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.accepted += 1;
+        self.accepted = true;
+        #[cfg(test)]
+        _cvar.notify_all();
+    }
+}
+
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.state;
-        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *active = active.saturating_sub(1);
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.reserved = state.reserved.saturating_sub(1);
+        if self.accepted {
+            state.accepted = state.accepted.saturating_sub(1);
+        }
         cvar.notify_all();
     }
 }
@@ -590,12 +697,27 @@ impl InteractiveGuiServer {
         timeout: Duration,
         limiter: &ConnectionLimiter,
     ) -> io::Result<()> {
+        struct NonblockingResetGuard<'a>(&'a TcpListener);
+
+        impl Drop for NonblockingResetGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.set_nonblocking(false);
+            }
+        }
+
+        let _nonblocking_guard = if stop.is_some() {
+            self.listener.set_nonblocking(true)?;
+            Some(NonblockingResetGuard(&self.listener))
+        } else {
+            None
+        };
+
         loop {
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 limiter.wait_until_idle();
                 return Ok(());
             }
-            let slot = limiter.acquire();
+            let mut slot = limiter.acquire();
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 drop(slot);
                 limiter.wait_until_idle();
@@ -603,19 +725,20 @@ impl InteractiveGuiServer {
             }
             let stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    drop(slot);
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
                 Err(err)
                     if matches!(
                         err.kind(),
                         io::ErrorKind::Interrupted
                             | io::ErrorKind::ConnectionAborted
                             | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::WouldBlock
                     ) =>
                 {
                     drop(slot);
-                    if err.kind() == io::ErrorKind::WouldBlock {
-                        thread::sleep(Duration::from_millis(5));
-                    }
                     let _ = writeln!(io::stderr(), "GUI accept transient error (ignored): {err}");
                     continue;
                 }
@@ -631,6 +754,10 @@ impl InteractiveGuiServer {
                 limiter.wait_until_idle();
                 return Ok(());
             }
+            if stop.is_some() {
+                let _ = stream.set_nonblocking(false);
+            }
+            slot.mark_accepted();
             let controller = Arc::clone(&self.controller);
             let bound_addr = self.bound_addr;
             if let Err(err) = thread::Builder::new()
@@ -1208,9 +1335,16 @@ fn handle_http_connection_with_timeout(
                             write_resp("200 OK", "application/json", &out)
                         }
                         Err(err) => {
+                            let err_status = {
+                                let guard = controller
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.operation_status()
+                            };
                             let out = serde_json::to_vec(&serde_json::json!({
                                 "error": err.to_string(),
-                                "playing": false
+                                "playing": err_status.playing,
+                                "operation_status": err_status
                             }))
                             .map_err(|e| io::Error::other(e.to_string()))?;
                             write_resp("400 Bad Request", "application/json", &out)
@@ -1712,7 +1846,9 @@ mod tests {
         );
         assert!(h3.starts_with("HTTP/1.1 200 OK"));
         let st3: InteractiveGuiState = serde_json::from_str(&b3).unwrap();
-        assert!(st3.playing);
+        assert!(!st3.playing);
+        assert_eq!(st3.operation_status.phase, PlaybackPhase::Completed);
+        assert_eq!(st3.operation_status.last_completed_steps, 4);
         assert_eq!(st3.model.inspector.current_step, 4);
 
         // 4. Seek to step 2
@@ -1791,8 +1927,8 @@ mod tests {
         let guard = TestServerGuard::spawn_with_timeout(listener, ctrl, Duration::from_millis(160));
         let addr = guard.addr();
 
-        // 1. Real slow-drip request-line (1 byte every 30ms < 160ms timeout) MUST still hit
-        // the overall 160ms deadline well before the 900ms drip stream finishes.
+        // 1. Real slow-drip request-line (1 byte every 60ms < 160ms timeout) MUST still hit
+        // the overall 160ms deadline well before the 1800ms drip stream finishes.
         let mut s1 = TcpStream::connect(addr).unwrap();
         s1.set_nodelay(true).unwrap();
         s1.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
@@ -1809,7 +1945,7 @@ mod tests {
                 if stop1_w.load(Ordering::Relaxed) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(30));
+                thread::sleep(Duration::from_millis(60));
                 if w1.write_all(b"a").is_err() || w1.flush().is_err() {
                     break;
                 }
@@ -1835,7 +1971,7 @@ mod tests {
             "slow-drip head bypassed overall deadline: elapsed={elapsed1:?}"
         );
 
-        // 2. Real slow-drip POST body (1 byte every 30ms < 160ms timeout) MUST hit 408
+        // 2. Real slow-drip POST body (1 byte every 60ms < 160ms timeout) MUST hit 408
         // Request Timeout (not 400 Bad Request) under the overall 160ms deadline.
         let mut s2 = TcpStream::connect(addr).unwrap();
         s2.set_nodelay(true).unwrap();
@@ -1857,7 +1993,7 @@ mod tests {
                 if stop2_w.load(Ordering::Relaxed) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(30));
+                thread::sleep(Duration::from_millis(60));
                 if w2.write_all(b" ").is_err() || w2.flush().is_err() {
                     break;
                 }
@@ -2031,19 +2167,22 @@ mod tests {
         let session = StandSession::new(1, "mode-a-baseline").with_limits(4, 4);
         let mut ctrl = InteractiveGuiController::from_session(session);
         let st = ctrl.apply(GuiActionRequest::Play { steps: 2 }).unwrap();
-        assert!(st.playing);
+        assert!(!st.playing);
+        assert_eq!(st.operation_status.phase, PlaybackPhase::Completed);
+        assert_eq!(st.operation_status.last_completed_steps, 2);
         assert_eq!(st.model.inspector.current_step, 2);
         assert_eq!(st.model.inspector.total_steps, 3);
 
         // Requesting 3 more steps would require 6 frames (> limit 4): must fail without partial mutation
-        // and must reset `playing` back to false.
+        // and transition operation_status to Failed with playing=false.
         let err = ctrl.apply(GuiActionRequest::Play { steps: 3 }).unwrap_err();
         assert!(matches!(
             err,
             StandUiError::FrameLimitExceeded { max_frames: 4, .. }
         ));
         let after = ctrl.snapshot();
-        assert!(!after.playing, "error in apply must reset playing to false");
+        assert!(!after.playing, "error in apply must keep playing=false");
+        assert_eq!(after.operation_status.phase, PlaybackPhase::Failed);
         assert_eq!(
             after.model.inspector.current_step, 2,
             "failed Play must not partially advance cursor"
@@ -2053,29 +2192,35 @@ mod tests {
             "failed Play must not partially append frames"
         );
 
-        // Verify any other error while playing also resets `playing` to false.
+        // Verify any other error also transitions operation_status to Failed with playing=false.
         let st2 = ctrl.apply(GuiActionRequest::Play { steps: 1 }).unwrap();
-        assert!(st2.playing);
+        assert!(!st2.playing);
+        assert_eq!(st2.operation_status.phase, PlaybackPhase::Completed);
         assert!(ctrl
             .apply(GuiActionRequest::Switch {
                 name: "nonexistent".to_string()
             })
             .is_err());
         assert!(!ctrl.snapshot().playing);
-
-        // Play with steps == 0 is rejected and clears playing.
-        let mut ctrl2 = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
-        assert!(
-            ctrl2
-                .apply(GuiActionRequest::Play { steps: 1 })
-                .unwrap()
-                .playing
+        assert_eq!(
+            ctrl.snapshot().operation_status.phase,
+            PlaybackPhase::Failed
         );
+
+        // Play with steps == 0 is rejected and transitions operation_status to Failed.
+        let mut ctrl2 = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let st_ok = ctrl2.apply(GuiActionRequest::Play { steps: 1 }).unwrap();
+        assert!(!st_ok.playing);
+        assert_eq!(st_ok.operation_status.phase, PlaybackPhase::Completed);
         assert!(matches!(
             ctrl2.apply(GuiActionRequest::Play { steps: 0 }),
             Err(StandUiError::InvalidActionParameter(_))
         ));
         assert!(!ctrl2.snapshot().playing);
+        assert_eq!(
+            ctrl2.snapshot().operation_status.phase,
+            PlaybackPhase::Failed
+        );
     }
 
     #[test]
@@ -2588,7 +2733,7 @@ mod tests {
         let addr = guard.addr();
         let port = addr.port();
 
-        // Start playing so server state has playing = true.
+        // Run a synchronous play burst; after completion server reports Completed with playing = false.
         let play_payload = r#"{"action":"play","steps":1}"#;
         let (h_play, b_play) = http_request(
             addr,
@@ -2599,7 +2744,8 @@ mod tests {
         );
         assert!(h_play.starts_with("HTTP/1.1 200 OK"), "got: {h_play}");
         let st_play: InteractiveGuiState = serde_json::from_str(&b_play).unwrap();
-        assert!(st_play.playing);
+        assert!(!st_play.playing);
+        assert_eq!(st_play.operation_status.phase, PlaybackPhase::Completed);
 
         // Trigger a 400 action error; response must carry both "error" and "playing": false.
         let bad_payload = r#"{"action":"switch","name":"nonexistent"}"#;
@@ -2821,7 +2967,7 @@ mod tests {
         assert_eq!(inline_script_csp_hash(), computed_script);
         assert_eq!(
             inline_script_csp_hash(),
-            "'sha256-rUPIjr7hV+aUfYoyqqjghTWRnKjPoJo5ZYpMsPT6GQo='"
+            "'sha256-WSr3f9r3lQa4+bYY9wXrtcH/FzmsombnFArgXDINjFE='"
         );
 
         let style = extract_inline_style_body(INTERACTIVE_GUI_HTML);
@@ -2844,11 +2990,9 @@ mod tests {
     fn play_rejects_steps_exceeding_max_play_burst_steps_fail_closed() {
         // 1. Controller rejects MAX_PLAY_BURST_STEPS + 1 with InvalidActionParameter and resets playing.
         let mut ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
-        assert!(
-            ctrl.apply(GuiActionRequest::Play { steps: 1 })
-                .unwrap()
-                .playing
-        );
+        let st_one = ctrl.apply(GuiActionRequest::Play { steps: 1 }).unwrap();
+        assert!(!st_one.playing);
+        assert_eq!(st_one.operation_status.phase, PlaybackPhase::Completed);
         let err = ctrl
             .apply(GuiActionRequest::Play {
                 steps: MAX_PLAY_BURST_STEPS + 1,
@@ -3043,7 +3187,7 @@ mod tests {
         let port_one = addr_one.port();
 
         let action_cases: [(&str, &str, bool, usize, usize, usize); 6] = [
-            ("play", r#"{"action":"play","steps":2}"#, true, 2, 1, 1),
+            ("play", r#"{"action":"play","steps":2}"#, false, 2, 1, 1),
             ("pause", r#"{"action":"pause"}"#, false, 2, 1, 1),
             ("back", r#"{"action":"back"}"#, false, 1, 1, 1),
             ("replay", r#"{"action":"replay"}"#, false, 0, 1, 1),
@@ -3193,6 +3337,35 @@ mod tests {
     }
 
     #[test]
+    fn connection_limiter_idle_accept_loop_does_not_inflate_active_count() {
+        // 1. Pre-accept slot reservation must not count toward accepted active workers.
+        let limiter = ConnectionLimiter::new(4);
+        let mut slot = limiter.acquire();
+        assert_eq!(limiter.active_count(), 0);
+        assert!(
+            !limiter.wait_until_active_at_least(1, Duration::from_millis(25)),
+            "pre-accept slot reservation must not unblock wait_until_active_at_least"
+        );
+        slot.mark_accepted();
+        assert_eq!(limiter.active_count(), 1);
+        assert!(limiter.wait_until_active_at_least(1, Duration::from_millis(25)));
+        drop(slot);
+        assert_eq!(limiter.active_count(), 0);
+
+        // 2. An idle server accept loop with zero connected clients must report 0 active workers.
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        assert!(
+            !guard
+                .limiter()
+                .wait_until_active_at_least(1, Duration::from_millis(80)),
+            "idle accept loop inflated active worker count"
+        );
+        assert_eq!(guard.limiter().active_count(), 0);
+    }
+
+    #[test]
     fn gui_server_serve_until_stops_cooperatively() {
         let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
         let mut server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
@@ -3214,10 +3387,264 @@ mod tests {
         let state: InteractiveGuiState = serde_json::from_str(&body).unwrap();
         assert_eq!(state.fixture, StandFixturePreset::ModeABaseline);
 
+        // Wait briefly so the server is completely idle in its accept loop, then stop without
+        // opening any dummy TCP connection.
+        thread::sleep(Duration::from_millis(40));
+        let stop_started = Instant::now();
         stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
 
         let res = handle.join().expect("serve_until thread panicked");
+        let stop_elapsed = stop_started.elapsed();
         assert!(res.is_ok(), "serve_until returned error: {res:?}");
+        assert!(
+            stop_elapsed < Duration::from_secs(2),
+            "serve_until did not stop promptly while idle: elapsed={stop_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn gui_server_serve_until_stops_idle_with_zero_connections() {
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let mut server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || server.serve_until(&stop_bg));
+
+        // Let the server enter its idle accept loop without ever opening a TCP connection.
+        thread::sleep(Duration::from_millis(40));
+        let stop_started = Instant::now();
+        stop.store(true, Ordering::Release);
+
+        let res = handle.join().expect("serve_until thread panicked");
+        let stop_elapsed = stop_started.elapsed();
+        assert!(res.is_ok(), "serve_until returned error: {res:?}");
+        assert!(
+            stop_elapsed < Duration::from_secs(1),
+            "serve_until did not stop promptly with zero connections: elapsed={stop_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn gui_unified_operation_status_transitions_before_during_after() {
+        // 1. Before (Idle) -> During (Playing via step hook) -> After (Completed, playing=false)
+        let observed = Arc::new(Mutex::new(Vec::<OperationStatus>::new()));
+        let observed_hook = Arc::clone(&observed);
+        let clock = PlaybackClock::new().with_step_hook(move |_step, status, _ctrl| {
+            observed_hook.lock().unwrap().push(status.clone());
+        });
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline)
+            .with_playback_clock(clock);
+
+        assert_eq!(ctrl.operation_status(), OperationStatus::idle());
+
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        // Before: GET /api/state reports Idle, playing=false
+        let (h0, b0) = http_request(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(h0.starts_with("HTTP/1.1 200 OK"));
+        let st0: InteractiveGuiState = serde_json::from_str(&b0).unwrap();
+        assert_eq!(st0.operation_status, OperationStatus::idle());
+        assert!(!st0.playing);
+
+        // Execute Play (+4) over HTTP
+        let payload = r#"{"action":"play","steps":4}"#;
+        let (h1, b1) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+        );
+        assert!(h1.starts_with("HTTP/1.1 200 OK"));
+        let st1: InteractiveGuiState = serde_json::from_str(&b1).unwrap();
+        assert_eq!(st1.operation_status, OperationStatus::completed(4));
+        assert!(!st1.playing);
+        assert_eq!(st1.model.inspector.current_step, 4);
+
+        // During: step hook observed Playing at steps 0..=4
+        {
+            let during = observed.lock().unwrap();
+            assert_eq!(during.len(), 5);
+            for (idx, st) in during.iter().enumerate() {
+                assert_eq!(st.phase, PlaybackPhase::Playing);
+                assert!(st.playing);
+                assert_eq!(st.last_completed_steps, idx as u64);
+            }
+        }
+
+        // After: GET /api/state matches Completed, playing=false
+        let (h2, b2) = http_request(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(h2.starts_with("HTTP/1.1 200 OK"));
+        let st2: InteractiveGuiState = serde_json::from_str(&b2).unwrap();
+        assert_eq!(st2.operation_status, OperationStatus::completed(4));
+        assert!(!st2.playing);
+        drop(guard);
+
+        // 2. Cooperative pause during playback -> Paused (playing=false, last_completed_steps=2)
+        let clock_pause = PlaybackClock::new().with_step_hook(|step, status, ctrl| {
+            assert_eq!(status.phase, PlaybackPhase::Playing);
+            assert!(status.playing);
+            if step == 2 {
+                ctrl.pause();
+            }
+        });
+        let mut ctrl_pause = InteractiveGuiController::new(StandFixturePreset::ModeABaseline)
+            .with_playback_clock(clock_pause);
+        let st_paused = ctrl_pause
+            .apply(GuiActionRequest::Play { steps: 5 })
+            .unwrap();
+        assert_eq!(st_paused.operation_status, OperationStatus::paused(2));
+        assert!(!st_paused.playing);
+        assert_eq!(st_paused.model.inspector.current_step, 2);
+
+        // 3. Cooperative stop during playback -> Stopped (playing=false, last_completed_steps=1)
+        let clock_stop = PlaybackClock::new().with_step_hook(|step, status, ctrl| {
+            assert_eq!(status.phase, PlaybackPhase::Playing);
+            assert!(status.playing);
+            if step == 1 {
+                ctrl.stop();
+            }
+        });
+        let mut ctrl_stop = InteractiveGuiController::new(StandFixturePreset::ModeABaseline)
+            .with_playback_clock(clock_stop);
+        let st_stopped = ctrl_stop
+            .apply(GuiActionRequest::Play { steps: 5 })
+            .unwrap();
+        assert_eq!(st_stopped.operation_status, OperationStatus::stopped(1));
+        assert!(!st_stopped.playing);
+        assert_eq!(st_stopped.model.inspector.current_step, 1);
+
+        // 4. Explicit Stop action transitions status to Stopped
+        let st_explicit_stop = ctrl_pause.apply(GuiActionRequest::Stop).unwrap();
+        assert_eq!(
+            st_explicit_stop.operation_status.phase,
+            PlaybackPhase::Stopped
+        );
+        assert!(!st_explicit_stop.playing);
+    }
+
+    #[test]
+    fn mode_a_golden_replay_repetition_is_bit_exact_across_pause_resume_and_reset() {
+        for preset in [
+            StandFixturePreset::ModeABaseline,
+            StandFixturePreset::ModeAThermalStress,
+        ] {
+            let total_steps = 12usize;
+
+            // Golden run 1: straight deterministic execution for 12 steps.
+            let mut ctrl_golden = InteractiveGuiController::new(preset);
+            let golden_state = ctrl_golden
+                .apply(GuiActionRequest::Play { steps: total_steps })
+                .unwrap();
+            assert_eq!(
+                golden_state.operation_status,
+                OperationStatus::completed(total_steps as u64)
+            );
+            assert_eq!(golden_state.model.inspector.current_step, total_steps);
+            let golden_json = serde_json::to_string(&golden_state.model).unwrap();
+
+            // Run 2: cooperative pause after 4 steps -> resume/play 8 steps -> replay (reset to 0) -> play 12 steps.
+            let paused_once = Arc::new(AtomicBool::new(false));
+            let paused_once_hook = Arc::clone(&paused_once);
+            let clock = PlaybackClock::new().with_step_hook(move |step, _status, ctrl| {
+                if step == 4 && !paused_once_hook.swap(true, Ordering::AcqRel) {
+                    ctrl.pause();
+                }
+            });
+            let mut ctrl_repeat = InteractiveGuiController::new(preset).with_playback_clock(clock);
+
+            let st_paused = ctrl_repeat
+                .apply(GuiActionRequest::Play { steps: total_steps })
+                .unwrap();
+            assert_eq!(st_paused.operation_status, OperationStatus::paused(4));
+            assert_eq!(st_paused.model.inspector.current_step, 4);
+
+            // Resume remaining 8 steps to reach step 12.
+            ctrl_repeat.playback_control().resume();
+            let st_resumed = ctrl_repeat
+                .apply(GuiActionRequest::Play {
+                    steps: total_steps - 4,
+                })
+                .unwrap();
+            assert_eq!(st_resumed.operation_status, OperationStatus::completed(8));
+            assert_eq!(st_resumed.model.inspector.current_step, total_steps);
+            assert_eq!(
+                st_resumed.model.inspector.snapshot_sha256,
+                golden_state.model.inspector.snapshot_sha256
+            );
+            assert_eq!(
+                serde_json::to_string(&st_resumed.model).unwrap(),
+                golden_json
+            );
+
+            // Reset to step 0 via Replay, then play all 12 steps again.
+            let st_reset = ctrl_repeat.apply(GuiActionRequest::Replay).unwrap();
+            assert_eq!(st_reset.operation_status, OperationStatus::idle());
+            assert_eq!(st_reset.model.inspector.current_step, 0);
+
+            let st_replayed = ctrl_repeat
+                .apply(GuiActionRequest::Play { steps: total_steps })
+                .unwrap();
+            assert_eq!(
+                st_replayed.operation_status,
+                OperationStatus::completed(total_steps as u64)
+            );
+            assert_eq!(
+                st_replayed.model.inspector.snapshot_sha256,
+                golden_state.model.inspector.snapshot_sha256
+            );
+            assert_eq!(
+                serde_json::to_string(&st_replayed.model).unwrap(),
+                golden_json
+            );
+
+            // Verify every single frame 0..=12 has bit-exact telemetry and snapshot SHA256.
+            for step in 0..=total_steps {
+                let g = ctrl_golden
+                    .apply(GuiActionRequest::Seek { step })
+                    .unwrap()
+                    .model
+                    .inspector;
+                let r = ctrl_repeat
+                    .apply(GuiActionRequest::Seek { step })
+                    .unwrap()
+                    .model
+                    .inspector;
+                assert_eq!(g.snapshot_sha256, r.snapshot_sha256, "step {step} sha256");
+                assert_eq!(g.awake_ns, r.awake_ns, "step {step} awake_ns");
+                assert_eq!(g.boot_ns, r.boot_ns, "step {step} boot_ns");
+                assert_eq!(
+                    g.cpu_temp_c.to_bits(),
+                    r.cpu_temp_c.to_bits(),
+                    "step {step} cpu_temp_c"
+                );
+                assert_eq!(
+                    g.gpu_temp_c.to_bits(),
+                    r.gpu_temp_c.to_bits(),
+                    "step {step} gpu_temp_c"
+                );
+                assert_eq!(
+                    g.heatsink_temp_c.to_bits(),
+                    r.heatsink_temp_c.to_bits(),
+                    "step {step} heatsink_temp_c"
+                );
+                assert_eq!(
+                    g.fan_duty_pct.to_bits(),
+                    r.fan_duty_pct.to_bits(),
+                    "step {step} fan_duty_pct"
+                );
+                assert_eq!(g.verdict, r.verdict, "step {step} verdict");
+            }
+        }
     }
 }

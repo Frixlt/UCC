@@ -31,6 +31,7 @@ pub enum SimPhase {
 
 /// Total canonical event ordering key `(t_ns, phase, microstep, source_id, seq)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventKey {
     pub t_ns: u64,
     pub phase: SimPhase,
@@ -41,6 +42,7 @@ pub struct EventKey {
 
 /// Policy for handling retro-events whose key precedes or equals the causal frontier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum RetroPolicy {
     /// Reject any event at or before the causal frontier.
     Reject,
@@ -50,6 +52,7 @@ pub enum RetroPolicy {
 
 /// Domain payload of a scheduled discrete event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SimEventPayload {
     /// Advance thermal plant by `dt_ns` under `power_w`.
     ThermalPlantStep {
@@ -106,6 +109,7 @@ impl SimEventPayload {
 
 /// A scheduled discrete event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimEvent {
     pub key: EventKey,
     pub payload: SimEventPayload,
@@ -113,6 +117,7 @@ pub struct SimEvent {
 
 /// Errors produced when scheduling events.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SchedulerError {
     #[error("retro-event rejected: attempted t_ns={attempted_t_ns} phase={attempted_phase:?} at frontier t_ns={frontier_t_ns} phase={frontier_phase:?}")]
     RetroEvent {
@@ -123,10 +128,13 @@ pub enum SchedulerError {
     },
     #[error("same-time microstep limit ({limit}) exceeded at t_ns={t_ns}")]
     SameTimeLimitExceeded { t_ns: u64, limit: u32 },
+    #[error("event sequence exhausted for source_id={source_id}")]
+    SequenceExhausted { source_id: u32 },
 }
 
 /// Serializable scheduler snapshot stored in `WorldSnapshot::scheduler_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchedulerState {
     pub clock: ClockState,
     #[serde(default)]
@@ -138,6 +146,77 @@ pub struct SchedulerState {
     pub max_same_time_microsteps: u32,
     pub retro_policy: RetroPolicy,
     pub total_dispatched: u64,
+}
+
+impl SchedulerState {
+    /// Fail-closed invariant validation for deserialized/restored `SchedulerState`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_same_time_microsteps == 0 {
+            return Err("invalid SchedulerState: max_same_time_microsteps must be > 0".to_owned());
+        }
+        if !self.solver.abs_tol.is_finite()
+            || self.solver.abs_tol <= 0.0
+            || !self.solver.rel_tol.is_finite()
+            || self.solver.rel_tol <= 0.0
+            || self.solver.max_iters == 0
+        {
+            return Err(
+                "invalid SchedulerState: solver tolerances must be finite > 0 and max_iters > 0"
+                    .to_owned(),
+            );
+        }
+        if self.same_time_count > self.max_same_time_microsteps {
+            return Err(format!(
+                "invalid SchedulerState: same_time_count {} exceeds max_same_time_microsteps {}",
+                self.same_time_count, self.max_same_time_microsteps
+            ));
+        }
+        if let Some(frontier) = self.causal_frontier {
+            let next_seq = self
+                .source_seqs
+                .get(&frontier.source_id)
+                .copied()
+                .unwrap_or(0);
+            if next_seq <= frontier.seq {
+                return Err(format!(
+                    "invalid SchedulerState: source_seqs[{}]={} <= causal_frontier.seq={}",
+                    frontier.source_id, next_seq, frontier.seq
+                ));
+            }
+        }
+        let mut prev_key: Option<EventKey> = None;
+        for ev in &self.queue {
+            if let Some(prev) = prev_key {
+                if ev.key <= prev {
+                    return Err(
+                        "invalid SchedulerState: queue is not strictly sorted or contains duplicate EventKey"
+                            .to_owned(),
+                    );
+                }
+            }
+            if let Some(frontier) = self.causal_frontier {
+                if ev.key <= frontier {
+                    return Err(format!(
+                        "invalid SchedulerState: queued event at {}ns is at or behind causal_frontier {}ns",
+                        ev.key.t_ns, frontier.t_ns
+                    ));
+                }
+            }
+            let next_seq = self
+                .source_seqs
+                .get(&ev.key.source_id)
+                .copied()
+                .unwrap_or(0);
+            if next_seq <= ev.key.seq {
+                return Err(format!(
+                    "invalid SchedulerState: source_seqs[{}]={} <= queued event seq={}",
+                    ev.key.source_id, next_seq, ev.key.seq
+                ));
+            }
+            prev_key = Some(ev.key);
+        }
+        Ok(())
+    }
 }
 
 /// Deterministic discrete-event scheduler backed strictly by `BTreeMap`.
@@ -165,7 +244,7 @@ impl DeterministicScheduler {
             causal_frontier: None,
             source_seqs: BTreeMap::new(),
             same_time_count: 0,
-            max_same_time_microsteps,
+            max_same_time_microsteps: max_same_time_microsteps.max(1),
             retro_policy,
             total_dispatched: 0,
         }
@@ -191,11 +270,14 @@ impl DeterministicScheduler {
         self.retro_policy = policy;
     }
 
-    fn next_seq(&mut self, source_id: u32) -> u64 {
+    fn next_seq(&mut self, source_id: u32) -> Result<u64, SchedulerError> {
         let entry = self.source_seqs.entry(source_id).or_insert(0);
         let seq = *entry;
-        *entry = entry.saturating_add(1);
-        seq
+        let next = seq
+            .checked_add(1)
+            .ok_or(SchedulerError::SequenceExhausted { source_id })?;
+        *entry = next;
+        Ok(seq)
     }
 
     /// Schedules an event at `(t_ns, phase, microstep, source_id, seq)`.
@@ -248,7 +330,7 @@ impl DeterministicScheduler {
             }
         }
 
-        let seq = self.next_seq(source_id);
+        let seq = self.next_seq(source_id)?;
         let key = EventKey {
             t_ns: target_t_ns,
             phase,
@@ -260,14 +342,29 @@ impl DeterministicScheduler {
         Ok(key)
     }
 
+    /// Pops the next event only if its timestamp satisfies `t_ns <= max_t_ns`.
+    pub fn pop_next_if_le(
+        &mut self,
+        clock: &mut SimClock,
+        max_t_ns: u64,
+    ) -> Result<Option<SimEvent>, Verdict> {
+        let Some((&first_key, _)) = self.queue.first_key_value() else {
+            return Ok(None);
+        };
+        if first_key.t_ns > max_t_ns {
+            return Ok(None);
+        }
+        self.pop_next(clock)
+    }
+
     /// Pops the next event in canonical `(t_ns, phase, microstep, source_id, seq)` order,
     /// advancing `clock` deterministically and enforcing the same-time microstep limit.
     pub fn pop_next(&mut self, clock: &mut SimClock) -> Result<Option<SimEvent>, Verdict> {
-        let Some((key, payload)) = self.queue.pop_first() else {
+        let Some((&key, _)) = self.queue.first_key_value() else {
             return Ok(None);
         };
 
-        if let Some(frontier) = self.causal_frontier {
+        let next_same_time_count = if let Some(frontier) = self.causal_frontier {
             if key <= frontier {
                 return Err(Verdict::InfrastructureError {
                     reason: InfraErrorReason::RetroEventRejected {
@@ -277,21 +374,28 @@ impl DeterministicScheduler {
                 });
             }
             if key.t_ns == frontier.t_ns {
-                self.same_time_count = self.same_time_count.saturating_add(1);
-                if self.same_time_count > self.max_same_time_microsteps {
-                    return Err(Verdict::InfrastructureError {
-                        reason: InfraErrorReason::SameTimeMicrostepLimitExceeded {
-                            t_ns: key.t_ns,
-                            limit: self.max_same_time_microsteps,
-                        },
-                    });
+                match self.same_time_count.checked_add(1) {
+                    Some(c) if c <= self.max_same_time_microsteps => c,
+                    _ => {
+                        return Err(Verdict::InfrastructureError {
+                            reason: InfraErrorReason::SameTimeMicrostepLimitExceeded {
+                                t_ns: key.t_ns,
+                                limit: self.max_same_time_microsteps,
+                            },
+                        });
+                    }
                 }
             } else {
-                self.same_time_count = 0;
+                0
             }
         } else {
-            self.same_time_count = 0;
-        }
+            0
+        };
+
+        let Some((key, payload)) = self.queue.pop_first() else {
+            return Ok(None);
+        };
+        self.same_time_count = next_same_time_count;
 
         let cur_awake = clock.awake_now().as_nanos();
         if key.t_ns > cur_awake {

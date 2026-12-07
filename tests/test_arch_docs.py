@@ -487,18 +487,21 @@ BLOCKED
         )
         return json.loads(proc.stdout.decode("utf-8"))
 
-    def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
+    def _require_ucc_e6_verify_bin(self) -> Path:
         verifier_bin = self._resolve_ucc_e6_verify_bin()
         if verifier_bin is None:
             if os.environ.get("UCC_E6_VERIFY_BIN", "").strip():
-                self.fail("UCC_E6_VERIFY_BIN set but binary not found")
-            if os.environ.get("CI"):
-                if os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
-                    self.fail(
-                        "ucc-e6-verify binary not found in CI "
-                        "(set UCC_E6_VERIFY_BIN or explicit opt-out UCC_ALLOW_SKIP_E6_VERIFY=1)"
-                    )
+                self.fail("UCC_E6_VERIFY_BIN set but binary not found or not executable")
+            if os.environ.get("CI") and os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
+                self.fail(
+                    "ucc-e6-verify binary not found in CI "
+                    "(set UCC_E6_VERIFY_BIN or explicit opt-out UCC_ALLOW_SKIP_E6_VERIFY=1)"
+                )
             self.skipTest("ucc-e6-verify binary not prebuilt (set UCC_E6_VERIFY_BIN)")
+        return verifier_bin
+
+    def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
+        verifier_bin = self._require_ucc_e6_verify_bin()
 
         ed_seed = "42" * 32
         ml_seed = "a4" * 32
@@ -4429,31 +4432,613 @@ UNBLOCKED only here
             )
             m_fail.assert_called_once()
 
-        # Real cryptographic positive/negative check when ucc-e6-verify binary is available
-        verifier_bin = self._resolve_ucc_e6_verify_bin()
-        if verifier_bin is not None:
-            payload = b"ucc-round14-hybrid-pqc-test-payload"
-            signed = self._sign_hybrid_via_cli(verifier_bin, "42" * 32, "a4" * 32, payload)
+        # Real cryptographic positive/negative check (fails closed in CI if ucc-e6-verify is missing)
+        verifier_bin = self._require_ucc_e6_verify_bin()
+        payload = b"ucc-round14-hybrid-pqc-test-payload"
+        signed = self._sign_hybrid_via_cli(verifier_bin, "42" * 32, "a4" * 32, payload)
+        self.assertTrue(
+            check_arch_docs.verify_hybrid_pqc_signature(
+                signed["ed25519_public_key_hex"],
+                signed["ml_dsa_87_public_key_hex"],
+                payload,
+                signed["ed25519_signature_hex"],
+                signed["ml_dsa_87_signature_hex"],
+                pqc_verifier_bin=verifier_bin,
+            )
+        )
+        self.assertFalse(
+            check_arch_docs.verify_hybrid_pqc_signature(
+                signed["ed25519_public_key_hex"],
+                signed["ml_dsa_87_public_key_hex"],
+                payload + b"-tampered",
+                signed["ed25519_signature_hex"],
+                signed["ml_dsa_87_signature_hex"],
+                pqc_verifier_bin=verifier_bin,
+            )
+        )
+
+    def test_round15_transition_closure_markdown_formatted_label(self) -> None:
+        declared = {"Prepared", "Committed"}
+        bold_plan = "- **Transition**: Running → GhostState\n"
+        errs_bold = check_arch_docs.check_transition_closure(bold_plan, declared)
+        self.assertTrue(any("`GhostState`" in e for e in errs_bold), errs_bold)
+
+        code_plan = "- `Transition`: Running → PhantomState\n"
+        errs_code = check_arch_docs.check_transition_closure(code_plan, declared)
+        self.assertTrue(any("`PhantomState`" in e for e in errs_code), errs_code)
+
+    def test_round15_fail_closed_branches(self) -> None:
+        # 1. _verify_hybrid_pqc_signature_detailed (:750 invalid hex length, :753 missing binary)
+        with self.subTest("hybrid_pqc_invalid_hex_length"):
+            ok, err = check_arch_docs._verify_hybrid_pqc_signature_detailed(
+                "abcd", "22" * 2592, b"payload", "33" * 64, "44" * 4627
+            )
+            self.assertFalse(ok)
+            self.assertIn("invalid hex length", err or "")
+
+        with self.subTest("hybrid_pqc_missing_verifier_bin"):
+            with mock.patch.object(check_arch_docs, "_resolve_pqc_verifier_cmd", return_value=None):
+                ok, err = check_arch_docs._verify_hybrid_pqc_signature_detailed(
+                    "11" * 32, "22" * 2592, b"payload", "33" * 64, "44" * 4627
+                )
+            self.assertFalse(ok)
+            self.assertIn("`ucc-e6-verify` not found", err or "")
+
+        # 2. _load_trust_anchors (:805, :815, :820, :829, :843)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            with self.subTest("trust_anchors_not_found"):
+                anchors, errs = check_arch_docs._load_trust_anchors(td_path / "missing.json")
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("trust anchors file not found" in e for e in errs), errs)
+
+            with self.subTest("trust_anchors_empty_signers"):
+                ta_empty = td_path / "empty_signers.json"
+                ta_empty.write_text(
+                    json.dumps({"schema_version": check_arch_docs.EVIDENCE_SCHEMA_VERSION, "signers": []}),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_empty)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("must contain a non-empty `signers` list" in e for e in errs), errs)
+
+            with self.subTest("trust_anchors_bad_entries"):
+                ta_entries = td_path / "bad_entries.json"
+                ta_entries.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": check_arch_docs.EVIDENCE_SCHEMA_VERSION,
+                            "signers": [
+                                "not-an-object",
+                                {"key_id": "   "},
+                                {
+                                    "key_id": "bad-composite-key",
+                                    "algorithm": check_arch_docs.EVIDENCE_SIGNATURE_ALGORITHM,
+                                    "ed25519_public_key_hex": "deadbeef",
+                                    "ml_dsa_87_public_key_hex": "22" * 2592,
+                                    "key_fingerprint_sha256": "33" * 32,
+                                    "status": "active",
+                                },
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_entries)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("entry #0 must be an object" in e for e in errs), errs)
+                self.assertTrue(any("entry #1 missing valid `key_id`" in e for e in errs), errs)
+                self.assertTrue(
+                    any("signer `bad-composite-key` has invalid" in e and "composite public key or fingerprint" in e for e in errs),
+                    errs,
+                )
+
+        # 3. check_release_evidence_gate (:1137, :1143, :1179)
+        with self.subTest("release_gate_missing_evidence_list"):
+            toml_empty_ev = {
+                "requirement": [
+                    {
+                        "id": "A01-01",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": [],
+                    }
+                ]
+            }
+            errs = check_arch_docs.check_release_evidence_gate(toml_empty_ev, "1.2.0")
+            self.assertTrue(any("missing evidence entries" in e for e in errs), errs)
+
+        with self.subTest("release_gate_empty_evidence_entry"):
+            toml_blank_item = {
+                "requirement": [
+                    {
+                        "id": "A01-01",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": ["   "],
+                    }
+                ]
+            }
+            errs = check_arch_docs.check_release_evidence_gate(toml_blank_item, "1.2.0")
+            self.assertTrue(any("empty evidence entry" in e for e in errs), errs)
+
+        with self.subTest("release_gate_unresolvable_default_trust_anchors"):
+            with tempfile.TemporaryDirectory() as td:
+                tmp_root = Path(td) / "repo"
+                (tmp_root / "evidence").mkdir(parents=True)
+                toml_signed = {
+                    "requirement": [
+                        {
+                            "id": "A01-01",
+                            "release": "1.2.0",
+                            "status": "verified",
+                            "evidence_status": "verified",
+                            "evidence": ["evidence/a01.evidence.json"],
+                        }
+                    ]
+                }
+                errs = check_arch_docs.check_release_evidence_gate(
+                    toml_signed, "1.2.0", repo_root=tmp_root, trust_anchors_path=None
+                )
+                self.assertTrue(
+                    any(
+                        f"trust anchors file `{check_arch_docs.TRUST_ANCHORS_REL}` does not resolve inside repo root"
+                        in e
+                        for e in errs
+                    ),
+                    errs,
+                )
+
+    def test_round15_additional_branch_coverage(self) -> None:
+        with self.subTest("dod_arithmetic_ungrouped_s51_body"):
+            ungrouped_plan = (
+                "### 5.1. Definition of Done (2 пунктов)\n"
+                "Plain prose body without numbered bold DoD groups.\n"
+                "#### 5.1.1. Gate policy\n"
+                "Status must remain BLOCKED until verified.\n"
+            )
+            errs = check_arch_docs.check_dod_arithmetic(ungrouped_plan)
+            self.assertTrue(any("No numbered DoD groups found in §5.1." in e for e in errs), errs)
+
+        with self.subTest("ico_dib_paletted_8bpp_and_invalid_bi_clr_used"):
+            # 4x4 8-bpp paletted DIB: biHeight=8 (2*4), xor_stride=4, and_stride=4
+            hdr_default_palette = struct.pack("<IiiHHIIiiII", 40, 4, 8, 1, 8, 0, 0, 0, 0, 0, 0)
+            dib_default = hdr_default_palette + b"\x00" * (256 * 4 + 4 * 4 + 4 * 4)
+            self.assertTrue(check_arch_docs._is_valid_ico_dib(dib_default, 0, len(dib_default)))
+
+            hdr_16_colors = struct.pack("<IiiHHIIiiII", 40, 4, 8, 1, 8, 0, 0, 0, 0, 16, 0)
+            dib_16 = hdr_16_colors + b"\x00" * (16 * 4 + 4 * 4 + 4 * 4)
+            self.assertTrue(check_arch_docs._is_valid_ico_dib(dib_16, 0, len(dib_16)))
+
+            hdr_invalid_clr_used = struct.pack("<IiiHHIIiiII", 40, 4, 8, 1, 8, 0, 0, 0, 0, 257, 0)
+            dib_invalid = hdr_invalid_clr_used + b"\x00" * (257 * 4 + 4 * 4 + 4 * 4)
+            self.assertFalse(check_arch_docs._is_valid_ico_dib(dib_invalid, 0, len(dib_invalid)))
+
+        with self.subTest("check_repo_consistency_release_gate_missing_target_release"):
+            with self._cached_live_leak_guard():
+                errs = check_arch_docs.check_repo_consistency(REPO_ROOT, mode="release-gate")
             self.assertTrue(
-                check_arch_docs.verify_hybrid_pqc_signature(
-                    signed["ed25519_public_key_hex"],
-                    signed["ml_dsa_87_public_key_hex"],
-                    payload,
-                    signed["ed25519_signature_hex"],
-                    signed["ml_dsa_87_signature_hex"],
-                    pqc_verifier_bin=verifier_bin,
-                )
+                any("`--target-release` is required when `--mode release-gate` is selected." in e for e in errs),
+                errs,
             )
-            self.assertFalse(
-                check_arch_docs.verify_hybrid_pqc_signature(
-                    signed["ed25519_public_key_hex"],
-                    signed["ml_dsa_87_public_key_hex"],
-                    payload + b"-tampered",
-                    signed["ed25519_signature_hex"],
-                    signed["ml_dsa_87_signature_hex"],
-                    pqc_verifier_bin=verifier_bin,
-                )
+
+
+    def test_candidate_manifest_schema_file_is_valid_draft_2020_12(self) -> None:
+        schema_path = REPO_ROOT / check_arch_docs.CANDIDATE_MANIFEST_SCHEMA_REL
+        self.assertTrue(schema_path.is_file(), f"Missing schema file: {schema_path}")
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        self.assertEqual(schema.get("$schema"), "https://json-schema.org/draft/2020-12/schema")
+        self.assertEqual(schema.get("type"), "object")
+        self.assertIs(schema.get("additionalProperties"), False)
+        for field in (
+            "schema_version",
+            "release_version",
+            "source_tree_sha",
+            "target_triple",
+            "features",
+            "toolchain",
+            "artifacts",
+            "required_suites",
+            "evidence_refs",
+        ):
+            self.assertIn(field, schema.get("required", []), f"Schema missing required field {field}")
+            self.assertIn(field, schema.get("properties", {}), f"Schema missing property {field}")
+        self.assertIn("reused_components", schema.get("properties", {}))
+
+    def test_candidate_manifest_positive_mock_release_and_negative_controls(self) -> None:
+        verifier_bin = self._require_ucc_e6_verify_bin()
+
+        ed_seed = "55" * 32
+        ml_seed = "c7" * 32
+        probe = self._sign_hybrid_via_cli(verifier_bin, ed_seed, ml_seed, b"candidate-probe")
+        ed_pub_hex = probe["ed25519_public_key_hex"]
+        ml_pub_hex = probe["ml_dsa_87_public_key_hex"]
+        fp_hex = probe["key_fingerprint_sha256"]
+
+        source_tree_sha = "a" * 40
+        post_commit_sha = "b" * 40
+        reused_source_sha = "c" * 40
+        target_triple = "x86_64-unknown-linux-gnu"
+
+        def build_signed_evidence(
+            *,
+            req_id: str,
+            release_revision: str,
+            art_path: str,
+            art_bytes: bytes,
+            tested_source_tree_sha: str | None = None,
+            target_release: str = "1.2.0",
+            workflow: str = ".github/workflows/release.yml",
+        ) -> dict:
+            rec: dict = {
+                "schema_version": 3,
+                "requirement_id": req_id,
+                "target_release": target_release,
+                "workflow": workflow,
+                "status": "passed",
+                "release_revision": release_revision,
+                "artifact_path": art_path,
+                "artifact_sha256": hashlib.sha256(art_bytes).hexdigest(),
+                "signer_key_id": "ci-candidate-signer-v3",
+                "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
+            }
+            if tested_source_tree_sha is not None:
+                rec["tested_source_tree_sha"] = tested_source_tree_sha
+            payload = check_arch_docs.canonical_evidence_payload(rec)
+            signed = self._sign_hybrid_via_cli(verifier_bin, ed_seed, ml_seed, payload)
+            rec["ed25519_signature_hex"] = signed["ed25519_signature_hex"]
+            rec["ml_dsa_87_signature_hex"] = signed["ml_dsa_87_signature_hex"]
+            return rec
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            art_dir = Path(td) / "dist"
+            (root / "evidence" / "artifacts").mkdir(parents=True)
+            art_dir.mkdir(parents=True)
+
+            # Write trust anchors
+            anchors_doc = {
+                "schema_version": 3,
+                "signers": [
+                    {
+                        "key_id": "ci-candidate-signer-v3",
+                        "algorithm": "hybrid-ed25519-ml-dsa-87",
+                        "status": "active",
+                        "ed25519_public_key_hex": ed_pub_hex,
+                        "ml_dsa_87_public_key_hex": ml_pub_hex,
+                        "key_fingerprint_sha256": fp_hex,
+                        "allowed_workflows": [
+                            ".github/workflows/release.yml",
+                            "local-driver-in-vm-attestation",
+                        ],
+                    }
+                ],
+            }
+            anchors_path = root / "evidence" / "trust_anchors.json"
+            anchors_path.write_text(json.dumps(anchors_doc, indent=2), encoding="utf-8")
+
+            # Write real artifact files
+            tarball_bytes = b"UCC-RELEASE-TARBALL-1.2.0-BYTES\n"
+            pkg_bytes = b"PKGBUILD-1.2.0-BYTES\n"
+            reused_driver_bytes = b"UWCC-DKMS-DRIVER-BLOB-v1.2.0\n"
+            (art_dir / "ucc-1.2.0.tar.gz").write_bytes(tarball_bytes)
+            (art_dir / "PKGBUILD").write_bytes(pkg_bytes)
+            (root / "evidence" / "artifacts" / "uwcc_driver_report.json").write_bytes(
+                reused_driver_bytes
             )
+
+            tarball_sha = hashlib.sha256(tarball_bytes).hexdigest()
+            pkg_sha = hashlib.sha256(pkg_bytes).hexdigest()
+            reused_digest = hashlib.sha256(reused_driver_bytes).hexdigest()
+
+            # 1) Direct exact-SHA signed evidence referencing tarball artifact
+            ev_direct = build_signed_evidence(
+                req_id="M16.CORE",
+                release_revision=source_tree_sha,
+                art_path="ucc-1.2.0.tar.gz",
+                art_bytes=tarball_bytes,
+            )
+            (root / "evidence" / "M16.CORE.evidence.json").write_text(
+                json.dumps(ev_direct, indent=2), encoding="utf-8"
+            )
+
+            # 2) Post-source-tree signed evidence (committed at descendant SHA, bound via tested_source_tree_sha)
+            ev_post = build_signed_evidence(
+                req_id="STAND.TIER2",
+                release_revision=post_commit_sha,
+                tested_source_tree_sha=source_tree_sha,
+                art_path="PKGBUILD",
+                art_bytes=pkg_bytes,
+            )
+            (root / "evidence" / "STAND.TIER2.evidence.json").write_text(
+                json.dumps(ev_post, indent=2), encoding="utf-8"
+            )
+
+            # 3) Reused component signed evidence
+            ev_reused = build_signed_evidence(
+                req_id="STAND.DRIVER",
+                release_revision=reused_source_sha,
+                art_path="evidence/artifacts/uwcc_driver_report.json",
+                art_bytes=reused_driver_bytes,
+                workflow="local-driver-in-vm-attestation",
+            )
+            (root / "evidence" / "STAND.DRIVER.evidence.json").write_text(
+                json.dumps(ev_reused, indent=2), encoding="utf-8"
+            )
+
+            base_manifest = {
+                "schema_version": 1,
+                "release_version": "1.2.0",
+                "source_tree_sha": source_tree_sha,
+                "target_triple": target_triple,
+                "features": ["default", "dbus"],
+                "toolchain": {
+                    "rust": "rustc 1.99.1",
+                    "cmake_build_type": "RelWithDebInfo",
+                },
+                "artifacts": [
+                    {
+                        "name": "ucc-1.2.0.tar.gz",
+                        "kind": "tarball",
+                        "target": target_triple,
+                        "sha256": tarball_sha,
+                        "path": "ucc-1.2.0.tar.gz",
+                    },
+                    {
+                        "name": "PKGBUILD",
+                        "kind": "package",
+                        "target": target_triple,
+                        "sha256": pkg_sha,
+                        "path": "PKGBUILD",
+                    },
+                ],
+                "required_suites": [
+                    {
+                        "suite": "workspace-release-tests",
+                        "executable": "cargo test --workspace --release --locked",
+                        "runner": "ubuntu-24.04",
+                        "passed": 120,
+                        "failed": 0,
+                        "skipped": 0,
+                        "skip_reasons": [],
+                    },
+                    {
+                        "suite": "qt6-ctest",
+                        "executable": "ctest --output-on-failure",
+                        "runner": "ubuntu-24.04",
+                        "passed": 27,
+                        "failed": 0,
+                        "skipped": 1,
+                        "skip_reasons": ["hardware_ec_probe requires physical EC device"],
+                    },
+                ],
+                "reused_components": [
+                    {
+                        "component_id": "uwcc-dkms-driver",
+                        "source_tree_sha": reused_source_sha,
+                        "component_digest": reused_digest,
+                        "equivalence_basis": "zero diff in kernel/uwcc-rs/ since verified driver VM run",
+                        "evidence_ref": "evidence/STAND.DRIVER.evidence.json",
+                    }
+                ],
+                "evidence_refs": [
+                    "evidence/M16.CORE.evidence.json",
+                    "evidence/STAND.TIER2.evidence.json",
+                ],
+            }
+
+            manifest_path = art_dir / "candidate-manifest.json"
+            manifest_path.write_text(json.dumps(base_manifest, indent=2), encoding="utf-8")
+
+            # Positive mock release: MUST PASS with 0 errors
+            errs = check_arch_docs.check_candidate_manifest(
+                root,
+                manifest_path,
+                artifacts_dir=art_dir,
+                release_version="1.2.0",
+                verify_bin=verifier_bin,
+                trust_anchors_path=anchors_path,
+            )
+            self.assertEqual(errs, [], f"Positive mock release candidate manifest must pass, got: {errs}")
+
+            # Positive CLI invocation: --mode release-gate --candidate-manifest --artifacts-dir
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc = check_arch_docs.main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--mode",
+                        "release-gate",
+                        "--candidate-manifest",
+                        str(manifest_path),
+                        "--artifacts-dir",
+                        str(art_dir),
+                        "--trust-anchors",
+                        str(anchors_path),
+                        "--pqc-verifier",
+                        str(verifier_bin),
+                    ]
+                )
+            self.assertEqual(rc, 0, f"CLI candidate-manifest gate failed: {stderr.getvalue()}")
+            self.assertIn("Candidate manifest gate", stdout.getvalue())
+
+            # Negative control 1: tamper 1 byte of an artifact file (digest mismatch)
+            with self.subTest("tamper_1_byte_artifact_digest_mismatch"):
+                (art_dir / "ucc-1.2.0.tar.gz").write_bytes(tarball_bytes[:-1] + b"X")
+                try:
+                    tamper_errs = check_arch_docs.check_candidate_manifest(
+                        root,
+                        manifest_path,
+                        artifacts_dir=art_dir,
+                        release_version="1.2.0",
+                        verify_bin=verifier_bin,
+                        trust_anchors_path=anchors_path,
+                    )
+                    self.assertTrue(
+                        any("SHA-256 mismatch" in e and "ucc-1.2.0.tar.gz" in e for e in tamper_errs),
+                        tamper_errs,
+                    )
+                finally:
+                    (art_dir / "ucc-1.2.0.tar.gz").write_bytes(tarball_bytes)
+
+            # Negative control 2a: mutate target_triple
+            with self.subTest("mutate_target_triple"):
+                mut = copy.deepcopy(base_manifest)
+                mut["target_triple"] = "aarch64-unknown-linux-gnu"
+                mut_path = art_dir / "mut_target.json"
+                mut_path.write_text(json.dumps(mut, indent=2), encoding="utf-8")
+                target_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_path,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("target_triple" in e for e in target_errs),
+                    target_errs,
+                )
+
+            # Negative control 2b: mutate release_version
+            with self.subTest("mutate_release_version"):
+                mut = copy.deepcopy(base_manifest)
+                mut["release_version"] = "1.2.1"
+                mut_path = art_dir / "mut_version.json"
+                mut_path.write_text(json.dumps(mut, indent=2), encoding="utf-8")
+                ver_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_path,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("release_version" in e and "1.2.1" in e for e in ver_errs),
+                    ver_errs,
+                )
+
+            # Negative control 3: mutate source_tree_sha (breaks identity binding with signed evidence)
+            with self.subTest("mutate_source_tree_sha"):
+                mut = copy.deepcopy(base_manifest)
+                mut["source_tree_sha"] = "f" * 40
+                mut_path = art_dir / "mut_sha.json"
+                mut_path.write_text(json.dumps(mut, indent=2), encoding="utf-8")
+                sha_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_path,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("release_revision" in e and "source_tree_sha" in e for e in sha_errs),
+                    sha_errs,
+                )
+                self.assertTrue(
+                    any("tested_source_tree_sha" in e for e in sha_errs),
+                    sha_errs,
+                )
+
+            # Negative control 4a: reused_components missing equivalence_basis
+            with self.subTest("reused_component_missing_equivalence_basis"):
+                mut = copy.deepcopy(base_manifest)
+                mut["reused_components"][0]["equivalence_basis"] = "   "
+                mut_path = art_dir / "mut_reused_eq.json"
+                mut_path.write_text(json.dumps(mut, indent=2), encoding="utf-8")
+                eq_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_path,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("equivalence_basis" in e for e in eq_errs),
+                    eq_errs,
+                )
+
+            # Negative control 4b: reused_components mismatched component_digest
+            with self.subTest("reused_component_mismatched_digest"):
+                mut = copy.deepcopy(base_manifest)
+                mut["reused_components"][0]["component_digest"] = "0" * 64
+                mut_path = art_dir / "mut_reused_digest.json"
+                mut_path.write_text(json.dumps(mut, indent=2), encoding="utf-8")
+                dig_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_path,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("component_digest" in e for e in dig_errs),
+                    dig_errs,
+                )
+
+            # Negative control 5a: required_suites with skipped > 0 and empty skip_reasons
+            with self.subTest("required_suites_skipped_without_reasons"):
+                mut = copy.deepcopy(base_manifest)
+                mut["required_suites"][1]["skip_reasons"] = []
+                mut_path = art_dir / "mut_skip.json"
+                mut_path.write_text(json.dumps(mut, indent=2), encoding="utf-8")
+                skip_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_path,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("skip_reasons" in e and "skipped=1" in e for e in skip_errs),
+                    skip_errs,
+                )
+
+            # Negative control 5b: required_suites with failed > 0
+            with self.subTest("required_suites_failed_nonzero"):
+                mut = copy.deepcopy(base_manifest)
+                mut["required_suites"][0]["failed"] = 1
+                mut_path = art_dir / "mut_failed.json"
+                mut_path.write_text(json.dumps(mut, indent=2), encoding="utf-8")
+                fail_errs = check_arch_docs.check_candidate_manifest(
+                    root,
+                    mut_path,
+                    artifacts_dir=art_dir,
+                    release_version="1.2.0",
+                    verify_bin=verifier_bin,
+                    trust_anchors_path=anchors_path,
+                )
+                self.assertTrue(
+                    any("`failed` must be 0" in e for e in fail_errs),
+                    fail_errs,
+                )
+
+            # Negative control 6: CLI flag guards
+            with self.subTest("cli_rejects_candidate_manifest_in_design_mode"):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        check_arch_docs.main(["--mode", "design", "--candidate-manifest", str(manifest_path)])
+                self.assertNotEqual(ctx.exception.code, 0)
+                self.assertIn("--candidate-manifest is only valid", err_buf.getvalue())
+
+            with self.subTest("cli_rejects_artifacts_dir_without_candidate_manifest"):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        check_arch_docs.main(["--mode", "release-gate", "--target-release", "1.2.0", "--artifacts-dir", str(art_dir)])
+                self.assertNotEqual(ctx.exception.code, 0)
+                self.assertIn("--artifacts-dir requires --candidate-manifest", err_buf.getvalue())
 
 
 if __name__ == "__main__":

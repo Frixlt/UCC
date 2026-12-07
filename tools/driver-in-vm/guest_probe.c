@@ -663,8 +663,8 @@ static void test_deadman_c03_timeout(void)
 	/* Sleep past 5000 ms deadline without heartbeats -> kernel timer trips & auto-restores */
 	msleep(5800);
 
-	if (ec_read_u8(fd1, 0x07C6, &v_c6) != 0 || (v_c6 & 0x04U) != 0U ||
-	    ec_read_u8(fd1, 0x0751, &v_51) != 0 || (v_51 & 0xC0U) != 0U) {
+	if (ec_read_u8(fd1, 0x07C6, &v_c6) != 0 || (v_c6 & 0x07U) != 0U ||
+	    ec_read_u8(fd1, 0x0751, &v_51) != 0 || (v_51 & 0xF0U) != 0U) {
 		snprintf(detail, sizeof(detail), "timeout did not restore auto fan c6=0x%x 51=0x%x",
 			 v_c6, v_51);
 		goto fail;
@@ -773,8 +773,8 @@ static void test_deadman_sigkill_restore(void)
 	waitpid(pid, &status, 0);
 	msleep(250);
 
-	if (ec_read_u8(obs_fd, 0x07C6, &v_c6) != 0 || (v_c6 & 0x04U) != 0U ||
-	    ec_read_u8(obs_fd, 0x0751, &v_51) != 0 || (v_51 & 0xC0U) != 0U) {
+	if (ec_read_u8(obs_fd, 0x07C6, &v_c6) != 0 || (v_c6 & 0x07U) != 0U ||
+	    ec_read_u8(obs_fd, 0x0751, &v_51) != 0 || (v_51 & 0xF0U) != 0U) {
 		close(obs_fd);
 		snprintf(detail, sizeof(detail), "SIGKILL did not restore auto fan c6=0x%x 51=0x%x",
 			 v_c6, v_51);
@@ -857,8 +857,8 @@ static void test_pm_suspend_resume_restore(void)
 	/* Allow PM_POST_SUSPEND / bounded restore state to stabilize cleanly */
 	msleep(100);
 
-	if (ec_read_u8(fd, 0x07C6, &v_c6) != 0 || (v_c6 & 0x04U) != 0U ||
-	    ec_read_u8(fd, 0x0751, &v_51) != 0 || (v_51 & 0xC0U) != 0U) {
+	if (ec_read_u8(fd, 0x07C6, &v_c6) != 0 || (v_c6 & 0x07U) != 0U ||
+	    ec_read_u8(fd, 0x0751, &v_51) != 0 || (v_51 & 0xF0U) != 0U) {
 		close(fd);
 		snprintf(detail, sizeof(detail), "PM_SUSPEND_PREPARE did not restore auto fan c6=0x%x 51=0x%x",
 			 v_c6, v_51);

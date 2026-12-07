@@ -1,0 +1,240 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucc.local/schemas/candidate_manifest.schema.json",
+  "title": "UCC Immutable Release Candidate Manifest",
+  "description": "Immutable candidate manifest binding source tree SHA, target/features, toolchain, built artifact SHA-256 digests, required test suites, reused component equivalence, and signed hybrid ML-DSA-87 + Ed25519 evidence records (A4-RC-001).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "release_version",
+    "source_tree_sha",
+    "target_triple",
+    "features",
+    "toolchain",
+    "artifacts",
+    "required_suites",
+    "evidence_refs"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Immutable candidate manifest schema version (must be 1)."
+    },
+    "release_version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+      "description": "Semantic version string (SemVer 2.0.0, without leading 'v')."
+    },
+    "source_tree_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Exact 40-character lowercase hexadecimal Git commit SHA of the tested source tree."
+    },
+    "target_triple": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target triple for the candidate build (e.g. x86_64-unknown-linux-gnu)."
+    },
+    "features": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Cargo/build feature flags enabled for this candidate."
+    },
+    "toolchain": {
+      "type": "object",
+      "required": [
+        "rust",
+        "cmake_build_type"
+      ],
+      "properties": {
+        "rust": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Exact Rust toolchain version string."
+        },
+        "cmake_build_type": {
+          "type": "string",
+          "minLength": 1,
+          "description": "CMake build configuration (e.g. Release, RelWithDebInfo, Debug)."
+        }
+      },
+      "additionalProperties": true
+    },
+    "artifacts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "kind",
+          "target",
+          "sha256"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Unique logical artifact name."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "package",
+              "driver",
+              "tarball",
+              "binary"
+            ],
+            "description": "Artifact category."
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Target triple this artifact was built for."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "64-character lowercase hexadecimal SHA-256 digest of the artifact bytes."
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional relative path to the artifact file."
+          }
+        }
+      }
+    },
+    "required_suites": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "suite",
+          "executable",
+          "runner",
+          "passed",
+          "failed",
+          "skipped",
+          "skip_reasons"
+        ],
+        "properties": {
+          "suite": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Required verification suite identifier."
+          },
+          "executable": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Tested executable or command invoked by the suite."
+          },
+          "runner": {
+            "type": "string",
+            "minLength": 1,
+            "description": "CI runner or execution environment identifier."
+          },
+          "passed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of passed test cases."
+          },
+          "failed": {
+            "type": "integer",
+            "const": 0,
+            "description": "Number of failed test cases (must be 0 for promotion)."
+          },
+          "skipped": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of skipped test cases."
+          },
+          "skip_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Explicit non-empty justification entries required whenever skipped > 0."
+          }
+        },
+        "if": {
+          "properties": {
+            "skipped": {
+              "minimum": 1
+            }
+          },
+          "required": [
+            "skipped"
+          ]
+        },
+        "then": {
+          "properties": {
+            "skip_reasons": {
+              "minItems": 1
+            }
+          }
+        }
+      }
+    },
+    "reused_components": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "component_id",
+          "source_tree_sha",
+          "component_digest",
+          "equivalence_basis",
+          "evidence_ref"
+        ],
+        "properties": {
+          "component_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Unique identifier of the reused component."
+          },
+          "source_tree_sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "40-character lowercase hex source tree SHA where the reused component was originally tested."
+          },
+          "component_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "64-character lowercase hex SHA-256 digest proving byte-level component identity."
+          },
+          "equivalence_basis": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Documented justification establishing equivalence of the reused component."
+          },
+          "evidence_ref": {
+            "type": "string",
+            "pattern": "^evidence/.*\\.evidence\\.json$",
+            "description": "Relative path to the signed hybrid evidence JSON record covering the reused component."
+          }
+        }
+      }
+    },
+    "evidence_refs": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^evidence/.*\\.evidence\\.json$"
+      },
+      "description": "Relative paths to signed hybrid ML-DSA-87 + Ed25519 evidence JSON records bound to this candidate."
+    }
+  }
+}

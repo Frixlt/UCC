@@ -14,3 +14,7 @@ workspace = true
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[[bench]]
+name = "periph_perf_bench"
+harness = false

@@ -437,7 +437,9 @@ impl Tier2It5571Vm {
                 let irq_cycles = self.maybe_service_interrupts();
                 if irq_cycles > 0 {
                     executed_cycles = executed_cycles.saturating_add(irq_cycles);
-                    if (self.sfr_raw(SFR_TCON) & 0x50) != 0 || (self.sfr_raw(SFR_T2CON) & 0x04) != 0
+                    if (self.sfr_raw(SFR_TCON) & 0x50) != 0
+                        || (self.sfr_raw(SFR_T2CON) & 0x04) != 0
+                        || (self.sfr_raw(SFR_TMOD) & 0x03) == 3
                     {
                         self.tick_timers(irq_cycles);
                     }
@@ -480,7 +482,10 @@ impl Tier2It5571Vm {
             executed_instructions = executed_instructions.saturating_add(1);
             total_instructions = total_instructions.saturating_add(1);
             executed_cycles = executed_cycles.saturating_add(cycles);
-            if (self.sfr_raw(SFR_TCON) & 0x50) != 0 || (self.sfr_raw(SFR_T2CON) & 0x04) != 0 {
+            if (self.sfr_raw(SFR_TCON) & 0x50) != 0
+                || (self.sfr_raw(SFR_T2CON) & 0x04) != 0
+                || (self.sfr_raw(SFR_TMOD) & 0x03) == 3
+            {
                 self.tick_timers(cycles);
             }
         }
@@ -710,6 +715,13 @@ impl Tier2It5571Vm {
                 return 0xFF;
             }
             // SPI Follow Mode (ECINDAR1 == 0xFD): respond cleanly to RDSR/RDID/READ commands.
+            if a1 == 0xFE {
+                // CS# deassert via ECINDDR read resets active SPI transaction.
+                self.smfi_spi_cmd = 0;
+                self.smfi_spi_byte_idx = 0;
+                self.smfi_spi_addr = 0;
+                return 0xFF;
+            }
             if a1 == 0xFD {
                 return match self.smfi_spi_cmd {
                     0x05 | 0x35 => 0x00, // SPI RDSR / RDSR2: ready, WIP=0
@@ -866,16 +878,24 @@ impl Tier2It5571Vm {
         }
 
         // Timer 0 Mode 3 split-timer: TH0 runs under TR1 (TCON.6) and sets TF1 (TCON.7).
-        if t0_mode == 3 {
-            if (tcon & 0x40) != 0 {
-                let mut th0 = u16::from(self.sfr_raw(SFR_TH0)) + delta;
-                if th0 > 0xFF {
-                    self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x80);
-                    th0 &= 0xFF;
-                }
-                self.set_sfr_raw(SFR_TH0, th0 as u8);
+        if t0_mode == 3 && (tcon & 0x40) != 0 {
+            let mut th0 = u16::from(self.sfr_raw(SFR_TH0)) + delta;
+            if th0 > 0xFF {
+                self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x80);
+                th0 &= 0xFF;
             }
-        } else if (tcon & 0x40) != 0 && (tmod & 0x40) == 0 {
+            self.set_sfr_raw(SFR_TH0, th0 as u8);
+        }
+
+        // Per MCS-51 spec, when Timer 0 is in Mode 3, Timer 1 still runs freely in Modes 0/1/2
+        // (without TR1 gating or TF1 flag setting, typically as UART baud-rate generator).
+        let t1_runs = if t0_mode == 3 {
+            (tmod & 0x40) == 0 && ((tmod >> 4) & 0x03) != 3
+        } else {
+            (tcon & 0x40) != 0 && (tmod & 0x40) == 0
+        };
+        let t1_sets_tf1 = t0_mode != 3;
+        if t1_runs {
             // Timer 1 (TR1 = TCON.6, C/T1 = TMOD.6 must be 0 for internal clock).
             let mode = (tmod >> 4) & 0x03;
             match mode {
@@ -883,7 +903,7 @@ impl Tier2It5571Vm {
                     let combined = (u16::from(self.sfr_raw(SFR_TH1)) << 5)
                         | u16::from(self.sfr_raw(SFR_TL1) & 0x1F);
                     let next = combined + delta;
-                    if next >= 0x2000 {
+                    if next >= 0x2000 && t1_sets_tf1 {
                         self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x80);
                     }
                     let wrapped = next & 0x1FFF;
@@ -893,7 +913,7 @@ impl Tier2It5571Vm {
                 1 => {
                     let cur = u16::from_be_bytes([self.sfr_raw(SFR_TH1), self.sfr_raw(SFR_TL1)]);
                     let (next, overflow) = cur.overflowing_add(delta);
-                    if overflow {
+                    if overflow && t1_sets_tf1 {
                         self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x80);
                     }
                     let [hi, lo] = next.to_be_bytes();
@@ -904,7 +924,9 @@ impl Tier2It5571Vm {
                     let mut tl1 = u16::from(self.sfr_raw(SFR_TL1)) + delta;
                     let reload = u16::from(self.sfr_raw(SFR_TH1));
                     while tl1 > 0xFF {
-                        self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x80);
+                        if t1_sets_tf1 {
+                            self.set_sfr_raw(SFR_TCON, self.sfr_raw(SFR_TCON) | 0x80);
+                        }
                         tl1 = (tl1 - 256) + reload;
                     }
                     self.set_sfr_raw(SFR_TL1, tl1 as u8);
@@ -1728,11 +1750,13 @@ impl Tier2It5571Vm {
                 };
                 Ok(2)
             }
-            // PUSH direct
+            // PUSH direct: MCS-51 increments SP before reading direct (so PUSH SP pushes SP+1)
             0xC0 => {
                 let dir = self.fetch_code_u8(pc.wrapping_add(1))?;
+                let sp = self.sfr_raw(SFR_SP).wrapping_add(1);
+                self.set_sfr_raw(SFR_SP, sp);
                 let val = self.read_direct(dir);
-                self.push_u8(val);
+                self.iram[usize::from(sp)] = val;
                 self.pc = pc.wrapping_add(2);
                 Ok(2)
             }
@@ -2204,6 +2228,76 @@ mod tests {
             vm4.iram_read(0x45),
             2,
             "RETI 1-instruction inhibit must let main loop execute both INC 0x45 instructions"
+        );
+    }
+
+    #[test]
+    fn ha3_07_differential_tier2_matches_it5571_on_cleanroom_firmware() {
+        let asm = include_str!("../../cleanroom-stubs/cleanroom_ec_8051.asm");
+        let rom = crate::it5571::assemble_8051(asm).expect("assemble cleanroom EC");
+        let mut t1_vm = crate::it5571::It5571Vm::from_rom(rom.clone()).expect("It5571Vm");
+        let mut t2_vm =
+            Tier2It5571Vm::from_rom(rom, It5571BoardConfig::default()).expect("Tier2It5571Vm");
+
+        t1_vm.xram_mut().write(0x0401, 90).unwrap();
+        t2_vm.xdata_write(0x0401, 90);
+        t1_vm.xram_mut().write(0x0410, 0xFF).unwrap();
+        t2_vm.xdata_write(0x0410, 0xFF);
+
+        t1_vm.step_quantum(40).expect("t1 step");
+        t2_vm.step_quantum(40).expect("t2 step");
+
+        assert_eq!(t1_vm.xram().read(0x0420).unwrap(), t2_vm.xdata_read(0x0420));
+        assert_eq!(t1_vm.xram().read(0x0430).unwrap(), t2_vm.xdata_read(0x0430));
+        assert_eq!(t1_vm.xram().read(0x0440).unwrap(), t2_vm.xdata_read(0x0440));
+    }
+
+    #[test]
+    fn ha3_07_smfi_follow_mode_jedec_id_and_cs_deassert_on_read() {
+        let mut vm = Tier2It5571Vm::from_rom(
+            vec![0x00, 0xDE, 0xAD, 0xBE, 0xEF],
+            It5571BoardConfig::default(),
+        )
+        .unwrap();
+        vm.xdata_write(MMIO_ECINDAR3, 0x4F);
+        vm.xdata_write(MMIO_ECINDAR2, 0xFF);
+        vm.xdata_write(MMIO_ECINDAR1, 0xFD);
+        vm.write_xdata_mmio(MMIO_ECINDDR, 0x9F);
+        assert_eq!(vm.read_xdata_mmio(MMIO_ECINDDR), 0xC8);
+        assert_eq!(vm.read_xdata_mmio(MMIO_ECINDDR), 0x40);
+        assert_eq!(vm.read_xdata_mmio(MMIO_ECINDDR), 0x12);
+        vm.xdata_write(MMIO_ECINDAR1, 0xFE);
+        assert_eq!(vm.read_xdata_mmio(MMIO_ECINDDR), 0xFF);
+        assert_eq!(vm.smfi_spi_cmd, 0);
+    }
+
+    #[test]
+    fn ha3_07_timer1_continues_running_when_timer0_in_mode3() {
+        let rom = vec![
+            0x75, SFR_TMOD, 0x23, 0x75, SFR_TH1, 0xF0, 0x75, SFR_TL1, 0xF0, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut vm = Tier2It5571Vm::from_rom(rom, It5571BoardConfig::default()).unwrap();
+        vm.step_quantum(6).unwrap();
+        assert_ne!(vm.sfr_raw(SFR_TL1), 0xF0);
+    }
+
+    #[test]
+    fn ha3_07_div_by_zero_da_a_and_negative_bounds() {
+        let rom = vec![
+            0x74, 0x55, 0x75, 0xF0, 0x00, 0x84, 0x74, 0x9A, 0xD4, 0x80, 0xFE,
+        ];
+        let mut vm = Tier2It5571Vm::from_rom(rom, It5571BoardConfig::default()).unwrap();
+        vm.step_quantum(3).unwrap();
+        assert_ne!(vm.psw() & 0x04, 0);
+        assert_eq!(vm.psw() & 0x80, 0);
+        vm.step_quantum(2).unwrap();
+        assert_eq!(vm.acc(), 0x00);
+        assert_ne!(vm.psw() & 0x80, 0);
+
+        assert!(Tier2It5571Vm::from_rom(Vec::new(), It5571BoardConfig::default()).is_err());
+        assert!(
+            Tier2It5571Vm::from_rom(vec![0; MAX_ROM_BYTES + 1], It5571BoardConfig::default())
+                .is_err()
         );
     }
 }

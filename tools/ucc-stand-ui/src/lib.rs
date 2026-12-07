@@ -16,12 +16,12 @@ pub use server::{
     StandFixturePreset, INTERACTIVE_GUI_HTML,
 };
 pub use session::{
-    InspectorView, StandSession, StandUiError, TimelineFrame, DEFAULT_MAX_BRANCHES,
-    DEFAULT_MAX_FRAMES_PER_BRANCH,
+    InspectorView, OperationStatus, PlaybackClock, PlaybackControl, PlaybackPhase, PlaybackSignal,
+    StandSession, StandUiError, TimelineFrame, DEFAULT_MAX_BRANCHES, DEFAULT_MAX_FRAMES_PER_BRANCH,
 };
 pub use tui::{
     apply_tui_action, parse_tui_command, render_tui_frame, run_interactive_tui,
-    sanitize_terminal_text, TuiAction, TuiRunSummary,
+    run_interactive_tui_with_clock, sanitize_terminal_text, TuiAction, TuiRunSummary,
 };
 
 #[cfg(test)]

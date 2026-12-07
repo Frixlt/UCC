@@ -550,6 +550,17 @@ impl BoundedInputPipeline {
         self.release_recoveries = self.release_recoveries.saturating_add(count);
     }
 
+    /// Releases sequence tracking state for a permanently unplugged `device_id` so long-running
+    /// hotplug soak tests do not exhaust `MAX_TRACKED_DEVICES`.
+    pub fn forget_device(&mut self, device_id: u32) {
+        if let Some((last_id, _)) = self.last_device {
+            if last_id == device_id {
+                self.last_device = None;
+            }
+        }
+        self.last_seq_by_device.remove(&device_id);
+    }
+
     /// Produces a deterministic tail-latency & reliability report (fail-closed when empty).
     #[must_use]
     pub fn report(&self) -> InputPipelineReport {
@@ -1001,5 +1012,124 @@ mod tests {
         let trail = run_8000hz_workload(1, InputPipelineConfig::default(), 200_000, 2).unwrap();
         assert_eq!(trail.max_ns, 200_000);
         assert!(trail.within_budget);
+    }
+
+    #[test]
+    fn ha3_12_hotplug_forget_device_prevents_tracked_device_exhaustion() {
+        let mut pipe = BoundedInputPipeline::new(InputPipelineConfig::default()).unwrap();
+        for id in 0..(MAX_TRACKED_DEVICES as u32 + 64) {
+            let mut dev = VirtualPeripheral::new(
+                id,
+                "hotplug-kbd",
+                PeripheralTransport::UsbHid,
+                TargetOs::Linux,
+            );
+            let frame = dev
+                .emit_key_event(u64::from(id) * 125_000, 0x001E, true)
+                .unwrap();
+            pipe.ingest(frame).expect("ingest within cap");
+            let _ = pipe.process_batch(u64::from(id) * 125_000 + 10_000, 1);
+            pipe.forget_device(id);
+        }
+        let rep = pipe.report();
+        assert_eq!(rep.total_dropped, 0);
+        assert_eq!(rep.total_processed, MAX_TRACKED_DEVICES as u64 + 64);
+
+        // Negative control: exceeding MAX_TRACKED_DEVICES without forget_device returns DeviceLimitExceeded.
+        let mut cap_pipe = BoundedInputPipeline::new(InputPipelineConfig::default()).unwrap();
+        for id in 0..(MAX_TRACKED_DEVICES as u32) {
+            cap_pipe
+                .ingest(InputEventFrame {
+                    seq: 0,
+                    produced_ns: u64::from(id) * 1_000,
+                    device_id: id,
+                    code: 1,
+                    value: 1,
+                    synthesized_release: false,
+                })
+                .expect("within MAX_TRACKED_DEVICES");
+            let _ = cap_pipe.process_batch(u64::from(id) * 1_000 + 500, 1);
+        }
+        assert!(matches!(
+            cap_pipe.ingest(InputEventFrame {
+                seq: 0,
+                produced_ns: 9_000_000,
+                device_id: MAX_TRACKED_DEVICES as u32,
+                code: 1,
+                value: 1,
+                synthesized_release: false,
+            }),
+            Err(InputPipelineError::DeviceLimitExceeded { .. })
+        ));
+        assert_eq!(cap_pipe.report().total_dropped, 1);
+
+        // All-synthesized_release QueueOverflow on capacity=1.
+        let mut rel_pipe = BoundedInputPipeline::new(InputPipelineConfig {
+            capacity: 1,
+            ..InputPipelineConfig::default()
+        })
+        .unwrap();
+        rel_pipe
+            .ingest(InputEventFrame {
+                seq: 0,
+                produced_ns: 0,
+                device_id: 7,
+                code: 30,
+                value: 0,
+                synthesized_release: true,
+            })
+            .unwrap();
+        assert!(matches!(
+            rel_pipe.ingest(InputEventFrame {
+                seq: 1,
+                produced_ns: 100,
+                device_id: 7,
+                code: 31,
+                value: 0,
+                synthesized_release: true,
+            }),
+            Err(InputPipelineError::QueueOverflow { .. })
+        ));
+
+        // Mixed normal + synthesized_release FIFO merge in process_batch.
+        let mut mix_pipe = BoundedInputPipeline::new(InputPipelineConfig {
+            capacity: 4,
+            ..InputPipelineConfig::default()
+        })
+        .unwrap();
+        mix_pipe
+            .ingest(InputEventFrame {
+                seq: 0,
+                produced_ns: 100,
+                device_id: 9,
+                code: 10,
+                value: 1,
+                synthesized_release: false,
+            })
+            .unwrap();
+        mix_pipe
+            .ingest(InputEventFrame {
+                seq: 1,
+                produced_ns: 200,
+                device_id: 9,
+                code: 10,
+                value: 0,
+                synthesized_release: true,
+            })
+            .unwrap();
+        mix_pipe
+            .ingest(InputEventFrame {
+                seq: 2,
+                produced_ns: 300,
+                device_id: 9,
+                code: 11,
+                value: 1,
+                synthesized_release: false,
+            })
+            .unwrap();
+        let processed = mix_pipe.process_batch(500, 3);
+        assert_eq!(processed, 3);
+        assert_eq!(mix_pipe.report().total_processed, 3);
+        assert_eq!(mix_pipe.report().max_ns, 400);
     }
 }

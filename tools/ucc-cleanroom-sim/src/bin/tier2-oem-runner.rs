@@ -99,8 +99,8 @@ fn parse_args() -> Result<CliArgs, String> {
                 max_steps = v
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --max-steps '{v}': {e}"))?;
-                if max_steps == 0 {
-                    return Err("--max-steps must be > 0".to_string());
+                if max_steps == 0 || max_steps > MAX_ALLOWED_STEPS {
+                    return Err(format!("--max-steps must be in 1..={MAX_ALLOWED_STEPS}"));
                 }
             }
             "--diagnose" => {
@@ -141,7 +141,8 @@ struct HilSnapshot {
 }
 
 const MAX_HIL_SNAPSHOT_BYTES: usize = 256 * 1024;
-const MAX_ROM_READ_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ROM_READ_BYTES: usize = 256 * 1024;
+const MAX_ALLOWED_STEPS: u64 = 100_000_000;
 
 #[derive(Debug)]
 enum JsonVal {
@@ -701,7 +702,9 @@ fn run() -> Result<bool, String> {
         let chip_ok = vm.xdata_read(0x0450) == 0x71
             && vm.xdata_read(0x0451) == 0x55
             && vm.xdata_read(0x0452) == 0x07;
-        let ver_ok = vm.xdata_read(0x0454) == 0x86 && vm.xdata_read(0x047D) == 0x00;
+        let ver_ok = vm.xdata_read(0x0454) == 0x86
+            && vm.xdata_read(0x0455) != 0xFF
+            && vm.xdata_read(0x047D) == 0x00;
         let proj_ok = vm.xdata_read(0x0740) == 0x1A;
         let cap_ok = (vm.xdata_read(0x0742) & 0x20) != 0 && (vm.xdata_read(0x078E) & 0x80) != 0;
         let pwr_state = vm.xdata_read(0x06E6);

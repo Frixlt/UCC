@@ -13,9 +13,7 @@ use crate::plant::{
     AdversarialPlantEnvelope, PlantStepOutput, ThermalMarginReport, TimestampedActuatorEvent,
     PLANT_SNAPSHOT_RESOURCE_KEY,
 };
-use crate::ports::{
-    AuthToken, ResourceKey, ResourceSlot, ResourceValue, SimExecutionPorts, WriteOrigin,
-};
+use crate::ports::{AuthToken, ResourceKey, ResourceValue, SimExecutionPorts};
 use crate::scheduler::{
     DeterministicScheduler, EventKey, RetroPolicy, SchedulerError, SimEvent, SimEventPayload,
     SimPhase,
@@ -346,8 +344,9 @@ impl SimRuntime {
                 v
             })?;
         self.ports.set_cpu_temp(out.cpu_temp_c);
-        if out.peak_cpu_temp_c > self.oracle.observed_max_temp_c {
-            self.oracle.observed_max_temp_c = canonicalize_f64(out.peak_cpu_temp_c);
+        let peak_temp_c = out.peak_cpu_temp_c.max(out.peak_gpu_temp_c);
+        if peak_temp_c > self.oracle.observed_max_temp_c {
+            self.oracle.observed_max_temp_c = canonicalize_f64(peak_temp_c);
         }
         Ok(out)
     }
@@ -381,10 +380,11 @@ impl SimRuntime {
 
     /// Runs all scheduled events with `t_ns <= end_t_ns`.
     pub fn run_until(&mut self, end_t_ns: u64) -> Verdict {
-        while let Some(next_t) = self.scheduler.peek_next_time() {
-            if next_t > end_t_ns {
-                break;
-            }
+        while self
+            .scheduler
+            .peek_next_time()
+            .is_some_and(|next_t| next_t <= end_t_ns)
+        {
             if let Err(verdict) = self.step_next() {
                 self.record_non_pass_verdict(&verdict);
                 return self.oracle.verdict.clone();
@@ -398,19 +398,7 @@ impl SimRuntime {
     pub fn snapshot(&self) -> WorldSnapshot {
         let mut oracle_state = self.oracle.clone();
         oracle_state.observed_max_temp_c = canonicalize_f64(oracle_state.observed_max_temp_c);
-        let mut hardware_state = self.ports.hardware.canonicalized();
-        let plant_json = serde_json::to_string(&self.plant.canonicalized())
-            .expect("AdversarialPlantEnvelope canonical serialization must not fail");
-        hardware_state.resources.insert(
-            ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()),
-            ResourceSlot {
-                value: ResourceValue::Text(plant_json),
-                rev: self.plant.total_substeps,
-                last_origin: WriteOrigin::Initial,
-                cas_supported: false,
-                thermal_override_active: false,
-            },
-        );
+        let hardware_state = self.ports.hardware.canonicalized();
         WorldSnapshot {
             schema_version: WORLD_SNAPSHOT_SCHEMA_VERSION,
             hardware_state,
@@ -423,40 +411,28 @@ impl SimRuntime {
             fault_state: self.faults.snapshot_state(),
             session_state: self.session.clone(),
             oracle_state,
+            plant_state: Some(self.plant.canonicalized()),
+            replay_state: Some(self.black_box.clone()),
         }
     }
 
-    /// Fail-closed restore from `snapshot` (C09): rejects corrupted embedded
-    /// `AdversarialPlantEnvelope` payloads instead of silently falling back to defaults.
+    /// Fail-closed restore from `snapshot` (C09 / A3-RC-001): requires a validated complete v2
+    /// checkpoint containing plant, scheduler, clock, fault, and replay states; never falls back
+    /// to default plant or empty replay buffers.
     pub fn try_restore(snapshot: &WorldSnapshot) -> Result<Self, String> {
-        if snapshot.schema_version != WORLD_SNAPSHOT_SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported WorldSnapshot schema_version {} (expected {WORLD_SNAPSHOT_SCHEMA_VERSION})",
-                snapshot.schema_version
-            ));
-        }
+        snapshot.validate_complete()?;
         let (scheduler, clock) = DeterministicScheduler::from_state(&snapshot.scheduler_state);
-        let mut hardware = snapshot.hardware_state.canonicalized();
-        let plant = match hardware
-            .resources
-            .remove(&ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()))
-        {
-            Some(ResourceSlot {
-                value: ResourceValue::Text(raw),
-                ..
-            }) => serde_json::from_str::<AdversarialPlantEnvelope>(&raw)
-                .map(|p| p.canonicalized())
-                .map_err(|err| {
-                    format!("corrupted embedded AdversarialPlantEnvelope snapshot: {err}")
-                })?,
-            Some(other) => {
-                return Err(format!(
-                    "unexpected ResourceValue variant for {PLANT_SNAPSHOT_RESOURCE_KEY}: {:?}",
-                    other.value
-                ));
-            }
-            None => AdversarialPlantEnvelope::default(),
-        };
+        let hardware = snapshot.hardware_state.canonicalized();
+        let plant = snapshot
+            .plant_state
+            .as_ref()
+            .expect("validate_complete guarantees plant_state is Some")
+            .canonicalized();
+        let black_box = snapshot
+            .replay_state
+            .as_ref()
+            .expect("validate_complete guarantees replay_state is Some")
+            .clone();
         let ports = SimExecutionPorts {
             hardware,
             execution: snapshot.execution_state.clone(),
@@ -474,7 +450,7 @@ impl SimRuntime {
             controller: ProfileTxController::from_state(snapshot.controller_state.clone()),
             session: snapshot.session_state.clone(),
             oracle,
-            black_box: BlackBoxRingBuffer::default(),
+            black_box,
         })
     }
 

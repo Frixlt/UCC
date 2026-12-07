@@ -2743,6 +2743,14 @@ pub fn verify_gallery_output(theme_dir: &Path) -> Result<Vec<PathBuf>, String> {
         let entry = entry.map_err(|e| format!("Gallery dir entry error: {e}"))?;
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("png") {
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("Failed inspecting gallery file {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "Gallery entry {} must be a regular file (not a symlink or directory)",
+                    path.display()
+                ));
+            }
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -3805,5 +3813,45 @@ mod tests {
             "expected nested symlink rejection error, got: {err_nested}"
         );
         assert!(!target_nested.join("nested.txt").exists());
+    }
+
+    #[test]
+    fn verify_gallery_output_rejects_non_regular_png_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let theme_dir = tmp.path().join("dark");
+        fs::create_dir_all(&theme_dir).unwrap();
+        for page in GALLERY_PAGES {
+            fs::write(theme_dir.join(format!("{page}.png")), b"png").unwrap();
+        }
+        assert_eq!(
+            verify_gallery_output(&theme_dir).unwrap().len(),
+            GALLERY_PAGES.len()
+        );
+
+        // Replace one PNG with a directory named `<page>.png`.
+        let first_png = theme_dir.join(format!("{}.png", GALLERY_PAGES[0]));
+        fs::remove_file(&first_png).unwrap();
+        fs::create_dir(&first_png).unwrap();
+        let dir_err =
+            verify_gallery_output(&theme_dir).expect_err("directory named *.png must be rejected");
+        assert!(
+            dir_err.contains("regular file"),
+            "unexpected error for directory entry: {dir_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::remove_dir(&first_png).unwrap();
+            let outside = tmp.path().join("outside.png");
+            fs::write(&outside, b"png").unwrap();
+            symlink(&outside, &first_png).unwrap();
+            let symlink_err =
+                verify_gallery_output(&theme_dir).expect_err("symlinked *.png must be rejected");
+            assert!(
+                symlink_err.contains("regular file"),
+                "unexpected error for symlink entry: {symlink_err}"
+            );
+        }
     }
 }

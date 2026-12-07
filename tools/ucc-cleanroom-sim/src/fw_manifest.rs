@@ -23,6 +23,7 @@ pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum JSON nesting depth (`P1-11`).
 pub const MAX_JSON_DEPTH: usize = 16;
+pub const MAX_SSDT_COUNT: usize = 64;
 
 /// Single firmware artifact entry inside `UCC_LOCAL_FW_MANIFEST`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +282,12 @@ impl LocalFwManifest {
     }
 
     fn validate_format(&self) -> Result<(), ManifestError> {
+        if self.ssdts.len() > MAX_SSDT_COUNT {
+            return Err(ManifestError::ParseError(format!(
+                "ssdts count {} exceeds safety cap {MAX_SSDT_COUNT}",
+                self.ssdts.len()
+            )));
+        }
         validate_sha256_format("ec_rom", &self.ec_rom.sha256)?;
         validate_sha256_format("dsdt_aml", &self.dsdt_aml.sha256)?;
         validate_sha256_format("dsdt_dsl", &self.dsdt_dsl.sha256)?;
@@ -584,10 +591,16 @@ fn sha256_reader(reader: &mut impl Read, path: &Path) -> Result<String, Manifest
     let mut buf = vec![0u8; 64 * 1024];
     let mut total_read = 0u64;
     loop {
-        let n = reader.read(&mut buf).map_err(|e| ManifestError::IoError {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(ManifestError::IoError {
+                    path: path.to_path_buf(),
+                    message: e.to_string(),
+                });
+            }
+        };
         if n == 0 {
             break;
         }
@@ -765,6 +778,11 @@ fn parse_toml_like_manifest(input: &str) -> Result<LocalFwManifest, ManifestErro
             if name != "ssdts" {
                 return Err(ManifestError::ParseError(format!(
                     "line {line_no}: unknown array table '[[{name}]]'"
+                )));
+            }
+            if ssdts.len() >= MAX_SSDT_COUNT {
+                return Err(ManifestError::ParseError(format!(
+                    "ssdts count exceeds safety cap {MAX_SSDT_COUNT}"
                 )));
             }
             ssdts.push(BTreeMap::new());
@@ -1152,6 +1170,12 @@ fn parse_json_manifest(input: &str) -> Result<LocalFwManifest, ManifestError> {
     let ssdts = match obj.remove("ssdts") {
         None => Vec::new(),
         Some(JsonValue::Array(items)) => {
+            if items.len() > MAX_SSDT_COUNT {
+                return Err(ManifestError::ParseError(format!(
+                    "ssdts count {} exceeds safety cap {MAX_SSDT_COUNT}",
+                    items.len()
+                )));
+            }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 out.push(extract_json_artifact(item, "ssdts")?);

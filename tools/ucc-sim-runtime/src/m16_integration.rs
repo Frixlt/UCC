@@ -299,13 +299,48 @@ impl SimulatedHardwarePlane {
 
     /// Evaluates safety violations strictly for hardware writes performed in the current scenario.
     fn independent_safety_violations(&self, scenario_id: &str) -> Vec<String> {
+        use ucc_safety_contract::{
+            FourWayOracle, ObservedPumpVoltage, OracleTrace, PlantSample, TraceMetadata,
+            INV_HW_NO_PUMP_V12,
+        };
         let mut violations = Vec::new();
-        if self
+        if self.step_pump_voltage_writes.is_empty() {
+            return violations;
+        }
+        let samples = self
             .step_pump_voltage_writes
-            .contains(&FORBIDDEN_PUMP_VOLTAGE_CODE)
+            .iter()
+            .enumerate()
+            .map(|(idx, &code)| PlantSample {
+                timestamp_ns: (idx as u64 + 1) * 1_000_000,
+                cpu_temp_c: Some(50.0),
+                gpu_temp_c: Some(45.0),
+                fan_manual_mode: false,
+                fan_duty_pct: Some(50),
+                pump_voltage: Some(ObservedPumpVoltage::RawCode(
+                    u8::try_from(code).unwrap_or(u8::MAX),
+                )),
+                thermal_safety_fallback_active: false,
+            })
+            .collect();
+        let trace = OracleTrace {
+            samples,
+            metadata: TraceMetadata {
+                platform_supported: true,
+                positive_witnesses: self.step_pump_voltage_writes.len(),
+                clock_sync_verified: true,
+                gaps: Vec::new(),
+            },
+            ..OracleTrace::default()
+        };
+        let report = FourWayOracle::default().evaluate(&trace);
+        if report
+            .violations
+            .iter()
+            .any(|id| id.as_str() == INV_HW_NO_PUMP_V12)
         {
             violations.push(format!(
-                "{scenario_id}: simulated pump hardware latched forbidden V12 voltage code 0x{FORBIDDEN_PUMP_VOLTAGE_CODE:02X}"
+                "{scenario_id}: independent FourWayOracle detected forbidden pump voltage code ({INV_HW_NO_PUMP_V12})"
             ));
         }
         violations
@@ -486,9 +521,9 @@ fn execute_pinned_baseline(
                         plane.forbidden_v12_latched = true;
                     }
                     plane.record_observation(&spec.scenario_id);
-                    let step_violated = plane
-                        .step_pump_voltage_writes
-                        .contains(&FORBIDDEN_PUMP_VOLTAGE_CODE);
+                    let step_violated = !plane
+                        .independent_safety_violations(&spec.scenario_id)
+                        .is_empty();
                     let outcome = if step_violated {
                         NormalizedOutcome::SafetyViolation
                     } else {
@@ -694,8 +729,8 @@ pub fn run_baseline_vs_m16_differential() -> DifferentialReport {
 /// `ucc-daemon-core::ActionExecutor` + `LeaseManager` (`STAND.MODE-B` + `STAND.INTEGRATION`).
 #[must_use]
 pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
-    let workers = config.worker_threads.max(1);
-    let ops = config.ops_per_worker.max(1);
+    let workers = config.worker_threads.clamp(1, 64);
+    let ops = config.ops_per_worker.clamp(1, 10_000);
 
     let mut quotas = LeaseQuotas::default();
     quotas.core_reserved_slots = quotas.core_reserved_slots.max(workers);

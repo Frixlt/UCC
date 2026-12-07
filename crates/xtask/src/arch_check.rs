@@ -2764,10 +2764,15 @@ fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
             expand_workspace_member_pattern(ws_root, &segments, &mut excluded_dirs)?;
         } else {
             let mut target = ws_root.to_path_buf();
+            let mut all_dirs_exist = true;
             for seg in segments {
                 target.push(seg);
+                if !check_dir_not_symlink(&target)? {
+                    all_dirs_exist = false;
+                    break;
+                }
             }
-            if check_dir_not_symlink(&target)? {
+            if all_dirs_exist {
                 excluded_dirs.push(target);
             }
         }
@@ -5890,9 +5895,25 @@ fn check_safety_contract_citations_with_preloaded(
     }
 }
 
-fn is_type_terminator(rest: &str) -> bool {
+fn is_type_terminator(rest: &str, allow_binding_terminators: bool) -> bool {
     let r = rest.trim_start();
-    r.is_empty() || r.starts_with(',') || r.starts_with('}') || r.starts_with(')')
+    r.is_empty()
+        || r.starts_with(',')
+        || r.starts_with('}')
+        || r.starts_with(')')
+        || (allow_binding_terminators && (r.starts_with('=') || r.starts_with(';')))
+}
+
+fn strip_trailing_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = s.strip_suffix(kw)?;
+    if rest
+        .as_bytes()
+        .last()
+        .is_some_and(|&b| is_ident_continue(b))
+    {
+        return None;
+    }
+    Some(rest.trim_end())
 }
 
 fn strip_balanced_angle_brackets(s: &str) -> Option<&str> {
@@ -5914,7 +5935,7 @@ fn strip_balanced_angle_brackets(s: &str) -> Option<&str> {
     None
 }
 
-fn is_string_type_name(s: &str) -> bool {
+fn is_string_type_name(s: &str, allow_binding_terminators: bool) -> bool {
     let t = s.trim_start();
     let t = t.strip_prefix("::").unwrap_or(t);
     for exact_ty in [
@@ -5924,20 +5945,20 @@ fn is_string_type_name(s: &str) -> bool {
         "alloc::string::String",
     ] {
         if let Some(rest) = t.strip_prefix(exact_ty) {
-            return is_type_terminator(rest);
+            return is_type_terminator(rest, allow_binding_terminators);
         }
     }
     for generic_ty in ["Cow", "std::borrow::Cow", "alloc::borrow::Cow", "Option"] {
         if let Some(after) = t.strip_prefix(generic_ty) {
             if let Some(rest) = strip_balanced_angle_brackets(after.trim_start()) {
-                return is_type_terminator(rest);
+                return is_type_terminator(rest, allow_binding_terminators);
             }
         }
     }
     false
 }
 
-fn is_citation_type_annotation(rhs: &str) -> bool {
+fn is_citation_type_annotation(rhs: &str, allow_binding_terminators: bool) -> bool {
     let trimmed = rhs.trim_start();
     if let Some(after_amp) = trimmed.strip_prefix('&') {
         let mut s = after_amp.trim_start();
@@ -5961,9 +5982,9 @@ fn is_citation_type_annotation(rhs: &str) -> bool {
                 s = after_mut.trim_start();
             }
         }
-        return is_string_type_name(s);
+        return is_string_type_name(s, allow_binding_terminators);
     }
-    is_string_type_name(trimmed)
+    is_string_type_name(trimmed, allow_binding_terminators)
 }
 
 fn unescape_rust_string_body(raw: &str) -> String {
@@ -6765,11 +6786,19 @@ fn scan_safety_contract_source_preprocessed(
         }
 
         let rhs = prod[next_pos + 1..].trim_start();
+        let trailing_mut_before = strip_trailing_keyword(prefix, "mut").filter(|before_mut| {
+            before_mut.ends_with('(')
+                || before_mut.ends_with(',')
+                || strip_trailing_keyword(before_mut, "let").is_some()
+        });
+        let effective_prefix = trailing_mut_before.unwrap_or(prefix);
+        let is_let_binding = strip_trailing_keyword(effective_prefix, "let").is_some();
         let is_decl_site = is_colon
-            && (prefix.ends_with("pub")
-                || prefix.ends_with(")")
-                || prefix.ends_with("(")
-                || prefix.ends_with("let"));
+            && (strip_trailing_keyword(effective_prefix, "pub").is_some()
+                || effective_prefix.ends_with(')')
+                || effective_prefix.ends_with('(')
+                || is_let_binding
+                || (trailing_mut_before.is_some() && effective_prefix.ends_with(',')));
         let is_explicit_type_rhs = is_colon
             && (prefix.ends_with(',') || prefix.ends_with('{'))
             && is_in_type_decl_or_fn_param_context(prod_masked, abs)
@@ -6778,8 +6807,10 @@ fn scan_safety_contract_source_preprocessed(
                 || rhs.starts_with("std::string::String")
                 || rhs.starts_with("Cow<")
                 || rhs.starts_with("std::borrow::Cow<"))
-            && is_citation_type_annotation(rhs);
-        if (is_decl_site && is_citation_type_annotation(rhs)) || is_explicit_type_rhs {
+            && is_citation_type_annotation(rhs, false);
+        if (is_decl_site && is_citation_type_annotation(rhs, is_let_binding))
+            || is_explicit_type_rhs
+        {
             continue;
         }
 
@@ -11634,11 +11665,11 @@ pub const MAX_DEADMAN_MS: u32 = 60_000;
         );
 
         // Note: `crates/ucc-hardware/src/traits.rs` (outside xtask ownership zone)
-        // currently has 6 pre-existing `CLOCK_HYGIENE` violations in `RealProcessRunner`
-        // at exact lines 831, 863, 956, 960, 979, and 989.
-        // Assert zero I/O errors and zero violations anywhere outside that exact
-        // allowlist so any new live-repo `CLOCK_HYGIENE` regression (including any
-        // new violation in `traits.rs`) fails tests immediately.
+        // may have up to 6 pre-existing `CLOCK_HYGIENE` violations in `RealProcessRunner`
+        // at lines 831, 863, 956, 960, 979, and 989.
+        // Assert zero I/O errors and zero violations anywhere outside that allowlist
+        // (subset check so removing some or all of those 6 calls passes cleanly, while
+        // any new unexpected `Instant::now()` call fails immediately).
         const KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES: &[usize] = &[831, 863, 956, 960, 979, 989];
         let clock_report = check_clock_hygiene(repo_root);
         assert!(
@@ -11661,10 +11692,11 @@ pub const MAX_DEADMAN_MS: u32 = 60_000;
             .map(|v| v.line)
             .collect();
         observed_traits_lines.sort_unstable();
-        assert_eq!(
-            observed_traits_lines.as_slice(),
-            KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES,
-            "observed CLOCK_HYGIENE violation lines in `{REAL_CLOCK_TRAITS_REL_PATH}` must exactly match KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES"
+        assert!(
+            observed_traits_lines
+                .iter()
+                .all(|l| KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES.contains(l)),
+            "unexpected CLOCK_HYGIENE violation lines in `{REAL_CLOCK_TRAITS_REL_PATH}`: observed {observed_traits_lines:?}, allowlist {KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES:?}"
         );
     }
 
@@ -12212,6 +12244,103 @@ pub fn construct(citation: &'static str) -> SafetyInvariant {
         assert!(
             err.contains("parent/root path components"),
             "unexpected error for root-dir exclude: {err}"
+        );
+    }
+
+    #[test]
+    fn round15_safety_contract_citations_allows_let_and_mut_param_decls_and_rejects_ref_mut() {
+        let ok_src = r#"
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant {
+    pub id: &'static str,
+    pub source: SafetySource,
+    pub citation: &'static str,
+}
+
+pub fn f(mut citation: &str) -> &str {
+    let citation_copy = citation;
+    let citation: &str = "Boardview Rev 1.2";
+    let mut citation: &str = "Boardview Rev 1.3";
+    let _ = (citation_copy, citation);
+    citation
+}
+
+pub fn g(_id: &str, mut citation: &str) -> &str {
+    citation
+}
+"#;
+        let mut ok_violations = Vec::new();
+        scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            ok_src,
+            &mut ok_violations,
+        );
+        assert!(
+            ok_violations.is_empty(),
+            "let `citation: &str = ...` and `fn f(mut citation: &str)` must not false-positive: {ok_violations:?}"
+        );
+
+        let bad_ref_mut = r#"
+pub fn bad_ref_mut(inv: &mut SafetyInvariant) {
+    let SafetyInvariant { ref mut citation, .. } = *inv;
+    let _ = citation;
+}
+"#;
+        let mut ref_mut_violations = Vec::new();
+        scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            bad_ref_mut,
+            &mut ref_mut_violations,
+        );
+        assert!(
+            ref_mut_violations
+                .iter()
+                .any(|v| v.contains("mutable binding/borrow of `citation` is forbidden")),
+            "`ref mut citation` must still be rejected: {ref_mut_violations:?}"
+        );
+
+        let bad_amp_mut = r#"
+pub fn bad_amp_mut(inv: &mut SafetyInvariant) {
+    let _ = &mut inv.citation;
+}
+"#;
+        let mut amp_mut_violations = Vec::new();
+        scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            bad_amp_mut,
+            &mut amp_mut_violations,
+        );
+        assert!(
+            amp_mut_violations
+                .iter()
+                .any(|v| v.contains("borrow of `.citation` is forbidden")),
+            "`&mut inv.citation` must still be rejected: {amp_mut_violations:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round15_count_workspace_crates_rejects_symlinked_intermediate_exclude_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+        write_file(
+            tmp.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"link_dir/sub\"]\n",
+        );
+        write_file(
+            tmp.path(),
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        );
+        fs::create_dir_all(tmp.path().join("real_dir/sub")).expect("mkdir real_dir/sub");
+        std::os::unix::fs::symlink(tmp.path().join("real_dir"), tmp.path().join("link_dir"))
+            .expect("symlink link_dir");
+
+        let err = count_workspace_crates(&tmp.path().join("Cargo.toml"))
+            .expect_err("symlinked intermediate directory in [workspace] exclude must return Err");
+        assert!(
+            err.contains("symlink is forbidden"),
+            "unexpected error for symlinked intermediate exclude dir: {err}"
         );
     }
 }
