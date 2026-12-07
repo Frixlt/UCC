@@ -10,27 +10,39 @@
 //! 7. Sleep state handoff + shutdown deadline preemption (`DEEP-01`)
 
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::future::Future;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::pin::Pin;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::{Condvar, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 use ucc_config::{create_default_settings, ConfigManager};
-use ucc_dbus::{AllowAllAuthorizer, AuthAction, Authorizer, UccdBackend, UccdProxy, DBUS_PATH};
+use ucc_dbus::UccdBackend;
+#[cfg(unix)]
+use ucc_dbus::{AllowAllAuthorizer, AuthAction, Authorizer, UccdProxy, DBUS_PATH};
 use ucc_hardware::{
     default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
     PlatformBackendKind, PlatformCapabilities, PowerDeviceController, Sysfs, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
-use uccd::{
-    DaemonRuntime, LidPolicyConfig, LiveUccdBackend, SleepState, SleepStateStore, UccdDependencies,
-};
+#[cfg(unix)]
+use uccd::{DaemonRuntime, SleepState, SleepStateStore};
+use uccd::{LidPolicyConfig, LiveUccdBackend, UccdDependencies};
 
+#[cfg(unix)]
 static BUS_SEQ: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(unix)]
 fn next_bus_name(tag: &str) -> String {
     format!(
         "com.uniwill.uccd.FaultMatrix.{tag}.p{}.n{}",
@@ -129,6 +141,7 @@ fn seed_basic_sysfs(root: &Path) -> Arc<MockSysfs> {
     sysfs
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_7_case_1_restart_reacquires_bus_and_reloads_persisted_state() {
     let root = tempfile::tempdir().unwrap();
@@ -201,6 +214,7 @@ async fn m8_7_case_2_corrupt_config_recovers_from_backup() {
     assert_eq!(loaded["chargeEndThreshold"], json!(77));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_7_case_3_unavailable_device_runs_passive_with_zero_writes() {
     let root = tempfile::tempdir().unwrap();
@@ -246,6 +260,7 @@ async fn m8_7_case_3_unavailable_device_runs_passive_with_zero_writes() {
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reconnect() {
     let root = tempfile::tempdir().unwrap();
@@ -312,11 +327,13 @@ async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reco
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 
+#[cfg(unix)]
 struct SlowControlAuthorizer {
     delayed: Arc<AtomicBool>,
     release: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(unix)]
 impl Authorizer for SlowControlAuthorizer {
     fn check_auth<'a>(
         &'a self,
@@ -338,6 +355,7 @@ impl Authorizer for SlowControlAuthorizer {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
     let root = tempfile::tempdir().unwrap();
@@ -410,6 +428,7 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 
+#[cfg(unix)]
 struct BlockingChargeSysfs {
     inner: Arc<MockSysfs>,
     armed: Arc<AtomicBool>,
@@ -417,6 +436,7 @@ struct BlockingChargeSysfs {
     signal: Arc<(Mutex<bool>, Condvar)>,
 }
 
+#[cfg(unix)]
 impl Sysfs for BlockingChargeSysfs {
     fn read(&self, path: &Path) -> Result<String, std::io::Error> {
         if self.armed.load(Ordering::SeqCst) && path.ends_with("charge_control_start_threshold") {
@@ -451,6 +471,7 @@ impl Sysfs for BlockingChargeSysfs {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m8_7_case_6_queue_overload_rejects_excess_without_starving_independent_lanes() {
     let root = tempfile::tempdir().unwrap();
@@ -544,6 +565,7 @@ async fn m8_7_case_6_queue_overload_rejects_excess_without_starving_independent_
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
     let root = tempfile::tempdir().unwrap();
