@@ -196,7 +196,7 @@ impl FanControlLogic {
     pub const HYSTERESIS_DEG: i32 = 3;
     pub const SPEED_ALPHA_UP: f64 = 0.4;
     pub const SPEED_ALPHA_DOWN: f64 = 0.08;
-    pub const CRITICAL_TEMPERATURE_C: i32 = 85;
+    pub const CRITICAL_TEMPERATURE_C: i32 = 80;
     pub const OVERHEAT_TEMPERATURE_C: i32 = 90;
 
     pub fn new(fan_profile: FanProfile, logic_type: FanLogicType) -> Self {
@@ -247,7 +247,7 @@ impl FanControlLogic {
                     .unwrap_or_else(|| self.temp_filter.filtered_value());
                 let base = self.apply_hw_fan_limitations(0);
                 let speed = self.apply_hw_fan_limitations(Self::manage_critical_temperature(
-                    effective_temp,
+                    temperature_c.max(effective_temp),
                     base,
                 ));
                 let speed = speed.clamp(0, 100) as u8;
@@ -262,9 +262,10 @@ impl FanControlLogic {
     /// least one point, or `None` when the curve table is empty/absent (distinct from an explicit `0%` point).
     pub fn report_temperature_checked(&mut self, temperature_c: i32) -> Option<u8> {
         self.temp_filter.add_value(temperature_c);
-        self.calculate_speed_percent_checked().inspect(|&spd| {
-            self.latest_speed_percent = spd;
-        })
+        self.calculate_speed_percent_checked(temperature_c)
+            .inspect(|&spd| {
+                self.latest_speed_percent = spd;
+            })
     }
 
     fn apply_hysteresis(&mut self, filtered_temp: i32) -> i32 {
@@ -331,7 +332,7 @@ impl FanControlLogic {
         }
     }
 
-    fn calculate_speed_percent_checked(&mut self) -> Option<u8> {
+    fn calculate_speed_percent_checked(&mut self, raw_temp: i32) -> Option<u8> {
         let filtered_temp = self.temp_filter.filtered_value();
         let effective_temp = self.apply_hysteresis(filtered_temp);
 
@@ -344,8 +345,10 @@ impl FanControlLogic {
         let curve_speed = self.apply_hw_fan_limitations(raw_curve_speed.clamp(0, 100));
         let mut speed = self.smooth_speed(curve_speed);
         speed = self.apply_hw_fan_limitations(speed.clamp(0, 100));
-        let critical_speed =
-            self.apply_hw_fan_limitations(Self::manage_critical_temperature(effective_temp, speed));
+        let critical_speed = self.apply_hw_fan_limitations(Self::manage_critical_temperature(
+            raw_temp.max(effective_temp),
+            speed,
+        ));
         if critical_speed > speed {
             // Keep EWMA state aligned with thermal override so exiting the hysteresis band
             // ramps down smoothly instead of whipsawing back to the un-overridden curve speed.
@@ -384,26 +387,28 @@ mod tests {
         logic.set_fans_off_available(false);
         logic.set_fans_min_speed_hw_limit(25);
 
-        // Hit critical threshold (85°C) -> override to 80% and sync EWMA state.
-        assert_eq!(logic.report_temperature(85), 80);
+        let crit = FanControlLogic::CRITICAL_TEMPERATURE_C;
+        // Hit critical threshold (80°C per SAFE-HW-003) -> override to 80% and sync EWMA state.
+        assert_eq!(logic.report_temperature(crit), 80);
         assert_eq!(logic.smoothed_speed, Some(80.0));
 
-        // Drop filtered temperature to 84°C (85.0 + 0.15 * (80 - 85) = 84.25 -> 84°C):
-        // 3°C hysteresis keeps effective_temp at 85°C, holding 80% instead of dropping.
-        assert_eq!(logic.report_temperature(80), 80);
-        assert_eq!(logic.filtered_temperature(), 84);
+        // Drop filtered temperature by 1°C (crit + 0.15 * ((crit - 5) - crit) = crit - 0.75 -> crit - 1):
+        // 3°C hysteresis keeps effective_temp at `crit`, holding 80% instead of dropping.
+        assert_eq!(logic.report_temperature(crit - 5), 80);
+        assert_eq!(logic.filtered_temperature(), crit - 1);
         assert_eq!(logic.smoothed_speed, Some(80.0));
 
-        // Cool below hysteresis band (filtered <= 81°C -> effective <= 84°C):
+        // Cool below hysteresis band (filtered <= crit - 4 -> effective <= crit - 1):
         // falls back to hardware minimum speed (25%) rather than 0% when fans_off_available == false.
+        let exit_filtered = crit - FanControlLogic::HYSTERESIS_DEG - 1;
         let mut speed = 80;
         for _ in 0..20 {
             speed = logic.report_temperature(60);
-            if logic.filtered_temperature() <= 81 {
+            if logic.filtered_temperature() <= exit_filtered {
                 break;
             }
         }
-        assert!(logic.filtered_temperature() <= 81);
+        assert!(logic.filtered_temperature() <= exit_filtered);
         assert_eq!(speed, 25);
         assert_eq!(logic.smoothed_speed, Some(25.0));
     }

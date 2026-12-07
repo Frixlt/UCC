@@ -295,7 +295,7 @@ impl TxJournal {
             ));
         }
 
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::new(std::io::Read::take(file, MAX_JOURNAL_BYTES as u64 + 1));
         let mut valid_entries = Vec::new();
         let mut max_tx_id: u64 = 0;
         let mut valid_end_offset: u64 = 0;
@@ -312,6 +312,14 @@ impl TxJournal {
             }
             line_num += 1;
             let next_offset = current_offset + n as u64;
+            if next_offset > MAX_JOURNAL_BYTES as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "TxJournal read offset {next_offset} exceeds MAX_JOURNAL_BYTES ({MAX_JOURNAL_BYTES})"
+                    ),
+                ));
+            }
             let at_eof = next_offset >= file_len;
 
             // Trim trailing \r\n for parsing; ignore pure whitespace lines.
@@ -407,14 +415,26 @@ impl TxJournal {
                 entry.state,
                 WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
             );
-            latest
-                .entry(key)
-                .and_modify(|(st, mutated, res)| {
+            match latest.entry(key) {
+                std::collections::btree_map::Entry::Occupied(mut occ) => {
+                    let (st, mutated, res) = occ.get_mut();
+                    if *st != entry.state && !write_state_reachable(*st, entry.state) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid WriteState transition {:?} -> {:?} for tx={} op={}",
+                                *st, entry.state, tx_id, entry.op_id.0
+                            ),
+                        ));
+                    }
                     *st = entry.state;
                     *mutated |= is_mut;
                     *res = entry.resource.0.as_str();
-                })
-                .or_insert((entry.state, is_mut, entry.resource.0.as_str()));
+                }
+                std::collections::btree_map::Entry::Vacant(vac) => {
+                    vac.insert((entry.state, is_mut, entry.resource.0.as_str()));
+                }
+            }
         }
         let mut unresolved_resources: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
         let mut covering_txs: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
@@ -720,4 +740,43 @@ fn check_incompatible_schema_prefix(line_str: &str) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Returns `true` iff `target` is reachable from `from` along 1+ directed edges of
+/// `WriteState::can_transition_to` (transitive closure of the 11-state write DAG).
+fn write_state_reachable(from: WriteState, target: WriteState) -> bool {
+    const ALL: [WriteState; 11] = [
+        WriteState::NotStarted,
+        WriteState::Dispatched,
+        WriteState::ConfirmedApplied,
+        WriteState::ConfirmedNotApplied,
+        WriteState::OutcomeUnknown,
+        WriteState::CompensationPending,
+        WriteState::Compensated,
+        WriteState::CompensationUnknown,
+        WriteState::CompensationFailed,
+        WriteState::CompensationConflict,
+        WriteState::Superseded,
+    ];
+    let mut visited = [false; 11];
+    let mut stack = [WriteState::NotStarted; 11];
+    let mut top = 1usize;
+    stack[0] = from;
+    while top > 0 {
+        top -= 1;
+        let cur = stack[top];
+        for (idx, &cand) in ALL.iter().enumerate() {
+            if cur.can_transition_to(cand) {
+                if cand == target {
+                    return true;
+                }
+                if !visited[idx] {
+                    visited[idx] = true;
+                    stack[top] = cand;
+                    top += 1;
+                }
+            }
+        }
+    }
+    false
 }

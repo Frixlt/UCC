@@ -2,9 +2,10 @@
 //! Fan control orchestrator operating strictly against [`PlatformBackend`].
 
 use crate::platform::{PlatformBackend, PlatformError};
+use crate::RealClock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::task::JoinHandle;
 use ucc_core::{FanControlLogic, FanLogicType, FanProfile, TemporaryFanCurves};
 
@@ -518,17 +519,36 @@ impl Drop for FanWorkerHandle {
             cvar.notify_all();
         }
         if !self.shutdown_completed {
-            let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = self.backend.set_fans_auto();
+            // Avoid blocking a Tokio async worker thread if the handle is dropped without
+            // awaiting `shutdown()` while the blocking worker still holds `io_lock`.
+            if tokio::runtime::Handle::try_current().is_ok() {
+                if let Ok(_io_guard) = self.io_lock.try_lock() {
+                    let _ = self.backend.set_fans_auto();
+                } else {
+                    let io_lock = Arc::clone(&self.io_lock);
+                    let backend = Arc::clone(&self.backend);
+                    let _ = std::thread::Builder::new()
+                        .name("ucc-fan-drop-auto".to_string())
+                        .spawn(move || {
+                            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = backend.set_fans_auto();
+                        });
+                }
+            } else {
+                let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = self.backend.set_fans_auto();
+            }
         }
     }
 }
 
 fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    static MONOTONIC_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let base = *MONOTONIC_BASE.get_or_init(RealClock::monotonic_now);
+    RealClock::monotonic_now()
+        .saturating_duration_since(base)
+        .as_millis()
+        .min(i64::MAX as u128) as i64
 }
 
 /// Spawns a periodic fan worker on Tokio's blocking thread pool (off async worker threads) that

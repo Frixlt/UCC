@@ -303,19 +303,21 @@ impl ActionExecutor {
                                 correlation_id: env.correlation_id,
                             };
                         }
+                        let post_io_now_ns = self.clock.awake_now().as_nanos();
                         if let Some(prev) = prev_snapshot {
-                            self.lease_manager.restore_snapshot_at(prev, now_ns);
+                            self.lease_manager.restore_snapshot_at(prev, post_io_now_ns);
                         } else {
                             let _ = self.lease_manager.release_authorized(
                                 handle.lease_id,
                                 &env.auth,
-                                now_ns,
+                                post_io_now_ns,
                             );
                         }
                         return ActionOutcome::Rejected(err);
                     }
                 }
 
+                let post_io_now_ns = self.clock.awake_now().as_nanos();
                 let (rev, _) = self.state_store.commit_transition(|st| {
                     if let Some(base) = base_to_preserve {
                         if st.desired.base_profile_id.is_empty() {
@@ -335,7 +337,7 @@ impl ActionExecutor {
                         }
                     }
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
                 });
                 if profile_changed {
                     self.publish_profile_applied(effective_id.clone(), rev);
@@ -409,8 +411,9 @@ impl ActionExecutor {
                                 correlation_id: env.correlation_id,
                             }
                         } else {
+                            let post_io_now_ns = self.clock.awake_now().as_nanos();
                             self.lease_manager
-                                .restore_removed_snapshots_at(revoked, Some(now_ns));
+                                .restore_removed_snapshots_at(revoked, Some(post_io_now_ns));
                             ActionOutcome::Rejected(err)
                         }
                     }
@@ -506,13 +509,15 @@ impl ActionExecutor {
                                             correlation_id: env.correlation_id,
                                         };
                                     }
+                                    let post_io_now_ns = self.clock.awake_now().as_nanos();
                                     if let Some(prev) = prev_snapshot {
-                                        self.lease_manager.restore_snapshot_at(prev, now_ns);
+                                        self.lease_manager
+                                            .restore_snapshot_at(prev, post_io_now_ns);
                                     } else {
                                         let _ = self.lease_manager.release_authorized(
                                             handle.lease_id,
                                             &env.auth,
-                                            now_ns,
+                                            post_io_now_ns,
                                         );
                                     }
                                     return ActionOutcome::Rejected(err);
@@ -626,9 +631,10 @@ impl ActionExecutor {
                                             correlation_id: env.correlation_id,
                                         }
                                     } else {
+                                        let post_io_now_ns = self.clock.awake_now().as_nanos();
                                         self.lease_manager.restore_removed_snapshots_at(
                                             vec![lease_snap],
-                                            Some(now_ns),
+                                            Some(post_io_now_ns),
                                         );
                                         ActionOutcome::Rejected(err)
                                     }

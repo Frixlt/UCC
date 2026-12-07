@@ -768,7 +768,12 @@ mod winrt_ffi {
     }
 
     impl ComUnknownGuard {
-        fn from_raw(ptr: *mut c_void) -> Option<Self> {
+        /// Wraps an owned COM `IUnknown` interface pointer so `Release()` is invoked on drop.
+        ///
+        /// # Safety
+        /// `ptr` must either be null or point to a valid, live COM `IUnknown`-derived object
+        /// whose reference count is owned by the caller.
+        unsafe fn from_raw(ptr: *mut c_void) -> Option<Self> {
             if ptr.is_null() {
                 None
             } else {
@@ -830,10 +835,14 @@ mod winrt_ffi {
                     message: "RoGetActivationFactory(BluetoothLEDevice) failed".to_string(),
                 });
             }
-            ComUnknownGuard::from_raw(factory).ok_or_else(|| WinRtBleError::WinRtFailure {
-                hresult: 0x8000_4003,
-                message: "RoGetActivationFactory returned null IBluetoothLEDeviceStatics"
-                    .to_string(),
+            // SAFETY: `RoGetActivationFactory` succeeded (`hr >= 0`) and transferred ownership of
+            // an `IUnknown`-derived COM interface pointer in `factory`.
+            unsafe { ComUnknownGuard::from_raw(factory) }.ok_or_else(|| {
+                WinRtBleError::WinRtFailure {
+                    hresult: 0x8000_4003,
+                    message: "RoGetActivationFactory returned null IBluetoothLEDeviceStatics"
+                        .to_string(),
+                }
             })
         }
     }

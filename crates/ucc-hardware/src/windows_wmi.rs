@@ -2140,7 +2140,7 @@ mod win32_wmi {
 
     fn run_wmi_worker(
         rx: mpsc::Receiver<WmiWorkerRequest>,
-        reply_tx: mpsc::Sender<WmiWorkerReply>,
+        reply_tx: mpsc::SyncSender<WmiWorkerReply>,
     ) {
         let _com = match ComInitGuard::init() {
             Ok(guard) => guard,
@@ -2203,15 +2203,16 @@ mod win32_wmi {
 
     #[derive(Debug)]
     struct WmiWorkerHandle {
-        tx: Option<mpsc::Sender<WmiWorkerRequest>>,
+        tx: Option<mpsc::SyncSender<WmiWorkerRequest>>,
         reply_rx: mpsc::Receiver<WmiWorkerReply>,
         join_handle: Option<thread::JoinHandle<()>>,
+        timed_out: bool,
     }
 
     impl WmiWorkerHandle {
         fn spawn() -> Result<Self, PlatformError> {
-            let (tx, rx) = mpsc::channel();
-            let (reply_tx, reply_rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let join_handle = thread::Builder::new()
                 .name("ucc-wmi-ec".to_string())
                 .spawn(move || run_wmi_worker(rx, reply_tx))
@@ -2220,10 +2221,11 @@ mod win32_wmi {
                 tx: Some(tx),
                 reply_rx,
                 join_handle: Some(join_handle),
+                timed_out: false,
             })
         }
 
-        fn sender(&self) -> Result<&mpsc::Sender<WmiWorkerRequest>, PlatformError> {
+        fn sender(&self) -> Result<&mpsc::SyncSender<WmiWorkerRequest>, PlatformError> {
             self.tx.as_ref().ok_or(PlatformError::Unavailable)
         }
     }
@@ -2231,9 +2233,12 @@ mod win32_wmi {
     impl Drop for WmiWorkerHandle {
         fn drop(&mut self) {
             // Closing the sole sender unblocks `rx.recv()` on the worker thread.
+            // If a WMI call already timed out, detach the hung worker instead of blocking forever.
             drop(self.tx.take());
-            if let Some(handle) = self.join_handle.take() {
-                let _ = handle.join();
+            if !self.timed_out {
+                if let Some(handle) = self.join_handle.take() {
+                    let _ = handle.join();
+                }
             }
         }
     }
@@ -2277,10 +2282,18 @@ mod win32_wmi {
                 .as_ref()
                 .ok_or(PlatformError::Unavailable)?
                 .reply_rx
-                .recv();
+                .recv_timeout(std::time::Duration::from_secs(5));
             match recv_res {
                 Ok(val) => Ok(val),
-                Err(_) => {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(h) = guard.as_mut() {
+                        h.timed_out = true;
+                    }
+                    *guard = None;
+                    self.available_cached.store(false, Ordering::Release);
+                    Err(PlatformError::Unavailable)
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     *guard = None;
                     self.available_cached.store(false, Ordering::Release);
                     Err(PlatformError::Unavailable)

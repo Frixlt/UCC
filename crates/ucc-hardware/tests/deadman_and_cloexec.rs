@@ -422,6 +422,10 @@ fn deadman_uapi_upgrade_compatibility_matrix() {
         backend_old_kern.set_fan_speed_percent(0, 50),
         Err(PlatformError::Unsupported(_))
     ));
+    assert!(matches!(
+        backend_old_kern.set_tdp(0, 45),
+        Err(PlatformError::Unsupported(_))
+    ));
     assert_eq!(
         old_kernel.journal().len(),
         journal_before,

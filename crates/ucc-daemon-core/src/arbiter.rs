@@ -620,7 +620,7 @@ impl HardwareArbiter {
                 )
             } else {
                 let lane_at_limit = match priority {
-                    ArbiterPriority::P0Safety => false,
+                    ArbiterPriority::P0Safety => q.p0.len() >= self.limits.p0_limit,
                     ArbiterPriority::P1ProfileTx => q.p1.len() >= self.limits.p1_limit,
                     ArbiterPriority::P2Interactive => q.p2.len() >= self.limits.p2_limit,
                     ArbiterPriority::P3Periodic => q.p3.len() >= self.limits.p3_limit,
@@ -654,7 +654,7 @@ impl HardwareArbiter {
                 };
 
                 let full = match priority {
-                    ArbiterPriority::P0Safety => false,
+                    ArbiterPriority::P0Safety => q.p0.len() >= self.limits.p0_limit,
                     ArbiterPriority::P1ProfileTx => q.p1.len() >= self.limits.p1_limit,
                     ArbiterPriority::P2Interactive => q.p2.len() >= self.limits.p2_limit,
                     ArbiterPriority::P3Periodic => self.limits.p3_limit == 0,

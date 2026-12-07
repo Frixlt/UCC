@@ -596,11 +596,29 @@ impl ActionExecutor {
                             }
                         } else {
                             cache.inc_waiters();
-                            cache = self
+                            let (mut guard_next, wait_res) = self
                                 .idempotency_cv
-                                .wait(cache)
+                                .wait_timeout(
+                                    cache,
+                                    Duration::from_millis(ucc_contracts::MAX_ACTION_DEADLINE_MS),
+                                )
                                 .unwrap_or_else(|e| e.into_inner());
-                            cache.dec_waiters();
+                            guard_next.dec_waiters();
+                            cache = guard_next;
+                            if wait_res.timed_out()
+                                && matches!(
+                                    cache.get(
+                                        env.auth.principal.quota_key.as_str(),
+                                        idem_key.as_str()
+                                    ),
+                                    Some(IdempotencyEntry::InFlight { .. })
+                                )
+                            {
+                                return ActionOutcome::Rejected(ActionError::retryable(
+                                    ActionErrorCode::DeadlineExceeded,
+                                    "default wait bound expired while waiting on in-flight idempotency key",
+                                ));
+                            }
                         }
                     }
                     None => {

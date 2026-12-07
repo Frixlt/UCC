@@ -218,17 +218,19 @@ where
     T: Copy + Default + PartialOrd,
     F: FnMut() -> T,
 {
-    loop {
+    const MAX_EINTR_RETRIES: usize = 16;
+    for attempt in 0..=MAX_EINTR_RETRIES {
         let ret = f();
         if ret < T::default() {
             let err = nix::Error::last();
-            if err == nix::errno::Errno::EINTR {
+            if err == nix::errno::Errno::EINTR && attempt < MAX_EINTR_RETRIES {
                 continue;
             }
             return Err(err);
         }
         return Ok(ret);
     }
+    Err(nix::errno::Errno::EINTR)
 }
 
 /// Retries a Unix syscall returning `ssize_t` (such as `libc::read`) while it fails with `EINTR`.

@@ -347,10 +347,11 @@ impl WindowsLidMonitor {
     where
         F: Fn(LidSwitchState) + Send + Sync + 'static,
     {
-        self.callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::new(callback));
+        const MAX_LID_CALLBACKS: usize = 64;
+        let mut callbacks = self.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        if callbacks.len() < MAX_LID_CALLBACKS {
+            callbacks.push(Arc::new(callback));
+        }
     }
 
     /// Processes a `(guid_bytes, data)` pair from `PBT_POWERSETTINGCHANGE`.

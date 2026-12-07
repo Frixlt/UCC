@@ -137,15 +137,16 @@ mod immutable_guard {
     impl ImmutableFlagGuard {
         pub(super) fn clear_if_set(path: &Path) -> io::Result<Self> {
             let file = open_read_nofollow(path)?;
+            const MAX_EINTR_RETRIES: usize = 16;
             let mut flags: libc::c_int = 0;
-            loop {
+            for attempt in 0..=MAX_EINTR_RETRIES {
                 // SAFETY: `FS_IOC_GETFLAGS` takes `int __user *` (`*mut c_int`) on an open regular-file descriptor.
                 let rc = unsafe { libc::ioctl(file.as_raw_fd(), fs_ioc_getflags(), &mut flags) };
                 if rc == 0 {
                     break;
                 }
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
+                if err.kind() == io::ErrorKind::Interrupted && attempt < MAX_EINTR_RETRIES {
                     continue;
                 }
                 if is_unsupported_flag_ioctl(&err) {
@@ -167,14 +168,14 @@ mod immutable_guard {
             }
 
             let cleared = flags & !FS_IMMUTABLE_FL;
-            loop {
+            for attempt in 0..=MAX_EINTR_RETRIES {
                 // SAFETY: `FS_IOC_SETFLAGS` takes `int __user *` (`*const c_int`) to update inode flags.
                 let set_rc = unsafe { libc::ioctl(file.as_raw_fd(), fs_ioc_setflags(), &cleared) };
                 if set_rc == 0 {
                     break;
                 }
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
+                if err.kind() == io::ErrorKind::Interrupted && attempt < MAX_EINTR_RETRIES {
                     continue;
                 }
                 return Err(err);
@@ -195,7 +196,8 @@ mod immutable_guard {
                 self.need_restore = false;
                 return Ok(());
             };
-            loop {
+            const MAX_EINTR_RETRIES: usize = 16;
+            for attempt in 0..=MAX_EINTR_RETRIES {
                 // SAFETY: `FS_IOC_SETFLAGS` takes `int __user *` (`*const c_int`) to restore prior inode flags.
                 let rc = unsafe {
                     libc::ioctl(file.as_raw_fd(), fs_ioc_setflags(), &self.original_flags)
@@ -204,7 +206,7 @@ mod immutable_guard {
                     break;
                 }
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
+                if err.kind() == io::ErrorKind::Interrupted && attempt < MAX_EINTR_RETRIES {
                     continue;
                 }
                 return Err(err);

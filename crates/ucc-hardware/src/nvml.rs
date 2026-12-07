@@ -78,6 +78,9 @@ pub struct NvmlUtilization {
     pub memory: c_uint,
 }
 
+const _: () = assert!(std::mem::size_of::<NvmlUtilization>() == 8);
+const _: () = assert!(std::mem::align_of::<NvmlUtilization>() == 4);
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NvmlMemory {
@@ -1186,7 +1189,8 @@ impl NvmlWrapper {
         let is_bdf_capable = self.fn_device_get_handle_by_pci_bus_id.is_some();
         let win_native = self.power_guard.is_windows_native_mode();
 
-        loop {
+        const MAX_INIT_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_INIT_ATTEMPTS {
             {
                 let read_guard = self.session_lock.read().unwrap_or_else(|e| e.into_inner());
                 if self.init_ok.load(Ordering::SeqCst)
@@ -1242,6 +1246,7 @@ impl NvmlWrapper {
             }
             drop(write_guard);
         }
+        Err(NvmlError::NvmlCall(999))
     }
 
     /// Resolves an NVML handle for the already-pinned and awake sysfs PCI device path (`W1-08`).

@@ -246,7 +246,8 @@ mod linux_ioctl {
     const _: () = assert!(std::mem::size_of::<DrmModeCrtc>() == 104);
 
     fn drm_ioctl<T>(file: &File, request: u64, arg: &mut T) -> Result<(), std::io::Error> {
-        loop {
+        const MAX_EINTR_RETRIES: usize = 16;
+        for attempt in 0..=MAX_EINTR_RETRIES {
             // SAFETY: `file` is a valid open DRM device descriptor and `arg` points to a
             // properly aligned `#[repr(C)]` struct matching the Linux DRM UAPI payload for `request`.
             let rc =
@@ -255,11 +256,12 @@ mod linux_ioctl {
                 return Ok(());
             }
             let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
+            if err.raw_os_error() == Some(libc::EINTR) && attempt < MAX_EINTR_RETRIES {
                 continue;
             }
             return Err(err);
         }
+        Err(std::io::Error::from_raw_os_error(libc::EINTR))
     }
 
     fn mode_info_to_kms_mode(info: &DrmModeModeInfo) -> Option<DrmKmsMode> {

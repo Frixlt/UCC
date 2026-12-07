@@ -933,11 +933,12 @@ mod win_hid_ffi {
             }
             let dev_info = DeviceInfoSetGuard::for_hid_class(&hid_guid)?;
 
+            const MAX_HID_DEVICES: u32 = 512;
             let mut records = Vec::new();
             let mut detail_buf: Vec<u32> = Vec::new();
             let mut wide_buf: Vec<u16> = Vec::new();
             let mut index: u32 = 0;
-            loop {
+            while index < MAX_HID_DEVICES {
                 let mut iface_data = SpDeviceInterfaceData {
                     cb_size: size_of::<SpDeviceInterfaceData>() as u32,
                     interface_class_guid: HidGuid::default(),

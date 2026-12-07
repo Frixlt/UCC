@@ -85,6 +85,8 @@ impl<H> HandleSlotCache<H> {
                             .map(|(k, _)| k.clone())
                         {
                             map.remove(&evict_key);
+                        } else {
+                            return Err(LightingError::Unavailable);
                         }
                     }
                 }

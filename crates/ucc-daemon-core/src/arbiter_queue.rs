@@ -95,6 +95,7 @@ pub enum ArbiterPriority {
 /// Per-domain bounded queue limits (`M16 §1.4`, §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArbiterLimits {
+    pub p0_limit: usize,
     pub p1_limit: usize,
     pub p2_limit: usize,
     pub p3_limit: usize,
@@ -104,6 +105,7 @@ pub struct ArbiterLimits {
 impl Default for ArbiterLimits {
     fn default() -> Self {
         Self {
+            p0_limit: 64,
             p1_limit: 8,
             p2_limit: 32,
             p3_limit: 8,

@@ -498,8 +498,12 @@ impl SysfsRoot {
                     }
                     break;
                 }
-                // SAFETY: `ent` is non-null and `d_name` is NUL-terminated.
-                let name_c = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+                // SAFETY: `ent` is non-null and `d_name` is NUL-terminated. Using `addr_of!`
+                // avoids materializing a `&[c_char; 256]` reference past the actual POSIX `dirent`
+                // allocation size (Stacked/Tree Borrows sound).
+                let name_c = unsafe {
+                    CStr::from_ptr(std::ptr::addr_of!((*ent).d_name).cast::<libc::c_char>())
+                };
                 let name_bytes = name_c.to_bytes();
                 if name_bytes != b"." && name_bytes != b".." {
                     entries.push(

@@ -660,21 +660,20 @@ mod win32 {
         ) -> Result<Vec<DisplayModeSpec>, WindowsDisplayError> {
             let wide = WideDeviceName::encode(device_name);
             let dev_ptr = wide.as_ptr();
+            const MAX_DISPLAY_MODES: u32 = 512;
             let mut modes = Vec::new();
             let mut mode = DevModeW::zeroed();
             let mut idx: u32 = 0;
-            loop {
+            while idx < MAX_DISPLAY_MODES {
                 mode.dm_size = size_of::<DevModeW>() as u16;
                 mode.dm_driver_extra = 0;
+                // SAFETY: `dev_ptr` is null or NUL-terminated UTF-16, and `mode` is valid writable `DevModeW`.
                 let ok = unsafe { EnumDisplaySettingsExW(dev_ptr, idx, &mut mode, 0) };
                 if ok == 0 {
                     break;
                 }
                 modes.push(mode.to_spec());
                 idx = idx.saturating_add(1);
-                if idx == u32::MAX {
-                    break;
-                }
             }
             if modes.is_empty() {
                 return Err(WindowsDisplayError::Unavailable);
@@ -690,11 +689,13 @@ mod win32 {
             let wide = WideDeviceName::encode(device_name);
             let dev_ptr = wide.as_ptr();
             let mut mode = DevModeW::zeroed();
+            const MAX_DISPLAY_MODES: u32 = 512;
             let mut saw_any = false;
             let mut idx: u32 = 0;
-            loop {
+            while idx < MAX_DISPLAY_MODES {
                 mode.dm_size = size_of::<DevModeW>() as u16;
                 mode.dm_driver_extra = 0;
+                // SAFETY: `dev_ptr` is null or NUL-terminated UTF-16, and `mode` is valid writable `DevModeW`.
                 let ok = unsafe { EnumDisplaySettingsExW(dev_ptr, idx, &mut mode, 0) };
                 if ok == 0 {
                     break;
@@ -704,9 +705,6 @@ mod win32 {
                     return Ok(true);
                 }
                 idx = idx.saturating_add(1);
-                if idx == u32::MAX {
-                    break;
-                }
             }
             if !saw_any {
                 return Err(WindowsDisplayError::Unavailable);

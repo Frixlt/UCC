@@ -212,7 +212,9 @@ impl CpuWorker {
                     rollback_online_cores(&self.cpu_ctrl);
                     return Err(format!("Failed to apply CPU governor '{gov}': {e}"));
                 }
-            } else if self.warned_governors.insert(gov.to_string()) {
+            } else if self.warned_governors.len() < 64
+                && self.warned_governors.insert(gov.to_string())
+            {
                 warn!(
                     "CpuWorker: Governor '{}' is not available on this system",
                     gov
@@ -291,7 +293,10 @@ impl CpuWorker {
                             }
                         }
                     }
-                } else if is_explicit_epp && self.warned_epps.insert(epp.to_string()) {
+                } else if is_explicit_epp
+                    && self.warned_epps.len() < 64
+                    && self.warned_epps.insert(epp.to_string())
+                {
                     warn!("CpuWorker: EPP '{}' is not available on this system", epp);
                 }
             }
