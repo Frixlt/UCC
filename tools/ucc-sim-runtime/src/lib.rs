@@ -45,7 +45,8 @@ pub use diff_runner::{
 };
 pub use fault::{FaultEngine, FaultKind, FaultPoint, FaultRule, FaultState, FiredFault};
 pub use m16_integration::{
-    default_differential_allowlist, default_differential_scenarios, normalize_m16_outcome,
+    default_differential_allowlist, default_differential_scenarios,
+    full_domain_differential_scenarios, normalize_m16_outcome,
     run_baseline_vs_m16_differential, run_mode_b_m16_concurrent,
     run_pinned_baseline_vs_m16_differential, run_verified_differential, DiffScenarioAction,
     DiffScenarioSpec, DifferentialProvenance, M16StandHarness, ObservedHardwareEffect,

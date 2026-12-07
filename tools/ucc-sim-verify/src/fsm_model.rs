@@ -565,6 +565,8 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     // 10. TxBeginRollback (C04: only retired Applied | OutcomeUnknown -> CompensationPending)
     if s.lifecycle == LifecyclePhase::Running
         && matches!(s.tx, TxPhase::Applied | TxPhase::OutcomeUnknown)
+        && s.write_state
+            .can_transition_to(CoreWriteState::CompensationPending)
     {
         let mut n = s;
         n.tx = TxPhase::RollingBack;
