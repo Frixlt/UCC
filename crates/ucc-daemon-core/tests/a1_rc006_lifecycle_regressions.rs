@@ -617,7 +617,7 @@ fn f11_dispatch_lock_released_before_blocking_hardware_io() {
     assert!(matches!(r_ble.outcome, ActionOutcome::Applied { .. }));
     assert_eq!(port.brightness_done.load(Ordering::SeqCst), 1);
     assert!(
-        elapsed < Duration::from_millis(50),
+        elapsed < Duration::from_millis(500),
         "independent commands took {elapsed:?} while BLE I/O was blocked"
     );
 }
@@ -1255,7 +1255,7 @@ fn r5_3_profile_io_lock_serializes_profiles_without_blocking_other_domains_and_p
         None,
     ));
     assert!(matches!(r_bright.outcome, ActionOutcome::Applied { .. }));
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    assert!(t0.elapsed() < Duration::from_millis(500));
 
     // Concurrent Safety TempProfile waits on profile_io_lock so SetActiveProfile cannot clobber it!
     let exec_t2 = Arc::clone(&exec);

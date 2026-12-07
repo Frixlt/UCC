@@ -237,12 +237,6 @@ impl TelemetryStore {
             sample.sampled_committed_gen,
             sample.cancelled,
             move |obs| {
-                if let Some(bts) = boot_ts {
-                    boot_clock_ref
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .record_boot_timestamp(bts);
-                }
                 let mut cpu_valid = false;
                 let mut gpu_valid = false;
                 let mut max_valid_temp: f64 = 0.0;
@@ -282,6 +276,26 @@ impl TelemetryStore {
                 if cpu_valid || gpu_valid {
                     device_contact = true;
                 }
+                if let Some(bts) = boot_ts {
+                    let mut guard = boot_clock_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.record_boot_timestamp(bts);
+                    if bts.boot_id != [0u8; 16] {
+                        let merge = |slot: &mut Option<BootTimestamp>| {
+                            *slot = Some(match *slot {
+                                Some(prev) if prev.boot_id == bts.boot_id => {
+                                    BootTimestamp::new(bts.boot_id, prev.boot_ns.max(bts.boot_ns))
+                                }
+                                _ => bts,
+                            });
+                        };
+                        if cpu_valid {
+                            merge(&mut guard.last_cpu_boot_ts);
+                        }
+                        if gpu_valid {
+                            merge(&mut guard.last_gpu_boot_ts);
+                        }
+                    }
+                }
                 if temp_ok {
                     let cpu_seen = cpu_valid || cpu_seen_ref.load(Ordering::Acquire);
                     let gpu_seen = gpu_valid || gpu_seen_ref.load(Ordering::Acquire);
@@ -302,28 +316,6 @@ impl TelemetryStore {
                         if let Some(bts) = boot_ts {
                             let mut guard =
                                 boot_clock_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            if cpu_valid {
-                                guard.last_cpu_boot_ts = Some(match guard.last_cpu_boot_ts {
-                                    Some(prev) if prev.boot_id == bts.boot_id => {
-                                        BootTimestamp::new(
-                                            bts.boot_id,
-                                            prev.boot_ns.max(bts.boot_ns),
-                                        )
-                                    }
-                                    _ => bts,
-                                });
-                            }
-                            if gpu_valid {
-                                guard.last_gpu_boot_ts = Some(match guard.last_gpu_boot_ts {
-                                    Some(prev) if prev.boot_id == bts.boot_id => {
-                                        BootTimestamp::new(
-                                            bts.boot_id,
-                                            prev.boot_ns.max(bts.boot_ns),
-                                        )
-                                    }
-                                    _ => bts,
-                                });
-                            }
                             let c_bts = if sample.cpu_temp_c.is_none() && cpu_seen {
                                 guard.last_cpu_boot_ts.filter(|p| p.boot_id == bts.boot_id)
                             } else {

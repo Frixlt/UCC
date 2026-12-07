@@ -313,13 +313,14 @@ impl HardwareArbiter {
             .lane_len(priority)
     }
 
-    /// Returns current `OwnershipState`.
     /// Returns the configured per-priority queue limits (`R3-W3-1`).
     #[must_use]
     pub const fn limits(&self) -> ArbiterLimits {
         self.limits
     }
 
+    /// Returns current `OwnershipState`.
+    #[must_use]
     pub fn ownership(&self) -> OwnershipState {
         self.ownership_and_epoch().0
     }

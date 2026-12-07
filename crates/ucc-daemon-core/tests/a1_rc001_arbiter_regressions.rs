@@ -449,7 +449,12 @@ fn r3_1_cancelling_queued_task_does_not_clear_in_flight_of_active_task() {
             |_| (),
         )
     });
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
     while arbiter.queued_count(dom) < 1 {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "timed out waiting for T2 to enqueue"
+        );
         thread::yield_now();
     }
 
