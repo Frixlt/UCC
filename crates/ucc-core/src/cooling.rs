@@ -381,11 +381,14 @@ impl FanControlLogic {
                     .last_effective_temp
                     .unwrap_or_else(|| self.temp_filter.filtered_value());
                 let base = self.apply_hw_fan_limitations(0);
-                let speed = self.apply_hw_fan_limitations(self.policy.apply_emergency_floor(
-                    temperature_c,
-                    effective_temp,
-                    base,
-                ));
+                let floor_speed =
+                    self.policy
+                        .apply_emergency_floor(temperature_c, effective_temp, base);
+                let speed = if floor_speed > base {
+                    floor_speed.max(self.fans_min_speed_hw_limit)
+                } else {
+                    base
+                };
                 let speed = speed.clamp(0, 100) as u8;
                 self.smoothed_speed = Some(f64::from(speed));
                 self.latest_speed_percent = speed;
@@ -471,11 +474,14 @@ impl FanControlLogic {
         let curve_speed = self.apply_hw_fan_limitations(raw_curve_speed.clamp(0, 100));
         let mut speed = self.smooth_speed(curve_speed);
         speed = self.apply_hw_fan_limitations(speed.clamp(0, 100));
-        let critical_speed = self.apply_hw_fan_limitations(self.policy.apply_emergency_floor(
-            raw_temp,
-            effective_temp,
-            speed,
-        ));
+        let floor_speed = self
+            .policy
+            .apply_emergency_floor(raw_temp, effective_temp, speed);
+        let critical_speed = if floor_speed > speed {
+            floor_speed.max(self.fans_min_speed_hw_limit)
+        } else {
+            speed
+        };
         if critical_speed > speed {
             // Keep EWMA state aligned with thermal override so exiting the hysteresis band
             // ramps down smoothly instead of whipsawing back to the un-overridden curve speed.

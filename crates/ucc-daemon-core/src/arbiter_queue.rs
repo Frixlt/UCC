@@ -121,6 +121,20 @@ pub struct ArbiterLimits {
     pub p4_limit: usize,
 }
 
+impl ArbiterLimits {
+    /// Returns the configured queue capacity limit for the given priority lane (`R3-W3-1`).
+    #[must_use]
+    pub const fn limit_for(self, priority: ArbiterPriority) -> usize {
+        match priority {
+            ArbiterPriority::P0Safety => self.p0_limit,
+            ArbiterPriority::P1ProfileTx => self.p1_limit,
+            ArbiterPriority::P2Interactive => self.p2_limit,
+            ArbiterPriority::P3Periodic => self.p3_limit,
+            ArbiterPriority::P4Telemetry => self.p4_limit,
+        }
+    }
+}
+
 impl Default for ArbiterLimits {
     fn default() -> Self {
         Self {

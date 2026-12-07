@@ -93,6 +93,8 @@ impl CapabilityRegistry {
 struct TelemetryBootClockState {
     last_boot_timestamp: Option<BootTimestamp>,
     watchdog_boot_deadline: Option<OpDeadline>,
+    last_cpu_boot_ts: Option<BootTimestamp>,
+    last_gpu_boot_ts: Option<BootTimestamp>,
 }
 
 impl TelemetryBootClockState {
@@ -298,10 +300,47 @@ impl TelemetryStore {
                     ) {
                         obs.freshness.last_valid_temperature_ns = Some(ts.min(c_ts).min(g_ts));
                         if let Some(bts) = boot_ts {
-                            boot_clock_ref
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .extend_watchdog_boot_deadline(bts);
+                            let mut guard =
+                                boot_clock_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            if cpu_valid {
+                                guard.last_cpu_boot_ts = Some(match guard.last_cpu_boot_ts {
+                                    Some(prev) if prev.boot_id == bts.boot_id => {
+                                        BootTimestamp::new(
+                                            bts.boot_id,
+                                            prev.boot_ns.max(bts.boot_ns),
+                                        )
+                                    }
+                                    _ => bts,
+                                });
+                            }
+                            if gpu_valid {
+                                guard.last_gpu_boot_ts = Some(match guard.last_gpu_boot_ts {
+                                    Some(prev) if prev.boot_id == bts.boot_id => {
+                                        BootTimestamp::new(
+                                            bts.boot_id,
+                                            prev.boot_ns.max(bts.boot_ns),
+                                        )
+                                    }
+                                    _ => bts,
+                                });
+                            }
+                            let c_bts = if sample.cpu_temp_c.is_none() && cpu_seen {
+                                guard.last_cpu_boot_ts.filter(|p| p.boot_id == bts.boot_id)
+                            } else {
+                                Some(bts)
+                            };
+                            let g_bts = if sample.gpu_temp_c.is_none() && gpu_seen {
+                                guard.last_gpu_boot_ts.filter(|p| p.boot_id == bts.boot_id)
+                            } else {
+                                Some(bts)
+                            };
+                            if let (Some(cb), Some(gb)) = (c_bts, g_bts) {
+                                let min_ns = bts.boot_ns.min(cb.boot_ns).min(gb.boot_ns);
+                                guard.extend_watchdog_boot_deadline(BootTimestamp::new(
+                                    bts.boot_id,
+                                    min_ns,
+                                ));
+                            }
                         }
                     }
                     // Exit SensorInvalid only on a sample strictly at/after the watchdog trip with

@@ -145,8 +145,12 @@ impl ActionExecutor {
         });
         if committed_profile {
             self.publish_profile_applied(effective_id.clone(), rev);
-        } else if profile_changed {
-            let _ = self.reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, false);
+        } else if profile_changed
+            && self
+                .reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, true)
+                .is_err()
+        {
+            self.mark_reconcile_partial_degraded();
         }
         let data = if include_effective_in_data {
             json!({

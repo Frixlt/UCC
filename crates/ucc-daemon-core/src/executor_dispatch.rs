@@ -67,6 +67,122 @@ impl ActionExecutor {
 
     /// Reconciles `TempFanCurves` hardware + `StateStore` state under per-domain
     /// `fan_curves_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`).
+    pub(crate) fn reconcile_temp_profile_io_locked(
+        &self,
+        mut now_ns: u64,
+        mut now_boot: BootTimestamp,
+        degrade_on_error: bool,
+    ) -> Result<Option<String>, ActionError> {
+        const MAX_PASSES: usize = 8;
+        let mut applied_any: Option<String> = None;
+        for _ in 0..MAX_PASSES {
+            let pre_err = if self.read_only_preview.load(Ordering::Acquire) {
+                Some(ActionError::non_retryable(
+                    ActionErrorCode::ReadOnlyPreview,
+                    "TempProfile reconciliation blocked in ReadOnlyPreview mode",
+                ))
+            } else {
+                let snap = self.state_store.load();
+                if self.is_exec_blocked(&snap) {
+                    Some(hardware_unavailable_error())
+                } else if snap.applied.durability_unknown {
+                    Some(journal_recovery_blocked_error())
+                } else {
+                    None
+                }
+            };
+            if let Some(err) = pre_err {
+                if applied_any.is_some() {
+                    self.mark_reconcile_partial_degraded();
+                    return if degrade_on_error {
+                        Err(err)
+                    } else {
+                        Ok(applied_any)
+                    };
+                }
+                return Err(err);
+            }
+            let snap = self.state_store.load();
+            let next_lease = self.lease_manager.effective_lease_dual(
+                &LeaseResource::TempProfile,
+                now_ns,
+                now_boot,
+            );
+            let target_profile =
+                effective_temp_or_base(next_lease.as_ref(), &snap.desired.base_profile_id);
+            if snap.desired.active_profile_id == target_profile {
+                return Ok(applied_any);
+            }
+            let target_profile = target_profile.to_owned();
+            drop(snap);
+
+            let Some(port) = self.hardware_port.as_ref() else {
+                let err = ActionError::non_retryable(
+                    ActionErrorCode::CapabilityUnavailable,
+                    "ActionHardwarePort is not bound on ActionExecutor",
+                );
+                if applied_any.is_some() {
+                    self.mark_reconcile_partial_degraded();
+                    return if degrade_on_error {
+                        Err(err)
+                    } else {
+                        Ok(applied_any)
+                    };
+                }
+                return Err(err);
+            };
+            let io_res = if let Some(temp_id) = lease_temp_profile_id(next_lease.as_ref()) {
+                port.apply_temp_profile(temp_id)
+            } else {
+                port.clear_temp_profile()
+            };
+            if let Err(err) = io_res {
+                if degrade_on_error || applied_any.is_some() {
+                    self.mark_reconcile_partial_degraded();
+                }
+                return if applied_any.is_some() && !degrade_on_error {
+                    Ok(applied_any)
+                } else {
+                    Err(err)
+                };
+            }
+
+            let post_io_now_ns = self.clock.awake_now().as_nanos();
+            let post_io_now_boot = self.clock.boot_now();
+            let mut committed = false;
+            let (rev, _) = self.state_store.commit_transition(|st| {
+                let post_eff = self.lease_manager.effective_lease_dual(
+                    &LeaseResource::TempProfile,
+                    post_io_now_ns,
+                    post_io_now_boot,
+                );
+                let matches_target =
+                    effective_temp_or_base(post_eff.as_ref(), &st.desired.base_profile_id)
+                        == target_profile;
+                st.desired.active_profile_id = target_profile.clone();
+                if matches_target {
+                    st.desired.revisions.profile_gen =
+                        st.desired.revisions.profile_gen.saturating_add(1);
+                    if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
+                        *st.transition_status = TransitionStatus::Converged;
+                    }
+                    committed = true;
+                }
+                st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
+            });
+            applied_any = Some(target_profile.clone());
+            if committed {
+                self.publish_profile_applied(target_profile.clone(), rev);
+                return Ok(Some(target_profile));
+            }
+            now_ns = post_io_now_ns;
+            now_boot = post_io_now_boot;
+        }
+        self.mark_reconcile_partial_degraded();
+        Ok(applied_any)
+    }
+
     pub(crate) fn reconcile_temp_fan_curves_io(
         &self,
         now_ns: u64,
@@ -420,6 +536,18 @@ impl ActionExecutor {
                 } else {
                     None
                 };
+                let _fan_io = if matches!(
+                    cmd,
+                    CoreCommand::ApplyFanProfiles { .. } | CoreCommand::RevertFanProfiles
+                ) {
+                    Some(
+                        self.fan_curves_io_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                    )
+                } else {
+                    None
+                };
                 match port.execute_domain_command(
                     &cmd,
                     &ctx.auth,
@@ -554,9 +682,12 @@ impl ActionExecutor {
             });
             if committed_profile {
                 self.publish_profile_applied(temp_id.clone(), rev);
-            } else if needs_hw_apply {
-                let _ =
-                    self.reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, false);
+            } else if needs_hw_apply
+                && self
+                    .reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, true)
+                    .is_err()
+            {
+                self.mark_reconcile_partial_degraded();
             }
             let data = json!({
                 "profile_id": profile_id,

@@ -250,9 +250,10 @@ impl CommandPort for ArbiterCommandPort {
                 })
             }
             Ok(Err(reject)) => Err(reject),
-            Err(ArbiterError::QueueFull { .. }) => {
-                Err(DispatchReject::Backpressure { lane, limit: 0 })
-            }
+            Err(ArbiterError::QueueFull { priority, .. }) => Err(DispatchReject::Backpressure {
+                lane,
+                limit: self.arbiter.limits().limit_for(priority),
+            }),
             Err(ArbiterError::StaleEpoch {
                 issued_epoch,
                 current_epoch,
@@ -263,6 +264,17 @@ impl CommandPort for ArbiterCommandPort {
             Err(ArbiterError::WorkerStopped { .. } | ArbiterError::DomainPoisoned { .. }) => {
                 Err(DispatchReject::RuntimeShuttingDown)
             }
+            Err(ArbiterError::Fenced {
+                ownership: OwnershipState::Free,
+                ..
+            }) => Err(DispatchReject::RuntimeShuttingDown),
+            Err(ArbiterError::Fenced {
+                ownership: OwnershipState::Fenced(actual),
+                ..
+            }) => Err(DispatchReject::StaleGeneration {
+                expected: expected_gen,
+                actual,
+            }),
             Err(
                 ArbiterError::Fenced { .. }
                 | ArbiterError::CancelledBeforeStart
