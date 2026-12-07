@@ -6,7 +6,7 @@
 //! synthetic `Observation::write_through` values until a bound production or test hardware port
 //! confirms the underlying operation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -122,18 +122,54 @@ pub const fn lane_to_priority(lane: OffloadLane) -> ArbiterPriority {
 
 type EffectHandler = Arc<dyn Fn(&EffectCommand) -> Result<(), DispatchReject> + Send + Sync>;
 
+struct CompletedOpsRing {
+    order: VecDeque<OpId>,
+    set: BTreeSet<OpId>,
+    cap: usize,
+}
+
+impl CompletedOpsRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            order: VecDeque::with_capacity(cap),
+            set: BTreeSet::new(),
+            cap,
+        }
+    }
+
+    fn insert(&mut self, op_id: OpId) {
+        if self.cap == 0 || !self.set.insert(op_id) {
+            return;
+        }
+        if self.order.len() == self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+        self.order.push_back(op_id);
+    }
+
+    fn contains(&self, op_id: &OpId) -> bool {
+        self.set.contains(op_id)
+    }
+}
+
 /// Adapter bridging [`ucc_core::execution::CommandPort`] to [`HardwareArbiter`] (`F-06`, `ADR-15a`).
 ///
 /// Enforces generation fencing (`auth.generation`), domain single-writer + `PhysicalConflictSet`
-/// serialization through [`HardwareArbiter`], and tracks completed operation IDs for `cancel()`.
+/// serialization through [`HardwareArbiter`], and tracks completed operation IDs in a bounded ring
+/// buffer for `cancel()`.
 pub struct ArbiterCommandPort {
     arbiter: Arc<HardwareArbiter>,
     timeout: Duration,
     handler: EffectHandler,
-    completed_ops: Mutex<BTreeSet<OpId>>,
+    completed_ops: Mutex<CompletedOpsRing>,
 }
 
 impl ArbiterCommandPort {
+    /// Maximum number of completed [`OpId`] entries retained for `cancel()` lookups (`R3-3`).
+    pub const MAX_COMPLETED_OPS: usize = 4096;
+
     /// Creates a new `ArbiterCommandPort` executing validated commands through `arbiter`.
     #[must_use]
     pub fn new<F>(arbiter: Arc<HardwareArbiter>, timeout: Duration, handler: F) -> Self
@@ -144,7 +180,7 @@ impl ArbiterCommandPort {
             arbiter,
             timeout,
             handler: Arc::new(handler),
-            completed_ops: Mutex::new(BTreeSet::new()),
+            completed_ops: Mutex::new(CompletedOpsRing::new(Self::MAX_COMPLETED_OPS)),
         }
     }
 }
@@ -173,6 +209,7 @@ impl CommandPort for ArbiterCommandPort {
             OwnershipState::Free => return Err(DispatchReject::RuntimeShuttingDown),
         }
 
+        let expected_gen = auth.generation;
         let domain = lane_to_domain(cmd.lane);
         let priority = lane_to_priority(cmd.lane);
         let op_id = cmd.op_id;
@@ -188,6 +225,12 @@ impl CommandPort for ArbiterCommandPort {
             move |tok| -> Result<u64, DispatchReject> {
                 if tok.is_cancelled() {
                     return Err(DispatchReject::Suspending);
+                }
+                if tok.issued_epoch() != expected_gen {
+                    return Err(DispatchReject::StaleGeneration {
+                        expected: expected_gen,
+                        actual: tok.issued_epoch(),
+                    });
                 }
                 handler(&cmd)?;
                 Ok(tok.issued_epoch())

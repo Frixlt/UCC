@@ -59,7 +59,6 @@ fn ev_whql_vs_driverless_capability_matrix_and_guards() {
     assert_eq!(WINDOWS_WMI_CAPABILITY_MATRIX.len(), 13);
 
     let driverless = [
-        WmiFeature::FanBoost,
         WmiFeature::TempSensors,
         WmiFeature::PerfProfile,
         WmiFeature::TdpPl1Pl2Pl4,
@@ -71,6 +70,7 @@ fn ev_whql_vs_driverless_capability_matrix_and_guards() {
     ];
     let ev_whql = [
         WmiFeature::FanControl,
+        WmiFeature::FanBoost,
         WmiFeature::OemMethodPwup,
         WmiFeature::OemMethodSmrw,
         WmiFeature::RawEcArbitraryIo,

@@ -865,3 +865,786 @@ fn f05_boot_timestamp_and_op_deadline_expire_leases_and_watchdog_across_s3_and_r
     assert_eq!(state, ThermalSafetyState::SensorInvalid);
     assert!(escalated.load(Ordering::SeqCst));
 }
+
+// ---------------------------------------------------------------------------
+// R5-1: Deterministic errors are never poisoned by concurrent unknown_outcome_epoch
+//       and always roll back acquired leases without double-bumping epoch.
+// ---------------------------------------------------------------------------
+#[test]
+fn r5_1_deterministic_error_not_poisoned_by_concurrent_unknown_epoch_and_rolls_back_lease() {
+    struct ConcurrentUnknownPort {
+        store: Arc<StateStore>,
+        entered_temp: Arc<Barrier>,
+        unknown_bumped: Arc<Barrier>,
+        fail_ambiguous: AtomicBool,
+    }
+    impl ActionHardwarePort for ConcurrentUnknownPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            self.entered_temp.wait();
+            self.store.commit_transition(|st| {
+                st.mark_unknown_outcome();
+            });
+            self.unknown_bumped.wait();
+            Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "ambiguous brightness write",
+            ))
+        }
+        fn apply_temp_profile(&self, _profile_id: &str) -> Result<(), ActionError> {
+            if self.fail_ambiguous.load(Ordering::SeqCst) {
+                self.store.commit_transition(|st| {
+                    st.mark_unknown_outcome();
+                });
+                return Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "ambiguous temp profile write",
+                ));
+            }
+            self.entered_temp.wait();
+            self.unknown_bumped.wait();
+            Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                "invalid profile id",
+            ))
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x51; 16], 1_000_000, 1_000_000, 0,
+    ));
+    let port = Arc::new(ConcurrentUnknownPort {
+        store: Arc::clone(&store),
+        entered_temp: Arc::new(Barrier::new(2)),
+        unknown_bumped: Arc::new(Barrier::new(2)),
+        fail_ambiguous: AtomicBool::new(false),
+    });
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    ));
+
+    let epoch0 = store.load().unknown_outcome_epoch;
+    let exec_bg = Arc::clone(&exec);
+    let t1 = std::thread::spawn(move || {
+        exec_bg.execute(make_env(
+            101,
+            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 50 }),
+            None,
+            None,
+            None,
+        ))
+    });
+    let r2 = exec.execute(make_env(
+        102,
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "bad_profile".to_string(),
+        }),
+        None,
+        None,
+        None,
+    ));
+    let r1 = t1.join().expect("join t1");
+
+    assert!(matches!(
+        r1.outcome,
+        ActionOutcome::OutcomeUnknown {
+            correlation_id: 101
+        }
+    ));
+    assert!(
+        matches!(
+            r2.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::ValidationError
+        ),
+        "deterministic ValidationError must NOT be poisoned into OutcomeUnknown, got {:?}",
+        r2.outcome
+    );
+    assert!(
+        exec.get_active_leases_dto().leases.is_empty(),
+        "TempProfile lease must be rolled back on deterministic error"
+    );
+    assert_eq!(
+        store.load().unknown_outcome_epoch,
+        epoch0 + 1,
+        "unknown_outcome_epoch must not be double-incremented"
+    );
+
+    // Ambiguous HardwareUnavailable in SetTempProfile returns OutcomeUnknown WITHOUT double-bumping epoch.
+    port.fail_ambiguous.store(true, Ordering::SeqCst);
+    let epoch1 = store.load().unknown_outcome_epoch;
+    let r3 = exec.execute(make_env(
+        103,
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "ambiguous".to_string(),
+        }),
+        None,
+        None,
+        None,
+    ));
+    assert!(matches!(
+        r3.outcome,
+        ActionOutcome::OutcomeUnknown {
+            correlation_id: 103
+        }
+    ));
+    assert_eq!(
+        store.load().unknown_outcome_epoch,
+        epoch1 + 1,
+        "SetTempProfile must not re-call mark_unknown_outcome()"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R5-2: SetActiveProfile reapplies underlying SessionBound lease when a higher
+//       ProfileBound lease is revoked (cur_active != temp_id -> 1 write, 0 double-writes)
+//       and skips I/O when cur_active == temp_id.
+// ---------------------------------------------------------------------------
+#[test]
+fn r5_2_set_active_profile_reapplies_underlying_session_lease_and_rolls_back_on_error() {
+    struct ProfilePort {
+        applied_temps: Mutex<Vec<String>>,
+        domain_cmds: Mutex<Vec<String>>,
+        fail_temp: AtomicBool,
+    }
+    impl ActionHardwarePort for ProfilePort {
+        fn apply_temp_profile(&self, profile_id: &str) -> Result<(), ActionError> {
+            if self.fail_temp.load(Ordering::SeqCst) {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "simulated apply_temp_profile rejection",
+                ));
+            }
+            self.applied_temps
+                .lock()
+                .unwrap()
+                .push(profile_id.to_owned());
+            Ok(())
+        }
+        fn clear_temp_profile(&self) -> Result<(), ActionError> {
+            Ok(())
+        }
+        fn execute_domain_command(
+            &self,
+            cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<Value, ActionError> {
+            self.domain_cmds
+                .lock()
+                .unwrap()
+                .push(cmd.action_id_str().to_owned());
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x52; 16], 10_000_000, 10_000_000, 0,
+    ));
+    let port = Arc::new(ProfilePort {
+        applied_temps: Mutex::new(Vec::new()),
+        domain_cmds: Mutex::new(Vec::new()),
+        fail_temp: AtomicBool::new(false),
+    });
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    );
+
+    // 1. SessionBound TempProfile("session_perf") at User priority.
+    let sess = SessionIdentity::new(":1.50", 1, "uid:1000");
+    let r_sess = exec.execute(make_env(
+        1,
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "session_perf".to_string(),
+        }),
+        None,
+        Some(sess),
+        Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(30_000),
+        }),
+    ));
+    assert!(matches!(r_sess.outcome, ActionOutcome::Applied { .. }));
+    assert_eq!(store.load().desired.active_profile_id, "session_perf");
+
+    // 2. Higher-priority ProfileBound TempProfile("hw_boost") via HardwareKey origin.
+    let mut hw_env = make_env(
+        2,
+        ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "hw_boost".to_string(),
+        }),
+        None,
+        None,
+        Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(30_000),
+        }),
+    );
+    hw_env.origin = ActionOrigin::HardwareKey { code: 0x01 };
+    let r_hw = exec.execute(hw_env);
+    assert!(matches!(r_hw.outcome, ActionOutcome::Applied { .. }));
+    assert_eq!(store.load().desired.active_profile_id, "hw_boost");
+    port.applied_temps.lock().unwrap().clear();
+
+    // 3. Failure during apply_temp_profile("session_perf") rolls back revoked ProfileBound lease!
+    port.fail_temp.store(true, Ordering::SeqCst);
+    let r_fail = exec.execute(make_env(
+        3,
+        ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "quiet".to_string(),
+        }),
+        None,
+        None,
+        None,
+    ));
+    assert!(matches!(
+        r_fail.outcome,
+        ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::ValidationError
+    ));
+    assert_eq!(exec.get_active_leases_dto().leases.len(), 2);
+
+    // 4. Success: SetActiveProfile("quiet") revokes "hw_boost", applies "session_perf" ONCE (0 double-writes).
+    port.fail_temp.store(false, Ordering::SeqCst);
+    let gen_before = store.load().desired.revisions.profile_gen;
+    let r_ok = exec.execute(make_env(
+        4,
+        ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "quiet".to_string(),
+        }),
+        None,
+        None,
+        None,
+    ));
+    assert!(matches!(r_ok.outcome, ActionOutcome::Applied { .. }));
+    assert_eq!(
+        port.applied_temps.lock().unwrap().as_slice(),
+        &["session_perf"]
+    );
+    assert!(port.domain_cmds.lock().unwrap().is_empty());
+    assert_eq!(store.load().desired.base_profile_id, "quiet");
+    assert_eq!(store.load().desired.active_profile_id, "session_perf");
+    assert_eq!(store.load().desired.revisions.profile_gen, gen_before + 1);
+
+    // 5. Subsequent SetActiveProfile("office") when cur_active == "session_perf" skips I/O (0 writes).
+    port.applied_temps.lock().unwrap().clear();
+    let r_skip = exec.execute(make_env(
+        5,
+        ActionPayload::Core(CoreCommand::SetActiveProfile {
+            profile_id: "office".to_string(),
+        }),
+        None,
+        None,
+        None,
+    ));
+    assert!(matches!(r_skip.outcome, ActionOutcome::Applied { .. }));
+    assert!(port.applied_temps.lock().unwrap().is_empty());
+    assert_eq!(store.load().desired.base_profile_id, "office");
+    assert_eq!(store.load().desired.active_profile_id, "session_perf");
+}
+
+// ---------------------------------------------------------------------------
+// R5-3: Per-domain profile_io_lock serializes profile I/O without blocking
+//       unrelated domains (F-11) and post-I/O lease re-check prevents clobber.
+// ---------------------------------------------------------------------------
+#[test]
+fn r5_3_profile_io_lock_serializes_profiles_without_blocking_other_domains_and_prevents_clobber() {
+    struct BlockingProfilePort {
+        entered_active: Arc<Barrier>,
+        release_active: Arc<Barrier>,
+        hw_log: Mutex<Vec<String>>,
+    }
+    impl ActionHardwarePort for BlockingProfilePort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            self.hw_log.lock().unwrap().push("brightness".to_string());
+            Ok(())
+        }
+        fn apply_temp_profile(&self, profile_id: &str) -> Result<(), ActionError> {
+            self.hw_log
+                .lock()
+                .unwrap()
+                .push(format!("temp:{profile_id}"));
+            Ok(())
+        }
+        fn execute_domain_command(
+            &self,
+            cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<Value, ActionError> {
+            if let CoreCommand::SetActiveProfile { profile_id } = cmd {
+                self.entered_active.wait();
+                self.release_active.wait();
+                self.hw_log
+                    .lock()
+                    .unwrap()
+                    .push(format!("active:{profile_id}"));
+            }
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x53; 16], 10_000_000, 10_000_000, 0,
+    ));
+    let entered_active = Arc::new(Barrier::new(2));
+    let release_active = Arc::new(Barrier::new(2));
+    let port = Arc::new(BlockingProfilePort {
+        entered_active: Arc::clone(&entered_active),
+        release_active: Arc::clone(&release_active),
+        hw_log: Mutex::new(Vec::new()),
+    });
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    ));
+
+    let exec_t1 = Arc::clone(&exec);
+    let t1 = std::thread::spawn(move || {
+        exec_t1.execute(make_env(
+            1,
+            ActionPayload::Core(CoreCommand::SetActiveProfile {
+                profile_id: "quiet".to_string(),
+            }),
+            None,
+            None,
+            None,
+        ))
+    });
+
+    // Wait until SetActiveProfile holds profile_io_lock inside hardware I/O.
+    entered_active.wait();
+
+    // Unrelated domain (display brightness) MUST complete immediately (< 50 ms) while profile_io_lock is held.
+    let t0 = Instant::now();
+    let r_bright = exec.execute(make_env(
+        2,
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 80 }),
+        None,
+        None,
+        None,
+    ));
+    assert!(matches!(r_bright.outcome, ActionOutcome::Applied { .. }));
+    assert!(t0.elapsed() < Duration::from_millis(50));
+
+    // Concurrent Safety TempProfile waits on profile_io_lock so SetActiveProfile cannot clobber it!
+    let exec_t2 = Arc::clone(&exec);
+    let t2 = std::thread::spawn(move || {
+        let mut env = make_env(
+            3,
+            ActionPayload::Core(CoreCommand::SetTempProfile {
+                profile_id: "safety_cool".to_string(),
+            }),
+            None,
+            None,
+            Some(LeaseSpec {
+                scope: LeaseScope::ExplicitOrProfileBound,
+                ttl_ms: Some(60_000),
+            }),
+        );
+        env.auth.trust_zone = TrustZone::Zone1Core;
+        exec_t2.execute(env)
+    });
+
+    std::thread::sleep(Duration::from_millis(15));
+    release_active.wait();
+
+    let r1 = t1.join().expect("join t1");
+    let r2 = t2.join().expect("join t2");
+    assert!(matches!(r1.outcome, ActionOutcome::Applied { .. }));
+    assert!(matches!(r2.outcome, ActionOutcome::Applied { .. }));
+    assert_eq!(store.load().desired.base_profile_id, "quiet");
+    assert_eq!(store.load().desired.active_profile_id, "safety_cool");
+    assert_eq!(
+        port.hw_log.lock().unwrap().as_slice(),
+        &["brightness", "active:quiet", "temp:safety_cool"]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R5-4: Concurrent CAS requests with identical expected_revision admit only
+//       one to hardware_port; the second immediately fails with StaleRevision.
+// ---------------------------------------------------------------------------
+#[test]
+fn r5_4_concurrent_cas_same_expected_revision_rejects_second_before_hardware_io() {
+    struct BlockingCasPort {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+        calls: AtomicUsize,
+        fail_next: AtomicBool,
+    }
+    impl ActionHardwarePort for BlockingCasPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                self.entered.wait();
+                self.release.wait();
+            }
+            if self.fail_next.load(Ordering::SeqCst) {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "simulated failure",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x54; 16], 1_000_000, 1_000_000, 0,
+    ));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let port = Arc::new(BlockingCasPort {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        calls: AtomicUsize::new(0),
+        fail_next: AtomicBool::new(false),
+    });
+    let exec = Arc::new(ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    ));
+
+    let rev = store.load().published_revision;
+    let exec_bg = Arc::clone(&exec);
+    let t1 = std::thread::spawn(move || {
+        let mut env = make_env(
+            1,
+            ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 40 }),
+            None,
+            None,
+            None,
+        );
+        env.request.expected_revision = Some(rev);
+        exec_bg.execute(env)
+    });
+
+    // Wait until Thread 1 is inside hardware_port I/O (revision not yet incremented).
+    entered.wait();
+
+    let mut env2 = make_env(
+        2,
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 80 }),
+        None,
+        None,
+        None,
+    );
+    env2.request.expected_revision = Some(rev);
+    let r2 = exec.execute(env2);
+    assert!(
+        matches!(
+            r2.outcome,
+            ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::StaleRevision
+        ),
+        "second concurrent CAS with same expected_revision must get StaleRevision, got {:?}",
+        r2.outcome
+    );
+    assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+
+    release.wait();
+    let r1 = t1.join().expect("join t1");
+    assert!(matches!(r1.outcome, ActionOutcome::Applied { .. }));
+    assert_eq!(port.calls.load(Ordering::SeqCst), 1);
+
+    // Verify CasGuard releases reservation on error so retry at same revision succeeds.
+    let rev_after = store.load().published_revision;
+    port.fail_next.store(true, Ordering::SeqCst);
+    let mut env_fail = make_env(
+        3,
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 30 }),
+        None,
+        None,
+        None,
+    );
+    env_fail.request.expected_revision = Some(rev_after);
+    let r_fail = exec.execute(env_fail);
+    assert!(matches!(r_fail.outcome, ActionOutcome::Rejected(_)));
+
+    port.fail_next.store(false, Ordering::SeqCst);
+    let mut env_retry = make_env(
+        4,
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 35 }),
+        None,
+        None,
+        None,
+    );
+    env_retry.request.expected_revision = Some(rev_after);
+    let r_retry = exec.execute(env_retry);
+    assert!(matches!(r_retry.outcome, ActionOutcome::Applied { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// R5-5: TempFanCurves reconciled on lease expiry, session disconnect, and
+//       power state change.
+// ---------------------------------------------------------------------------
+#[test]
+fn r5_5_temp_fan_curves_reconciled_on_expiry_session_disconnect_and_power_change() {
+    struct FanPort {
+        cmds: Mutex<Vec<String>>,
+    }
+    impl ActionHardwarePort for FanPort {
+        fn execute_domain_command(
+            &self,
+            cmd: &CoreCommand,
+            _auth: &AuthContext,
+            _session: Option<&SessionIdentity>,
+            _lease: Option<&LeaseSpec>,
+            _now_awake_ns: u64,
+        ) -> Result<Value, ActionError> {
+            let tag = match cmd {
+                CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
+                    format!("apply:{fan_profiles_json}")
+                }
+                CoreCommand::RevertFanProfiles => "revert".to_string(),
+                other => other.action_id_str().to_owned(),
+            };
+            self.cmds.lock().unwrap().push(tag);
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x55; 16],
+        1_000_000_000,
+        1_000_000_000,
+        0,
+    ));
+    let port = Arc::new(FanPort {
+        cmds: Mutex::new(Vec::new()),
+    });
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    );
+
+    // 1. Lease expiry -> RevertFanProfiles + cooling_gen increment.
+    let acq1 = exec.execute(make_env(
+        1,
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(5_000),
+            payload: json!({ "fan_profiles_json": "curve_ttl" }),
+        }),
+        None,
+        None,
+        None,
+    ));
+    assert!(matches!(acq1.outcome, ActionOutcome::Applied { .. }));
+    let cg1 = store.load().desired.revisions.cooling_gen;
+    clock.advance_boot(Duration::from_secs(6));
+    assert!(exec.reconcile_expired_leases().is_ok());
+    assert_eq!(store.load().desired.revisions.cooling_gen, cg1 + 1);
+    assert_eq!(
+        port.cmds.lock().unwrap().as_slice(),
+        &["apply:curve_ttl", "revert"]
+    );
+
+    // 2. Session disconnect -> falls back to next eligible TempFanCurves lease!
+    port.cmds.lock().unwrap().clear();
+    let sess = SessionIdentity::new(":1.50", 1, "uid:1000");
+    let acq_base = exec.execute(make_env(
+        2,
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(60_000),
+            payload: json!({ "fan_profiles_json": "curve_base" }),
+        }),
+        None,
+        None,
+        None,
+    ));
+    assert!(matches!(acq_base.outcome, ActionOutcome::Applied { .. }));
+    let mut sess_env = make_env(
+        3,
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(60_000),
+            payload: json!({ "fan_profiles_json": "curve_sess" }),
+        }),
+        None,
+        Some(sess.clone()),
+        None,
+    );
+    sess_env.origin = ActionOrigin::HardwareKey { code: 0x02 };
+    let acq_sess = exec.execute(sess_env);
+    assert!(matches!(acq_sess.outcome, ActionOutcome::Applied { .. }));
+    port.cmds.lock().unwrap().clear();
+
+    let cg2 = store.load().desired.revisions.cooling_gen;
+    assert_eq!(exec.on_session_disconnected(&sess).expect("disconnect"), 1);
+    assert_eq!(store.load().desired.revisions.cooling_gen, cg2 + 1);
+    assert_eq!(port.cmds.lock().unwrap().as_slice(), &["apply:curve_base"]);
+
+    // 3. Power state change -> revokes remaining TempFanCurves lease and calls RevertFanProfiles.
+    port.cmds.lock().unwrap().clear();
+    let cg3 = store.load().desired.revisions.cooling_gen;
+    assert_eq!(exec.on_power_state_changed().expect("power change"), 1);
+    assert_eq!(store.load().desired.revisions.cooling_gen, cg3 + 1);
+    assert_eq!(port.cmds.lock().unwrap().as_slice(), &["revert"]);
+}
+
+// ---------------------------------------------------------------------------
+// R5-6: Sidecar persist retries on AlreadyExists, sets durability_unknown on
+//       commit_completed I/O error, and keeps in-memory pin on reconcile error.
+// ---------------------------------------------------------------------------
+#[test]
+fn r5_6_sidecar_tmp_collision_retry_durability_unknown_and_pin_preserved_on_error() {
+    struct AlwaysUnknownPort {
+        store: Arc<StateStore>,
+    }
+    impl ActionHardwarePort for AlwaysUnknownPort {
+        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+            self.store.commit_transition(|st| {
+                st.mark_unknown_outcome();
+            });
+            Err(ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "ambiguous write",
+            ))
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sidecar = tmp.path().join("idem_r5_6.json");
+
+    // Pre-create colliding temp files for tmp_counter = 1 and 2 to verify retry loop.
+    let pid = std::process::id();
+    std::fs::write(
+        tmp.path().join(format!(".idem_r5_6.json.tmp.{pid}.1")),
+        b"x",
+    )
+    .expect("pre1");
+    std::fs::write(
+        tmp.path().join(format!(".idem_r5_6.json.tmp.{pid}.2")),
+        b"x",
+    )
+    .expect("pre2");
+
+    let store = running_store();
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim");
+    let clock = Arc::new(MockDeterministicClock::new(
+        [0x56; 16], 1_000_000, 1_000_000, 0,
+    ));
+    let port = Arc::new(AlwaysUnknownPort {
+        store: Arc::clone(&store),
+    });
+    let exec = ActionExecutor::with_hardware_port(
+        Arc::clone(&store),
+        Arc::new(LeaseManager::default()),
+        Arc::clone(&arbiter),
+        Arc::new(CapabilityRegistry::default()),
+        Arc::new(EventBus::new()),
+        Arc::clone(&clock) as Arc<dyn DeterministicClock>,
+        false,
+        Arc::clone(&port) as Arc<dyn ActionHardwarePort>,
+    )
+    .with_idempotency_store(&sidecar)
+    .expect("attach sidecar");
+
+    // 1. Commit succeeds despite colliding .tmp.<pid>.1 and .tmp.<pid>.2 files.
+    let r0 = exec.execute(make_env(
+        1,
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 50 }),
+        Some("k0"),
+        None,
+        None,
+    ));
+    assert!(matches!(
+        r0.outcome,
+        ActionOutcome::OutcomeUnknown { correlation_id: 1 }
+    ));
+    assert!(!store.load().applied.durability_unknown);
+    assert_eq!(exec.unresolved_idempotency_count(), 1);
+    assert!(sidecar.is_file());
+
+    // 2. Replace sidecar file with a directory so atomic rename fails deterministically.
+    std::fs::remove_file(&sidecar).expect("remove file");
+    std::fs::create_dir(&sidecar).expect("create blocking dir");
+
+    // reconcile_unresolved MUST fail and preserve the in-memory pin!
+    assert!(
+        !exec.reconcile_unresolved_idempotency("uid:1000", "k0"),
+        "reconcile must fail when sidecar persist fails"
+    );
+    assert_eq!(
+        exec.unresolved_idempotency_count(),
+        1,
+        "pin must NOT be removed from memory when sidecar write fails"
+    );
+
+    // commit_completed MUST set durability_unknown = true when sidecar persist fails!
+    let r1 = exec.execute(make_env(
+        2,
+        ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 55 }),
+        Some("k1"),
+        None,
+        None,
+    ));
+    assert!(matches!(
+        r1.outcome,
+        ActionOutcome::OutcomeUnknown { correlation_id: 2 }
+    ));
+    assert!(
+        store.load().applied.durability_unknown,
+        "commit_completed sidecar write failure must set durability_unknown = true"
+    );
+    assert_eq!(exec.unresolved_idempotency_count(), 2);
+
+    // 3. Remove blocking directory -> reconcile now succeeds and unpins "k0".
+    std::fs::remove_dir(&sidecar).expect("remove blocking dir");
+    assert!(exec.reconcile_unresolved_idempotency("uid:1000", "k0"));
+    assert_eq!(exec.unresolved_idempotency_count(), 1);
+}

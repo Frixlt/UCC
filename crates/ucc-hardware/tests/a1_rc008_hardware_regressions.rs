@@ -515,3 +515,80 @@ fn f14_uwcc_drop_clears_tcc_0x0786_across_pre_and_post_kernel_contracts() {
         "Pre-F-14 fallback must acquire a transient dead-man claim before retrying 0x0786=0x00"
     );
 }
+
+#[test]
+fn r9_2_set_tcc_offset_avoids_deadman_claim_on_post_f14_and_falls_back_on_pre_f14() {
+    // Case A: Post-F-14 kernel accepts direct 0x0786 writes without dead-man lease ->
+    // set_tcc_offset must NOT call claim_fan_owner (avoiding a spurious 15 s dead-man timer).
+    let tx_post = Arc::new(PreF14KernelMockTransport::new(false));
+    let backend_post = UwccBackend::new(Arc::clone(&tx_post) as _, None, None);
+    backend_post.set_tcc_offset(15).unwrap();
+    assert_eq!(
+        tx_post.inner.get_reg(uwcc_ec_reg::TCC_OFFSET_C),
+        Some(uwcc_ec_reg::TCC_OFFSET_ENABLE_BIT | 15)
+    );
+    assert!(
+        !backend_post.is_deadman_lease_claimed(),
+        "Post-F-14 set_tcc_offset must not mark dead-man lease claimed"
+    );
+    assert!(
+        tx_post
+            .inner
+            .journal()
+            .iter()
+            .all(|w| !matches!(w, UwccTransportWrite::Heartbeat(_))),
+        "Post-F-14 set_tcc_offset must not invoke claim_fan_owner"
+    );
+    drop(backend_post);
+
+    // Case B: Pre-F-14 kernel rejects unclaimed 0x0786 writes with EACCES ->
+    // set_tcc_offset acquires the dead-man lease under lock and retries the EC write.
+    let tx_pre = Arc::new(PreF14KernelMockTransport::new(true));
+    let backend_pre = UwccBackend::new(Arc::clone(&tx_pre) as _, None, None);
+    backend_pre.set_tcc_offset(15).unwrap();
+    assert_eq!(
+        tx_pre.inner.get_reg(uwcc_ec_reg::TCC_OFFSET_C),
+        Some(uwcc_ec_reg::TCC_OFFSET_ENABLE_BIT | 15),
+        "Pre-F-14 set_tcc_offset must retry 0x0786 write after claiming dead-man lease"
+    );
+    assert!(
+        backend_pre.is_deadman_lease_claimed(),
+        "Pre-F-14 fallback must update userspace dead-man lease state"
+    );
+    let claims_after_first = tx_pre
+        .inner
+        .journal()
+        .iter()
+        .filter(|w| {
+            matches!(
+                w,
+                UwccTransportWrite::Heartbeat(hb)
+                    if (hb.flags & ucc_hardware::uwcc::uapi::UWCC_HB_CLAIM) != 0
+            )
+        })
+        .count();
+    assert_eq!(
+        claims_after_first, 1,
+        "Pre-F-14 fallback must issue exactly one claim_fan_owner on first rejected write"
+    );
+
+    // Subsequent set_tcc_offset succeeds directly without re-claiming while lease is active.
+    backend_pre.set_tcc_offset(20).unwrap();
+    assert_eq!(
+        tx_pre.inner.get_reg(uwcc_ec_reg::TCC_OFFSET_C),
+        Some(uwcc_ec_reg::TCC_OFFSET_ENABLE_BIT | 20)
+    );
+    let claims_after_second = tx_pre
+        .inner
+        .journal()
+        .iter()
+        .filter(|w| {
+            matches!(
+                w,
+                UwccTransportWrite::Heartbeat(hb)
+                    if (hb.flags & ucc_hardware::uwcc::uapi::UWCC_HB_CLAIM) != 0
+            )
+        })
+        .count();
+    assert_eq!(claims_after_second, 1);
+}

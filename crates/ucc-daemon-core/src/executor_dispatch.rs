@@ -3,7 +3,7 @@
 //!
 //! `dispatch_lock` is acquired ONLY for short in-memory admission/CAS checks and is released
 //! BEFORE any blocking `ActionHardwarePort` I/O (`F-11`, `C02`). Domain serialization is
-//! provided by `HardwareArbiter`.
+//! provided by `HardwareArbiter` and per-domain I/O locks (`profile_io_lock`, `fan_curves_io_lock`).
 
 #[path = "executor_leases.rs"]
 mod executor_leases;
@@ -12,34 +12,143 @@ use std::sync::atomic::Ordering;
 
 use serde_json::json;
 use ucc_contracts::{
-    ActionEnvelope, ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand,
-    LeaseResource,
+    ActionEnvelope, ActionError, ActionErrorCode, ActionOutcome, ActionPayload, AuthContext,
+    CallerPrincipal, CoreCommand, LeaseResource, PrivilegeLevel, TrustZone,
 };
+use ucc_core::clock::BootTimestamp;
 
-use self::executor_leases::DispatchContext;
+use self::executor_leases::{fan_profiles_json_from_lease, DispatchContext};
 use crate::executor::ActionExecutor;
 use crate::executor_helpers::{
-    hardware_unavailable_error, is_profile_mutation, journal_recovery_blocked_error,
-    stale_rev_outcome, unbound_hw_error,
+    effective_temp_or_base, hardware_unavailable_error, is_profile_mutation,
+    journal_recovery_blocked_error, lease_temp_profile_id, stale_rev_outcome, unbound_hw_error,
 };
-use crate::state::Observation;
+use crate::state::{Observation, TransitionStatus};
+
+/// Returns `true` only for error codes that can arise from an ambiguous/partial hardware I/O
+/// failure (`R5-1`). Deterministic pre-execution rejections (`ValidationError`,
+/// `CapabilityUnavailable`, `AuthDenied`, `StaleRevision`, `QueueFull`, `SafetyRejected`,
+/// `UnsupportedInVersion`, etc.) MUST NEVER be promoted to `ActionOutcome::OutcomeUnknown`.
+#[inline]
+pub(crate) fn is_ambiguous_io_error(err: &ActionError) -> bool {
+    matches!(
+        err.code,
+        ActionErrorCode::HardwareUnavailable
+            | ActionErrorCode::DeadlineExceeded
+            | ActionErrorCode::Unknown
+    )
+}
+
+struct CasGuard<'a> {
+    exec: &'a ActionExecutor,
+    reserved_rev: u64,
+}
+
+impl Drop for CasGuard<'_> {
+    fn drop(&mut self) {
+        let mut cas = self
+            .exec
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *cas == Some(self.reserved_rev) {
+            *cas = None;
+        }
+    }
+}
 
 impl ActionExecutor {
+    /// Checks whether a hardware I/O error corresponds to an ambiguous/unknown outcome (`R5-1`).
+    #[inline]
+    pub(crate) fn is_outcome_unknown(&self, err: &ActionError, prev_unknown_epoch: u64) -> bool {
+        is_ambiguous_io_error(err)
+            && self.state_store.load().unknown_outcome_epoch > prev_unknown_epoch
+    }
+
+    /// Reconciles `TempFanCurves` hardware + `StateStore` state under per-domain
+    /// `fan_curves_io_lock` WITHOUT holding `dispatch_lock` across blocking I/O (`R5-5`, `F-11`).
+    pub(crate) fn reconcile_temp_fan_curves_io(
+        &self,
+        now_ns: u64,
+        now_boot: BootTimestamp,
+        degrade_on_error: bool,
+    ) -> Result<(), ActionError> {
+        let _fan_io = self
+            .fan_curves_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.read_only_preview.load(Ordering::Acquire) {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ReadOnlyPreview,
+                "TempFanCurves reconciliation blocked in ReadOnlyPreview mode",
+            ));
+        }
+        let snap = self.state_store.load();
+        if self.is_exec_blocked(&snap) {
+            return Err(hardware_unavailable_error());
+        }
+        drop(snap);
+
+        let next_fan = self.lease_manager.effective_lease_dual(
+            &LeaseResource::TempFanCurves,
+            now_ns,
+            now_boot,
+        );
+        let cmd = if let Some(eff) = next_fan.as_ref() {
+            CoreCommand::ApplyFanProfiles {
+                fan_profiles_json: fan_profiles_json_from_lease(eff),
+            }
+        } else {
+            CoreCommand::RevertFanProfiles
+        };
+        let Some(port) = self.hardware_port.as_ref() else {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::CapabilityUnavailable,
+                "ActionHardwarePort is not bound on ActionExecutor",
+            ));
+        };
+        let internal_auth = AuthContext {
+            principal: CallerPrincipal::internal("lease_reconciler"),
+            granted: PrivilegeLevel::ManageHardware,
+            trust_zone: TrustZone::Zone1Core,
+        };
+        if let Err(err) = port.execute_domain_command(&cmd, &internal_auth, None, None, now_ns) {
+            if degrade_on_error {
+                let (rev, _) = self.state_store.commit_transition(|st| {
+                    if matches!(
+                        *st.transition_status,
+                        TransitionStatus::Converged | TransitionStatus::InProgress
+                    ) {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    }
+                });
+                self.event_bus.notify_stream(rev);
+            }
+            return Err(err);
+        }
+
+        let post_io_now_ns = self.clock.awake_now().as_nanos();
+        let (rev, _) = self.state_store.commit_transition(|st| {
+            st.desired.revisions.cooling_gen = st.desired.revisions.cooling_gen.saturating_add(1);
+            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
+            if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
+                *st.transition_status = TransitionStatus::Converged;
+            }
+        });
+        self.event_bus.notify_stream(rev);
+        Ok(())
+    }
+
     pub(crate) fn dispatch_command(
         &self,
         env: ActionEnvelope,
         deadline_awake_ns: Option<u64>,
     ) -> ActionOutcome {
-        // Short in-memory admission & CAS gate under dispatch_lock, released BEFORE hardware I/O (F-11).
-        let (
-            now_ns,
-            now_boot,
-            cur_active_profile,
-            cur_base_profile,
-            durability_unknown,
-            prev_unknown_epoch,
-        ) = {
-            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Short in-memory admission & atomic CAS reservation under dispatch_lock,
+        // released BEFORE hardware I/O (F-11, R5-4).
+        let (now_ns, prev_unknown_epoch, reserved_cas) = {
+            let mut cas_in_flight = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
                 return ActionOutcome::Rejected(err);
             }
@@ -53,11 +162,10 @@ impl ActionExecutor {
             }
 
             let now_ns = self.clock.awake_now().as_nanos();
-            let now_boot = self.clock.boot_now();
             let expected_rev = env.request.expected_revision;
             let snap = self.state_store.load();
             if let Some(exp) = expected_rev {
-                if snap.published_revision != exp {
+                if snap.published_revision != exp || *cas_in_flight == Some(exp) {
                     return stale_rev_outcome(exp, snap.published_revision);
                 }
             }
@@ -67,36 +175,19 @@ impl ActionExecutor {
             if snap.applied.durability_unknown && is_profile_mutation(&env.request.payload) {
                 return ActionOutcome::Rejected(journal_recovery_blocked_error());
             }
-            let needs_profile_ids = matches!(
-                env.request.payload,
-                ActionPayload::Core(
-                    CoreCommand::SetTempProfile { .. }
-                        | CoreCommand::AcquireLease {
-                            resource: LeaseResource::TempProfile,
-                            ..
-                        }
-                )
-            );
-            let (cur_active_profile, cur_base_profile) = if needs_profile_ids {
-                (
-                    snap.desired.active_profile_id.clone(),
-                    snap.desired.base_profile_id.clone(),
-                )
-            } else {
-                (String::new(), String::new())
-            };
-            let durability_unknown = snap.applied.durability_unknown;
             let prev_unknown_epoch = snap.unknown_outcome_epoch;
-            (
-                now_ns,
-                now_boot,
-                cur_active_profile,
-                cur_base_profile,
-                durability_unknown,
-                prev_unknown_epoch,
-            )
+            let reserved_cas = if let Some(exp) = expected_rev {
+                *cas_in_flight = Some(exp);
+                Some(exp)
+            } else {
+                None
+            };
+            (now_ns, prev_unknown_epoch, reserved_cas)
         };
-        let became_unknown = || self.state_store.load().unknown_outcome_epoch > prev_unknown_epoch;
+        let _cas_guard = reserved_cas.map(|reserved_rev| CasGuard {
+            exec: self,
+            reserved_rev,
+        });
 
         let ctx = DispatchContext {
             correlation_id: env.correlation_id,
@@ -105,8 +196,6 @@ impl ActionExecutor {
             auth: env.auth,
             session: env.session,
             lease: env.request.lease,
-            now_ns,
-            now_boot,
             prev_unknown_epoch,
         };
 
@@ -122,7 +211,7 @@ impl ActionExecutor {
                     ctx.lease.as_ref(),
                     now_ns,
                 ) {
-                    if became_unknown() {
+                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -153,7 +242,7 @@ impl ActionExecutor {
                     ctx.lease.as_ref(),
                     now_ns,
                 ) {
-                    if became_unknown() {
+                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -182,7 +271,7 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 if let Err(err) = port.set_display_brightness(percent) {
-                    if became_unknown() {
+                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -213,7 +302,7 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 if let Err(err) = port.set_webcam(enabled) {
-                    if became_unknown() {
+                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -244,7 +333,7 @@ impl ActionExecutor {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
                 if let Err(err) = port.set_fn_lock_status(enabled) {
-                    if became_unknown() {
+                    if self.is_outcome_unknown(&err, prev_unknown_epoch) {
                         return ActionOutcome::OutcomeUnknown {
                             correlation_id: ctx.correlation_id,
                         };
@@ -270,8 +359,9 @@ impl ActionExecutor {
                     data: json!({ "fn_lock_enabled": enabled }),
                 }
             }
-            ActionPayload::Core(CoreCommand::SetTempProfile { profile_id }) => self
-                .dispatch_set_temp_profile(ctx, profile_id, cur_active_profile, cur_base_profile),
+            ActionPayload::Core(CoreCommand::SetTempProfile { profile_id }) => {
+                self.dispatch_set_temp_profile(ctx, profile_id)
+            }
             ActionPayload::Core(CoreCommand::ClearTempProfile) => {
                 self.dispatch_clear_temp_profile(ctx)
             }
@@ -280,17 +370,9 @@ impl ActionExecutor {
                 scope,
                 ttl_ms,
                 payload,
-            }) => self.dispatch_acquire_lease(
-                ctx,
-                resource,
-                scope,
-                ttl_ms,
-                payload,
-                cur_active_profile,
-                cur_base_profile,
-            ),
+            }) => self.dispatch_acquire_lease(ctx, resource, scope, ttl_ms, payload),
             ActionPayload::Core(CoreCommand::ReleaseLease { lease_id }) => {
-                self.dispatch_release_lease(ctx, lease_id, durability_unknown)
+                self.dispatch_release_lease(ctx, lease_id)
             }
             ActionPayload::Core(CoreCommand::SetActiveProfile { profile_id }) => {
                 self.dispatch_set_active_profile(ctx, profile_id)
@@ -329,6 +411,15 @@ impl ActionExecutor {
                 let Some(port) = self.hardware_port.as_ref() else {
                     return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
                 };
+                let _profile_io = if matches!(cmd, CoreCommand::ApplyProfile { .. }) {
+                    Some(
+                        self.profile_io_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                    )
+                } else {
+                    None
+                };
                 match port.execute_domain_command(
                     &cmd,
                     &ctx.auth,
@@ -357,7 +448,7 @@ impl ActionExecutor {
                         }
                     }
                     Err(err) => {
-                        if became_unknown() {
+                        if self.is_outcome_unknown(&err, prev_unknown_epoch) {
                             ActionOutcome::OutcomeUnknown {
                                 correlation_id: ctx.correlation_id,
                             }
@@ -365,6 +456,164 @@ impl ActionExecutor {
                             ActionOutcome::Rejected(err)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// F-12 + F-11 + R5-2 + R5-3: Resolves effective overriding `SessionBound`/`Safety`
+    /// `TempProfile` lease BEFORE writing to hardware, serialized under `profile_io_lock`.
+    /// When overridden, skips hardware I/O if `cur_active == temp_id` (0 writes) and issues a
+    /// single `apply_temp_profile(&temp_id)` write if `cur_active != temp_id` (0 double-writes).
+    fn dispatch_set_active_profile(
+        &self,
+        ctx: DispatchContext,
+        profile_id: String,
+    ) -> ActionOutcome {
+        let Some(port) = self.hardware_port.as_ref() else {
+            return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
+        };
+
+        let _profile_io = self
+            .profile_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (now_ns, cur_active, revoked_profile_bound, overriding_temp_id) = {
+            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = self.state_store.load();
+            if self.is_exec_blocked(&snap) {
+                return ActionOutcome::Rejected(hardware_unavailable_error());
+            }
+            if snap.applied.durability_unknown {
+                return ActionOutcome::Rejected(journal_recovery_blocked_error());
+            }
+            let cur_active = snap.desired.active_profile_id.clone();
+            drop(snap);
+
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
+            let revoked = self.lease_manager.revoke_profile_bound_with_snapshots_dual(
+                &LeaseResource::TempProfile,
+                now_ns,
+                now_boot,
+            );
+            let remaining = self.lease_manager.effective_lease_dual(
+                &LeaseResource::TempProfile,
+                now_ns,
+                now_boot,
+            );
+            let overriding = lease_temp_profile_id(remaining.as_ref()).map(ToOwned::to_owned);
+            (now_ns, cur_active, revoked, overriding)
+        };
+
+        if let Some(temp_id) = overriding_temp_id {
+            let needs_hw_apply = cur_active != temp_id;
+            if needs_hw_apply {
+                if let Err(err) = port.apply_temp_profile(&temp_id) {
+                    if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                        return ActionOutcome::OutcomeUnknown {
+                            correlation_id: ctx.correlation_id,
+                        };
+                    }
+                    let post_io_now_ns = self.clock.awake_now().as_nanos();
+                    self.lease_manager
+                        .restore_removed_snapshots_at(revoked_profile_bound, Some(post_io_now_ns));
+                    return ActionOutcome::Rejected(err);
+                }
+            }
+            let post_io_now_ns = self.clock.awake_now().as_nanos();
+            let post_io_now_boot = self.clock.boot_now();
+            let mut committed_profile = false;
+            let (rev, _) = self.state_store.commit_transition(|st| {
+                st.desired.base_profile_id = profile_id.clone();
+                if needs_hw_apply {
+                    let post_eff = self.lease_manager.effective_lease_dual(
+                        &LeaseResource::TempProfile,
+                        post_io_now_ns,
+                        post_io_now_boot,
+                    );
+                    let post_target =
+                        effective_temp_or_base(post_eff.as_ref(), &st.desired.base_profile_id);
+                    if post_target == temp_id {
+                        st.desired.active_profile_id = temp_id.clone();
+                        st.desired.revisions.profile_gen =
+                            st.desired.revisions.profile_gen.saturating_add(1);
+                        if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
+                            *st.transition_status = TransitionStatus::Converged;
+                        }
+                        committed_profile = true;
+                    }
+                } else if st.desired.active_profile_id.is_empty() {
+                    st.desired.active_profile_id = temp_id.clone();
+                }
+                st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
+            });
+            if committed_profile {
+                self.publish_profile_applied(temp_id.clone(), rev);
+            }
+            let data = json!({
+                "profile_id": profile_id,
+                "effective_profile_id": temp_id,
+                "deferred_by_temp_lease": true,
+            });
+            let post_snap = self.state_store.load();
+            if needs_hw_apply && post_snap.applied.mode_reapply_pending {
+                return ActionOutcome::PartiallyApplied {
+                    details: json!({
+                        "generation": rev,
+                        "mode_reapply_pending": true,
+                        "transition_status": post_snap.transition_status.as_str(),
+                        "data": data,
+                    }),
+                };
+            }
+            return ActionOutcome::Applied {
+                generation: rev,
+                data,
+            };
+        }
+
+        // No overriding lease: execute single hardware write OUTSIDE dispatch_lock (F-11).
+        let cmd = CoreCommand::SetActiveProfile {
+            profile_id: profile_id.clone(),
+        };
+        match port.execute_domain_command(
+            &cmd,
+            &ctx.auth,
+            ctx.session.as_ref(),
+            ctx.lease.as_ref(),
+            now_ns,
+        ) {
+            Ok(data) => {
+                self.set_base_profile_id(profile_id);
+                let post_snap = self.state_store.load();
+                if post_snap.applied.mode_reapply_pending {
+                    ActionOutcome::PartiallyApplied {
+                        details: json!({
+                            "generation": post_snap.published_revision,
+                            "mode_reapply_pending": true,
+                            "transition_status": post_snap.transition_status.as_str(),
+                            "data": data,
+                        }),
+                    }
+                } else {
+                    ActionOutcome::Applied {
+                        generation: post_snap.published_revision,
+                        data,
+                    }
+                }
+            }
+            Err(err) => {
+                if self.is_outcome_unknown(&err, ctx.prev_unknown_epoch) {
+                    ActionOutcome::OutcomeUnknown {
+                        correlation_id: ctx.correlation_id,
+                    }
+                } else {
+                    let post_io_now_ns = self.clock.awake_now().as_nanos();
+                    self.lease_manager
+                        .restore_removed_snapshots_at(revoked_profile_bound, Some(post_io_now_ns));
+                    ActionOutcome::Rejected(err)
                 }
             }
         }

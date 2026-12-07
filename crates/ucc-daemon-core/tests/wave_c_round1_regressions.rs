@@ -291,11 +291,11 @@ fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
     let mut release_guard = BarrierGuard::new(Arc::clone(&release));
     let t0 = Instant::now();
     arb.shutdown_workers();
-    // Shared 200ms budget across all 6 domains (sequential would be 6 * 200ms = 1200ms).
+    // Shared 200ms budget across all 4 independent physical buses (sequential would be 4 * 200ms = 800ms).
+    let elapsed = t0.elapsed();
     assert!(
-        t0.elapsed() < Duration::from_millis(900),
-        "shutdown took {:?}, expected shared 200ms budget (< 900ms)",
-        t0.elapsed()
+        elapsed < Duration::from_millis(550),
+        "shutdown took {elapsed:?}, expected shared 200ms budget across 4 independent buses (< 550ms)"
     );
     release_guard.release();
     for h in handles {

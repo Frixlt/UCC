@@ -205,12 +205,19 @@ impl IdempotencyCache {
     /// Atomically persists all currently pinned unresolved entries to the configured sidecar
     /// using `O_NOFOLLOW`, `create_new(true)`, `sync_all()`, atomic rename, and parent dir fsync.
     pub(crate) fn persist_sidecar(&mut self) -> io::Result<()> {
+        self.persist_sidecar_excluding(None)
+    }
+
+    fn persist_sidecar_excluding(&mut self, exclude: Option<(&str, &str)>) -> io::Result<()> {
         let Some(ref target) = self.sidecar_path else {
             return Ok(());
         };
         let mut records = Vec::with_capacity(self.pinned_global);
         for (principal, map) in &self.entries {
             for (key, entry) in map {
+                if exclude == Some((principal.as_ref(), key.as_ref())) {
+                    continue;
+                }
                 if let IdempotencyEntry::Completed {
                     request_digest,
                     outcome,
@@ -244,12 +251,6 @@ impl IdempotencyCache {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("idempotency.json");
-        self.tmp_counter = self.tmp_counter.wrapping_add(1);
-        let tmp_path = parent.join(format!(
-            ".{file_name}.tmp.{}.{}",
-            std::process::id(),
-            self.tmp_counter
-        ));
 
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -258,7 +259,37 @@ impl IdempotencyCache {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600).custom_flags(o_nofollow_flag());
         }
-        let mut tmp_file: File = opts.open(&tmp_path)?;
+        let mut created: Option<(PathBuf, File)> = None;
+        let mut last_err: Option<io::Error> = None;
+        for _ in 0..16 {
+            self.tmp_counter = self.tmp_counter.wrapping_add(1);
+            let candidate = parent.join(format!(
+                ".{file_name}.tmp.{}.{}",
+                std::process::id(),
+                self.tmp_counter
+            ));
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let (tmp_path, mut tmp_file) = match created {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "exhausted temporary sidecar filename retries",
+                    )
+                }));
+            }
+        };
         let write_res = (|| -> io::Result<()> {
             tmp_file.write_all(&payload)?;
             tmp_file.sync_all()?;
@@ -279,24 +310,28 @@ impl IdempotencyCache {
 
     /// Explicitly removes a pinned unresolved (`OutcomeUnknown` / `PartiallyApplied`) entry
     /// after operator or recovery reconciliation, updating the durable sidecar if attached.
-    pub(crate) fn reconcile_unresolved(&mut self, principal: &str, key: &str) -> bool {
-        let mut removed_pinned = false;
+    /// Does not unpin in memory if persisting the updated sidecar fails (`R5-6`).
+    pub(crate) fn reconcile_unresolved(&mut self, principal: &str, key: &str) -> io::Result<bool> {
+        let is_pinned = self
+            .entries
+            .get(principal)
+            .and_then(|map| map.get(key))
+            .is_some_and(|entry| {
+                matches!(
+                    entry,
+                    IdempotencyEntry::Completed { outcome, .. } if is_unresolved_outcome(outcome)
+                )
+            });
+        if !is_pinned {
+            return Ok(false);
+        }
+        self.persist_sidecar_excluding(Some((principal, key)))?;
         let prune_p = if let Some(map) = self.entries.get_mut(principal) {
-            let is_pinned = matches!(
-                map.get(key),
-                Some(IdempotencyEntry::Completed { outcome, .. }) if is_unresolved_outcome(outcome)
-            );
-            if is_pinned {
-                map.remove(key);
-                removed_pinned = true;
-            }
+            map.remove(key);
             map.is_empty()
         } else {
             false
         };
-        if !removed_pinned {
-            return false;
-        }
         if prune_p {
             self.entries.remove(principal);
         }
@@ -310,8 +345,7 @@ impl IdempotencyCache {
         if prune_pin_cnt {
             self.pinned_per_principal.remove(principal);
         }
-        let _ = self.persist_sidecar();
-        true
+        Ok(true)
     }
 
     pub(crate) fn reserve_in_flight(
@@ -467,14 +501,14 @@ impl IdempotencyCache {
         principal: Arc<str>,
         key: Arc<str>,
         outcome: ActionOutcome,
-    ) {
+    ) -> io::Result<()> {
         if !matches!(
             self.entries
                 .get(principal.as_ref())
                 .and_then(|map| map.get(key.as_ref())),
             Some(IdempotencyEntry::InFlight { .. })
         ) {
-            return;
+            return Ok(());
         }
         self.dec_in_flight(principal.as_ref());
 
@@ -528,11 +562,11 @@ impl IdempotencyCache {
             .get_mut(principal.as_ref())
             .and_then(|map| map.get_mut(key.as_ref()))
         else {
-            return;
+            return Ok(());
         };
         let request_digest = match slot {
             IdempotencyEntry::InFlight { request_digest } => *request_digest,
-            IdempotencyEntry::Completed { .. } => return,
+            IdempotencyEntry::Completed { .. } => return Ok(()),
         };
         *slot = IdempotencyEntry::Completed {
             request_digest,
@@ -542,7 +576,7 @@ impl IdempotencyCache {
         if pinned {
             self.pinned_global += 1;
             *self.pinned_per_principal.entry(principal).or_insert(0) += 1;
-            let _ = self.persist_sidecar();
+            self.persist_sidecar()?;
         } else {
             let seq = self.next_seq;
             self.next_seq = self
@@ -556,6 +590,7 @@ impl IdempotencyCache {
                 .or_default()
                 .insert(seq, key);
         }
+        Ok(())
     }
 }
 
@@ -766,7 +801,9 @@ mod tests {
         let (p0, k0) = cache
             .reserve_in_flight("uid:1000", "k0".to_string(), [0xaa; 32])
             .expect("reserve k0");
-        cache.commit_completed(p0, k0, ActionOutcome::OutcomeUnknown { correlation_id: 42 });
+        cache
+            .commit_completed(p0, k0, ActionOutcome::OutcomeUnknown { correlation_id: 42 })
+            .expect("commit k0");
         assert_eq!(cache.unresolved_count(), 1);
 
         // Push MAX_IDEMPOTENCY_PER_PRINCIPAL + 10 resolved entries for same principal.
@@ -774,14 +811,16 @@ mod tests {
             let (p, k) = cache
                 .reserve_in_flight("uid:1000", format!("k{i}"), [i as u8; 32])
                 .expect("reserve resolved");
-            cache.commit_completed(
-                p,
-                k,
-                ActionOutcome::Applied {
-                    generation: i as u64,
-                    data: serde_json::Value::Null,
-                },
-            );
+            cache
+                .commit_completed(
+                    p,
+                    k,
+                    ActionOutcome::Applied {
+                        generation: i as u64,
+                        data: serde_json::Value::Null,
+                    },
+                )
+                .expect("commit resolved");
         }
         assert!(matches!(
             cache.get("uid:1000", "k0"),
@@ -808,13 +847,15 @@ mod tests {
             let (p, k) = restarted
                 .reserve_in_flight("uid:1000", format!("pin-{i}"), [0xbb; 32])
                 .expect("reserve pin");
-            restarted.commit_completed(
-                p,
-                k,
-                ActionOutcome::PartiallyApplied {
-                    details: serde_json::json!({ "idx": i }),
-                },
-            );
+            restarted
+                .commit_completed(
+                    p,
+                    k,
+                    ActionOutcome::PartiallyApplied {
+                        details: serde_json::json!({ "idx": i }),
+                    },
+                )
+                .expect("commit pin");
         }
         let err = restarted
             .reserve_in_flight("uid:1000", "overflow".to_string(), [0xcc; 32])

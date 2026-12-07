@@ -8,7 +8,8 @@
 //!   exhaustive state-space checking of `docs/architecture/proofs/ucc_core_arbiter_lifecycle.tla`
 //!   or `loom`/`stateright` weak-memory interleaving exploration (tracked as CI gates).
 //! - Model 1: Production `HardwareArbiter` bounded P0..P4 + `lifecycle_handoff` traces AND
-//!   concurrent fencing / multi-domain `in_flight` / `PhysicalConflictSet` checks (`F-02`, `F-06`, `F-29`)
+//!   concurrent fencing / non-EC `in_flight` quiescence checks (`F-02`, `F-29`; `PhysicalConflictSet`
+//!   mutual exclusion is verified in `a1_rc001_arbiter_regressions.rs`)
 //! - Model 2: Production `StateStore` interleavings (Commit vs P4 with managed `ec_live` RYW)
 //! - Model 3: Production `LeaseManager` interleavings (Acquire/Revoke/Renew/TTL & full priority lattice)
 //! - Model 4: Production `ActionExecutor` idempotency at-most-once, conflict & FIFO eviction traces
@@ -211,8 +212,8 @@ fn ha_plus_01_model1_arbiter_fencing_p0_preemption_deadlock_lost_wakeup_bfs() {
         Err(ArbiterError::Fenced { .. }) | Err(ArbiterError::CancelledBeforeStart)
     ));
 
-    // 2. Verify concurrent non-EC in_flight blocks claim_ownership() (F-02) and
-    //    PhysicalConflictSet serializes Ec + HidLighting (F-06).
+    // 2. Verify concurrent non-EC in_flight blocks claim_ownership() (F-02).
+    //    (`PhysicalConflictSet` mutual exclusion is covered in `a1_rc001_arbiter_regressions.rs`.)
     let arb = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arb.claim_ownership().expect("claim");
     let b_in = Arc::new(std::sync::Barrier::new(2));
@@ -683,6 +684,7 @@ fn ha_plus_01_model4_idempotency_concurrency_at_most_once_bfs() {
                     let mut ka_cached_percent: Option<u8> = None;
                     let mut corr = 1u64;
                     let mut fill_batch = 0usize;
+                    let mut expected_hw_calls = 0usize;
 
                     for op in [o0, o1, o2, o3] {
                         match op {
@@ -698,7 +700,7 @@ fn ha_plus_01_model4_idempotency_concurrency_at_most_once_bfs() {
                                     ));
                                     assert_eq!(store.load().published_revision, rev_before);
                                 } else if ka_cached_percent == Some(50) {
-                                    // Cached replay MUST NOT mutate StateStore again (at-most-once).
+                                    // Cached replay MUST NOT mutate StateStore or invoke hardware again (at-most-once).
                                     assert!(
                                         matches!(out.outcome, ActionOutcome::Applied { .. }),
                                         "got {:?}",
@@ -720,6 +722,7 @@ fn ha_plus_01_model4_idempotency_concurrency_at_most_once_bfs() {
                                     );
                                     assert!(store.load().published_revision > rev_before);
                                     ka_cached_percent = Some(50);
+                                    expected_hw_calls += 1;
                                 }
                             }
                             IdemOp::ConflictKeyA => {
@@ -753,6 +756,7 @@ fn ha_plus_01_model4_idempotency_concurrency_at_most_once_bfs() {
                                         out.outcome
                                     );
                                     ka_cached_percent = Some(70);
+                                    expected_hw_calls += 1;
                                 }
                             }
                             IdemOp::ToggleReadOnly => {
@@ -770,11 +774,17 @@ fn ha_plus_01_model4_idempotency_concurrency_at_most_once_bfs() {
                                             out.outcome,
                                             ActionOutcome::Applied { .. }
                                         ));
+                                        expected_hw_calls += 1;
                                     }
                                     ka_cached_percent = None;
                                 }
                             }
                         }
+                        assert_eq!(
+                            port.0.load(Ordering::SeqCst),
+                            expected_hw_calls,
+                            "CountingPort mismatch after op {op:?} in trace [{o0:?}, {o1:?}, {o2:?}, {o3:?}]"
+                        );
                     }
                     executions += 1;
                 }
@@ -852,10 +862,37 @@ fn ha_plus_01_model5_two_step_tx_write_state_bfs() {
                 "unexpected outcome for ({s0:?}, {s1:?}): got {outcome:?}, expected {expected:?}"
             );
         } else {
+            let has_unknown_state = matches!(
+                s0,
+                WriteState::Dispatched
+                    | WriteState::OutcomeUnknown
+                    | WriteState::CompensationPending
+                    | WriteState::CompensationUnknown
+            ) || matches!(
+                s1,
+                WriteState::Dispatched
+                    | WriteState::OutcomeUnknown
+                    | WriteState::CompensationPending
+                    | WriteState::CompensationUnknown
+            );
+            let expected = if has_unknown_state {
+                TxOutcome::Unknown
+            } else {
+                TxOutcome::PartiallyApplied
+            };
             assert_ne!(
                 outcome,
                 TxOutcome::RolledBack,
                 "C05 violation: forbidden RolledBack for ({s0:?}, {s1:?})"
+            );
+            assert_ne!(
+                outcome,
+                TxOutcome::Committed,
+                "C05 violation: forbidden Committed for ({s0:?}, {s1:?})"
+            );
+            assert_eq!(
+                outcome, expected,
+                "unexpected outcome for ({s0:?}, {s1:?}): got {outcome:?}, expected {expected:?}"
             );
         }
 
