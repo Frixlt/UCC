@@ -279,10 +279,12 @@ pub unsafe extern "C" fn uwcc_rs_wmi_peek(
     out_skipped: *mut u64,
 ) -> i32 {
     if out_event.is_null() || out_next_seq.is_null() {
-        return 0;
+        return -22;
     }
 
-    if read_seq >= WMI_WRITE_SEQ.load(Ordering::Acquire) && UWCC_READY.load(Ordering::Acquire) {
+    let cur_write_seq = WMI_WRITE_SEQ.load(Ordering::Acquire);
+    let behind = cur_write_seq.wrapping_sub(read_seq);
+    if (behind == 0 || behind > (1u64 << 63)) && UWCC_READY.load(Ordering::Acquire) {
         return 0;
     }
 

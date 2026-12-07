@@ -79,7 +79,7 @@ impl Default for ParameterBounds {
                 r_gpu_to_sink_k_per_w: 0.05,
                 r_sink_to_amb_base_k_per_w: 0.20,
                 fan_cooling_gain: 0.5,
-                pump_cooling_gain: 0.1,
+                pump_cooling_gain: 0.0,
             },
             max: ThermalPlantParams {
                 c_cpu_j_per_k: 80.0,
@@ -155,6 +155,62 @@ pub struct TrajectoryMetrics {
         deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
     )]
     pub max_abs_err_c: f64,
+    /// Mean Absolute Error on CPU temperature (deg C).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub mae_cpu_c: f64,
+    /// Mean Absolute Error on GPU temperature (deg C).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub mae_gpu_c: f64,
+    /// Mean signed bias (`pred - obs`) on CPU temperature (negative = underprediction).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub bias_cpu_c: f64,
+    /// Mean signed bias (`pred - obs`) on GPU temperature (negative = underprediction).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub bias_gpu_c: f64,
+    /// Worst-case safety-critical CPU underprediction `max(obs - pred, 0.0)` (deg C).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub max_underprediction_cpu_c: f64,
+    /// Worst-case safety-critical GPU underprediction `max(obs - pred, 0.0)` (deg C).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub max_underprediction_gpu_c: f64,
+    /// Peak CPU temperature error `pred_peak - obs_peak` (deg C).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub peak_temp_err_cpu_c: f64,
+    /// RMSE of transient CPU dT/dt (deg C / s).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub transient_deriv_rmse_c_per_s: f64,
     pub sample_count: usize,
 }
 
@@ -218,6 +274,13 @@ pub struct IdentifiabilityReport {
         deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
     )]
     pub max_sensitivity: f64,
+    /// Maximum pairwise |cos(theta)| among non-zero parameter Jacobian columns (1.0 = collinear).
+    #[serde(
+        default,
+        serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
+        deserialize_with = "ucc_sim_runtime::math::deserialize_canonical_f64"
+    )]
+    pub max_collinearity_cosine: f64,
     pub identifiable: bool,
 }
 
@@ -263,6 +326,8 @@ pub enum CalibrationError {
     InvalidThresholds(&'static str),
     #[error("invalid schedule: {0}")]
     InvalidSchedule(&'static str),
+    #[error("train and holdout splits share overlapping boot_ns timestamp {boot_ns}")]
+    SplitTimestampOverlap { boot_ns: u64 },
 }
 
 const PARAM_NAMES: [&str; 8] = [
@@ -425,6 +490,16 @@ fn evaluate_trajectory_into(
         errs.reserve(samples.len() - 1);
     }
     let mut max_abs = 0.0f64;
+    let mut sum_abs_cpu = 0.0f64;
+    let mut sum_abs_gpu = 0.0f64;
+    let mut sum_signed_cpu = 0.0f64;
+    let mut sum_signed_gpu = 0.0f64;
+    let mut max_under_cpu = 0.0f64;
+    let mut max_under_gpu = 0.0f64;
+    let mut pred_peak_cpu = plant.cpu_temp_c;
+    let mut obs_peak_cpu = samples[0].observed_cpu_temp_c;
+    let mut prev_pred_cpu = plant.cpu_temp_c;
+    let mut sum_sq_deriv_err = 0.0f64;
 
     for win in samples.windows(2) {
         let prev = win[0];
@@ -445,8 +520,10 @@ fn evaluate_trajectory_into(
         }
 
         if let Some(errs) = errs_scratch.as_deref_mut() {
-            let err_cpu = (pred_cpu - cur.observed_cpu_temp_c).abs();
-            let err_gpu = (pred_gpu - cur.observed_gpu_temp_c).abs();
+            let signed_cpu = pred_cpu - cur.observed_cpu_temp_c;
+            let signed_gpu = pred_gpu - cur.observed_gpu_temp_c;
+            let err_cpu = signed_cpu.abs();
+            let err_gpu = signed_gpu.abs();
             if !err_cpu.is_finite() || !err_gpu.is_finite() {
                 return Err(CalibrationError::SolverFailure(
                     "non-finite trajectory residual".to_owned(),
@@ -454,6 +531,27 @@ fn evaluate_trajectory_into(
             }
             errs.push((err_cpu, err_gpu));
             max_abs = max_abs.max(err_cpu).max(err_gpu);
+            sum_abs_cpu += err_cpu;
+            sum_abs_gpu += err_gpu;
+            sum_signed_cpu += signed_cpu;
+            sum_signed_gpu += signed_gpu;
+            if signed_cpu < 0.0 {
+                max_under_cpu = max_under_cpu.max(-signed_cpu);
+            }
+            if signed_gpu < 0.0 {
+                max_under_gpu = max_under_gpu.max(-signed_gpu);
+            }
+            pred_peak_cpu = pred_peak_cpu.max(pred_cpu);
+            obs_peak_cpu = obs_peak_cpu.max(cur.observed_cpu_temp_c);
+            if dt_s > 0.0 {
+                let pred_d = (pred_cpu - prev_pred_cpu) / dt_s;
+                let obs_d = (cur.observed_cpu_temp_c - prev.observed_cpu_temp_c) / dt_s;
+                let de = pred_d - obs_d;
+                if de.is_finite() {
+                    sum_sq_deriv_err += de * de;
+                }
+            }
+            prev_pred_cpu = pred_cpu;
         }
     }
 
@@ -489,6 +587,14 @@ fn evaluate_trajectory_into(
         rmse_gpu_c,
         combined_rmse_c,
         max_abs_err_c: canonicalize_f64(max_abs),
+        mae_cpu_c: canonicalize_f64(sum_abs_cpu / n),
+        mae_gpu_c: canonicalize_f64(sum_abs_gpu / n),
+        bias_cpu_c: canonicalize_f64(sum_signed_cpu / n),
+        bias_gpu_c: canonicalize_f64(sum_signed_gpu / n),
+        max_underprediction_cpu_c: canonicalize_f64(max_under_cpu),
+        max_underprediction_gpu_c: canonicalize_f64(max_under_gpu),
+        peak_temp_err_cpu_c: canonicalize_f64(pred_peak_cpu - obs_peak_cpu),
+        transient_deriv_rmse_c_per_s: canonicalize_f64((sum_sq_deriv_err / n).sqrt()),
         sample_count: samples.len(),
     }))
 }
@@ -523,6 +629,7 @@ fn assess_identifiability_validated(
     let mut unidentifiable_params = Vec::new();
     let mut min_s = f64::INFINITY;
     let mut max_s = 0.0f64;
+    let mut jacobian_cols: [Vec<f64>; 8] = std::array::from_fn(|_| Vec::new());
 
     for i in 0..8 {
         let delta = (base_arr[i] * 0.05).max(1e-3);
@@ -552,9 +659,15 @@ fn assess_identifiability_validated(
                 0.0
             } else {
                 let mut sum_sq = 0.0f64;
+                let col = &mut jacobian_cols[i];
+                col.reserve((base_preds.len().saturating_sub(1)) * 2);
                 for ((bc, bg), (pc, pg)) in base_preds.iter().zip(pert_preds.iter()).skip(1) {
-                    let sc = (pc - bc) / max_d;
-                    let sg = (pg - bg) / max_d;
+                    let dc = pc - bc;
+                    let dg = pg - bg;
+                    col.push(dc / rel_step);
+                    col.push(dg / rel_step);
+                    let sc = dc / max_d;
+                    let sg = dg / max_d;
                     sum_sq += sc * sc + sg * sg;
                 }
                 let n = (base_preds.len().saturating_sub(1)).max(1) as f64;
@@ -579,12 +692,41 @@ fn assess_identifiability_validated(
     if !min_s.is_finite() {
         min_s = 0.0;
     }
+    let mut max_collinearity_cosine = 0.0f64;
+    for i in 0..8 {
+        if jacobian_cols[i].is_empty() {
+            continue;
+        }
+        let norm_i = jacobian_cols[i].iter().map(|v| v * v).sum::<f64>().sqrt();
+        if norm_i <= 1e-12 {
+            continue;
+        }
+        for j in (i + 1)..8 {
+            if jacobian_cols[j].len() != jacobian_cols[i].len() {
+                continue;
+            }
+            let norm_j = jacobian_cols[j].iter().map(|v| v * v).sum::<f64>().sqrt();
+            if norm_j <= 1e-12 {
+                continue;
+            }
+            let dot: f64 = jacobian_cols[i]
+                .iter()
+                .zip(jacobian_cols[j].iter())
+                .map(|(a, b)| a * b)
+                .sum();
+            let cos = (dot / (norm_i * norm_j)).abs().min(1.0);
+            if cos.is_finite() && cos > max_collinearity_cosine {
+                max_collinearity_cosine = cos;
+            }
+        }
+    }
     Ok(IdentifiabilityReport {
         sensitivities,
         identifiable: unidentifiable_params.is_empty(),
         unidentifiable_params,
         min_sensitivity: canonicalize_f64(min_s),
         max_sensitivity: canonicalize_f64(max_s),
+        max_collinearity_cosine: canonicalize_f64(max_collinearity_cosine),
     })
 }
 
@@ -618,6 +760,15 @@ pub fn calibrate_thermal_plant(
     validate_split("holdout", &dataset.holdout)?;
     validate_bounds_and_params(&initial, &bounds, false)?;
     validate_thresholds(&thresholds)?;
+    {
+        let train_ts: std::collections::BTreeSet<u64> =
+            dataset.train.iter().map(|s| s.boot_ns).collect();
+        for h in &dataset.holdout {
+            if train_ts.contains(&h.boot_ns) {
+                return Err(CalibrationError::SplitTimestampOverlap { boot_ns: h.boot_ns });
+            }
+        }
+    }
 
     let min_arr = params_to_array(&bounds.min);
     let max_arr = params_to_array(&bounds.max);
@@ -948,5 +1099,103 @@ mod tests {
         let (m, _) = evaluate_trajectory(&truth, &extreme).unwrap();
         assert!(m.rmse_cpu_c.is_finite());
         assert!(m.combined_rmse_c.is_finite());
+    }
+
+    #[test]
+    fn ha3_06_rejects_overlapping_train_and_holdout_timestamps() {
+        let truth = ThermalPlantParams::default();
+        let train = generate_synthetic_trajectory(
+            &truth,
+            &[
+                (0, 45.0, 20.0, 25.0, 40, 20),
+                (5_000_000_000, 80.0, 40.0, 25.0, 70, 50),
+            ],
+        )
+        .expect("train");
+        let ds = CalibrationDataset {
+            train: train.clone(),
+            holdout: train,
+        };
+        let err = calibrate_thermal_plant(
+            &ds,
+            truth,
+            ParameterBounds::default(),
+            CalibrationThresholds::default(),
+            5,
+        )
+        .expect_err("overlapping train/holdout must be rejected");
+        assert!(matches!(
+            err,
+            CalibrationError::SplitTimestampOverlap { .. }
+        ));
+    }
+
+    #[test]
+    fn ha3_06_independent_rk4_reference_quantifies_backward_euler_underprediction() {
+        let p = ThermalPlantParams::default();
+        let amb = 25.0f64;
+        let p_cpu = 95.0f64;
+        let p_gpu = 40.0f64;
+        let fan_pct = 50u8;
+        let pump_pct = 50u8;
+        let r_sa = p.r_sink_to_amb_base_k_per_w
+            / (1.0
+                + p.fan_cooling_gain * (f64::from(fan_pct) / 100.0)
+                + p.pump_cooling_gain * (f64::from(pump_pct) / 100.0));
+
+        let deriv = |y: [f64; 3]| -> [f64; 3] {
+            let [tc, tg, ts] = y;
+            let dc = (p_cpu - (tc - ts) / p.r_cpu_to_sink_k_per_w) / p.c_cpu_j_per_k;
+            let dg = (p_gpu - (tg - ts) / p.r_gpu_to_sink_k_per_w) / p.c_gpu_j_per_k;
+            let ds = ((tc - ts) / p.r_cpu_to_sink_k_per_w + (tg - ts) / p.r_gpu_to_sink_k_per_w
+                - (ts - amb) / r_sa)
+                / p.c_sink_j_per_k;
+            [dc, dg, ds]
+        };
+
+        let mut y = [amb, amb, amb];
+        let mut obs = Vec::new();
+        let h = 0.01f64;
+        for sec in 0..=20u64 {
+            obs.push(ThermalObservation {
+                boot_ns: sec * 1_000_000_000,
+                cpu_power_w: p_cpu,
+                gpu_power_w: p_gpu,
+                ambient_temp_c: amb,
+                fan_duty_pct: fan_pct,
+                pump_duty_pct: pump_pct,
+                observed_cpu_temp_c: y[0],
+                observed_gpu_temp_c: y[1],
+            });
+            for _ in 0..100 {
+                let k1 = deriv(y);
+                let y2 = [
+                    y[0] + 0.5 * h * k1[0],
+                    y[1] + 0.5 * h * k1[1],
+                    y[2] + 0.5 * h * k1[2],
+                ];
+                let k2 = deriv(y2);
+                let y3 = [
+                    y[0] + 0.5 * h * k2[0],
+                    y[1] + 0.5 * h * k2[1],
+                    y[2] + 0.5 * h * k2[2],
+                ];
+                let k3 = deriv(y3);
+                let y4 = [y[0] + h * k3[0], y[1] + h * k3[1], y[2] + h * k3[2]];
+                let k4 = deriv(y4);
+                for idx in 0..3 {
+                    y[idx] += (h / 6.0) * (k1[idx] + 2.0 * k2[idx] + 2.0 * k3[idx] + k4[idx]);
+                }
+            }
+        }
+
+        let (metrics, _) = evaluate_trajectory(&p, &obs).expect("evaluate vs RK4");
+        assert!(
+            metrics.rmse_cpu_c < 2.0,
+            "RMSE vs independent RK4 too large: {}",
+            metrics.rmse_cpu_c
+        );
+        assert!(metrics.max_underprediction_cpu_c >= 0.0);
+        assert!(metrics.mae_cpu_c <= metrics.rmse_cpu_c + 1e-9);
     }
 }

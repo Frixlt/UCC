@@ -821,7 +821,8 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 
 	spin_lock(&uwcc_deadman_lock);
 	if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down)
-		mod_delayed_work(system_wq, &uwcc_deadman_work, 0);
+		mod_delayed_work(uwcc_deadman.suspending ? system_freezable_wq : system_wq,
+				 &uwcc_deadman_work, 0);
 	spin_unlock(&uwcc_deadman_lock);
 }
 
@@ -1529,7 +1530,8 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 			return -ENOMEM;
 		}
 
-		mem_vend = readw(tpnv + UWCC_TPNV_OFF_VEND);
+		mem_vend = (u16)readb(tpnv + UWCC_TPNV_OFF_VEND) |
+			   ((u16)readb(tpnv + UWCC_TPNV_OFF_VEND + 1) << 8);
 		mem_dpmf = readb(tpnv + UWCC_TPNV_OFF_DPMF);
 		if (mem_vend != (u16)(vend_val & 0xFFFFU) ||
 		    mem_dpmf != (u8)(dpmf_val & 0xFFU)) {
@@ -2542,7 +2544,8 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 			void __iomem *tpnv = acpi_os_map_iomem((phys_addr_t)tpnb, (size_t)tpnl);
 
 			if (tpnv) {
-				u16 mem_vend = readw(tpnv + UWCC_TPNV_OFF_VEND);
+				u16 mem_vend = (u16)readb(tpnv + UWCC_TPNV_OFF_VEND) |
+					       ((u16)readb(tpnv + UWCC_TPNV_OFF_VEND + 1) << 8);
 				u8 mem_dpmf = readb(tpnv + UWCC_TPNV_OFF_DPMF);
 				u8 mem_sdmf = readb(tpnv + UWCC_TPNV_OFF_SDMF);
 

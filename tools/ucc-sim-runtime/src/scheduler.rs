@@ -262,12 +262,27 @@ impl DeterministicScheduler {
 
     /// Pops the next event in canonical `(t_ns, phase, microstep, source_id, seq)` order,
     /// advancing `clock` deterministically and enforcing the same-time microstep limit.
+    /// Pops the next event only if its timestamp satisfies `t_ns <= max_t_ns`.
+    pub fn pop_next_if_le(
+        &mut self,
+        clock: &mut SimClock,
+        max_t_ns: u64,
+    ) -> Result<Option<SimEvent>, Verdict> {
+        let Some((&first_key, _)) = self.queue.first_key_value() else {
+            return Ok(None);
+        };
+        if first_key.t_ns > max_t_ns {
+            return Ok(None);
+        }
+        self.pop_next(clock)
+    }
+
     pub fn pop_next(&mut self, clock: &mut SimClock) -> Result<Option<SimEvent>, Verdict> {
-        let Some((key, payload)) = self.queue.pop_first() else {
+        let Some((&key, _)) = self.queue.first_key_value() else {
             return Ok(None);
         };
 
-        if let Some(frontier) = self.causal_frontier {
+        let next_same_time_count = if let Some(frontier) = self.causal_frontier {
             if key <= frontier {
                 return Err(Verdict::InfrastructureError {
                     reason: InfraErrorReason::RetroEventRejected {
@@ -277,8 +292,8 @@ impl DeterministicScheduler {
                 });
             }
             if key.t_ns == frontier.t_ns {
-                self.same_time_count = self.same_time_count.saturating_add(1);
-                if self.same_time_count > self.max_same_time_microsteps {
+                let candidate = self.same_time_count.saturating_add(1);
+                if candidate > self.max_same_time_microsteps {
                     return Err(Verdict::InfrastructureError {
                         reason: InfraErrorReason::SameTimeMicrostepLimitExceeded {
                             t_ns: key.t_ns,
@@ -286,12 +301,18 @@ impl DeterministicScheduler {
                         },
                     });
                 }
+                candidate
             } else {
-                self.same_time_count = 0;
+                0
             }
         } else {
-            self.same_time_count = 0;
-        }
+            0
+        };
+
+        let Some((key, payload)) = self.queue.pop_first() else {
+            return Ok(None);
+        };
+        self.same_time_count = next_same_time_count;
 
         let cur_awake = clock.awake_now().as_nanos();
         if key.t_ns > cur_awake {

@@ -18,6 +18,8 @@ thiserror = { workspace = true }
 ucc-core = { workspace = true }
 ucc-contracts = { workspace = true }
 ucc-daemon-core = { workspace = true }
-
-[dev-dependencies]
 ucc-safety-contract = { workspace = true }
+
+[[bench]]
+name = "ha3_perf_bench"
+harness = false

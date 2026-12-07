@@ -546,7 +546,13 @@ impl BlackBoxRingBuffer {
 }
 
 /// Versioned, self-describing simulation trace artifact (`STAND.TRACE`).
+/// Hard pre-parse byte cap for [`SimTrace::from_json`] to prevent DoS / memory exhaustion (HA3-10 / HA3-11).
+pub const MAX_TRACE_JSON_BYTES: usize = 2 * 1024 * 1024;
+/// Hard length cap for [`SimTrace::scenario_name`].
+pub const MAX_SCENARIO_NAME_LEN: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimTrace {
     pub schema_version: u32,
     pub scenario_name: String,
@@ -580,8 +586,32 @@ impl SimTrace {
     /// Fail-closed deserialization validating `schema_version == SIM_TRACE_SCHEMA_VERSION`
     /// and `max_bytes <= BLACK_BOX_MAX_BYTES`.
     pub fn from_json(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_TRACE_JSON_BYTES {
+            return Err(format!(
+                "SimTrace JSON payload {} bytes exceeds hard ceiling {MAX_TRACE_JSON_BYTES} bytes",
+                raw.len()
+            ));
+        }
         let trace: Self = serde_json::from_str(raw)
             .map_err(|e| format!("SimTrace deserialization failed: {e}"))?;
+        if trace.scenario_name.len() > MAX_SCENARIO_NAME_LEN {
+            return Err(format!(
+                "SimTrace scenario_name length {} exceeds ceiling {MAX_SCENARIO_NAME_LEN}",
+                trace.scenario_name.len()
+            ));
+        }
+        let mut prev_seq: Option<u64> = None;
+        for rec in &trace.records {
+            if let Some(prev) = prev_seq {
+                if rec.seq <= prev {
+                    return Err(format!(
+                        "SimTrace records are not strictly monotonic in seq: {} after {}",
+                        rec.seq, prev
+                    ));
+                }
+            }
+            prev_seq = Some(rec.seq);
+        }
         if trace.schema_version != SIM_TRACE_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported SimTrace schema_version {} (expected {SIM_TRACE_SCHEMA_VERSION})",

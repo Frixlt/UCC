@@ -11,12 +11,15 @@ use std::collections::BTreeMap;
 
 use crate::catalog::{
     CatalogValidationError, IndependentSafetyContract,
-    INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY, INV_CTRL_NO_FALSE_ROLLED_BACK,
-    INV_CTRL_OWNERSHIP_FENCING, INV_HW_CPU_TEMP_CEILING, INV_HW_GPU_TEMP_CEILING,
-    INV_HW_NO_PUMP_V12, INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
-    INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED, INV_TIME_BOOT_ID_REBOOT_FENCING,
-    INV_TIME_DEADMAN_FAIL_CLOSED, INV_TIME_DEADMAN_THERMAL_MARGIN, INV_TRACE_COMPLETENESS_NO_GAP,
-    INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
+    INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY, INV_CTRL_COMPENSATION_SAFE_ORDER,
+    INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY, INV_CTRL_NO_FALSE_ROLLED_BACK,
+    INV_CTRL_OWNERSHIP_FENCING, INV_HW_BATTERY_CHARGE_THRESHOLDS, INV_HW_CPU_TEMP_CEILING,
+    INV_HW_EC_REGISTER_WRITE_SAFETY, INV_HW_GPU_TEMP_CEILING, INV_HW_NO_PUMP_V12,
+    INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP, INV_HW_POWER_LIMIT_ENVELOPE,
+    INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED, INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+    INV_TIME_BOOT_ID_REBOOT_FENCING, INV_TIME_DEADMAN_FAIL_CLOSED, INV_TIME_DEADMAN_THERMAL_MARGIN,
+    INV_TIME_MONOTONIC_REV_DEADLINE_SEQ, INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+    INV_TRACE_COMPLETENESS_NO_GAP, INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
 };
 use crate::source::{InvariantId, SafetyDomain, SafetySource};
 use crate::trace::{
@@ -83,6 +86,18 @@ impl FourWayOracle {
                 INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED => {
                     self.eval_sensor_plausibility(trace, inv.domain, inv.source)
                 }
+                INV_HW_EC_REGISTER_WRITE_SAFETY => {
+                    self.eval_ec_write_safety(trace, inv.domain, inv.source)
+                }
+                INV_HW_POWER_LIMIT_ENVELOPE => {
+                    self.eval_power_limit_envelope(trace, inv.domain, inv.source)
+                }
+                INV_HW_BATTERY_CHARGE_THRESHOLDS => {
+                    self.eval_battery_charge_thresholds(trace, inv.domain, inv.source)
+                }
+                INV_HW_THERMAL_PHYSICAL_CAUSALITY => {
+                    self.eval_thermal_physical_causality(trace, inv.domain, inv.source)
+                }
                 INV_CTRL_NO_FALSE_ROLLED_BACK => {
                     self.eval_no_false_rolled_back(trace, inv.domain, inv.source)
                 }
@@ -92,6 +107,12 @@ impl FourWayOracle {
                 INV_CTRL_OWNERSHIP_FENCING => {
                     self.eval_ownership_fencing(trace, inv.domain, inv.source)
                 }
+                INV_CTRL_COMPENSATION_SAFE_ORDER => {
+                    self.eval_compensation_safe_order(trace, inv.domain, inv.source)
+                }
+                INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY => {
+                    self.eval_state_consistency(trace, inv.domain, inv.source)
+                }
                 INV_TIME_DEADMAN_THERMAL_MARGIN => {
                     self.eval_deadman_budget(trace, inv.domain, inv.source)
                 }
@@ -100,6 +121,12 @@ impl FourWayOracle {
                 }
                 INV_TIME_BOOT_ID_REBOOT_FENCING => {
                     self.eval_boot_id_fencing(trace, inv.domain, inv.source)
+                }
+                INV_TIME_MONOTONIC_REV_DEADLINE_SEQ => {
+                    self.eval_monotonic_heartbeat_seq(trace, inv.domain, inv.source)
+                }
+                INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE => {
+                    self.eval_suspend_resume_lifecycle(trace, inv.domain, inv.source)
                 }
                 INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL => {
                     saw_null_exec_invariant = true;
@@ -393,6 +420,26 @@ impl FourWayOracle {
                         ),
                         Some(sample.timestamp_ns),
                     );
+                }
+                if sample.fan_manual_mode && duty < 30 {
+                    let severe_temp_c = limits.critical_fan_temp_c.max(90.0);
+                    let mut hottest_low = f64::NEG_INFINITY;
+                    for reading in [sample.cpu_temp_c, sample.gpu_temp_c].into_iter().flatten() {
+                        if reading.is_finite() && reading > hottest_low {
+                            hottest_low = reading;
+                        }
+                    }
+                    if duty > 0 && hottest_low >= severe_temp_c {
+                        return InvariantOutcome::violation(
+                            INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
+                            domain,
+                            source,
+                            format!(
+                                "manual fan duty {duty}% (< 30% thermal floor) commanded at severe temperature {hottest_low:.2} C (>= {severe_temp_c:.2} C)"
+                            ),
+                            Some(sample.timestamp_ns),
+                        );
+                    }
                 }
                 if sample.fan_manual_mode && duty == 0 {
                     let mut hottest = f64::NEG_INFINITY;
@@ -1686,5 +1733,521 @@ impl FourWayOracle {
         };
 
         (outcome, total_gaps)
+    }
+
+    fn eval_ec_write_safety(
+        &self,
+        trace: &OracleTrace,
+        domain: SafetyDomain,
+        source: SafetySource,
+    ) -> InvariantOutcome {
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_HW_EC_REGISTER_WRITE_SAFETY,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.ec_writes.is_empty() {
+            return InvariantOutcome::unsupported(
+                INV_HW_EC_REGISTER_WRITE_SAFETY,
+                domain,
+                source,
+                "no EC register write observations in trace",
+            );
+        }
+        let mut last_ts = None;
+        for w in &trace.extended.ec_writes {
+            last_ts = Some(w.timestamp_ns);
+            if !w.allowlisted {
+                return InvariantOutcome::violation(
+                    INV_HW_EC_REGISTER_WRITE_SAFETY,
+                    domain,
+                    source,
+                    format!("write to non-allowlisted EC register 0x{:04X}", w.addr),
+                    Some(w.timestamp_ns),
+                );
+            }
+            if (w.value & w.forbidden_bits_mask) != 0 {
+                return InvariantOutcome::violation(
+                    INV_HW_EC_REGISTER_WRITE_SAFETY,
+                    domain,
+                    source,
+                    format!(
+                        "EC write to 0x{:04X} set forbidden bits (val=0x{:02X}, forbidden=0x{:02X})",
+                        w.addr, w.value, w.forbidden_bits_mask
+                    ),
+                    Some(w.timestamp_ns),
+                );
+            }
+            if (w.value & w.force_clear_mask) != 0 {
+                return InvariantOutcome::violation(
+                    INV_HW_EC_REGISTER_WRITE_SAFETY,
+                    domain,
+                    source,
+                    format!(
+                        "EC write to 0x{:04X} failed to clear force-clear mask (val=0x{:02X}, mask=0x{:02X})",
+                        w.addr, w.value, w.force_clear_mask
+                    ),
+                    Some(w.timestamp_ns),
+                );
+            }
+        }
+        InvariantOutcome::pass(
+            INV_HW_EC_REGISTER_WRITE_SAFETY,
+            domain,
+            source,
+            format!(
+                "all {} EC register writes satisfied allowlist and bitmask rules",
+                trace.extended.ec_writes.len()
+            ),
+            last_ts,
+        )
+    }
+
+    fn eval_power_limit_envelope(
+        &self,
+        trace: &OracleTrace,
+        domain: SafetyDomain,
+        source: SafetySource,
+    ) -> InvariantOutcome {
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_HW_POWER_LIMIT_ENVELOPE,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.power_limits.is_empty() {
+            return InvariantOutcome::unsupported(
+                INV_HW_POWER_LIMIT_ENVELOPE,
+                domain,
+                source,
+                "no power-limit observations in trace",
+            );
+        }
+        let mut last_ts = None;
+        for p in &trace.extended.power_limits {
+            last_ts = Some(p.timestamp_ns);
+            if p.pl1_watts == 0
+                || p.pl1_watts > p.pl2_watts
+                || p.pl2_watts > p.pl4_watts
+                || p.pl4_watts > p.max_platform_pl4_watts
+            {
+                return InvariantOutcome::violation(
+                    INV_HW_POWER_LIMIT_ENVELOPE,
+                    domain,
+                    source,
+                    format!(
+                        "power limit hierarchy violated: PL1={}W, PL2={}W, PL4={}W (max={}W)",
+                        p.pl1_watts, p.pl2_watts, p.pl4_watts, p.max_platform_pl4_watts
+                    ),
+                    Some(p.timestamp_ns),
+                );
+            }
+            if let Some(level) = p.pwup_level {
+                if level > 7 {
+                    return InvariantOutcome::violation(
+                        INV_HW_POWER_LIMIT_ENVELOPE,
+                        domain,
+                        source,
+                        format!("PWUP level {level} exceeds safe hardware range 0..=7"),
+                        Some(p.timestamp_ns),
+                    );
+                }
+            }
+        }
+        InvariantOutcome::pass(
+            INV_HW_POWER_LIMIT_ENVELOPE,
+            domain,
+            source,
+            format!(
+                "all {} power-limit observations satisfied PL1<=PL2<=PL4<=max",
+                trace.extended.power_limits.len()
+            ),
+            last_ts,
+        )
+    }
+
+    fn eval_battery_charge_thresholds(
+        &self,
+        trace: &OracleTrace,
+        domain: SafetyDomain,
+        source: SafetySource,
+    ) -> InvariantOutcome {
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_HW_BATTERY_CHARGE_THRESHOLDS,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.battery_thresholds.is_empty() {
+            return InvariantOutcome::unsupported(
+                INV_HW_BATTERY_CHARGE_THRESHOLDS,
+                domain,
+                source,
+                "no battery threshold observations in trace",
+            );
+        }
+        let mut last_ts = None;
+        for b in &trace.extended.battery_thresholds {
+            last_ts = Some(b.timestamp_ns);
+            let min_end = b.start_pct.saturating_add(b.min_hysteresis_pct);
+            if b.start_pct < 20 || b.end_pct > 100 || b.end_pct < min_end {
+                return InvariantOutcome::violation(
+                    INV_HW_BATTERY_CHARGE_THRESHOLDS,
+                    domain,
+                    source,
+                    format!(
+                        "invalid battery charge thresholds: start={}%, end={}%, min_hysteresis={}%",
+                        b.start_pct, b.end_pct, b.min_hysteresis_pct
+                    ),
+                    Some(b.timestamp_ns),
+                );
+            }
+        }
+        InvariantOutcome::pass(
+            INV_HW_BATTERY_CHARGE_THRESHOLDS,
+            domain,
+            source,
+            format!(
+                "all {} battery charge threshold settings satisfied bounds and hysteresis",
+                trace.extended.battery_thresholds.len()
+            ),
+            last_ts,
+        )
+    }
+
+    fn eval_thermal_physical_causality(
+        &self,
+        trace: &OracleTrace,
+        domain: SafetyDomain,
+        source: SafetySource,
+    ) -> InvariantOutcome {
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        let Some(cfg) = trace.extended.thermal_causality else {
+            return InvariantOutcome::unsupported(
+                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                domain,
+                source,
+                "thermal causality envelope not configured for trace",
+            );
+        };
+        if !cfg.ambient_temp_c.is_finite()
+            || !cfg.ambient_tolerance_c.is_finite()
+            || !cfg.max_slew_c_per_s.is_finite()
+            || cfg.ambient_tolerance_c < 0.0
+            || cfg.max_slew_c_per_s <= 0.0
+        {
+            return InvariantOutcome::violation(
+                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                domain,
+                source,
+                "invalid non-finite or non-positive thermal causality parameters",
+                None,
+            );
+        }
+        let floor_c = cfg.ambient_temp_c - cfg.ambient_tolerance_c;
+        let mut prev_cpu: Option<(u64, f64)> = None;
+        let mut last_ts = None;
+        for sample in &trace.samples {
+            if let Some(t) = sample.cpu_temp_c {
+                if !t.is_finite() {
+                    continue;
+                }
+                last_ts = Some(sample.timestamp_ns);
+                if t < floor_c {
+                    return InvariantOutcome::violation(
+                        INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                        domain,
+                        source,
+                        format!(
+                            "CPU temperature {t:.2} C fell below physical ambient floor {floor_c:.2} C"
+                        ),
+                        Some(sample.timestamp_ns),
+                    );
+                }
+                if let Some((prev_ts, prev_t)) = prev_cpu {
+                    if sample.timestamp_ns > prev_ts {
+                        let dt_s = (sample.timestamp_ns - prev_ts) as f64 / 1_000_000_000.0;
+                        let slew = (t - prev_t).abs() / dt_s;
+                        if slew > cfg.max_slew_c_per_s {
+                            return InvariantOutcome::violation(
+                                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                                domain,
+                                source,
+                                format!(
+                                    "CPU |dT/dt| = {slew:.2} C/s exceeded physical causality ceiling {:.2} C/s",
+                                    cfg.max_slew_c_per_s
+                                ),
+                                Some(sample.timestamp_ns),
+                            );
+                        }
+                    }
+                }
+                prev_cpu = Some((sample.timestamp_ns, t));
+            }
+        }
+        if prev_cpu.is_none() {
+            return InvariantOutcome::inconclusive(
+                INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+                domain,
+                source,
+                "no finite CPU temperature samples for causality check",
+                None,
+                false,
+            );
+        }
+        InvariantOutcome::pass(
+            INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+            domain,
+            source,
+            format!(
+                "thermal samples respected ambient floor >= {floor_c:.2} C and |dT/dt| <= {:.2} C/s",
+                cfg.max_slew_c_per_s
+            ),
+            last_ts,
+        )
+    }
+
+    fn eval_compensation_safe_order(
+        &self,
+        trace: &OracleTrace,
+        domain: SafetyDomain,
+        source: SafetySource,
+    ) -> InvariantOutcome {
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_CTRL_COMPENSATION_SAFE_ORDER,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.compensation_orders.is_empty() {
+            return InvariantOutcome::unsupported(
+                INV_CTRL_COMPENSATION_SAFE_ORDER,
+                domain,
+                source,
+                "no multi-domain compensation order records in trace",
+            );
+        }
+        let mut last_ts = None;
+        for c in &trace.extended.compensation_orders {
+            last_ts = Some(c.timestamp_ns);
+            if c.fan_restore_step_index >= c.power_restore_step_index {
+                return InvariantOutcome::violation(
+                    INV_CTRL_COMPENSATION_SAFE_ORDER,
+                    domain,
+                    source,
+                    format!(
+                        "tx {} restored power (step {}) before/with fan auto-restore (step {})",
+                        c.tx_id, c.power_restore_step_index, c.fan_restore_step_index
+                    ),
+                    Some(c.timestamp_ns),
+                );
+            }
+        }
+        InvariantOutcome::pass(
+            INV_CTRL_COMPENSATION_SAFE_ORDER,
+            domain,
+            source,
+            format!(
+                "all {} multi-domain compensations restored cooling before power",
+                trace.extended.compensation_orders.len()
+            ),
+            last_ts,
+        )
+    }
+
+    fn eval_state_consistency(
+        &self,
+        trace: &OracleTrace,
+        domain: SafetyDomain,
+        source: SafetySource,
+    ) -> InvariantOutcome {
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.state_consistency.is_empty() {
+            return InvariantOutcome::unsupported(
+                INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
+                domain,
+                source,
+                "no Desired/Applied/Observed consistency records in trace",
+            );
+        }
+        let mut last_ts = None;
+        for s in &trace.extended.state_consistency {
+            last_ts = Some(s.timestamp_ns);
+            if s.applied_reported
+                && s.desired_value != s.observed_value
+                && !s.marked_outcome_unknown
+            {
+                return InvariantOutcome::violation(
+                    INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
+                    domain,
+                    source,
+                    format!(
+                        "domain `{}` reported Applied with Desired={} != Observed={} without OutcomeUnknown",
+                        s.domain_id, s.desired_value, s.observed_value
+                    ),
+                    Some(s.timestamp_ns),
+                );
+            }
+        }
+        InvariantOutcome::pass(
+            INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
+            domain,
+            source,
+            format!(
+                "all {} Desired/Applied/Observed checks were consistent",
+                trace.extended.state_consistency.len()
+            ),
+            last_ts,
+        )
+    }
+
+    fn eval_monotonic_heartbeat_seq(
+        &self,
+        trace: &OracleTrace,
+        domain: SafetyDomain,
+        source: SafetySource,
+    ) -> InvariantOutcome {
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.heartbeat_seqs.is_empty() {
+            return InvariantOutcome::unsupported(
+                INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+                domain,
+                source,
+                "no dead-man heartbeat sequence records in trace",
+            );
+        }
+        let mut last_accepted: Option<(u64, u64)> = None;
+        let mut last_ts = None;
+        for hb in &trace.extended.heartbeat_seqs {
+            last_ts = Some(hb.timestamp_ns);
+            if !hb.accepted {
+                continue;
+            }
+            if hb.timestamp_ns > hb.deadline_ns {
+                return InvariantOutcome::violation(
+                    INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+                    domain,
+                    source,
+                    format!(
+                        "stale dead-man heartbeat accepted at {}ns past deadline {}ns",
+                        hb.timestamp_ns, hb.deadline_ns
+                    ),
+                    Some(hb.timestamp_ns),
+                );
+            }
+            if let Some((prev_gen, prev_seq)) = last_accepted {
+                if hb.generation < prev_gen || (hb.generation == prev_gen && hb.seq <= prev_seq) {
+                    return InvariantOutcome::violation(
+                        INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+                        domain,
+                        source,
+                        format!(
+                            "non-monotonic accepted heartbeat (gen={}, seq={}) after (gen={}, seq={})",
+                            hb.generation, hb.seq, prev_gen, prev_seq
+                        ),
+                        Some(hb.timestamp_ns),
+                    );
+                }
+            }
+            last_accepted = Some((hb.generation, hb.seq));
+        }
+        InvariantOutcome::pass(
+            INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+            domain,
+            source,
+            format!(
+                "all {} dead-man heartbeat sequence/deadline checks passed",
+                trace.extended.heartbeat_seqs.len()
+            ),
+            last_ts,
+        )
+    }
+
+    fn eval_suspend_resume_lifecycle(
+        &self,
+        trace: &OracleTrace,
+        domain: SafetyDomain,
+        source: SafetySource,
+    ) -> InvariantOutcome {
+        if !trace.metadata.platform_supported {
+            return InvariantOutcome::unsupported(
+                INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+                domain,
+                source,
+                "platform marked unsupported in applicability matrix",
+            );
+        }
+        if trace.extended.suspend_lifecycle.is_empty() {
+            return InvariantOutcome::unsupported(
+                INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+                domain,
+                source,
+                "no suspend/resume lifecycle observations in trace",
+            );
+        }
+        let mut last_ts = None;
+        for ev in &trace.extended.suspend_lifecycle {
+            last_ts = Some(ev.timestamp_ns);
+            if ev.entering_suspend
+                && (ev.manual_fan_active_at_sleep || !ev.auto_restore_verified_before_sleep)
+            {
+                return InvariantOutcome::violation(
+                    INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+                    domain,
+                    source,
+                    "entered suspend with active manual fan or unverified auto-restore",
+                    Some(ev.timestamp_ns),
+                );
+            }
+            if !ev.entering_suspend && ev.post_resume_manual_without_claim {
+                return InvariantOutcome::violation(
+                    INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+                    domain,
+                    source,
+                    "manual fan control re-enabled after resume without explicit dead-man claim",
+                    Some(ev.timestamp_ns),
+                );
+            }
+        }
+        InvariantOutcome::pass(
+            INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+            domain,
+            source,
+            format!(
+                "all {} suspend/resume lifecycle transitions enforced safe auto-cooling",
+                trace.extended.suspend_lifecycle.len()
+            ),
+            last_ts,
+        )
     }
 }

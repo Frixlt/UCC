@@ -36,6 +36,9 @@ EXPECTED_GUEST_TESTS = (
 KVER_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
 
 OBS_LINE_RE = re.compile(r"^UWCC_OBS:([A-Z]) ([0-9A-F]{4}) ([0-9A-F]{4})$")
+MAX_TIMEOUT_SECS = 600
+MAX_SERIAL_LINES = 200_000
+MAX_OBS_LOG_BYTES = 16 * 1024 * 1024
 DMESG_BAD_PATTERNS = [
     "BUG:",
     "Oops:",
@@ -43,8 +46,15 @@ DMESG_BAD_PATTERNS = [
     "Call Trace:",
     "general protection fault",
     "KASAN",
+    "KCSAN",
     "UBSAN",
     "lockdep",
+    "possible circular locking",
+    "soft lockup",
+    "hard LOCKUP",
+    "BUG: sleeping function",
+    "slab-out-of-bounds",
+    "use-after-free",
 ]
 
 
@@ -551,7 +561,8 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         def _drain_serial() -> None:
             assert proc.stdout is not None
             for ln in proc.stdout:
-                serial_lines.append(ln)
+                if len(serial_lines) < MAX_SERIAL_LINES:
+                    serial_lines.append(ln)
                 if (
                     "===UWCC_DRIVER_VM_INIT_DONE:" in ln
                     or ("reboot: Power down" in ln and any("===UWCC_DRIVER_VM_INIT_DONE:" in x for x in serial_lines))
@@ -636,6 +647,12 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"kernel dmesg reported unsafe diagnostics {bad_hits}:\n{dmesg_text}")
         if "uwcc_rs: dead-man switch restored automatic EC fan control" not in dmesg_text:
             raise RuntimeError("expected dead-man auto-restore log missing from guest dmesg")
+        if getattr(args, "require_debug_kernel", False):
+            debug_markers = ("KASAN:", "Lock dependency validator:", "PROVE_LOCKING")
+            if not any(m in dmesg_text for m in debug_markers):
+                raise RuntimeError("debug kernel required (--require-debug-kernel) but KASAN/lockdep markers absent in dmesg")
+        if obs_log.stat().st_size > MAX_OBS_LOG_BYTES:
+            raise RuntimeError(f"observer log exceeds safety bound ({MAX_OBS_LOG_BYTES} bytes)")
 
         if not qmp_state["suspend_observed"] or not qmp_state["wakeup_observed"]:
             raise RuntimeError(f"QMP ACPI S3 SUSPEND/WAKEUP witness incomplete: {qmp_state}")
@@ -714,9 +731,10 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=90, help="QEMU timeout in seconds")
     parser.add_argument("--report-out", type=pathlib.Path, default=None, help="Path to write deterministic JSON report")
     parser.add_argument("--keep-workdir", action="store_true", help="Keep temporary VM build directory for debugging")
+    parser.add_argument("--require-debug-kernel", action="store_true", help="Fail if guest dmesg does not show KASAN/lockdep debug kernel markers")
     args = parser.parse_args()
-    if args.timeout <= 0:
-        parser.error("--timeout must be a positive integer")
+    if args.timeout <= 0 or args.timeout > MAX_TIMEOUT_SECS:
+        parser.error(f"--timeout must be between 1 and {MAX_TIMEOUT_SECS} seconds")
 
     try:
         summary = run_driver_in_vm(args)

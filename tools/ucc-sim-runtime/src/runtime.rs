@@ -346,8 +346,9 @@ impl SimRuntime {
                 v
             })?;
         self.ports.set_cpu_temp(out.cpu_temp_c);
-        if out.peak_cpu_temp_c > self.oracle.observed_max_temp_c {
-            self.oracle.observed_max_temp_c = canonicalize_f64(out.peak_cpu_temp_c);
+        let peak_temp_c = out.peak_cpu_temp_c.max(out.peak_gpu_temp_c);
+        if peak_temp_c > self.oracle.observed_max_temp_c {
+            self.oracle.observed_max_temp_c = canonicalize_f64(peak_temp_c);
         }
         Ok(out)
     }
@@ -381,10 +382,11 @@ impl SimRuntime {
 
     /// Runs all scheduled events with `t_ns <= end_t_ns`.
     pub fn run_until(&mut self, end_t_ns: u64) -> Verdict {
-        while let Some(next_t) = self.scheduler.peek_next_time() {
-            if next_t > end_t_ns {
-                break;
-            }
+        while self
+            .scheduler
+            .peek_next_time()
+            .is_some_and(|next_t| next_t <= end_t_ns)
+        {
             if let Err(verdict) = self.step_next() {
                 self.record_non_pass_verdict(&verdict);
                 return self.oracle.verdict.clone();
@@ -434,6 +436,19 @@ impl SimRuntime {
                 "unsupported WorldSnapshot schema_version {} (expected {WORLD_SNAPSHOT_SCHEMA_VERSION})",
                 snapshot.schema_version
             ));
+        }
+        if snapshot.scheduler_state.max_same_time_microsteps == 0 {
+            return Err("invalid WorldSnapshot: max_same_time_microsteps must be > 0".to_owned());
+        }
+        if let Some(frontier) = snapshot.scheduler_state.causal_frontier {
+            for ev in &snapshot.scheduler_state.queue {
+                if ev.key <= frontier {
+                    return Err(format!(
+                        "invalid WorldSnapshot: queued event at {}ns is at or behind causal_frontier {}ns",
+                        ev.key.t_ns, frontier.t_ns
+                    ));
+                }
+            }
         }
         let (scheduler, clock) = DeterministicScheduler::from_state(&snapshot.scheduler_state);
         let mut hardware = snapshot.hardware_state.canonicalized();

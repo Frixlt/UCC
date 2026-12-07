@@ -23,6 +23,7 @@ pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum JSON nesting depth (`P1-11`).
 pub const MAX_JSON_DEPTH: usize = 16;
+pub const MAX_SSDT_COUNT: usize = 64;
 
 /// Single firmware artifact entry inside `UCC_LOCAL_FW_MANIFEST`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -765,6 +766,11 @@ fn parse_toml_like_manifest(input: &str) -> Result<LocalFwManifest, ManifestErro
             if name != "ssdts" {
                 return Err(ManifestError::ParseError(format!(
                     "line {line_no}: unknown array table '[[{name}]]'"
+                )));
+            }
+            if ssdts.len() >= MAX_SSDT_COUNT {
+                return Err(ManifestError::ParseError(format!(
+                    "ssdts count exceeds safety cap {MAX_SSDT_COUNT}"
                 )));
             }
             ssdts.push(BTreeMap::new());

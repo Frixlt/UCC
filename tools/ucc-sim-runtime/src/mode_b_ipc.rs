@@ -314,7 +314,13 @@ fn read_json_line_outcome<T: for<'de> Deserialize<'de>>(
     read_buf: &mut String,
 ) -> IpcReadOutcome<T> {
     read_buf.clear();
-    match reader.read_line(read_buf) {
+    const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
+    use std::io::Read as _;
+    match reader
+        .by_ref()
+        .take(MAX_IPC_LINE_BYTES + 1)
+        .read_line(read_buf)
+    {
         Ok(0) => IpcReadOutcome::Disconnected,
         Ok(_) => {
             let trimmed = read_buf.trim();
@@ -726,7 +732,7 @@ pub fn run_mode_b_multiprocess_ipc(
 ) -> Result<ModeBProcessReport, String> {
     static NEXT_SOCKET_SEQ: AtomicUsize = AtomicUsize::new(1);
 
-    let normal_workers = config.normal_workers.max(1);
+    let normal_workers = config.normal_workers.clamp(1, 32);
     let ops = config.ops_per_worker.max(1);
     let total_workers = normal_workers
         + usize::from(config.inject_abrupt_disconnect)
@@ -840,6 +846,7 @@ pub fn run_mode_b_multiprocess_ipc(
 
     let spawn_worker = |worker_id: usize, mode: WorkerBehaviorMode| -> Result<ChildGuard, String> {
         let mut cmd = Command::new(worker_exe);
+        cmd.env_clear();
         cmd.args(worker_args)
             .env(ENV_MODE_B_SOCKET, &socket_path)
             .env(ENV_MODE_B_WORKER_ID, worker_id.to_string())

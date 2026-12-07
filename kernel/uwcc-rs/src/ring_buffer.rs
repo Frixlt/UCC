@@ -54,7 +54,7 @@ impl WmiRingBuffer {
     /// Returns the monotonic sequence number of the oldest event currently retained.
     #[inline]
     pub(crate) const fn oldest_seq(&self) -> u64 {
-        self.write_seq.saturating_sub(self.len as u64)
+        self.write_seq.wrapping_sub(self.len as u64)
     }
 
     /// Returns the next sequence number that will be assigned on `push()`.
@@ -91,26 +91,29 @@ impl WmiRingBuffer {
     /// If `read_seq` fell behind the oldest retained entry, it resyncs to `oldest_seq()`
     /// and reports the number of skipped events in `skipped`.
     pub(crate) fn peek_at(&self, read_seq: u64) -> Option<(WmiEvent, u64, u64)> {
-        if read_seq >= self.write_seq || self.len == 0 {
+        let behind = self.write_seq.wrapping_sub(read_seq);
+        if self.len == 0 || behind == 0 || behind > (1u64 << 63) {
             return None;
         }
 
         let oldest = self.oldest_seq();
-        let (effective_seq, skipped) = if read_seq < oldest {
-            (oldest, oldest - read_seq)
+        let len_u64 = self.len as u64;
+        let (effective_seq, skipped) = if behind > len_u64 {
+            (oldest, behind - len_u64)
         } else {
             (read_seq, 0)
         };
 
         let slot = (effective_seq as usize) & WMI_RING_MASK;
-        Some((self.entries[slot], effective_seq + 1, skipped))
+        Some((self.entries[slot], effective_seq.wrapping_add(1), skipped))
     }
 
     /// Returns `true` if there is at least one unread event at or after `read_seq`.
     #[cfg(test)]
     #[inline]
     pub(crate) const fn has_data_at(&self, read_seq: u64) -> bool {
-        self.len > 0 && read_seq < self.write_seq
+        let behind = self.write_seq.wrapping_sub(read_seq);
+        self.len > 0 && behind > 0 && behind <= (1u64 << 63)
     }
 
     /// Removes and returns the oldest event, or `None` if empty.
@@ -401,5 +404,35 @@ mod tests {
         assert!(!rb.has_data_at(cursor));
         assert_eq!(rb.peek_at(cursor), None);
         assert_eq!(cursor, rb.write_seq());
+    }
+
+    #[test]
+    fn wraparound_near_u64_max_preserves_fifo_and_cursors() {
+        let mut rb = WmiRingBuffer::new();
+        rb.write_seq = u64::MAX - 2;
+        let start_cursor = rb.write_seq();
+
+        for i in 0..6u32 {
+            assert!(rb.push(WmiEvent {
+                timestamp_ns: 1000 + u64::from(i),
+                code: 0x10 + i,
+                payload: i,
+            }));
+        }
+        assert_eq!(rb.len(), 6);
+        assert_eq!(rb.write_seq(), 3);
+        assert_eq!(rb.oldest_seq(), u64::MAX - 2);
+        assert!(rb.has_data_at(start_cursor));
+
+        let mut cursor = start_cursor;
+        for i in 0..6u32 {
+            let (ev, next_seq, skipped) = rb.peek_at(cursor).expect("event expected across wrap");
+            assert_eq!(ev.code, 0x10 + i);
+            assert_eq!(skipped, 0);
+            cursor = next_seq;
+        }
+        assert_eq!(cursor, rb.write_seq());
+        assert_eq!(rb.peek_at(cursor), None);
+        assert!(!rb.has_data_at(cursor));
     }
 }

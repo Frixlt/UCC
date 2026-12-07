@@ -324,6 +324,27 @@ impl Inou0000AcpiBridge<Tier1EcModel> {
         self.ingest_actuator_events_inner(&events, None)?;
         Ok(events)
     }
+
+    /// Physical-priority thermal step (`HA3-05`): always executes autonomous EC thermal override
+    /// even if the host WMI notification queue is full (returning `wmi_dropped = true` instead of
+    /// blocking EC safety response).
+    pub fn step_thermal_autonomous_priority(
+        &mut self,
+        boot_ns: u64,
+        cpu_temp_c: u8,
+        gpu_temp_c: u8,
+    ) -> Result<(Vec<TimestampedActuatorEvent>, bool), AcpiError> {
+        let events = self.backend.step_thermal(boot_ns, cpu_temp_c, gpu_temp_c)?;
+        if boot_ns > self.boot_ns {
+            self.boot_ns = boot_ns;
+        }
+        let wmi_dropped = match self.ingest_actuator_events_inner(&events, None) {
+            Ok(()) => false,
+            Err(AcpiError::WmiQueueFull { .. }) => true,
+            Err(other) => return Err(other),
+        };
+        Ok((events, wmi_dropped))
+    }
 }
 
 impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {

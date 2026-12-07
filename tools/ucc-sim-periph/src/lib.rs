@@ -551,6 +551,17 @@ impl BoundedInputPipeline {
     }
 
     /// Produces a deterministic tail-latency & reliability report (fail-closed when empty).
+    /// Releases sequence tracking state for a permanently unplugged `device_id` so long-running
+    /// hotplug soak tests do not exhaust `MAX_TRACKED_DEVICES`.
+    pub fn forget_device(&mut self, device_id: u32) {
+        if let Some((last_id, _)) = self.last_device {
+            if last_id == device_id {
+                self.last_device = None;
+            }
+        }
+        self.last_seq_by_device.remove(&device_id);
+    }
+
     #[must_use]
     pub fn report(&self) -> InputPipelineReport {
         if self.latencies_ns.is_empty() || self.total_processed == 0 {
@@ -1001,5 +1012,27 @@ mod tests {
         let trail = run_8000hz_workload(1, InputPipelineConfig::default(), 200_000, 2).unwrap();
         assert_eq!(trail.max_ns, 200_000);
         assert!(trail.within_budget);
+    }
+
+    #[test]
+    fn ha3_12_hotplug_forget_device_prevents_tracked_device_exhaustion() {
+        let mut pipe = BoundedInputPipeline::new(InputPipelineConfig::default()).unwrap();
+        for id in 0..(MAX_TRACKED_DEVICES as u32 + 64) {
+            let mut dev = VirtualPeripheral::new(
+                id,
+                "hotplug-kbd",
+                PeripheralTransport::UsbHid,
+                TargetOs::Linux,
+            );
+            let frame = dev
+                .emit_key_event(u64::from(id) * 125_000, 0x001E, true)
+                .unwrap();
+            pipe.ingest(frame).expect("ingest within cap");
+            let _ = pipe.process_batch(u64::from(id) * 125_000 + 10_000, 1);
+            pipe.forget_device(id);
+        }
+        let rep = pipe.report();
+        assert_eq!(rep.total_dropped, 0);
+        assert_eq!(rep.total_processed, MAX_TRACKED_DEVICES as u64 + 64);
     }
 }

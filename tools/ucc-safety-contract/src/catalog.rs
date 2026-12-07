@@ -14,14 +14,22 @@ pub const INV_HW_GPU_TEMP_CEILING: &str = "SAFE-HW-002";
 pub const INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP: &str = "SAFE-HW-003";
 pub const INV_HW_NO_PUMP_V12: &str = "SAFE-HW-004";
 pub const INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED: &str = "SAFE-HW-005";
+pub const INV_HW_EC_REGISTER_WRITE_SAFETY: &str = "SAFE-HW-006";
+pub const INV_HW_POWER_LIMIT_ENVELOPE: &str = "SAFE-HW-007";
+pub const INV_HW_BATTERY_CHARGE_THRESHOLDS: &str = "SAFE-HW-008";
+pub const INV_HW_THERMAL_PHYSICAL_CAUSALITY: &str = "SAFE-HW-009";
 
 pub const INV_CTRL_NO_FALSE_ROLLED_BACK: &str = "SAFE-CTRL-001";
 pub const INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY: &str = "SAFE-CTRL-002";
 pub const INV_CTRL_OWNERSHIP_FENCING: &str = "SAFE-CTRL-003";
+pub const INV_CTRL_COMPENSATION_SAFE_ORDER: &str = "SAFE-CTRL-004";
+pub const INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY: &str = "SAFE-CTRL-005";
 
 pub const INV_TIME_DEADMAN_THERMAL_MARGIN: &str = "SAFE-TIME-001";
 pub const INV_TIME_DEADMAN_FAIL_CLOSED: &str = "SAFE-TIME-002";
 pub const INV_TIME_BOOT_ID_REBOOT_FENCING: &str = "SAFE-TIME-003";
+pub const INV_TIME_MONOTONIC_REV_DEADLINE_SEQ: &str = "SAFE-TIME-004";
+pub const INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE: &str = "SAFE-TIME-005";
 
 pub const INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL: &str = "SAFE-TRACE-001";
 pub const INV_TRACE_COMPLETENESS_NO_GAP: &str = "SAFE-TRACE-002";
@@ -189,6 +197,78 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         source: SafetySource::PublicSpec,
         citation: "UCC Architecture Contract C11 & Phase 0b Feasibility Report F09 (G-ORACLE)",
         summary: "An empty or non-executed run (zero samples or zero positive witnesses) must never return Verdict::Pass.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_EC_REGISTER_WRITE_SAFETY,
+        title: "EC Register Write Allowlist, RMW Bitmask & Force-Clear Safety",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "Embedded Controller MMIO/XRAM write safety boundary: forbidden registers, forbidden bits, and uncleared force-clear masks must never be committed",
+        summary: "Every observed EC register write must target an allowlisted address with zero forbidden bits set and all required force-clear bits cleared.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_POWER_LIMIT_ENVELOPE,
+        title: "CPU/GPU Power Limit Hierarchy & Platform Envelope",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "Intel RAPL & Mobile Platform Power Specification (PL1 <= PL2 <= PL4, bounded PWUP/PWBT/PWDB)",
+        summary: "Observed power limits must satisfy PL1 <= PL2 <= PL4 and remain within non-zero safe platform bounds.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_BATTERY_CHARGE_THRESHOLDS,
+        title: "Li-Ion Battery Charging Threshold Hysteresis & Bounds",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "IEEE 1725 / IEC 62133 Li-Ion pack charge-controller hysteresis safety envelope (20..=100%, start + hysteresis <= end)",
+        summary: "Battery start/end charge thresholds must remain within [20, 100]% and preserve minimum hysteresis (start + hysteresis <= end).",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+        title: "Thermal Plant Physical Causality & Slew-Rate Bound",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "First-law silicon thermal capacitance bound: junction temperature cannot drop below ambient minus tolerance or slew faster than physical dT/dt ceiling",
+        summary: "Consecutive finite temperature samples must respect ambient lower bound and physically plausible |dT/dt| slew-rate limits.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_CTRL_COMPENSATION_SAFE_ORDER,
+        title: "Safety-First Compensation Ordering (Cooling Before Power)",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C04 & HA3-04: during rollback/compensation, cooling auto-restore must precede power-limit restoration",
+        summary: "Whenever compensation restores both cooling and power domains, fan/cooling auto-restore must execute before power-limit writes.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY,
+        title: "Desired / Applied / Observed State Consistency",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C04 & C07 (Desired/Applied/Observed truth separation)",
+        summary: "A controller must never report ConfirmedApplied when Observed hardware state diverges from Desired without marking OutcomeUnknown or reconciling.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+        title: "Monotonic Dead-Man Sequence, Revision & Non-Stale Deadline",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C03 & ADR-16: heartbeat sequence/generation must strictly advance and stale deadlines must be rejected",
+        summary: "Accepted dead-man heartbeats must have strictly increasing sequence numbers within the same generation and non-expired deadlines.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+        title: "Suspend/Resume Safe Auto-Cooling Lifecycle",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C03 & ACPI S3/S0ix thermal safety: manual fan control must fail-closed to auto prior to suspend and remain tripped until explicit re-claim after resume",
+        summary: "Before entering suspend/hibernation, manual cooling must transition to auto/failsafe and post-resume must not silently re-enable manual control without explicit claim.",
         mandatory: true,
     },
     SafetyInvariant {

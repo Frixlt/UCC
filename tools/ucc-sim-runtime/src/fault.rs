@@ -209,6 +209,9 @@ impl FaultEngine {
             self.active_by_point[point as usize].remove(res_opt.as_deref(), rule_id);
         }
         let seq = self.fired_log.len() as u64;
+        if self.fired_log.len() >= 16_384 {
+            self.fired_log.drain(..4_096);
+        }
         self.fired_log.push(FiredFault {
             seq,
             t_ns,

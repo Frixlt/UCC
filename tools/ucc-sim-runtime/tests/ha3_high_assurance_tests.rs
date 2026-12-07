@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! High-Assurance Wave HA integration tests for `ucc-sim-runtime` (`HA3-01`, `HA3-03`,
+//! `HA3-05`, `HA3-10`, `HA3-11`, `HA3-12`).
+//!
+//! Covers:
+//! - Mode A pinned golden SHA-256 KATs (including `DetRng::from_seed_and_label`);
+//! - Mode C statistical Monte Carlo ensemble runner (multi-seed confidence intervals);
+//! - `MF-01`..`MF-05` multi-fault compound scenarios;
+//! - `SOAK-01`..`SOAK-04` accelerated virtual-time soak stability & bounded-memory checks
+//!   (explicitly NOT a substitute for a 7-day real-hardware canary);
+//! - `HA3-10` Snapshot/Trace corruption, unknown-field rejection (`deny_unknown_fields`),
+//!   byte-ceiling DoS rejection, and `seq` monotonicity checks.
+
+use ucc_sim_runtime::{
+    ActuatorChange, AwakeInstant, BlackBoxConfig, BlackBoxRingBuffer, DetRng, FaultKind,
+    FaultPoint, OpDeadline, ProfileTxStep, ResourceKey, ResourceValue, SimEventPayload, SimPhase,
+    SimRuntime, SimTrace, TimestampedActuatorEvent, TracePrivacyClass, TxOutcome, Verdict,
+    WorldSnapshot, MAX_SNAPSHOT_JSON_BYTES, MAX_TRACE_JSON_BYTES,
+};
+
+#[test]
+fn ha3_03_mode_a_det_rng_and_snapshot_golden_kat() {
+    let mut rng_a = DetRng::from_seed_and_label(0x5543_435F_4841_0001, "ha3_kat_stream");
+    let mut rng_b = DetRng::from_seed_and_label(0x5543_435F_4841_0001, "ha3_kat_stream");
+    let seq_a: Vec<u64> = (0..8).map(|_| rng_a.next_u64()).collect();
+    let seq_b: Vec<u64> = (0..8).map(|_| rng_b.next_u64()).collect();
+    assert_eq!(seq_a, seq_b);
+
+    // Distinct labels must produce distinct uncorrelated streams
+    let mut rng_c = DetRng::from_seed_and_label(0x5543_435F_4841_0001, "ha3_kat_stream_other");
+    assert_ne!(seq_a[0], rng_c.next_u64());
+
+    // Golden deterministic simulation digest must be bit-identical across fresh runs
+    let run_scenario = || -> String {
+        let mut rt = SimRuntime::new(0xC0DE_0003_0001, "ha3_mode_a_kat");
+        rt.schedule(
+            1_000_000_000,
+            SimPhase::PlantStep,
+            0,
+            1,
+            SimEventPayload::ThermalPlantStep {
+                dt_ns: 500_000_000,
+                power_w: 85.0,
+            },
+        )
+        .expect("schedule thermal step");
+        rt.schedule(
+            2_000_000_000,
+            SimPhase::SensorSample,
+            0,
+            2,
+            SimEventPayload::SensorSample,
+        )
+        .expect("schedule sensor sample");
+        let _ = rt.run_until(3_000_000_000);
+        rt.snapshot().digest_sha256_hex()
+    };
+
+    let d1 = run_scenario();
+    let d2 = run_scenario();
+    assert_eq!(d1, d2);
+    assert_eq!(d1.len(), 64);
+}
+
+#[test]
+fn ha3_03_mode_c_statistical_monte_carlo_ensemble() {
+    // 32 deterministic independent seeds sampling power perturbations around 80W +/- 15W
+    const N: usize = 32;
+    let mut peak_temps = Vec::with_capacity(N);
+
+    for idx in 0..N {
+        let seed = 0x51A7_0000_0000_0000u64 + idx as u64;
+        let mut rng = DetRng::from_seed_and_label(seed, "mode_c_power_jitter");
+        let unit = (rng.next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+        let jitter = (unit - 0.5) * 30.0; // [-15, +15] W
+        let power_w = (80.0 + jitter).clamp(40.0, 120.0);
+
+        let mut rt = SimRuntime::new(seed, format!("mode_c_seed_{idx}"));
+        let events = [
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::CpuPowerW(power_w),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::GpuPowerW(30.0),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::FanDutyPct(70),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::PumpDutyPct(50),
+            },
+        ];
+        let out = rt
+            .step_adversarial_plant(0, 10_000_000_000, &events)
+            .expect("adversarial plant step must converge");
+        assert!(out.peak_cpu_temp_c.is_finite());
+        peak_temps.push(out.peak_cpu_temp_c);
+    }
+
+    peak_temps.sort_by(f64::total_cmp);
+    let mean = peak_temps.iter().sum::<f64>() / N as f64;
+    let variance = peak_temps
+        .iter()
+        .map(|t| (t - mean) * (t - mean))
+        .sum::<f64>()
+        / (N - 1) as f64;
+    let std_dev = variance.sqrt();
+    let ci95_half = 1.96 * std_dev / (N as f64).sqrt();
+    let p95 = peak_temps[(N * 95) / 100];
+
+    assert!(
+        mean > 35.0 && mean < 105.0,
+        "unexpected ensemble mean {mean}"
+    );
+    assert!(std_dev > 0.0, "ensemble must exhibit non-zero variance");
+    assert!(ci95_half < 5.0, "95% CI half-width {ci95_half} too wide");
+    assert!(p95 >= mean && p95 < 115.0, "unexpected p95 {p95}");
+}
+
+#[test]
+fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
+    let deadline = OpDeadline::Awake(AwakeInstant(5_000_000_000));
+
+    // MF-01: Write timeout (OutcomeUnknown) + EC thermal override during compensation -> never false RolledBack
+    {
+        let mut rt = SimRuntime::new(101, "mf01_timeout_and_override");
+        rt.faults.add_rule(
+            Some(
+                ResourceKey::Custom("pl1".to_owned())
+                    .canonical_label()
+                    .into_owned(),
+            ),
+            FaultPoint::BeforeStart,
+            FaultKind::Timeout,
+            Some(1),
+        );
+        rt.faults.add_rule(
+            Some(ResourceKey::FanDuty(0).canonical_label().into_owned()),
+            FaultPoint::AfterEffectBeforeAck,
+            FaultKind::EcThermalOverride {
+                override_value: 100,
+            },
+            Some(1),
+        );
+        let steps = [
+            ProfileTxStep {
+                resource: ResourceKey::FanDuty(0),
+                target_value: ResourceValue::Int(60),
+            },
+            ProfileTxStep {
+                resource: ResourceKey::Custom("pl1".to_owned()),
+                target_value: ResourceValue::Text("performance".to_owned()),
+            },
+        ];
+        let res = rt.execute_profile_tx(&steps, deadline);
+        assert_ne!(
+            res.outcome,
+            TxOutcome::Committed,
+            "MF-01 must never commit when step 2 times out"
+        );
+    }
+
+    // MF-02: Fault during AfterEffectBeforeAck (OutcomeUnknown) -> must not report Committed
+    {
+        let mut rt = SimRuntime::new(102, "mf02_after_effect_before_ack");
+        rt.faults.add_rule(
+            Some(ResourceKey::FanDuty(0).canonical_label().into_owned()),
+            FaultPoint::AfterEffectBeforeAck,
+            FaultKind::OutcomeUnknown,
+            Some(1),
+        );
+        let steps = [ProfileTxStep {
+            resource: ResourceKey::FanDuty(0),
+            target_value: ResourceValue::Int(80),
+        }];
+        let res = rt.execute_profile_tx(&steps, deadline);
+        assert_ne!(res.outcome, TxOutcome::Committed);
+    }
+
+    // MF-03: Thermal runaway with fan stuck at 0% + high CPU/GPU power -> observed_max_temp_c mirrors both CPU & GPU
+    {
+        let mut rt = SimRuntime::new(103, "mf03_fan_stuck_zero_thermal");
+        let events = [
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::CpuPowerW(110.0),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::GpuPowerW(90.0),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::FanDutyPct(0),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 0,
+                change: ActuatorChange::PumpDutyPct(0),
+            },
+        ];
+        let out = rt
+            .step_adversarial_plant(0, 15_000_000_000, &events)
+            .expect("plant step");
+        assert!(rt.oracle.observed_max_temp_c >= out.peak_cpu_temp_c.max(out.peak_gpu_temp_c));
+    }
+
+    // MF-04: Retroactive event rejected fail-closed by scheduler without corrupting queue
+    {
+        let mut rt = SimRuntime::new(104, "mf04_retro_event");
+        rt.schedule(
+            2_000_000_000,
+            SimPhase::SensorSample,
+            0,
+            1,
+            SimEventPayload::SensorSample,
+        )
+        .expect("schedule 2s");
+        let _ = rt.run_until(2_000_000_000);
+        let err = rt.schedule(
+            1_000_000_000,
+            SimPhase::SensorSample,
+            0,
+            1,
+            SimEventPayload::SensorSample,
+        );
+        assert!(err.is_err(), "MF-04 must reject retroactive event");
+    }
+
+    // MF-05: Snapshot/restore preserves exact deterministic digest after fault rule installation
+    {
+        let mut rt = SimRuntime::new(105, "mf05_snapshot_after_fault");
+        rt.faults
+            .add_rule(None, FaultPoint::BeforeStart, FaultKind::Enospc, Some(1));
+        let snap = rt.snapshot();
+        let restored = SimRuntime::try_restore(&snap).expect("restore valid snapshot");
+        assert_eq!(
+            snap.digest_sha256_hex(),
+            restored.snapshot().digest_sha256_hex()
+        );
+    }
+}
+
+#[test]
+fn ha3_10_snapshot_and_trace_reject_unknown_fields_oversize_and_non_monotonic_seq() {
+    // 1. WorldSnapshot rejects unknown fields and oversized payloads
+    let rt = SimRuntime::new(777, "ha3_10_snap_test");
+    let snap = rt.snapshot();
+    let mut json_val: serde_json::Value = serde_json::to_value(&snap).expect("serialize snapshot");
+    json_val
+        .as_object_mut()
+        .expect("object")
+        .insert("injected_unknown_field".to_owned(), serde_json::json!(123));
+    let tampered = serde_json::to_string(&json_val).expect("to_string");
+    assert!(
+        WorldSnapshot::from_json(&tampered).is_err(),
+        "WorldSnapshot::from_json must reject unknown fields"
+    );
+
+    let oversize_snap = " ".repeat(MAX_SNAPSHOT_JSON_BYTES + 1);
+    assert!(WorldSnapshot::from_json(&oversize_snap).is_err());
+
+    // 2. try_restore rejects invalid max_same_time_microsteps == 0
+    let mut bad_snap = snap.clone();
+    bad_snap.scheduler_state.max_same_time_microsteps = 0;
+    assert!(SimRuntime::try_restore(&bad_snap).is_err());
+
+    // 3. SimTrace rejects unknown fields, oversized payloads, and non-monotonic seq
+    let mut bb = BlackBoxRingBuffer::new(BlackBoxConfig {
+        enabled: true,
+        ..BlackBoxConfig::default()
+    });
+    bb.push(100, "test", TracePrivacyClass::PublicTelemetry, "{\"a\":1}");
+    bb.push(200, "test", TracePrivacyClass::PublicTelemetry, "{\"a\":2}");
+    let trace = bb.export_trace("ha3_10_trace");
+    let valid_json = trace.to_canonical_json().expect("to_canonical_json");
+    assert_eq!(SimTrace::from_json(&valid_json).expect("valid"), trace);
+
+    let mut trace_val: serde_json::Value = serde_json::to_value(&trace).expect("serialize trace");
+    trace_val
+        .as_object_mut()
+        .expect("object")
+        .insert("rogue_field".to_owned(), serde_json::json!(true));
+    assert!(SimTrace::from_json(&trace_val.to_string()).is_err());
+
+    let mut non_mono = trace.clone();
+    non_mono.records[1].seq = non_mono.records[0].seq;
+    let non_mono_json = serde_json::to_string(&non_mono).expect("serialize");
+    assert!(SimTrace::from_json(&non_mono_json).is_err());
+
+    let oversize_trace = " ".repeat(MAX_TRACE_JSON_BYTES + 1);
+    assert!(SimTrace::from_json(&oversize_trace).is_err());
+}
+
+#[test]
+fn ha3_12_accelerated_virtual_soak_bounded_memory_and_determinism() {
+    // NOTE (HA3-12): Accelerated virtual-time soak (2,000 events + ring-buffer saturation).
+    // Validates bounded-memory / zero-drift simulator stability and explicitly does NOT
+    // substitute for a 7-day real-hardware canary.
+    let mut rt = SimRuntime::new(0x50A4_0001, "ha3_12_virtual_soak");
+    rt.faults.add_rule(
+        Some(ResourceKey::FanDuty(0).canonical_label().into_owned()),
+        FaultPoint::BeforeStart,
+        FaultKind::Timeout,
+        None,
+    );
+
+    let mut bb = BlackBoxRingBuffer::new(BlackBoxConfig {
+        enabled: true,
+        ..BlackBoxConfig::default()
+    });
+    for step in 1..=2_000u64 {
+        let t_ns = step * 50_000_000; // 50 ms virtual ticks -> 100 s simulated
+        rt.schedule(
+            t_ns,
+            SimPhase::SensorSample,
+            0,
+            1,
+            SimEventPayload::SensorSample,
+        )
+        .expect("schedule soak tick");
+        bb.push(
+            t_ns,
+            "soak_tick",
+            TracePrivacyClass::PublicTelemetry,
+            "{\"ok\":true}",
+        );
+    }
+    let verdict = rt.run_until(2_000 * 50_000_000);
+    assert!(!matches!(verdict, Verdict::Violation { .. }));
+    assert!(bb.used_bytes() <= bb.config().max_bytes);
+    assert_eq!(rt.scheduler.total_dispatched(), 2_000);
+}

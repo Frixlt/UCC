@@ -55,7 +55,11 @@ impl Default for OracleState {
 }
 
 /// Unified canonical Mode A `WorldSnapshot` with all 8 mandatory sections (P0-04 / C09).
+/// Hard pre-parse byte ceiling for [`WorldSnapshot::from_json`] (HA3-10 / HA3-11).
+pub const MAX_SNAPSHOT_JSON_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorldSnapshot {
     pub schema_version: u32,
     pub hardware_state: HardwareState,
@@ -86,5 +90,25 @@ impl WorldSnapshot {
     /// Computes the lowercase 64-character hex SHA-256 digest of the canonical snapshot.
     pub fn digest_sha256_hex(&self) -> String {
         digest_to_hex(&self.digest_sha256())
+    }
+
+    /// Parses and schema-checks a canonical JSON [`WorldSnapshot`] with a pre-parse byte cap
+    /// and strict unknown-field rejection (`#[serde(deny_unknown_fields)]`).
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_SNAPSHOT_JSON_BYTES {
+            return Err(format!(
+                "WorldSnapshot JSON payload {} bytes exceeds ceiling {MAX_SNAPSHOT_JSON_BYTES} bytes",
+                raw.len()
+            ));
+        }
+        let snap: Self = serde_json::from_str(raw)
+            .map_err(|e| format!("WorldSnapshot deserialization failed: {e}"))?;
+        if snap.schema_version != WORLD_SNAPSHOT_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported WorldSnapshot schema_version {} (expected {WORLD_SNAPSHOT_SCHEMA_VERSION})",
+                snap.schema_version
+            ));
+        }
+        Ok(snap)
     }
 }

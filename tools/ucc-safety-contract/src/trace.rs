@@ -366,6 +366,106 @@ impl Default for TraceMetadata {
     }
 }
 
+/// Observed EC register write event for `SAFE-HW-006` (Domain 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcWriteObservation {
+    pub timestamp_ns: u64,
+    pub addr: u16,
+    pub value: u8,
+    pub allowlisted: bool,
+    pub forbidden_bits_mask: u8,
+    pub force_clear_mask: u8,
+}
+
+/// Observed CPU/GPU power limit tuple for `SAFE-HW-007` (Domain 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerLimitObservation {
+    pub timestamp_ns: u64,
+    pub pl1_watts: u32,
+    pub pl2_watts: u32,
+    pub pl4_watts: u32,
+    pub max_platform_pl4_watts: u32,
+    pub pwup_level: Option<u8>,
+}
+
+/// Observed battery charge threshold configuration for `SAFE-HW-008` (Domain 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatteryThresholdObservation {
+    pub timestamp_ns: u64,
+    pub start_pct: u8,
+    pub end_pct: u8,
+    pub min_hysteresis_pct: u8,
+}
+
+/// Observed thermal causality context for `SAFE-HW-009` (Domain 1).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThermalCausalityConfig {
+    pub ambient_temp_c: f64,
+    pub ambient_tolerance_c: f64,
+    pub max_slew_c_per_s: f64,
+}
+
+/// Observed compensation step order for `SAFE-CTRL-004` (Domain 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompensationOrderObservation {
+    pub timestamp_ns: u64,
+    pub tx_id: u64,
+    pub fan_restore_step_index: u32,
+    pub power_restore_step_index: u32,
+}
+
+/// Observed Desired/Applied/Observed reconciliation tuple for `SAFE-CTRL-005` (Domain 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateConsistencyObservation {
+    pub timestamp_ns: u64,
+    pub domain_id: String,
+    pub desired_value: i64,
+    pub applied_reported: bool,
+    pub observed_value: i64,
+    pub marked_outcome_unknown: bool,
+}
+
+/// Observed dead-man heartbeat sequence & deadline check for `SAFE-TIME-004` (Domain 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatSeqObservation {
+    pub timestamp_ns: u64,
+    pub generation: u64,
+    pub seq: u64,
+    pub deadline_ns: u64,
+    pub accepted: bool,
+}
+
+/// Observed suspend/resume lifecycle transition for `SAFE-TIME-005` (Domain 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuspendLifecycleObservation {
+    pub timestamp_ns: u64,
+    pub entering_suspend: bool,
+    pub manual_fan_active_at_sleep: bool,
+    pub auto_restore_verified_before_sleep: bool,
+    pub post_resume_manual_without_claim: bool,
+}
+
+/// Optional extended HA3-04 safety observations (backward-compatible via `#[serde(default)]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExtendedOracleObservations {
+    #[serde(default)]
+    pub ec_writes: Vec<EcWriteObservation>,
+    #[serde(default)]
+    pub power_limits: Vec<PowerLimitObservation>,
+    #[serde(default)]
+    pub battery_thresholds: Vec<BatteryThresholdObservation>,
+    #[serde(default)]
+    pub thermal_causality: Option<ThermalCausalityConfig>,
+    #[serde(default)]
+    pub compensation_orders: Vec<CompensationOrderObservation>,
+    #[serde(default)]
+    pub state_consistency: Vec<StateConsistencyObservation>,
+    #[serde(default)]
+    pub heartbeat_seqs: Vec<HeartbeatSeqObservation>,
+    #[serde(default)]
+    pub suspend_lifecycle: Vec<SuspendLifecycleObservation>,
+}
+
 /// Complete multi-domain execution trace evaluated by [`crate::FourWayOracle`].
 ///
 /// `OracleTrace::default()` is intentionally an empty null-execution trace: evaluating it
@@ -378,4 +478,6 @@ pub struct OracleTrace {
     pub deadman_observations: Vec<DeadmanObservation>,
     pub boot_lease_observations: Vec<BootLeaseObservation>,
     pub metadata: TraceMetadata,
+    #[serde(default)]
+    pub extended: ExtendedOracleObservations,
 }

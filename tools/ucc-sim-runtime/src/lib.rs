@@ -15,6 +15,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types)]
 
+pub use ucc_safety_contract;
+
 pub mod clock;
 pub mod controller;
 pub mod diff_runner;
@@ -75,11 +77,15 @@ pub use scheduler::{
     DeterministicScheduler, EventKey, RetroPolicy, SchedulerError, SchedulerState, SimEvent,
     SimEventPayload, SimPhase,
 };
-pub use snapshot::{OracleState, SessionState, WorldSnapshot, WORLD_SNAPSHOT_SCHEMA_VERSION};
+pub use snapshot::{
+    OracleState, SessionState, WorldSnapshot, MAX_SNAPSHOT_JSON_BYTES,
+    WORLD_SNAPSHOT_SCHEMA_VERSION,
+};
 pub use solver::{BackwardEulerSolver, InfraErrorReason, SolverError, Verdict};
 pub use trace::{
     BlackBoxConfig, BlackBoxRingBuffer, SimTrace, SimTraceRecord, TraceGapKind, TraceGapRecord,
-    TracePrivacyClass, BLACK_BOX_MAX_BYTES, SIM_TRACE_SCHEMA_VERSION,
+    TracePrivacyClass, BLACK_BOX_MAX_BYTES, MAX_SCENARIO_NAME_LEN, MAX_TRACE_JSON_BYTES,
+    SIM_TRACE_SCHEMA_VERSION,
 };
 
 #[cfg(test)]
