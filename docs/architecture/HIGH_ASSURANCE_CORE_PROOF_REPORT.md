@@ -2,7 +2,7 @@
 
 > **Ownership & Sign-off Notice:** Authored by **Agent 1 (Core & Hardware Engineering)** on branch `ha/agent1-core-v1.2.0` (base `origin/phase3/v1.2.0` @ `b3e1509`; verified against `origin/phase3/v1.2.0` @ `2137c63` and `origin/ha/agent3-core-v1.2.0` @ `157df7e`). Requires architecture documentation owner sign-off prior to merge.
 >
-> **Scope & Honesty Principle:** Every claim below is bound to exact commit **`8ca02e8`** and explicitly classified by its actual evidence tier (`FORMALLY PROVEN`, `BOUNDED MODEL CHECKED`, `EXHAUSTIVELY TESTED IN DECLARED DOMAIN`, `SCENARIO TESTED`, `STATICALLY REVIEWED`, `BENCHMARKED`, `HARDWARE VERIFIED`, `UNVERIFIED`, `BLOCKED`). Bounded models and software-only benchmarks are never represented as unbounded proofs, physical hardware measurements, or hard real-time WCET guarantees.
+> **Scope & Honesty Principle:** Every claim below is bound to exact commit **`ab016ef`** and explicitly classified by its actual evidence tier (`FORMALLY PROVEN`, `BOUNDED MODEL CHECKED`, `EXHAUSTIVELY TESTED IN DECLARED DOMAIN`, `SCENARIO TESTED`, `STATICALLY REVIEWED`, `BENCHMARKED`, `HARDWARE VERIFIED`, `UNVERIFIED`, `BLOCKED`). Bounded models and software-only benchmarks are never represented as unbounded proofs, physical hardware measurements, or hard real-time WCET guarantees.
 
 ---
 
@@ -12,7 +12,7 @@
 | :--- | :--- |
 | **Branch** | `ha/agent1-core-v1.2.0` (not self-merged) |
 | **Wave HA Closure Commit** | `9570810` |
-| **Wave HA+ Verified Code & Suites Commit** | `8ca02e8` |
+| **Wave HA+ Verified Code & Suites Commit** | `ab016ef` (initial Wave HA+ commit: `8ca02e8`) |
 | **Latest `origin/phase3/v1.2.0` Checked** | `2137c63` (0 files modified in Agent 1's 5 crates -> 0 merge conflicts) |
 | **Latest `origin/ha/agent3-core-v1.2.0` Checked** | `157df7e` (Agent 3 Wave HA simulation/oracle/kernel report) |
 | **Host Environment** | `Linux ace 6.12.105+ x86_64`, `Intel(R) Xeon(R) Platinum 8481C` (2 vCPU), `rustc 1.99.1 (58cf8f9c3 2026-10-13)` |
@@ -21,15 +21,15 @@
 
 ## 2. HA+-01 — Genuine Explicit-State Model Checking & External Proof Harnesses
 
-### 2.1 Executed Deterministic Explicit-State BFS Models (`crates/ucc-daemon-core/tests/ha_plus_model_checker.rs` @ `8ca02e8`)
+### 2.1 Executed Deterministic Explicit-State Models (`crates/ucc-daemon-core/tests/ha_plus_model_checker.rs` @ `ab016ef`)
 
 All 5 models execute deterministically with **0 `thread::sleep()`** and **0 OS scheduler dependence**, enumerating every reachable state or execution trace within explicitly declared finite bounds:
 
 | Model | Target Production Code | Explicit State / Depth Bounds | Visited States / Executions | Transitions | Verified Properties | Evidence Tier |
 | :--- | :--- | :--- | :---: | :---: | :--- | :---: |
-| **Model 1 (`ArbiterModelState`)** | `arbiter.rs`, `arbiter_queue.rs` | `epoch <= 3`, `q_p0 <= 2`, `q_p1 <= 2`, `q_p3 <= 1`, `q_p4 <= 1`, `enqueues <= 4`, `fences <= 2`, anti-starvation budgets `2`/`3` | **4,179 states** | **9,483** (`max_depth = 13`, `864` P0 checks, `2,432` fence rejects) | Generation fencing, P0 preemption, no lost wakeup, deadlock freedom, ABA resistance (`epoch' > epoch`), bounded starvation counters | **BOUNDED MODEL CHECKED** |
-| **Model 2 (`StateStore` BFS)** | `state.rs` (live production `StateStore`) | All `6^4` 4-step interleavings of `CommitAt` and `PatchP4` | **1,296 executions** | 5,184 ops (`depth = 4`) | `published_revision` strict monotonicity, RYW preservation, stale/out-of-order P4 rejection | **EXHAUSTIVELY TESTED IN DECLARED DOMAIN** |
-| **Model 3 (`LeaseManager` BFS)** | `lease.rs`, `lease_ops.rs` (live production `LeaseManager`) | All `6^4` 4-step interleavings of `Acquire{User,Auto,Safety}`, `RevokeSession`, `RenewUser`, `AdvancePastTtl` | **1,296 executions** | 5,184 ops (`depth = 4`) | Session anti-resurrection, `Safety` priority dominance, expired `renew` rejection | **EXHAUSTIVELY TESTED IN DECLARED DOMAIN** |
+| **Model 1 (`ArbiterModelState` BFS)** | `arbiter.rs`, `arbiter_queue.rs` | `epoch <= 3`, `q_p0 <= 2`, `q_p1 <= 2`, `q_p3 <= 1`, `q_p4 <= 1` (all with `issued_epoch`), `enqueues <= 4`, `fences <= 2`, anti-starvation budgets `2`/`3` | **5,223 states** | **10,982** (`max_depth = 13`, `1,146` P0 checks, `3,189` fence rejects) | Generation & P0-latch fencing, P0 preemption, no lost wakeup, deadlock freedom, ABA resistance (`epoch' > epoch`), non-vacuous anti-starvation transition checks | **BOUNDED MODEL CHECKED** |
+| **Model 2 (`StateStore` 4-step exhaustive traces)** | `state.rs` (live production `StateStore`) | All `6^4` 4-step interleavings of `CommitAt` and `PatchP4` | **1,296 executions** | 5,184 ops (`depth = 4`) | `published_revision` strict monotonicity, RYW preservation, stale/out-of-order P4 rejection | **EXHAUSTIVELY TESTED IN DECLARED DOMAIN** |
+| **Model 3 (`LeaseManager` 4-step exhaustive traces)** | `lease.rs`, `lease_ops.rs` (live production `LeaseManager`) | All `6^4` 4-step interleavings of `Acquire{User,Auto,Safety}`, `RevokeSession`, `RenewUser`, `AdvancePastTtl` | **1,296 executions** | 5,184 ops (`depth = 4`) | Session anti-resurrection, `Safety` priority dominance, expired `renew` rejection | **EXHAUSTIVELY TESTED IN DECLARED DOMAIN** |
 | **Model 4 (`IdemModelState`)** | `idempotency.rs`, `executor.rs:541-599` | 2 concurrent clients, 1 shared key, matching & conflicting digests, abort & bounded timeout | **37 states** | **46** (`max_depth = 4`) | At-most-once execution (`hw_exec_count <= 1`), conflict mutual exclusion, deadlock freedom | **BOUNDED MODEL CHECKED** |
 | **Model 5 (`WriteState` 2-Step BFS)** | `ucc-core/src/execution.rs` (live `WriteState`) | Full `11 × 11` 2-operation `WriteState` product graph | **121 states** | **308** | C05 `allows_rolled_back_outcome()` soundness on every reachable `(op0, op1)` pair | **FORMALLY PROVEN** (complete finite graph) |
 
@@ -50,7 +50,7 @@ External binaries (`tlc`/`tla2tools.jar`, `cargo-kani`, `loom`, `shuttle`, `stat
 
 ## 3. HA+-02 — Timing-Dependence Audit & Elimination
 
-Audited all `sleep()` calls across tests in all 5 Agent 1 crates (`20` raw text hits; `4` were method names `on_prepare_for_sleep`, leaving `16` actual sleep calls):
+Audited all `sleep()` calls across tests in all 5 Agent 1 crates (`11` actual `sleep()` calls in test code at `9570810`: `3` synchronization sleeps in `ha_formal_model_check.rs` + `8` real-timeout sleeps in `ucc-hardware` tests):
 
 | Location | Prior Role | Action Taken (`8ca02e8`) | Status |
 | :--- | :--- | :--- | :---: |
@@ -72,12 +72,12 @@ Audited all `sleep()` calls across tests in all 5 Agent 1 crates (`20` raw text 
 | **C04** | Readback verification, reverse-order compensation, no blind rollback on `Unknown` | `tx.rs:111,244,577`, `cpu/worker.rs:251`, `controllers.rs` | `tx_fault_matrix_and_journal`, `ha_plus_04_tx_compensation` | `tx_fault_matrix_and_journal` (`ReadbackMismatch`, `Timeout`) | `M07`, `M08`, `M09`, `M21`, `M22`, `M32` | **SCENARIO TESTED** | Real multi-register hardware rollback HIL (`UNVERIFIED`) |
 | **C05** | Journal before HW write, 11-state DAG, torn-tail recovery, RYW/stale-P4 guard | `journal.rs:215-445`, `state.rs:656-760`, `execution.rs:100-145` | `ha01_p5`, `ha01_p6`, `MODEL2`, `MODEL5` | `ha_plus_05_tx_journal_crash_consistency` | `M10`, `M15`, `M31` (`M16` `UNVERIFIED`) | **EXHAUSTIVELY TESTED IN DECLARED DOMAIN** | Physical power-loss `fsync` (`M16` `UNVERIFIED`), Windows `sync_parent_dir` no-op |
 | **C06** | Pre-auth bounds, privilege elevation, idempotency at-most-once, lease auth & anti-resurrection | `action.rs`, `executor.rs:480-600`, `idempotency.rs`, `lease.rs` | `MODEL3`, `MODEL4`, `ha01_p7`, `ha06_mcdc_d13_d14_d16` | `hardware_port_dispatch`, `executor_eventbus_and_controllers` | `M05`, `M06`, `M17`, `M18`, `M19`, `M20`, `M27`, `M28` | **BOUNDED MODEL CHECKED** | Volatile FIFO eviction of `OutcomeUnknown` in `IdempotencyCache` (v1.5 M19) |
-| **C07** | Sysfs symlink/`O_NOFOLLOW` containment, `ManagePluginReserved` fail-closed | `sysfs.rs:270-515`, `executor_dispatch.rs:647` | `sysfs_failure_matrix` | `test_matrix_path_traversal_prevention` | `M12` | **SCENARIO TESTED** | M17 Plugin Runtime not yet built (v1.3) |
+| **C07** | Sysfs symlink/`O_NOFOLLOW` containment, `ManagePluginReserved` fail-closed | `sysfs.rs:270-515`, `executor_dispatch.rs:664-669` | `sysfs_failure_matrix` | `test_matrix_path_traversal_prevention` | `M12` | **SCENARIO TESTED** | M17 Plugin Runtime not yet built (v1.3) |
 | **C08** | Monotonic `Awake`/`Boot` clocks, `CLOCK_HYGIENE`, boot-ID fencing | `ucc-core/src/clock.rs`, `traits.rs`, `fan_controller.rs:545` | `xtask arch-check` (`117` files, `0` violations) | `clock.rs` zero-boot-ID fail-closed | Static AST gate | **STATICALLY REVIEWED** + **SCENARIO TESTED** | Windows native boot-epoch UUID (v1.4 GA) |
 | **C09** | Zero `unsafe` in core crates; ABI-verified FFI in hardware/lighting | `#![forbid(unsafe_code)]` (3 crates), `sysfs.rs`, `winrt_cooler.rs`, `nvml.rs`, `drm_kms.rs` | `const _: () = assert!(size_of/align_of)` | `sysfs_failure_matrix`, `nvml` mocks | Compiler + static audit | **STATICALLY REVIEWED** | `Miri`/`ASan`/`TSan` (`BLOCKED` -> Agent 4 CI) |
 | **C10** | Charging bounds (`20..=95`/`20..=100`), V12 ban, monotonic fan curves | `charging.rs:149`, `fan.rs:64,205,275`, `action.rs:440,767` | `domain_validation`, `ha11_table_pump` | `test_charging_policy_thresholds`, `test_discrete_pump_codes` | `M11`, `M23` | **SCENARIO TESTED** | Legacy D-Bus/config bounds in Agent 2 (`HA09-4`, `HA-11`) |
 | **C11** | 3s thermal sensor watchdog, `SensorInvalid` recovery (`< 80°C`, omitted-sensor safety) | `telemetry.rs:22,204-240,310-335` | `ha06_mcdc_d6_d7_d8` | `ha06_mcdc_d6_d7_d8` (exact 3s, `80.0°C`, omitted GPU) | `M24`, `M36` | **EXHAUSTIVELY TESTED IN DECLARED DOMAIN** | Unwired in `uccd` (`HA09-2`, Agent 2 P1 Handoff) |
-| **C12** | Bounded event channels (`State:256`, `Edge:64`, `Stream:1`, `Safety:1`), zero dGPU D3cold wakeups | `event_bus.rs`, `nvml.rs:1204` | `executor_eventbus_and_controllers`, `nvml` D3cold tests | `EdgeEmitError::Full`, `NvmlError::GpuSuspended` | Static + unit | **SCENARIO TESTED** | 8000 Hz input data plane deferred to v1.4 M18 |
+| **C12** | Bounded event channels (`State:256`, `Edge:64`, `Stream:1`, `Safety:1`), zero dGPU D3cold wakeups | `event_bus.rs`, `nvml.rs:1208-1210` | `executor_eventbus_and_controllers`, `nvml` D3cold tests | `EdgeEmitError::Full`, `NvmlError::GpuSuspended` | Static + unit | **SCENARIO TESTED** | 8000 Hz input data plane deferred to v1.4 M18 |
 | **C13** | Versioned additive DTOs (`is_compatible_for_read` vs `mutation`), `NO_SIM_DEPS_IN_PROD_LOCK` | `version.rs`, `dto.rs`, `xtask phase3-check` | `ucc-contracts` unit tests, `xtask phase3-check` | `UnsupportedSchemaVersion` | CI gate | **SCENARIO TESTED** | Wire enum `#[serde(other)]` needed before v1.3 Slint |
 
 ---
@@ -85,7 +85,7 @@ Audited all `sleep()` calls across tests in all 5 Agent 1 crates (`20` raw text 
 ## 5. HA+-04 — Expanded Semantic Mutation Corpus (Wave HA + Wave HA+)
 
 - **Wave HA Base Corpus (`M01..M24`, `2647286`):** `22/22` applicable killed (`M02` equivalent, `M16` `UNVERIFIED`).
-- **Re-evaluation of `M02` (`arbiter.rs:540` `p0_latch` check):** Confirmed **EQUIVALENT** under the current `HardwareArbiter` invariant (`Model 1` BFS `InvLatchCoupling` verified across all `4,179` reachable states that `p0_latch == true => ownership != Claimed`, so line 534 always rejects before line 540 is reached). Retained as defense-in-depth.
+- **Re-evaluation of `M02` (`arbiter.rs:548` `p0_latch` check):** Confirmed **EQUIVALENT** under the current `HardwareArbiter` invariant (`Model 1` BFS `InvLatchCoupling` verified across all `5,223` reachable states that `p0_latch == true => ownership != Claimed`, so line `542` always rejects before line `548` is reached). Retained as defense-in-depth.
 - **Status of `M16` (`journal.rs:239` `file.sync_all()`):** Strictly **`UNVERIFIED`** (requires block-layer power-loss injection via `dm-flakey` / `strace` in Agent 4 CI).
 - **Wave HA+ Expansion (`8ca02e8`, complex concurrency/boundary/order mutations):**
 
@@ -93,8 +93,8 @@ Audited all `sleep()` calls across tests in all 5 Agent 1 crates (`20` raw text 
 | :--- | :--- | :--- | :--- | :---: |
 | **M26** | Stale P0 eviction skip under P0 saturation | `arbiter_queue.rs:259` | `ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad` | **KILLED** |
 | **M27** | Single privilege alias removal (`ctgpOffset`) | `ucc-contracts/src/action.rs:1264` | `ha06_mcdc_d13_d14_d16_privilege_and_lease_auth` | **KILLED** |
-| **M28** | Pre-I/O clock used on lease rollback | `executor_dispatch.rs:307` | `ha02_combined_fault_lease_expiry_during_hw_io_does_not_resurrect` | **KILLED** |
-| **M31** | `TxJournal` `WriteState` DAG regression check bypass | `journal.rs:425` | `ha01_p5_write_state_dag_exhaustive_and_journal_transition_soundness` | **KILLED** |
+| **M28** | Pre-I/O clock used on lease rollback | `executor_dispatch.rs:315` | `ha02_combined_fault_lease_expiry_during_hw_io_does_not_resurrect` | **KILLED** |
+| **M31** | `TxJournal` `WriteState` DAG regression check bypass | `journal.rs:421` | `ha01_p5_write_state_dag_exhaustive_and_journal_transition_soundness` | **KILLED** |
 | **M32** | Wrong compensation order (forward `0..len` vs reverse `.rev()`) | `tx.rs:577` | `ha_plus_04_tx_compensation_executes_in_strict_reverse_order` | **KILLED** |
 | **M34** | Exact 3s watchdog boundary (`> -> >=`) at `telemetry.rs:310` & `:330` | `telemetry.rs:310,330` | Double-checked locking equivalent pair: mutating `:330` alone is masked by `:310` early return; mutating contract `>` -> `>=` is killed by `ha06_mcdc_d6_d7_d8` | **EQUIVALENT (SINGLE-SITE)** |
 | **M35** | EWMA thermal spike override bypass (drop `raw_temp.max`) | `ucc-core/src/cooling.rs:348` | `ha09_1_raw_thermal_spike_forbids_zero_fan_duty_at_80c_and_90c` | **KILLED** |
@@ -125,7 +125,7 @@ Audited all `sleep()` calls across tests in all 5 Agent 1 crates (`20` raw text 
 
 ### 7.1 Mandatory Safety Under P0 Queue Saturation (`8ca02e8`)
 - **Defect Discovered & Fixed in Wave HA+:** Previously, `ArbiterLimits::p0_limit` rejected new `P0Safety` requests with `QueueFull` even when all queued P0 entries belonged to a superseded older `epoch` (blocking `LifecycleCoordinator::shutdown()` after `engage_p0_fence`).
-- **Fix (`arbiter_queue.rs:249-268`, `arbiter.rs:638-646,727-734`):** Added `DomainQueue::prune_stale_p0(issued_epoch)` to evict and cancel (`ArbiterError::StaleEpoch`) all older-epoch P0 tasks when `q.p0.len() >= p0_limit`.
+- **Fix (`arbiter_queue.rs:251-267`, `arbiter.rs:648-658,732-738`):** Added `DomainQueue::prune_stale_p0(issued_epoch)` to evict and cancel (`ArbiterError::StaleEpoch`) all older-epoch P0 tasks when `q.p0.len() >= p0_limit`.
 - **Proof (`ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad`):** Saturates `Ec` `q.p0` to `p0_limit = 2` while `Ec` worker is held on a barrier, triggers `LifecycleCoordinator::shutdown()`, verifies stale P0 eviction while the blocker is still held, and confirms full M16 triad (`set_pwup -> set_mode_enable -> set_fans_auto`) completes cleanly (**SCENARIO TESTED** + **M26 KILLED**).
 
 ### 7.2 Multi-Checkpoint Long-Running Soak (`ha_plus_06_long_running_soak_rss_and_thread_stability` @ `8ca02e8`)
@@ -151,23 +151,23 @@ Workload: **100,000 `LeaseManager` acquire+revoke cycles** (repeatedly overflowi
 
 ---
 
-## 9. HA+-08 — Qualified Benchmark Results (`8ca02e8`)
+## 9. HA+-08 — Qualified Benchmark Results (`ab016ef`)
 
-- **Environment:** `Linux ace 6.12.105+ x86_64`, `Intel(R) Xeon(R) Platinum 8481C` (2 vCPU, KVM), `rustc 1.99.1` (`--release`), `loadavg` `0.41 0.14 0.08` (start and end).
-- **Methodology:** Explicit warm-up followed by **5 independent repeated series (`RUNS = 5`)**, reporting mean P50, stddev, 95% Student-$t$ CI ($t_{0.975,4} = 2.776$), and worst-case P95/P99/P99.9/max across series, plus 4-thread concurrent contention.
+- **Environment:** `Linux ace 6.12.105+ x86_64`, `Intel(R) Xeon(R) Platinum 8481C` (2 vCPU, KVM), `rustc 1.99.1` (`--release`), `loadavg` `0.56 0.20 0.15` (start and end).
+- **Methodology:** Explicit warm-up followed by **5 independent repeated series (`RUNS = 5`)**, reporting mean P50, stddev, 95% Student-$t$ CI ($t_{0.975,4} = 2.776$), and nearest-rank ceil worst-case P95/P99/P99.9/max across series. `lifecycle_safe_state_shutdown` isolates `lc.shutdown()` via untimed setup; `arbiter_p2_4threads` uses per-thread warm-up + `Barrier::new(4)` across 5 runs.
 - **Explicit Disclaimer:** All `SOFTWARE_ONLY*` rows exclude physical EC/ACPI/I2C/NVML/BLE hardware latency. Measured maximums are **NOT** hard real-time guarantees or worst-case execution time (WCET) proofs.
 
 | Benchmark | Measurement Scope | Runs × N | P50 Mean ± 95% CI | Worst P95 | Worst P99 | Worst P99.9 | Max |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `state_store_load` | `SOFTWARE_ONLY` | 5 × 5,000 | **43.0 ± 0.0 ns** | 45 ns | 53 ns | 141 ns | 19.40 µs |
-| `state_store_commit_transition` | `SOFTWARE_ONLY` | 5 × 2,000 | **359.2 ± 0.6 ns** | 376 ns | 389 ns | 7.23 µs | 16.67 µs |
-| `arbiter_execute_sync_p2` | `SOFTWARE_ONLY` | 5 × 500 | **8.15 ± 4.06 µs** | 10.72 µs | 16.69 µs | 23.60 µs | 326.5 µs |
-| `arbiter_execute_sync_p0` | `SOFTWARE_ONLY` | 5 × 500 | **6.76 ± 5.09 µs** | 10.60 µs | 16.68 µs | 21.53 µs | 29.67 µs |
-| `lease_acquire_resolve_release` | `SOFTWARE_ONLY` | 5 × 1,000 | **489.2 ± 1.4 ns** | 688 ns | 819 ns | 6.57 µs | 10.16 µs |
-| `action_executor_idempotency_hit` (verified `Applied`) | `SOFTWARE_ONLY` | 5 × 1,000 | **1.40 ± 0.01 µs** | 1.66 µs | 2.54 µs | 11.63 µs | 18.59 µs |
-| `tx_journal_append_batch_fsync` | `OS_FSYNC` | 5 × 40 | **1.50 ± 0.22 ms** | 2.21 ms | 2.59 ms | 2.59 ms | 3.21 ms |
-| `lifecycle_safe_state_shutdown` (`NoopP0Port`) | `SOFTWARE_ONLY_NOOP_PORT` | 5 × 10 | **152.3 ± 15.7 µs** | 232.6 µs | 232.6 µs | 232.6 µs | 328.2 µs |
-| `arbiter_p2_4threads` (4 concurrent callers) | `SOFTWARE_ONLY_CONTENDED` | 1 × 2,000 | **12.42 µs** (P50) | 24.62 µs | 34.76 µs | 147.72 µs | 180.83 µs |
+| `state_store_load` | `SOFTWARE_ONLY` | 5 × 5,000 | **43.0 ± 0.0 ns** | 44 ns | 45 ns | 55 ns | 17.87 µs |
+| `state_store_commit_transition` | `SOFTWARE_ONLY` | 5 × 2,000 | **359.4 ± 0.7 ns** | 374 ns | 384 ns | 411 ns | 20.83 µs |
+| `arbiter_execute_sync_p2` | `SOFTWARE_ONLY` | 5 × 500 | **16.29 ± 0.11 µs** | 19.10 µs | 24.43 µs | 274.9 µs | 274.9 µs |
+| `arbiter_execute_sync_p0` | `SOFTWARE_ONLY` | 5 × 500 | **13.79 ± 7.70 µs** | 18.61 µs | 23.42 µs | 170.4 µs | 170.4 µs |
+| `lease_acquire_resolve_release` | `SOFTWARE_ONLY` | 5 × 1,000 | **502.0 ± 9.1 ns** | 560 ns | 587 ns | 7.46 µs | 20.39 µs |
+| `action_executor_idempotency_hit` (verified `Applied`) | `SOFTWARE_ONLY` | 5 × 1,000 | **1.41 ± 0.02 µs** | 2.45 µs | 2.50 µs | 9.05 µs | 12.66 µs |
+| `tx_journal_append_batch_fsync` | `OS_FSYNC` | 5 × 40 | **1.55 ± 0.08 ms** | 2.36 ms | 3.22 ms | 3.22 ms | 3.22 ms |
+| `lifecycle_safe_state_shutdown` (`NoopP0Port`, isolated) | `SOFTWARE_ONLY_NOOP_PORT` | 5 × 10 | **176.8 ± 18.4 µs** | 742.9 µs | 742.9 µs | 742.9 µs | 742.9 µs |
+| `arbiter_p2_4threads` (4-thread barrier contention) | `SOFTWARE_ONLY_CONTENDED` | 5 × 2,000 | **18.52 ± 4.30 µs** | 38.73 µs | 54.66 µs | 259.2 µs | 389.1 µs |
 
 ---
 
@@ -176,12 +176,12 @@ Workload: **100,000 `LeaseManager` acquire+revoke cycles** (repeatedly overflowi
 | Prior Wave HA Claim | Actual Evidence Tier (`8ca02e8`) | Adversarial Correction Applied |
 | :--- | :---: | :--- |
 | *"12/12 formal properties verified"* | **BOUNDED MODEL CHECKED** (Models 1, 4) / **EXHAUSTIVELY TESTED IN DECLARED DOMAIN** (Models 2, 3, 5) / **SCENARIO TESTED** | Downgraded from blanket "formal properties" to exact per-property tiers; added genuine explicit-state BFS models + TLA+ spec (`UNEXECUTED`). |
-| *"Exhaustive interleaving verification"* | **BOUNDED MODEL CHECKED** | Restricted strictly to declared finite bounds in `ha_plus_model_checker.rs` (4,179 states for Arbiter, 1,296 traces each for `StateStore`/`LeaseManager`); arbitrary OS/memory-model interleavings remain **BLOCKED** (`Loom`). |
-| *"Zero lost wakeups" & "Deadlock freedom"* | **BOUNDED MODEL CHECKED** + **STATICALLY REVIEWED** | Qualified to bounded explicit-state model (`InvNoLostWakeup`, 4,179 states) and static lock-hierarchy DAG review; live sanitizer/Loom proof remains **BLOCKED**. |
+| *"Exhaustive interleaving verification"* | **BOUNDED MODEL CHECKED** | Restricted strictly to declared finite bounds in `ha_plus_model_checker.rs` (5,223 states for Arbiter, 1,296 traces each for `StateStore`/`LeaseManager`); arbitrary OS/memory-model interleavings remain **BLOCKED** (`Loom`). |
+| *"Zero lost wakeups" & "Deadlock freedom"* | **BOUNDED MODEL CHECKED** + **STATICALLY REVIEWED** | Qualified to bounded explicit-state model (`InvNoLostWakeup`, 5,223 states) and static lock-hierarchy DAG review; live sanitizer/Loom proof remains **BLOCKED**. |
 | *"No single point of failure"* (`TE-1`) | **WITHDRAWN -> STATICALLY REVIEWED (WITH CCF)** | Replaced with explicit Common-Cause Failure analysis (sensor stuck-at-valid, EC firmware lockup, Agent 2 legacy paths). |
 | *"Zero unbounded growth"* | **SCENARIO TESTED** (`T0..T10` soak) + **STATICALLY REVIEWED** | Qualified to declared 200k-op / 120-thread soak (`0 KiB` steady drift `T2->T10`); live OS driver multi-day stability remains **UNVERIFIED**. |
 | *"100% mutation kill rate"* | **SCENARIO TESTED (29/29 applicable)** | Explicitly scoped to our 29 applicable non-equivalent semantic mutations; `M02` & single-site `M34` documented as equivalent, `M16` (`fsync`) strictly **UNVERIFIED**, full `cargo-mutants` **BLOCKED**. |
-| *"420× shutdown headroom (`<= 250 ms`)"* | **BENCHMARKED (`SOFTWARE_ONLY_NOOP_PORT`)** | Explicitly reframed as software-only coordinator overhead (`152.3 ± 15.7 µs` P50, `328.2 µs` max); excludes physical EC latency and makes no WCET claim. |
+| *"420× shutdown headroom (`<= 250 ms`)"* | **BENCHMARKED (`SOFTWARE_ONLY_NOOP_PORT`)** | Explicitly reframed as software-only coordinator overhead (`176.8 ± 18.4 µs` P50, `742.9 µs` max); excludes physical EC latency and makes no WCET claim. |
 
 ---
 
@@ -190,6 +190,6 @@ Workload: **100,000 `LeaseManager` acquire+revoke cycles** (repeatedly overflowi
 - **Sync with `origin/phase3/v1.2.0` (`2137c63`):** Zero files in Agent 1's 5 crates were touched by Agent 2 (`53abae7`) or Agent 4 (`10d6a91`, `f015f44`, `2137c63`). Branch `ha/agent1-core-v1.2.0` is conflict-free.
 - **Sync with Agent 3 (`origin/ha/agent3-core-v1.2.0` @ `157df7e`):** Agent 3 expanded `tools/ucc-safety-contract` to 21 invariants (`FourWayOracle`) with `B6` isolation, aligned with Agent 1's `V12` ban, `WriteState` 11-state DAG, `C01` ownership fencing, and `C03` deadman bounds.
 - **Open Handoff Status:**
-  - **Agent 2 (OPEN):** `HA09-2` (`TelemetryStore` 3s watchdog still unwired in `crates/uccd/src/`), `HA09-4` (legacy charging bounds & EC fallback), `HA09-5` (`SetNVIDIAPowerOffset` `-1000..=1000` vs `-50..=100`), `HA-11` (`ucc-config/src/import.rs:1034` strict int on `tablePump.temp`).
+  - **Agent 2 (OPEN):** `HA09-2` (`TelemetryStore` 3s watchdog still unwired in `crates/uccd/src/`), `HA09-4` (legacy charging bounds & EC fallback), `HA09-5` (`SetNVIDIAPowerOffset` `-1000..=1000` vs `-50..=100`), `HA-11` (`ucc-config/src/import.rs:1029` strict int on `tablePump.temp`).
   - **Agent 3 (OPEN):** `HA09-3` (Windows preview `0x0751` `latch_ufme` policy), physical HIL validation of `80°C` `SAFE-HW-003` across chassis, virtual hardware crash scenarios coordinated with `HA+-05`, and architecture doc owner sign-off for `HIGH_ASSURANCE_CORE_REPORT.md` + `HIGH_ASSURANCE_CORE_PROOF_REPORT.md`.
   - **Agent 4 (OPEN — Autonomous Request Log):** Execute `docs/architecture/proofs/ucc_core_arbiter_lifecycle.tla` via TLC; add nightly `Loom`/`Kani`/`Miri`/`TSan`/`ASan`/`cargo-llvm-cov --branch`/`cargo-mutants` jobs in isolated CI workspace; add `dm-flakey`/`strace` block-layer fault injection for `TxJournal` `M16`; run `ha_plus_06` soak + `ha_perf_bench` on dedicated hardware runner.

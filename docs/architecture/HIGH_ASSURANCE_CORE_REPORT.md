@@ -13,7 +13,7 @@
 - **HA-11 Regression Closure Commit:** `be00e59`
 - **Initial Wave HA Code & Suites Commit:** `2647286`
 - **Cold-Eyes Verified Code & Suites Commit (Wave HA):** `0192738` (final Wave HA doc commit: `9570810`)
-- **Wave HA+ Proof & Verification Closure Commit:** `8ca02e8` (see companion [`HIGH_ASSURANCE_CORE_PROOF_REPORT.md`](./HIGH_ASSURANCE_CORE_PROOF_REPORT.md))
+- **Wave HA+ Proof & Verification Closure Commit:** `ab016ef` (initial Wave HA+ commit: `8ca02e8`) (see companion [`HIGH_ASSURANCE_CORE_PROOF_REPORT.md`](./HIGH_ASSURANCE_CORE_PROOF_REPORT.md))
 - **Toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `x86_64-unknown-linux-gnu` (stable)
 - **Checked Components (Agent 1 Ownership — 5 Crates):**
   1. `crates/ucc-contracts/` (`#![forbid(unsafe_code)]`, 0 `unsafe` blocks)
@@ -21,7 +21,7 @@
   3. `crates/ucc-daemon-core/` (`#![forbid(unsafe_code)]`, 0 `unsafe` blocks; 23/23 source files `<= 800` non-test LOC)
   4. `crates/ucc-hardware/` (Unix + Windows hardware backends, FFI, EC/UWCC, NVML, DRM KMS, EFI, BLE cooler, fan/CPU controllers)
   5. `crates/ucc-lighting/` (Linux hidraw + Windows HID lighting transports, `HandleSlotCache`)
-- **Gate Status at `8ca02e8`:**
+- **Gate Status at `ab016ef`:**
   - `cargo fmt --all -- --check`: **PASS**
   - `cargo clippy -p ucc-contracts -p ucc-core -p ucc-daemon-core -p ucc-hardware -p ucc-lighting --all-targets -- -D warnings`: **PASS** (0 warnings)
   - `cargo test -p ucc-contracts -p ucc-core -p ucc-daemon-core -p ucc-hardware -p ucc-lighting`: **PASS** (0 failed)
@@ -110,7 +110,7 @@ Level 0 (Ingress Serialization):
 ```
 
 - **Reentrant Arbiter Guard:** `HardwareArbiter` uses thread-local `CURRENT_WORKER_DOMAIN` to reject any worker-to-arbiter reentrant call with `ArbiterError::ReentrantCall`, making cross-domain worker deadlock structurally impossible.
-- **Condvar Wakeup Hygiene:** All 7 `Condvar` primitives across 4 defining files (`arbiter.rs`, `executor.rs`, `lifecycle.rs`, `fan_controller.rs`) mutate the predicate under the paired `Mutex` before calling `notify_one`/`notify_all` — zero lost wakeups.
+- **Condvar Wakeup Hygiene:** All 7 `Condvar` primitives across 4 defining files (`arbiter.rs`, `executor.rs`, `lifecycle.rs`, `fan_controller.rs`) mutate the predicate under the paired `Mutex` before calling `notify_one`/`notify_all` — no lost wakeups observed in bounded explicit-state model (`InvNoLostWakeup`, 5,223 states) or static review (`Loom` `BLOCKED`).
 - **Atomic Happens-Before & ABA Freedom:**
   - `FenceState::epoch` (`AtomicU64`, `AcqRel`/`Acquire`): strictly monotonic 64-bit counter (no ABA for >584 years at 1 GHz).
   - `FenceState::p0_latch` (`AtomicBool`, `Release`/`Acquire`) and `p0_pending[6]` (`AtomicUsize`, `AcqRel`/`Acquire`): paired with `DomainExecutor::queue` mutex so P0 visibility precedes worker dequeue.
@@ -150,7 +150,7 @@ Level 0 (Ingress Serialization):
 - **Tooling Note:** `cargo-mutants` binary is **BLOCKED** in this offline VM (logged for Agent 4 CI). Instead, an automated Python semantic mutation harness executed **24 concrete single-line semantic mutations** spanning **all 12 mandatory HA-05 classes** violating `C01–C13`, restoring each file cleanly after every test run.
 - **Measured Kill Rate on Tested Applicable Semantic Mutations:** **22 / 22 KILLED** in Wave HA + **7 / 7 additional non-equivalent mutations KILLED** in Wave HA+ = **29 / 29 KILLED** within the declared manual corpus (`M02` and single-site `M34` documented as equivalent; `M16` `fsync` strictly **`UNVERIFIED`**; full `cargo-mutants` **`BLOCKED`** locally).
 - **Equivalent / Host-Unobservable Mutants (Documented Separately, 2):**
-  - `M02` (`arbiter.rs:540` `p0_latch` check): **EQUIVALENT** — structurally shadowed by `arbiter.rs:534` (`!matches!(ownership, OwnershipState::Claimed(_))`) because `engage_p0_fence` and `mark_domain_poisoned` always transition ownership away from `Claimed` atomically with `p0_latch = true`.
+  - `M02` (`arbiter.rs:548` `p0_latch` check): **EQUIVALENT** — structurally shadowed by `arbiter.rs:542` (`!matches!(ownership, OwnershipState::Claimed(_))`) because `engage_p0_fence` and `mark_domain_poisoned` always transition ownership away from `Claimed` atomically with `p0_latch = true`.
   - `M16` (`journal.rs:239` `file.sync_all()`): **UNOBSERVABLE WITHOUT POWER-LOSS INJECTION** — Linux tmpfs/ext4 page cache exposes buffered `write_all` bytes to subsequent opens even without `fsync`. Logged in Handoff to Agent 4 for `dm-flakey` / `strace` verification in CI.
 
 | ID | Mutation Class | Target (`file:line`) | Violated Contract | Killing Test (`2647286`) | Result |
@@ -220,25 +220,26 @@ Every queue, cache, buffer, thread pool, file descriptor pool, retry loop, and t
 
 ## 9. HA-08 — Performance Engineering & Reproducible Benchmarks
 
-- **Methodology:** Executed release-optimized (`--release`) benchmark suite `crates/ucc-daemon-core/tests/ha_perf_bench.rs` at commit `0192738` on Linux `x86_64` (`rustc 1.99.1`), measuring monotonic `Instant::now()` per-operation latency across `N` iterations and `/proc/self/status` `VmRSS`.
+- **Methodology:** Executed release-optimized (`--release`) qualified benchmark suite `crates/ucc-daemon-core/tests/ha_perf_bench.rs` at commit `ab016ef` on `Linux 6.12.105+ x86_64` (`Intel Xeon Platinum 8481C`, 2 vCPU, `rustc 1.99.1`), with warm-up, 5 independent runs, 95% Student-$t$ CI, nearest-rank ceil tails, and untimed setup for `lifecycle_safe_state_shutdown` (full methodology in `HIGH_ASSURANCE_CORE_PROOF_REPORT.md` §9).
 - **Reproduction Command:**
   ```bash
   cargo test --release -p ucc-daemon-core --test ha_perf_bench -- --ignored --nocapture
   ```
-- **Measured Results (`0192738`):**
+- **Measured Results (`ab016ef` — all rows from single qualified run):**
 
-| Benchmark | Samples (`N`) | P50 | P95 | P99 | P99.9 | Max | Budget / Target |
+| Benchmark | Runs × N | P50 Mean ± 95% CI | Worst P95 | Worst P99 | Worst P99.9 | Max | Scope / Note |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `state_store_load` (lock-free `ArcSwap`) | 20,000 | **37 ns** | **39 ns** | **43 ns** | **51 ns** | 3.62 µs | `< 1 µs` (**PASS**) |
-| `state_store_commit_transition` | 10,000 | **354 ns** | **371 ns** | **376 ns** | **427 ns** | 10.30 µs | `< 50 µs` (**PASS**) |
-| `arbiter_execute_sync_p2` (thread hop) | 2,000 | **11.02 µs** | **12.12 µs** | **17.11 µs** | **23.59 µs** | 42.36 µs | `< 1 ms` (**PASS**) |
-| `arbiter_execute_sync_p0` (thread hop) | 2,000 | **10.94 µs** | **12.12 µs** | **16.28 µs** | **26.60 µs** | 84.04 µs | `< 1 ms` (**PASS**) |
-| `lease_acquire_resolve_release` | 5,000 | **420 ns** | **453 ns** | **474 ns** | **4.77 µs** | 30.01 µs | `< 50 µs` (**PASS**) |
-| `action_executor_idempotency_hit` (verified `Applied`) | 5,000 | **1.38 µs** | **1.43 µs** | **1.94 µs** | **7.58 µs** | 45.32 µs | `< 10 µs` (**PASS**) |
-| `tx_journal_append_batch_fsync` (real `fsync`) | 200 | **1.48 ms** | **1.91 ms** | **2.08 ms** | **2.42 ms** | 23.09 ms | `< 50 ms` (**PASS**) |
-| `lifecycle_safe_state_shutdown` (`SOFTWARE_ONLY_NOOP_PORT`, excludes physical EC latency) | 5 × 10 | **152.3 ± 15.7 µs** | **232.6 µs** | **232.6 µs** | **232.6 µs** | 328.2 µs | Software-only coordinator overhead (NOT physical EC latency / NOT WCET) |
+| `state_store_load` (lock-free `ArcSwap`) | 5 × 5,000 | **43.0 ± 0.0 ns** | 44 ns | 45 ns | 55 ns | 17.87 µs | `SOFTWARE_ONLY` |
+| `state_store_commit_transition` | 5 × 2,000 | **359.4 ± 0.7 ns** | 374 ns | 384 ns | 411 ns | 20.83 µs | `SOFTWARE_ONLY` |
+| `arbiter_execute_sync_p2` (thread hop) | 5 × 500 | **16.29 ± 0.11 µs** | 19.10 µs | 24.43 µs | 274.9 µs | 274.9 µs | `SOFTWARE_ONLY` |
+| `arbiter_execute_sync_p0` (thread hop) | 5 × 500 | **13.79 ± 7.70 µs** | 18.61 µs | 23.42 µs | 170.4 µs | 170.4 µs | `SOFTWARE_ONLY` |
+| `lease_acquire_resolve_release` | 5 × 1,000 | **502.0 ± 9.1 ns** | 560 ns | 587 ns | 7.46 µs | 20.39 µs | `SOFTWARE_ONLY` |
+| `action_executor_idempotency_hit` (verified `Applied`) | 5 × 1,000 | **1.41 ± 0.02 µs** | 2.45 µs | 2.50 µs | 9.05 µs | 12.66 µs | `SOFTWARE_ONLY` |
+| `tx_journal_append_batch_fsync` (real `fsync`) | 5 × 40 | **1.55 ± 0.08 ms** | 2.36 ms | 3.22 ms | 3.22 ms | 3.22 ms | `OS_FSYNC` |
+| `lifecycle_safe_state_shutdown` (`NoopP0Port`, isolated) | 5 × 10 | **176.8 ± 18.4 µs** | 742.9 µs | 742.9 µs | 742.9 µs | 742.9 µs | `SOFTWARE_ONLY_NOOP_PORT` (NOT EC latency / NOT WCET) |
+| `arbiter_p2_4threads` (4-thread barrier contention) | 5 × 2,000 | **18.52 ± 4.30 µs** | 38.73 µs | 54.66 µs | 259.2 µs | 389.1 µs | `SOFTWARE_ONLY_CONTENDED` |
 
-- **Memory Footprint (`VmRSS`):** `2,772 KiB` start -> `3,540 KiB` end in `ha_perf_bench`; **0 KiB steady-state drift** (`3,708 KiB` flatline across `T2..T10`, `Threads: 2 -> 2`) in the 200k-op / 120-thread Wave HA+ soak test (`HIGH_ASSURANCE_CORE_PROOF_REPORT.md` §7.2).
+- **Memory Footprint (`VmRSS`):** `2,916 KiB` start -> `3,620 KiB` end in `ha_perf_bench`; **0 KiB steady-state drift** (`3,708 KiB` flatline across `T2..T10`, `Threads: 2 -> 2`) in the 200k-op / 120-thread Wave HA+ soak test (`HIGH_ASSURANCE_CORE_PROOF_REPORT.md` §7.2).
 
 ---
 
@@ -283,7 +284,7 @@ All HA-11 baseline regressions were verified fixed and covered by automated test
 | `TLA+/TLC` & `cargo-kani` formal proofs | **BLOCKED** | Not installed in offline VM; replaced locally by deterministic Rust production-code model checker (`ha_formal_model_check.rs`). Requested in CI Handoff to Agent 4. |
 | `Miri`, `TSan`, `ASan`, `MSan` | **BLOCKED** | Stable-only toolchain (`rustc 1.99.1`), no nightly/sanitizer runtimes offline. Requested in CI Handoff to Agent 4. |
 | `cargo-llvm-cov` / `rustc -C instrument-coverage=mcdc` | **BLOCKED** | `llvm-cov` / `llvm-profdata` absent in VM; manual MC/DC matrix + targeted tests completed locally. Requested in CI Handoff to Agent 4. |
-| `cargo-mutants` full workspace run | **BLOCKED** | Binary absent in VM; 22/22 critical semantic mutations executed via Python harness (100% kill rate). Requested in CI Handoff to Agent 4. |
+| `cargo-mutants` full workspace run | **BLOCKED** | Binary absent in VM; 29/29 applicable non-equivalent semantic mutations killed via manual harness (`M02`/single-site `M34` equivalent, `M16` `UNVERIFIED`). Full `cargo-mutants` requested in CI Handoff to Agent 4. |
 | `TxJournal` `fsync` power-loss verification (`M16`) | **UNVERIFIED** | Unobservable on tmpfs/ext4 without block-layer fault injection (`dm-flakey` / `strace`). Requested in CI Handoff to Agent 4. |
 | Windows WMI/WinRT/HID live runtime execution | **NOT APPLICABLE** (on Linux host) | Audited statically + unit-tested via mock transports; live Windows verification requires Windows runner (Agent 3/4). |
 
