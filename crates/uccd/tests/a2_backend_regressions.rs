@@ -2263,3 +2263,359 @@ fn a2_rc_007_unknown_platform_backend_choice_fails_closed() {
         "fail-closed platform selection must not open uwcc or tuxedo_io on unknown env override"
     );
 }
+
+#[test]
+fn r3_w4_1_nvidia_power_offset_domain_matches_ctgp_limits_not_platform_availability() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ucc_daemon_core::HardwareDomain;
+    use ucc_hardware::PlatformError;
+
+    struct CtgpAwarePlatform {
+        inner: Arc<MockPlatformBackend>,
+        ctgp_limits: Option<(i32, i32)>,
+        ctgp_written: AtomicBool,
+    }
+
+    impl PlatformBackend for CtgpAwarePlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn read_perf_profile(&self) -> Result<i32, PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn read_ctgp_limits(&self) -> Option<(i32, i32)> {
+            self.ctgp_limits
+        }
+        fn read_ctgp_watts(&self) -> Result<i32, PlatformError> {
+            self.ctgp_limits
+                .map(|(min_w, _)| min_w)
+                .ok_or(PlatformError::Unsupported("no EC cTGP"))
+        }
+        fn set_ctgp_watts(&self, _watts: i32) -> Result<(), PlatformError> {
+            self.ctgp_written.store(true, Ordering::SeqCst);
+            if self.ctgp_limits.is_some() {
+                Ok(())
+            } else {
+                Err(PlatformError::Unsupported("no EC cTGP"))
+            }
+        }
+    }
+
+    let make_backend = |tmp: &Path,
+                        sysfs: Arc<MockSysfs>,
+                        ctgp_limits: Option<(i32, i32)>|
+     -> (Arc<LiveUccdBackend>, Arc<CtgpAwarePlatform>) {
+        let inner = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+        inner.set_perf_profile(2).unwrap();
+        let platform = Arc::new(CtgpAwarePlatform {
+            inner,
+            ctgp_limits,
+            ctgp_written: AtomicBool::new(false),
+        });
+        let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+            device_name: "R3-W4-1 Laptop".into(),
+            platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+            sysfs: sysfs as Arc<dyn Sysfs>,
+            lighting_transport: Arc::new(MockLightingTransport::new()),
+            config_manager: ConfigManager::with_custom_path(tmp.join("settings.json")),
+            sys_root: tmp.to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.join("sys"),
+                tmp.join("proc"),
+                default_process_runner(),
+                tmp.join("bin"),
+            ),
+            lid_policy: LidPolicyConfig::default(),
+        }));
+        (backend, platform)
+    };
+
+    // 1. Platform is available (`TuxedoIo` / WMI-only `Uwcc`) with NO sysfs ctgp_offset and
+    //    `read_ctgp_limits() == None`: must arbitrate under `HardwareDomain::Nvml`, NOT `Ec`.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        let (backend, platform) = make_backend(tmp.path(), sysfs, None);
+        assert!(platform.is_available());
+        assert_eq!(
+            backend.nvidia_power_offset_domain(),
+            HardwareDomain::Nvml,
+            "platform without read_ctgp_limits() must arbitrate under HardwareDomain::Nvml"
+        );
+        backend.shutdown();
+    }
+
+    // 2. Platform provides EC cTGP limits (`read_ctgp_limits() == Some((80, 140))`) without sysfs:
+    //    must arbitrate under `HardwareDomain::Ec` and fail closed when `Ec` is poisoned.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        let (backend, platform) = make_backend(tmp.path(), sysfs, Some((80, 140)));
+        backend.activate_hardware();
+        assert_eq!(
+            backend.nvidia_power_offset_domain(),
+            HardwareDomain::Ec,
+            "platform with read_ctgp_limits() must arbitrate under HardwareDomain::Ec"
+        );
+        backend
+            .facade()
+            .arbiter()
+            .mark_domain_poisoned(HardwareDomain::Ec);
+        assert!(
+            !backend.set_nvidia_power_offset(10),
+            "poisoned Ec domain must block set_nvidia_power_offset when EC cTGP is active"
+        );
+        assert!(
+            !platform.ctgp_written.load(Ordering::SeqCst),
+            "poisoned Ec domain must prevent EC set_ctgp_watts I/O"
+        );
+        backend.shutdown();
+    }
+
+    // 3. Sysfs `tuxedo_nvidia_power_ctrl/ctgp_offset` takes precedence -> `SysfsDevice`.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/devices/platform/tuxedo_nvidia_power_ctrl/ctgp_offset"),
+            "10",
+        );
+        let (backend, _platform) = make_backend(tmp.path(), sysfs, Some((80, 140)));
+        assert_eq!(
+            backend.nvidia_power_offset_domain(),
+            HardwareDomain::SysfsDevice,
+            "sysfs ctgp_offset path must arbitrate under HardwareDomain::SysfsDevice"
+        );
+        backend.shutdown();
+    }
+}
+
+#[test]
+fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_domain_reentry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+    use ucc_daemon_core::{ArbiterError, ArbiterPriority, HardwareDomain};
+    use ucc_hardware::PlatformError;
+
+    struct GatedEcPlatform {
+        inner: Arc<MockPlatformBackend>,
+        armed: AtomicBool,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl PlatformBackend for GatedEcPlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn read_perf_profile(&self) -> Result<i32, PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn read_webcam(&self) -> Result<bool, PlatformError> {
+            self.inner.read_webcam()
+        }
+        fn set_webcam(&self, enabled: bool) -> Result<(), PlatformError> {
+            self.inner.set_webcam(enabled)
+        }
+        fn read_tcc_offset(&self) -> Result<u8, PlatformError> {
+            self.inner.read_tcc_offset()
+        }
+        fn set_tcc_offset(&self, offset_c: u8) -> Result<(), PlatformError> {
+            self.inner.set_tcc_offset(offset_c)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &sysfs);
+
+    let inner = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    inner.set_fan_temp(0, 55);
+    inner.set_fan_temp(1, 50);
+    inner.set_fan_speed(0, 40);
+    inner.set_fan_speed(1, 35);
+    inner.set_tdp_limits(0, (15, 90));
+    inner.set_tdp_limits(1, (20, 120));
+    inner.set_tdp_limits(2, (25, 140));
+    inner.set_tdp(0, 45).unwrap();
+    inner.set_tdp(1, 65).unwrap();
+    inner.set_tdp(2, 85).unwrap();
+    inner.set_perf_profile(1).unwrap();
+    inner.set_tcc_offset(10).unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let platform = Arc::new(GatedEcPlatform {
+        inner: Arc::clone(&inner),
+        armed: AtomicBool::new(false),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+
+    let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+        device_name: "R10-W4-3 Laptop".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: sysfs as Arc<dyn Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::new()),
+        config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            tmp.path().join("sys"),
+            tmp.path().join("proc"),
+            default_process_runner(),
+            tmp.path().join("bin"),
+        ),
+        lid_policy: LidPolicyConfig::default(),
+    }));
+    backend.activate_hardware();
+
+    // Save a custom profile that writes EC perf profile ("overboost" -> 3) when applied.
+    let mut prof = default_high_performance_profile();
+    prof.id = "r10-w4-3-arb-gate".into();
+    prof.name = "R10-W4-3 Arb Gate".into();
+    prof.odm_profile_name = Some("overboost".into());
+    prof.odm_power_limits = vec![45, 65, 85];
+    assert!(backend.save_custom_profile(&serde_json::to_string(&prof).unwrap()));
+
+    // Ensure current EC perf profile differs from overboost (3), then arm the EC write gate.
+    inner.set_perf_profile(1).unwrap();
+    platform.armed.store(true, Ordering::SeqCst);
+
+    let b_worker = Arc::clone(&backend);
+    let handle = std::thread::spawn(move || b_worker.set_temp_profile("r10-w4-3-arb-gate"));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("set_temp_profile must reach EC set_perf_profile I/O");
+
+    // While `set_temp_profile` is executing EC I/O, `PhysicalBus::EcAcpi` (shared by `Ec` and
+    // `HidLighting`) must remain locked by `HardwareArbiter`, blocking concurrent writers.
+    let conflict_res = backend.facade().arbiter().execute_sync(
+        HardwareDomain::HidLighting,
+        ArbiterPriority::P2Interactive,
+        None,
+        Duration::from_millis(80),
+        |_| (),
+    );
+    assert!(
+        matches!(conflict_res, Err(ArbiterError::TimedOut { .. })),
+        "expected HidLighting to time out while set_temp_profile holds EcAcpi bus, got {conflict_res:?}"
+    );
+
+    let _ = release_tx.send(());
+    assert!(
+        handle.join().expect("set_temp_profile thread"),
+        "set_temp_profile must succeed once EC write completes"
+    );
+
+    // Once `set_temp_profile` exits `run_arbited_write`, `EcAcpi` is released immediately.
+    let after_res = backend.facade().arbiter().execute_sync(
+        HardwareDomain::HidLighting,
+        ArbiterPriority::P2Interactive,
+        None,
+        Duration::from_secs(2),
+        |_| (),
+    );
+    assert!(
+        after_res.is_ok(),
+        "HidLighting must succeed after set_temp_profile releases EcAcpi bus, got {after_res:?}"
+    );
+
+    // Verify same-domain reentrancy on `Ec` (e.g. power-policy mutators calling
+    // `reconcile_power_state` -> `apply_reconciled_lease_profile` -> `set_temp_profile`)
+    // succeeds cleanly without triggering false reentrancy rejection.
+    assert!(backend.set_manual_power_mode("ac"));
+    assert!(backend.register_power_request("r10-w4-3-app", "reentry check", "ac"));
+    assert!(backend.unregister_power_request("r10-w4-3-app"));
+    assert!(backend.set_temp_profile(""));
+
+    backend.shutdown();
+}

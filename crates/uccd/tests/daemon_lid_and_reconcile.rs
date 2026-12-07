@@ -754,3 +754,69 @@ fn v2_p2_07_restore_cpu_defaults_orders_min_before_max_and_tolerates_epp_ebusy()
         "V2-P2-07: cpu1 EPP must still be restored even after cpu0 EPP returned EBUSY"
     );
 }
+
+#[test]
+fn w4_lid_state_syncs_display_device_controller() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &sysfs);
+    let (backend, _) = build_backend(tmp.path(), sysfs);
+
+    // Initial state starts open in both LiveUccdBackend and DisplayDeviceController (StateStore).
+    assert!(!backend.is_lid_closed());
+    assert!(!backend.facade().state_store().load().observed.lid_closed);
+
+    // Startup hydration via `seed_initial_lid_state` synchronizes DisplayDeviceController even
+    // before `activate_hardware()` enables mutations.
+    backend.seed_initial_lid_state(true);
+    assert!(backend.is_lid_closed());
+    assert!(
+        backend.facade().state_store().load().observed.lid_closed,
+        "seed_initial_lid_state(true) must sync DisplayDeviceController observed.lid_closed"
+    );
+
+    backend.activate_hardware();
+    backend.seed_initial_lid_state(false);
+    assert!(!backend.is_lid_closed());
+    assert!(
+        !backend.facade().state_store().load().observed.lid_closed,
+        "seed_initial_lid_state(false) must sync DisplayDeviceController observed.lid_closed"
+    );
+
+    // Live lid transitions via `on_lid_state_changed(true/false)` must keep
+    // `backend.facade().display_controller()` synchronized with `backend.is_lid_closed()`.
+    assert!(backend.on_lid_state_changed(true));
+    assert!(backend.is_lid_closed());
+    assert!(
+        backend.facade().state_store().load().observed.lid_closed,
+        "on_lid_state_changed(true) must sync DisplayDeviceController observed.lid_closed"
+    );
+
+    // Duplicate `true` event is a no-op and preserves synchronized state.
+    let rev_before_noop = backend.facade().state_store().load().published_revision;
+    assert!(!backend.on_lid_state_changed(true));
+    assert!(backend.facade().state_store().load().observed.lid_closed);
+    assert_eq!(
+        backend.facade().state_store().load().published_revision,
+        rev_before_noop,
+        "unchanged lid state must remain a lock-free no-op in DisplayDeviceController"
+    );
+
+    // Reopening the lid clears observed.lid_closed in DisplayDeviceController.
+    assert!(backend.on_lid_state_changed(false));
+    assert!(!backend.is_lid_closed());
+    assert!(
+        !backend.facade().state_store().load().observed.lid_closed,
+        "on_lid_state_changed(false) must sync DisplayDeviceController observed.lid_closed"
+    );
+
+    // If DisplayDeviceController drifted out of sync, an idempotent `on_lid_state_changed` call
+    // still reconciles it back to `self.lid_closed`.
+    let _ = backend.facade().display_controller().set_lid_closed(true);
+    assert!(backend.facade().state_store().load().observed.lid_closed);
+    assert!(!backend.on_lid_state_changed(false));
+    assert!(
+        !backend.facade().state_store().load().observed.lid_closed,
+        "on_lid_state_changed(false) must heal any DisplayDeviceController drift"
+    );
+}

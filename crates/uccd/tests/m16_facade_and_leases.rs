@@ -4203,10 +4203,10 @@ fn ha09_2_thermal_watchdog_three_second_escalation_and_recovery() {
 
     // At t = 2_999_999_999 ns (1 ns before 3s deadline): watchdog must remain Normal.
     clock.advance(Duration::from_nanos(2_999_999_999));
-    let state_at_3s = backend.facade().evaluate_sensor_watchdog_with(|| {
+    let state_before_3s = backend.facade().evaluate_sensor_watchdog_with(|| {
         escalations.fetch_add(1, Ordering::SeqCst);
     });
-    assert_eq!(state_at_3s, ThermalSafetyState::Normal);
+    assert_eq!(state_before_3s, ThermalSafetyState::Normal);
     assert_eq!(
         backend.facade().thermal_safety_state(),
         ThermalSafetyState::Normal
@@ -4214,13 +4214,13 @@ fn ha09_2_thermal_watchdog_three_second_escalation_and_recovery() {
     assert_eq!(escalations.load(Ordering::SeqCst), 0);
     assert!(!backend.facade().is_manual_thermal_override_blocked());
 
-    // At t = 3_000_000_001 ns (1 ns past 3s): watchdog escalates to SensorInvalid,
+    // At t = 3_000_000_000 ns (inclusive 3s boundary): watchdog escalates to SensorInvalid,
     // invokes failsafe callback once, and blocks manual thermal overrides.
     clock.advance(Duration::from_nanos(1));
-    let state_after_3s = backend.facade().evaluate_sensor_watchdog_with(|| {
+    let state_at_3s = backend.facade().evaluate_sensor_watchdog_with(|| {
         escalations.fetch_add(1, Ordering::SeqCst);
     });
-    assert_eq!(state_after_3s, ThermalSafetyState::SensorInvalid);
+    assert_eq!(state_at_3s, ThermalSafetyState::SensorInvalid);
     assert_eq!(
         backend.facade().thermal_safety_state(),
         ThermalSafetyState::SensorInvalid

@@ -73,7 +73,7 @@ void FanControlTab::hideEvent( QHideEvent *event )
 
 void FanControlTab::pollWaterCoolerStatus()
 {
-  if (!m_waterCoolerSupported || !isVisible() || !isWaterCoolerSubTabActive() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || (m_uccdClient && !m_uccdClient->isConnected()) || m_waterCoolerReadOp.busy) return;
+  if (!m_waterCoolerSupported || !isVisible() || !isWaterCoolerSubTabActive() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || (m_uccdClient && !m_uccdClient->isConnected()) || m_waterCoolerReadOp.busy || m_wcPumpOp.busy || m_wcFanOp.busy) return;
   const quint64 gen = m_waterCoolerReadOp.begin();
   static const QStringList kWcPollMethods = {
     QStringLiteral("GetWaterCoolerConnected"),
@@ -85,7 +85,7 @@ void FanControlTab::pollWaterCoolerStatus()
       if (!m_waterCoolerReadOp.isCurrent(gen)) return;
       m_waterCoolerReadOp.finish(gen);
       if (!m_waterCoolerSupported || !isVisible() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() ||
-          (m_uccdClient && !m_uccdClient->isConnected()) || !values.contains("GetWaterCoolerConnected")) return;
+          (m_uccdClient && !m_uccdClient->isConnected()) || m_wcPumpOp.busy || m_wcFanOp.busy || !values.contains("GetWaterCoolerConnected")) return;
       if (!values.value("GetWaterCoolerConnected").toBool()) { onDisconnected(); return; }
       onConnected();
       // Reflect the running cooler; never send commands while hydrating the UI.
@@ -851,6 +851,7 @@ void FanControlTab::onPumpVoltageChanged( int index )
   }
   const int voltage = m_pumpVoltageCombo->itemData(index).toInt();
   const QString label = m_pumpVoltageCombo->itemText(index);
+  m_waterCoolerReadOp.reset();
   const quint64 gen = m_wcPumpOp.begin();
   updateManualControlState();
   m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerPumpVoltage" ), { voltage }, this,
@@ -860,6 +861,7 @@ void FanControlTab::onPumpVoltageChanged( int index )
       updateManualControlState();
       if ( ok )
       {
+        m_waterCoolerReadOp.reset();
         m_lastAppliedPumpIndex = index;
         emit waterCoolerManualChanged( false, "Water cooler pump set to " + label );
       }
@@ -884,6 +886,7 @@ void FanControlTab::onFanSpeedChanged( int speed )
     }
     return;
   }
+  m_waterCoolerReadOp.reset();
   const quint64 gen = m_wcFanOp.begin();
   updateManualControlState();
   m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerFanSpeed" ), { speed }, this,
@@ -893,6 +896,7 @@ void FanControlTab::onFanSpeedChanged( int speed )
       updateManualControlState();
       if ( ok )
       {
+        m_waterCoolerReadOp.reset();
         m_lastAppliedFanSpeed = speed;
         emit waterCoolerManualChanged( false, QString( "Water cooler fan set to %1%" ).arg( speed ) );
       }

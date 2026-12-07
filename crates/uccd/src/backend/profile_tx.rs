@@ -2289,66 +2289,140 @@ impl LiveUccdBackend {
                 return outcome;
             }
 
-            // C05 (#57 / #76): Gate `settings.json` replacement on a durable unresolved
-            // `Dispatched` journal fence, and only record terminal `ConfirmedApplied` AFTER both
-            // `renameat` and parent-directory `fsync` succeed. If replacement/fsync fails after
-            // the fence, record durable `OutcomeUnknown` (leaving the tx unresolved across
-            // restarts) and latch `durability_unknown`.
-            if let (Some(candidate), Some(mgr)) = (pending_settings_save, cfg_mgr_guard.as_ref()) {
-                let mut gate_committed = false;
-                let save_res = mgr.save_with_gate(&candidate, || {
-                    let ok = match journal_tx_guard.as_deref_mut() {
-                        Some(jg) => jg.record_in_flight(),
-                        None => true,
-                    };
-                    if ok {
-                        gate_committed = true;
-                    }
-                    ok
-                });
-                match save_res {
-                    Ok(Some(_)) => {
-                        self.has_persisted_config.store(true, Ordering::Release);
-                        if let Some(jg) = journal_tx_guard.as_deref_mut() {
-                            if !jg.finish(ucc_contracts::WriteState::ConfirmedApplied) {
-                                drop(cfg_mgr_guard);
-                                return ApplyOutcome::OutcomeUnknown;
+            // C05 (#57 / #76) & R10-W4-1 / R2-W4-3: Route Phase 3 persistence and `StateStore`
+            // transaction commit through `UccdFacade::execute_profile_tx` (`ProfileTxEngine`,
+            // `software_only: true` so durable intent/terminal records remain single-owned by
+            // `DurableProfileJournalGuard` without double-journaling). Gate `settings.json`
+            // replacement on a durable unresolved `Dispatched` journal fence, and only record
+            // terminal `ConfirmedApplied` AFTER both `renameat` and parent-directory `fsync`
+            // succeed.
+            let pre_tx_snap = self.facade.state_store().load();
+            let persists_base_mapping =
+                persist_state_updates.is_some() || delete_profile_id.is_some();
+            let updates_base_profile = (matches!(temp_profile_op, TempProfileOp::Clear)
+                && persists_base_mapping)
+                || (matches!(temp_profile_op, TempProfileOp::Keep)
+                    && self.read_rw(&self.temp_profile_name).is_none());
+            let tx_generation = pre_tx_snap
+                .desired
+                .revisions
+                .profile_gen
+                .max(pre_tx_snap.applied.committed_profile_gen)
+                .max(self.next_profile_tx_id.fetch_add(1, Ordering::SeqCst))
+                .saturating_add(1);
+            let tx_req = ucc_daemon_core::TxRequest {
+                target_profile_id: committed_profile.id.clone(),
+                generation: tx_generation,
+                expected_resource_rev: pre_tx_snap.published_revision,
+                now_awake_ns: self.facade.clock().awake_now().as_nanos(),
+                read_only_preview: ucc_config::is_read_only_preview(),
+                software_only: true,
+                steps: Vec::new(),
+            };
+            let tx_report = self.facade.execute_profile_tx(tx_req, || {
+                if let (Some(candidate), Some(mgr)) =
+                    (pending_settings_save, cfg_mgr_guard.as_ref())
+                {
+                    let mut gate_committed = false;
+                    let save_res = mgr.save_with_gate(&candidate, || {
+                        let ok = match journal_tx_guard.as_deref_mut() {
+                            Some(jg) => jg.record_in_flight(),
+                            None => true,
+                        };
+                        if ok {
+                            gate_committed = true;
+                        }
+                        ok
+                    });
+                    match save_res {
+                        Ok(Some(_)) => {
+                            self.has_persisted_config.store(true, Ordering::Release);
+                            if let Some(jg) = journal_tx_guard.as_deref_mut() {
+                                if !jg.finish(ucc_contracts::WriteState::ConfirmedApplied) {
+                                    return ucc_daemon_core::PersistOutcome::RecoveryRequired {
+                                        reason: "TxJournal terminal ConfirmedApplied write failed"
+                                            .to_string(),
+                                    };
+                                }
+                            }
+                            *self.write_rw(&self.settings) = candidate;
+                            ucc_daemon_core::PersistOutcome::Durable
+                        }
+                        Ok(None) => ucc_daemon_core::PersistOutcome::RecoveryRequired {
+                            reason: "TxJournal Dispatched commit fence failed".to_string(),
+                        },
+                        Err(err) if !gate_committed => {
+                            warn!(
+                                profile_id = %committed_profile.id,
+                                error = %err,
+                                "Phase 3 settings persistence failed before journal commit; rolling back"
+                            );
+                            ucc_daemon_core::PersistOutcome::NotApplied {
+                                reason: err.to_string(),
                             }
                         }
-                        *self.write_rw(&self.settings) = candidate;
-                    }
-                    Ok(None) => {
-                        drop(cfg_mgr_guard);
-                        return ApplyOutcome::OutcomeUnknown;
-                    }
-                    Err(err) if !gate_committed => {
-                        warn!(
-                            profile_id = %committed_profile.id,
-                            error = %err,
-                            "Phase 3 settings persistence failed before journal commit; rolling back"
-                        );
-                        drop(cfg_mgr_guard);
-                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                            *rollback_failed = true;
+                        Err(err) => {
+                            warn!(
+                                profile_id = %committed_profile.id,
+                                error = %err,
+                                "Phase 3 settings rename/sync failed after durable journal fence; recording OutcomeUnknown"
+                            );
+                            if let Some(jg) = journal_tx_guard.as_deref_mut() {
+                                let _ = jg.finish(ucc_contracts::WriteState::OutcomeUnknown);
+                            }
+                            self.facade.mark_journal_durability_unknown();
+                            ucc_daemon_core::PersistOutcome::RecoveryRequired {
+                                reason: err.to_string(),
+                            }
                         }
-                        return ApplyOutcome::Failed;
                     }
-                    Err(err) => {
-                        warn!(
-                            profile_id = %committed_profile.id,
-                            error = %err,
-                            "Phase 3 settings rename/sync failed after durable journal fence; recording OutcomeUnknown"
-                        );
-                        if let Some(jg) = journal_tx_guard.as_deref_mut() {
-                            let _ = jg.finish(ucc_contracts::WriteState::OutcomeUnknown);
+                } else if let Some(jg) = journal_tx_guard {
+                    if !jg.finish(ucc_contracts::WriteState::ConfirmedApplied) {
+                        ucc_daemon_core::PersistOutcome::RecoveryRequired {
+                            reason: "TxJournal terminal ConfirmedApplied write failed".to_string(),
                         }
-                        self.facade.mark_journal_durability_unknown();
-                        drop(cfg_mgr_guard);
-                        return ApplyOutcome::OutcomeUnknown;
+                    } else {
+                        ucc_daemon_core::PersistOutcome::Durable
+                    }
+                } else {
+                    ucc_daemon_core::PersistOutcome::Durable
+                }
+            });
+            match tx_report.outcome {
+                ucc_contracts::TxOutcome::Committed => {
+                    if !updates_base_profile {
+                        self.facade.state_store().commit_transition(|st| {
+                            st.desired.base_profile_id =
+                                pre_tx_snap.desired.base_profile_id.clone();
+                            st.desired.active_profile_id =
+                                pre_tx_snap.desired.active_profile_id.clone();
+                            st.applied.committed_profile_id =
+                                pre_tx_snap.applied.committed_profile_id.clone();
+                        });
+                    } else if self.facade.active_temp_profile_lease_target().is_some() {
+                        self.facade.state_store().commit_transition(|st| {
+                            st.desired.active_profile_id =
+                                pre_tx_snap.desired.active_profile_id.clone();
+                            st.applied.committed_profile_id =
+                                pre_tx_snap.applied.committed_profile_id.clone();
+                        });
                     }
                 }
-            } else if let Some(jg) = journal_tx_guard {
-                if !jg.finish(ucc_contracts::WriteState::ConfirmedApplied) {
+                ucc_contracts::TxOutcome::RolledBack => {
+                    drop(cfg_mgr_guard);
+                    if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                        *rollback_failed = true;
+                    }
+                    return if tx_report.superseded {
+                        ApplyOutcome::StaleRevision
+                    } else {
+                        ApplyOutcome::Failed
+                    };
+                }
+                ucc_contracts::TxOutcome::Unknown | ucc_contracts::TxOutcome::PartiallyApplied => {
+                    if tx_report.durability_unknown && !self.facade.is_profile_journal_blocked() {
+                        self.facade.mark_journal_durability_unknown();
+                    }
                     drop(cfg_mgr_guard);
                     return ApplyOutcome::OutcomeUnknown;
                 }

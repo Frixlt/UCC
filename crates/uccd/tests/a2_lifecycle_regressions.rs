@@ -1404,3 +1404,234 @@ fn windows_named_pipe_scm_lifecycle_dispatches_cleans_up_disconnect_and_shuts_do
         "SCM/NamedPipe stop must invoke backend.shutdown() -> SetFansAuto; journal: {journal:?}"
     );
 }
+
+#[test]
+fn r2_w4_1_partial_degraded_to_converged_enforces_f13_preconditions() {
+    use ucc_daemon_core::{ThermalSafetyState, TransitionStatus};
+
+    // 1. SensorInvalid, Emergency, and durability_unknown must block PartialDegraded -> Converged
+    //    in both commit_reconciled_temp_profile_with_pending and sync_committed_base_profile.
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+    backend.facade().mark_running(false);
+
+    for (label, setup_fault) in [
+        (
+            "SensorInvalid",
+            Box::new(|st: &mut ucc_daemon_core::StateTransition<'_>| {
+                st.observed.thermal_safety = ThermalSafetyState::SensorInvalid;
+                st.applied.durability_unknown = false;
+            }) as Box<dyn Fn(&mut ucc_daemon_core::StateTransition<'_>)>,
+        ),
+        (
+            "Emergency",
+            Box::new(|st: &mut ucc_daemon_core::StateTransition<'_>| {
+                st.observed.thermal_safety = ThermalSafetyState::Emergency;
+                st.applied.durability_unknown = false;
+            }),
+        ),
+        (
+            "durability_unknown",
+            Box::new(|st: &mut ucc_daemon_core::StateTransition<'_>| {
+                st.observed.thermal_safety = ThermalSafetyState::Normal;
+                st.applied.durability_unknown = true;
+            }),
+        ),
+    ] {
+        backend.facade().state_store().commit_transition(|st| {
+            setup_fault(st);
+            st.applied.mode_reapply_pending = true;
+            *st.transition_status = TransitionStatus::PartialDegraded;
+        });
+        let _ = backend
+            .facade()
+            .commit_reconciled_temp_profile_with_pending("office", "office", false);
+        assert_eq!(
+            backend.facade().state_store().load().transition_status,
+            TransitionStatus::PartialDegraded,
+            "commit_reconciled_temp_profile must not converge from PartialDegraded under {label}"
+        );
+
+        backend.facade().state_store().commit_transition(|st| {
+            setup_fault(st);
+            st.applied.mode_reapply_pending = true;
+            *st.transition_status = TransitionStatus::PartialDegraded;
+        });
+        backend
+            .facade()
+            .sync_committed_base_profile("high_performance", false, false);
+        assert_eq!(
+            backend.facade().state_store().load().transition_status,
+            TransitionStatus::PartialDegraded,
+            "sync_committed_base_profile must not converge from PartialDegraded under {label}"
+        );
+    }
+
+    // 2. Non-Running lifecycle (Starting) must block PartialDegraded -> Converged.
+    let tmp_not_running = tempfile::tempdir().unwrap();
+    let (backend_not_running, _platform_nr) = build_test_backend(tmp_not_running.path());
+    backend_not_running
+        .facade()
+        .state_store()
+        .commit_transition(|st| {
+            st.applied.mode_reapply_pending = true;
+            *st.transition_status = TransitionStatus::PartialDegraded;
+        });
+    let _ = backend_not_running
+        .facade()
+        .commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        backend_not_running
+            .facade()
+            .state_store()
+            .load()
+            .transition_status,
+        TransitionStatus::PartialDegraded,
+        "commit_reconciled_temp_profile must not converge while lifecycle != Running"
+    );
+    backend_not_running
+        .facade()
+        .sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        backend_not_running
+            .facade()
+            .state_store()
+            .load()
+            .transition_status,
+        TransitionStatus::PartialDegraded,
+        "sync_committed_base_profile must not converge while lifecycle != Running"
+    );
+
+    // 3. Degraded/vendor-unsupported startup via try_mark_running(true) must never converge
+    //    (whether StateStore stayed Unknown or transitioned to PartialDegraded).
+    let tmp_degraded = tempfile::tempdir().unwrap();
+    let (backend_degraded, _platform_deg) = build_test_backend(tmp_degraded.path());
+    backend_degraded
+        .facade()
+        .state_store()
+        .commit_transition(|st| {
+            *st.transition_status = TransitionStatus::PartialDegraded;
+        });
+    assert!(backend_degraded.facade().try_mark_running(true));
+    assert_eq!(
+        backend_degraded
+            .facade()
+            .state_store()
+            .load()
+            .transition_status,
+        TransitionStatus::PartialDegraded
+    );
+    let _ = backend_degraded
+        .facade()
+        .commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        backend_degraded
+            .facade()
+            .state_store()
+            .load()
+            .transition_status,
+        TransitionStatus::PartialDegraded,
+        "commit_reconciled_temp_profile must not converge after try_mark_running(true)"
+    );
+    backend_degraded
+        .facade()
+        .sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        backend_degraded
+            .facade()
+            .state_store()
+            .load()
+            .transition_status,
+        TransitionStatus::PartialDegraded,
+        "sync_committed_base_profile must not converge after try_mark_running(true)"
+    );
+
+    // 4. Positive control: healthy Running daemon clears PartialDegraded -> Converged once
+    //    mode_reapply_pending clears and all F-13 preconditions hold.
+    backend.facade().state_store().commit_transition(|st| {
+        st.observed.thermal_safety = ThermalSafetyState::Normal;
+        st.applied.durability_unknown = false;
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    let _ = backend
+        .facade()
+        .commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "healthy Running daemon must converge from PartialDegraded via commit_reconciled_temp_profile"
+    );
+
+    backend.facade().state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    backend
+        .facade()
+        .sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "healthy Running daemon must converge from PartialDegraded via sync_committed_base_profile"
+    );
+}
+
+#[test]
+fn r2_w4_2_observed_domain_health_degraded_blocks_convergence() {
+    use ucc_daemon_core::{HardwareHealth, TransitionStatus};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+    backend.facade().mark_running(false);
+
+    // Non-timeout domain degradation recorded in StateStore.observed.domain_health (while
+    // HardwareArbiter remains Healthy) must block both Unknown -> Converged and
+    // PartialDegraded -> Converged.
+    for initial_status in [TransitionStatus::Unknown, TransitionStatus::PartialDegraded] {
+        backend.facade().state_store().commit_transition(|st| {
+            st.observed
+                .set_domain_health_preserving_poison("cooling", HardwareHealth::Degraded);
+            st.applied.mode_reapply_pending = true;
+            *st.transition_status = initial_status;
+        });
+
+        let _ = backend
+            .facade()
+            .commit_reconciled_temp_profile_with_pending("office", "office", false);
+        assert_eq!(
+            backend.facade().state_store().load().transition_status,
+            initial_status,
+            "commit_reconciled_temp_profile must not converge from {initial_status:?} when observed.domain_health is Degraded"
+        );
+
+        backend.facade().state_store().commit_transition(|st| {
+            st.applied.mode_reapply_pending = true;
+            *st.transition_status = initial_status;
+        });
+        backend
+            .facade()
+            .sync_committed_base_profile("high_performance", false, false);
+        assert_eq!(
+            backend.facade().state_store().load().transition_status,
+            initial_status,
+            "sync_committed_base_profile must not converge from {initial_status:?} when observed.domain_health is Degraded"
+        );
+    }
+
+    // Once observed.domain_health returns to Healthy, convergence succeeds.
+    backend.facade().state_store().commit_transition(|st| {
+        st.observed
+            .set_domain_health_preserving_poison("cooling", HardwareHealth::Healthy);
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    let _ = backend
+        .facade()
+        .commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        backend.facade().state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "convergence must succeed once observed.domain_health recovers to Healthy"
+    );
+}

@@ -306,6 +306,7 @@ struct FacadeAtomics {
     next_correlation_id: AtomicU64,
     session_epoch: AtomicU64,
     journal_recovery_blocked: AtomicBool,
+    started_degraded: AtomicBool,
 }
 
 /// Thin lock-free facade (`<= 12` fields, `0` business mutexes) delegating M16 commands,
@@ -423,6 +424,7 @@ impl UccdFacade {
                 next_correlation_id: AtomicU64::new(1),
                 session_epoch: AtomicU64::new(1),
                 journal_recovery_blocked: AtomicBool::new(blocked),
+                started_degraded: AtomicBool::new(false),
             },
         }
     }
@@ -880,13 +882,16 @@ impl UccdFacade {
             !base_profile_id.is_empty() && snap.desired.base_profile_id != base_profile_id;
         let committed_stale = snap.applied.committed_profile_id.as_deref() != expected_committed;
         let snap_can_converge = !mode_reapply_pending
-            && (snap.transition_status == TransitionStatus::PartialDegraded
-                || (snap.transition_status == TransitionStatus::Unknown
-                    && self.can_converge_from_unknown(
-                        snap.observed.lifecycle,
-                        snap.observed.thermal_safety,
-                        snap.applied.durability_unknown,
-                    )));
+            && matches!(
+                snap.transition_status,
+                TransitionStatus::PartialDegraded | TransitionStatus::Unknown
+            )
+            && self.can_converge_status_preconditions(
+                snap.observed.lifecycle,
+                snap.observed.thermal_safety,
+                snap.applied.durability_unknown,
+                &snap.observed.domain_health,
+            );
         let snap_needs_degrade = mode_reapply_pending
             && snap.transition_status != TransitionStatus::Unknown
             && snap.transition_status != TransitionStatus::PartialDegraded;
@@ -914,15 +919,17 @@ impl UccdFacade {
                 !base_profile_id.is_empty() && st.desired.base_profile_id != base_profile_id;
             let committed_changed =
                 st.applied.committed_profile_id.as_deref() != expected_committed;
-            let can_converge_unknown = self.can_converge_from_unknown(
-                st.observed.lifecycle,
-                st.observed.thermal_safety,
-                st.applied.durability_unknown,
-            );
             let can_converge_status = !mode_reapply_pending
-                && (*st.transition_status == TransitionStatus::PartialDegraded
-                    || (*st.transition_status == TransitionStatus::Unknown
-                        && can_converge_unknown));
+                && matches!(
+                    *st.transition_status,
+                    TransitionStatus::PartialDegraded | TransitionStatus::Unknown
+                )
+                && self.can_converge_status_preconditions(
+                    st.observed.lifecycle,
+                    st.observed.thermal_safety,
+                    st.applied.durability_unknown,
+                    &st.observed.domain_health,
+                );
             let needs_degrade_status = mode_reapply_pending
                 && *st.transition_status != TransitionStatus::Unknown
                 && *st.transition_status != TransitionStatus::PartialDegraded;
@@ -1053,16 +1060,18 @@ impl UccdFacade {
                 active_lease_target.is_none() && st.desired.active_profile_id != profile_id;
             let effective_pending = active_lease_target.is_some() || mode_reapply_pending;
             let pending_changed = st.applied.mode_reapply_pending != effective_pending;
-            let can_converge_unknown = self.can_converge_from_unknown(
-                st.observed.lifecycle,
-                st.observed.thermal_safety,
-                st.applied.durability_unknown,
-            );
             let can_converge_status = !mode_reapply_pending
                 && active_lease_target.is_none()
-                && (*st.transition_status == TransitionStatus::PartialDegraded
-                    || (*st.transition_status == TransitionStatus::Unknown
-                        && can_converge_unknown));
+                && matches!(
+                    *st.transition_status,
+                    TransitionStatus::PartialDegraded | TransitionStatus::Unknown
+                )
+                && self.can_converge_status_preconditions(
+                    st.observed.lifecycle,
+                    st.observed.thermal_safety,
+                    st.applied.durability_unknown,
+                    &st.observed.domain_health,
+                );
             let status_changed = ((active_lease_target.is_some() || mode_reapply_pending)
                 && *st.transition_status != TransitionStatus::Unknown
                 && *st.transition_status != TransitionStatus::PartialDegraded)
@@ -1184,9 +1193,20 @@ impl UccdFacade {
     pub fn try_mark_running(&self, degraded: bool) -> bool {
         self.telemetry_store
             .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
+        if degraded {
+            self.atomics.started_degraded.store(true, Ordering::Release);
+        }
         match self.lifecycle.mark_running(degraded) {
-            Ok(_) => true,
+            Ok(_) => {
+                self.atomics
+                    .started_degraded
+                    .store(degraded, Ordering::Release);
+                true
+            }
             Err(err) => {
+                self.atomics
+                    .started_degraded
+                    .store(self.lifecycle.startup_degraded(), Ordering::Release);
                 if matches!(err, ucc_daemon_core::lifecycle::LifecycleError::EcPoisoned) {
                     tracing::warn!("UccdFacade::mark_running blocked by EC poisoned latch: {err}");
                 } else if matches!(
@@ -1206,7 +1226,13 @@ impl UccdFacade {
 
     /// Explicitly marks the core lifecycle `TransitionStatus::Converged` after full reconciliation (`F-13`).
     pub fn mark_reconciled(&self) -> Result<(), ucc_daemon_core::lifecycle::LifecycleError> {
-        self.lifecycle.mark_reconciled()
+        let res = self.lifecycle.mark_reconciled();
+        if res.is_ok() {
+            self.atomics
+                .started_degraded
+                .store(false, Ordering::Release);
+        }
+        res
     }
 
     /// Transitions the core lifecycle to `Suspended` via the real `PlatformP0SafetyPort` (`#37`, `#64`).
@@ -1369,13 +1395,15 @@ impl UccdFacade {
         )
     }
 
-    fn can_converge_from_unknown(
+    fn can_converge_status_preconditions(
         &self,
         lifecycle: ucc_contracts::LifecycleState,
         thermal_safety: ThermalSafetyState,
         durability_unknown: bool,
+        observed_domain_health: &BTreeMap<std::borrow::Cow<'static, str>, HardwareHealth>,
     ) -> bool {
         lifecycle == ucc_contracts::LifecycleState::Running
+            && !self.atomics.started_degraded.load(Ordering::Acquire)
             && !matches!(
                 thermal_safety,
                 ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
@@ -1387,6 +1415,9 @@ impl UccdFacade {
                     HardwareHealth::Poisoned | HardwareHealth::Degraded
                 )
             })
+            && !observed_domain_health
+                .values()
+                .any(|h| matches!(h, HardwareHealth::Poisoned | HardwareHealth::Degraded))
     }
 
     /// Returns a reference to the `DisplayDeviceController` for display and lid state synchronization.

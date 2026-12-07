@@ -775,6 +775,10 @@ impl LiveUccdBackend {
 
     pub fn seed_initial_lid_state(&self, closed: bool) {
         self.lid_closed.store(closed, Ordering::SeqCst);
+        let _ = self
+            .facade
+            .display_controller()
+            .set_lid_closed(self.is_lid_closed());
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
@@ -798,6 +802,10 @@ impl LiveUccdBackend {
             return;
         }
         let effective_closed = self.is_lid_closed();
+        let _ = self
+            .facade
+            .display_controller()
+            .set_lid_closed(effective_closed);
         if let Err(err) = lb.set_lid_closed(effective_closed) {
             tracing::warn!(
                 "Failed to sync initial lid state ({effective_closed}) to lightbar: {err}"
@@ -820,9 +828,17 @@ impl LiveUccdBackend {
             || self.is_vendor_unsupported()
         {
             self.lid_closed.store(closed, Ordering::SeqCst);
+            let _ = self
+                .facade
+                .display_controller()
+                .set_lid_closed(self.is_lid_closed());
             return false;
         }
         let prev = self.lid_closed.swap(closed, Ordering::SeqCst);
+        let _ = self
+            .facade
+            .display_controller()
+            .set_lid_closed(self.is_lid_closed());
         if prev == closed {
             return false;
         }

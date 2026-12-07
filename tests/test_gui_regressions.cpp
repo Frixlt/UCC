@@ -83,6 +83,13 @@ class ReproAuditDaemon : public QDBusVirtualObject {
   int m_capabilityDelayMs = 0;
   bool m_waterCoolerSupported = false;
   bool m_waterCoolerAvailable = false;
+  bool m_wcTelemetryActive = false;
+  bool m_waterCoolerConnected = false;
+  int m_waterCoolerPumpLevel = 0;
+  int m_waterCoolerFanSpeed = 0;
+  int m_wcPollDelayMs = 0;
+  int m_wcWriteDelayMs = 0;
+  int m_wcPollCount = 0;
   QString m_hotkeyActionsJson;
   QString m_lastHotkeySetKey;
   QString m_lastHotkeySetAction;
@@ -131,6 +138,13 @@ public:
       m_capabilityDelayMs = 0;
       m_waterCoolerSupported = false;
       m_waterCoolerAvailable = false;
+      m_wcTelemetryActive = false;
+      m_waterCoolerConnected = false;
+      m_waterCoolerPumpLevel = 0;
+      m_waterCoolerFanSpeed = 0;
+      m_wcPollDelayMs = 0;
+      m_wcWriteDelayMs = 0;
+      m_wcPollCount = 0;
       m_hotkeyActionsJson.clear();
       m_lastHotkeySetKey.clear();
       m_lastHotkeySetAction.clear();
@@ -204,6 +218,16 @@ public:
       bus.send(msg.createReply(true));
       return true;
     }
+    if (method == QStringLiteral("TestWaterCoolerTelemetry")) {
+      m_wcTelemetryActive = true;
+      m_waterCoolerConnected = msg.arguments().value(0).toBool();
+      m_waterCoolerPumpLevel = msg.arguments().value(1).toInt();
+      m_waterCoolerFanSpeed = msg.arguments().value(2).toInt();
+      m_wcPollDelayMs = msg.arguments().value(3).toInt();
+      m_wcWriteDelayMs = msg.arguments().value(4).toInt();
+      bus.send(msg.createReply(true));
+      return true;
+    }
     if (method == QStringLiteral("TestHotkeyActionsJson")) {
       m_hotkeyActionsJson = msg.arguments().value(0).toString();
       bus.send(msg.createReply(true));
@@ -218,6 +242,7 @@ public:
           {"stateMap", m_stateMap},
           {"lastHotkeySetKey", m_lastHotkeySetKey},
           {"lastHotkeySetAction", m_lastHotkeySetAction},
+          {"wcPollCount", m_wcPollCount},
       };
       bus.send(msg.createReply(QString::fromUtf8(QJsonDocument(stats).toJson(QJsonDocument::Compact))));
       return true;
@@ -296,6 +321,59 @@ public:
         bus.send(msg.createReply(false));
       });
       return true;
+    }
+
+    if (m_wcTelemetryActive) {
+      if (method == QStringLiteral("GetWaterCoolerConnected")) {
+        ++m_wcPollCount;
+        bus.send(msg.createReply(m_waterCoolerConnected));
+        return true;
+      }
+      if (method == QStringLiteral("GetWaterCoolerPumpLevel")) {
+        const int val = m_waterCoolerPumpLevel;
+        if (m_wcPollDelayMs > 0) {
+          msg.setDelayedReply(true);
+          QTimer::singleShot(m_wcPollDelayMs, [bus, msg, val]() {
+            bus.send(msg.createReply(val));
+          });
+        } else {
+          bus.send(msg.createReply(val));
+        }
+        return true;
+      }
+      if (method == QStringLiteral("GetWaterCoolerFanSpeed")) {
+        const int val = m_waterCoolerFanSpeed;
+        if (m_wcPollDelayMs > 0) {
+          msg.setDelayedReply(true);
+          QTimer::singleShot(m_wcPollDelayMs, [bus, msg, val]() {
+            bus.send(msg.createReply(val));
+          });
+        } else {
+          bus.send(msg.createReply(val));
+        }
+        return true;
+      }
+      if (method == QStringLiteral("SetWaterCoolerPumpVoltage") ||
+          method == QStringLiteral("SetWaterCoolerFanSpeed")) {
+        if (m_failControl) {
+          bus.send(msg.createReply(false));
+          return true;
+        }
+        m_writes.append(method);
+        if (method == QStringLiteral("SetWaterCoolerPumpVoltage"))
+          m_waterCoolerPumpLevel = msg.arguments().value(0).toInt();
+        else
+          m_waterCoolerFanSpeed = msg.arguments().value(0).toInt();
+        if (m_wcWriteDelayMs > 0) {
+          msg.setDelayedReply(true);
+          QTimer::singleShot(m_wcWriteDelayMs, [bus, msg]() {
+            bus.send(msg.createReply(true));
+          });
+        } else {
+          bus.send(msg.createReply(true));
+        }
+        return true;
+      }
     }
 
     if (m_visualFixture) {
@@ -1384,6 +1462,88 @@ private slots:
     QTRY_VERIFY_WITH_TIMEOUT(lbStatus->text().contains(QStringLiteral("zones")), 3000);
     if (!ucc::readOnlyPreview)
       QVERIFY(lbSave->isEnabled());
+  }
+
+  // R7-W4-1: FanControlTab must fence in-flight pollWaterCoolerStatus() replies
+  // when manual pump/fan writes start, and skip starting new polls while writes are busy.
+  void r7_w4_1_fan_control_tab_fences_stale_water_cooler_poll_race() {
+    if (ucc::readOnlyPreview)
+      QSKIP("Manual water cooler writes are disabled in read-only preview mode");
+
+    const int v7 = static_cast<int>(ucc::PumpVoltage::V7);
+    const int v11 = static_cast<int>(ucc::PumpVoltage::V11);
+    control(QStringLiteral("TestWaterCoolerTelemetry"), {true, v7, 20, 0, 0});
+
+    ucc::FanControlTab tab(m_client.get(), m_profiles.get(), true);
+    tab.setWaterCoolerEnabled(true);
+    tab.setWaterCoolerAutoControl(false);
+    auto *coolingPages = tab.findChild<QTabWidget *>(QStringLiteral("coolingPages"));
+    QVERIFY(coolingPages != nullptr);
+    coolingPages->setCurrentIndex(1);
+    tab.resize(1000, 700);
+    tab.show();
+
+    QComboBox *pumpCombo = nullptr;
+    for (auto *combo : coolingPages->widget(1)->findChildren<QComboBox *>()) {
+      if (combo->findText(QStringLiteral("11V")) >= 0) {
+        pumpCombo = combo;
+        break;
+      }
+    }
+    QSlider *fanSlider = nullptr;
+    for (auto *slider : coolingPages->widget(1)->findChildren<QSlider *>()) {
+      if (slider->maximum() == 100) {
+        fanSlider = slider;
+        break;
+      }
+    }
+    QVERIFY(pumpCombo != nullptr);
+    QVERIFY(fanSlider != nullptr);
+
+    // Wait for initial poll to hydrate connected state and enable manual controls.
+    QTRY_VERIFY_WITH_TIMEOUT(pumpCombo->isEnabled() && fanSlider->isEnabled(), 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(pumpCombo->currentData().toInt(), v7, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(fanSlider->value(), 20, 3000);
+    pumpCombo->clearFocus();
+    fanSlider->clearFocus();
+
+    // Launch a delayed poll that captures stale (v7, 20%) values in flight.
+    control(QStringLiteral("TestWaterCoolerTelemetry"), {true, v7, 20, 300, 0});
+    coolingPages->setCurrentIndex(0);
+    coolingPages->setCurrentIndex(1);
+    QTest::qWait(40);
+
+    // Issue manual pump and fan writes while the stale poll is still in flight.
+    const int v11Idx = pumpCombo->findData(v11);
+    QVERIFY(v11Idx >= 0);
+    pumpCombo->setCurrentIndex(v11Idx);
+    fanSlider->setValue(80);
+    pumpCombo->clearFocus();
+    fanSlider->clearFocus();
+
+    QTRY_VERIFY_WITH_TIMEOUT(pumpCombo->isEnabled() && fanSlider->isEnabled(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        stats()["writes"].toArray().contains(QStringLiteral("SetWaterCoolerPumpVoltage")) &&
+            stats()["writes"].toArray().contains(QStringLiteral("SetWaterCoolerFanSpeed")),
+        3000);
+
+    // Let the delayed stale poll reply arrive; it must not overwrite the user's selections.
+    QTest::qWait(450);
+    QCOMPARE(pumpCombo->currentData().toInt(), v11);
+    QCOMPARE(fanSlider->value(), 80);
+
+    // While a manual write is busy, pollWaterCoolerStatus() must skip launching a new poll.
+    control(QStringLiteral("TestWaterCoolerTelemetry"), {true, v11, 80, 0, 300});
+    const int pollsBefore = stats()["wcPollCount"].toInt();
+    fanSlider->setValue(60);
+    QVERIFY(!fanSlider->isEnabled());
+    coolingPages->setCurrentIndex(0);
+    coolingPages->setCurrentIndex(1);
+    QTest::qWait(60);
+    QCOMPARE(stats()["wcPollCount"].toInt(), pollsBefore);
+
+    QTRY_VERIFY_WITH_TIMEOUT(fanSlider->isEnabled(), 3000);
+    QCOMPARE(fanSlider->value(), 60);
   }
 };
 
