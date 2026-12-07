@@ -816,21 +816,18 @@ mod win32_scm {
             });
 
             let exit_code = match runner {
-                Some(run_fn) => {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_fn(stop_flag, mark_ready)
-                    })) {
-                        Ok(code) => code,
-                        Err(_) => 1,
-                    }
-                }
+                Some(run_fn) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_fn(stop_flag, mark_ready)
+                }))
+                .unwrap_or(1),
                 None => 0,
             };
 
             let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.state() == ServiceState::Running && guard.begin_stop().is_err() {
-                let _ = guard.force_mark_stopped(exit_code);
-            } else if guard.mark_stopped(exit_code).is_err() {
+            let stop_failed = (guard.state() == ServiceState::Running
+                && guard.begin_stop().is_err())
+                || guard.mark_stopped(exit_code).is_err();
+            if stop_failed {
                 let _ = guard.force_mark_stopped(exit_code);
             }
         }));
