@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unified `LeaseManager` (`SessionBound` + `ExplicitOrProfileBound`, server-assigned priorities,
-//! per-principal & global quotas + Core reserved slots, TTL expiry, and monotonic `SessionIdentity`
-//! revocation) (`M16.LEASES`, `ADR-11`).
+//! per-principal & global quotas + Core reserved slots, dual-axis `OpDeadline::{Awake, Boot}` TTL
+//! expiry, and monotonic `SessionIdentity` revocation) (`M16.LEASES`, `ADR-11`, `F-05`).
 
 use std::sync::{Arc, Mutex};
 
@@ -9,6 +9,7 @@ use ucc_contracts::{
     AuthContext, LeaseHandle, LeasePriority, LeaseRequest, LeaseResource, LeaseScope,
     SessionIdentity, TrustZone, MAX_LEASE_TTL_MS,
 };
+use ucc_core::clock::{AwakeDeadline, AwakeInstant, BootTimestamp, OpDeadline};
 
 pub use crate::lease_types::{LeaseError, LeaseQuotas, LeaseSnapshot};
 use crate::lease_types::{LeaseState, SnapshotKind};
@@ -55,6 +56,16 @@ impl LeaseManager {
         req: LeaseRequest,
         now_awake_ns: u64,
     ) -> Result<(LeaseHandle, Option<LeaseSnapshot>), LeaseError> {
+        self.acquire_internal(req, now_awake_ns, None, false)
+    }
+
+    pub(crate) fn acquire_internal(
+        &self,
+        req: LeaseRequest,
+        now_awake_ns: u64,
+        now_boot: Option<BootTimestamp>,
+        use_boot_clock: bool,
+    ) -> Result<(LeaseHandle, Option<LeaseSnapshot>), LeaseError> {
         let is_core = req.principal.quota_key.starts_with("internal:")
             && req.principal.uid == Some(0)
             && req.principal.transport_id.is_none();
@@ -79,7 +90,7 @@ impl LeaseManager {
             }
         }
 
-        let expires_at_awake_ns = match req.ttl_ms {
+        let (expires_at_awake_ns, op_deadline) = match req.ttl_ms {
             Some(0) => {
                 return Err(LeaseError::InvalidTtl {
                     ttl_ms: 0,
@@ -97,19 +108,35 @@ impl LeaseManager {
                     ttl_ms: ms,
                     max_ttl_ms: self.quotas.max_ttl_ms,
                 })?;
-                let exp = now_awake_ns
+                let awake_exp = now_awake_ns
                     .checked_add(ttl_ns)
                     .ok_or(LeaseError::InvalidTtl {
                         ttl_ms: ms,
                         max_ttl_ms: self.quotas.max_ttl_ms,
                     })?;
-                Some(exp)
+                let dl = if use_boot_clock {
+                    if let Some(bt) = now_boot.filter(|b| b.boot_id != [0u8; 16]) {
+                        let boot_exp =
+                            bt.boot_ns
+                                .checked_add(ttl_ns)
+                                .ok_or(LeaseError::InvalidTtl {
+                                    ttl_ms: ms,
+                                    max_ttl_ms: self.quotas.max_ttl_ms,
+                                })?;
+                        OpDeadline::Boot(BootTimestamp::new(bt.boot_id, boot_exp))
+                    } else {
+                        OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(awake_exp)))
+                    }
+                } else {
+                    OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(awake_exp)))
+                };
+                (Some(awake_exp), Some(dl))
             }
-            None => None,
+            None => (None, None),
         };
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::prune_expired_locked(&mut st, now_awake_ns);
+        Self::prune_expired_locked_dual(&mut st, now_awake_ns, now_boot);
 
         if req.scope == LeaseScope::SessionBound {
             if let Some(ref sess) = req.session {
@@ -213,8 +240,15 @@ impl LeaseManager {
         };
 
         let prev_is_core = existing_id.is_some_and(|id| st.core_lease_ids.contains(&id));
+        let prev_deadline = existing_id.and_then(|id| st.lease_deadlines.remove(&id));
         if let Some(exp) = expires_at_awake_ns {
             st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
+        }
+        if let Some(dl) = op_deadline {
+            if matches!(dl, OpDeadline::Boot(_)) {
+                st.has_boot_deadlines = true;
+            }
+            st.lease_deadlines.insert(lease_id, dl);
         }
         let previous = st
             .leases
@@ -226,6 +260,7 @@ impl LeaseManager {
                 kind: SnapshotKind::Overwritten {
                     replaced_by_seq: acquired_seq,
                 },
+                deadline: prev_deadline,
             });
         if is_core {
             st.core_lease_ids.insert(lease_id);
@@ -281,19 +316,19 @@ impl LeaseManager {
             .remove(&lease_id)
             .ok_or(LeaseError::NotFound { lease_id })?;
         let is_core = st.core_lease_ids.remove(&lease_id);
+        let deadline = st.lease_deadlines.remove(&lease_id);
         Self::finish_removal(&mut st, true);
         Ok(LeaseSnapshot {
             kind: SnapshotKind::Removed,
             handle: removed,
             is_core,
+            deadline,
         })
     }
 
     /// Atomically revokes all active (non-expired) leases matching `predicate` for which
     /// `caller` is authorized (`owner / privileged admin / Zone1Core`; `Safety` leases require
     /// `TrustZone::Zone1Core`), under a single internal mutex acquisition.
-    ///
-    /// Eliminates the TOCTOU window between `active_leases()` snapshot and per-ID release.
     #[must_use]
     pub fn revoke_matching<F>(
         &self,
@@ -313,6 +348,7 @@ impl LeaseManager {
             let LeaseState {
                 leases,
                 core_lease_ids,
+                lease_deadlines,
                 ..
             } = &mut *st;
             leases.retain(|&lease_id, existing| {
@@ -327,6 +363,7 @@ impl LeaseManager {
                     return true;
                 }
                 core_lease_ids.remove(&lease_id);
+                lease_deadlines.remove(&lease_id);
                 revoked += 1;
                 false
             });
@@ -355,10 +392,11 @@ impl LeaseManager {
         (total, principal_count)
     }
 
-    fn finish_removal(st: &mut LeaseState, changed: bool) {
+    pub(crate) fn finish_removal(st: &mut LeaseState, changed: bool) {
         if changed {
             if st.leases.is_empty() {
                 st.min_expiry_awake_ns = u64::MAX;
+                st.has_boot_deadlines = false;
             }
             st.generation = st.generation.saturating_add(1);
         }
@@ -404,6 +442,10 @@ impl LeaseManager {
         }
         existing.expires_at_awake_ns = Some(new_exp);
         let updated = existing.clone();
+        st.lease_deadlines.insert(
+            lease_id,
+            OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(new_exp))),
+        );
         st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(new_exp);
         st.generation = st.generation.saturating_add(1);
         Ok(updated)
@@ -523,10 +565,12 @@ impl LeaseManager {
         for id in ids {
             if let Some(handle) = st.leases.remove(&id) {
                 let is_core = st.core_lease_ids.remove(&id);
+                let deadline = st.lease_deadlines.remove(&id);
                 removed.push(LeaseSnapshot {
                     kind: SnapshotKind::Removed,
                     handle,
                     is_core,
+                    deadline,
                 });
             }
         }
@@ -534,9 +578,7 @@ impl LeaseManager {
         removed
     }
 
-    /// Time-aware restoration of removed lease snapshots returned by
-    /// [`Self::release_authorized_with_snapshot`] or
-    /// [`Self::revoke_profile_bound_authorized_with_snapshots_at`] when downstream hardware
+    /// Time-aware restoration of removed lease snapshots when downstream hardware
     /// reconciliation fails.
     pub fn restore_removed_snapshots_at(
         &self,
@@ -610,6 +652,12 @@ impl LeaseManager {
             if let Some(exp) = snap.handle.expires_at_awake_ns {
                 st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
             }
+            if let Some(dl) = snap.deadline {
+                if matches!(dl, OpDeadline::Boot(_)) {
+                    st.has_boot_deadlines = true;
+                }
+                st.lease_deadlines.insert(lease_id, dl);
+            }
             if snap.is_core {
                 st.core_lease_ids.insert(lease_id);
             } else {
@@ -625,7 +673,6 @@ impl LeaseManager {
 
     /// Restores a previously snapshotted lease returned by [`Self::acquire_with_previous`]
     /// after a failed upsert mutation, preserving its exact `is_core` slot membership.
-    /// No-ops if the replaced lease was already revoked, released, or superseded by a newer upsert.
     pub fn restore_snapshot(&self, snapshot: LeaseSnapshot) {
         self.restore_snapshot_impl(snapshot, None);
     }
@@ -660,12 +707,21 @@ impl LeaseManager {
             {
                 st.leases.remove(&lease_id);
                 st.core_lease_ids.remove(&lease_id);
+                st.lease_deadlines.remove(&lease_id);
                 Self::finish_removal(&mut st, true);
                 return;
             }
         }
         if let Some(exp) = snapshot.handle.expires_at_awake_ns {
             st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(exp);
+        }
+        if let Some(dl) = snapshot.deadline {
+            if matches!(dl, OpDeadline::Boot(_)) {
+                st.has_boot_deadlines = true;
+            }
+            st.lease_deadlines.insert(lease_id, dl);
+        } else {
+            st.lease_deadlines.remove(&lease_id);
         }
         if snapshot.is_core {
             st.core_lease_ids.insert(lease_id);
@@ -674,30 +730,6 @@ impl LeaseManager {
         }
         st.leases.insert(lease_id, snapshot.handle);
         st.generation = st.generation.saturating_add(1);
-    }
-
-    /// Revokes all non-`Safety` leases marked `revoke_on_power_state_change == true` (both
-    /// `ExplicitOrProfileBound` and `SessionBound`) with `priority <= HardwareKey` (`M16 §4.4`).
-    pub fn revoke_power_state_bound(&self) -> Vec<LeaseHandle> {
-        self.revoke_power_state_bound_impl(None)
-    }
-
-    /// Time-aware variant of [`Self::revoke_power_state_bound`] that prunes expired leases at
-    /// `now_awake_ns` first.
-    pub fn revoke_power_state_bound_at(&self, now_awake_ns: u64) -> Vec<LeaseHandle> {
-        self.revoke_power_state_bound_impl(Some(now_awake_ns))
-    }
-
-    fn revoke_power_state_bound_impl(&self, now_awake_ns: Option<u64>) -> Vec<LeaseHandle> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(now) = now_awake_ns {
-            Self::prune_expired_locked(&mut st, now);
-        }
-        let removed = Self::extract_matching(&mut st, |h| {
-            h.revoke_on_power_state_change && h.priority <= LeasePriority::HardwareKey
-        });
-        Self::finish_removal(&mut st, !removed.is_empty());
-        removed
     }
 
     /// Expires all leases whose TTL elapsed at or before `now_awake_ns`.

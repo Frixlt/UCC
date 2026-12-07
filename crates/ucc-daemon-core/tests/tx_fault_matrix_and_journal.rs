@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use ucc_contracts::{CasOutcome, ResourceKey, ResourceValue, TxOutcome};
 use ucc_daemon_core::{
     HardwareDomain, OdmTdpHardwarePort, OdmTdpStep, PersistOutcome, ProfileTxEngine, StateStore,
-    StepApplyOutcome, StepError, TxJournal, TxRequest, TxStep,
+    StepApplyOutcome, StepError, TransitionStatus, TxJournal, TxRequest, TxStep,
 };
 
 fn unique_temp_journal(tag: &str) -> (tempfile::TempDir, PathBuf) {
@@ -67,6 +67,42 @@ impl OdmTdpHardwarePort for MockOdmTdpPort {
     }
     fn is_thermal_override_active(&self) -> bool {
         self.thermal_override.load(Ordering::Acquire)
+    }
+    fn atomic_compare_and_swap_odm_tdp(
+        &self,
+        expected_odm: Option<u8>,
+        expected_tdp: &[u32],
+        baseline_odm: Option<u8>,
+        baseline_tdp: &[u32],
+        expected_resource_rev: u64,
+    ) -> Option<CasOutcome> {
+        let mut tdp = self.tdp.lock().unwrap();
+        let mut odm = self.odm.lock().unwrap();
+        let actual_rev = self.rev.load(Ordering::Acquire);
+        if actual_rev != expected_resource_rev {
+            return Some(CasOutcome::StaleRev { actual_rev });
+        }
+        if self.thermal_override.load(Ordering::Acquire) {
+            return Some(CasOutcome::Conflict {
+                observed: ResourceValue::Bool(false),
+            });
+        }
+        let at_base = *tdp == baseline_tdp && baseline_odm.is_none_or(|m| *odm == Some(m));
+        if at_base {
+            return Some(CasOutcome::AlreadyBaseline);
+        }
+        let odm_conflict =
+            matches!((*odm, expected_odm), (Some(l), Some(t)) if l != t && Some(l) != baseline_odm);
+        if (*tdp != baseline_tdp && *tdp != expected_tdp) || odm_conflict {
+            return Some(CasOutcome::Conflict {
+                observed: ResourceValue::Bool(false),
+            });
+        }
+        if let Some(mode) = baseline_odm {
+            *odm = Some(mode);
+        }
+        *tdp = baseline_tdp.to_vec();
+        Some(CasOutcome::Swapped)
     }
 }
 
@@ -375,7 +411,7 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
     assert_eq!(s_sup_rec.load(Ordering::SeqCst), 1);
     assert_eq!(s_sup_comp.load(Ordering::SeqCst), 0);
 
-    // 7. AppliedButDurabilityUnknown & RecoveryRequired sync StateStore.
+    // 7. AppliedButDurabilityUnknown & RecoveryRequired sync StateStore (`F-09` / `C05`).
     let r_dur = engine.execute(
         TxRequest {
             target_profile_id: "p8".to_string(),
@@ -390,10 +426,14 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
             reason: "dir fsync EIO".to_string(),
         },
     );
-    assert_eq!(r_dur.outcome, TxOutcome::Committed);
+    assert_eq!(r_dur.outcome, TxOutcome::Unknown);
     assert!(r_dur.durability_unknown);
     assert_eq!(store.snapshot().desired.revisions.profile_gen, 100);
     assert!(store.snapshot().applied.durability_unknown);
+    assert_eq!(
+        store.snapshot().transition_status,
+        TransitionStatus::Unknown
+    );
     // AppliedButDurabilityUnknown must remain unresolved in the durable journal across restart.
     let rec_after_dur = journal.replay_and_recover().expect("replay after dur");
     assert!(

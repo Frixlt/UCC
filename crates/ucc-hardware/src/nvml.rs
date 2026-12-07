@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -124,32 +124,408 @@ fn is_valid_bdf_component(bdf: &str) -> bool {
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-/// Guard to inspect sysfs runtime PM state before calling NVML
+/// Windows `DEVICE_POWER_STATE` values from `CM_POWER_DATA.PD_MostRecentPowerState`
+/// (`DEVPKEY_Device_PowerData`, `CfgMgr32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsDevicePowerState {
+    Unspecified,
+    D0,
+    D1,
+    D2,
+    D3,
+    Maximum,
+}
+
+impl WindowsDevicePowerState {
+    /// Decodes a raw `DEVICE_POWER_STATE` `u32` value (fail-closed to `Unspecified` on unknown).
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            1 => Self::D0,
+            2 => Self::D1,
+            3 => Self::D2,
+            4 => Self::D3,
+            5 => Self::Maximum,
+            _ => Self::Unspecified,
+        }
+    }
+
+    /// Maps Windows `DEVICE_POWER_STATE` to [`GpuRuntimeStatus`] strictly fail-closed:
+    /// ONLY `D0` maps to [`GpuRuntimeStatus::Active`]; `D1`/`D2`/`D3` map to
+    /// [`GpuRuntimeStatus::Suspended`]; `Unspecified`/`Maximum` map to
+    /// [`GpuRuntimeStatus::Unknown`] (not awake).
+    pub const fn to_gpu_runtime_status(self) -> GpuRuntimeStatus {
+        match self {
+            Self::D0 => GpuRuntimeStatus::Active,
+            Self::D1 | Self::D2 | Self::D3 => GpuRuntimeStatus::Suspended,
+            Self::Unspecified | Self::Maximum => GpuRuntimeStatus::Unknown,
+        }
+    }
+}
+
+/// Parses a raw Windows `CM_POWER_DATA` binary blob returned by `DEVPKEY_Device_PowerData`
+/// (`DEVPROP_TYPE_BINARY`).
+///
+/// Layout (first two `ULONG` fields of `CM_POWER_DATA`):
+/// - offset `0..4`: `PD_Size` (`u32`, little-endian; must be `>= 8` and `<= buf.len()`)
+/// - offset `4..8`: `PD_MostRecentPowerState` (`u32`, little-endian `DEVICE_POWER_STATE`)
+///
+/// Fails closed to [`GpuRuntimeStatus::Unknown`] on truncated or malformed buffers so a
+/// sleeping dGPU in D3cold is never woken.
+pub fn parse_cm_power_data(buf: &[u8]) -> GpuRuntimeStatus {
+    if buf.len() < 8 {
+        return GpuRuntimeStatus::Unknown;
+    }
+    let pd_size = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if pd_size < 8 || pd_size > buf.len() {
+        return GpuRuntimeStatus::Unknown;
+    }
+    let most_recent = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    WindowsDevicePowerState::from_raw(most_recent).to_gpu_runtime_status()
+}
+
+/// Probed Windows NVIDIA PCI display device and its D-state runtime status (`ADR-04`, F-15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsGpuPowerEntry {
+    /// PCI Bus:Device.Function identifier (e.g. `"0000:01:00.0"`).
+    pub bdf: String,
+    /// Power state derived from `CfgMgr32` `DEVPKEY_Device_PowerData`.
+    pub status: GpuRuntimeStatus,
+}
+
+/// Platform-independent seam for probing Windows NVIDIA GPU D-states without waking D3cold
+/// devices (`ADR-04`, F-15).
+///
+/// On Windows, [`CfgMgr32PowerProbe`] queries `CfgMgr32` (`DEVPKEY_Device_PowerData`).
+/// On all platforms (including Linux), unit and regression tests can inject a mock probe via
+/// [`NvidiaPowerGuard::with_windows_probe`] to verify fail-closed D3cold gating.
+pub trait WindowsD3ColdProbe: Send + Sync {
+    /// Enumerates present NVIDIA display adapters and their current power state.
+    ///
+    /// Returning `Err(_)` is treated fail-closed as suspended/unknown (never wakes dGPU).
+    fn probe_nvidia_gpus(&self) -> Result<Vec<WindowsGpuPowerEntry>, NvmlError>;
+}
+
+#[cfg(windows)]
+mod windows_cfgmgr32 {
+    use super::{
+        parse_cm_power_data, GpuRuntimeStatus, NvmlError, WindowsD3ColdProbe, WindowsGpuPowerEntry,
+    };
+    use crate::WinGuid;
+    use std::ptr;
+
+    type ConfigRet = u32;
+    type DevInst = u32;
+    type DevPropType = u32;
+
+    const CR_SUCCESS: ConfigRet = 0x0000_0000;
+    const CR_BUFFER_SMALL: ConfigRet = 0x0000_001A;
+    const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x0000_0100;
+    const CM_LOCATE_DEVNODE_NORMAL: u32 = 0x0000_0000;
+    const DEVPROP_TYPE_UINT32: DevPropType = 0x0000_0007;
+    const DEVPROP_TYPE_GUID: DevPropType = 0x0000_000D;
+    const DEVPROP_TYPE_BINARY: DevPropType = 0x0000_1003;
+
+    /// Display adapter setup class GUID `{4D36E968-E325-11CE-BFC1-08002BE10318}`.
+    const GUID_DEVCLASS_DISPLAY: WinGuid = WinGuid {
+        data1: 0x4D36_E968,
+        data2: 0xE325,
+        data3: 0x11CE,
+        data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DevPropKey {
+        fmtid: WinGuid,
+        pid: u32,
+    }
+
+    const DEVPKEY_BASE_GUID: WinGuid = WinGuid {
+        data1: 0xA45C_254E,
+        data2: 0xDF1C,
+        data3: 0x4EFD,
+        data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    };
+
+    /// `DEVPKEY_Device_ClassGuid` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 10).
+    const DEVPKEY_DEVICE_CLASS_GUID: DevPropKey = DevPropKey {
+        fmtid: DEVPKEY_BASE_GUID,
+        pid: 10,
+    };
+    /// `DEVPKEY_Device_BusNumber` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 23).
+    const DEVPKEY_DEVICE_BUS_NUMBER: DevPropKey = DevPropKey {
+        fmtid: DEVPKEY_BASE_GUID,
+        pid: 23,
+    };
+    /// `DEVPKEY_Device_Address` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 30).
+    const DEVPKEY_DEVICE_ADDRESS: DevPropKey = DevPropKey {
+        fmtid: DEVPKEY_BASE_GUID,
+        pid: 30,
+    };
+    /// `DEVPKEY_Device_PowerData` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 32).
+    const DEVPKEY_DEVICE_POWER_DATA: DevPropKey = DevPropKey {
+        fmtid: DEVPKEY_BASE_GUID,
+        pid: 32,
+    };
+
+    #[link(name = "cfgmgr32")]
+    extern "system" {
+        fn CM_Get_Device_ID_List_SizeW(
+            pul_len: *mut u32,
+            psz_filter: *const u16,
+            ul_flags: u32,
+        ) -> ConfigRet;
+        fn CM_Get_Device_ID_ListW(
+            psz_filter: *const u16,
+            buffer: *mut u16,
+            buffer_len: u32,
+            ul_flags: u32,
+        ) -> ConfigRet;
+        fn CM_Locate_DevNodeW(
+            pdn_dev_inst: *mut DevInst,
+            p_device_id: *const u16,
+            ul_flags: u32,
+        ) -> ConfigRet;
+        fn CM_Get_DevNode_PropertyW(
+            dn_dev_inst: DevInst,
+            property_key: *const DevPropKey,
+            property_type: *mut DevPropType,
+            property_buffer: *mut u8,
+            property_buffer_size: *mut u32,
+            ul_flags: u32,
+        ) -> ConfigRet;
+    }
+
+    fn get_devnode_property(
+        dev_inst: DevInst,
+        key: &DevPropKey,
+        expected_type: DevPropType,
+    ) -> Option<Vec<u8>> {
+        let mut prop_type: DevPropType = 0;
+        let mut size: u32 = 0;
+        let cr = unsafe {
+            CM_Get_DevNode_PropertyW(dev_inst, key, &mut prop_type, ptr::null_mut(), &mut size, 0)
+        };
+        if cr != CR_BUFFER_SMALL || size == 0 || size > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let cr = unsafe {
+            CM_Get_DevNode_PropertyW(
+                dev_inst,
+                key,
+                &mut prop_type,
+                buf.as_mut_ptr(),
+                &mut size,
+                0,
+            )
+        };
+        if cr != CR_SUCCESS || prop_type != expected_type {
+            return None;
+        }
+        buf.truncate(size as usize);
+        Some(buf)
+    }
+
+    fn read_u32_prop(dev_inst: DevInst, key: &DevPropKey) -> Option<u32> {
+        let buf = get_devnode_property(dev_inst, key, DEVPROP_TYPE_UINT32)?;
+        if buf.len() < 4 {
+            return None;
+        }
+        Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
+    }
+
+    fn is_display_adapter(dev_inst: DevInst) -> bool {
+        let Some(buf) =
+            get_devnode_property(dev_inst, &DEVPKEY_DEVICE_CLASS_GUID, DEVPROP_TYPE_GUID)
+        else {
+            return false;
+        };
+        if buf.len() < std::mem::size_of::<WinGuid>() {
+            return false;
+        }
+        let data1 = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let data2 = u16::from_le_bytes([buf[4], buf[5]]);
+        let data3 = u16::from_le_bytes([buf[6], buf[7]]);
+        let mut data4 = [0u8; 8];
+        data4.copy_from_slice(&buf[8..16]);
+        WinGuid {
+            data1,
+            data2,
+            data3,
+            data4,
+        } == GUID_DEVCLASS_DISPLAY
+    }
+
+    /// Native Windows `CfgMgr32` D3cold probe using `DEVPKEY_Device_PowerData` (F-15).
+    #[derive(Debug, Default)]
+    pub struct CfgMgr32PowerProbe;
+
+    impl WindowsD3ColdProbe for CfgMgr32PowerProbe {
+        fn probe_nvidia_gpus(&self) -> Result<Vec<WindowsGpuPowerEntry>, NvmlError> {
+            let mut list_len: u32 = 0;
+            let cr = unsafe {
+                CM_Get_Device_ID_List_SizeW(&mut list_len, ptr::null(), CM_GETIDLIST_FILTER_PRESENT)
+            };
+            if cr != CR_SUCCESS || list_len == 0 {
+                return Err(NvmlError::GpuSuspended);
+            }
+            let mut buf = vec![0u16; list_len as usize];
+            let cr = unsafe {
+                CM_Get_Device_ID_ListW(
+                    ptr::null(),
+                    buf.as_mut_ptr(),
+                    list_len,
+                    CM_GETIDLIST_FILTER_PRESENT,
+                )
+            };
+            if cr != CR_SUCCESS {
+                return Err(NvmlError::GpuSuspended);
+            }
+
+            let mut entries = Vec::new();
+            let mut offset = 0usize;
+            while offset < buf.len() {
+                let rel_end = buf[offset..].iter().position(|&c| c == 0).unwrap_or(0);
+                if rel_end == 0 {
+                    break;
+                }
+                let id_slice = &buf[offset..offset + rel_end];
+                let id_str = String::from_utf16_lossy(id_slice);
+                let upper = id_str.to_ascii_uppercase();
+                if upper.starts_with(r"PCI\VEN_10DE") {
+                    let mut wide_z = Vec::with_capacity(rel_end + 1);
+                    wide_z.extend_from_slice(id_slice);
+                    wide_z.push(0);
+                    let mut dev_inst: DevInst = 0;
+                    let locate_cr = unsafe {
+                        CM_Locate_DevNodeW(&mut dev_inst, wide_z.as_ptr(), CM_LOCATE_DEVNODE_NORMAL)
+                    };
+                    if locate_cr != CR_SUCCESS {
+                        // Fail-closed: cannot verify a present NVIDIA PCI node's D-state.
+                        return Err(NvmlError::GpuSuspended);
+                    }
+                    if is_display_adapter(dev_inst) {
+                        let status = get_devnode_property(
+                            dev_inst,
+                            &DEVPKEY_DEVICE_POWER_DATA,
+                            DEVPROP_TYPE_BINARY,
+                        )
+                        .map(|raw| parse_cm_power_data(&raw))
+                        .unwrap_or(GpuRuntimeStatus::Unknown);
+                        let (bdf, status) = match (
+                            read_u32_prop(dev_inst, &DEVPKEY_DEVICE_BUS_NUMBER),
+                            read_u32_prop(dev_inst, &DEVPKEY_DEVICE_ADDRESS),
+                        ) {
+                            (Some(bus), Some(addr)) => {
+                                let device = (addr >> 16) & 0x1F;
+                                let function = addr & 0x07;
+                                (format!("0000:{bus:02x}:{device:02x}.{function}"), status)
+                            }
+                            _ => (
+                                format!("win-unknown-bdf:{}", entries.len()),
+                                GpuRuntimeStatus::Unknown,
+                            ),
+                        };
+                        entries.push(WindowsGpuPowerEntry { bdf, status });
+                    }
+                }
+                offset += rel_end + 1;
+            }
+            entries.sort_by(|a, b| a.bdf.cmp(&b.bdf));
+            Ok(entries)
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use windows_cfgmgr32::CfgMgr32PowerProbe;
+
+/// Guard to inspect runtime PM state before calling NVML (`ADR-04`).
+///
+/// - On Linux, inspects sysfs `power/runtime_status == "active"`.
+/// - On Windows (or when constructed via [`Self::with_windows_probe`]), inspects
+///   `CfgMgr32` `DEVPKEY_Device_PowerData` (`PowerDeviceD0`) and fails closed on
+///   `D1`/`D2`/`D3`, `Unknown`, or probe errors.
 pub struct NvidiaPowerGuard {
     sysfs_pci_root: PathBuf,
+    windows_probe: Option<Arc<dyn WindowsD3ColdProbe>>,
 }
 
 impl Default for NvidiaPowerGuard {
     fn default() -> Self {
-        Self::new("/sys/bus/pci/devices")
+        #[cfg(windows)]
+        {
+            Self::with_windows_probe(Arc::new(CfgMgr32PowerProbe))
+        }
+        #[cfg(not(windows))]
+        {
+            Self::new("/sys/bus/pci/devices")
+        }
     }
 }
 
 impl NvidiaPowerGuard {
     pub fn new(sysfs_pci_root: impl AsRef<Path>) -> Self {
+        let root = sysfs_pci_root.as_ref().to_path_buf();
+        #[cfg(windows)]
+        let windows_probe: Option<Arc<dyn WindowsD3ColdProbe>> =
+            if root == Path::new("/sys/bus/pci/devices") {
+                Some(Arc::new(CfgMgr32PowerProbe))
+            } else {
+                None
+            };
+        #[cfg(not(windows))]
+        let windows_probe: Option<Arc<dyn WindowsD3ColdProbe>> = None;
+
         Self {
-            sysfs_pci_root: sysfs_pci_root.as_ref().to_path_buf(),
+            sysfs_pci_root: root,
+            windows_probe,
         }
     }
 
-    #[cfg(windows)]
-    fn is_windows_native_mode(&self) -> bool {
-        self.sysfs_pci_root == Path::new("/sys/bus/pci/devices")
+    /// Creates a power guard backed by an explicit [`WindowsD3ColdProbe`] (for native Windows
+    /// `CfgMgr32` probing and cross-platform fail-closed D3cold regression tests).
+    pub fn with_windows_probe(probe: Arc<dyn WindowsD3ColdProbe>) -> Self {
+        Self {
+            sysfs_pci_root: PathBuf::from("/sys/bus/pci/devices"),
+            windows_probe: Some(probe),
+        }
     }
 
-    #[cfg(not(windows))]
-    const fn is_windows_native_mode(&self) -> bool {
-        false
+    /// Returns `true` when this guard uses a [`WindowsD3ColdProbe`] instead of Linux sysfs.
+    pub fn has_windows_probe(&self) -> bool {
+        self.windows_probe.is_some()
+    }
+
+    fn probe_windows_gpus(&self) -> Option<Result<Vec<WindowsGpuPowerEntry>, NvmlError>> {
+        self.windows_probe.as_ref().map(|p| p.probe_nvidia_gpus())
+    }
+
+    fn get_windows_status_by_bdf(&self, bdf: &str) -> Option<GpuRuntimeStatus> {
+        let res = self.probe_windows_gpus()?;
+        match res {
+            Ok(entries) => Some(
+                entries
+                    .iter()
+                    .find(|e| e.bdf.eq_ignore_ascii_case(bdf))
+                    .map(|e| e.status)
+                    .unwrap_or(GpuRuntimeStatus::Unknown),
+            ),
+            Err(_) => Some(GpuRuntimeStatus::Unknown),
+        }
+    }
+
+    fn is_path_awake(&self, dev_path: &Path) -> bool {
+        if self.has_windows_probe() {
+            let Some(bdf) = dev_path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            return self
+                .get_windows_status_by_bdf(bdf)
+                .is_some_and(GpuRuntimeStatus::is_awake);
+        }
+        self.get_runtime_status(dev_path).is_awake()
     }
 
     fn read_sysfs_token<'a>(path: &Path, buf: &'a mut [u8; 64]) -> Option<&'a str> {
@@ -247,6 +623,14 @@ impl NvidiaPowerGuard {
 
     /// Checks whether the NVIDIA device at given index (sorted by BDF) is awake (active)
     pub fn is_device_awake(&self, index: u32) -> bool {
+        if let Some(probe_res) = self.probe_windows_gpus() {
+            return match probe_res {
+                Ok(entries) => entries
+                    .get(index as usize)
+                    .is_some_and(|e| e.status.is_awake()),
+                Err(_) => false,
+            };
+        }
         match self.find_nvidia_devices() {
             Ok(devices) => {
                 if let Some(dev_path) = devices.get(index as usize) {
@@ -288,6 +672,12 @@ impl NvidiaPowerGuard {
     /// Returns true only if at least one NVIDIA display/graphics device is active (awake).
     /// If all NVIDIA graphics devices are suspended or none exist, returns false.
     pub fn is_dgpu_awake(&self) -> bool {
+        if let Some(probe_res) = self.probe_windows_gpus() {
+            return match probe_res {
+                Ok(entries) => entries.iter().any(|e| e.status.is_awake()),
+                Err(_) => false,
+            };
+        }
         let Ok(entries) = fs::read_dir(&self.sysfs_pci_root) else {
             return false;
         };
@@ -307,6 +697,12 @@ impl NvidiaPowerGuard {
 
     /// Returns true only if at least one NVIDIA display/graphics device exists and ALL are awake.
     fn are_all_dgpus_awake(&self) -> bool {
+        if let Some(probe_res) = self.probe_windows_gpus() {
+            return match probe_res {
+                Ok(entries) => !entries.is_empty() && entries.iter().all(|e| e.status.is_awake()),
+                Err(_) => false,
+            };
+        }
         let Ok(entries) = fs::read_dir(&self.sysfs_pci_root) else {
             return false;
         };
@@ -714,17 +1110,6 @@ pub struct NvmlTelemetrySnapshot {
 
 /// Dynamically loaded NVML client
 #[allow(clippy::type_complexity)]
-#[repr(C)]
-struct NvmlPciInfo {
-    bus_id_legacy: [c_char; 16],
-    domain: c_uint,
-    bus: c_uint,
-    device: c_uint,
-    pci_device_id: c_uint,
-    pci_sub_system_id: c_uint,
-    bus_id: [c_char; 32],
-}
-
 pub struct NvmlWrapper {
     _lib: Library,
     init_ok: AtomicBool,
@@ -744,7 +1129,6 @@ pub struct NvmlWrapper {
     fn_device_get_handle_by_index: unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_uint,
     fn_device_get_handle_by_pci_bus_id:
         Option<unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_uint>,
-    fn_device_get_pci_info: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlPciInfo) -> c_uint>,
     fn_device_get_name: unsafe extern "C" fn(*mut c_void, *mut c_char, c_uint) -> c_uint,
     fn_device_get_temperature: unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_uint,
     fn_device_get_power_usage: unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_uint,
@@ -923,14 +1307,6 @@ impl NvmlWrapper {
                 .or_else(|_| lib.get(b"nvmlDeviceGetHandleByPciBusId"))
                 .ok()
                 .map(|s| *s);
-            let fn_device_get_pci_info: Option<
-                unsafe extern "C" fn(*mut c_void, *mut NvmlPciInfo) -> c_uint,
-            > = lib
-                .get(b"nvmlDeviceGetPciInfo_v3")
-                .or_else(|_| lib.get(b"nvmlDeviceGetPciInfo_v2"))
-                .or_else(|_| lib.get(b"nvmlDeviceGetPciInfo"))
-                .ok()
-                .map(|s| *s);
             let fn_device_get_name: unsafe extern "C" fn(
                 *mut c_void,
                 *mut c_char,
@@ -1051,19 +1427,32 @@ impl NvmlWrapper {
             // awake (ADR-04). Do NOT use NVML_INIT_FLAG_NO_ATTACH because real NVIDIA drivers
             // report count=0 and NVML_ERROR_NOT_FOUND for all BDFs under that flag.
             let is_bdf_capable = fn_device_get_handle_by_pci_bus_id.is_some();
-            let win_native = power_guard.is_windows_native_mode() && devices.is_empty();
-            let mut all_awake = win_native || !devices.is_empty();
-            let mut any_awake = win_native;
-            for mut dev in devices {
-                if NvidiaPowerGuard::get_runtime_status_in_place(&mut dev).is_awake() {
-                    any_awake = true;
-                } else {
-                    all_awake = false;
-                    if !is_bdf_capable {
-                        break;
+            let (all_awake, any_awake) = if let Some(probe_res) = power_guard.probe_windows_gpus() {
+                // F-15 / ADR-04: strictly fail-closed on Windows D3cold probe errors, empty
+                // lists, or any non-D0 state — NEVER bypass D3cold with all_awake = true.
+                match probe_res {
+                    Ok(entries) if !entries.is_empty() => {
+                        let any = entries.iter().any(|e| e.status.is_awake());
+                        let all = entries.iter().all(|e| e.status.is_awake());
+                        (all, any)
+                    }
+                    Ok(_) | Err(_) => (false, false),
+                }
+            } else {
+                let mut all = !devices.is_empty();
+                let mut any = false;
+                for mut dev in devices {
+                    if NvidiaPowerGuard::get_runtime_status_in_place(&mut dev).is_awake() {
+                        any = true;
+                    } else {
+                        all = false;
+                        if !is_bdf_capable {
+                            break;
+                        }
                     }
                 }
-            }
+                (all, any)
+            };
             if (all_awake || (is_bdf_capable && any_awake)) && fn_init() == NVML_SUCCESS {
                 init_ok.store(true, Ordering::SeqCst);
                 if all_awake {
@@ -1090,7 +1479,6 @@ impl NvmlWrapper {
                 fn_device_get_count,
                 fn_device_get_handle_by_index,
                 fn_device_get_handle_by_pci_bus_id,
-                fn_device_get_pci_info,
                 fn_device_get_name,
                 fn_device_get_temperature,
                 fn_device_get_power_usage,
@@ -1118,8 +1506,25 @@ impl NvmlWrapper {
     }
 
     fn resolve_active_device_path(&self, sysfs_idx: u32) -> Result<PathBuf, NvmlError> {
-        if self.power_guard.is_windows_native_mode() {
-            return Ok(PathBuf::from(format!("win-nvml-idx:{sysfs_idx}")));
+        if let Some(probe_res) = self.power_guard.probe_windows_gpus() {
+            let entries = probe_res.map_err(|_| NvmlError::GpuSuspended)?;
+            let idx = sysfs_idx as usize;
+            let entry = entries.get(idx).ok_or(NvmlError::NoGpuFound)?;
+            if !entry.status.is_awake() {
+                return Err(NvmlError::GpuSuspended);
+            }
+            if !is_valid_bdf_component(&entry.bdf) {
+                return Err(NvmlError::GpuSuspended);
+            }
+            if self.fn_device_get_handle_by_pci_bus_id.is_none() && entries.len() > 1 {
+                let any_suspended = entries.iter().any(|e| !e.status.is_awake());
+                return Err(if any_suspended {
+                    NvmlError::GpuSuspended
+                } else {
+                    NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED)
+                });
+            }
+            return Ok(PathBuf::from(&entry.bdf));
         }
         let mut devices = self.power_guard.find_nvidia_devices()?;
         let idx = sysfs_idx as usize;
@@ -1134,11 +1539,19 @@ impl NvmlWrapper {
     }
 
     fn resolve_active_device_by_bdf(&self, bdf: &str) -> Result<PathBuf, NvmlError> {
-        if self.power_guard.is_windows_native_mode() {
+        if let Some(probe_res) = self.power_guard.probe_windows_gpus() {
             if !is_valid_bdf_component(bdf) {
                 return Err(NvmlError::NoGpuFound);
             }
-            return Ok(PathBuf::from(bdf));
+            let entries = probe_res.map_err(|_| NvmlError::GpuSuspended)?;
+            let entry = entries
+                .iter()
+                .find(|e| e.bdf.eq_ignore_ascii_case(bdf))
+                .ok_or(NvmlError::NoGpuFound)?;
+            if !entry.status.is_awake() {
+                return Err(NvmlError::GpuSuspended);
+            }
+            return Ok(PathBuf::from(&entry.bdf));
         }
         let mut dev_path = self
             .power_guard
@@ -1172,6 +1585,27 @@ impl NvmlWrapper {
     }
 
     fn check_index_only_single_device(&self, dev_path: &Path) -> Result<(), NvmlError> {
+        if let Some(probe_res) = self.power_guard.probe_windows_gpus() {
+            let entries = probe_res.map_err(|_| NvmlError::GpuSuspended)?;
+            if entries.len() > 1 {
+                let any_suspended = entries.iter().any(|e| !e.status.is_awake());
+                return Err(if any_suspended {
+                    NvmlError::GpuSuspended
+                } else {
+                    NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED)
+                });
+            }
+            let target_bdf = dev_path.file_name().and_then(|n| n.to_str());
+            if entries.len() != 1
+                || target_bdf.is_none_or(|b| !entries[0].bdf.eq_ignore_ascii_case(b))
+            {
+                return Err(NvmlError::NoGpuFound);
+            }
+            if !entries[0].status.is_awake() {
+                return Err(NvmlError::GpuSuspended);
+            }
+            return Ok(());
+        }
         let devices = self.power_guard.find_nvidia_devices()?;
         self.check_index_only_single_device_from_list(&devices, dev_path)
     }
@@ -1215,7 +1649,6 @@ impl NvmlWrapper {
         mut index_only_verified: bool,
     ) -> Result<RwLockReadGuard<'_, ()>, NvmlError> {
         let is_bdf_capable = self.fn_device_get_handle_by_pci_bus_id.is_some();
-        let win_native = self.power_guard.is_windows_native_mode();
 
         const MAX_INIT_ATTEMPTS: usize = 4;
         for _ in 0..MAX_INIT_ATTEMPTS {
@@ -1224,7 +1657,7 @@ impl NvmlWrapper {
                 if self.init_ok.load(Ordering::SeqCst)
                     && (is_bdf_capable || self.device_count.load(Ordering::SeqCst) > 0)
                 {
-                    if !win_native && !is_bdf_capable && !index_only_verified {
+                    if !is_bdf_capable && !index_only_verified {
                         self.check_index_only_single_device(dev_path)?;
                     }
                     return Ok(read_guard);
@@ -1233,16 +1666,16 @@ impl NvmlWrapper {
 
             let write_guard = self.session_lock.write().unwrap_or_else(|e| e.into_inner());
 
-            if !win_native && !self.power_guard.get_runtime_status(dev_path).is_awake() {
+            if !self.power_guard.is_path_awake(dev_path) {
                 return Err(NvmlError::GpuSuspended);
             }
-            if !win_native && !is_bdf_capable && !index_only_verified {
+            if !is_bdf_capable && !index_only_verified {
                 self.check_index_only_single_device(dev_path)?;
                 index_only_verified = true;
             }
 
             if !self.init_ok.load(Ordering::SeqCst) {
-                if !win_native && !is_bdf_capable && !self.power_guard.are_all_dgpus_awake() {
+                if !is_bdf_capable && !self.power_guard.are_all_dgpus_awake() {
                     return Err(NvmlError::GpuSuspended);
                 }
                 let ret = unsafe { (self.fn_init)() };
@@ -1253,7 +1686,7 @@ impl NvmlWrapper {
             }
 
             if self.device_count.load(Ordering::SeqCst) == 0 {
-                if win_native || self.power_guard.are_all_dgpus_awake() {
+                if self.power_guard.are_all_dgpus_awake() {
                     unsafe {
                         let mut count: c_uint = 0;
                         let count_ret = (self.fn_device_get_count)(&mut count);
@@ -1288,26 +1721,6 @@ impl NvmlWrapper {
         dev_path: &Path,
         session_guard: RwLockReadGuard<'a, ()>,
     ) -> Result<(RwLockReadGuard<'a, ()>, *mut c_void), NvmlError> {
-        if self.power_guard.is_windows_native_mode() {
-            if let Some(idx_str) = dev_path
-                .to_str()
-                .and_then(|s| s.strip_prefix("win-nvml-idx:"))
-            {
-                let idx: c_uint = idx_str.parse().map_err(|_| NvmlError::NoGpuFound)?;
-                let mut handle: *mut c_void = std::ptr::null_mut();
-                let ret = unsafe { (self.fn_device_get_handle_by_index)(idx, &mut handle) };
-                if ret != NVML_SUCCESS {
-                    if is_fatal_nvml_error(ret) {
-                        return Err(self.handle_fatal_nvml_error(session_guard, ret));
-                    }
-                    return Err(NvmlError::NvmlCall(ret));
-                }
-                if handle.is_null() {
-                    return Err(NvmlError::NoGpuFound);
-                }
-                return Ok((session_guard, handle));
-            }
-        }
         if let Some(fn_by_pci) = self.fn_device_get_handle_by_pci_bus_id {
             let bdf_os = dev_path.file_name().ok_or(NvmlError::NoGpuFound)?;
             let bdf_str = bdf_os.to_str().ok_or(NvmlError::NoGpuFound)?;
@@ -1370,29 +1783,13 @@ impl NvmlWrapper {
         index: u32,
     ) -> Result<(RwLockReadGuard<'_, ()>, *mut c_void, String), NvmlError> {
         let dev_path = self.resolve_active_device_path(index)?;
-        let mut bdf = dev_path
+        let bdf = dev_path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or(NvmlError::NoGpuFound)?
             .to_string();
         let session_guard = self.ensure_active_and_initialized_for_path(&dev_path, true)?;
         let (session_guard, handle) = self.get_device_handle_for_path(&dev_path, session_guard)?;
-        if self.power_guard.is_windows_native_mode() {
-            if let Some(get_pci_info) = self.fn_device_get_pci_info {
-                let mut pci = NvmlPciInfo {
-                    bus_id_legacy: [0; 16],
-                    domain: 0,
-                    bus: 0,
-                    device: 0,
-                    pci_device_id: 0,
-                    pci_sub_system_id: 0,
-                    bus_id: [0; 32],
-                };
-                if unsafe { get_pci_info(handle, &mut pci) } == NVML_SUCCESS {
-                    bdf = format!("{:04x}:{:02x}:{:02x}.0", pci.domain, pci.bus, pci.device);
-                }
-            }
-        }
         Ok((session_guard, handle, bdf))
     }
 
@@ -1890,16 +2287,28 @@ impl NvmlWrapper {
             drop(session_guard);
 
             let core_voltage_mv = if self.nvapi_available.load(Ordering::Acquire) {
-                if self.power_guard.is_windows_native_mode() {
-                    if parse_bdf_bus_slot(target_bdf).is_some() {
-                        let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
-                        let voltage = nvapi.read_voltage_mv_for_bdf(target_bdf, &[target_bdf]);
-                        if nvapi.is_permanently_unavailable() {
-                            self.nvapi_available.store(false, Ordering::Release);
+                if let Some(probe_res) = self.power_guard.probe_windows_gpus() {
+                    // F-15 / ADR-04: NVAPI enumerates all physical GPUs; ONLY call NVAPI when
+                    // the Windows D3cold probe succeeds, includes target_bdf, and confirms ALL
+                    // NVIDIA GPUs are awake in D0.
+                    match probe_res {
+                        Ok(entries)
+                            if !entries.is_empty()
+                                && entries
+                                    .iter()
+                                    .any(|e| e.bdf.eq_ignore_ascii_case(target_bdf))
+                                && entries.iter().all(|e| e.status.is_awake()) =>
+                        {
+                            let current_bdfs: Vec<&str> =
+                                entries.iter().map(|e| e.bdf.as_str()).collect();
+                            let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
+                            let voltage = nvapi.read_voltage_mv_for_bdf(target_bdf, &current_bdfs);
+                            if nvapi.is_permanently_unavailable() {
+                                self.nvapi_available.store(false, Ordering::Release);
+                            }
+                            voltage
                         }
-                        voltage
-                    } else {
-                        None
+                        _ => None,
                     }
                 } else {
                     let current_devices =

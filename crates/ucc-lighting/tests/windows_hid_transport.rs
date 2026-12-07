@@ -102,7 +102,8 @@ fn windows_hid_transport_selects_vendor_usage_page_over_boot_keyboard() {
     assert_eq!(win_hid.device_usage_page(WIN_KBD_VENDOR_PATH), Some(0xFF03));
     assert_eq!(win_hid.device_interface_number(WIN_KBD_VENDOR_PATH), None);
 
-    let lighting = UniwillHidTransport::new(Arc::clone(&win_hid) as _);
+    let lighting =
+        UniwillHidTransport::new(Arc::clone(&win_hid) as _).with_delay_hook(Arc::new(|_| {}));
 
     let kbd = lighting.detect_keyboard().unwrap().unwrap();
     assert_eq!(kbd.zones, 126);
@@ -120,8 +121,10 @@ fn windows_hid_transport_selects_vendor_usage_page_over_boot_keyboard() {
         .unwrap();
 
     let reports = sys.sent_reports();
-    // 3 (uncached 0xA2 fallback probes) + 14 keyboard + 2 lightbar brightness (hinge+base) + 2 lightbar color (hinge+base) = 21 total.
-    assert_eq!(reports.len(), 21);
+    // 3 (uncached 0xA2 fallback probes) + 14 keyboard
+    // + 3 lightbar brightness (hinge + base + 500ms base repeat)
+    // + 4 lightbar color (2x 0x14 + 2x 0x08 apply) = 24 total.
+    assert_eq!(reports.len(), 24);
     assert_eq!(reports[0].0, WIN_LIGHTBAR_PATH);
     assert_eq!(reports[0].1[1], 0xA2);
 

@@ -182,10 +182,9 @@ fn fan_point_deserializes_fractional_temperatures_and_pump_voltage_rejects_v12_s
             serde_json::from_str(&s).expect("allowed PumpVoltage should deserialize");
         assert_eq!(back, v);
     }
-    assert!(
-        serde_json::to_string(&PumpVoltage::V12).is_err(),
-        "PumpVoltage::V12 must fail serialization"
-    );
+    #[allow(deprecated)]
+    let v12_ser = serde_json::to_string(&PumpVoltage::V12);
+    assert!(v12_ser.is_err(), "PumpVoltage::V12 must fail serialization");
     assert!(
         serde_json::from_str::<PumpVoltage>(r#""V12""#).is_err(),
         "PumpVoltage::V12 must fail deserialization"

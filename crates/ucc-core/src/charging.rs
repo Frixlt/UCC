@@ -3,6 +3,41 @@ use crate::error::ValidationError;
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// Minimum allowed battery charge start threshold percentage (`CROSS-RC-001` SSOT).
+pub const CHARGE_START_THRESHOLD_MIN: u8 = 20;
+/// Maximum allowed battery charge start threshold percentage (`CROSS-RC-001` SSOT).
+pub const CHARGE_START_THRESHOLD_MAX: u8 = 95;
+/// Minimum allowed battery charge end threshold percentage (`CROSS-RC-001` SSOT).
+pub const CHARGE_END_THRESHOLD_MIN: u8 = 20;
+/// Maximum allowed battery charge end threshold percentage (`CROSS-RC-001` SSOT).
+pub const CHARGE_END_THRESHOLD_MAX: u8 = 100;
+
+/// Validates battery charging thresholds against the SSOT bounds (`CROSS-RC-001`):
+/// - `start` (when `Some`) must be in `CHARGE_START_THRESHOLD_MIN..=CHARGE_START_THRESHOLD_MAX` (`20..=95`).
+/// - `end` (when `Some`) must be in `CHARGE_END_THRESHOLD_MIN..=CHARGE_END_THRESHOLD_MAX` (`20..=100`).
+/// - When both are `Some`, `start < end` is strictly required.
+pub fn validate_charging_thresholds(
+    start: Option<u8>,
+    end: Option<u8>,
+) -> Result<(), ValidationError> {
+    if let Some(s) = start {
+        if !(CHARGE_START_THRESHOLD_MIN..=CHARGE_START_THRESHOLD_MAX).contains(&s) {
+            return Err(ValidationError::ThresholdOutOfRange(s));
+        }
+    }
+    if let Some(e) = end {
+        if !(CHARGE_END_THRESHOLD_MIN..=CHARGE_END_THRESHOLD_MAX).contains(&e) {
+            return Err(ValidationError::ThresholdOutOfRange(e));
+        }
+    }
+    if let (Some(s), Some(e)) = (start, end) {
+        if s >= e {
+            return Err(ValidationError::InvalidChargingThresholds { start: s, end: e });
+        }
+    }
+    Ok(())
+}
+
 pub fn deserialize_opt_threshold<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
 where
     D: Deserializer<'de>,
@@ -130,26 +165,11 @@ impl ChargingPolicy {
         Self::default()
     }
 
-    /// Validates charging thresholds:
-    /// - `start_threshold` must be in 0..=100.
-    /// - `end_threshold` must be in 0..=100.
+    /// Validates charging thresholds against the SSOT bounds:
+    /// - `start_threshold` must be in `CHARGE_START_THRESHOLD_MIN..=CHARGE_START_THRESHOLD_MAX` (`20..=95`).
+    /// - `end_threshold` must be in `CHARGE_END_THRESHOLD_MIN..=CHARGE_END_THRESHOLD_MAX` (`20..=100`).
     /// - `start_threshold < end_threshold` when both are defined.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if let Some(start) = self.start_threshold {
-            if start > 100 {
-                return Err(ValidationError::ThresholdOutOfRange(start));
-            }
-        }
-        if let Some(end) = self.end_threshold {
-            if end > 100 {
-                return Err(ValidationError::ThresholdOutOfRange(end));
-            }
-        }
-        if let (Some(start), Some(end)) = (self.start_threshold, self.end_threshold) {
-            if start >= end {
-                return Err(ValidationError::InvalidChargingThresholds { start, end });
-            }
-        }
-        Ok(())
+        validate_charging_thresholds(self.start_threshold, self.end_threshold)
     }
 }

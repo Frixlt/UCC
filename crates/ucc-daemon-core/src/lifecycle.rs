@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! 7-state `LifecycleCoordinator` with P0 EC safety triad (`set_pwup(false, 0)` +
 //! `set_mode_enable(false)` + `set_fans_auto()`), `Suspending -> ShuttingDown` handling,
-//! idempotent concurrent `shutdown()`, sleep inhibitor release, and `< 250 ms` P0 handoff (`C02`, `C03`).
+//! idempotent concurrent `shutdown()`, sleep inhibitor release, `< 250 ms` P0 handoff,
+//! C02 resume preconditions, and non-destructive `TransitionStatus` preservation (`C02`, `C03`, `F-13`).
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
@@ -9,9 +10,10 @@ use std::time::Duration;
 
 use thiserror::Error;
 use ucc_contracts::{LifecycleState, OwnershipState};
+use ucc_core::clock::{AwakeInstant, BootTimestamp};
 
 use crate::arbiter::{ArbiterError, HardwareArbiter, HardwareDomain};
-use crate::state::{HardwareHealth, StateStore, TransitionStatus};
+use crate::state::{HardwareHealth, StateStore, ThermalSafetyState, TransitionStatus};
 
 /// Minimum allowed P0 handoff timeout (prevents accidental `Duration::ZERO` self-poisoning).
 pub const MIN_P0_TIMEOUT: Duration = Duration::from_millis(10);
@@ -23,6 +25,30 @@ pub trait P0SafetyHardwarePort: Send + Sync + 'static {
     fn set_pwup(&self, enable: bool, level: u8) -> Result<(), String>;
     fn set_mode_enable(&self, enable: bool) -> Result<(), String>;
     fn set_fans_auto(&self) -> Result<(), String>;
+}
+
+/// C02 resume thermal-safety verification state required before claiming `Running` ownership (`F-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeSafetyCheck {
+    /// Hardware/EC auto-control or safe thermal baseline is verified (`AutoVerified`).
+    AutoVerified,
+    /// Platform does not require thermal auto-verification (`NotApplicable`).
+    NotApplicable,
+    /// Safety baseline has not yet been verified after suspend (blocks `Resuming -> Running`).
+    SafetyPending,
+}
+
+/// Verified C02 preconditions required before transitioning `Resuming -> Running` (`F-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumePreconditions {
+    /// Thermal safety verification status (`AutoVerified` or `NotApplicable` required).
+    pub safety_check: ResumeSafetyCheck,
+    /// Whether `OpDeadline::Boot` leases have been expired against the post-resume `BootTimestamp`.
+    pub boot_leases_expired: bool,
+    /// Monotonic awake clock timestamp observed at resume.
+    pub awake_now: AwakeInstant,
+    /// Reboot-safe boot clock timestamp observed at resume (non-zero `boot_id`, monotonic).
+    pub boot_now: BootTimestamp,
 }
 
 /// Result of executing the P0 EC safety triad.
@@ -53,6 +79,10 @@ pub enum LifecycleError {
     },
     #[error("cannot claim Running ownership while EC domain is Poisoned")]
     EcPoisoned,
+    #[error("C02 resume precondition failed: {reason}")]
+    ResumePreconditionFailed { reason: String },
+    #[error("cannot mark transition reconciled: {reason}")]
+    ReconciliationBlocked { reason: String },
 }
 
 struct LifecycleInner {
@@ -62,6 +92,10 @@ struct LifecycleInner {
     p0_in_flight: bool,
     p0_report: Option<P0TriadReport>,
     shutdown_report: Option<P0TriadReport>,
+    last_suspend_awake: Option<AwakeInstant>,
+    last_suspend_boot: Option<BootTimestamp>,
+    resume_safety_check: Option<ResumeSafetyCheck>,
+    resume_preconditions_verified: Option<ResumePreconditions>,
 }
 
 /// Coordinates daemon lifecycle transitions, P0 fencing, and sleep inhibitor release (`C02`, `C03`).
@@ -94,6 +128,10 @@ impl LifecycleCoordinator {
                 p0_in_flight: false,
                 p0_report: None,
                 shutdown_report: None,
+                last_suspend_awake: None,
+                last_suspend_boot: None,
+                resume_safety_check: None,
+                resume_preconditions_verified: None,
             }),
             shutdown_cv: Condvar::new(),
         }
@@ -123,6 +161,86 @@ impl LifecycleCoordinator {
             .startup_degraded
     }
 
+    /// Records the `(AwakeInstant, BootTimestamp)` observed at suspend so C02 resume
+    /// precondition checks can validate monotonic clock progression (`F-13`, `C02`).
+    pub fn record_suspend_clock(&self, awake_now: AwakeInstant, boot_now: BootTimestamp) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last_suspend_awake = Some(awake_now);
+        inner.last_suspend_boot = Some(boot_now);
+    }
+
+    /// Updates the pending C02 resume thermal-safety verification state (`F-13`).
+    pub fn set_resume_safety_check(&self, check: ResumeSafetyCheck) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.resume_safety_check = Some(check);
+    }
+
+    /// Validates all C02 resume preconditions (`AutoVerified`/`NotApplicable`, `Boot` leases
+    /// expired, non-zero & monotonic `BootTimestamp`/`AwakeInstant`, healthy thermal safety)
+    /// without mutating lifecycle phase (`F-13`).
+    pub fn verify_resume_preconditions(
+        &self,
+        pre: ResumePreconditions,
+    ) -> Result<(), LifecycleError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.validate_resume_preconditions_locked(&inner, pre)?;
+        inner.resume_safety_check = Some(pre.safety_check);
+        inner.resume_preconditions_verified = Some(pre);
+        Ok(())
+    }
+
+    fn validate_resume_preconditions_locked(
+        &self,
+        inner: &LifecycleInner,
+        pre: ResumePreconditions,
+    ) -> Result<(), LifecycleError> {
+        if pre.safety_check == ResumeSafetyCheck::SafetyPending {
+            return Err(LifecycleError::ResumePreconditionFailed {
+                reason: "thermal safety state is SafetyPending (AutoVerified required)".to_string(),
+            });
+        }
+        if !pre.boot_leases_expired {
+            return Err(LifecycleError::ResumePreconditionFailed {
+                reason: "Boot-axis leases must be expired before resuming".to_string(),
+            });
+        }
+        if pre.boot_now.boot_id == [0u8; 16] {
+            return Err(LifecycleError::ResumePreconditionFailed {
+                reason: "resume BootTimestamp has all-zero boot_id".to_string(),
+            });
+        }
+        if let Some(prev_boot) = inner.last_suspend_boot {
+            if prev_boot.boot_id == pre.boot_now.boot_id && pre.boot_now.boot_ns < prev_boot.boot_ns
+            {
+                return Err(LifecycleError::ResumePreconditionFailed {
+                    reason: "resume BootTimestamp regressed relative to suspend".to_string(),
+                });
+            }
+            if let Some(prev_awake) = inner.last_suspend_awake {
+                if prev_boot.boot_id == pre.boot_now.boot_id
+                    && pre.awake_now.as_nanos() < prev_awake.as_nanos()
+                {
+                    return Err(LifecycleError::ResumePreconditionFailed {
+                        reason: "resume AwakeInstant regressed relative to suspend".to_string(),
+                    });
+                }
+            }
+        }
+        let snap = self.state_store.load();
+        if matches!(
+            snap.observed.thermal_safety,
+            ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
+        ) {
+            return Err(LifecycleError::ResumePreconditionFailed {
+                reason: format!(
+                    "thermal_safety is {} during resume",
+                    snap.observed.thermal_safety.as_str()
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Returns `true` if `from -> to` is an allowed transition in the 7-state FSM (`M16 §1.6`).
     #[must_use]
     pub const fn is_valid_transition(from: LifecycleState, to: LifecycleState) -> bool {
@@ -147,8 +265,8 @@ impl LifecycleCoordinator {
 
     /// Transitions `Starting -> Running` or `Resuming -> Running` and claims hardware ownership.
     ///
-    /// Returns `LifecycleError::InvalidTransition` if the current FSM phase cannot transition
-    /// to `Running` or if the arbiter workers have already been stopped.
+    /// Preserves any existing `TransitionStatus::Unknown` or `TransitionStatus::PartialDegraded`
+    /// state until explicit full reconciliation via [`Self::mark_reconciled`] (`F-13`).
     pub fn mark_running(&self, degraded: bool) -> Result<u64, LifecycleError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !Self::is_valid_transition(inner.phase, LifecycleState::Running) {
@@ -157,6 +275,60 @@ impl LifecycleCoordinator {
                 to: LifecycleState::Running,
             });
         }
+        if self.arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
+            return Err(LifecycleError::EcPoisoned);
+        }
+        if inner.phase == LifecycleState::Resuming {
+            if inner.resume_safety_check == Some(ResumeSafetyCheck::SafetyPending) {
+                return Err(LifecycleError::ResumePreconditionFailed {
+                    reason: "thermal safety state is SafetyPending (AutoVerified required)"
+                        .to_string(),
+                });
+            }
+            let snap = self.state_store.load();
+            if matches!(
+                snap.observed.thermal_safety,
+                ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
+            ) {
+                return Err(LifecycleError::ResumePreconditionFailed {
+                    reason: format!(
+                        "thermal_safety is {} during resume",
+                        snap.observed.thermal_safety.as_str()
+                    ),
+                });
+            }
+        }
+        self.finish_mark_running_locked(&mut inner, degraded)
+    }
+
+    /// Transitions `Resuming -> Running` after strictly validating all C02 [`ResumePreconditions`]
+    /// (`AutoVerified`, `Boot` leases expired, monotonic/boot clock, thermal safety) (`F-13`).
+    pub fn mark_running_from_resume(
+        &self,
+        degraded: bool,
+        pre: ResumePreconditions,
+    ) -> Result<u64, LifecycleError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.phase != LifecycleState::Resuming {
+            return Err(LifecycleError::InvalidTransition {
+                from: inner.phase,
+                to: LifecycleState::Running,
+            });
+        }
+        if self.arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
+            return Err(LifecycleError::EcPoisoned);
+        }
+        self.validate_resume_preconditions_locked(&inner, pre)?;
+        inner.resume_safety_check = Some(pre.safety_check);
+        inner.resume_preconditions_verified = Some(pre);
+        self.finish_mark_running_locked(&mut inner, degraded)
+    }
+
+    fn finish_mark_running_locked(
+        &self,
+        inner: &mut LifecycleInner,
+        degraded: bool,
+    ) -> Result<u64, LifecycleError> {
         let epoch = self.arbiter.claim_ownership().map_err(|err| match err {
             ArbiterError::DomainPoisoned { .. } => LifecycleError::EcPoisoned,
             _ => LifecycleError::InvalidTransition {
@@ -167,10 +339,13 @@ impl LifecycleCoordinator {
         inner.phase = LifecycleState::Running;
         inner.sleep_inhibitor_held = true;
         inner.startup_degraded = degraded;
+        inner.resume_safety_check = None;
+        inner.resume_preconditions_verified = None;
         let status = if degraded {
-            TransitionStatus::PartialDegraded
+            Some(TransitionStatus::PartialDegraded)
         } else {
-            TransitionStatus::Converged
+            // Preserve Unknown / PartialDegraded until explicit full reconciliation (F-13).
+            None
         };
         let ec_health = if degraded {
             None
@@ -182,9 +357,65 @@ impl LifecycleCoordinator {
             OwnershipState::Claimed(epoch),
             epoch,
             ec_health,
-            Some(status),
+            status,
         );
         Ok(epoch)
+    }
+
+    /// Explicitly marks the daemon `TransitionStatus::Converged` after full reconciliation
+    /// confirms clean journal durability, no pending mode reapply, healthy thermal safety, and
+    /// no poisoned/degraded hardware domains (`F-13`).
+    pub fn mark_reconciled(&self) -> Result<(), LifecycleError> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.phase != LifecycleState::Running {
+            return Err(LifecycleError::ReconciliationBlocked {
+                reason: format!("lifecycle phase is {:?} (must be Running)", inner.phase),
+            });
+        }
+        for domain in HardwareDomain::ALL {
+            let h = self.arbiter.domain_health(domain);
+            if matches!(h, HardwareHealth::Poisoned | HardwareHealth::Degraded) {
+                return Err(LifecycleError::ReconciliationBlocked {
+                    reason: format!("domain '{}' health is {}", domain.as_str(), h.as_str()),
+                });
+            }
+        }
+        let mut blocked_reason: Option<String> = None;
+        let _ = self.state_store.try_commit_transition_result(None, |st| {
+            if st.applied.durability_unknown {
+                blocked_reason = Some("durability_unknown is true".to_string());
+                return Err(());
+            }
+            if st.applied.mode_reapply_pending {
+                blocked_reason = Some("mode_reapply_pending is true".to_string());
+                return Err(());
+            }
+            if matches!(
+                st.observed.thermal_safety,
+                ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
+            ) {
+                blocked_reason = Some(format!(
+                    "thermal_safety is {}",
+                    st.observed.thermal_safety.as_str()
+                ));
+                return Err(());
+            }
+            if let Some((dom, h)) = st
+                .observed
+                .domain_health
+                .iter()
+                .find(|(_, h)| matches!(h, HardwareHealth::Poisoned | HardwareHealth::Degraded))
+            {
+                blocked_reason = Some(format!("observed domain '{}' is {}", dom, h.as_str()));
+                return Err(());
+            }
+            *st.transition_status = TransitionStatus::Converged;
+            Ok(())
+        });
+        if let Some(reason) = blocked_reason {
+            return Err(LifecycleError::ReconciliationBlocked { reason });
+        }
+        Ok(())
     }
 
     /// Transitions `Starting | Running -> Suspending -> Suspended`, executing the P0 EC triad
@@ -257,7 +488,6 @@ impl LifecycleCoordinator {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             Self::sync_report_poison(&self.arbiter, &mut report);
-            // Only advance to Suspended if shutdown() did not pre-empt Suspending -> ShuttingDown.
             if inner.phase == LifecycleState::Suspending {
                 let (own, epoch) = self.arbiter.release_ownership(OwnershipState::Fenced(0));
                 let ec_health = Self::ec_health_for_report(&report);
@@ -289,6 +519,7 @@ impl LifecycleCoordinator {
             });
         }
         inner.phase = LifecycleState::Resuming;
+        inner.resume_preconditions_verified = None;
         let (own, epoch) = self.arbiter.ownership_and_epoch();
         self.publish_state_locked(LifecycleState::Resuming, own, epoch, None, None);
         Ok(())
@@ -296,8 +527,6 @@ impl LifecycleCoordinator {
 
     /// Transitions ANY active state (including `Suspending` / `Suspended`) -> `ShuttingDown -> Stopped`,
     /// releasing the sleep inhibitor immediately, executing the P0 EC triad once, and stopping workers.
-    ///
-    /// Concurrent or repeated calls are idempotent and return the actual `P0TriadReport` (`C02`).
     pub fn shutdown<H: P0SafetyHardwarePort>(&self, hw: Arc<H>) -> P0TriadReport {
         struct ShutdownGuard<'a> {
             coord: &'a LifecycleCoordinator,
@@ -474,8 +703,6 @@ impl LifecycleCoordinator {
                     ec_poisoned: false,
                     errors: Vec::new(),
                 };
-                // M16 §1.4 / §1.6 order: set_pwup(false, 0) -> set_mode_enable(false) -> set_fans_auto()
-                // Isolate each call with catch_unwind so a panic in step 1 never skips steps 2–3.
                 match catch_unwind(AssertUnwindSafe(|| hw.set_pwup(false, 0))) {
                     Ok(Ok(())) => report.pwup_ok = true,
                     Ok(Err(e)) => report.errors.push(format!("set_pwup: {e}")),
@@ -544,14 +771,18 @@ impl LifecycleCoordinator {
                 st.observed.set_domain_health_preserving_poison("ec", h);
             }
             if let Some(ts) = transition_status {
-                let keep_degraded = matches!(
-                    *st.transition_status,
-                    TransitionStatus::Unknown | TransitionStatus::PartialDegraded
-                ) && (st.applied.durability_unknown
-                    || st.applied.mode_reapply_pending);
                 if ts == TransitionStatus::Unknown {
                     st.mark_unknown_outcome();
-                } else if !keep_degraded {
+                } else if ts == TransitionStatus::PartialDegraded {
+                    if *st.transition_status != TransitionStatus::Unknown {
+                        *st.transition_status = TransitionStatus::PartialDegraded;
+                    }
+                } else if !matches!(
+                    *st.transition_status,
+                    TransitionStatus::Unknown | TransitionStatus::PartialDegraded
+                ) && !st.applied.durability_unknown
+                    && !st.applied.mode_reapply_pending
+                {
                     *st.transition_status = ts;
                 }
             }

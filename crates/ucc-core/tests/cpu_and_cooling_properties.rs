@@ -636,9 +636,10 @@ fn prop_pump_step_selection_and_forbidden_v12_rejection() {
             assert_eq!(v_sorted, v_shuffled, "pump lookup must ignore input order");
 
             // Hardware safety invariant: get_pump_speed_for_temp NEVER returns forbidden V12.
+            #[allow(deprecated)]
+            let forbidden_v12 = PumpVoltage::V12;
             assert_ne!(
-                v_sorted,
-                PumpVoltage::V12,
+                v_sorted, forbidden_v12,
                 "legacy speed level 4 must be clamped to V11"
             );
 

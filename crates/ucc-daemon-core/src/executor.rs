@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! 4-class `EventBus` (`State`, `Edge`, `Stream`, `Safety`) and typed `ActionExecutor` implementing
-//! the 7-step ingress pipeline, bounded per-principal FIFO idempotency cache, atomic CAS, and the
-//! 4 additive M16 D-Bus DTO builders (`M16.CORE`, `M16 §2.1`, `§2.2`, `§4.3`).
+//! the 7-step ingress pipeline, bounded per-principal FIFO idempotency cache with durable
+//! unresolved pinning (`F-08`), atomic CAS, non-blocking I/O dispatch (`F-11`), dual-clock lease
+//! reconciliation (`F-05`, `F-12`), and the 4 additive M16 D-Bus DTO builders (`M16.CORE`, `M16 §2.1`).
 
 use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -14,7 +17,7 @@ use ucc_contracts::{
     GetDiagnosticsResponseDto, LeaseResource, OwnershipState, SessionIdentity, SystemEvent,
     TrustZone, CONTRACT_VERSION,
 };
-use ucc_core::clock::DeterministicClock;
+use ucc_core::clock::{BootTimestamp, DeterministicClock};
 
 use crate::arbiter::{HardwareArbiter, HardwareDomain};
 use crate::controllers::CapabilityRegistry;
@@ -32,10 +35,10 @@ use crate::state::{HardwareHealth, StateSnapshot, StateStore, TransitionStatus};
 
 /// Typed `ActionExecutor` implementing the 7-step ingress pipeline (`M16 §2.1`).
 ///
-/// Global lock ordering invariant:
-/// `ActionExecutor::dispatch_lock` -> `ActionHardwarePort` / `HardwareArbiter` ->
-/// `StateStore::writer_lock` -> `LeaseManager::state`.
-/// Blocking hardware I/O NEVER executes while holding `StateStore::writer_lock`.
+/// Global lock ordering invariant (`F-11`, `C02`):
+/// `ActionExecutor::dispatch_lock` is held ONLY for short in-memory admission/lease transitions
+/// and is ALWAYS released before blocking `ActionHardwarePort` I/O. Domain serialization is
+/// provided by `HardwareArbiter`, never by `dispatch_lock` or `StateStore::writer_lock`.
 pub struct ActionExecutor {
     pub(crate) state_store: Arc<StateStore>,
     pub(crate) lease_manager: Arc<LeaseManager>,
@@ -106,6 +109,32 @@ impl ActionExecutor {
         }
     }
 
+    /// Attaches a crash-durable sidecar file for persisting unresolved (`OutcomeUnknown` /
+    /// `PartiallyApplied`) idempotency entries across daemon restarts (`F-08`).
+    pub fn with_idempotency_store(self, path: impl Into<PathBuf>) -> io::Result<Self> {
+        {
+            let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cache.attach_sidecar(path.into())?;
+        }
+        Ok(self)
+    }
+
+    /// Returns the number of currently pinned unresolved (`OutcomeUnknown` / `PartiallyApplied`)
+    /// idempotency entries (`F-08`).
+    #[must_use]
+    pub fn unresolved_idempotency_count(&self) -> usize {
+        self.idempotency
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unresolved_count()
+    }
+
+    /// Explicitly reconciles and unpins a previously unresolved idempotency entry (`F-08`).
+    pub fn reconcile_unresolved_idempotency(&self, principal: &str, key: &str) -> bool {
+        let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
+        cache.reconcile_unresolved(principal, key)
+    }
+
     /// Computes an absolute monotonic awake-clock deadline (`ns`) from an ingress timestamp and
     /// optional `deadline_ms` budget (`C06`, issue #56).
     #[must_use]
@@ -131,11 +160,14 @@ impl ActionExecutor {
 
     pub(crate) fn set_base_profile_id_locked(&self, base_id: String) {
         let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
         let mut active_changed = false;
         let (rev, _) = self.state_store.commit_transition(|st| {
-            let effective_temp = self
-                .lease_manager
-                .effective_lease(&LeaseResource::TempProfile, now_ns);
+            let effective_temp = self.lease_manager.effective_lease_dual(
+                &LeaseResource::TempProfile,
+                now_ns,
+                now_boot,
+            );
             let has_temp_lease = lease_temp_profile_id(effective_temp.as_ref()).is_some();
             st.desired.base_profile_id = base_id.clone();
             if !has_temp_lease && st.desired.active_profile_id != base_id {
@@ -181,7 +213,8 @@ impl ActionExecutor {
     #[must_use]
     pub fn get_active_leases_dto(&self) -> GetActiveLeasesResponseDto {
         let now_ns = self.clock.awake_now().as_nanos();
-        let (generation, leases) = self.lease_manager.active_leases(now_ns);
+        let now_boot = self.clock.boot_now();
+        let (generation, leases) = self.lease_manager.active_leases_dual(now_ns, now_boot);
         GetActiveLeasesResponseDto {
             contract_version: CONTRACT_VERSION,
             generation,
@@ -199,7 +232,8 @@ impl ActionExecutor {
     ) -> GetActiveLeasesResponseDto {
         let is_admin = trust_zone == TrustZone::Zone1Core || viewer.is_privileged_admin();
         let now_ns = self.clock.awake_now().as_nanos();
-        let (generation, mut leases) = self.lease_manager.active_leases(now_ns);
+        let now_boot = self.clock.boot_now();
+        let (generation, mut leases) = self.lease_manager.active_leases_dual(now_ns, now_boot);
         if !is_admin {
             for lease in &mut leases {
                 lease.redact_in_place(viewer);
@@ -219,6 +253,7 @@ impl ActionExecutor {
     pub fn get_diagnostics_dto(&self) -> GetDiagnosticsResponseDto {
         let snap = self.state_store.load();
         let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
         let mut domain_health = BTreeMap::new();
         for domain in HardwareDomain::ALL {
             let observed = snap
@@ -235,7 +270,7 @@ impl ActionExecutor {
                     .to_string(),
             );
         }
-        let active_lease_count = self.lease_manager.active_count(now_ns) as u64;
+        let active_lease_count = self.lease_manager.active_count_dual(now_ns, now_boot) as u64;
         let (arbiter_ownership, arbiter_epoch) = self.arbiter.ownership_and_epoch();
         let ownership = effective_ownership(snap.observed.ownership, arbiter_ownership);
         GetDiagnosticsResponseDto {
@@ -254,62 +289,80 @@ impl ActionExecutor {
         }
     }
 
-    /// Expires due leases at the current deterministic clock timestamp and reconciles the
-    /// effective profile back to the next eligible `TempProfile` lease or `base_profile_id`
-    /// (issue #55). Also detects and retries drift left behind by earlier pruning or failed rollbacks.
+    /// Expires due leases at the current deterministic dual clock (`Awake` + `Boot`) and
+    /// reconciles the effective profile back to the next eligible `TempProfile` lease or
+    /// `base_profile_id` (`F-05`, `F-11`, issue #55).
     pub fn reconcile_expired_leases(&self) -> Result<Option<String>, ActionError> {
-        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let now_ns = self.clock.awake_now().as_nanos();
-        let expired = self.lease_manager.expire_due(now_ns);
-        let temp_expired = expired
-            .iter()
-            .any(|h| h.resource == LeaseResource::TempProfile);
-        if !temp_expired {
-            let snap = self.state_store.load();
-            let active_temp = self
-                .lease_manager
-                .effective_lease(&LeaseResource::TempProfile, now_ns);
-            let expected =
-                effective_temp_or_base(active_temp.as_ref(), &snap.desired.base_profile_id);
-            let drift = (!expected.is_empty() && snap.desired.active_profile_id != expected)
-                || (active_temp.is_none()
-                    && snap.desired.base_profile_id.is_empty()
-                    && !snap.desired.active_profile_id.is_empty());
-            if !drift {
-                return Ok(None);
-            }
+        let (now_ns, now_boot, needs_reconcile) = {
+            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
+            let expired = self.lease_manager.expire_due_dual(now_ns, now_boot);
+            let temp_expired = expired
+                .iter()
+                .any(|h| h.resource == LeaseResource::TempProfile);
+            let needs = if temp_expired {
+                true
+            } else {
+                let snap = self.state_store.load();
+                let active_temp = self.lease_manager.effective_lease_dual(
+                    &LeaseResource::TempProfile,
+                    now_ns,
+                    now_boot,
+                );
+                let expected =
+                    effective_temp_or_base(active_temp.as_ref(), &snap.desired.base_profile_id);
+                (!expected.is_empty() && snap.desired.active_profile_id != expected)
+                    || (active_temp.is_none()
+                        && snap.desired.base_profile_id.is_empty()
+                        && !snap.desired.active_profile_id.is_empty())
+            };
+            (now_ns, now_boot, needs)
+        };
+        if !needs_reconcile {
+            return Ok(None);
         }
-        self.reconcile_temp_profile_locked(now_ns, true)
+        self.reconcile_temp_profile_io(now_ns, now_boot, true)
     }
 
     /// Revokes all `SessionBound` leases owned by `session` and reconciles `TempProfile` state
-    /// back to the next eligible lease or `base_profile_id` (issue #55).
+    /// back to the next eligible lease or `base_profile_id` (`F-11`, issue #55).
     pub fn on_session_disconnected(&self, session: &SessionIdentity) -> Result<usize, ActionError> {
-        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let now_ns = self.clock.awake_now().as_nanos();
-        let revoked = self.lease_manager.revoke_session(session);
-        let revoked_count = revoked.len();
-        if revoked
-            .iter()
-            .any(|h| h.resource == LeaseResource::TempProfile)
-        {
-            let _ = self.reconcile_temp_profile_locked(now_ns, true)?;
+        let (now_ns, now_boot, revoked_count, temp_revoked) = {
+            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
+            let revoked = self.lease_manager.revoke_session(session);
+            let count = revoked.len();
+            let temp = revoked
+                .iter()
+                .any(|h| h.resource == LeaseResource::TempProfile);
+            (now_ns, now_boot, count, temp)
+        };
+        if temp_revoked {
+            let _ = self.reconcile_temp_profile_io(now_ns, now_boot, true)?;
         }
         Ok(revoked_count)
     }
 
     /// Revokes non-`Safety` leases marked `revoke_on_power_state_change` (e.g., on AC/battery
-    /// switch or suspend/resume) and reconciles `TempProfile` state (issue #55).
+    /// switch or suspend/resume) and reconciles `TempProfile` state (`F-05`, `F-11`, issue #55).
     pub fn on_power_state_changed(&self) -> Result<usize, ActionError> {
-        let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let now_ns = self.clock.awake_now().as_nanos();
-        let revoked = self.lease_manager.revoke_power_state_bound_at(now_ns);
-        let revoked_count = revoked.len();
-        if revoked
-            .iter()
-            .any(|h| h.resource == LeaseResource::TempProfile)
-        {
-            let _ = self.reconcile_temp_profile_locked(now_ns, true)?;
+        let (now_ns, now_boot, revoked_count, temp_revoked) = {
+            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
+            let revoked = self
+                .lease_manager
+                .revoke_power_state_bound_dual(now_ns, now_boot);
+            let count = revoked.len();
+            let temp = revoked
+                .iter()
+                .any(|h| h.resource == LeaseResource::TempProfile);
+            (now_ns, now_boot, count, temp)
+        };
+        if temp_revoked {
+            let _ = self.reconcile_temp_profile_io(now_ns, now_boot, true)?;
         }
         Ok(revoked_count)
     }
@@ -332,11 +385,12 @@ impl ActionExecutor {
             || effective_domain_health(observed_ec, arbiter_ec) == HardwareHealth::Poisoned
     }
 
-    /// Reconciles `TempProfile` hardware + `StateStore` state under `dispatch_lock` WITHOUT
-    /// holding `StateStore::writer_lock` across hardware I/O.
-    pub(crate) fn reconcile_temp_profile_locked(
+    /// Reconciles `TempProfile` hardware + `StateStore` state WITHOUT holding `dispatch_lock`
+    /// or `StateStore::writer_lock` across blocking hardware I/O (`F-11`).
+    pub(crate) fn reconcile_temp_profile_io(
         &self,
         now_ns: u64,
+        now_boot: BootTimestamp,
         degrade_on_error: bool,
     ) -> Result<Option<String>, ActionError> {
         if self.read_only_preview.load(Ordering::Acquire) {
@@ -352,9 +406,9 @@ impl ActionExecutor {
         if snap.applied.durability_unknown {
             return Err(journal_recovery_blocked_error());
         }
-        let next_lease = self
-            .lease_manager
-            .effective_lease(&LeaseResource::TempProfile, now_ns);
+        let next_lease =
+            self.lease_manager
+                .effective_lease_dual(&LeaseResource::TempProfile, now_ns, now_boot);
         let target_profile =
             effective_temp_or_base(next_lease.as_ref(), &snap.desired.base_profile_id);
         if snap.desired.active_profile_id == target_profile {
@@ -469,7 +523,6 @@ impl ActionExecutor {
         mut env: ActionEnvelope,
         deadline_awake_ns: Option<u64>,
     ) -> ActionOutcome {
-        // Step 1–3: Single-pass pre-auth structural/safety validation + privilege resolution.
         let required = match env.request.validate_pre_auth_and_privilege() {
             Ok(p) => p,
             Err(err) => return ActionOutcome::Rejected(err),
@@ -486,12 +539,10 @@ impl ActionExecutor {
             ));
         }
 
-        // Step 3a: Admission deadline gate (C06, issue #56) — zero side effects if already expired.
         if let Err(err) = self.check_deadline(deadline_awake_ns, "admission") {
             return ActionOutcome::Rejected(err);
         }
 
-        // Step 4: ReadOnlyPreview check BEFORE idempotency replay so cached keys cannot bypass preview.
         if self.read_only_preview.load(Ordering::Acquire)
             && !env.request.payload.is_read_only_preview_exempt()
         {
@@ -501,7 +552,6 @@ impl ActionExecutor {
             ));
         }
 
-        // Step 4a: Atomic idempotency check + bounded InFlight reservation (zero TOCTOU).
         struct IdemGuard<'a> {
             exec: &'a ActionExecutor,
             principal: Arc<str>,
@@ -616,12 +666,10 @@ impl ActionExecutor {
             None
         };
 
-        // Step 4b: Pre-start deadline re-check (C06, issue #56) before any state/hardware effects.
         if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
             return ActionOutcome::Rejected(err);
         }
 
-        // Step 5: Fast pre-dispatch hardware/lifecycle/ownership/journal gate.
         let cur_snap = self.state_store.load();
         if self.is_exec_blocked(&cur_snap) {
             return ActionOutcome::Rejected(hardware_unavailable_error());
@@ -631,10 +679,8 @@ impl ActionExecutor {
         }
         drop(cur_snap);
 
-        // Step 6 & 7: Serialized dispatch for all 34 CoreCommand variants (zero wildcard no-ops!).
         let outcome = self.dispatch_command(env, deadline_awake_ns);
 
-        // Commit terminal side-effecting outcomes (otherwise IdemGuard aborts InFlight on drop).
         if let Some(mut guard) = idem_guard {
             if matches!(
                 outcome,

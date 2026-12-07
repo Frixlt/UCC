@@ -52,6 +52,17 @@ impl HardwareDomain {
     pub const fn mask(self) -> DomainMask {
         DomainMask(1u8 << (self as u8))
     }
+
+    /// Returns the `DomainMask` of all domains sharing the same physical conflict set (`C01`, `F-06`).
+    #[must_use]
+    pub const fn conflict_mask(self) -> DomainMask {
+        match self {
+            Self::Ec | Self::HidLighting | Self::SysfsDevice => DomainMask::EC_ACPI_CONFLICT,
+            Self::SysfsCpu => DomainMask::SYSFS_CPU,
+            Self::Nvml => DomainMask::NVML,
+            Self::BleCooler => DomainMask::BLE_COOLER,
+        }
+    }
 }
 
 /// Bitmask of physical hardware domains required by an operation (`M16 §1.4`).
@@ -66,6 +77,8 @@ impl DomainMask {
     pub const NVML: Self = HardwareDomain::Nvml.mask();
     pub const HID_LIGHTING: Self = HardwareDomain::HidLighting.mask();
     pub const BLE_COOLER: Self = HardwareDomain::BleCooler.mask();
+    /// Shared EC/ACPI physical conflict mask (`Ec` | `HidLighting` | `SysfsDevice`, `F-06`).
+    pub const EC_ACPI_CONFLICT: Self = Self::EC.union(Self::HID_LIGHTING).union(Self::SYSFS_DEVICE);
 
     /// Bitwise union of two masks.
     #[must_use]
@@ -77,6 +90,12 @@ impl DomainMask {
     #[must_use]
     pub const fn contains(self, domain: HardwareDomain) -> bool {
         (self.0 & domain.mask().0) != 0
+    }
+
+    /// Returns `true` if `self` and `other` share at least one domain bit.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
     }
 }
 
@@ -246,7 +265,18 @@ impl DomainQueue {
     /// them under lock, returning `(pruned_p0_count, aborted_tasks)`.
     pub(crate) fn prune_aborted(&mut self) -> (usize, Vec<QueuedTask>) {
         let mut aborted = Vec::new();
-        let pruned_p0 = Self::drain_aborted_lane(&mut self.p0, &mut aborted);
+        let mut pruned_p0 = 0usize;
+        if self
+            .lifecycle_handoff
+            .as_ref()
+            .is_some_and(QueuedTask::is_aborted)
+        {
+            if let Some(t) = self.lifecycle_handoff.take() {
+                aborted.push(t);
+                pruned_p0 += 1;
+            }
+        }
+        pruned_p0 += Self::drain_aborted_lane(&mut self.p0, &mut aborted);
         let _ = Self::drain_aborted_lane(&mut self.p1, &mut aborted);
         let _ = Self::drain_aborted_lane(&mut self.p2, &mut aborted);
         let _ = Self::drain_aborted_lane(&mut self.p3, &mut aborted);

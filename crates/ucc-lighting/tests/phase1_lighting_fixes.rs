@@ -293,6 +293,9 @@ fn ite7000_a2_topology_probe_and_fallback() {
             vec![0x14, 0x02, 0x01, 11, 22, 33, 0, 0],
             vec![0x08, 0x21, 0x01, 0x01, 50, 0x01, 0, 0],
             vec![0x08, 0x22, 0x01, 0x01, 50, 0x01, 0, 0],
+            vec![0x08, 0x21, 0x01, 0x01, 50, 0x01, 0, 0],
+            vec![0x08, 0x22, 0x01, 0x01, 50, 0x01, 0, 0],
+            vec![0x08, 0x22, 0x01, 0x01, 50, 0x01, 0, 0],
         ]
     );
 
@@ -348,9 +351,11 @@ fn ce00_distinguishes_four_zone_ff12_vs_per_key_rev003() {
         .map(|(_, r)| r)
         .collect();
     assert_eq!(r_4z[0], vec![0x08, 0x02, 0x01, 0x00, 50, 0x08, 0, 0]);
-    assert_eq!(r_4z[1], vec![0x14, 0x00, 1, 255, 0, 0, 0, 0]);
-    assert_eq!(r_4z[4], vec![0x14, 0x00, 4, 255, 255, 0, 0, 0]);
-    assert_eq!(r_4z[5], vec![0x08, 0x02, 0x01, 0x00, 50, 0x08, 0, 0]);
+    assert_eq!(r_4z[1], vec![0x08, 0x05, 0x00, 0x00, 0, 0, 0, 0]);
+    assert_eq!(r_4z[2], vec![0x08, 0x01, 0x00, 0x00, 0, 0, 0, 0]);
+    assert_eq!(r_4z[3], vec![0x14, 0x00, 1, 255, 0, 0, 0, 0]);
+    assert_eq!(r_4z[6], vec![0x14, 0x00, 4, 255, 255, 0, 0, 0]);
+    assert_eq!(r_4z[7], vec![0x08, 0x02, 0x01, 0x00, 50, 0x08, 0, 0]);
 
     // 2. Per-key 048D:CE00 rev 0.03 via Windows WinHidDeviceRecord (version_number == 3, output_len == 65)
     let win_api = Arc::new(MockWinHidSysApi::new(vec![WinHidDeviceRecord {

@@ -17,6 +17,13 @@ impl FanPoint {
         Self { temp, speed }
     }
 
+    /// Constructs a validated `FanPoint`, rejecting out-of-range temperatures or speeds.
+    pub fn try_new(temp: i32, speed: u8) -> Result<Self, ValidationError> {
+        let pt = Self { temp, speed };
+        pt.validate()?;
+        Ok(pt)
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
         if self.speed > 100 {
             return Err(ValidationError::InvalidFanSpeed { speed: self.speed });
@@ -152,6 +159,7 @@ pub enum PumpVoltage {
 }
 
 impl serde::Serialize for PumpVoltage {
+    #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
@@ -225,12 +233,148 @@ impl PumpVoltage {
         }
     }
 
+    /// Parses a raw hardware pump voltage byte (`0x00`, `0x02`, `0x03`, `0x04`).
+    ///
+    /// Strictly rejects `0x01` (`V12` overdrive) and any unknown code.
+    pub fn from_hw_code(code: u8) -> Result<Self, ValidationError> {
+        Self::from_discrete_code(i32::from(code))
+    }
+
+    /// Returns `true` if this variant is forbidden on production hardware (`V12` / `0x01`).
+    #[allow(deprecated)]
+    pub const fn is_forbidden(self) -> bool {
+        matches!(self, Self::V12)
+    }
+
+    /// Validates that this voltage is safe for production hardware (rejects `V12`).
+    pub fn validate_safe(self) -> Result<Self, ValidationError> {
+        if self.is_forbidden() {
+            return Err(ValidationError::InvalidPumpVoltage(1));
+        }
+        Ok(self)
+    }
+
     pub const fn to_discrete_code(self) -> i32 {
         self as u8 as i32
     }
 
     pub const fn is_valid_manual_code(code: i32) -> bool {
         matches!(code, 0 | 2 | 3 | 4)
+    }
+}
+
+impl TryFrom<u8> for PumpVoltage {
+    type Error = ValidationError;
+
+    fn try_from(code: u8) -> Result<Self, Self::Error> {
+        Self::from_hw_code(code)
+    }
+}
+
+impl TryFrom<i32> for PumpVoltage {
+    type Error = ValidationError;
+
+    fn try_from(code: i32) -> Result<Self, Self::Error> {
+        Self::from_discrete_code(code)
+    }
+}
+
+/// Type-safe pump voltage enum that structurally excludes the forbidden `V12` (`0x01`) overdrive level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SafePumpVoltage {
+    V11 = 0x00,
+    V7 = 0x02,
+    V8 = 0x03,
+    Off = 0x04,
+}
+
+impl SafePumpVoltage {
+    /// Parses a hardware pump voltage byte (`0x00`, `0x02`, `0x03`, `0x04`), rejecting `0x01` (`V12`).
+    pub fn from_hw_code(code: u8) -> Result<Self, ValidationError> {
+        Self::from_discrete_code(i32::from(code))
+    }
+
+    /// Parses a discrete pump voltage code (`0`, `2`, `3`, `4`), rejecting `1` (`V12`).
+    pub fn from_discrete_code(code: i32) -> Result<Self, ValidationError> {
+        match code {
+            0 => Ok(Self::V11),
+            2 => Ok(Self::V7),
+            3 => Ok(Self::V8),
+            4 => Ok(Self::Off),
+            other => Err(ValidationError::InvalidPumpVoltage(other)),
+        }
+    }
+
+    pub const fn to_hw_code(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn to_discrete_code(self) -> i32 {
+        self as u8 as i32
+    }
+
+    pub const fn speed_level(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::V7 => 1,
+            Self::V8 => 2,
+            Self::V11 => 3,
+        }
+    }
+}
+
+impl Ord for SafePumpVoltage {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.speed_level().cmp(&other.speed_level())
+    }
+}
+
+impl PartialOrd for SafePumpVoltage {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl From<SafePumpVoltage> for PumpVoltage {
+    fn from(v: SafePumpVoltage) -> Self {
+        match v {
+            SafePumpVoltage::V11 => Self::V11,
+            SafePumpVoltage::V7 => Self::V7,
+            SafePumpVoltage::V8 => Self::V8,
+            SafePumpVoltage::Off => Self::Off,
+        }
+    }
+}
+
+impl TryFrom<PumpVoltage> for SafePumpVoltage {
+    type Error = ValidationError;
+
+    #[allow(deprecated)]
+    fn try_from(v: PumpVoltage) -> Result<Self, Self::Error> {
+        match v {
+            PumpVoltage::V11 => Ok(Self::V11),
+            PumpVoltage::V12 => Err(ValidationError::InvalidPumpVoltage(1)),
+            PumpVoltage::V7 => Ok(Self::V7),
+            PumpVoltage::V8 => Ok(Self::V8),
+            PumpVoltage::Off => Ok(Self::Off),
+        }
+    }
+}
+
+impl TryFrom<u8> for SafePumpVoltage {
+    type Error = ValidationError;
+
+    fn try_from(code: u8) -> Result<Self, Self::Error> {
+        Self::from_hw_code(code)
+    }
+}
+
+impl TryFrom<i32> for SafePumpVoltage {
+    type Error = ValidationError;
+
+    fn try_from(code: i32) -> Result<Self, Self::Error> {
+        Self::from_discrete_code(code)
     }
 }
 
@@ -284,6 +428,14 @@ pub struct PumpPoint {
 impl PumpPoint {
     pub const fn new(temp: i32, speed: u8) -> Self {
         Self { temp, speed }
+    }
+
+    /// Constructs a validated `PumpPoint`, rejecting out-of-range temperatures and forbidden
+    /// pump speed levels (`speed > 3`, including level `4` / `V12`).
+    pub fn try_new(temp: i32, speed: u8) -> Result<Self, ValidationError> {
+        let pt = Self { temp, speed };
+        pt.validate()?;
+        Ok(pt)
     }
 
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -343,6 +495,7 @@ pub fn pump_speed_to_voltage(speed_idx: u8) -> Result<PumpVoltage, ValidationErr
 }
 
 /// Translates a `PumpVoltage` to the tablePump discrete speed step index (0..=4).
+#[allow(deprecated)]
 pub const fn voltage_to_pump_speed(voltage: PumpVoltage) -> u8 {
     match voltage {
         PumpVoltage::Off => 0,

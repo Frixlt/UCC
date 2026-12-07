@@ -181,7 +181,9 @@ fn test_pump_speed_to_voltage_translator_finding_v2_04() {
     assert_eq!(voltage_to_pump_speed(PumpVoltage::V7), 1);
     assert_eq!(voltage_to_pump_speed(PumpVoltage::V8), 2);
     assert_eq!(voltage_to_pump_speed(PumpVoltage::V11), 3);
-    assert_eq!(voltage_to_pump_speed(PumpVoltage::V12), 4);
+    #[allow(deprecated)]
+    let v12_speed = voltage_to_pump_speed(PumpVoltage::V12);
+    assert_eq!(v12_speed, 4);
 
     assert!(pump_speed_to_voltage(5).is_err());
 }

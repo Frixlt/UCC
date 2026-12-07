@@ -1,15 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hardware & domain command dispatch port (`ActionHardwarePort`) for `ActionExecutor` (`M16.PORTS`,
-//! issues #34 and #35).
+//! issues #34 and #35) and alignment with [`ucc_core::execution::CommandPort`] (`F-06`, `ADR-15a`).
 //!
 //! Ensures hardware-backed `CoreCommand` variants never report `ActionOutcome::Applied` or publish
 //! synthetic `Observation::write_through` values until a bound production or test hardware port
 //! confirms the underlying operation.
 
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use serde_json::Value;
 use ucc_contracts::{
-    ActionError, ActionErrorCode, AuthContext, CoreCommand, LeaseSpec, SessionIdentity,
+    ActionError, ActionErrorCode, AuthContext, CoreCommand, LeaseSpec, OwnershipState,
+    SessionIdentity,
 };
+pub use ucc_core::execution::{
+    AuthToken, CancelOutcome, CommandPort, DispatchReject, EffectCommand, OffloadLane, OpId,
+    OpReceipt,
+};
+
+use crate::arbiter::{ArbiterError, ArbiterPriority, HardwareArbiter, HardwareDomain};
 
 /// Hardware & domain execution port injected into [`crate::ActionExecutor`] (`M16.PORTS`).
 ///
@@ -69,6 +80,170 @@ pub trait ActionHardwarePort: Send + Sync {
 pub struct UnboundHardwarePort;
 
 impl ActionHardwarePort for UnboundHardwarePort {}
+
+impl CommandPort for UnboundHardwarePort {
+    fn dispatch(&self, _cmd: EffectCommand, _auth: AuthToken) -> Result<OpReceipt, DispatchReject> {
+        Err(DispatchReject::Unauthorized)
+    }
+
+    fn cancel(&self, _op_id: OpId) -> CancelOutcome {
+        CancelOutcome::NotFound
+    }
+}
+
+/// Maps an [`OffloadLane`] to its canonical [`HardwareDomain`] (`F-06`, `ADR-15a`).
+#[must_use]
+pub const fn lane_to_domain(lane: OffloadLane) -> HardwareDomain {
+    match lane {
+        OffloadLane::Read | OffloadLane::Misc | OffloadLane::Display | OffloadLane::Charging => {
+            HardwareDomain::SysfsDevice
+        }
+        OffloadLane::Lighting => HardwareDomain::HidLighting,
+        OffloadLane::Profile => HardwareDomain::Ec,
+        OffloadLane::PowerGpu => HardwareDomain::Nvml,
+        OffloadLane::Cooler => HardwareDomain::BleCooler,
+    }
+}
+
+/// Maps an [`OffloadLane`] to its canonical [`ArbiterPriority`] (`F-06`, `ADR-15a`).
+#[must_use]
+pub const fn lane_to_priority(lane: OffloadLane) -> ArbiterPriority {
+    match lane {
+        OffloadLane::Profile => ArbiterPriority::P1ProfileTx,
+        OffloadLane::Lighting
+        | OffloadLane::Display
+        | OffloadLane::Charging
+        | OffloadLane::PowerGpu
+        | OffloadLane::Cooler
+        | OffloadLane::Misc => ArbiterPriority::P2Interactive,
+        OffloadLane::Read => ArbiterPriority::P4Telemetry,
+    }
+}
+
+type EffectHandler = Arc<dyn Fn(&EffectCommand) -> Result<(), DispatchReject> + Send + Sync>;
+
+/// Adapter bridging [`ucc_core::execution::CommandPort`] to [`HardwareArbiter`] (`F-06`, `ADR-15a`).
+///
+/// Enforces generation fencing (`auth.generation`), domain single-writer + `PhysicalConflictSet`
+/// serialization through [`HardwareArbiter`], and tracks completed operation IDs for `cancel()`.
+pub struct ArbiterCommandPort {
+    arbiter: Arc<HardwareArbiter>,
+    timeout: Duration,
+    handler: EffectHandler,
+    completed_ops: Mutex<BTreeSet<OpId>>,
+}
+
+impl ArbiterCommandPort {
+    /// Creates a new `ArbiterCommandPort` executing validated commands through `arbiter`.
+    #[must_use]
+    pub fn new<F>(arbiter: Arc<HardwareArbiter>, timeout: Duration, handler: F) -> Self
+    where
+        F: Fn(&EffectCommand) -> Result<(), DispatchReject> + Send + Sync + 'static,
+    {
+        Self {
+            arbiter,
+            timeout,
+            handler: Arc::new(handler),
+            completed_ops: Mutex::new(BTreeSet::new()),
+        }
+    }
+}
+
+impl CommandPort for ArbiterCommandPort {
+    fn dispatch(&self, cmd: EffectCommand, auth: AuthToken) -> Result<OpReceipt, DispatchReject> {
+        if auth.principal.trim().is_empty() {
+            return Err(DispatchReject::Unauthorized);
+        }
+        let (ownership, actual_epoch) = self.arbiter.ownership_and_epoch();
+        match ownership {
+            OwnershipState::Claimed(gen) if gen == auth.generation => {}
+            OwnershipState::Claimed(gen) => {
+                return Err(DispatchReject::StaleGeneration {
+                    expected: auth.generation,
+                    actual: gen,
+                });
+            }
+            OwnershipState::Revoking(_) => return Err(DispatchReject::Suspending),
+            OwnershipState::Fenced(_) => {
+                return Err(DispatchReject::StaleGeneration {
+                    expected: auth.generation,
+                    actual: actual_epoch,
+                });
+            }
+            OwnershipState::Free => return Err(DispatchReject::RuntimeShuttingDown),
+        }
+
+        let domain = lane_to_domain(cmd.lane);
+        let priority = lane_to_priority(cmd.lane);
+        let op_id = cmd.op_id;
+        let deadline = cmd.deadline;
+        let lane = cmd.lane;
+        let handler = Arc::clone(&self.handler);
+
+        let res = self.arbiter.execute_sync(
+            domain,
+            priority,
+            None,
+            self.timeout,
+            move |tok| -> Result<u64, DispatchReject> {
+                if tok.is_cancelled() {
+                    return Err(DispatchReject::Suspending);
+                }
+                handler(&cmd)?;
+                Ok(tok.issued_epoch())
+            },
+        );
+
+        match res {
+            Ok(Ok(owner_generation)) => {
+                self.completed_ops
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(op_id);
+                Ok(OpReceipt {
+                    op_id,
+                    owner_generation,
+                    deadline,
+                })
+            }
+            Ok(Err(reject)) => Err(reject),
+            Err(ArbiterError::QueueFull { .. }) => {
+                Err(DispatchReject::Backpressure { lane, limit: 0 })
+            }
+            Err(ArbiterError::StaleEpoch {
+                issued_epoch,
+                current_epoch,
+            }) => Err(DispatchReject::StaleGeneration {
+                expected: issued_epoch,
+                actual: current_epoch,
+            }),
+            Err(ArbiterError::WorkerStopped { .. } | ArbiterError::DomainPoisoned { .. }) => {
+                Err(DispatchReject::RuntimeShuttingDown)
+            }
+            Err(
+                ArbiterError::Fenced { .. }
+                | ArbiterError::CancelledBeforeStart
+                | ArbiterError::Coalesced { .. }
+                | ArbiterError::TimedOut { .. }
+                | ArbiterError::TaskPanicked { .. }
+                | ArbiterError::ReentrantCall { .. },
+            ) => Err(DispatchReject::Suspending),
+        }
+    }
+
+    fn cancel(&self, op_id: OpId) -> CancelOutcome {
+        if self
+            .completed_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&op_id)
+        {
+            CancelOutcome::AlreadyCompleted
+        } else {
+            CancelOutcome::NotFound
+        }
+    }
+}
 
 fn unbound_error(action_id: &str) -> ActionError {
     ActionError::non_retryable(

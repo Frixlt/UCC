@@ -328,9 +328,10 @@ fn ramfan_15_real_96byte_layout_protocol_and_drop_cleanup() {
             }
         }
 
-        // Duty[0] marker is strictly 0x00; DownT[0] was NEVER overwritten.
-        assert_eq!(transport.get_reg(ramfan_reg::CPU_DUTY_BASE), Some(0x00));
-        assert_eq!(transport.get_reg(ramfan_reg::GPU_DUTY_BASE), Some(0x00));
+        // F-31: Duty[0] preserves points[0].duty_percent (20% -> raw 40), never forced to 0x00;
+        // DownT[0] was NEVER overwritten.
+        assert_eq!(transport.get_reg(ramfan_reg::CPU_DUTY_BASE), Some(40));
+        assert_eq!(transport.get_reg(ramfan_reg::GPU_DUTY_BASE), Some(40));
         assert_eq!(transport.get_reg(ramfan_reg::CPU_DOWN_BASE), Some(0xA5));
         assert_eq!(transport.get_reg(ramfan_reg::GPU_DOWN_BASE), Some(0x5A));
         // UpT[15] is always 0xFF.
@@ -2470,7 +2471,8 @@ fn regression_tear_free_rpm_retry_and_ramfan_10pt_padding_and_zero_verify() {
     let curve10 = RamFanCurve::from_points(&pts, &pts).unwrap();
     let enc = encode_fan_table(&curve10.cpu);
     assert_eq!(enc.active_points, 10);
-    assert_eq!(enc.duty[0], 0x00);
+    // F-31: slot 0 preserves pts[0].duty_percent (20% -> raw 40).
+    assert_eq!(enc.duty[0], 40);
     assert_eq!(enc.up[0], 40);
     assert_eq!(enc.up[9], 85);
     assert_eq!(enc.up[10], 0xFF);

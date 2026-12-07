@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Composite `OdmTdpStep` (`TDP -> ODM -> TDP` double-write and verified rollback, `M16 §1.5`).
+//! Composite `OdmTdpStep` (`TDP -> ODM -> TDP` double-write and atomic CAS rollback, `M16 §1.5`).
 
 use std::sync::Arc;
 
@@ -16,10 +16,28 @@ pub trait OdmTdpHardwarePort: Send + Sync {
     fn write_odm_mode(&self, mode: u8) -> Result<(), String>;
     fn current_resource_rev(&self) -> u64;
     fn is_thermal_override_active(&self) -> bool;
+
+    /// Executes an atomic port/driver compare-and-swap restoring `(baseline_odm, baseline_tdp)`
+    /// only if live EC state matches `(expected_odm, expected_tdp)` (or is already at baseline)
+    /// at `expected_resource_rev` with no active thermal override (`C01`, `C04`, `F-10`).
+    ///
+    /// Returns `None` when the underlying port does not support an atomic CAS primitive;
+    /// [`OdmTdpStep::compensate`] fails closed instead of performing a non-atomic userspace
+    /// read-before-write sequence.
+    fn atomic_compare_and_swap_odm_tdp(
+        &self,
+        _expected_odm: Option<u8>,
+        _expected_tdp: &[u32],
+        _baseline_odm: Option<u8>,
+        _baseline_tdp: &[u32],
+        _expected_resource_rev: u64,
+    ) -> Option<CasOutcome> {
+        None
+    }
 }
 
 /// Composite `OdmTdpStep` encapsulating `TDP -> ODM -> TDP` double-write when ODM readback is
-/// unavailable and full multi-channel TDP + ODM rollback with readback verification (`M16 §1.5`).
+/// unavailable and atomic CAS rollback (`M16 §1.5`, `F-10`).
 pub struct OdmTdpStep<P: OdmTdpHardwarePort> {
     port: Arc<P>,
     target_odm_mode: u8,
@@ -170,55 +188,28 @@ impl<P: OdmTdpHardwarePort> TxStep for OdmTdpStep<P> {
         let Some((target_odm, target_tdp_chunks)) = Self::decode_state_raw(target) else {
             return CasOutcome::Failed("invalid target encoding".to_string());
         };
-        let Ok(live_tdp) = self.port.read_tdp() else {
-            return CasOutcome::Failed("failed reading live TDP before compensation".to_string());
-        };
-        let Ok(live_odm) = self.port.read_odm_mode() else {
-            return CasOutcome::Failed("failed reading live ODM before compensation".to_string());
-        };
-
-        let live_at_base = Self::tdp_matches_chunks(&live_tdp, base_tdp_chunks);
-        let odm_at_base = base_odm.is_none_or(|m| live_odm == Some(m));
-        if live_at_base && odm_at_base {
-            return CasOutcome::AlreadyBaseline;
-        }
-        let odm_conflict =
-            matches!((live_odm, target_odm), (Some(l), Some(t)) if l != t && Some(l) != base_odm);
-        if (!live_at_base && !Self::tdp_matches_chunks(&live_tdp, target_tdp_chunks))
-            || odm_conflict
-        {
-            return CasOutcome::Conflict {
-                observed: Self::encode_state(live_odm, &live_tdp),
-            };
-        }
-        if let Some(mode) = base_odm {
-            if let Err(e) = self.port.write_odm_mode(mode) {
-                return CasOutcome::Failed(e);
-            }
-        }
         let base_tdp: Vec<u32> = base_tdp_chunks
             .iter()
             .map(|c| u32::from_le_bytes(*c))
             .collect();
-        if let Err(e) = self.port.write_tdp(&base_tdp) {
-            return CasOutcome::Failed(e);
+        let target_tdp: Vec<u32> = target_tdp_chunks
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // F-10 / C04: require a verified atomic CAS primitive from the port; never perform
+        // a non-atomic 6-step userspace read-before-write against an autonomous EC.
+        match self.port.atomic_compare_and_swap_odm_tdp(
+            target_odm,
+            &target_tdp,
+            base_odm,
+            &base_tdp,
+            expected_resource_rev,
+        ) {
+            Some(outcome) => outcome,
+            None => CasOutcome::Failed(
+                "atomic EC CAS primitive unsupported by hardware port (fail-closed)".to_string(),
+            ),
         }
-        // Readback verification after rollback (`M16 §1.5`, `C04`).
-        let Ok(post_tdp) = self.port.read_tdp() else {
-            return CasOutcome::Failed("post-rollback TDP readback failed".to_string());
-        };
-        if post_tdp != base_tdp {
-            return CasOutcome::Failed("post-rollback readback mismatch".to_string());
-        }
-        if let Some(mode) = base_odm {
-            let Ok(post_odm) = self.port.read_odm_mode() else {
-                return CasOutcome::Failed("post-rollback ODM readback failed".to_string());
-            };
-            if post_odm != Some(mode) {
-                return CasOutcome::Failed("post-rollback readback mismatch".to_string());
-            }
-        }
-        CasOutcome::Swapped
     }
 
     fn reconcile_with_winner(

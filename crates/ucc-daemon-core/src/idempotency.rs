@@ -1,15 +1,105 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded per-principal and global FIFO idempotency cache for `ActionExecutor` (`M16 §4.3`, `C06`).
+//!
+//! Unresolved outcomes (`ActionOutcome::OutcomeUnknown` and `ActionOutcome::PartiallyApplied`)
+//! are pinned against FIFO eviction and optionally persisted to a crash-durable sidecar file
+//! (`O_NOFOLLOW` + atomic rename + parent directory fsync) so restarts never replay ambiguous
+//! hardware mutations (`F-08`, `A1-RC-006`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use ucc_contracts::{ActionError, ActionErrorCode, ActionOutcome, ActionPayload, LeaseSpec};
+
+use crate::journal_guard::ensure_parent_dir_durable;
 
 /// Bounded per-principal idempotency cache limit (`M16 §4.3`).
 pub const MAX_IDEMPOTENCY_PER_PRINCIPAL: usize = 64;
 /// Bounded global idempotency cache limit (`M16 §4.3`).
 pub const MAX_IDEMPOTENCY_GLOBAL: usize = 512;
+
+const SIDECAR_SCHEMA_VERSION: u32 = 1;
+const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
+
+#[cfg(unix)]
+const fn o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0o100000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6"
+        )
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0o400000
+    }
+}
+
+/// Returns `true` if `outcome` represents an unresolved/ambiguous execution that MUST be
+/// pinned against FIFO eviction and persisted across restarts (`F-08`, `C05`, `C06`).
+#[inline]
+pub(crate) fn is_unresolved_outcome(outcome: &ActionOutcome) -> bool {
+    matches!(
+        outcome,
+        ActionOutcome::OutcomeUnknown { .. } | ActionOutcome::PartiallyApplied { .. }
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedIdempotencyRecord {
+    principal: String,
+    key: String,
+    request_digest: [u8; 32],
+    outcome: ActionOutcome,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedIdempotencySidecar {
+    schema_version: u32,
+    entries: Vec<PersistedIdempotencyRecord>,
+}
 
 #[derive(Clone)]
 pub(crate) enum IdempotencyEntry {
@@ -26,11 +116,17 @@ pub(crate) enum IdempotencyEntry {
 pub(crate) struct IdempotencyCache {
     next_seq: u64,
     in_flight_global: usize,
+    pinned_global: usize,
     waiters: usize,
     in_flight_per_principal: HashMap<Arc<str>, usize>,
+    pinned_per_principal: HashMap<Arc<str>, usize>,
     entries: HashMap<Arc<str>, HashMap<Arc<str>, IdempotencyEntry>>,
+    /// FIFO eviction queue for resolved (non-pinned) entries only.
     global_order: BTreeMap<u64, (Arc<str>, Arc<str>)>,
+    /// Per-principal FIFO eviction queue for resolved (non-pinned) entries only.
     per_principal_order: HashMap<Arc<str>, BTreeMap<u64, Arc<str>>>,
+    sidecar_path: Option<PathBuf>,
+    tmp_counter: u64,
 }
 
 impl IdempotencyCache {
@@ -49,8 +145,220 @@ impl IdempotencyCache {
         self.waiters > 0
     }
 
+    #[inline]
+    pub(crate) fn unresolved_count(&self) -> usize {
+        self.pinned_global
+    }
+
     pub(crate) fn get(&self, principal: &str, key: &str) -> Option<&IdempotencyEntry> {
         self.entries.get(principal)?.get(key)
+    }
+
+    /// Attaches a durable sidecar path, loading any previously persisted unresolved
+    /// (`OutcomeUnknown` / `PartiallyApplied`) entries into pinned slots (`F-08`).
+    pub(crate) fn attach_sidecar(&mut self, path: PathBuf) -> io::Result<usize> {
+        let loaded = match Self::read_sidecar(&path) {
+            Ok(records) => records,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        let mut restored = 0usize;
+        for rec in loaded {
+            if !is_unresolved_outcome(&rec.outcome) {
+                continue;
+            }
+            if self
+                .entries
+                .get(rec.principal.as_str())
+                .is_some_and(|m| m.contains_key(rec.key.as_str()))
+            {
+                continue;
+            }
+            let p_pinned = self
+                .pinned_per_principal
+                .get(rec.principal.as_str())
+                .copied()
+                .unwrap_or(0);
+            if self.in_flight_global + self.pinned_global >= MAX_IDEMPOTENCY_GLOBAL
+                || p_pinned >= MAX_IDEMPOTENCY_PER_PRINCIPAL
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "persisted unresolved idempotency sidecar exceeds bounded capacity",
+                ));
+            }
+            let principal_arc: Arc<str> = self
+                .entries
+                .get_key_value(rec.principal.as_str())
+                .map(|(k, _)| Arc::clone(k))
+                .unwrap_or_else(|| Arc::from(rec.principal.as_str()));
+            let key_arc: Arc<str> = Arc::from(rec.key.as_str());
+            self.entries
+                .entry(Arc::clone(&principal_arc))
+                .or_default()
+                .insert(
+                    key_arc,
+                    IdempotencyEntry::Completed {
+                        request_digest: rec.request_digest,
+                        outcome: rec.outcome,
+                    },
+                );
+            self.pinned_global += 1;
+            *self.pinned_per_principal.entry(principal_arc).or_insert(0) += 1;
+            restored += 1;
+        }
+        self.sidecar_path = Some(path);
+        Ok(restored)
+    }
+
+    fn read_sidecar(path: &Path) -> io::Result<Vec<PersistedIdempotencyRecord>> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(o_nofollow_flag());
+        }
+        let mut file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "idempotency sidecar path must be a regular file",
+            ));
+        }
+        if meta.len() > MAX_SIDECAR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "idempotency sidecar exceeds maximum allowed size",
+            ));
+        }
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        file.read_to_end(&mut buf)?;
+        let parsed: PersistedIdempotencySidecar = serde_json::from_slice(&buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if parsed.schema_version != SIDECAR_SCHEMA_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported idempotency sidecar schema_version {}",
+                    parsed.schema_version
+                ),
+            ));
+        }
+        Ok(parsed.entries)
+    }
+
+    /// Atomically persists all currently pinned unresolved entries to the configured sidecar
+    /// using `O_NOFOLLOW`, `create_new(true)`, `sync_all()`, atomic rename, and parent dir fsync.
+    pub(crate) fn persist_sidecar(&mut self) -> io::Result<()> {
+        let Some(ref target) = self.sidecar_path else {
+            return Ok(());
+        };
+        let mut records = Vec::with_capacity(self.pinned_global);
+        for (principal, map) in &self.entries {
+            for (key, entry) in map {
+                if let IdempotencyEntry::Completed {
+                    request_digest,
+                    outcome,
+                } = entry
+                {
+                    if is_unresolved_outcome(outcome) {
+                        records.push(PersistedIdempotencyRecord {
+                            principal: principal.to_string(),
+                            key: key.to_string(),
+                            request_digest: *request_digest,
+                            outcome: outcome.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        records.sort_by(|a, b| {
+            a.principal
+                .cmp(&b.principal)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        let payload = serde_json::to_vec(&PersistedIdempotencySidecar {
+            schema_version: SIDECAR_SCHEMA_VERSION,
+            entries: records,
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        ensure_parent_dir_durable(target)?;
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("idempotency.json");
+        self.tmp_counter = self.tmp_counter.wrapping_add(1);
+        let tmp_path = parent.join(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            self.tmp_counter
+        ));
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(o_nofollow_flag());
+        }
+        let mut tmp_file: File = opts.open(&tmp_path)?;
+        let write_res = (|| -> io::Result<()> {
+            tmp_file.write_all(&payload)?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        drop(tmp_file);
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, target) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        ensure_parent_dir_durable(target)?;
+        Ok(())
+    }
+
+    /// Explicitly removes a pinned unresolved (`OutcomeUnknown` / `PartiallyApplied`) entry
+    /// after operator or recovery reconciliation, updating the durable sidecar if attached.
+    pub(crate) fn reconcile_unresolved(&mut self, principal: &str, key: &str) -> bool {
+        let mut removed_pinned = false;
+        let prune_p = if let Some(map) = self.entries.get_mut(principal) {
+            let is_pinned = matches!(
+                map.get(key),
+                Some(IdempotencyEntry::Completed { outcome, .. }) if is_unresolved_outcome(outcome)
+            );
+            if is_pinned {
+                map.remove(key);
+                removed_pinned = true;
+            }
+            map.is_empty()
+        } else {
+            false
+        };
+        if !removed_pinned {
+            return false;
+        }
+        if prune_p {
+            self.entries.remove(principal);
+        }
+        self.pinned_global = self.pinned_global.saturating_sub(1);
+        let prune_pin_cnt = if let Some(cnt) = self.pinned_per_principal.get_mut(principal) {
+            *cnt = cnt.saturating_sub(1);
+            *cnt == 0
+        } else {
+            false
+        };
+        if prune_pin_cnt {
+            self.pinned_per_principal.remove(principal);
+        }
+        let _ = self.persist_sidecar();
+        true
     }
 
     pub(crate) fn reserve_in_flight(
@@ -69,10 +377,10 @@ impl IdempotencyCache {
                 "idempotency key already exists in cache",
             ));
         }
-        if self.in_flight_global >= MAX_IDEMPOTENCY_GLOBAL {
+        if self.in_flight_global + self.pinned_global >= MAX_IDEMPOTENCY_GLOBAL {
             return Err(ActionError::retryable(
                 ActionErrorCode::QueueFull,
-                "global in-flight idempotency reservation limit reached",
+                "global idempotency cache saturated by in-flight or unresolved entries",
             ));
         }
         let p_in_flight = self
@@ -80,13 +388,19 @@ impl IdempotencyCache {
             .get(principal)
             .copied()
             .unwrap_or(0);
-        if p_in_flight >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
+        let p_pinned = self
+            .pinned_per_principal
+            .get(principal)
+            .copied()
+            .unwrap_or(0);
+        if p_in_flight + p_pinned >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
             return Err(ActionError::retryable(
                 ActionErrorCode::QueueFull,
-                "per-principal in-flight idempotency reservation limit reached",
+                "per-principal idempotency cache saturated by in-flight or unresolved entries",
             ));
         }
         while p_in_flight
+            + p_pinned
             + self
                 .per_principal_order
                 .get(principal)
@@ -113,7 +427,9 @@ impl IdempotencyCache {
                 self.entries.remove(principal);
             }
         }
-        while self.in_flight_global + self.global_order.len() >= MAX_IDEMPOTENCY_GLOBAL {
+        while self.in_flight_global + self.pinned_global + self.global_order.len()
+            >= MAX_IDEMPOTENCY_GLOBAL
+        {
             let Some((old_seq, (old_principal, old_key))) = self.global_order.pop_first() else {
                 break;
             };
@@ -190,7 +506,9 @@ impl IdempotencyCache {
         }
     }
 
-    /// Commits a completed outcome with strict O(log N) per-principal & global FIFO eviction.
+    /// Commits a completed outcome with strict O(log N) per-principal & global FIFO eviction
+    /// for resolved outcomes, while pinning and durably persisting unresolved outcomes
+    /// (`OutcomeUnknown` / `PartiallyApplied`) so they are never silently evicted (`F-08`).
     pub(crate) fn commit_completed(
         &mut self,
         principal: Arc<str>,
@@ -207,18 +525,27 @@ impl IdempotencyCache {
         }
         self.dec_in_flight(principal.as_ref());
 
+        let pinned = is_unresolved_outcome(&outcome);
+        let p_pinned = self
+            .pinned_per_principal
+            .get(principal.as_ref())
+            .copied()
+            .unwrap_or(0);
+
         if let Some(p_order) = self.per_principal_order.get_mut(principal.as_ref()) {
-            while p_order.len() >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
+            while p_pinned + p_order.len() >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
                 if let Some((old_seq, old_key)) = p_order.pop_first() {
                     self.global_order.remove(&old_seq);
                     if let Some(map) = self.entries.get_mut(principal.as_ref()) {
                         map.remove(old_key.as_ref());
                     }
+                } else {
+                    break;
                 }
             }
         }
 
-        while self.global_order.len() >= MAX_IDEMPOTENCY_GLOBAL {
+        while self.pinned_global + self.global_order.len() >= MAX_IDEMPOTENCY_GLOBAL {
             let Some((old_seq, (old_principal, old_key))) = self.global_order.pop_first() else {
                 break;
             };
@@ -243,12 +570,6 @@ impl IdempotencyCache {
             }
         }
 
-        let seq = self.next_seq;
-        self.next_seq = self
-            .next_seq
-            .checked_add(1)
-            .expect("IdempotencyCache seq overflow");
-
         let Some(slot) = self
             .entries
             .get_mut(principal.as_ref())
@@ -264,12 +585,24 @@ impl IdempotencyCache {
             request_digest,
             outcome,
         };
-        self.global_order
-            .insert(seq, (Arc::clone(&principal), Arc::clone(&key)));
-        self.per_principal_order
-            .entry(principal)
-            .or_default()
-            .insert(seq, key);
+
+        if pinned {
+            self.pinned_global += 1;
+            *self.pinned_per_principal.entry(principal).or_insert(0) += 1;
+            let _ = self.persist_sidecar();
+        } else {
+            let seq = self.next_seq;
+            self.next_seq = self
+                .next_seq
+                .checked_add(1)
+                .expect("IdempotencyCache seq overflow");
+            self.global_order
+                .insert(seq, (Arc::clone(&principal), Arc::clone(&key)));
+            self.per_principal_order
+                .entry(principal)
+                .or_default()
+                .insert(seq, key);
+        }
     }
 }
 
@@ -282,81 +615,21 @@ struct Sha256 {
 }
 
 impl Sha256 {
+    #[rustfmt::skip]
     const INIT: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
     ];
+    #[rustfmt::skip]
     const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+        0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+        0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+        0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+        0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
     ];
 
     fn new() -> Self {
@@ -497,7 +770,8 @@ pub(crate) fn canonical_request_digest(
 
 #[cfg(test)]
 mod tests {
-    use super::Sha256;
+    use super::{IdempotencyCache, IdempotencyEntry, Sha256, MAX_IDEMPOTENCY_PER_PRINCIPAL};
+    use ucc_contracts::{ActionErrorCode, ActionOutcome};
 
     #[test]
     fn sha256_matches_nist_vectors() {
@@ -526,5 +800,73 @@ mod tests {
             hex(h2.finalize()),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn f08_pinned_outcome_unknown_survives_fifo_and_sidecar_restart() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sidecar = tmp.path().join("idem_unresolved.json");
+
+        let mut cache = IdempotencyCache::default();
+        assert_eq!(cache.attach_sidecar(sidecar.clone()).expect("attach"), 0);
+
+        let (p0, k0) = cache
+            .reserve_in_flight("uid:1000", "k0".to_string(), [0xaa; 32])
+            .expect("reserve k0");
+        cache.commit_completed(p0, k0, ActionOutcome::OutcomeUnknown { correlation_id: 42 });
+        assert_eq!(cache.unresolved_count(), 1);
+
+        // Push MAX_IDEMPOTENCY_PER_PRINCIPAL + 10 resolved entries for same principal.
+        for i in 1..=(MAX_IDEMPOTENCY_PER_PRINCIPAL + 10) {
+            let (p, k) = cache
+                .reserve_in_flight("uid:1000", format!("k{i}"), [i as u8; 32])
+                .expect("reserve resolved");
+            cache.commit_completed(
+                p,
+                k,
+                ActionOutcome::Applied {
+                    generation: i as u64,
+                    data: serde_json::Value::Null,
+                },
+            );
+        }
+        assert!(matches!(
+            cache.get("uid:1000", "k0"),
+            Some(IdempotencyEntry::Completed {
+                outcome: ActionOutcome::OutcomeUnknown { correlation_id: 42 },
+                ..
+            })
+        ));
+
+        // Simulate restart: new cache loads sidecar and restores k0 as pinned.
+        let mut restarted = IdempotencyCache::default();
+        assert_eq!(restarted.attach_sidecar(sidecar).expect("reload"), 1);
+        assert_eq!(restarted.unresolved_count(), 1);
+        assert!(matches!(
+            restarted.get("uid:1000", "k0"),
+            Some(IdempotencyEntry::Completed {
+                outcome: ActionOutcome::OutcomeUnknown { correlation_id: 42 },
+                ..
+            })
+        ));
+
+        // Fill remaining per-principal slots with pinned entries -> next returns QueueFull.
+        for i in 1..MAX_IDEMPOTENCY_PER_PRINCIPAL {
+            let (p, k) = restarted
+                .reserve_in_flight("uid:1000", format!("pin-{i}"), [0xbb; 32])
+                .expect("reserve pin");
+            restarted.commit_completed(
+                p,
+                k,
+                ActionOutcome::PartiallyApplied {
+                    details: serde_json::json!({ "idx": i }),
+                },
+            );
+        }
+        let err = restarted
+            .reserve_in_flight("uid:1000", "overflow".to_string(), [0xcc; 32])
+            .unwrap_err();
+        assert_eq!(err.code, ActionErrorCode::QueueFull);
+        assert!(err.retryable);
     }
 }

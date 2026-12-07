@@ -319,11 +319,16 @@ fn extended_controls_charge_thresholds_switches_boost_and_ctgp() {
     assert_eq!(transport.get_reg(ec_reg::LIGHTBAR_POWER), Some(0x45));
     assert!(!backend.read_lightbar_power().unwrap());
 
-    // Fan boost (0x0751 BIT(6) RMW, preserving UFME BIT(7) and TBME BIT(4)).
+    // F-32 / M16.WIN-PREVIEW-SAFETY: set_fan_boost(true) fails closed with Unsupported when
+    // caps.device.fan_control == false, while set_fan_boost(false) clears BIT(6) preserving 0x90.
     transport.set_reg(ec_reg::FAN_BOOST, 0x90);
     assert!(!backend.read_fan_boost().unwrap());
-    backend.set_fan_boost(true).unwrap();
-    assert_eq!(transport.get_reg(ec_reg::FAN_BOOST), Some(0xD0));
+    assert!(matches!(
+        backend.set_fan_boost(true),
+        Err(PlatformError::Unsupported(_))
+    ));
+    assert_eq!(transport.get_reg(ec_reg::FAN_BOOST), Some(0x90));
+    transport.set_reg(ec_reg::FAN_BOOST, 0xD0);
     assert!(backend.read_fan_boost().unwrap());
     backend.set_fan_boost(false).unwrap();
     assert_eq!(transport.get_reg(ec_reg::FAN_BOOST), Some(0x90));
@@ -411,8 +416,14 @@ fn fault_injection_unavailable_transport_and_poisoned_mutex_recovery() {
     // Subsequent reads and writes must recover the poisoned lock without panicking.
     assert_eq!(backend.read_fan_temp(0).unwrap(), 58);
     assert_eq!(backend.read_fan_temp(1).unwrap(), 49);
-    backend.set_fan_boost(true).unwrap();
-    assert!(backend.read_fan_boost().unwrap());
+    // F-32: set_fan_boost(true) fails closed in preview; set_fan_boost(false) safely clears BIT(6).
+    transport.set_reg(ec_reg::FAN_BOOST, ec_reg::FAN_BOOST_BIT);
+    assert!(matches!(
+        backend.set_fan_boost(true),
+        Err(PlatformError::Unsupported(_))
+    ));
+    backend.set_fan_boost(false).unwrap();
+    assert!(!backend.read_fan_boost().unwrap());
 }
 
 #[test]
@@ -514,13 +525,22 @@ fn windows_wmi_backend_webcam_and_ec_switch_write_failures() {
     ));
     assert_eq!(transport.get_reg(ec_reg::LIGHTBAR_POWER), Some(0));
 
-    // set_fan_boost write failure.
+    // F-32: set_fan_boost(true) fails closed with Unsupported; set_fan_boost(false) propagates
+    // EC write failure when clearing an active boost bit.
+    transport.set_reg(ec_reg::FAN_BOOST, ec_reg::FAN_BOOST_BIT);
     transport.set_fail_write_reg(Some(ec_reg::FAN_BOOST));
     assert!(matches!(
         backend.set_fan_boost(true),
+        Err(PlatformError::Unsupported(_))
+    ));
+    assert!(matches!(
+        backend.set_fan_boost(false),
         Err(PlatformError::Unavailable)
     ));
-    assert_eq!(transport.get_reg(ec_reg::FAN_BOOST), Some(0));
+    assert_eq!(
+        transport.get_reg(ec_reg::FAN_BOOST),
+        Some(ec_reg::FAN_BOOST_BIT)
+    );
 
     // Clearing failure injection restores writes.
     transport.set_fail_write_reg(None);

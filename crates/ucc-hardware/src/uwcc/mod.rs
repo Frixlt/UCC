@@ -17,8 +17,8 @@ pub mod wmi_events;
 
 pub use ramfan::{
     ec_duty_to_percent, encode_fan_table, percent_to_ec_duty, EncodedRamFanTable, RamFanController,
-    RamFanCurve, RamFanPoint, RAMFAN_BASE, RAMFAN_END, RAMFAN_HYSTERESIS_C, RAMFAN_MAX_TEMP_C,
-    RAMFAN_PADDING_TEMP, RAMFAN_POINTS,
+    RamFanCurve, RamFanPoint, RamFanTableMode, RAMFAN_BASE, RAMFAN_END, RAMFAN_HYSTERESIS_C,
+    RAMFAN_MAX_TEMP_C, RAMFAN_PADDING_TEMP, RAMFAN_POINTS,
 };
 pub use uapi::{
     MockUwccTransport, UwccDevice, UwccEcReg, UwccGpuPower, UwccHeartbeat, UwccInfo, UwccMuxState,
@@ -644,6 +644,26 @@ impl UwccBackend {
         }
     }
 
+    /// Returns `true` when the kernel rejected an EC write due to missing, expired, or
+    /// revoked dead-man ownership (`ESTALE`, `EPIPE`, or `EACCES`).
+    fn is_deadman_lease_rejected(err: &PlatformError) -> bool {
+        if Self::is_deadman_lease_lost(err) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            if matches!(Self::raw_os_error(err), Some(libc::EACCES)) {
+                return true;
+            }
+        }
+        matches!(
+            err,
+            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
+            | PlatformError::Io { source, .. }
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        )
+    }
+
     fn current_deadman_gen(&self) -> Option<u64> {
         let lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
         if lease.claimed {
@@ -1185,6 +1205,51 @@ impl UwccBackend {
         let ec_guard = self.lock_ec_rmw();
         self.disable_custom_mode_0x1a_locked(&ec_guard)
     }
+
+    /// Clears the software CPU TCC override (`0x0786 = 0x00`) so TjMax returns to stock.
+    ///
+    /// F-14 userspace/kernel compatibility contract:
+    /// - If `0x0786` is already `0x00`, returns `Ok(())` with zero EC writes (avoiding spurious
+    ///   `-EACCES` errors in `ucc-hardware --fan-auto`, `--audit`, and `ucc-sleep`).
+    /// - First attempts a direct `ec_write(0x0786, 0x00)`, which succeeds immediately on kernels
+    ///   where Agent 3 has added `(0x0786, 0x00)` to `is_safe_fan_auto_write_gen` and removed
+    ///   `0x0786` from `is_manual_fan_ec_addr_gen`.
+    /// - On pre-F-14 kernels that still gate `(0x0786, 0x00)` behind the dead-man lease
+    ///   (`-EACCES` / `-ESTALE`), acquires a transient dead-man claim when
+    ///   `UWCC_FLAG_HAS_DEADMAN_TOKEN` is advertised and retries `ec_write(0x0786, 0x00)`.
+    ///   When invoked from [`Drop`], closing `/dev/uwcc` immediately afterward releases the
+    ///   transient lease and triggers kernel auto-fan restoration.
+    pub fn clear_tcc_override(&self) -> Result<(), PlatformError> {
+        self.require_ec()?;
+        if let Ok(0x00) = self.transport.ec_read(uwcc_ec_reg::TCC_OFFSET_C) {
+            return Ok(());
+        }
+        match self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, 0x00) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if Self::is_deadman_lease_rejected(&err)
+                    && (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0 =>
+            {
+                let issued_gen = self.transport.claim_fan_owner(0)?;
+                {
+                    let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+                    lease.claimed = true;
+                    lease.owner_generation = issued_gen;
+                    lease.next_seq = 1;
+                    lease.last_proof_cycle_seq = 0;
+                    self.deadman_claimed.store(true, Ordering::Release);
+                }
+                let retry_res = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, 0x00);
+                if let Err(ref retry_err) = retry_res {
+                    if Self::is_deadman_lease_rejected(retry_err) {
+                        self.invalidate_deadman_lease_if_gen(issued_gen);
+                    }
+                }
+                retry_res
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 impl Drop for UwccBackend {
@@ -1211,8 +1276,13 @@ impl Drop for UwccBackend {
             } else {
                 fan_clear_res.is_ok()
             };
-            // 3. Clear TCC override (0x0786 = 0x00) on exit so CPU TjMax returns to stock.
-            let _ = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, 0x00);
+            // 3. Clear TCC override (0x0786 = 0x00) on exit so CPU TjMax returns to stock (F-14).
+            if let Err(err) = self.clear_tcc_override() {
+                tracing::warn!(
+                    %err,
+                    "uwcc: failed to clear TCC override (0x0786=0x00) during UwccBackend::drop"
+                );
+            }
             // 4. Release AP_EXIST (0x0741 BIT(0)) only when fan/CUME teardown succeeded so we
             //    never leave EC stuck in CUME=1/UFME=1 with AP_EXIST=0.
             if custom_clear_ok {
@@ -1447,9 +1517,18 @@ impl PlatformBackend for UwccBackend {
         // Drive independent CPU/GPU targets across the full 0..=100% range via RamFan 1.5 while
         // preserving Custom mode (CUME + 0x0726 BIT(7) + UFME) and latching BOOST at >= 98%.
         if self.is_chassis_0x1a() && self.ramfan_supported {
-            let cpu_off = [RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100)];
+            // With F-31 fixed (`duty[0]` encodes `points[0].duty_percent` rather than forcing 0x00),
+            // 0% target uses `(115°C, 0%) -> (115°C, 100%)` so slot 0 holds 0% below the thermal
+            // ceiling while slot 1..15 provide the fail-safe 100% emergency step.
+            let cpu_off = [
+                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 0),
+                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100),
+            ];
             let cpu_on = [RamFanPoint::new(0, 0), RamFanPoint::new(1, cpu_target)];
-            let gpu_off = [RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100)];
+            let gpu_off = [
+                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 0),
+                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100),
+            ];
             let gpu_on = [RamFanPoint::new(0, 0), RamFanPoint::new(1, gpu_target)];
             let cpu_points: &[RamFanPoint] = if cpu_target == 0 { &cpu_off } else { &cpu_on };
             let gpu_points: &[RamFanPoint] = if gpu_target == 0 { &gpu_off } else { &gpu_on };
@@ -2320,10 +2399,15 @@ impl PlatformBackend for UwccBackend {
         // factory baseline (e.g. 0x07D9 = 25 -> 80 °C on Uniwill 0x1A); 0x00 is reserved strictly
         // for teardown on exit (`UwccBackend::drop`).
         let raw = uwcc_ec_reg::TCC_OFFSET_ENABLE_BIT | offset_c;
+        // F-14 fail-closed userspace contract: current `kernel/uwcc-rs` (`validation_gen.rs`)
+        // still gates `0x0786` under `is_manual_fan_ec_addr_gen`. Claiming the dead-man lease
+        // keeps writes fail-closed on current kernels; once Agent 3 removes `0x0786` from
+        // `is_manual_fan_ec_addr_gen` and adds `(0x0786, 0x00)` to `is_safe_fan_auto_write_gen`,
+        // this can be decoupled cleanly via kernel capability negotiation.
         let deadman_gen = self.ensure_deadman_claimed()?;
         let res = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw);
         if let Err(ref err) = res {
-            if Self::is_deadman_lease_lost(err) {
+            if Self::is_deadman_lease_rejected(err) {
                 self.invalidate_deadman_lease_if_gen(deadman_gen);
             }
         }

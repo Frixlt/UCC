@@ -1,9 +1,186 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Reconciliation of transactions superseded by a newer profile generation.
+//! StateStore commit helpers and reconciliation of transactions superseded by a newer profile
+//! generation or cancelled by P0 safety fencing / external cancellation (`F-09`, `F-10`).
 
 use super::*;
 
 impl ProfileTxEngine {
+    pub(super) fn commit_persist_state(
+        &self,
+        req: &TxRequest,
+        any_hw_applied: bool,
+        degraded: bool,
+        force_durability_unknown: bool,
+    ) -> (bool, bool) {
+        let mut pending = false;
+        let mut dur_unknown = degraded || force_durability_unknown;
+        self.state_store.commit_transition(|st| {
+            let lg = self.latest_profile_gen.load(Ordering::Acquire);
+            let is_newest_desired = req.generation >= st.desired.revisions.profile_gen.max(lg);
+            let is_newest_committed = req.generation >= st.applied.committed_profile_gen.max(lg);
+            if is_newest_desired {
+                st.desired.base_profile_id = req.target_profile_id.clone();
+                st.desired.active_profile_id = req.target_profile_id.clone();
+            }
+            st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.max(req.generation);
+            if is_newest_committed {
+                st.applied.committed_profile_id = Some(req.target_profile_id.clone());
+            }
+            st.applied.committed_profile_gen = st.applied.committed_profile_gen.max(req.generation);
+            st.applied.committed_gen = st
+                .applied
+                .committed_gen
+                .saturating_add(1)
+                .max(req.generation);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
+            if any_hw_applied {
+                st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
+                st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
+            }
+            if !is_newest_desired || !is_newest_committed {
+                st.applied.mode_reapply_pending = true;
+                if matches!(
+                    *st.transition_status,
+                    TransitionStatus::Converged | TransitionStatus::InProgress
+                ) {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
+            } else if any_hw_applied {
+                st.applied.mode_reapply_pending = false;
+            }
+            if force_durability_unknown {
+                st.applied.durability_unknown = true;
+                st.mark_unknown_outcome();
+            } else if any_hw_applied && is_newest_desired && is_newest_committed {
+                st.applied.durability_unknown = degraded;
+            } else {
+                st.applied.durability_unknown |= degraded;
+            }
+            pending = st.applied.mode_reapply_pending;
+            dur_unknown = st.applied.durability_unknown;
+            if !force_durability_unknown && dur_unknown {
+                if matches!(
+                    *st.transition_status,
+                    TransitionStatus::Converged | TransitionStatus::InProgress
+                ) {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
+            } else if !force_durability_unknown
+                && !pending
+                && (any_hw_applied
+                    || matches!(
+                        *st.transition_status,
+                        TransitionStatus::Converged | TransitionStatus::InProgress
+                    ))
+            {
+                *st.transition_status = TransitionStatus::Converged;
+            }
+        });
+        (pending, dur_unknown)
+    }
+
+    /// Halts an in-flight transaction immediately when `p0_latch` or cancellation fires (`F-10`)
+    /// without dispatching any further hardware mutations or compensation writes.
+    pub(super) fn reconcile_cancelled(
+        &self,
+        tx_id: u64,
+        mut entries: Vec<JournalEntry>,
+        mut journal_write_degraded: bool,
+    ) -> TxExecutionReport {
+        let any_mutated = entries.iter().any(|e| {
+            matches!(
+                e.state,
+                WriteState::ConfirmedApplied
+                    | WriteState::OutcomeUnknown
+                    | WriteState::CompensationPending
+            )
+        });
+        let mut cancel_batch: Vec<JournalEntry> = Vec::new();
+        let mut cancel_indices: Vec<usize> = Vec::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.state == WriteState::NotStarted {
+                let mut candidate = entry.clone();
+                candidate.state = WriteState::ConfirmedNotApplied;
+                cancel_indices.push(idx);
+                cancel_batch.push(candidate);
+            }
+        }
+        if !journal_write_degraded && !cancel_batch.is_empty() {
+            if self
+                .journal
+                .append_durable_batch(tx_id, &cancel_batch)
+                .is_err()
+            {
+                journal_write_degraded = true;
+            } else {
+                for &idx in &cancel_indices {
+                    entries[idx].state = WriteState::ConfirmedNotApplied;
+                }
+            }
+        }
+        let outcome = if journal_write_degraded {
+            TxOutcome::Unknown
+        } else if any_mutated {
+            TxOutcome::PartiallyApplied
+        } else {
+            TxOutcome::RolledBack
+        };
+        if !entries.is_empty() && !journal_write_degraded {
+            let barrier_state = match outcome {
+                TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
+                _ => WriteState::OutcomeUnknown,
+            };
+            if self
+                .journal
+                .append_durable(tx_id, &Self::phase4_barrier_entry(barrier_state))
+                .is_err()
+            {
+                journal_write_degraded = true;
+            }
+        }
+        let outcome = if journal_write_degraded && outcome == TxOutcome::RolledBack {
+            TxOutcome::Unknown
+        } else {
+            outcome
+        };
+        let mode_reapply_pending = any_mutated || outcome == TxOutcome::Unknown;
+        let mut effective_dur_unknown = journal_write_degraded;
+        let mut effective_pending = mode_reapply_pending;
+        if mode_reapply_pending || journal_write_degraded {
+            self.state_store.commit_transition(|st| {
+                st.applied.durability_unknown |= journal_write_degraded;
+                if mode_reapply_pending {
+                    st.applied.mode_reapply_pending = true;
+                }
+                if outcome == TxOutcome::Unknown {
+                    st.mark_unknown_outcome();
+                } else if any_mutated
+                    && matches!(
+                        *st.transition_status,
+                        TransitionStatus::Converged | TransitionStatus::InProgress
+                    )
+                {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
+                effective_dur_unknown = st.applied.durability_unknown;
+                effective_pending = st.applied.mode_reapply_pending;
+            });
+        } else {
+            let snap = self.state_store.load();
+            effective_dur_unknown = snap.applied.durability_unknown;
+            effective_pending = snap.applied.mode_reapply_pending;
+        }
+        TxExecutionReport {
+            tx_id,
+            outcome,
+            superseded: false,
+            durability_unknown: effective_dur_unknown,
+            mode_reapply_pending: effective_pending,
+            entries,
+            detail: "cancelled mid-transaction (p0_latch / cancellation)".to_string(),
+        }
+    }
+
     pub(super) fn reconcile_superseded(
         &self,
         tx_id: u64,
