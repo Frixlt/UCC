@@ -212,6 +212,14 @@ impl RamFanChannelTable {
         if self.duty_raw[..active_end].iter().all(|&d| d == 0) {
             return Err(EcModelError::AllZeroFanTable);
         }
+        for i in 0..active_end {
+            if self.up_temp_c[i] >= 90 && self.duty_raw[i] < 60 {
+                return Err(EcModelError::FanDutyOutOfRange {
+                    raw_duty: self.duty_raw[i],
+                    max_duty: 200,
+                });
+            }
+        }
         Ok(())
     }
 

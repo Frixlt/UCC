@@ -309,7 +309,13 @@ impl Inou0000AcpiBridge<Tier1EcModel> {
     ) -> Result<Vec<TimestampedActuatorEvent>, AcpiError> {
         if self.wmi_events.len() >= self.max_wmi_events {
             let (override_c, _) = self.backend.thermal_thresholds();
-            if cpu_temp_c.max(gpu_temp_c) >= override_c
+            let watchdog_enabled = self
+                .backend
+                .read_reg(crate::tier1_ec::ec_reg::OEM_BYTE5)
+                .map(|v| (v & crate::tier1_ec::ec_bits::OEM_BYTE5_FORCE_CLEAR) == 0)
+                .unwrap_or(true);
+            if watchdog_enabled
+                && cpu_temp_c.max(gpu_temp_c) >= override_c
                 && !self.backend.observe().thermal_override_active
             {
                 return Err(AcpiError::WmiQueueFull {

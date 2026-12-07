@@ -21,6 +21,7 @@ pub const WORLD_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
 /// Active session and deterministic PRNG lineage stored in `WorldSnapshot::session_state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionState {
     pub seed: u64,
     pub scenario_id: String,
@@ -30,6 +31,7 @@ pub struct SessionState {
 
 /// Oracle invariant audit state stored in `WorldSnapshot::oracle_state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleState {
     pub verdict: Verdict,
     pub audits_performed: u64,
@@ -109,6 +111,8 @@ impl WorldSnapshot {
                 snap.schema_version
             ));
         }
+        snap.scheduler_state.validate()?;
+        snap.fault_state.validate()?;
         Ok(snap)
     }
 }

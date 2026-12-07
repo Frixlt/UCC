@@ -282,6 +282,12 @@ impl LocalFwManifest {
     }
 
     fn validate_format(&self) -> Result<(), ManifestError> {
+        if self.ssdts.len() > MAX_SSDT_COUNT {
+            return Err(ManifestError::ParseError(format!(
+                "ssdts count {} exceeds safety cap {MAX_SSDT_COUNT}",
+                self.ssdts.len()
+            )));
+        }
         validate_sha256_format("ec_rom", &self.ec_rom.sha256)?;
         validate_sha256_format("dsdt_aml", &self.dsdt_aml.sha256)?;
         validate_sha256_format("dsdt_dsl", &self.dsdt_dsl.sha256)?;
@@ -585,10 +591,16 @@ fn sha256_reader(reader: &mut impl Read, path: &Path) -> Result<String, Manifest
     let mut buf = vec![0u8; 64 * 1024];
     let mut total_read = 0u64;
     loop {
-        let n = reader.read(&mut buf).map_err(|e| ManifestError::IoError {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(ManifestError::IoError {
+                    path: path.to_path_buf(),
+                    message: e.to_string(),
+                });
+            }
+        };
         if n == 0 {
             break;
         }

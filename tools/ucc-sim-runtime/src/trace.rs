@@ -58,6 +58,7 @@ pub enum TraceGapKind {
 
 /// Explicit gap marker recorded whenever trace continuity is broken (`STAND.TRACE-AC01`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TraceGapRecord {
     pub seq: u64,
     pub boot_ns: u64,
@@ -68,6 +69,7 @@ pub struct TraceGapRecord {
 
 /// Single versioned event record stored inside `SimTrace` / `BlackBoxRingBuffer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimTraceRecord {
     pub seq: u64,
     pub boot_ns: u64,
@@ -90,6 +92,7 @@ impl SimTraceRecord {
 
 /// Configuration for the opt-in Black-Box ring buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlackBoxConfig {
     /// Opt-in flag (`false` by default — zero overhead unless enabled).
     pub enabled: bool,
@@ -140,6 +143,7 @@ impl<'de> Deserialize<'de> for BlackBoxRingBuffer {
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct RawBlackBoxRingBuffer {
             config: BlackBoxConfig,
             records: VecDeque<SimTraceRecord>,
@@ -168,7 +172,16 @@ impl<'de> Deserialize<'de> for BlackBoxRingBuffer {
             ));
         }
         let mut recomputed_used = 0usize;
+        let mut prev_rec_seq: Option<u64> = None;
         for rec in &raw.records {
+            if let Some(prev) = prev_rec_seq {
+                if rec.seq <= prev {
+                    return Err(serde::de::Error::custom(
+                        "BlackBoxRingBuffer records are not strictly monotonic in seq",
+                    ));
+                }
+            }
+            prev_rec_seq = Some(rec.seq);
             if !raw.config.include_private && rec.privacy == TracePrivacyClass::RedactedPrivate {
                 return Err(serde::de::Error::custom(
                     "BlackBoxRingBuffer contains RedactedPrivate record while include_private=false",
@@ -186,6 +199,43 @@ impl<'de> Deserialize<'de> for BlackBoxRingBuffer {
                 ));
             }
             recomputed_used = recomputed_used.saturating_add(est);
+        }
+        let mut prev_gap_seq: Option<u64> = None;
+        for gap in &raw.gaps {
+            if let Some(prev) = prev_gap_seq {
+                if gap.seq <= prev {
+                    return Err(serde::de::Error::custom(
+                        "BlackBoxRingBuffer gaps are not strictly monotonic in seq",
+                    ));
+                }
+            }
+            prev_gap_seq = Some(gap.seq);
+        }
+        // Verify records and gaps have disjoint seq sets (O(N + G) merge scan).
+        let (mut ri, mut gi) = (0usize, 0usize);
+        while ri < raw.records.len() && gi < raw.gaps.len() {
+            match raw.records[ri].seq.cmp(&raw.gaps[gi].seq) {
+                std::cmp::Ordering::Equal => {
+                    return Err(serde::de::Error::custom(
+                        "BlackBoxRingBuffer records and gaps share a duplicate seq",
+                    ));
+                }
+                std::cmp::Ordering::Less => ri += 1,
+                std::cmp::Ordering::Greater => gi += 1,
+            }
+        }
+        let max_seq = match (prev_rec_seq, prev_gap_seq) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(m) = max_seq {
+            if raw.next_seq <= m {
+                return Err(serde::de::Error::custom(
+                    "BlackBoxRingBuffer next_seq must strictly exceed max existing seq",
+                ));
+            }
         }
         let gap_bytes = raw.gaps.len().saturating_mul(GAP_RECORD_EST_BYTES);
         if recomputed_used != raw.used_bytes
@@ -443,10 +493,13 @@ impl BlackBoxRingBuffer {
             }
         }
 
+        let Some(next_seq) = self.next_seq.checked_add(1) else {
+            return false;
+        };
         category.shrink_to_fit();
         payload_json.shrink_to_fit();
         let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq = next_seq;
         self.used_bytes = self.used_bytes.saturating_add(approx_bytes);
         self.records.push_back(SimTraceRecord {
             seq,
@@ -477,8 +530,11 @@ impl BlackBoxRingBuffer {
         if !self.config.enabled {
             return;
         }
+        let Some(next_seq) = self.next_seq.checked_add(1) else {
+            return;
+        };
         let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq = next_seq;
         self.total_dropped_records = self.total_dropped_records.saturating_add(dropped_records);
         self.total_dropped_bytes = self.total_dropped_bytes.saturating_add(dropped_bytes);
         // Hard-cap gap metadata log regardless of alternating TraceGapKind to uphold <= 256 KiB ceiling.
@@ -611,6 +667,31 @@ impl SimTrace {
                 }
             }
             prev_seq = Some(rec.seq);
+        }
+        let mut prev_gap_seq: Option<u64> = None;
+        for gap in &trace.gaps {
+            if let Some(prev) = prev_gap_seq {
+                if gap.seq <= prev {
+                    return Err(format!(
+                        "SimTrace gaps are not strictly monotonic in seq: {} after {}",
+                        gap.seq, prev
+                    ));
+                }
+            }
+            prev_gap_seq = Some(gap.seq);
+        }
+        let (mut ri, mut gi) = (0usize, 0usize);
+        while ri < trace.records.len() && gi < trace.gaps.len() {
+            match trace.records[ri].seq.cmp(&trace.gaps[gi].seq) {
+                std::cmp::Ordering::Equal => {
+                    return Err(format!(
+                        "SimTrace records and gaps share duplicate seq {}",
+                        trace.records[ri].seq
+                    ));
+                }
+                std::cmp::Ordering::Less => ri += 1,
+                std::cmp::Ordering::Greater => gi += 1,
+            }
         }
         if trace.schema_version != SIM_TRACE_SCHEMA_VERSION {
             return Err(format!(

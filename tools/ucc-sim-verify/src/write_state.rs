@@ -244,10 +244,14 @@ impl WriteStateMachine {
                 _ => {}
             },
             WriteOp::Reconcile(outcome) => match self.state {
+                WriteState::CompensationConflict => {
+                    // C04: CompensationConflict is terminal for Reconcile; only explicit
+                    // ResetSafeAuto or ThermalOverride may leave it.
+                    self.epoch_uncertain_taint = true;
+                }
                 WriteState::OutcomeUnknown
                 | WriteState::CompensationUnknown
-                | WriteState::CompensationFailed
-                | WriteState::CompensationConflict => {
+                | WriteState::CompensationFailed => {
                     self.epoch_uncertain_taint = true;
                     match outcome {
                         ReconcileOutcome::ConfirmedApplied => {

@@ -305,7 +305,10 @@ impl SafetyInvariant {
                 !matches!(s.lifecycle, LifecyclePhase::Suspended)
                     || !matches!(s.tx, TxPhase::Applying | TxPhase::RollingBack)
             }
-            Self::Inv6BoundedReconcileOnConflict => s.reconcile_attempts <= MAX_RECONCILE_ATTEMPTS,
+            Self::Inv6BoundedReconcileOnConflict => {
+                s.reconcile_attempts <= MAX_RECONCILE_ATTEMPTS
+                    && !(matches!(s.tx, TxPhase::CompensationConflict) && s.reconcile_attempts > 0)
+            }
             Self::Inv7CustomFanRequiresArmedOwnerAndRunning => {
                 !matches!(s.hw_fan_mode, FanMode::Custom)
                     || (s.owner_gen > 0
@@ -528,14 +531,15 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         let mut n = s;
         n.tx = TxPhase::CompensationConflict;
         n.tx_had_uncertain = true;
+        n.reconcile_attempts = 0;
         out.push((FsmAction::TxRollbackConflict, n));
     }
 
-    // 13. ReconcileRetry
-    if matches!(
-        s.tx,
-        TxPhase::OutcomeUnknown | TxPhase::CompensationConflict
-    ) {
+    // 13. ReconcileRetry (C04: clean model allows bounded retries only for OutcomeUnknown, never CompensationConflict)
+    if matches!(s.tx, TxPhase::OutcomeUnknown)
+        || (matches!(s.tx, TxPhase::CompensationConflict)
+            && mutant == FsmMutant::UnboundedReconcileRetryOnConflict)
+    {
         let allowed = if mutant == FsmMutant::UnboundedReconcileRetryOnConflict {
             s.reconcile_attempts <= MAX_RECONCILE_ATTEMPTS
         } else {
@@ -748,9 +752,7 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
         if state.deadman == DeadmanState::Expired && state.tx == TxPhase::SafeAuto {
             witnesses.reached_deadman_expired_safe_auto = true;
         }
-        if state.lifecycle == LifecyclePhase::Resuming {
-            witnesses.reached_suspended_and_resumed = true;
-        }
+        // `reached_suspended_and_resumed` is set below when `LifecycleResumeComplete` fires.
         if state.boot_id > 0 {
             witnesses.reached_reboot_new_boot_id = true;
         }
@@ -773,6 +775,9 @@ pub fn explore_exhaustive(mutant: FsmMutant, stop_on_first_violation: bool) -> M
         next_transitions(state, mutant, &mut buf);
         for &(action, next) in &buf {
             covered_mask |= 1u32 << action.index();
+            if action == FsmAction::LifecycleResumeComplete {
+                witnesses.reached_suspended_and_resumed = true;
+            }
             total_transitions += 1;
             let next_key = next.pack();
             if let Entry::Vacant(vac) = parent.entry(next_key) {

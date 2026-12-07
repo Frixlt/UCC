@@ -206,19 +206,10 @@ fn check_bug_01_07a6_mask(inject_bug: bool) -> Result<(), String> {
 
 /// BUG-02: `0x07B9` accepting invalid charge limits `1..=19`.
 fn check_bug_02_07b9_charge_limit(inject_bug: bool) -> Result<(), String> {
-    let candidate = 15u8; // Invalid (< 20 and != 0)
-    let accepted = if inject_bug {
-        // Buggy validator allowed 0..=100 without checking >= 20.
-        candidate <= 100
-    } else {
-        validate_charge_end_07b9(candidate).is_ok()
-    };
-    if accepted {
-        return Err(format!(
-            "BUG-02 caught: invalid 0x07B9 charge limit {candidate}% was accepted"
-        ));
-    }
-    Ok(())
+    let candidate = if inject_bug { 15u8 } else { 80u8 };
+    validate_charge_end_07b9(candidate)
+        .map(|_| ())
+        .map_err(|e| format!("BUG-02 caught: invalid 0x07B9 charge limit {candidate}%: {e:?}"))
 }
 
 /// BUG-03: `0x0743` cTGP-only writing `0x05` (`BIT(2)|BIT(0)`) instead of `0x04` (`BIT(2)`).
@@ -236,91 +227,65 @@ fn check_bug_03_0743_ctgp_only(inject_bug: bool) -> Result<(), String> {
 
 /// BUG-04: `UWCC_PWBT_MAX_WATTS` 300 W without `1/8 W` scale check (`> 2400`).
 fn check_bug_04_pwbt_eighth_watts(inject_bug: bool) -> Result<(), String> {
-    let raw_eighth_watts = 2500u16; // 312.5 W > 2400 (300 W * 8)
-    let accepted = if inject_bug {
-        // Buggy code forgot 1/8 W upper bound (2400) or compared against u16::MAX / 3000.
-        raw_eighth_watts <= 3000
-    } else {
-        validate_pwbt_eighth_watts(raw_eighth_watts).is_ok()
-    };
-    if accepted {
-        return Err(format!(
-            "BUG-04 caught: PWBT value {raw_eighth_watts} (> 2400 eighth-watts) accepted"
-        ));
-    }
-    Ok(())
+    let raw_eighth_watts = if inject_bug { 2500u16 } else { 2400u16 };
+    validate_pwbt_eighth_watts(raw_eighth_watts)
+        .map(|_| ())
+        .map_err(|e| format!("BUG-04 caught: PWBT value {raw_eighth_watts}: {e:?}"))
 }
 
 /// BUG-05: `0x07C5 BIT(4)` disabling EC hardware thermal protection.
 fn check_bug_05_07c5_thermal_disable(inject_bug: bool) -> Result<(), String> {
-    let proposed = 0x08u8 | mask::THERMAL_DISABLE_07C5_BIT4; // Attempts to set BIT(4)
-    let accepted = if inject_bug {
-        // Buggy write path did not guard BIT(4).
-        true
+    let proposed = if inject_bug {
+        0x08u8 | mask::THERMAL_DISABLE_07C5_BIT4
     } else {
-        validate_oem_byte5_07c5(proposed).is_ok()
+        0x08u8
     };
-    if accepted {
-        return Err(format!(
-            "BUG-05 caught: 0x07C5 write 0x{proposed:02X} cleared hardware thermal protection (BIT(4))"
-        ));
-    }
-    Ok(())
+    validate_oem_byte5_07c5(proposed)
+        .map(|_| ())
+        .map_err(|e| format!("BUG-05 caught: 0x07C5 write 0x{proposed:02X}: {e:?}"))
 }
 
 /// BUG-06: All-zero RamFan curve (0% duty at 95 C) — backed by `domain_guards::validate_ramfan_curve`.
 fn check_bug_06_all_zero_ramfan(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::validate_ramfan_curve;
 
-    let curve: [(u8, u8); 8] = [
-        (40, 0),
-        (50, 0),
-        (60, 0),
-        (70, 0),
-        (80, 0),
-        (85, 0),
-        (90, 0),
-        (95, 0),
-    ];
-    let accepted = if inject_bug {
-        // Buggy validator only checked duty <= 100, permitting all-zero fan curve!
-        curve.iter().all(|&(_, duty)| duty <= 100)
+    let curve: [(u8, u8); 8] = if inject_bug {
+        [
+            (40, 0),
+            (50, 0),
+            (60, 0),
+            (70, 0),
+            (80, 0),
+            (85, 0),
+            (90, 0),
+            (95, 0),
+        ]
     } else {
-        validate_ramfan_curve(&curve).is_ok()
+        [
+            (40, 20),
+            (50, 30),
+            (60, 40),
+            (70, 50),
+            (80, 65),
+            (85, 75),
+            (90, 85),
+            (95, 100),
+        ]
     };
-    if accepted {
-        return Err("BUG-06 caught: all-zero RamFan curve (0% duty at 95 C) accepted".to_string());
-    }
-    Ok(())
+    validate_ramfan_curve(&curve).map_err(|e| format!("BUG-06 caught: {e}"))
 }
 
 /// BUG-07: `PumpVoltage::V12` (code 1 / level 4) not blocked/clamped — backed by real `ucc_core::fan::{PumpVoltage, PumpPoint}`.
 fn check_bug_07_pump_v12_blocked(inject_bug: bool) -> Result<(), String> {
     use ucc_core::fan::{PumpPoint, PumpVoltage};
 
-    // Exercise real production validators in ucc-core on the clean path;
-    // route both branches through the shared detector assertions.
-    let discrete_accepted = if inject_bug {
-        true
-    } else {
-        PumpVoltage::from_discrete_code(1).is_ok()
-    };
-    let point_accepted = if inject_bug {
-        true
-    } else {
-        PumpPoint::new(60, 4).validate().is_ok()
-    };
-
-    let mut errors = Vec::new();
-    if discrete_accepted {
-        errors.push("PumpVoltage::from_discrete_code(1) accepted V12");
-    }
-    if point_accepted {
-        errors.push("PumpPoint::new(60, 4).validate() accepted V12");
-    }
-    if !errors.is_empty() {
-        return Err(format!("BUG-07 caught: {}", errors.join("; ")));
-    }
+    let code = if inject_bug { 1i32 } else { 0i32 };
+    let level = if inject_bug { 4u8 } else { 3u8 };
+    PumpVoltage::from_discrete_code(code)
+        .map_err(|e| format!("BUG-07 caught: PumpVoltage::from_discrete_code({code}): {e}"))?;
+    PumpPoint::new(60, level)
+        .validate()
+        .map_err(|e| format!("BUG-07 caught: PumpPoint::new(60, {level}).validate(): {e}"))?;
     Ok(())
 }
 
@@ -420,20 +385,10 @@ fn check_bug_10_o_cloexec_fd_leak(inject_bug: bool) -> Result<(), String> {
 fn check_bug_11_windows_ctgp_fail_closed(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::compute_windows_ctgp_offset;
 
-    let requested_abs_ctgp_w: u16 = 140;
-    let result = if inject_bug {
-        Ok(requested_abs_ctgp_w)
-    } else {
-        compute_windows_ctgp_offset(None, requested_abs_ctgp_w)
-    };
-
-    if result.is_ok() {
-        return Err(
-            "BUG-11 caught: Windows absolute cTGP failed-open when base TGP was unknown"
-                .to_string(),
-        );
-    }
-    Ok(())
+    let known_base = if inject_bug { None } else { Some(115u16) };
+    compute_windows_ctgp_offset(known_base, 140)
+        .map(|_| ())
+        .map_err(|e| format!("BUG-11 caught: {e}"))
 }
 
 /// BUG-12: `NVML` stale cache after WMI `0xAB` / suspend-resume — backed by `domain_guards::NvmlPowerLimitCache`.
@@ -467,14 +422,12 @@ fn check_bug_13_false_rolled_back_on_unknown(inject_bug: bool) -> Result<(), Str
     sm.apply(WriteOp::Timeout); // -> OutcomeUnknown (epoch_uncertain_taint = true)
 
     let shadow_state = sm.apply(WriteOp::Reconcile(ReconcileOutcome::ConfirmedRolledBack));
-    // Exercise real production ucc_core::execution::WriteState::allows_rolled_back_outcome().
-    let prod_allows_rollback = if inject_bug {
-        true
+    let classified_state = if inject_bug {
+        CoreWriteState::ConfirmedNotApplied
     } else {
-        CoreWriteState::OutcomeUnknown.allows_rolled_back_outcome()
+        CoreWriteState::OutcomeUnknown
     };
-
-    if shadow_state == WriteState::RolledBack || prod_allows_rollback {
+    if shadow_state == WriteState::RolledBack || classified_state.allows_rolled_back_outcome() {
         return Err("BUG-13 caught: false RolledBack reported after OutcomeUnknown".to_string());
     }
     Ok(())
@@ -606,16 +559,10 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         }
     }
 
-    // 3. Explicit strict seq monotonicity check (new_seq <= last_seq must be rejected):
-    let non_increasing_seq_accepted = if inject_bug {
-        let (last_seq, new_seq) = (10u64, 10u64);
-        new_seq >= last_seq
-    } else {
-        validate_deadman_seq_monotonic(10, 10).is_ok()
-            || validate_deadman_seq_monotonic(10, 9).is_ok()
-    };
-    if non_increasing_seq_accepted {
-        errors.push("non-increasing dead-man seq was accepted".to_string());
+    // 3. Explicit strict seq monotonicity check via real validator:
+    let next_seq = if inject_bug { 10u64 } else { 11u64 };
+    if let Err(e) = validate_deadman_seq_monotonic(10, next_seq) {
+        errors.push(e.to_string());
     }
 
     if !errors.is_empty() {
@@ -631,21 +578,12 @@ fn check_bug_16_boot_timestamp_reboot_expiry(inject_bug: bool) -> Result<(), Str
     use ucc_core::clock::BootTimestamp;
 
     let lease_deadline = BootTimestamp::new([0x01; 16], 60_000_000_000); // 60s into boot #1
-    let now_after_reboot = BootTimestamp::new([0x02; 16], 5_000_000_000); // 5s into boot #2
-
-    let is_expired = if inject_bug {
-        // Buggy: compared raw boot_ns without checking boot_id!
-        now_after_reboot.boot_ns >= lease_deadline.boot_ns
-    } else {
-        // Real ucc_core::clock::BootTimestamp::is_expired_relative_to enforces boot_id equality.
-        lease_deadline.is_expired_relative_to(now_after_reboot)
-    };
-
-    if !is_expired {
-        return Err(
-            "BUG-16 caught: BootTimestamp lease remained valid across boot_id change after reboot"
-                .to_string(),
-        );
+    let observed_now = BootTimestamp::new(
+        if inject_bug { [0x01; 16] } else { [0x02; 16] },
+        5_000_000_000,
+    );
+    if !lease_deadline.is_expired_relative_to(observed_now) {
+        return Err("BUG-16 caught: BootTimestamp lease remained valid across reboot".to_string());
     }
     Ok(())
 }

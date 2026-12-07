@@ -9,14 +9,24 @@ use std::sync::atomic::{AtomicI32, Ordering};
 /// - Curve must not be all-zero.
 /// - Points at `>= 90 C` must command at least `40%` duty.
 pub fn validate_ramfan_curve(curve: &[(u8, u8)]) -> Result<(), &'static str> {
-    if curve.is_empty() {
-        return Err("empty RamFan curve");
+    if curve.len() != 8 {
+        return Err("RamFan curve must have exactly 8 points");
     }
     if curve.iter().any(|&(_, duty)| duty > 100) {
         return Err("RamFan duty exceeds 100%");
     }
     if !curve.iter().any(|&(_, duty)| duty > 0) {
         return Err("all-zero RamFan curve is forbidden");
+    }
+    if curve
+        .iter()
+        .filter(|&&(t, _)| t >= 80)
+        .any(|&(_, duty)| duty == 0)
+    {
+        return Err("RamFan duty at >= 80 C must not be 0%");
+    }
+    if !curve.iter().any(|&(t, _)| t >= 90) {
+        return Err("RamFan curve must include at least one point at >= 90 C");
     }
     if curve
         .iter()
@@ -145,8 +155,8 @@ pub const fn validate_deadman_seq_monotonic(
     last_seq: u64,
     new_seq: u64,
 ) -> Result<(), &'static str> {
-    if new_seq <= last_seq {
-        return Err("dead-man heartbeat seq must be strictly increasing");
+    if new_seq == u64::MAX || new_seq <= last_seq {
+        return Err("dead-man heartbeat seq must be strictly increasing and < u64::MAX");
     }
     Ok(())
 }

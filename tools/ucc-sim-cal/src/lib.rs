@@ -466,13 +466,16 @@ fn evaluate_trajectory_into(
 ) -> Result<Option<TrajectoryMetrics>, CalibrationError> {
     let solver = BackwardEulerSolver::default();
     let first = samples[0];
-    let mut plant = AdversarialPlantEnvelope::new(*params, first.ambient_temp_c);
-    plant.cpu_temp_c = first.observed_cpu_temp_c;
-    plant.gpu_temp_c = first.observed_gpu_temp_c;
-    let mean_die = 0.5 * first.observed_cpu_temp_c + 0.5 * first.observed_gpu_temp_c;
-    plant.heatsink_temp_c = mean_die.min(first.ambient_temp_c + 20.0);
-    plant.cpu_power_w = first.cpu_power_w;
-    plant.gpu_power_w = first.gpu_power_w;
+    let first_amb = canonicalize_f64(first.ambient_temp_c);
+    let first_cpu = canonicalize_f64(first.observed_cpu_temp_c);
+    let first_gpu = canonicalize_f64(first.observed_gpu_temp_c);
+    let mut plant = AdversarialPlantEnvelope::new(*params, first_amb);
+    plant.cpu_temp_c = first_cpu;
+    plant.gpu_temp_c = first_gpu;
+    let mean_die = 0.5 * first_cpu + 0.5 * first_gpu;
+    plant.heatsink_temp_c = canonicalize_f64(mean_die.min(first_amb + 20.0));
+    plant.cpu_power_w = canonicalize_f64(first.cpu_power_w);
+    plant.gpu_power_w = canonicalize_f64(first.gpu_power_w);
     plant.fan_duty_pct = first.fan_duty_pct;
     plant.pump_duty_pct = first.pump_duty_pct;
     plant
@@ -490,10 +493,6 @@ fn evaluate_trajectory_into(
         errs.reserve(samples.len() - 1);
     }
     let mut max_abs = 0.0f64;
-    let mut sum_abs_cpu = 0.0f64;
-    let mut sum_abs_gpu = 0.0f64;
-    let mut sum_signed_cpu = 0.0f64;
-    let mut sum_signed_gpu = 0.0f64;
     let mut max_under_cpu = 0.0f64;
     let mut max_under_gpu = 0.0f64;
     let mut pred_peak_cpu = plant.cpu_temp_c;
@@ -530,12 +529,8 @@ fn evaluate_trajectory_into(
                     "non-finite trajectory residual".to_owned(),
                 ));
             }
-            errs.push((err_cpu, err_gpu));
+            errs.push((signed_cpu, signed_gpu));
             max_abs = max_abs.max(err_cpu).max(err_gpu);
-            sum_abs_cpu += err_cpu;
-            sum_abs_gpu += err_gpu;
-            sum_signed_cpu += signed_cpu;
-            sum_signed_gpu += signed_gpu;
             if signed_cpu < 0.0 {
                 max_under_cpu = max_under_cpu.max(-signed_cpu);
             }
@@ -565,23 +560,36 @@ fn evaluate_trajectory_into(
     }
     let errs = errs_scratch.as_deref().map_or(&[][..], Vec::as_slice);
     let n = (samples.len() - 1) as f64;
-    let (rmse_cpu_c, rmse_gpu_c, combined_rmse_c) = if max_abs == 0.0 {
-        (0.0, 0.0, 0.0)
-    } else {
-        let mut sq_cpu = 0.0f64;
-        let mut sq_gpu = 0.0f64;
-        for &(ec, eg) in errs {
-            let sc = ec / max_abs;
-            let sg = eg / max_abs;
-            sq_cpu += sc * sc;
-            sq_gpu += sg * sg;
-        }
-        (
-            canonicalize_f64(max_abs * (sq_cpu / n).sqrt()),
-            canonicalize_f64(max_abs * (sq_gpu / n).sqrt()),
-            canonicalize_f64(max_abs * ((sq_cpu + sq_gpu) / (2.0 * n)).sqrt()),
-        )
-    };
+    let (rmse_cpu_c, rmse_gpu_c, combined_rmse_c, mae_cpu_c, mae_gpu_c, bias_cpu_c, bias_gpu_c) =
+        if max_abs == 0.0 {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        } else {
+            let mut sq_cpu = 0.0f64;
+            let mut sq_gpu = 0.0f64;
+            let mut abs_cpu = 0.0f64;
+            let mut abs_gpu = 0.0f64;
+            let mut signed_cpu_acc = 0.0f64;
+            let mut signed_gpu_acc = 0.0f64;
+            for &(rc, rg) in errs {
+                let sc = rc / max_abs;
+                let sg = rg / max_abs;
+                sq_cpu += sc * sc;
+                sq_gpu += sg * sg;
+                abs_cpu += sc.abs();
+                abs_gpu += sg.abs();
+                signed_cpu_acc += sc;
+                signed_gpu_acc += sg;
+            }
+            (
+                canonicalize_f64(max_abs * (sq_cpu / n).sqrt()),
+                canonicalize_f64(max_abs * (sq_gpu / n).sqrt()),
+                canonicalize_f64(max_abs * ((sq_cpu + sq_gpu) / (2.0 * n)).sqrt()),
+                canonicalize_f64(max_abs * (abs_cpu / n)),
+                canonicalize_f64(max_abs * (abs_gpu / n)),
+                canonicalize_f64(max_abs * (signed_cpu_acc / n)),
+                canonicalize_f64(max_abs * (signed_gpu_acc / n)),
+            )
+        };
     let transient_deriv_rmse_c_per_s = if max_abs_deriv == 0.0 || deriv_errs.is_empty() {
         0.0
     } else {
@@ -592,10 +600,6 @@ fn evaluate_trajectory_into(
         }
         canonicalize_f64(max_abs_deriv * (sq_d / deriv_errs.len() as f64).sqrt())
     };
-    let mae_cpu_c = canonicalize_f64(sum_abs_cpu / n);
-    let mae_gpu_c = canonicalize_f64(sum_abs_gpu / n);
-    let bias_cpu_c = canonicalize_f64(sum_signed_cpu / n);
-    let bias_gpu_c = canonicalize_f64(sum_signed_gpu / n);
     let max_underprediction_cpu_c = canonicalize_f64(max_under_cpu);
     let max_underprediction_gpu_c = canonicalize_f64(max_under_gpu);
     let peak_temp_err_cpu_c = canonicalize_f64(pred_peak_cpu - obs_peak_cpu);
@@ -731,26 +735,46 @@ fn assess_identifiability_validated(
         min_s = 0.0;
     }
     let mut max_collinearity_cosine = 0.0f64;
+    let mut col_scales = [0.0f64; 8];
     for i in 0..8 {
-        if jacobian_cols[i].is_empty() {
+        col_scales[i] = jacobian_cols[i].iter().fold(0.0f64, |m, &v| m.max(v.abs()));
+    }
+    for i in 0..8 {
+        let si = col_scales[i];
+        if jacobian_cols[i].is_empty() || !si.is_finite() || si <= 1e-12 {
             continue;
         }
-        let norm_i = jacobian_cols[i].iter().map(|v| v * v).sum::<f64>().sqrt();
-        if norm_i <= 1e-12 {
+        let norm_i = jacobian_cols[i]
+            .iter()
+            .map(|&v| {
+                let u = v / si;
+                u * u
+            })
+            .sum::<f64>()
+            .sqrt();
+        if !norm_i.is_finite() || norm_i <= 1e-12 {
             continue;
         }
         for j in (i + 1)..8 {
-            if jacobian_cols[j].len() != jacobian_cols[i].len() {
+            let sj = col_scales[j];
+            if jacobian_cols[j].len() != jacobian_cols[i].len() || !sj.is_finite() || sj <= 1e-12 {
                 continue;
             }
-            let norm_j = jacobian_cols[j].iter().map(|v| v * v).sum::<f64>().sqrt();
-            if norm_j <= 1e-12 {
+            let norm_j = jacobian_cols[j]
+                .iter()
+                .map(|&v| {
+                    let u = v / sj;
+                    u * u
+                })
+                .sum::<f64>()
+                .sqrt();
+            if !norm_j.is_finite() || norm_j <= 1e-12 {
                 continue;
             }
             let dot: f64 = jacobian_cols[i]
                 .iter()
                 .zip(jacobian_cols[j].iter())
-                .map(|(a, b)| a * b)
+                .map(|(&a, &b)| (a / si) * (b / sj))
                 .sum();
             let cos = (dot / (norm_i * norm_j)).abs().min(1.0);
             if cos.is_finite() && cos > max_collinearity_cosine {
@@ -760,7 +784,7 @@ fn assess_identifiability_validated(
     }
     Ok(IdentifiabilityReport {
         sensitivities,
-        identifiable: unidentifiable_params.is_empty(),
+        identifiable: unidentifiable_params.is_empty() && max_collinearity_cosine < 0.99999,
         unidentifiable_params,
         min_sensitivity: canonicalize_f64(min_s),
         max_sensitivity: canonicalize_f64(max_s),

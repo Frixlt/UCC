@@ -437,19 +437,8 @@ impl SimRuntime {
                 snapshot.schema_version
             ));
         }
-        if snapshot.scheduler_state.max_same_time_microsteps == 0 {
-            return Err("invalid WorldSnapshot: max_same_time_microsteps must be > 0".to_owned());
-        }
-        if let Some(frontier) = snapshot.scheduler_state.causal_frontier {
-            for ev in &snapshot.scheduler_state.queue {
-                if ev.key <= frontier {
-                    return Err(format!(
-                        "invalid WorldSnapshot: queued event at {}ns is at or behind causal_frontier {}ns",
-                        ev.key.t_ns, frontier.t_ns
-                    ));
-                }
-            }
-        }
+        snapshot.scheduler_state.validate()?;
+        snapshot.fault_state.validate()?;
         let (scheduler, clock) = DeterministicScheduler::from_state(&snapshot.scheduler_state);
         let mut hardware = snapshot.hardware_state.canonicalized();
         let plant = match hardware

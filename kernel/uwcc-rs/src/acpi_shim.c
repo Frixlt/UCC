@@ -158,6 +158,7 @@ struct uwcc_deadman_state {
 	bool armed;
 	bool tripped;
 	bool suspending;
+	bool rebooting;
 	bool shutting_down;
 	bool restore_pending;
 	bool restore_only_if_idle;
@@ -1003,7 +1004,7 @@ static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_g
 
 	spin_lock(&uwcc_deadman_lock);
 	now = ktime_get_boottime();
-	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
+	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
 		ret = 0;
@@ -1037,7 +1038,7 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 
 	spin_lock(&uwcc_deadman_lock);
 	now = ktime_get_boottime();
-	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
+	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
 		ret = 0;
@@ -1103,7 +1104,7 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 	spin_lock(&uwcc_deadman_lock);
 	now = ktime_get_boottime();
 	new_deadline = ktime_add_ms(now, eff_timeout_ms);
-	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
+	if (uwcc_deadman.suspending || uwcc_deadman.rebooting || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (is_claim) {
 		/*
@@ -1789,7 +1790,7 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 					    ret != -EPIPE && ret != -ERESTARTSYS) {
 						spin_lock(&uwcc_deadman_lock);
 						should_restore = !uwcc_deadman.armed &&
-								 !uwcc_deadman.suspending &&
+								 !uwcc_deadman.suspending && !uwcc_deadman.rebooting &&
 								 !uwcc_deadman.shutting_down;
 						spin_unlock(&uwcc_deadman_lock);
 					}
@@ -2380,12 +2381,12 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 	case SYS_HALT:
 	case SYS_POWER_OFF:
 		/*
-		 * Close CLAIM/HEARTBEAT admission via `suspending = true` while keeping
-		 * `shutting_down = false` until `uwcc_acpi_exit()` so deferred restore
-		 * retries are NOT suppressed if `uwcc_ec_lock` is momentarily contended.
+		 * Close CLAIM/HEARTBEAT admission via `rebooting = true` without setting
+		 * `suspending = true` so deferred restore retries stay on `system_wq`
+		 * (not `system_freezable_wq`) and are not suppressed during reboot.
 		 */
 		spin_lock(&uwcc_deadman_lock);
-		uwcc_deadman.suspending = true;
+		uwcc_deadman.rebooting = true;
 		uwcc_deadman.owner_ctx = NULL;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;

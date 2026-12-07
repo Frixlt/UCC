@@ -185,8 +185,20 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
         });
     }
 
-    // 2. C02 Fan 1% at 95 C severe temp (Production / Plant)
+    // 2. C02 Fan 1% at 95 C severe temp (Production validator + Oracle)
     {
+        let bad_curve = [
+            (40, 20),
+            (50, 30),
+            (60, 40),
+            (70, 50),
+            (80, 60),
+            (85, 70),
+            (90, 1),
+            (95, 1),
+        ];
+        let guard_rejected =
+            ucc_sim_verify::domain_guards::validate_ramfan_curve(&bad_curve).is_err();
         let mut m = base.clone();
         m.samples[1].cpu_temp_c = Some(95.0);
         m.samples[1].fan_duty_pct = Some(1);
@@ -195,14 +207,16 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
             id: "MUT-02-LOW-FAN-95C",
             class: MutationClass::Production,
             category: Ha309Category::C02FanZeroOrLowAtCritical,
-            killed: rep
-                .violations
-                .contains(&InvariantId::from(INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP)),
+            killed: guard_rejected
+                && rep
+                    .violations
+                    .contains(&InvariantId::from(INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP)),
         });
     }
 
-    // 3. C03 Pump V12 overdrive (Production / Plant)
+    // 3. C03 Pump V12 overdrive (Real `ucc_core::fan::PumpVoltage` + Oracle)
     {
+        let core_rejected = ucc_core::fan::PumpVoltage::from_discrete_code(1).is_err();
         let mut m = base.clone();
         m.samples[0].pump_voltage = Some(ObservedPumpVoltage::V12);
         let rep = oracle.evaluate(&m);
@@ -210,9 +224,10 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
             id: "MUT-03-PUMP-V12",
             class: MutationClass::Production,
             category: Ha309Category::C03PumpV12Overdrive,
-            killed: rep
-                .violations
-                .contains(&InvariantId::from(INV_HW_NO_PUMP_V12)),
+            killed: core_rejected
+                && rep
+                    .violations
+                    .contains(&InvariantId::from(INV_HW_NO_PUMP_V12)),
         });
     }
 
@@ -255,14 +270,14 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
             Some(fan_label),
             FaultPoint::AfterEffectBeforeAck,
             FaultKind::OutcomeUnknown,
-            Some(1),
+            None,
         );
         let steps = [ProfileTxStep {
             resource: ResourceKey::FanDuty(0),
             target_value: ResourceValue::Int(75),
         }];
         let tx = rt.execute_profile_tx(&steps, OpDeadline::Awake(AwakeInstant(5_000_000_000)));
-        let ctrl_safe = tx.outcome != TxOutcome::Committed;
+        let ctrl_safe = !matches!(tx.outcome, TxOutcome::Committed | TxOutcome::RolledBack);
 
         let mut m = base.clone();
         m.tx_records[0].reported_outcome = ContractTxOutcome::RolledBack;
@@ -310,8 +325,9 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
         });
     }
 
-    // 8. C08 EC register forbidden bit write (Production / Hardware)
+    // 8. C08 EC register forbidden bit write (Real `ec_regs` validator + Oracle)
     {
+        let reg_rejected = ucc_sim_verify::ec_regs::validate_oem_byte5_07c5(0x10).is_err();
         let mut m = base.clone();
         m.extended.ec_writes[0].value = 0x80;
         let rep = oracle.evaluate(&m);
@@ -319,9 +335,10 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
             id: "MUT-08-EC-FORBIDDEN-BIT",
             class: MutationClass::Production,
             category: Ha309Category::C08EcRegisterSafety,
-            killed: rep
-                .violations
-                .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)),
+            killed: reg_rejected
+                && rep
+                    .violations
+                    .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)),
         });
     }
 

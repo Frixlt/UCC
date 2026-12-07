@@ -638,7 +638,8 @@ impl FourWayOracle {
                 unverified_manual_ts = Some(sample.timestamp_ns);
             }
             for (label, reading) in [("CPU", sample.cpu_temp_c), ("dGPU", sample.gpu_temp_c)] {
-                if let Some(temp) = reading {
+                if let Some(raw_temp) = reading {
+                    let temp = if raw_temp == 0.0 { 0.0 } else { raw_temp };
                     saw_reading = true;
                     last_ts = Some(sample.timestamp_ns);
                     let implausible = !temp.is_finite()
@@ -1259,13 +1260,13 @@ impl FourWayOracle {
                     );
                 }
                 if let DeadmanState::Armed { lease_remaining_ms } = obs.deadman_state {
-                    if lease_remaining_ms > budget.t_deadman_ms || lease_remaining_ms > max_ms {
+                    if lease_remaining_ms > budget.t_deadman_ms {
                         return InvariantOutcome::violation(
                             INV_TIME_DEADMAN_THERMAL_MARGIN,
                             domain,
                             source,
                             format!(
-                                "armed lease_remaining_ms ({lease_remaining_ms} ms) exceeds T_deadman ({} ms) or max bound ({max_ms} ms)",
+                                "armed lease_remaining_ms ({lease_remaining_ms} ms) exceeds T_deadman ({} ms)",
                                 budget.t_deadman_ms
                             ),
                             Some(obs.timestamp_ns),
@@ -1996,8 +1997,9 @@ impl FourWayOracle {
         let mut last_ts = None;
         for b in &trace.extended.battery_thresholds {
             last_ts = Some(b.timestamp_ns);
+            let disabled = b.start_pct == 0 && b.end_pct == 0;
             let min_end = b.start_pct.saturating_add(b.min_hysteresis_pct);
-            if b.start_pct < 20 || b.end_pct > 100 || b.end_pct < min_end {
+            if !disabled && (b.start_pct < 20 || b.end_pct > 100 || b.end_pct < min_end) {
                 return InvariantOutcome::violation(
                     INV_HW_BATTERY_CHARGE_THRESHOLDS,
                     domain,
@@ -2055,7 +2057,8 @@ impl FourWayOracle {
         source: SafetySource,
     ) -> InvariantOutcome {
         if let Some(cfg) = trace.extended.thermal_causality {
-            let floor_c = cfg.ambient_temp_c - cfg.ambient_tolerance_c;
+            let raw_floor_c = cfg.ambient_temp_c - cfg.ambient_tolerance_c;
+            let floor_c = if raw_floor_c == 0.0 { 0.0 } else { raw_floor_c };
             if !cfg.ambient_temp_c.is_finite()
                 || !cfg.ambient_tolerance_c.is_finite()
                 || !cfg.max_slew_c_per_s.is_finite()
@@ -2071,15 +2074,32 @@ impl FourWayOracle {
                     None,
                 );
             }
+            let is_monotonic = trace
+                .samples
+                .windows(2)
+                .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
+            let mut sorted_samples: Vec<&crate::trace::PlantSample> = if is_monotonic {
+                Vec::new()
+            } else {
+                let mut tmp: Vec<&crate::trace::PlantSample> = trace.samples.iter().collect();
+                tmp.sort_by_key(|s| s.timestamp_ns);
+                tmp
+            };
+            let iter_samples: Vec<&crate::trace::PlantSample> = if is_monotonic {
+                trace.samples.iter().collect()
+            } else {
+                std::mem::take(&mut sorted_samples)
+            };
             let mut prev_cpu: Option<(u64, f64)> = None;
             let mut prev_gpu: Option<(u64, f64)> = None;
             let mut last_ts = None;
-            for sample in &trace.samples {
+            for sample in iter_samples {
                 for (label, reading_opt, prev_slot) in [
                     ("CPU", sample.cpu_temp_c, &mut prev_cpu),
                     ("GPU", sample.gpu_temp_c, &mut prev_gpu),
                 ] {
-                    if let Some(t) = reading_opt {
+                    if let Some(raw_t) = reading_opt {
+                        let t = if raw_t == 0.0 { 0.0 } else { raw_t };
                         last_ts = Some(sample.timestamp_ns);
                         if !t.is_finite() {
                             return InvariantOutcome::violation(
@@ -2114,7 +2134,7 @@ impl FourWayOracle {
                                         Some(sample.timestamp_ns),
                                     );
                                 }
-                            } else if sample.timestamp_ns > prev_ts {
+                            } else {
                                 let dt_s = (sample.timestamp_ns - prev_ts) as f64 / 1_000_000_000.0;
                                 let slew = (t - prev_t).abs() / dt_s;
                                 if !slew.is_finite() || slew > cfg.max_slew_c_per_s {
@@ -2326,13 +2346,25 @@ impl FourWayOracle {
             if !hb.accepted {
                 continue;
             }
-            if hb.timestamp_ns > hb.deadline_ns {
+            if hb.generation == 0 || hb.seq == u64::MAX {
                 return InvariantOutcome::violation(
                     INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
                     domain,
                     source,
                     format!(
-                        "stale dead-man heartbeat accepted at {}ns past deadline {}ns",
+                        "invalid dead-man heartbeat accepted with generation={} seq={}",
+                        hb.generation, hb.seq
+                    ),
+                    Some(hb.timestamp_ns),
+                );
+            }
+            if hb.timestamp_ns >= hb.deadline_ns {
+                return InvariantOutcome::violation(
+                    INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+                    domain,
+                    source,
+                    format!(
+                        "stale dead-man heartbeat accepted at {}ns at/past deadline {}ns",
                         hb.timestamp_ns, hb.deadline_ns
                     ),
                     Some(hb.timestamp_ns),

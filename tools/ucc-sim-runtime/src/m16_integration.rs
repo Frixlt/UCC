@@ -729,8 +729,8 @@ pub fn run_baseline_vs_m16_differential() -> DifferentialReport {
 /// `ucc-daemon-core::ActionExecutor` + `LeaseManager` (`STAND.MODE-B` + `STAND.INTEGRATION`).
 #[must_use]
 pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
-    let workers = config.worker_threads.max(1);
-    let ops = config.ops_per_worker.max(1);
+    let workers = config.worker_threads.clamp(1, 64);
+    let ops = config.ops_per_worker.clamp(1, 10_000);
 
     let mut quotas = LeaseQuotas::default();
     quotas.core_reserved_slots = quotas.core_reserved_slots.max(workers);

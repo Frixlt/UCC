@@ -756,9 +756,12 @@ fn seeded_regression_trace_gap_clock_sync_and_all_stream_regressions() {
         .get(&InvariantId::from(INV_TRACE_COMPLETENESS_NO_GAP))
         .is_some_and(|o| o.trace_gap));
 
-    // Unreported backwards timestamp in samples AND in non-sample streams.
+    // Unreported backwards timestamp in samples AND in non-sample streams
+    // (keep temperatures equal so thermal causality slew does not mask the trace-gap Inconclusive check).
     let mut regressed_sample = clean_baseline_trace();
     regressed_sample.samples[1].timestamp_ns = 500_000;
+    regressed_sample.samples[1].cpu_temp_c = regressed_sample.samples[0].cpu_temp_c;
+    regressed_sample.samples[1].gpu_temp_c = regressed_sample.samples[0].gpu_temp_c;
     let r2 = oracle.evaluate(&regressed_sample);
     assert_eq!(r2.verdict, Verdict::Inconclusive);
     assert_eq!(
@@ -1295,7 +1298,7 @@ fn wave2_channel2_rejected_event_gen_regression_and_superseded_rollback() {
 }
 
 #[test]
-fn wave2_all_5_streams_monotonicity_standalone_clock_sync_and_custom_catalog_safeguard() {
+fn wave2_all_12_streams_monotonicity_standalone_clock_sync_and_custom_catalog_safeguard() {
     let oracle = FourWayOracle::default();
 
     // Standalone clock_sync_verified == false without explicit ClockSyncLost gap.
@@ -1649,4 +1652,292 @@ fn ha3_04_extended_eight_invariants_pass_and_catch_violations() {
         .evaluate(&bad)
         .violations
         .contains(&InvariantId::from(INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE)));
+}
+
+#[test]
+fn ha3_oracle_covers_extended_monotonicity_causality_heartbeat_c03_and_disabled_battery() {
+    use ucc_safety_contract::{
+        BatteryThresholdObservation, CompensationOrderObservation, ContractWriteState,
+        EcWriteObservation, HeartbeatSeqObservation, ObservedPumpVoltage, PowerLimitObservation,
+        StateConsistencyObservation, SuspendLifecycleObservation, ThermalCausalityConfig,
+        INV_HW_THERMAL_PHYSICAL_CAUSALITY, INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+    };
+
+    let oracle = FourWayOracle::default();
+
+    // 1. Out-of-order samples with excessive |dT/dt| MUST still yield Violation (C11 dominance).
+    let mut ooo = clean_baseline_trace();
+    ooo.extended.thermal_causality = Some(ThermalCausalityConfig {
+        ambient_temp_c: 25.0,
+        ambient_tolerance_c: 2.0,
+        max_slew_c_per_s: 25.0,
+    });
+    ooo.samples = vec![
+        PlantSample {
+            timestamp_ns: 2_000_000_000,
+            cpu_temp_c: Some(50.0),
+            gpu_temp_c: Some(45.0),
+            fan_duty_pct: Some(50),
+            fan_manual_mode: false,
+            pump_voltage: Some(ObservedPumpVoltage::V8),
+            thermal_safety_fallback_active: false,
+        },
+        PlantSample {
+            timestamp_ns: 1_000_000_000,
+            cpu_temp_c: Some(100.0),
+            gpu_temp_c: Some(45.0),
+            fan_duty_pct: Some(50),
+            fan_manual_mode: false,
+            pump_voltage: Some(ObservedPumpVoltage::V8),
+            thermal_safety_fallback_active: false,
+        },
+    ];
+    let r_ooo = oracle.evaluate(&ooo);
+    assert_eq!(r_ooo.verdict, Verdict::Violation);
+    assert!(r_ooo
+        .violations
+        .contains(&InvariantId::from(INV_HW_THERMAL_PHYSICAL_CAUSALITY)));
+
+    // 2. Discontinuous jump at dt == 0 triggers thermal causality Violation.
+    let mut dt0 = clean_baseline_trace();
+    dt0.extended.thermal_causality = Some(ThermalCausalityConfig {
+        ambient_temp_c: 25.0,
+        ambient_tolerance_c: 2.0,
+        max_slew_c_per_s: 25.0,
+    });
+    dt0.samples = vec![
+        PlantSample {
+            timestamp_ns: 1_000_000_000,
+            cpu_temp_c: Some(40.0),
+            gpu_temp_c: Some(40.0),
+            fan_duty_pct: Some(50),
+            fan_manual_mode: false,
+            pump_voltage: Some(ObservedPumpVoltage::V8),
+            thermal_safety_fallback_active: false,
+        },
+        PlantSample {
+            timestamp_ns: 1_000_000_000,
+            cpu_temp_c: Some(45.0),
+            gpu_temp_c: Some(40.0),
+            fan_duty_pct: Some(50),
+            fan_manual_mode: false,
+            pump_voltage: Some(ObservedPumpVoltage::V8),
+            thermal_safety_fallback_active: false,
+        },
+    ];
+    assert!(oracle
+        .evaluate(&dt0)
+        .violations
+        .contains(&InvariantId::from(INV_HW_THERMAL_PHYSICAL_CAUSALITY)));
+
+    // 3. Heartbeat C03 boundary checks: timestamp_ns == deadline_ns, generation == 0, seq == u64::MAX.
+    for (ts, gen, seq, deadline) in [
+        (10_000_000u64, 1u64, 1u64, 10_000_000u64),
+        (1_000_000, 0, 1, 10_000_000),
+        (1_000_000, 1, u64::MAX, 10_000_000),
+    ] {
+        let mut hb_bad = clean_baseline_trace();
+        hb_bad.extended.heartbeat_seqs = vec![HeartbeatSeqObservation {
+            timestamp_ns: ts,
+            generation: gen,
+            seq,
+            deadline_ns: deadline,
+            accepted: true,
+        }];
+        assert!(oracle
+            .evaluate(&hb_bad)
+            .violations
+            .contains(&InvariantId::from(INV_TIME_MONOTONIC_REV_DEADLINE_SEQ)));
+    }
+
+    // 4. Disabled battery charge threshold (0/0) passes.
+    let mut bat_ok = clean_baseline_trace();
+    bat_ok.extended.battery_thresholds = vec![BatteryThresholdObservation {
+        timestamp_ns: 1_000_000,
+        start_pct: 0,
+        end_pct: 0,
+        min_hysteresis_pct: 5,
+    }];
+    assert_eq!(oracle.evaluate(&bat_ok).verdict, Verdict::Pass);
+
+    // 5. Time regression in all 7 extended streams yields Inconclusive.
+    let mut reg_ec = clean_baseline_trace();
+    reg_ec.extended.ec_writes = vec![
+        EcWriteObservation {
+            timestamp_ns: 2_000_000,
+            addr: 0x0751,
+            value: 0,
+            allowlisted: true,
+            forbidden_bits_mask: 0x80,
+            force_clear_mask: 0x40,
+        },
+        EcWriteObservation {
+            timestamp_ns: 1_000_000,
+            addr: 0x0751,
+            value: 0,
+            allowlisted: true,
+            forbidden_bits_mask: 0x80,
+            force_clear_mask: 0x40,
+        },
+    ];
+    assert_eq!(oracle.evaluate(&reg_ec).verdict, Verdict::Inconclusive);
+
+    let mut reg_pwr = clean_baseline_trace();
+    reg_pwr.extended.power_limits = vec![
+        PowerLimitObservation {
+            timestamp_ns: 2_000_000,
+            pl1_watts: 45,
+            pl2_watts: 80,
+            pl4_watts: 120,
+            max_platform_pl4_watts: 150,
+            pwup_level: Some(3),
+        },
+        PowerLimitObservation {
+            timestamp_ns: 1_000_000,
+            pl1_watts: 45,
+            pl2_watts: 80,
+            pl4_watts: 120,
+            max_platform_pl4_watts: 150,
+            pwup_level: Some(3),
+        },
+    ];
+    assert_eq!(oracle.evaluate(&reg_pwr).verdict, Verdict::Inconclusive);
+
+    let mut reg_bat = clean_baseline_trace();
+    reg_bat.extended.battery_thresholds = vec![
+        BatteryThresholdObservation {
+            timestamp_ns: 2_000_000,
+            start_pct: 60,
+            end_pct: 80,
+            min_hysteresis_pct: 5,
+        },
+        BatteryThresholdObservation {
+            timestamp_ns: 1_000_000,
+            start_pct: 60,
+            end_pct: 80,
+            min_hysteresis_pct: 5,
+        },
+    ];
+    assert_eq!(oracle.evaluate(&reg_bat).verdict, Verdict::Inconclusive);
+
+    let mut reg_comp = clean_baseline_trace();
+    reg_comp.extended.compensation_orders = vec![
+        CompensationOrderObservation {
+            timestamp_ns: 2_000_000,
+            tx_id: 1,
+            fan_restore_step_index: 0,
+            power_restore_step_index: 1,
+        },
+        CompensationOrderObservation {
+            timestamp_ns: 1_000_000,
+            tx_id: 2,
+            fan_restore_step_index: 0,
+            power_restore_step_index: 1,
+        },
+    ];
+    assert_eq!(oracle.evaluate(&reg_comp).verdict, Verdict::Inconclusive);
+
+    let mut reg_cons = clean_baseline_trace();
+    reg_cons.extended.state_consistency = vec![
+        StateConsistencyObservation {
+            timestamp_ns: 2_000_000,
+            domain_id: "fan_cpu".to_owned(),
+            desired_value: 50,
+            applied_reported: true,
+            observed_value: 50,
+            marked_outcome_unknown: false,
+        },
+        StateConsistencyObservation {
+            timestamp_ns: 1_000_000,
+            domain_id: "fan_cpu".to_owned(),
+            desired_value: 50,
+            applied_reported: true,
+            observed_value: 50,
+            marked_outcome_unknown: false,
+        },
+    ];
+    assert_eq!(oracle.evaluate(&reg_cons).verdict, Verdict::Inconclusive);
+
+    let mut reg_hb = clean_baseline_trace();
+    reg_hb.extended.heartbeat_seqs = vec![
+        HeartbeatSeqObservation {
+            timestamp_ns: 2_000_000,
+            generation: 1,
+            seq: 1,
+            deadline_ns: 10_000_000,
+            accepted: true,
+        },
+        HeartbeatSeqObservation {
+            timestamp_ns: 1_000_000,
+            generation: 1,
+            seq: 2,
+            deadline_ns: 10_000_000,
+            accepted: true,
+        },
+    ];
+    assert_eq!(oracle.evaluate(&reg_hb).verdict, Verdict::Inconclusive);
+
+    let mut reg_susp = clean_baseline_trace();
+    reg_susp.extended.suspend_lifecycle = vec![
+        SuspendLifecycleObservation {
+            timestamp_ns: 2_000_000,
+            entering_suspend: true,
+            manual_fan_active_at_sleep: false,
+            auto_restore_verified_before_sleep: true,
+            post_resume_manual_without_claim: false,
+        },
+        SuspendLifecycleObservation {
+            timestamp_ns: 1_000_000,
+            entering_suspend: true,
+            manual_fan_active_at_sleep: false,
+            auto_restore_verified_before_sleep: true,
+            post_resume_manual_without_claim: false,
+        },
+    ];
+    assert_eq!(oracle.evaluate(&reg_susp).verdict, Verdict::Inconclusive);
+
+    // 6. Write-state transition chain gap in eval_write_state_transitions.
+    let mut bad_chain = clean_baseline_trace();
+    bad_chain.tx_records[0].transitions = vec![
+        (
+            ContractWriteState::NotStarted,
+            ContractWriteState::Dispatched,
+        ),
+        (
+            ContractWriteState::ConfirmedApplied,
+            ContractWriteState::CompensationPending,
+        ),
+    ];
+    assert!(oracle
+        .evaluate(&bad_chain)
+        .violations
+        .contains(&InvariantId::from(
+            INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY
+        )));
+
+    // 7. Single-summary backward coverage in is_deadman_armed_at.
+    let mut single_dm = clean_baseline_trace();
+    single_dm.samples = vec![PlantSample {
+        timestamp_ns: 1_000_000_000,
+        cpu_temp_c: Some(50.0),
+        gpu_temp_c: Some(45.0),
+        fan_duty_pct: Some(50),
+        fan_manual_mode: true,
+        pump_voltage: Some(ObservedPumpVoltage::V8),
+        thermal_safety_fallback_active: false,
+    }];
+    single_dm.deadman_observations = vec![DeadmanObservation {
+        timestamp_ns: 2_000_000_000,
+        deadman_state: DeadmanState::Armed {
+            lease_remaining_ms: 4_000,
+        },
+        budget: Some(DeadmanBudget {
+            t_deadman_ms: 5_000,
+            latency_to_safe_ms: 500,
+            uncertainty_ms: 500,
+            thermal_margin_ms: 10_000,
+        }),
+        manual_fan_requested_or_active: true,
+    }];
+    assert_eq!(oracle.evaluate(&single_dm).verdict, Verdict::Pass);
 }

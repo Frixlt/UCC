@@ -158,16 +158,16 @@ fn prop_ec_0743_ctgp_and_dynamic_boost_control() {
             // Must never set reserved bits outside 0x07.
             validate_ctgp_db_0743(ctgp_next)
                 .map_err(|e| format!("ctgp_next 0x{ctgp_next:02X} invalid: {e:?}"))?;
-            // When enabling cTGP-only, BIT(2) must be set and BIT(0) must be 0 (never 0x05).
-            if enable {
-                if (ctgp_next & mask::CTGP_LATCH_BIT2) == 0 {
-                    return Err(format!("cTGP enable did not set BIT(2): 0x{ctgp_next:02X}"));
-                }
-                if (ctgp_next & mask::DB_APPLY_BIT0) != 0 {
-                    return Err(format!(
-                        "cTGP-only must not set BIT(0) DB trigger: 0x{ctgp_next:02X}"
-                    ));
-                }
+            // cTGP-only must set/clear BIT(2) according to `enable` and never set BIT(0) (0x05).
+            if ((ctgp_next & mask::CTGP_LATCH_BIT2) != 0) != enable {
+                return Err(format!(
+                    "cTGP BIT(2) mismatch for enable={enable}: 0x{ctgp_next:02X}"
+                ));
+            }
+            if (ctgp_next & mask::DB_APPLY_BIT0) != 0 {
+                return Err(format!(
+                    "cTGP-only must not set BIT(0) DB trigger: 0x{ctgp_next:02X}"
+                ));
             }
             validate_ctgp_only_0743(raw_reg & mask::CTGP_DB_VALID_BITS, ctgp_next)
                 .map_err(|e| format!("ctgp-only validator failed: {e:?}"))?;
@@ -470,5 +470,21 @@ fn prop_regression_file_replays_all_recorded_seeds() {
         }
         .unwrap_or_else(|err| panic!("regression seed {name} (0x{seed:X}) failed: {err:?}"));
         assert_eq!(ran, DEFAULT_PROP_CASES);
+    }
+}
+
+#[test]
+fn prop_core_write_state_c04_contract_matches_closed_transitions() {
+    use ucc_core::execution::WriteState as CoreWriteState;
+
+    assert_eq!(CoreWriteState::ALL.len(), 11);
+    assert!(CoreWriteState::CompensationConflict.is_terminal());
+    assert!(!CoreWriteState::OutcomeUnknown.allows_rolled_back_outcome());
+    assert!(!CoreWriteState::CompensationConflict.allows_rolled_back_outcome());
+    for target in CoreWriteState::ALL {
+        assert!(
+            !CoreWriteState::CompensationConflict.can_transition_to(target),
+            "C04 terminal CompensationConflict must reject transition to {target:?}"
+        );
     }
 }

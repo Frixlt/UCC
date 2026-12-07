@@ -990,10 +990,14 @@ mod tests {
         );
 
         // 4. prepare_for_sleep clears thermal_override_active on FanMode.
-        if let Some(slot) = ports.hardware.resources.get_mut(&ResourceKey::FanMode) {
-            slot.thermal_override_active = true;
-        }
-        let _ = FanSafetyController::prepare_for_sleep(&mut ctrl, &mut ports);
+        ports
+            .hardware
+            .resources
+            .get_mut(&ResourceKey::FanMode)
+            .expect("FanMode slot must exist")
+            .thermal_override_active = true;
+        let sleep_report = FanSafetyController::prepare_for_sleep(&mut ctrl, &mut ports);
+        assert_eq!(sleep_report.lifecycle, LifecycleState::Suspended);
         assert!(
             !ports
                 .hardware
@@ -1193,7 +1197,9 @@ mod tests {
             .is_err());
 
         // prepare_for_sleep clears thermal_override_active on FanDuty(_) as well as FanMode.
-        let _ = crate::controller::FanSafetyController::prepare_for_sleep(&mut ctrl, &mut ports);
+        let sleep_report =
+            crate::controller::FanSafetyController::prepare_for_sleep(&mut ctrl, &mut ports);
+        assert_eq!(sleep_report.lifecycle, LifecycleState::Suspended);
         assert!(
             !ports
                 .read_resource(&ResourceKey::FanDuty(0))

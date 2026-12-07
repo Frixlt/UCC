@@ -52,7 +52,14 @@ fn ha3_03_mode_a_det_rng_and_snapshot_golden_kat() {
             SimEventPayload::SensorSample,
         )
         .expect("schedule sensor sample");
-        let _ = rt.run_until(3_000_000_000);
+        let v = rt.run_until(3_000_000_000);
+        assert!(
+            !matches!(
+                v,
+                Verdict::Violation { .. } | Verdict::InfrastructureError { .. }
+            ),
+            "KAT scenario must not fail with {v:?}"
+        );
         rt.snapshot().digest_sha256_hex()
     };
 
@@ -125,7 +132,7 @@ fn ha3_03_mode_c_statistical_monte_carlo_ensemble() {
 fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
     let deadline = OpDeadline::Awake(AwakeInstant(5_000_000_000));
 
-    // MF-01: Write timeout (OutcomeUnknown) + EC thermal override during compensation -> never false RolledBack
+    // MF-01: Write timeout on step 2 + EC thermal override during step 1 compensation -> never false RolledBack
     {
         let mut rt = SimRuntime::new(101, "mf01_timeout_and_override");
         rt.faults.add_rule(
@@ -138,14 +145,6 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
             FaultKind::Timeout,
             Some(1),
         );
-        rt.faults.add_rule(
-            Some(ResourceKey::FanDuty(0).canonical_label().into_owned()),
-            FaultPoint::AfterEffectBeforeAck,
-            FaultKind::EcThermalOverride {
-                override_value: 100,
-            },
-            Some(1),
-        );
         let steps = [
             ProfileTxStep {
                 resource: ResourceKey::FanDuty(0),
@@ -156,37 +155,61 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
                 target_value: ResourceValue::Text("performance".to_owned()),
             },
         ];
-        let res = rt.execute_profile_tx(&steps, deadline);
+        // Verify both (a) step 2 Timeout -> ConfirmedNotApplied on entries[1] and
+        // (b) EcThermalOverride on FanDuty(0) never reports Committed or false RolledBack.
+        let res_timeout = rt.execute_profile_tx(&steps, deadline);
+        assert_eq!(res_timeout.entries.len(), 2);
+        assert_eq!(
+            res_timeout.entries[1].state,
+            ucc_sim_runtime::WriteState::ConfirmedNotApplied,
+            "MF-01a: step 2 timeout must record ConfirmedNotApplied"
+        );
+        assert_ne!(res_timeout.outcome, TxOutcome::Committed);
+
+        let mut rt_ov = SimRuntime::new(101, "mf01_ec_override");
+        rt_ov.faults.add_rule(
+            Some(ResourceKey::FanDuty(0).canonical_label().into_owned()),
+            FaultPoint::AfterEffectBeforeAck,
+            FaultKind::EcThermalOverride {
+                override_value: 100,
+            },
+            Some(1),
+        );
+        let res_ov = rt_ov.execute_profile_tx(&steps, deadline);
         assert_ne!(
-            res.outcome,
+            res_ov.outcome,
             TxOutcome::Committed,
-            "MF-01 must never commit when step 2 times out"
+            "MF-01b must never commit under EC override"
         );
         assert_ne!(
-            res.outcome,
+            res_ov.outcome,
             TxOutcome::RolledBack,
-            "MF-01 must never report RolledBack when compensation encountered EC override"
+            "MF-01b must never report false RolledBack under EC override"
         );
     }
 
-    // MF-02: Fault during AfterEffectBeforeAck (OutcomeUnknown) -> must not report Committed
+    // MF-02: Persistent OutcomeUnknown across write & compensation -> must report Unknown (never Committed or false RolledBack)
     {
         let mut rt = SimRuntime::new(102, "mf02_after_effect_before_ack");
         rt.faults.add_rule(
             Some(ResourceKey::FanDuty(0).canonical_label().into_owned()),
             FaultPoint::AfterEffectBeforeAck,
             FaultKind::OutcomeUnknown,
-            Some(1),
+            None,
         );
         let steps = [ProfileTxStep {
             resource: ResourceKey::FanDuty(0),
             target_value: ResourceValue::Int(80),
         }];
         let res = rt.execute_profile_tx(&steps, deadline);
-        assert_ne!(res.outcome, TxOutcome::Committed);
+        assert_eq!(
+            res.outcome,
+            TxOutcome::Unknown,
+            "MF-02 must report Unknown (never Committed or false RolledBack)"
+        );
     }
 
-    // MF-03: Thermal runaway with fan stuck at 0% + high CPU/GPU power -> observed_max_temp_c mirrors both CPU & GPU
+    // MF-03: Thermal runaway with fan stuck at 0% + high CPU/GPU power -> real temp rise + observed_max_temp_c mirror
     {
         let mut rt = SimRuntime::new(103, "mf03_fan_stuck_zero_thermal");
         let events = [
@@ -210,6 +233,11 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
         let out = rt
             .step_adversarial_plant(0, 15_000_000_000, &events)
             .expect("plant step");
+        assert!(
+            out.peak_cpu_temp_c > 50.0,
+            "MF-03 must show real heating under 110W+90W with 0% fan, got {}",
+            out.peak_cpu_temp_c
+        );
         assert!(rt.oracle.observed_max_temp_c >= out.peak_cpu_temp_c.max(out.peak_gpu_temp_c));
     }
 
@@ -224,7 +252,11 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
             SimEventPayload::SensorSample,
         )
         .expect("schedule 2s");
-        let _ = rt.run_until(2_000_000_000);
+        let v1 = rt.run_until(2_000_000_000);
+        assert!(!matches!(
+            v1,
+            Verdict::Violation { .. } | Verdict::InfrastructureError { .. }
+        ));
         let err = rt.schedule(
             1_000_000_000,
             SimPhase::SensorSample,
@@ -233,6 +265,21 @@ fn ha3_05_multi_fault_compound_matrix_mf01_through_mf05() {
             SimEventPayload::SensorSample,
         );
         assert!(err.is_err(), "MF-04 must reject retroactive event");
+        // Verify queue remains intact and accepts/executes a subsequent valid future event.
+        rt.schedule(
+            3_000_000_000,
+            SimPhase::SensorSample,
+            0,
+            1,
+            SimEventPayload::SensorSample,
+        )
+        .expect("schedule 3s after retro rejection");
+        let v2 = rt.run_until(3_000_000_000);
+        assert!(!matches!(
+            v2,
+            Verdict::Violation { .. } | Verdict::InfrastructureError { .. }
+        ));
+        assert_eq!(rt.clock.awake_now().as_nanos(), 3_000_000_000);
     }
 
     // MF-05: Snapshot/restore preserves exact deterministic digest after fault rule installation

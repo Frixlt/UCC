@@ -413,7 +413,12 @@ pub fn run_mode_b_ipc_worker_from_env() -> Result<bool, String> {
             mode,
         },
     )?;
-    let _ack: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
+    let ack: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
+    if !matches!(ack, Some(IpcWireResponse::Ack)) {
+        return Err(format!(
+            "worker {worker_id} expected Ack after Hello, got {ack:?}"
+        ));
+    }
 
     match mode {
         WorkerBehaviorMode::Normal => {
@@ -488,7 +493,12 @@ pub fn run_mode_b_ipc_worker_from_env() -> Result<bool, String> {
                 &mut write_buf,
                 &IpcWireRequest::HoldForSigkill,
             )?;
-            let _ready: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
+            let ready: Option<IpcWireResponse> = read_json_line(&mut reader, &mut read_buf)?;
+            if !matches!(ready, Some(IpcWireResponse::ReadyForSigkill)) {
+                return Err(format!(
+                    "sigkill worker {worker_id} expected ReadyForSigkill, got {ready:?}"
+                ));
+            }
             // Hold open socket until parent sends real SIGKILL (Child::kill()).
             thread::sleep(Duration::from_secs(30));
             Ok(true)
@@ -627,6 +637,7 @@ fn handle_ipc_connection(
                 )
                 .is_err()
                 {
+                    real_disconnect = true;
                     break;
                 }
             }
@@ -740,7 +751,7 @@ pub fn run_mode_b_multiprocess_ipc(
     static NEXT_SOCKET_SEQ: AtomicUsize = AtomicUsize::new(1);
 
     let normal_workers = config.normal_workers.clamp(1, 32);
-    let ops = config.ops_per_worker.max(1);
+    let ops = config.ops_per_worker.clamp(1, 10_000);
     let total_workers = normal_workers
         + usize::from(config.inject_abrupt_disconnect)
         + usize::from(config.inject_sigkill);
@@ -784,7 +795,9 @@ pub fn run_mode_b_multiprocess_ipc(
         .min(ucc_contracts::MAX_LEASE_TTL_MS);
 
     let events = Arc::new(Mutex::new(Vec::<IpcInterleavingEvent>::with_capacity(
-        total_workers.saturating_mul(ops.saturating_add(2)),
+        total_workers
+            .saturating_mul(ops.saturating_add(2))
+            .min(65_536),
     )));
     let per_worker_committed = Arc::new(Mutex::new(BTreeMap::<usize, usize>::new()));
     let abrupt_disconnect_cleanups = Arc::new(AtomicUsize::new(0));

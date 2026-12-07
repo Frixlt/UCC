@@ -41,16 +41,16 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 | :--- | :--- | :--- | :--- |
 | Causal Scheduler | Strictly monotonic `(t_ns, phase, microstep, source_id, seq)`; retro-events rejected atomically without mutating `same_time_count` or queue | Unit + mutation + `try_restore` frontier check | **VERIFIED (bounded)** |
 | `WriteState` FSM (`C04`) | Closed 11-state graph; `RolledBack` forbidden if any entry is `OutcomeUnknown` / unresolved; no auto-retry on `CompensationConflict` | Exhaustive BFS in `ucc-sim-verify` + `FourWayOracle` | **VERIFIED (bounded model)** |
-| Ownership Fencing (`C01`) | At most one non-zero monotonic owner generation per physical domain; zero/stale/fenced writes rejected | `FourWayOracle` + `ucc-daemon-core` integration | **VERIFIED** |
+| Ownership Fencing (`C01`) | At most one non-zero monotonic owner generation per physical domain; zero/stale/fenced writes rejected | `FourWayOracle` + `ucc-daemon-core` integration | **VERIFIED (unit & oracle; formal proof BLOCKED)** |
 | Dead-Man Safety (`C03`) | `T_deadman + latency_to_safe + uncertainty < thermal_margin`; manual fan forbidden unless `Armed` | `FourWayOracle` + `kernel/uwcc-rs/src/validation.rs` | **VERIFIED (model & unit)** |
-| Boot-ID Fencing (`C08`) | Zero or mismatched `boot_id` expires persisted `Boot` leases immediately | `ucc-core` + `FourWayOracle` | **VERIFIED** |
+| Boot-ID Fencing (`C08`) | Zero or mismatched `boot_id` expires persisted `Boot` leases immediately | `ucc-core` + `FourWayOracle` | **VERIFIED (unit & oracle; formal proof BLOCKED)** |
 | **Formal Tool Applicability** | **Kani** (recommended for `kernel/uwcc-rs/src/{ring_buffer,validation}.rs` & `ucc-sim-runtime/src/math.rs`), **Loom** (recommended for `ucc-daemon-core` / `mode_b` atomics), **TLA+/TLC** (recommended for `WriteState` + multi-domain compensation protocol) | Container lacks `kani`, `tlc` | **BLOCKED (external CI / Agent 4 handoff)** |
 
 ---
 
 ## 4. Determinism & Execution Mode Contracts (`HA3-03`)
 
-- **Mode A (Bit-Exact Deterministic)**: `#![forbid(unsafe_code)]`, `clippy::disallowed_types = "deny"` (zero `HashMap`/`HashSet`), zero `SystemTime::now()`/`Instant::now()` in simulation logic, canonical `-0.0 -> 0.0` float serialization, streaming FIPS-180-4 SHA-256 `WorldSnapshot` digests, and pinned golden KATs (`ha3_03_mode_a_det_rng_and_snapshot_golden_kat`).
+- **Mode A (Bit-Exact Deterministic)**: `#![forbid(unsafe_code)]`, `clippy::disallowed_types = "deny"` (zero `HashMap`/`HashSet`), zero `SystemTime::now()`/`Instant::now()` in Mode A simulation logic (wall-clock `Instant::now()` is confined strictly to `mode_b_ipc.rs` IPC timeouts and benchmarks), canonical `-0.0 -> 0.0` float serialization, streaming FIPS-180-4 SHA-256 `WorldSnapshot` digests, and pinned golden KATs (`ha3_03_mode_a_det_rng_and_snapshot_golden_kat`).
 - **Mode B (Real Multi-Process Native IPC)**: Live `UnixListener`/`UnixStream` child workers communicating with production `ucc-daemon-core::ActionExecutor` + `LeaseManager`, hardened with `env_clear()`, `MAX_IPC_LINE_BYTES = 64 KiB`, and `normal_workers.clamp(1, 32)`. Non-deterministic OS scheduling interleavings are witnessed and SHA-256 digested.
 - **Mode C (Statistical Monte Carlo Ensemble)**: `ha3_03_mode_c_statistical_monte_carlo_ensemble` executes 32 independent seeded power-perturbation runs (`DetRng::from_seed_and_label`) and computes mean, standard deviation, 95% confidence interval half-width, and p95 tail temperature.
 
@@ -88,7 +88,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 | :--- | :--- | :--- |
 | MCS-51 255-opcode ISA, cycle counts, PSW (`CY/AC/OV/P`), `0xA5` fail-closed | **CONFIRMED** | Exhaustive `match`, differential `It5571Vm` vs `Tier2It5571Vm` parity verified on `cleanroom_ec_8051.asm` |
 | Timer 0 Mode 3 + Timer 1 free-run & SMFI SPI Follow Mode CS# (`0xFE`) | **CONFIRMED** | Fixed in `tier2_it5571.rs` and covered by unit tests |
-| `n133mro62.toml` <-> `validation_gen.rs` <-> `kernel/uwcc-rs/src/validation.rs` | **CONFIRMED** | Zero-diff + exhaustive 65,536 x 256 parity test (`23/23` `ucc-spec-gen` tests PASS) |
+| `specs/hardware/uniwill/n133mro62.toml` <-> `kernel/uwcc-rs/src/validation_gen.rs` <-> `kernel/uwcc-rs/src/validation.rs` | **CONFIRMED** | Zero-diff + exhaustive 65,536 x 256 parity test (`23/23` `ucc-spec-gen` tests PASS) |
 | `Tier1EcModel` window (`0x0400..=0x0FFF`) vs legacy PWM `0x1804`/`0x1809` | **KNOWN BOUNDARY** | `Tier1EcModel` models `0x0400..=0x0FFF` XRAM; legacy `0x1804`/`0x1809` remain outside Tier 1 |
 | IT5571 SoC peripherals (`INTC`, `KBC`, `PMC1..5`, `GPIO`, `PWM/Tach`, `ADC`, `SMBus`, `ETWD`, `eSPI/PECI`), `MPAGE`/`MCCR`, extended SFRs | **UNKNOWN / UNVERIFIED** | Flat XDATA RAM without hardware FSMs; requires OEM datasheet / HIL |
 | Dynamic OEM ROM runtime thermal/fan loop beyond 9 static ID/cap bytes | **UNVERIFIED (HIL-gated)** | `tier2-oem-runner` validates 9 static bytes against out-of-repo HIL snapshot |
@@ -147,9 +147,10 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 ## 13. Requirements Closure (`REQUIREMENTS_TRACEABILITY.toml`) & Residual Risks (`HA3-14`)
 
 - **Traceability Inventory (`1.2.0` release: 47 total requirements = `11 M16.*` + `36 STAND.*`)**:
-  - **Code & Automated Verification Ready (awaiting Agent 4 E6 signing)**: 31 requirements (`STAND.TIER0`, `STAND.TIER1`, `STAND.ORACLE`, `STAND.TRACE`, `STAND.VERIFY`, `STAND.INTEGRATION`, `STAND.DIFF`, `STAND.MODE-B`, `M16.*` core/contract/daemon-core checks; HIL-dependent `STAND.CAL`/`STAND.PERIPH`/`STAND.INPUT` remain in the 14 `BLOCKED` HIL/hardware-gated items until physical telemetry is ingested).
+  - **All 47 `1.2.0` requirements currently remain `status = "open"` (`evidence_status = "required"`) in `docs/architecture/REQUIREMENTS_TRACEABILITY.toml`:**
+  - **Code Ready (awaiting Agent 4 E6 signing / review)**: 31 requirements = **25 automated** (`STAND.TIER0`, `STAND.TIER1`, `STAND.ORACLE`, `STAND.TRACE`, `STAND.INTEGRATION`, `STAND.DIFF`, `STAND.MODE-B`, `STAND.GRAPH`, `STAND.TOOLS`, and `M16.*` core/contract/daemon-core checks) + **6 `G-E6` hardware-evidence-review items** (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`, each requiring `repository + hardware evidence review` before signing).
   - **Stale Signed E6 Artifacts (require re-signing on current HEAD)**: 2 (`STAND.TIER2` @ `54810e2c`, `STAND.DRIVER` @ `695998f4`).
-  - **Explicitly `BLOCKED` on External Hardware / OS / Runtime**: 14 (6 HIL hardware-in-the-loop measurements + 8 VM/KASAN/Windows/7-day real canary gates).
+  - **Explicitly `BLOCKED` on External Hardware / OS / Runtime**: 14 (7 pure/numerical/workload HIL [`STAND.MODE-C`, `STAND.PM`, `STAND.PLANT`, `STAND.CAL`, `STAND.ENVELOPE`, `STAND.PERIPH`, `STAND.INPUT`] + 2 kernel/driver+HIL [`M16.ARBITER`, `M16.LINUX-DEADMAN`] + 5 VM/Windows/7-day canary [`STAND.LINUX`, `STAND.ISOLATION`, `STAND.WINDOWS`, `M16.WIN-PREVIEW-SAFETY`, `STAND.CANARY`]).
 - **Residual Risks**:
   1. Unverified IT5571 SoC peripherals (`INTC`, `SMBus`, `eSPI/PECI`, `MPAGE`) outside `0x0400..=0x0FFF`.
   2. Live kernel `uwcc-rs` execution under KASAN/KCSAN/UBSAN/Lockdep/QEMU not runnable in container.
@@ -165,7 +166,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 
 ### Handoff for Agent 2 (Daemon / Hardware / UI / Packaging)
 1. **Fail-Closed Backend Selection (`crates/uccd/src/backend.rs:104-115`)**: Audit `UCC_PLATFORM_BACKEND` parsing — unknown/invalid values currently fall back to `Auto` (fail-open) instead of failing closed.
-2. **Legacy EC PWM Window Parity**: Align `n133mro62.toml` legacy PWM registers (`0x1804`, `0x1809`) with runtime backend validation and document whether they are deprecated or active on target Uniwill SKUs.
+2. **Legacy EC PWM Window Parity**: Align `specs/hardware/uniwill/n133mro62.toml` legacy PWM registers (`0x1804`, `0x1809`) with runtime backend validation and document whether they are deprecated or active on target Uniwill SKUs.
 
 ### Handoff for Agent 4 (CI / Release / E6 Evidence / Cross-Component Verification)
 1. **CI Gate Additions (`.github/workflows/**`)**:
@@ -174,7 +175,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
    - Tighten existing `.github/workflows/build.yml:217-228` `rustc --edition 2021 --test` step for `kernel/uwcc-rs/src/ring_buffer.rs` and `validation.rs` (via `mod validation_gen;` harness) by adding `-D warnings`.
    - Add Linux KVM runner job executing `tools/driver-in-vm/run_driver_in_vm.py --require-debug-kernel` against a KASAN+Lockdep kernel (`STAND.DRIVER`).
    - Add optional nightly benchmark regression job running `ha3_perf_bench` and `periph_perf_bench` (`HA3-13`).
-2. **E6 Evidence Re-Signing & Closure**: Re-sign stale `STAND.TIER2` & `STAND.DRIVER` evidence and generate signed E6 attestations for the 31 code-ready `1.2.0` requirements in `REQUIREMENTS_TRACEABILITY.toml` once merged.
+2. **E6 Evidence Re-Signing & Closure**: Re-sign stale `STAND.TIER2` & `STAND.DRIVER` evidence and generate signed E6 attestations for the 25 automated code-ready `1.2.0` requirements and complete `repository + hardware evidence review` for the 6 `G-E6` items (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`) in `REQUIREMENTS_TRACEABILITY.toml` once merged.
 
 ### v1.3.0–v2.0.0 High-Assurance Roadmap
 - **v1.3.0**: Ingest real HIL thermal step-response captures into `ucc-sim-cal`, run full KASAN/KCSAN/Lockdep `driver-in-vm` CI gate, and add Kani proofs for `uwcc-rs` `no_std` modules.

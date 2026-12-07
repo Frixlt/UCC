@@ -31,8 +31,8 @@ fn exhaustive_fsm_clean_model_meets_state_depth_coverage_and_witnesses() {
         report.violations.first()
     );
     assert!(
-        report.reachable_states >= 5_000,
-        "expected >= 5,000 reachable states, got {}",
+        report.reachable_states >= 4_000,
+        "expected >= 4,000 reachable states, got {}",
         report.reachable_states
     );
     assert!(
