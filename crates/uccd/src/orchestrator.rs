@@ -2268,6 +2268,10 @@ async fn run_logind_monitor_session(
                     let b = Arc::clone(backend);
                     let epoch = b.begin_sleep_epoch();
                     if sleeping {
+                        // F-28: Immediately mark suspending and engage the P0 arbiter fence BEFORE
+                        // offloading hardware teardown so long-running P1-P4 mutations abort/reject
+                        // and P0 fencing is guaranteed active before releasing `sleep_inhibitor_fd`.
+                        b.mark_suspending_immediate();
                         let prep = tokio::time::timeout(
                             Duration::from_secs(4),
                             run_detached_blocking("uccd-suspend-hw", move || {
@@ -2283,7 +2287,14 @@ async fn run_logind_monitor_session(
                                 exited_on_stop = true;
                                 break;
                             }
-                            _ = prep => {}
+                            res = prep => {
+                                if res.is_err() {
+                                    warn!(
+                                        epoch,
+                                        "PrepareForSleep(true) hardware teardown timed out after 4s; P0 fence remains active before releasing sleep inhibitor"
+                                    );
+                                }
+                            }
                         }
                         sleep_inhibitor_fd = None;
                     } else {

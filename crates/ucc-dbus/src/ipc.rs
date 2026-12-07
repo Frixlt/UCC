@@ -323,20 +323,11 @@ fn fan_data_to_json(map: std::collections::HashMap<String, zbus::zvariant::Owned
     Value::Object(obj)
 }
 
-fn has_active_charging_value(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::String(s) => !s.trim().is_empty(),
-        Value::Number(n) => n.as_i64() != Some(-1),
-        _ => true,
-    }
-}
-
 /// Maximum byte length for short IPC identifiers such as display names (aliased to [`crate::MAX_IDENTIFIER_BYTES`]).
 pub const MAX_IPC_IDENTIFIER_BYTES: usize = crate::MAX_IDENTIFIER_BYTES;
 
 /// Returns `true` if a water-cooler fan table value is malformed or contains any point
-/// whose speed is `<= 0` (including floats that round to `<= 0`).
+/// whose speed is `< 1.0` (matching `ucc_contracts` float threshold semantics, `F-04`).
 fn wc_fan_table_has_zero_speed(val: &Value) -> bool {
     match val {
         Value::Null => false,
@@ -351,7 +342,7 @@ fn wc_fan_table_has_zero_speed(val: &Value) -> bool {
                     } else if let Some(u) = n.as_u64() {
                         u == 0
                     } else if let Some(f) = n.as_f64() {
-                        !f.is_finite() || f.round() <= 0.0
+                        !f.is_finite() || f < 1.0
                     } else {
                         true
                     }
@@ -363,29 +354,15 @@ fn wc_fan_table_has_zero_speed(val: &Value) -> bool {
     }
 }
 
-/// Returns `true` if a pump table value is non-null and either non-array or non-empty.
-fn wc_pump_table_non_empty(val: &Value) -> bool {
-    match val {
-        Value::Null => false,
-        Value::Array(arr) => !arr.is_empty(),
-        _ => true,
-    }
-}
-
-fn fan_table_is_absent_or_empty(val: Option<&Value>) -> bool {
-    match val {
-        None | Some(Value::Null) => true,
-        Some(Value::Array(arr)) => arr.is_empty(),
-        _ => false,
-    }
-}
-
 /// Classifies whether a `SetFanProfileCPU` / `SetFanProfileDGPU` points JSON array
 /// requires `ManageHardware` privilege (zero-speed points can drive the water-cooler
 /// fan to 0% via `max(tableCPU, tableGPU)` fallback when `tableWaterCoolerFan` is empty).
-/// Fail-closed on oversized, malformed, or non-array payloads.
+/// Fail-closed on oversized, overly nested, malformed, or non-array payloads.
 pub fn fan_points_require_manage_hardware(points_json: &str) -> bool {
-    if points_json.len() > MAX_IPC_FRAME_BYTES {
+    if points_json.len() > MAX_IPC_FRAME_BYTES
+        || ucc_contracts::check_json_depth(points_json, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+            .is_err()
+    {
         return true;
     }
     let Ok(val) = serde_json::from_str::<Value>(points_json) else {
@@ -411,6 +388,11 @@ pub fn validate_fan_profile_pump_table(fan_json: &str) -> Result<(), String> {
     if fan_json.len() > MAX_IPC_FRAME_BYTES {
         return Err("fan profile payload exceeds maximum size".to_string());
     }
+    if let Err(err) =
+        ucc_contracts::check_json_depth(fan_json, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+    {
+        return Err(err.message);
+    }
     let Ok(val) = serde_json::from_str::<Value>(fan_json) else {
         return Err("invalid fan profile JSON".to_string());
     };
@@ -423,20 +405,22 @@ pub fn fan_profile_requires_manage_hardware(fan_json: &str) -> bool {
     if fan_json.len() > MAX_IPC_FRAME_BYTES {
         return true;
     }
-    let Ok(val) = serde_json::from_str::<Value>(fan_json) else {
-        return true;
-    };
-    fan_profile_value_requires_manage_hardware(&val)
+    ucc_contracts::fan_profile_requires_manage_hardware(fan_json)
 }
 
 /// Single-pass parse returning `(pump_validation_result, requires_manage_hardware)`.
-/// Malformed JSON fails closed on both validation and privilege classification.
+/// Malformed or overly nested JSON fails closed on both validation and privilege classification.
 pub fn validate_and_classify_fan_profile_json(fan_json: &str) -> (Result<(), String>, bool) {
     if fan_json.len() > MAX_IPC_FRAME_BYTES {
         return (
             Err("fan profile payload exceeds maximum size".to_string()),
             true,
         );
+    }
+    if let Err(err) =
+        ucc_contracts::check_json_depth(fan_json, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+    {
+        return (Err(err.message), true);
     }
     let Ok(val) = serde_json::from_str::<Value>(fan_json) else {
         return (Err("invalid fan profile JSON".to_string()), true);
@@ -447,132 +431,12 @@ pub fn validate_and_classify_fan_profile_json(fan_json: &str) -> (Result<(), Str
     )
 }
 
-fn profile_value_requires_manage_hardware(val: &Value) -> bool {
-    if !val.is_object() {
-        return true;
-    }
-    // Fail closed if any privileged sub-section has a non-null, non-expected JSON type.
-    for section in ["fan", "charging", "cpu", "nvidiaPowerCTRLProfile"] {
-        if let Some(v) = val.get(section) {
-            if !v.is_null() && !v.is_object() {
-                return true;
-            }
-        }
-    }
-    let has_custom_tdp = match val.get("odmPowerLimits") {
-        None | Some(Value::Null) => false,
-        Some(Value::Array(arr)) => !arr.is_empty(),
-        Some(Value::Object(obj)) => match obj.get("tdpValues") {
-            None | Some(Value::Null) => false,
-            Some(Value::Array(arr)) => !arr.is_empty(),
-            _ => true,
-        },
-        _ => true,
-    };
-    let fan = val.get("fan").and_then(|f| f.as_object());
-    let disables_fan_control = fan
-        .and_then(|f| f.get("useControl"))
-        .is_some_and(|v| match v {
-            Value::Null => false,
-            Value::Bool(b) => !b,
-            _ => true,
-        });
-    let disables_wc_auto = fan
-        .and_then(|f| f.get("autoControlWC"))
-        .is_some_and(|v| match v {
-            Value::Null => false,
-            Value::Bool(b) => !b,
-            _ => true,
-        });
-    let invalid_wc_enable_flag = fan
-        .and_then(|f| f.get("enableWaterCooler"))
-        .is_some_and(|v| !v.is_null() && !v.is_boolean());
-    let has_zero_manual_fan_speed =
-        fan.and_then(|f| f.get("manualFanSpeed"))
-            .is_some_and(|v| match v {
-                Value::Null => false,
-                Value::Number(n) => n.as_i64().is_none_or(|s| s == 0 || s < -1),
-                _ => true,
-            });
-    let has_wc_pump_table = fan
-        .and_then(|f| f.get("tablePump"))
-        .is_some_and(wc_pump_table_non_empty);
-    let has_zero_wc_fan_table = fan.is_some_and(|f| {
-        f.get("tableWaterCoolerFan")
-            .is_some_and(wc_fan_table_has_zero_speed)
-            || ["tableCPU", "tableGPU"]
-                .iter()
-                .any(|k| f.get(*k).is_some_and(|v| !v.is_null() && !v.is_array()))
-            || (fan_table_is_absent_or_empty(f.get("tableWaterCoolerFan"))
-                && (f.get("tableCPU").is_some_and(wc_fan_table_has_zero_speed)
-                    || f.get("tableGPU").is_some_and(wc_fan_table_has_zero_speed)))
-    });
-    let has_top_charging = [
-        "chargingProfile",
-        "chargingPriority",
-        "chargeStartThreshold",
-        "chargeEndThreshold",
-        "chargeType",
-    ]
-    .iter()
-    .any(|k| val.get(*k).is_some_and(has_active_charging_value));
-    let has_nested_charging = val
-        .get("charging")
-        .and_then(|c| c.as_object())
-        .is_some_and(|obj| {
-            [
-                "chargingProfile",
-                "chargingPriority",
-                "startThreshold",
-                "endThreshold",
-                "chargeType",
-            ]
-            .iter()
-            .any(|k| obj.get(*k).is_some_and(has_active_charging_value))
-        });
-    let has_custom_ctgp = val
-        .get("nvidiaPowerCTRLProfile")
-        .and_then(|n| n.get("cTGPOffset"))
-        .is_some_and(|v| !v.is_null())
-        || val.get("ctgpOffset").is_some_and(|v| !v.is_null())
-        || val.get("nvidiaCTGPOffset").is_some_and(|v| !v.is_null());
-    let has_manual_pump_voltage = fan
-        .and_then(|f| f.get("manualPumpVoltage"))
-        .is_some_and(|v| match v {
-            Value::Null => false,
-            Value::Number(n) => n.as_i64().is_none_or(|code| code != -1),
-            _ => true,
-        });
-
-    let has_dynamic_boost = val.get("nvidiaDynamicBoostW").is_some_and(|v| !v.is_null());
-    let has_tcc_limit = val
-        .get("cpu")
-        .and_then(|c| c.get("maxTempC"))
-        .is_some_and(|v| !v.is_null());
-
-    has_custom_tdp
-        || disables_fan_control
-        || disables_wc_auto
-        || invalid_wc_enable_flag
-        || has_zero_manual_fan_speed
-        || has_wc_pump_table
-        || has_zero_wc_fan_table
-        || has_top_charging
-        || has_nested_charging
-        || has_custom_ctgp
-        || has_manual_pump_voltage
-        || has_dynamic_boost
-        || has_tcc_limit
-}
-
+/// Delegates profile privilege classification directly to `ucc_contracts` SSOT (`F-04`).
 pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
     if profile_json.len() > MAX_IPC_FRAME_BYTES {
         return true;
     }
-    let Ok(val) = serde_json::from_str::<Value>(profile_json) else {
-        return true;
-    };
-    profile_value_requires_manage_hardware(&val)
+    ucc_contracts::profile_requires_manage_hardware(profile_json)
 }
 
 /// Validates `fan.manualPumpVoltage` on a parsed JSON profile object.
@@ -623,6 +487,11 @@ pub fn validate_and_classify_profile_json(
             profile_json.len()
         ));
     }
+    if let Err(err) =
+        ucc_contracts::check_json_depth(profile_json, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+    {
+        return Err(err.message);
+    }
     let raw: Value = serde_json::from_str(profile_json).map_err(|e| {
         format!(
             "invalid profile JSON: {}",
@@ -633,7 +502,7 @@ pub fn validate_and_classify_profile_json(
         return Err("invalid profile JSON: expected JSON object".to_string());
     }
     validate_raw_profile_pump_voltage(&raw)?;
-    let requires_manage_hw = profile_value_requires_manage_hardware(&raw);
+    let requires_manage_hw = ucc_contracts::profile_value_requires_manage_hardware(&raw);
     let profile: ucc_core::UccProfile = serde_json::from_value(raw).map_err(|e| {
         format!(
             "invalid UccProfile schema: {}",
@@ -942,6 +811,24 @@ fn check_identifier_size(req_id: u64, param_name: &str, value: &str) -> Result<(
     Ok(())
 }
 
+/// Formats a clear authorization-denied message stating the exact required [`IpcAccessLevel`] (`F-27`).
+#[must_use]
+pub fn access_denied_message(method: &str, required: IpcAccessLevel) -> String {
+    match required {
+        IpcAccessLevel::Read => {
+            format!("authorization denied: method '{method}' requires Read access")
+        }
+        IpcAccessLevel::Control => {
+            format!("authorization denied: method '{method}' requires Control access")
+        }
+        IpcAccessLevel::ManageHardware => {
+            format!(
+                "authorization denied: method '{method}' requires privileged ManageHardware access"
+            )
+        }
+    }
+}
+
 /// Dispatches a transport-agnostic [`IpcRequest`] onto [`UccdBackend`] with caller authorization.
 ///
 /// Privileged hardware mutations (`ManageHardware`: TDP, `fan.useControl == false`, charging
@@ -1007,10 +894,7 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                     if !caller.allows(required) {
                         return IpcResponse::failure(
                             req.id,
-                            format!(
-                                "authorization denied: method '{}' requires privileged ManageHardware access",
-                                req.method
-                            ),
+                            access_denied_message(&req.method, required),
                         );
                     }
                     return dispatch_inner(
@@ -1055,13 +939,7 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
             IpcAccessLevel::Control
         };
         if !caller.allows(required) {
-            return IpcResponse::failure(
-                req.id,
-                format!(
-                    "authorization denied: method '{}' requires privileged ManageHardware access",
-                    req.method
-                ),
-            );
+            return IpcResponse::failure(req.id, access_denied_message(&req.method, required));
         }
         return dispatch_inner(
             backend,
@@ -1112,18 +990,30 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                 let required_level = match required_priv {
                     ucc_contracts::PrivilegeLevel::Read => IpcAccessLevel::Read,
                     ucc_contracts::PrivilegeLevel::Control => IpcAccessLevel::Control,
-                    ucc_contracts::PrivilegeLevel::ManageHardware
-                    | ucc_contracts::PrivilegeLevel::ManagePlugins => {
-                        IpcAccessLevel::ManageHardware
+                    ucc_contracts::PrivilegeLevel::ManageHardware => IpcAccessLevel::ManageHardware,
+                    ucc_contracts::PrivilegeLevel::ManagePlugins => {
+                        let dto = ucc_contracts::ExecuteActionResponseDto {
+                            contract_version: ucc_contracts::CONTRACT_VERSION,
+                            correlation_id: 0,
+                            outcome: ucc_contracts::ActionOutcome::Rejected(
+                                ucc_contracts::ActionError::non_retryable(
+                                    ucc_contracts::ActionErrorCode::UnsupportedInVersion,
+                                    "ManagePlugins is unsupported in v1.2",
+                                ),
+                            ),
+                        };
+                        return IpcResponse::success(
+                            req.id,
+                            Value::String(
+                                serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string()),
+                            ),
+                        );
                     }
                 };
                 if !caller.allows(required_level) {
                     return IpcResponse::failure(
                         req.id,
-                        format!(
-                            "authorization denied: method '{}' requires privileged ManageHardware access",
-                            req.method
-                        ),
+                        access_denied_message(&req.method, required_level),
                     );
                 }
                 return dispatch_inner(
@@ -1138,13 +1028,14 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                 );
             }
             Err(mut err) => {
-                if !caller.allows(IpcAccessLevel::ManageHardware) {
+                // Parity with D-Bus `interface.rs`: ManagePlugins is unsupported in v1.2 for all
+                // local callers and must never be misreported as a ManageHardware denial (`F-27`).
+                if err.code != ucc_contracts::ActionErrorCode::UnsupportedInVersion
+                    && !caller.allows(IpcAccessLevel::ManageHardware)
+                {
                     return IpcResponse::failure(
                         req.id,
-                        format!(
-                            "authorization denied: method '{}' requires privileged ManageHardware access",
-                            req.method
-                        ),
+                        access_denied_message(&req.method, IpcAccessLevel::ManageHardware),
                     );
                 }
                 if err.message.len() > 256 {
@@ -1178,13 +1069,7 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
     };
 
     if !caller.allows(required) {
-        return IpcResponse::failure(
-            req.id,
-            format!(
-                "authorization denied: method '{}' requires privileged ManageHardware access",
-                req.method
-            ),
-        );
+        return IpcResponse::failure(req.id, access_denied_message(&req.method, required));
     }
 
     dispatch_inner(backend, req, caller, false, None, None, clock, ingress_now)
@@ -2063,12 +1948,12 @@ fn dispatch_inner(
             if !(0..=255).contains(&red)
                 || !(0..=255).contains(&green)
                 || !(0..=255).contains(&blue)
-                || !(0..=10).contains(&mode)
+                || !(0..=3).contains(&mode)
             {
                 return IpcResponse::failure(
                     req.id,
                     format!(
-                        "water cooler LED color/mode out of range (rgb 0..=255, mode 0..=10): ({red},{green},{blue},{mode})"
+                        "water cooler LED color/mode out of range (rgb 0..=255, mode 0..=3): ({red},{green},{blue},{mode})"
                     ),
                 );
             }

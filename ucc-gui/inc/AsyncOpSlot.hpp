@@ -51,6 +51,11 @@ namespace ucc
       return ++readGen;
     }
 
+    void invalidateReads()
+    {
+      ++readGen;
+    }
+
     bool isCurrent( quint64 g ) const
     {
       return g == gen;

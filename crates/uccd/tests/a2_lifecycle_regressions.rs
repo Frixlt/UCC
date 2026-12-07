@@ -1257,3 +1257,139 @@ fn sync_water_cooler_pwup_uses_ec_read_pwup_level_and_clears_on_disconnect() {
         "expected SetPwup(true, 1) fallback when read_pwup_level() returns 0, got {journal:?}"
     );
 }
+
+#[test]
+fn windows_named_pipe_scm_lifecycle_dispatches_cleans_up_disconnect_and_shuts_down_backend() {
+    use serde_json::json;
+    use ucc_contracts::{
+        ActionOutcome, ActionPayload, ActionRequest, CoreCommand, ExecuteActionResponseDto,
+        GetActiveLeasesResponseDto, LeaseResource, LeaseScope, CONTRACT_VERSION,
+    };
+    use ucc_dbus::{
+        decode_frame_bounded, encode_frame, CallerIdentity, IpcRequest, IpcResponse,
+        MockNamedPipeTransport, MAX_IPC_FRAME_BYTES, WINDOWS_NAMED_PIPE_PATH, WINDOWS_PIPE_SDDL,
+    };
+    use uccd::windows_service::{
+        is_not_started_by_scm_error, run_service_lifecycle_with_pipe, MockServiceStatusReporter,
+        ServiceError, ServiceLifecycle, ServiceState, WindowsServiceConfig,
+        ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
+    };
+
+    assert!(is_not_started_by_scm_error(&ServiceError::ScmError {
+        code: ERROR_FAILED_SERVICE_CONTROLLER_CONNECT,
+        message: "StartServiceCtrlDispatcherW failed".to_string(),
+    }));
+    assert!(!is_not_started_by_scm_error(&ServiceError::ScmError {
+        code: 1056,
+        message: "already running".to_string(),
+    }));
+    assert!(!is_not_started_by_scm_error(&ServiceError::ReporterFailed(
+        "transient".to_string(),
+    )));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, platform) = build_test_backend(tmp.path());
+
+    let transport = MockNamedPipeTransport::new(WINDOWS_NAMED_PIPE_PATH, WINDOWS_PIPE_SDDL)
+        .expect("hardened SDDL transport must validate");
+    let acquire_payload = ActionPayload::Core(CoreCommand::AcquireLease {
+        resource: LeaseResource::TempProfile,
+        scope: LeaseScope::SessionBound,
+        ttl_ms: None,
+        payload: json!({ "profile_id": ucc_config::PROFILE_ID_HIGH_PERFORMANCE }),
+    });
+    let acquire = ActionRequest {
+        id: acquire_payload.action_id(),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: acquire_payload,
+        lease: None,
+    };
+    let rx = transport.enqueue_session(
+        CallerIdentity::interactive("IU:pid:4242"),
+        vec![
+            encode_frame(&IpcRequest {
+                id: 1,
+                method: "GetDeviceName".to_string(),
+                params: json!({}),
+            })
+            .unwrap(),
+            encode_frame(&IpcRequest {
+                id: 2,
+                method: "ExecuteActionJSON".to_string(),
+                params: json!({ "requestJson": serde_json::to_string(&acquire).unwrap() }),
+            })
+            .unwrap(),
+        ],
+    );
+
+    let mut lifecycle = ServiceLifecycle::new(
+        WindowsServiceConfig::default(),
+        MockServiceStatusReporter::new(),
+    );
+    let serve_res =
+        run_service_lifecycle_with_pipe(&mut lifecycle, transport, Arc::clone(&backend))
+            .expect("SCM lifecycle transitions must succeed");
+    let stats = serve_res.expect("NamedPipeServer must complete cleanly");
+    assert_eq!(stats.connections_served, 1);
+    assert_eq!(stats.requests_served, 2);
+    assert_eq!(stats.rejected_frames, 0);
+
+    // Verify SCM transitions: StartPending -> Running -> StopPending -> Stopped (exit 0).
+    let history = lifecycle.reporter().history();
+    let states: Vec<ServiceState> = history.iter().map(|r| r.state).collect();
+    assert_eq!(
+        states,
+        vec![
+            ServiceState::StartPending,
+            ServiceState::Running,
+            ServiceState::StopPending,
+            ServiceState::Stopped,
+        ]
+    );
+    assert_eq!(history.last().unwrap().win32_exit_code, 0);
+
+    // Verify both framed JSON-RPC responses succeeded.
+    let responses = rx.lock().unwrap();
+    assert_eq!(responses.len(), 2);
+    let resp1: IpcResponse =
+        decode_frame_bounded(&responses[0], MAX_IPC_FRAME_BYTES).expect("decode resp1");
+    assert!(resp1.ok, "GetDeviceName must succeed: {resp1:?}");
+    let resp2: IpcResponse =
+        decode_frame_bounded(&responses[1], MAX_IPC_FRAME_BYTES).expect("decode resp2");
+    assert!(resp2.ok, "ExecuteActionJSON must succeed: {resp2:?}");
+    let dto_str = resp2
+        .result
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .expect("ExecuteActionJSON result string");
+    let dto: ExecuteActionResponseDto =
+        serde_json::from_str(dto_str).expect("valid ExecuteActionResponseDto");
+    assert!(
+        matches!(dto.outcome, ActionOutcome::Applied { .. }),
+        "lease acquisition must succeed before EOF: {:?}",
+        dto.outcome
+    );
+
+    // Verify disconnect cleanup revoked the SessionBound lease on client EOF.
+    let active: GetActiveLeasesResponseDto =
+        serde_json::from_str(&backend.get_active_leases_json("IU:pid:4242", None)).unwrap();
+    assert!(
+        active.leases.is_empty(),
+        "Named Pipe EOF must trigger on_client_disconnected cleanup; found {:?}",
+        active.leases
+    );
+
+    // Verify backend.shutdown() ran on service stop and restored safe EC state.
+    let journal = platform.journal();
+    assert!(
+        journal.contains(&PlatformWrite::SetModeEnable(false)),
+        "SCM/NamedPipe stop must invoke backend.shutdown() -> SetModeEnable(false); journal: {journal:?}"
+    );
+    assert!(
+        journal.contains(&PlatformWrite::SetFansAuto),
+        "SCM/NamedPipe stop must invoke backend.shutdown() -> SetFansAuto; journal: {journal:?}"
+    );
+}

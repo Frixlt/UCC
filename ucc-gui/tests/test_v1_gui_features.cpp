@@ -15,12 +15,16 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QDBusServiceWatcher>
 #include <QSignalSpy>
+#include <QSlider>
 #include <QVariantMap>
 #include <QWidget>
 
+#include "AsyncOpSlot.hpp"
 #include "DashboardTab.hpp"
 #include "FluentTheme.hpp"
+#include "HardwareTab.hpp"
 #include "ProfileManager.hpp"
 #include "SystemMonitor.hpp"
 #include "UccdClient.hpp"
@@ -421,6 +425,77 @@ private slots:
     QVERIFY( profileManager.activeAutoControlWC().has_value() );
     profileManager.refresh( false );
     QVERIFY( !profileManager.activeAutoControlWC().has_value() );
+  }
+
+  // F-39: AsyncOpSlot::invalidateReads() discards in-flight read replies after a push signal
+  // without disturbing write generation or busy state.
+  void testAsyncOpSlotInvalidateReadsDiscardsStaleRead()
+  {
+    ucc::AsyncOpSlot slot;
+    const quint64 readGen1 = slot.beginRead();
+    QVERIFY( slot.isCurrentRead( readGen1 ) );
+    QCOMPARE( slot.gen, quint64( 0 ) );
+    QVERIFY( !slot.busy );
+
+    // Push signal arrives -> invalidateReads() invalidates delayed readGen1.
+    slot.invalidateReads();
+    QVERIFY( !slot.isCurrentRead( readGen1 ) );
+    QCOMPARE( slot.gen, quint64( 0 ) );
+    QVERIFY( !slot.busy );
+
+    // A subsequent read succeeds, and invalidateReads() while a write is busy preserves write state.
+    const quint64 writeGen = slot.begin();
+    QVERIFY( slot.busy );
+    QVERIFY( slot.isCurrent( writeGen ) );
+    const quint64 readGen2 = slot.beginRead();
+    QVERIFY( slot.isCurrentRead( readGen2 ) );
+    slot.invalidateReads();
+    QVERIFY( !slot.isCurrentRead( readGen2 ) );
+    QVERIFY( slot.busy );
+    QVERIFY( slot.isCurrent( writeGen ) );
+    slot.finish( writeGen );
+    QVERIFY( !slot.busy );
+  }
+
+  // F-40: DashboardTab ignores IsWaterCoolerEnabled readbacks while WC enable toggle is busy.
+  void testDashboardTabIgnoresWcReadbackWhileBusy()
+  {
+    ucc::UccdClient client;
+    ucc::SystemMonitor monitor( &client );
+    ucc::ProfileManager profileManager( &client );
+    ucc::DashboardTab dashboard( &monitor, &profileManager, true );
+
+    const quint64 inFlightRead = dashboard.m_waterCoolerEnableOp.beginRead();
+    QVERIFY( dashboard.m_waterCoolerEnableOp.isCurrentRead( inFlightRead ) );
+
+    dashboard.setWaterCoolerEnableBusy( true );
+    QVERIFY( dashboard.m_wcEnableBusy );
+    QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isEnabled() );
+    QVERIFY( !dashboard.m_waterCoolerEnableOp.isCurrentRead( inFlightRead ) );
+
+    dashboard.setWaterCoolerEnableBusy( false );
+    QVERIFY( !dashboard.m_wcEnableBusy );
+  }
+
+  // F-41: HardwareTab subscribes to UccdClient::connectionStatusChanged instead of a private QDBusServiceWatcher.
+  void testHardwareTabFollowsUccdClientConnectionStatus()
+  {
+    ucc::UccdClient client;
+    ucc::SystemMonitor monitor( &client );
+    ucc::HardwareTab hwTab( &monitor, nullptr, &client );
+
+    QVERIFY2( hwTab.findChildren< QDBusServiceWatcher * >().isEmpty(),
+              "HardwareTab must not create a private QDBusServiceWatcher" );
+    QCOMPARE( hwTab.isDaemonConnected(), client.isConnected() );
+
+    emit client.connectionStatusChanged( true );
+    QVERIFY( hwTab.isDaemonConnected() );
+
+    emit client.connectionStatusChanged( false );
+    QVERIFY( !hwTab.isDaemonConnected() );
+    auto *slider = hwTab.findChild< QSlider * >( QStringLiteral( "displayBrightnessSlider" ) );
+    QVERIFY( slider != nullptr );
+    QVERIFY( !slider->isEnabled() );
   }
 };
 

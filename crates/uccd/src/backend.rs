@@ -114,6 +114,32 @@ pub fn resolve_platform_backend_choice(
     PlatformBackendSelection::Auto
 }
 
+/// Strict fail-closed variant of [`resolve_platform_backend_choice`] (`A2-RC-007`).
+///
+/// Rejects unknown non-empty values in `UCC_PLATFORM_BACKEND` (`env_override`) or
+/// `settings.platform_backend` (`settings_choice`) with a descriptive error instead of
+/// silently falling back to [`PlatformBackendSelection::Auto`].
+pub fn resolve_platform_backend_choice_checked(
+    env_override: Option<&str>,
+    settings_choice: Option<&str>,
+) -> Result<PlatformBackendSelection, String> {
+    if let Some(raw_env) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_platform_backend_choice(raw_env).ok_or_else(|| {
+            format!(
+                "Invalid {ENV_PLATFORM_BACKEND} value '{raw_env}' (expected 'auto', 'uwcc', or 'tuxedo_io')"
+            )
+        });
+    }
+    if let Some(raw_settings) = settings_choice.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_platform_backend_choice(raw_settings).ok_or_else(|| {
+            format!(
+                "Invalid settings.platform_backend value '{raw_settings}' (expected 'auto', 'uwcc', or 'tuxedo_io')"
+            )
+        });
+    }
+    Ok(PlatformBackendSelection::Auto)
+}
+
 fn unavailable_platform_backend(dmi: &DmiInfo, sysfs: &Arc<dyn Sysfs>) -> Arc<dyn PlatformBackend> {
     let hw = MockHardwareIo::new();
     hw.set_available(false);
@@ -141,8 +167,8 @@ where
     FU: FnOnce() -> Option<Arc<dyn PlatformBackend>>,
     FT: FnOnce() -> Option<Arc<dyn PlatformBackend>>,
 {
-    match resolve_platform_backend_choice(env_override, settings_choice) {
-        PlatformBackendSelection::Auto => {
+    match resolve_platform_backend_choice_checked(env_override, settings_choice) {
+        Ok(PlatformBackendSelection::Auto) => {
             if let Some(uwcc) = open_uwcc() {
                 return uwcc;
             }
@@ -151,13 +177,19 @@ where
             }
             unavailable_platform_backend(dmi, sysfs)
         }
-        PlatformBackendSelection::Uwcc => {
+        Ok(PlatformBackendSelection::Uwcc) => {
             // Explicit "uwcc": never silently fall back to tuxedo_io.
             open_uwcc().unwrap_or_else(|| unavailable_platform_backend(dmi, sysfs))
         }
-        PlatformBackendSelection::TuxedoIo => {
+        Ok(PlatformBackendSelection::TuxedoIo) => {
             // Explicit "tuxedo_io": guarantees clean rollback to /dev/tuxedo_io only.
             open_tuxedo().unwrap_or_else(|| unavailable_platform_backend(dmi, sysfs))
+        }
+        Err(err) => {
+            // A2-RC-007: Fail closed on unrecognized platform backend selection instead of
+            // silently falling back to `Auto`.
+            tracing::error!("{err}; failing closed to unavailable platform backend");
+            unavailable_platform_backend(dmi, sysfs)
         }
     }
 }
@@ -575,6 +607,7 @@ pub struct LiveUccdBackend {
     pub(super) water_cooler_available: AtomicBool,
     pub(super) water_cooler_connected: AtomicBool,
     pub(super) cooler_suspending: AtomicBool,
+    pub(super) thermal_watchdog_fenced: AtomicBool,
     pub(super) sleep_op_lock: Mutex<()>,
     pub(super) sleep_epoch: AtomicU64,
 
@@ -931,6 +964,7 @@ impl LiveUccdBackend {
             water_cooler_available: AtomicBool::new(wc_supported),
             water_cooler_connected: AtomicBool::new(false),
             cooler_suspending: AtomicBool::new(false),
+            thermal_watchdog_fenced: AtomicBool::new(false),
             sleep_op_lock: Mutex::new(()),
             sleep_epoch: AtomicU64::new(0),
             keyboard_ctrl: Arc::new(Mutex::new(keyboard_ctrl)),
@@ -2752,6 +2786,18 @@ impl LiveUccdBackend {
             .wrapping_add(1)
     }
 
+    /// Immediately marks the backend as suspending and engages the P0 arbiter fence BEFORE
+    /// offloading `on_system_suspend_epoch` (`F-28`), so in-flight P1-P4 hardware mutations abort
+    /// or reject immediately and P0 fencing is active before releasing `sleep_inhibitor_fd`.
+    pub fn mark_suspending_immediate(&self) {
+        self.cooler_suspending.store(true, Ordering::SeqCst);
+        self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
+        let _ = self
+            .facade
+            .arbiter()
+            .engage_p0_fence(ucc_contracts::OwnershipState::Revoking(0));
+    }
+
     /// Tears down transient BLE cooler state and hands EC control cleanly back to firmware
     /// (`set_mode_enable(false)` + `set_fans_auto()`) before system suspend (`PrepareForSleep(true)`).
     pub fn on_system_suspend(&self) {
@@ -2772,6 +2818,7 @@ impl LiveUccdBackend {
             .facade
             .pending_power_change_temp_profile_target(&base_id);
         self.cooler_suspending.store(true, Ordering::SeqCst);
+        self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
         self.platform.reset_deadman_lease();
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(true);
@@ -2858,6 +2905,7 @@ impl LiveUccdBackend {
         self.invalidate_nvml_power_caches();
         self.lock_mutex(&self.telemetry).reset_energy_baselines();
         self.cooler_suspending.store(false, Ordering::SeqCst);
+        self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
         if !reconcile_power {
             self.notify_power_event();
         }
@@ -3021,6 +3069,20 @@ impl LiveUccdBackend {
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
             self.set_activation_pending(false);
             self.facade.mark_running(self.is_vendor_unsupported());
+            // F-28: If a preceding suspend timed out after `mark_suspending_immediate()` engaged
+            // `OwnershipState::Revoking` before `LifecycleCoordinator::suspend` ran, `mark_running`
+            // is a no-op because lifecycle remained `Running`. Reclaim ownership cleanly unless EC
+            // is poisoned or thermal safety is still blocking manual overrides.
+            if matches!(
+                self.facade.arbiter().ownership(),
+                ucc_contracts::OwnershipState::Revoking(_)
+            ) && self.facade.state_store().load().observed.lifecycle
+                == ucc_contracts::LifecycleState::Running
+                && !self.is_ec_poisoned()
+                && !self.facade.is_manual_thermal_override_blocked()
+            {
+                let _ = self.facade.arbiter().claim_ownership();
+            }
             if !self.is_lid_closed() {
                 if self.lightbar_resume_pending.load(Ordering::SeqCst)
                     && !ucc_config::is_read_only_preview()

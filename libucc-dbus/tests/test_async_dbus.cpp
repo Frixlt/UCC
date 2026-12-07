@@ -15,6 +15,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QThread>
 #include <QVariantMap>
@@ -60,6 +61,13 @@ public slots:
   {
     ++modeButtonGetCalls;
     return QStringLiteral( "cycle_profiles" );
+  }
+
+  QString GetDelayedModeButtonAction()
+  {
+    // Exceeds the historical 1500 ms read timeout (F-42) while staying well under 12000 ms.
+    QThread::msleep( 1700 );
+    return QStringLiteral( "delayed_ok" );
   }
 
   QString GetHotkeyActionsJSON()
@@ -142,13 +150,14 @@ public:
   MockUccdServer() = default;
   ~MockUccdServer() { stop(); }
 
-  bool start()
+  bool start( const QString &serviceName = ucc::kDbusServiceLatin1 )
   {
     if ( m_running )
       return true;
     if ( !QDBusConnection::systemBus().isConnected() )
       return false;
 
+    m_serviceName = serviceName;
     m_connName = QStringLiteral( "mock-uccd-server-%1" ).arg( ++s_counter );
     m_thread = std::make_unique< QThread >();
     m_thread->start();
@@ -167,7 +176,7 @@ public:
             ucc::kDbusPathLatin1,
             m_object,
             QDBusConnection::ExportAllSlots );
-          const bool svcOk = objOk && conn.registerService( ucc::kDbusServiceLatin1 );
+          const bool svcOk = objOk && conn.registerService( m_serviceName );
           if ( svcOk )
           {
             ok = true;
@@ -207,7 +216,7 @@ public:
         QDBusConnection conn( m_connName );
         if ( conn.isConnected() )
         {
-          conn.unregisterService( ucc::kDbusServiceLatin1 );
+          conn.unregisterService( m_serviceName );
           conn.unregisterObject( ucc::kDbusPathLatin1 );
         }
         delete m_object;
@@ -226,6 +235,7 @@ public:
 
 private:
   static inline int s_counter = 0;
+  QString m_serviceName;
   QString m_connName;
   std::unique_ptr< QThread > m_thread;
   MockUccdObject *m_object = nullptr;
@@ -603,6 +613,81 @@ private slots:
 
     server.object()->setFanTemp( QVariant( false ), 12345 );
     QCOMPARE( client.getCpuTemperature(), std::nullopt );
+  }
+
+  void delayedReadExceedingOldTimeoutSucceeds()
+  {
+    REQUIRE_ISOLATED_SYSTEM_BUS();
+
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    ucc::UccdClient client;
+    QVERIFY( client.isConnected() );
+
+    bool done = false;
+    std::optional< std::string > val;
+    QString err;
+    QVERIFY(
+      client.callStringAsync(
+        QStringLiteral( "GetDelayedModeButtonAction" ),
+        {},
+        nullptr,
+        [&]( const std::optional< std::string > &v, const QString &e ) {
+          done = true;
+          val = v;
+          err = e;
+        } ) != nullptr );
+
+    QTRY_VERIFY_WITH_TIMEOUT( done, 5000 );
+    QVERIFY2( err.isEmpty(), qPrintable( err ) );
+    QCOMPARE( val, std::optional< std::string >( "delayed_ok" ) );
+  }
+
+  void envServiceOverrideConnectsToCustomService()
+  {
+    REQUIRE_ISOLATED_SYSTEM_BUS();
+
+    const QByteArray prevService = qgetenv( "UCCD_DBUS_SERVICE" );
+    const QByteArray prevSession = qgetenv( "UCCD_DBUS_SESSION" );
+    const bool hadService = qEnvironmentVariableIsSet( "UCCD_DBUS_SERVICE" );
+    const bool hadSession = qEnvironmentVariableIsSet( "UCCD_DBUS_SESSION" );
+    const auto restoreEnv = qScopeGuard( [&]() {
+      if ( hadService )
+        qputenv( "UCCD_DBUS_SERVICE", prevService );
+      else
+        qunsetenv( "UCCD_DBUS_SERVICE" );
+      if ( hadSession )
+        qputenv( "UCCD_DBUS_SESSION", prevSession );
+      else
+        qunsetenv( "UCCD_DBUS_SESSION" );
+    } );
+
+    const QString customService = QStringLiteral( "org.test.uccd.custom_f42" );
+    MockUccdServer server;
+    QVERIFY( server.start( customService ) );
+
+    qputenv( "UCCD_DBUS_SERVICE", customService.toUtf8() );
+    qputenv( "UCCD_DBUS_SESSION", "0" );
+
+    ucc::UccdClient client;
+    QVERIFY( client.isConnected() );
+
+    bool done = false;
+    std::optional< std::string > val;
+    QString err;
+    QVERIFY(
+      client.getModeButtonActionAsync(
+        nullptr,
+        [&]( const std::optional< std::string > &v, const QString &e ) {
+          done = true;
+          val = v;
+          err = e;
+        } ) != nullptr );
+
+    QTRY_VERIFY_WITH_TIMEOUT( done, 3000 );
+    QVERIFY2( err.isEmpty(), qPrintable( err ) );
+    QCOMPARE( val, std::optional< std::string >( "cycle_profiles" ) );
   }
 };
 

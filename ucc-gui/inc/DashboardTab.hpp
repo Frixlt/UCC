@@ -58,6 +58,7 @@ namespace ucc
 
     /** Update the water-cooler enable checkbox without re-triggering signals. */
     void setWaterCoolerEnabled( bool enabled );
+    bool isWaterCoolerEnabled() const { return m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : false; }
 
     /** Trigger an immediate water-cooler status query and emit waterCoolerStatusChanged. */
     void refreshWaterCoolerStatus();
@@ -75,6 +76,7 @@ namespace ucc
   signals:
     void waterCoolerManualChanged(bool automatic, const QString &message);
     void waterCoolerEnableChanged( bool enabled );
+    void waterCoolerEnableSynced( bool enabled );
     /** Emitted whenever the water-cooler status changes (rich-text, e.g. for the status bar). */
     void waterCoolerStatusChanged( const QString &richText );
 
