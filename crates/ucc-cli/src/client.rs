@@ -106,7 +106,10 @@ pub fn is_access_denied(err: &zbus::Error) -> bool {
 /// Returns `true` if `err` represents a D-Bus transport or connection failure.
 pub fn is_transport_error(err: &zbus::Error) -> bool {
     match err {
-        zbus::Error::InputOutput(_) | zbus::Error::Address(_) | zbus::Error::Handshake(_) => true,
+        zbus::Error::InputOutput(_)
+        | zbus::Error::Address(_)
+        | zbus::Error::Handshake(_)
+        | zbus::Error::Connection(_, _) => true,
         zbus::Error::MethodError(name, _, _) => matches!(
             name.as_str(),
             "org.freedesktop.DBus.Error.ServiceUnknown"

@@ -102,7 +102,7 @@ def _jp2_codestream(
     return b"\xff\x4f\xff\x51" + siz_body + markers + extra + b"\xff\xd9"
 
 
-def _copy_minimal_repo_fixture(dst_root: Path) -> None:
+def _copy_minimal_repo_fixture(dst_root: Path, *, include_evidence: bool = True) -> None:
     """Copy the files needed by check_repo_consistency into a temporary repo root."""
     rel_files = (
         *check_arch_docs.MANDATORY_FILES,
@@ -117,6 +117,8 @@ def _copy_minimal_repo_fixture(dst_root: Path) -> None:
         dst = dst_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel, dst)
+    if include_evidence and (REPO_ROOT / "evidence").is_dir():
+        shutil.copytree(REPO_ROOT / "evidence", dst_root / "evidence")
 
 
 class ArchDocsConsistencyTests(unittest.TestCase):
@@ -485,18 +487,21 @@ BLOCKED
         )
         return json.loads(proc.stdout.decode("utf-8"))
 
-    def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
+    def _require_ucc_e6_verify_bin(self) -> Path:
         verifier_bin = self._resolve_ucc_e6_verify_bin()
         if verifier_bin is None:
-            if os.environ.get("CI"):
-                if os.environ.get("UCC_E6_VERIFY_BIN"):
-                    self.fail("UCC_E6_VERIFY_BIN set in CI but binary not found")
-                if os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
-                    self.fail(
-                        "ucc-e6-verify binary not found in CI "
-                        "(set UCC_E6_VERIFY_BIN or explicit opt-out UCC_ALLOW_SKIP_E6_VERIFY=1)"
-                    )
+            if os.environ.get("UCC_E6_VERIFY_BIN", "").strip():
+                self.fail("UCC_E6_VERIFY_BIN set but binary not found or not executable")
+            if os.environ.get("CI") and os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
+                self.fail(
+                    "ucc-e6-verify binary not found in CI "
+                    "(set UCC_E6_VERIFY_BIN or explicit opt-out UCC_ALLOW_SKIP_E6_VERIFY=1)"
+                )
             self.skipTest("ucc-e6-verify binary not prebuilt (set UCC_E6_VERIFY_BIN)")
+        return verifier_bin
+
+    def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
+        verifier_bin = self._require_ucc_e6_verify_bin()
 
         ed_seed = "42" * 32
         ml_seed = "a4" * 32
@@ -715,10 +720,11 @@ BLOCKED
             # 10. Path traversal & symlink escape FAIL
             outside_file = Path(tmp) / "outside.log"
             outside_file.write_bytes(b"outside")
-            escape_link = ev_dir / "escape.log"
-            escape_link.symlink_to(outside_file)
             self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "../outside.log"))
-            self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
+            if os.name != "nt":
+                escape_link = ev_dir / "escape.log"
+                escape_link.symlink_to(outside_file)
+                self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
 
             # 11. Real Git fixture: HEAD ancestor passes, nonexistent commit fails
             clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -1462,10 +1468,11 @@ BLOCKED
             ev_dir.mkdir(parents=True)
             outside = Path(tmp) / "outside.log"
             outside.write_bytes(b"outside")
-            escape_link = ev_dir / "escape.log"
-            escape_link.symlink_to(outside)
             self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "../outside.log"))
-            self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
+            if os.name != "nt":
+                escape_link = ev_dir / "escape.log"
+                escape_link.symlink_to(outside)
+                self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
 
             for legacy_ver in (1, 2):
                 anchors_path = ev_dir / f"anchors_v{legacy_ver}.json"
@@ -1869,16 +1876,17 @@ acceptance_tests = ["test_x"]
             self.assertIn("exec format error", err2)
 
         # 9. Symlinks skipped by check_firmware_leak_guard
-        with tempfile.TemporaryDirectory(prefix="ucc-symlink-") as td:
-            outside = Path(td) / "outside_secret.txt"
-            outside.write_bytes(b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "LEAK", 1) {}\n')
-            repo = Path(td) / "repo"
-            repo.mkdir()
-            link = repo / "docs" / "link.txt"
-            link.parent.mkdir(parents=True)
-            link.symlink_to(outside)
-            errors = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["docs/link.txt"])
-            self.assertEqual(errors, [])
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory(prefix="ucc-symlink-") as td:
+                outside = Path(td) / "outside_secret.txt"
+                outside.write_bytes(b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "LEAK", 1) {}\n')
+                repo = Path(td) / "repo"
+                repo.mkdir()
+                link = repo / "docs" / "link.txt"
+                link.parent.mkdir(parents=True)
+                link.symlink_to(outside)
+                errors = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["docs/link.txt"])
+                self.assertEqual(errors, [])
 
 
     def test_r6_round3_fixes(self) -> None:
@@ -2617,9 +2625,10 @@ acceptance_tests = ["test_x"]
             (outside / "secret.txt").write_bytes(b"ok")
             repo = Path(td) / "repo"
             repo.mkdir()
-            (repo / "linkdir").symlink_to(outside, target_is_directory=True)
-            errs_symdir = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["linkdir/secret.txt"])
-            self.assertTrue(any("outside repository root" in e for e in errs_symdir), errs_symdir)
+            if os.name != "nt":
+                (repo / "linkdir").symlink_to(outside, target_is_directory=True)
+                errs_symdir = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["linkdir/secret.txt"])
+                self.assertTrue(any("outside repository root" in e for e in errs_symdir), errs_symdir)
 
             (repo / "ok.txt").write_text("ok", encoding="utf-8")
             self.assertIsNone(check_arch_docs._resolve_repo_relative_file(repo, str(repo / "ok.txt")))
@@ -2737,7 +2746,6 @@ acceptance_tests = ["test_x"]
         with tempfile.TemporaryDirectory() as td:
             copy_root = Path(td) / "design_ev_repo"
             _copy_minimal_repo_fixture(copy_root)
-            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
             # Valid copy (non-git, so release_revision != HEAD) must pass design mode
             errs_ok = check_arch_docs.check_repo_consistency(copy_root, mode="design")
             self.assertEqual(errs_ok, [], errs_ok)
@@ -2990,7 +2998,6 @@ acceptance_tests = ["test_x"]
         with tempfile.TemporaryDirectory() as td:
             copy_root = Path(td) / "design_broken_ev"
             _copy_minimal_repo_fixture(copy_root)
-            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
             toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
             toml_text = toml_path.read_text(encoding="utf-8")
             toml_path.write_text(
@@ -3252,7 +3259,7 @@ UNBLOCKED only here
         if os.name != "nt":
             with tempfile.TemporaryDirectory() as td:
                 copy_root = Path(td) / "design_broken_ta"
-                _copy_minimal_repo_fixture(copy_root)
+                _copy_minimal_repo_fixture(copy_root, include_evidence=False)
                 (copy_root / "evidence").mkdir()
                 (copy_root / check_arch_docs.TRUST_ANCHORS_REL).symlink_to(
                     copy_root / "evidence" / "nonexistent_target.json"
@@ -3267,22 +3274,20 @@ UNBLOCKED only here
         with tempfile.TemporaryDirectory() as td:
             copy_root = Path(td) / "design_bad_suffix"
             _copy_minimal_repo_fixture(copy_root)
-            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
             toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
             toml_text = toml_path.read_text(encoding="utf-8")
-            stand_block_old = (
-                'id = "STAND.DRIVER"\n'
-            )
+            stand_block_old = 'id = "STAND.DRIVER"\n'
             self.assertIn(stand_block_old, toml_text)
             head, tail = toml_text.split(stand_block_old, 1)
-            tail = tail.replace('status = "open"', 'status = "verified"', 1)
-            tail = tail.replace('evidence_status = "required"', 'evidence_status = "verified"', 1)
-            tail = tail.replace(
+            block, sep, rest = tail.partition("\n[[requirement]]")
+            block = block.replace('status = "open"', 'status = "verified"', 1)
+            block = block.replace('evidence_status = "required"', 'evidence_status = "verified"', 1)
+            block = block.replace(
                 "evidence:evidence/STAND.DRIVER.evidence.json",
                 "evidence:evidence/STAND.DRIVER.json",
                 1,
             )
-            toml_path.write_text(head + stand_block_old + tail, encoding="utf-8")
+            toml_path.write_text(head + stand_block_old + block + sep + rest, encoding="utf-8")
             errs_design_suffix = check_arch_docs.check_repo_consistency(copy_root, mode="design")
             self.assertTrue(
                 any("must end with `.evidence.json`" in e for e in errs_design_suffix),
@@ -3507,6 +3512,1119 @@ UNBLOCKED only here
             bad_cs = _jp2_codestream(xsiz=16, ysiz=16, csiz=bad_csiz)
             bad_jp2c = struct.pack(">I", 8 + len(bad_cs)) + b"jp2c" + bad_cs
             self.assertFalse(check_arch_docs._is_valid_jp2_structure(jp2_sig + ftyp + jp2h_nc3 + bad_jp2c))
+
+
+    def test_r10_r6_asl_paired_single_quotes_embedded_png_in_large_images_and_design_evidence_guards(self) -> None:
+        # (a) Paired single quotes around commented ASL must not suppress comment stripping
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "paired_squote_def.txt").write_text(
+                "It's a Definition" + 'Block /* obf */ ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {} ' + "isn't it\n",
+                encoding="utf-8",
+            )
+            (repo / "paired_squote_ec.txt").write_text(
+                "It's an Operation" + "Region (/* ) */ EC0, EmbeddedControl, 0x00, 0x100) isn't it\n",
+                encoding="utf-8",
+            )
+            errs_sq = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=["paired_squote_def.txt", "paired_squote_ec.txt"],
+            )
+            self.assertTrue(
+                any("DefinitionBlock" in e and "paired_squote_def.txt" in e for e in errs_sq),
+                errs_sq,
+            )
+            self.assertTrue(
+                any("EmbeddedControl" in e and "paired_squote_ec.txt" in e for e in errs_sq),
+                errs_sq,
+            )
+
+        # (b) Embedded PNG with zTXt / iCCP / compressed iTXt inside >= 64 KiB .png, .ico, and .icns
+        ihdr_1x1 = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat_1x1 = zlib.compress(b"\x00\x10\x20\x30", level=9)
+        asl_secret = b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "ID", 1) {}'
+
+        def make_embed_png(chunk_type: bytes, payload: bytes) -> bytes:
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", ihdr_1x1)
+                + _png_chunk(chunk_type, payload)
+                + _png_chunk(b"IDAT", idat_1x1)
+                + _png_chunk(b"IEND", b"")
+            )
+
+        ztxt_png = make_embed_png(b"zTXt", b"note\x00\x00" + zlib.compress(asl_secret))
+        iccp_png = make_embed_png(b"iCCP", b"sRGB\x00\x00" + zlib.compress(asl_secret))
+        itxt_png = make_embed_png(b"iTXt", b"note\x00\x01\x00en\x00\x00" + zlib.compress(asl_secret))
+
+        # Build a valid >= 64 KiB outer PNG (256x256 RGB with level-0 stored IDAT) carrying an embedded PNG in tEXt
+        ihdr_256 = struct.pack(">IIBBBBB", 256, 256, 8, 2, 0, 0, 0)
+        raw_256 = (b"\x00" + (b"\x11\x22\x33" * 256)) * 256
+        idat_256 = zlib.compress(raw_256, level=0)
+
+        def make_big_outer_png(embedded: bytes) -> bytes:
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + _png_chunk(b"IHDR", ihdr_256)
+                + _png_chunk(b"tEXt", b"embed\x00" + embedded)
+                + _png_chunk(b"IDAT", idat_256)
+                + _png_chunk(b"IEND", b"")
+            )
+
+        big_png = make_big_outer_png(ztxt_png)
+        self.assertGreaterEqual(len(big_png), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertTrue(check_arch_docs._is_valid_png_structure(big_png, check_acpi=False))
+
+        outer_for_ico = make_big_outer_png(iccp_png)
+        big_ico = (
+            struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(outer_for_ico), 22)
+            + outer_for_ico
+        )
+        self.assertGreaterEqual(len(big_ico), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertTrue(check_arch_docs._is_valid_ico_structure(big_ico, check_acpi=False))
+
+        outer_for_icns = make_big_outer_png(itxt_png)
+        ic08_entry = b"ic08" + struct.pack(">I", 8 + len(outer_for_icns)) + outer_for_icns
+        big_icns = b"icns" + struct.pack(">I", 8 + len(ic08_entry)) + ic08_entry
+        self.assertGreaterEqual(len(big_icns), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        self.assertTrue(check_arch_docs._is_valid_icns_structure(big_icns, check_acpi=False))
+
+        # Also verify start_offset scanning handles repeated PNG signatures without slicing
+        repeated_sigs = (b"\x89PNG\r\n\x1a\n" * 512) + ztxt_png
+        self.assertIsNotNone(
+            check_arch_docs._scan_png_compressed_metadata_for_leaks(
+                repeated_sigs, start_offset=512 * 8
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "assets").mkdir()
+            (repo / "assets/big_embed.png").write_bytes(big_png)
+            (repo / "assets/big_embed.ico").write_bytes(big_ico)
+            (repo / "assets/big_embed.icns").write_bytes(big_icns)
+            errs_big = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=[
+                    "assets/big_embed.png",
+                    "assets/big_embed.ico",
+                    "assets/big_embed.icns",
+                ],
+            )
+            self.assertTrue(any("zTXt" in e and "big_embed.png" in e for e in errs_big), errs_big)
+            self.assertTrue(any("iCCP" in e and "big_embed.ico" in e for e in errs_big), errs_big)
+            self.assertTrue(any("iTXt" in e and "big_embed.icns" in e for e in errs_big), errs_big)
+
+        # (c) mode="design" with deleted evidence/trust_anchors.json while .evidence.json is referenced
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "design_missing_ta"
+            _copy_minimal_repo_fixture(copy_root)
+            (copy_root / check_arch_docs.TRUST_ANCHORS_REL).unlink()
+            errs_missing_ta = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("missing trust anchors" in e for e in errs_missing_ta),
+                errs_missing_ta,
+            )
+
+        # (d) mode="design" verified requirement with non-.evidence.json path without evidence: prefix
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "design_bad_suffix_no_prefix"
+            _copy_minimal_repo_fixture(copy_root)
+            toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
+            toml_text = toml_path.read_text(encoding="utf-8")
+            stand_block_old = 'id = "STAND.DRIVER"\n'
+            self.assertIn(stand_block_old, toml_text)
+            head, tail = toml_text.split(stand_block_old, 1)
+            block, sep, rest = tail.partition("\n[[requirement]]")
+            block = block.replace('status = "open"', 'status = "verified"', 1)
+            block = block.replace('evidence_status = "required"', 'evidence_status = "verified"', 1)
+            block = block.replace(
+                "evidence:evidence/STAND.DRIVER.evidence.json",
+                "evidence/STAND.DRIVER.json",
+                1,
+            )
+            toml_path.write_text(head + stand_block_old + block + sep + rest, encoding="utf-8")
+            errs_no_prefix = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("must end with `.evidence.json`" in e and "STAND.DRIVER" in e for e in errs_no_prefix),
+                errs_no_prefix,
+            )
+
+
+    def test_round11_audit_regressions(self) -> None:
+        """Round 11 audit regressions:
+        (1) mode="design" verified requirement rejects missing, non-list, empty, non-string, or blank evidence;
+        (2) outer >= 64 KiB PNG and embedded PNG share a single cumulative LEAK_GUARD_MAX_BINARY_BYTES metadata budget;
+        (3) _read_utf8_text catches (OSError, UnicodeDecodeError) and check_repo_consistency reports diagnostic errors;
+        (4) _normalize_asl_bytes secondary /* ... */ strip defeats unpaired-quote suppression;
+        (5) duplicate ## Cxx headings in ARCHITECTURE_CONTRACTS.md and ## G-* headings in FINAL_ROADMAP.md are reported.
+        """
+        # (1) Design-mode verified requirement with empty / non-list / non-string / blank evidence
+        evidence_mutations = (
+            ("empty_list", 'evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]', "evidence = []", "non-empty `evidence` list"),
+            ("non_list", 'evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]', 'evidence = "evidence/STAND.DRIVER.evidence.json"', "non-empty `evidence` list"),
+            ("missing_key", 'evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]', "", "non-empty `evidence` list"),
+            ("blank_entry", 'evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]', 'evidence = ["   "]', "non-empty strings"),
+            ("non_string_entry", 'evidence = ["evidence:evidence/STAND.DRIVER.evidence.json"]', "evidence = [123]", "non-empty strings"),
+        )
+        for case_name, old_ev, new_ev, expected_substr in evidence_mutations:
+            with self.subTest(design_evidence=case_name), tempfile.TemporaryDirectory() as td:
+                copy_root = Path(td) / f"design_{case_name}"
+                _copy_minimal_repo_fixture(copy_root)
+                toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
+                toml_text = toml_path.read_text(encoding="utf-8")
+                stand_block_old = 'id = "STAND.DRIVER"\n'
+                self.assertIn(stand_block_old, toml_text)
+                head, tail = toml_text.split(stand_block_old, 1)
+                block, sep, rest = tail.partition("\n[[requirement]]")
+                self.assertIn(old_ev, block)
+                block = block.replace('status = "open"', 'status = "verified"', 1)
+                block = block.replace('evidence_status = "required"', 'evidence_status = "verified"', 1)
+                block = block.replace(old_ev, new_ev, 1)
+                toml_path.write_text(head + stand_block_old + block + sep + rest, encoding="utf-8")
+                errs = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+                self.assertTrue(
+                    any(
+                        "Design evidence check" in e and "STAND.DRIVER" in e and expected_substr in e
+                        for e in errs
+                    ),
+                    (case_name, errs),
+                )
+
+        # (2) Outer >= 64 KiB PNG + embedded PNG share cumulative LEAK_GUARD_MAX_BINARY_BYTES metadata budget
+        ihdr_1x1 = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat_1x1 = zlib.compress(b"\x00\x10\x20\x30", level=9)
+        inner_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_1x1)
+            + _png_chunk(b"zTXt", b"note\x00\x00" + zlib.compress(b"A" * (40 * 1024)))
+            + _png_chunk(b"IDAT", idat_1x1)
+            + _png_chunk(b"IEND", b"")
+        )
+        ihdr_256 = struct.pack(">IIBBBBB", 256, 256, 8, 2, 0, 0, 0)
+        raw_256 = (b"\x00" + (b"\x11\x22\x33" * 256)) * 256
+        idat_256 = zlib.compress(raw_256, level=0)
+        outer_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_256)
+            + _png_chunk(b"tEXt", b"pad\x00" + (b"B" * (30 * 1024)))
+            + _png_chunk(b"tEXt", b"embed\x00" + inner_png)
+            + _png_chunk(b"IDAT", idat_256)
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertGreaterEqual(len(outer_png), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        # Outer PNG alone is valid (< 64 KiB metadata) and inner PNG alone is < 64 KiB metadata
+        self.assertTrue(check_arch_docs._is_valid_png_structure(outer_png, check_acpi=False))
+        self.assertIsNone(check_arch_docs._scan_png_compressed_metadata_for_leaks(inner_png))
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "assets").mkdir()
+            (repo / "assets/shared_budget.png").write_bytes(outer_png)
+            errs_png = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=["assets/shared_budget.png"],
+            )
+            self.assertTrue(
+                any("shared_budget.png" in e and "metadata" in e for e in errs_png),
+                errs_png,
+            )
+
+        # (3) _read_utf8_text handles OSError and UnicodeDecodeError gracefully in check_repo_consistency
+        with tempfile.TemporaryDirectory() as td:
+            helper_errs: list[str] = []
+            self.assertIsNone(
+                check_arch_docs._read_utf8_text(Path(td) / "missing.md", "missing.md", helper_errs)
+            )
+            self.assertTrue(any("missing.md" in e for e in helper_errs), helper_errs)
+
+            copy_root = Path(td) / "bad_utf8_repo"
+            _copy_minimal_repo_fixture(copy_root)
+            (copy_root / check_arch_docs.PLAN_REL).write_bytes(b"\xff\xfe\xfd")
+            (copy_root / check_arch_docs.CONTRACTS_REL).write_bytes(b"\xff\xfe\xfd")
+            (copy_root / "README.md").write_bytes(b"\xff\xfe\xfd")
+            errs_utf8 = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("Failed to read UTF-8 text" in e and check_arch_docs.PLAN_REL in e for e in errs_utf8),
+                errs_utf8,
+            )
+            self.assertTrue(
+                any("Failed to read UTF-8 text" in e and check_arch_docs.CONTRACTS_REL in e for e in errs_utf8),
+                errs_utf8,
+            )
+            self.assertTrue(
+                any("Failed to read UTF-8 text" in e and "README.md" in e for e in errs_utf8),
+                errs_utf8,
+            )
+
+        # (4) _normalize_asl_bytes secondary block-comment strip defeats unpaired-quote suppression
+        unpaired_def = b'"unpaired ' + b"Definition" + b'Block/*comment*/("dsdt.aml", 2, "OEM", "TBL", 1)\n'
+        unpaired_ec = b'"unpaired ' + b"Operation" + b'Region/*comment*/(EC0, EmbeddedControl, 0x00, 0xFF)\n'
+        cleanroom_mixed = (
+            b"Operation" + b"Region (EC0, EmbeddedControl, 0x00, 0xFF)\n"
+            + unpaired_def
+        )
+        self.assertTrue(
+            check_arch_docs._has_asl_definition_block(*check_arch_docs._normalize_asl_bytes(unpaired_def))
+        )
+        self.assertTrue(
+            check_arch_docs._has_asl_operation_region_ec(*check_arch_docs._normalize_asl_bytes(unpaired_ec))
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "unpaired_def.txt").write_bytes(unpaired_def)
+            (repo / "unpaired_ec.txt").write_bytes(unpaired_ec)
+            (repo / "tools/cleanroom-stubs").mkdir(parents=True)
+            (repo / "tools/cleanroom-stubs/mixed.dsl").write_bytes(cleanroom_mixed)
+            errs_asl = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=[
+                    "unpaired_def.txt",
+                    "unpaired_ec.txt",
+                    "tools/cleanroom-stubs/mixed.dsl",
+                ],
+            )
+            self.assertTrue(
+                any("DefinitionBlock" in e and "unpaired_def.txt" in e for e in errs_asl),
+                errs_asl,
+            )
+            self.assertTrue(
+                any("EmbeddedControl" in e and "unpaired_ec.txt" in e for e in errs_asl),
+                errs_asl,
+            )
+            self.assertTrue(
+                any("DefinitionBlock" in e and "tools/cleanroom-stubs/mixed.dsl" in e for e in errs_asl),
+                errs_asl,
+            )
+
+        # (5) Duplicate ## Cxx headings in ARCHITECTURE_CONTRACTS.md and ## G-* headings in FINAL_ROADMAP.md
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "dup_headings"
+            _copy_minimal_repo_fixture(copy_root)
+            contracts_path = copy_root / check_arch_docs.CONTRACTS_REL
+            contracts_path.write_text(
+                contracts_path.read_text(encoding="utf-8") + "\n## C01 Duplicate Contract\n",
+                encoding="utf-8",
+            )
+            roadmap_path = copy_root / check_arch_docs.ROADMAP_REL
+            first_gate = sorted(self._LIVE_GATES)[0]
+            roadmap_path.write_text(
+                roadmap_path.read_text(encoding="utf-8") + f"\n## {first_gate}\n",
+                encoding="utf-8",
+            )
+            errs_dup = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("duplicate contract heading" in e and "C01" in e for e in errs_dup),
+                errs_dup,
+            )
+            self.assertTrue(
+                any("duplicate roadmap gate heading" in e and first_gate in e for e in errs_dup),
+                errs_dup,
+            )
+
+
+    def test_round12_audit_regressions(self) -> None:
+        """Round 12 audit regressions:
+        (1) Cross-container JPEG/WebP/ICO/ICNS + embedded PNG share a single LEAK_GUARD_MAX_BINARY_BYTES metadata cap;
+        (2) _normalize_asl_bytes secondary fallback strips // line comments even after an unpaired quote;
+        (3) mode="design" rejects malformed `evidence:` entries on unverified requirements;
+        (4) Negative tests for < 13 contracts, < 20 roadmap gates, and missing/contradictory v1.1 ADR docs;
+        (5) main() safely prints stderr diagnostics containing lone surrogates via backslashreplace.
+        """
+        # (1) Shared outer-container + embedded-PNG metadata budget
+        ihdr_1x1 = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat_1x1 = zlib.compress(b"\x00\x10\x20\x30", level=9)
+        inner_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_1x1)
+            + _png_chunk(b"zTXt", b"note\x00\x00" + zlib.compress(b"A" * (40 * 1024)))
+            + _png_chunk(b"IDAT", idat_1x1)
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertIsNone(check_arch_docs._scan_png_compressed_metadata_for_leaks(inner_png))
+
+        # (1a) JPEG with ~30 KiB COM metadata + embedded PNG (40 KiB zTXt) + valid scan data >= 64 KiB
+        com_payload = (b"J" * (30 * 1024)) + inner_png
+        com_seg = b"\xff\xfe" + struct.pack(">H", len(com_payload) + 2) + com_payload
+        jpeg_data = (
+            b"\xff\xd8"
+            + com_seg
+            + _jpeg_sof0(height=256, width=256, nf=1)
+            + _jpeg_sos(ns=1)
+            + (b"\x11" * (40 * 1024))
+            + b"\xff\xd9"
+        )
+        self.assertGreaterEqual(len(jpeg_data), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        jpeg_budget = [0]
+        self.assertTrue(
+            check_arch_docs._is_valid_jpeg_structure(jpeg_data, check_acpi=False, metadata_budget=jpeg_budget)
+        )
+        self.assertGreaterEqual(jpeg_budget[0], 30 * 1024)
+
+        # (1b) WebP with ~30 KiB EXIF metadata + embedded PNG (40 KiB zTXt) + valid VP8 bitstream >= 64 KiB
+        exif_payload = (b"W" * (30 * 1024)) + inner_png
+        exif_pad = b"\x00" if (len(exif_payload) & 1) else b""
+        exif_chunk = b"EXIF" + struct.pack("<I", len(exif_payload)) + exif_payload + exif_pad
+        vp8_payload = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", 256, 256) + (b"\x22" * (40 * 1024))
+        vp8_pad = b"\x00" if (len(vp8_payload) & 1) else b""
+        vp8_chunk = b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload + vp8_pad
+        webp_body = b"WEBP" + exif_chunk + vp8_chunk
+        webp_data = b"RIFF" + struct.pack("<I", len(webp_body)) + webp_body
+        self.assertGreaterEqual(len(webp_data), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        webp_budget = [0]
+        self.assertTrue(
+            check_arch_docs._is_valid_webp_structure(webp_data, check_acpi=False, metadata_budget=webp_budget)
+        )
+        self.assertGreaterEqual(webp_budget[0], 30 * 1024)
+
+        # (1c) ICO with valid PNG entry (30 KiB tEXt) + valid 128x128 32bpp DIB entry embedding inner_png
+        ico_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_1x1)
+            + _png_chunk(b"tEXt", b"k\x00" + (b"I" * (30 * 1024)))
+            + _png_chunk(b"IDAT", idat_1x1)
+            + _png_chunk(b"IEND", b"")
+        )
+        dib_w, dib_h = 128, 128
+        dib_hdr = struct.pack("<IiiHHIIiiII", 40, dib_w, dib_h * 2, 1, 32, 0, 0, 0, 0, 0, 0)
+        xor_size = dib_w * dib_h * 4
+        and_size = ((dib_w + 31) // 32) * 4 * dib_h
+        dib_pixels = inner_png + (b"\x00" * (xor_size - len(inner_png))) + (b"\x00" * and_size)
+        ico_dib = dib_hdr + dib_pixels
+        dir_end = 6 + 2 * 16
+        ico_entry1 = struct.pack("<BBBBHHII", 1, 1, 0, 0, 1, 32, len(ico_png), dir_end)
+        ico_entry2 = struct.pack("<BBBBHHII", dib_w, dib_h, 0, 0, 1, 32, len(ico_dib), dir_end + len(ico_png))
+        ico_data = b"\x00\x00\x01\x00" + struct.pack("<H", 2) + ico_entry1 + ico_entry2 + ico_png + ico_dib
+        self.assertGreaterEqual(len(ico_data), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        ico_budget = [0]
+        self.assertTrue(
+            check_arch_docs._is_valid_ico_structure(ico_data, check_acpi=False, metadata_budget=ico_budget)
+        )
+        self.assertGreaterEqual(ico_budget[0], 30 * 1024)
+
+        # (1d) ICNS with 32 KiB ih32 legacy element (embedding inner_png) + valid 256x256 ic07 PNG >= 64 KiB
+        ih32_payload = inner_png + (b"\x33" * (32 * 1024 - len(inner_png)))
+        ih32_elem = b"ih32" + struct.pack(">I", 8 + len(ih32_payload)) + ih32_payload
+        ic07_png = _make_valid_png(128, 128, compress_level=0)
+        ic07_elem = b"ic07" + struct.pack(">I", 8 + len(ic07_png)) + ic07_png
+        icns_body = ih32_elem + ic07_elem
+        icns_data = b"icns" + struct.pack(">I", 8 + len(icns_body)) + icns_body
+        self.assertGreaterEqual(len(icns_data), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        icns_budget = [0]
+        self.assertTrue(
+            check_arch_docs._is_valid_icns_structure(icns_data, check_acpi=False, metadata_budget=icns_budget)
+        )
+        self.assertGreaterEqual(icns_budget[0], 32 * 1024)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "assets").mkdir()
+            cases = (
+                ("assets/cross.jpg", jpeg_data),
+                ("assets/cross.webp", webp_data),
+                ("assets/cross.ico", ico_data),
+                ("assets/cross.icns", icns_data),
+            )
+            for rel, blob in cases:
+                (repo / rel).write_bytes(blob)
+            errs_cross = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=[rel for rel, _ in cases],
+            )
+            for rel, _ in cases:
+                self.assertTrue(
+                    any(rel in e and "metadata" in e for e in errs_cross),
+                    (rel, errs_cross),
+                )
+
+        # (2) _normalize_asl_bytes secondary fallback strips // comments even after unpaired quote
+        unpaired_line_def = (
+            b'"unpaired ' + b"Definition" + b'Block // comment "\n("dsdt.aml", 2, "OEM", "TBL", 1)\n'
+        )
+        unpaired_line_ec = (
+            b'"unpaired ' + b"Operation" + b'Region // comment "\n(EC0, EmbeddedControl, 0x00, 0xFF)\n'
+        )
+        self.assertTrue(
+            check_arch_docs._has_asl_definition_block(*check_arch_docs._normalize_asl_bytes(unpaired_line_def))
+        )
+        self.assertTrue(
+            check_arch_docs._has_asl_operation_region_ec(*check_arch_docs._normalize_asl_bytes(unpaired_line_ec))
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "unpaired_line_def.txt").write_bytes(unpaired_line_def)
+            (repo / "unpaired_line_ec.txt").write_bytes(unpaired_line_ec)
+            errs_line = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=["unpaired_line_def.txt", "unpaired_line_ec.txt"],
+            )
+            self.assertTrue(
+                any("DefinitionBlock" in e and "unpaired_line_def.txt" in e for e in errs_line),
+                errs_line,
+            )
+            self.assertTrue(
+                any("EmbeddedControl" in e and "unpaired_line_ec.txt" in e for e in errs_line),
+                errs_line,
+            )
+
+        # (3) mode="design" rejects malformed `evidence:` entry on an UNVERIFIED requirement
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "design_unverified_bad_ev"
+            _copy_minimal_repo_fixture(copy_root)
+            # Baseline minimal fixture (including copied evidence/) passes design mode
+            self.assertEqual(check_arch_docs.check_repo_consistency(copy_root, mode="design"), [])
+            toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
+            toml_text = toml_path.read_text(encoding="utf-8")
+            stand_block_old = 'id = "STAND.DRIVER"\n'
+            self.assertIn(stand_block_old, toml_text)
+            head, tail = toml_text.split(stand_block_old, 1)
+            block, sep, rest = tail.partition("\n[[requirement]]")
+            self.assertIn('status = "open"', block)
+            self.assertIn('evidence_status = "required"', block)
+            block = block.replace(
+                "evidence:evidence/STAND.DRIVER.evidence.json",
+                "evidence:evidence/STAND.DRIVER.json",
+                1,
+            )
+            toml_path.write_text(head + stand_block_old + block + sep + rest, encoding="utf-8")
+            errs_unverified = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any(
+                    "Design evidence check" in e
+                    and "STAND.DRIVER" in e
+                    and "must end with `.evidence.json`" in e
+                    for e in errs_unverified
+                ),
+                errs_unverified,
+            )
+
+        # (4a) Negative test: < 13 contracts in ARCHITECTURE_CONTRACTS.md
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "few_contracts"
+            _copy_minimal_repo_fixture(copy_root)
+            contracts_path = copy_root / check_arch_docs.CONTRACTS_REL
+            contracts_path.write_text(
+                "## C01 Contract One\n## C02 Contract Two\n",
+                encoding="utf-8",
+            )
+            errs_contracts = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("expected >= 13 contracts" in e for e in errs_contracts),
+                errs_contracts,
+            )
+
+        # (4b) Negative test: < 20 roadmap gates in FINAL_ROADMAP.md
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "few_gates"
+            _copy_minimal_repo_fixture(copy_root)
+            roadmap_path = copy_root / check_arch_docs.ROADMAP_REL
+            roadmap_path.write_text(
+                "## G-PROCESS\n## G-FENCE\n",
+                encoding="utf-8",
+            )
+            errs_gates = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("expected >= 20 gate headings, found 2." in e for e in errs_gates),
+                errs_gates,
+            )
+
+        # (4c) Negative tests: missing and contradictory v1.1 ADR / feasibility docs
+        v11_docs = (
+            "docs/rust/execution/decisions/ADR-15a-clock-boot-id-and-execution-ports.md",
+            "docs/rust/execution/decisions/ADR-15b-sim-runtime-numerics-and-world-snapshot.md",
+            "docs/rust/execution/decisions/ADR-16-kernel-deadman-switch-and-os-isolation.md",
+            "docs/architecture/PHASE_0B_FEASIBILITY_REPORT.md",
+        )
+        forbidden_phrase = check_arch_docs.FORBIDDEN_CONTRADICTION_PHRASES[0]
+        for rel in v11_docs:
+            with self.subTest(v11_missing=rel), tempfile.TemporaryDirectory() as td:
+                copy_root = Path(td) / "missing_v11"
+                _copy_minimal_repo_fixture(copy_root)
+                (copy_root / rel).unlink()
+                errs_missing = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+                self.assertTrue(
+                    any("Missing required v1.1 architecture doc" in e and rel in e for e in errs_missing),
+                    (rel, errs_missing),
+                )
+            with self.subTest(v11_contradiction=rel), tempfile.TemporaryDirectory() as td:
+                copy_root = Path(td) / "contradict_v11"
+                _copy_minimal_repo_fixture(copy_root)
+                doc_path = copy_root / rel
+                doc_path.write_text(
+                    doc_path.read_text(encoding="utf-8") + f"\n{forbidden_phrase}\n",
+                    encoding="utf-8",
+                )
+                errs_contra = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+                self.assertTrue(
+                    any("contains forbidden contradiction phrase" in e and rel in e for e in errs_contra),
+                    (rel, errs_contra),
+                )
+
+        # (5) main() safely prints stderr diagnostics containing lone surrogates
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                check_arch_docs,
+                "check_repo_consistency",
+                return_value=["Leak-Guard (B5): invalid path `bad\udcffname.bin`."],
+            ),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc = check_arch_docs.main(["--repo-root", str(REPO_ROOT)])
+        self.assertEqual(rc, 1)
+        stderr_out = stderr_buf.getvalue()
+        self.assertIn("\\udcff", stderr_out)
+        stderr_out.encode("utf-8")
+
+    def test_round13_ico_single_png_metadata_no_double_count_and_old_plan_symlink(self) -> None:
+        # >= 64 KiB .ico with a single 35 KiB PNG metadata chunk must pass without double-counting
+        ihdr_128 = struct.pack(">IIBBBBB", 128, 128, 8, 6, 0, 0, 0)
+        raw_128 = (b"\x00" + (b"\x01\x02\x03\x04" * 128)) * 128
+        idat_128 = zlib.compress(raw_128, level=0)
+        ico_png_35k = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_128)
+            + _png_chunk(b"tEXt", b"k\x00" + (b"I" * (35 * 1024)))
+            + _png_chunk(b"IDAT", idat_128)
+            + _png_chunk(b"IEND", b"")
+        )
+        dir_end = 6 + 16
+        ico_entry = struct.pack("<BBBBHHII", 128, 128, 0, 0, 1, 32, len(ico_png_35k), dir_end)
+        ico_35k = b"\x00\x00\x01\x00" + struct.pack("<H", 1) + ico_entry + ico_png_35k
+        self.assertGreaterEqual(len(ico_35k), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+
+        ico_budget = [0]
+        ico_png_offsets: set[int] = set()
+        self.assertTrue(
+            check_arch_docs._has_valid_image_magic(
+                ".ico",
+                ico_35k,
+                check_acpi=False,
+                metadata_budget=ico_budget,
+                validated_png_offsets=ico_png_offsets,
+            )
+        )
+        self.assertEqual(ico_png_offsets, {dir_end})
+        self.assertGreaterEqual(ico_budget[0], 35 * 1024)
+        self.assertLess(ico_budget[0], check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "assets").mkdir()
+            (repo / "assets/single_meta.ico").write_bytes(ico_35k)
+            errs = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=["assets/single_meta.ico"],
+            )
+            self.assertEqual(errs, [])
+
+        # Dangling symlink at docs/architecture/OLD_PLAN_NAME is also caught
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as td:
+                copy_root = Path(td) / "old_plan_symlink"
+                _copy_minimal_repo_fixture(copy_root)
+                old_link = copy_root / "docs/architecture" / check_arch_docs.OLD_PLAN_NAME
+                old_link.symlink_to("nonexistent_target.md")
+                self.assertFalse(old_link.exists())
+                self.assertTrue(old_link.is_symlink())
+                errs_link = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+                self.assertTrue(
+                    any("Old versioned plan file still exists" in e for e in errs_link),
+                    errs_link,
+                )
+
+
+    def test_round14_nested_png_in_ztxt_asl_oversized_and_depth_limit(self) -> None:
+        def _png_with_ztxt(ztxt_payload: bytes) -> bytes:
+            base = _make_valid_png(1, 1)
+            iend = _png_chunk(b"IEND", b"")
+            assert base.endswith(iend)
+            ztxt = _png_chunk(b"zTXt", b"k\x00\x00" + zlib.compress(ztxt_payload, level=9))
+            return base[:-len(iend)] + ztxt + iend
+
+        # 1. Nested PNG inside zTXt carrying ASL signature is rejected
+        asl_payload = b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "LEAK", 1) {}\n'
+        inner_asl_png = _png_with_ztxt(asl_payload)
+        outer_asl_png = _png_with_ztxt(inner_asl_png)
+        err_asl = check_arch_docs._scan_png_compressed_metadata_for_leaks(outer_asl_png)
+        self.assertIsNotNone(err_asl)
+        self.assertIn("ACPI/ASL", err_asl or "")
+        self.assertFalse(check_arch_docs._is_valid_png_structure(outer_asl_png))
+
+        # 2. Nested PNG inside zTXt carrying >64 KiB decompressed metadata is rejected
+        inner_big_png = _png_with_ztxt(b"A" * (check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES + 1024))
+        outer_big_png = _png_with_ztxt(inner_big_png)
+        self.assertLess(len(inner_big_png), 1024)
+        err_big = check_arch_docs._scan_png_compressed_metadata_for_leaks(outer_big_png)
+        self.assertIsNotNone(err_big)
+        self.assertFalse(check_arch_docs._is_valid_png_structure(outer_big_png))
+
+        # 3. Exceeding max_depth=4 fails closed
+        nested = _make_valid_png(1, 1)
+        for _ in range(5):
+            nested = _png_with_ztxt(nested)
+        err_depth = check_arch_docs._scan_png_compressed_metadata_for_leaks(nested)
+        self.assertIsNotNone(err_depth)
+        self.assertIn("recursion depth", err_depth or "")
+        self.assertFalse(check_arch_docs._is_valid_png_structure(nested))
+
+        # 4. Benign depth-1 nested PNG passes
+        benign_outer = _png_with_ztxt(_png_with_ztxt(b"harmless nested note"))
+        self.assertIsNone(check_arch_docs._scan_png_compressed_metadata_for_leaks(benign_outer))
+        self.assertTrue(check_arch_docs._is_valid_png_structure(benign_outer))
+
+    def test_round14_dod_arithmetic_duplicate_headings(self) -> None:
+        base_plan = (
+            "### 5.1. Definition of Done (2 пунктов)\n"
+            "1. **Group A (2):** items\n"
+            "#### 5.1.1. Gate policy\n"
+            "Status must remain BLOCKED until verified.\n"
+        )
+        self.assertEqual(check_arch_docs.check_dod_arithmetic(base_plan), [])
+
+        dup_s51 = base_plan + "\n### 5.1. Duplicate Section (2 пунктов)\n"
+        errs_s51 = check_arch_docs.check_dod_arithmetic(dup_s51)
+        self.assertTrue(any("Duplicate §5.1 heading" in e for e in errs_s51), errs_s51)
+
+        dup_s511 = base_plan + "\n#### 5.1.1. Duplicate Gate Policy\nBLOCKED\n"
+        errs_s511 = check_arch_docs.check_dod_arithmetic(dup_s511)
+        self.assertTrue(any("Duplicate §5.1.1 heading" in e for e in errs_s511), errs_s511)
+
+    def test_round14_untested_failure_branches(self) -> None:
+        # 1. parse_writestate_variants missing enum & missing required variants
+        with self.assertRaises(ValueError):
+            check_arch_docs.parse_writestate_variants("# No enum here\n")
+
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "missing_enum"
+            _copy_minimal_repo_fixture(copy_root)
+            plan_path = copy_root / check_arch_docs.PLAN_REL
+            plan_orig = plan_path.read_text(encoding="utf-8")
+            plan_path.write_text(plan_orig.replace("pub enum WriteState", "pub enum OtherState"), encoding="utf-8")
+            errs_missing_enum = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("Could not locate `pub enum WriteState`" in e for e in errs_missing_enum),
+                errs_missing_enum,
+            )
+
+            copy_root2 = Path(td) / "missing_variant"
+            _copy_minimal_repo_fixture(copy_root2)
+            plan_path2 = copy_root2 / check_arch_docs.PLAN_REL
+            plan_path2.write_text(
+                plan_orig.replace("CompensationConflict,", "// removed"),
+                encoding="utf-8",
+            )
+            errs_missing_var = check_arch_docs.check_repo_consistency(copy_root2, mode="design")
+            self.assertTrue(
+                any("WriteState missing required variants" in e and "CompensationConflict" in e for e in errs_missing_var),
+                errs_missing_var,
+            )
+
+        # 2. check_traceability_graph: duplicate id, non-table entry, missing string id
+        valid_contracts, valid_gates = self._valid_contracts_and_gates()
+        live_toml = self._load_live_toml()
+        first_req = copy.deepcopy(live_toml["requirement"][0])
+        bad_reqs = [
+            "not-a-table",
+            {"id": ""},
+            {"id": 123},
+            first_req,
+            copy.deepcopy(first_req),
+        ]
+        errs_trace = check_arch_docs.check_traceability_graph(
+            {"requirement": bad_reqs}, valid_contracts, valid_gates
+        )
+        self.assertTrue(any("is not a table" in e for e in errs_trace), errs_trace)
+        self.assertTrue(any("missing string `id`" in e for e in errs_trace), errs_trace)
+        self.assertTrue(any(f"duplicate requirement id `{first_req['id']}`" in e for e in errs_trace), errs_trace)
+
+        # 3. check_repo_consistency: malformed TOML, invalid trust_anchors.json in design mode,
+        #    missing crates/xtask/src/main.rs, parse_versioned_manifests_count missing constant,
+        #    MIGRATION_REL manifest-count mismatch
+        with self.assertRaises(ValueError):
+            check_arch_docs.parse_versioned_manifests_count("fn main() {}")
+
+        with tempfile.TemporaryDirectory() as td:
+            # 3a. Malformed TOML
+            r_toml = Path(td) / "bad_toml"
+            _copy_minimal_repo_fixture(r_toml)
+            (r_toml / check_arch_docs.TRACEABILITY_REL).write_text("[[requirement]\n broken =", encoding="utf-8")
+            errs_toml = check_arch_docs.check_repo_consistency(r_toml, mode="design")
+            self.assertTrue(any("Failed to parse" in e for e in errs_toml), errs_toml)
+
+            # 3b. Invalid trust_anchors.json in mode="design"
+            r_ta = Path(td) / "bad_ta"
+            _copy_minimal_repo_fixture(r_ta)
+            (r_ta / check_arch_docs.TRUST_ANCHORS_REL).write_text("{not valid json", encoding="utf-8")
+            errs_ta = check_arch_docs.check_repo_consistency(r_ta, mode="design")
+            self.assertTrue(any("Design evidence check:" in e and "invalid trust anchors JSON" in e for e in errs_ta), errs_ta)
+
+            # 3c. Missing crates/xtask/src/main.rs
+            r_xtask = Path(td) / "missing_xtask"
+            _copy_minimal_repo_fixture(r_xtask)
+            (r_xtask / check_arch_docs.XTASK_MAIN_REL).unlink()
+            errs_xtask = check_arch_docs.check_repo_consistency(r_xtask, mode="design")
+            self.assertTrue(
+                any(f"Missing {check_arch_docs.XTASK_MAIN_REL}" in e for e in errs_xtask),
+                errs_xtask,
+            )
+
+            # 3d. Missing VERSIONED_MANIFESTS constant in crates/xtask/src/main.rs
+            r_const = Path(td) / "missing_const"
+            _copy_minimal_repo_fixture(r_const)
+            (r_const / check_arch_docs.XTASK_MAIN_REL).write_text("fn main() {}\n", encoding="utf-8")
+            errs_const = check_arch_docs.check_repo_consistency(r_const, mode="design")
+            self.assertTrue(
+                any("Could not locate `const VERSIONED_MANIFESTS`" in e for e in errs_const),
+                errs_const,
+            )
+
+            # 3e. MIGRATION_REL manifest-count mismatch
+            r_mig = Path(td) / "mig_mismatch"
+            _copy_minimal_repo_fixture(r_mig)
+            mig_path = r_mig / check_arch_docs.MIGRATION_REL
+            mig_text = mig_path.read_text(encoding="utf-8")
+            live_count = check_arch_docs.parse_versioned_manifests_count(
+                (r_mig / check_arch_docs.XTASK_MAIN_REL).read_text(encoding="utf-8")
+            )
+            mig_path.write_text(
+                mig_text.replace(f"{live_count} версионируемых манифестов", "999 версионируемых манифестов")
+                .replace(f"{live_count} манифестов", "999 манифестов")
+                .replace(f"`{live_count}` манифестов", "`999` манифестов"),
+                encoding="utf-8",
+            )
+            errs_mig = check_arch_docs.check_repo_consistency(r_mig, mode="design")
+            self.assertTrue(
+                any(check_arch_docs.MIGRATION_REL in e and f"missing `{live_count} манифестов` reference" in e for e in errs_mig),
+                errs_mig,
+            )
+
+        # 4. check_release_evidence_gate: unsupported target_release, repo_root=None with valid .evidence.json,
+        #    explicit trust_anchors_path
+        minimal_verified_toml = {
+            "requirement": [
+                {
+                    "id": "A01-01",
+                    "release": "1.2.0",
+                    "status": "verified",
+                    "evidence_status": "verified",
+                    "evidence": ["evidence/a01.evidence.json"],
+                }
+            ]
+        }
+        errs_unsup = check_arch_docs.check_release_evidence_gate(minimal_verified_toml, "9.9.9")
+        self.assertTrue(any("Unsupported target release `9.9.9`" in e for e in errs_unsup), errs_unsup)
+
+        errs_no_root = check_arch_docs.check_release_evidence_gate(
+            minimal_verified_toml, "1.2.0", repo_root=None
+        )
+        self.assertTrue(
+            any("`repo_root` is required to verify signed evidence artifacts" in e for e in errs_no_root),
+            errs_no_root,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td) / "repo"
+            (tmp_root / "evidence").mkdir(parents=True)
+            custom_ta = Path(td) / "custom_trust_anchors.json"
+            custom_ta.write_text(json.dumps({"schema_version": 2, "signers": []}), encoding="utf-8")
+            errs_explicit_ta = check_arch_docs.check_release_evidence_gate(
+                minimal_verified_toml,
+                "1.2.0",
+                repo_root=tmp_root,
+                trust_anchors_path=custom_ta,
+            )
+            self.assertTrue(
+                any("unsupported trust anchors schema_version" in e and str(custom_ta) in e for e in errs_explicit_ta),
+                errs_explicit_ta,
+            )
+
+        # 5. _verify_signed_evidence_record: malformed JSON, non-object JSON, missing workflow,
+        #    invalid release_revision, unresolvable artifact_path
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td) / "ev_repo"
+            ev_dir = tmp_root / "evidence"
+            ev_dir.mkdir(parents=True)
+
+            bad_json = ev_dir / "bad.evidence.json"
+            bad_json.write_text("{broken", encoding="utf-8")
+            errs_bad_json = check_arch_docs._verify_signed_evidence_record(
+                req_id="A01-01",
+                req_rank=1,
+                target_release="1.2.0",
+                target_rank=1,
+                evidence_rel="evidence/bad.evidence.json",
+                repo_root=tmp_root,
+                anchors={},
+                expected_revision="a" * 40,
+                has_git=False,
+                git_cache={},
+            )
+            self.assertTrue(any("invalid evidence JSON" in e for e in errs_bad_json), errs_bad_json)
+
+            non_obj = ev_dir / "list.evidence.json"
+            non_obj.write_text("[1, 2, 3]", encoding="utf-8")
+            errs_non_obj = check_arch_docs._verify_signed_evidence_record(
+                req_id="A01-01",
+                req_rank=1,
+                target_release="1.2.0",
+                target_rank=1,
+                evidence_rel="evidence/list.evidence.json",
+                repo_root=tmp_root,
+                anchors={},
+                expected_revision="a" * 40,
+                has_git=False,
+                git_cache={},
+            )
+            self.assertTrue(any("evidence record must be a JSON object" in e for e in errs_non_obj), errs_non_obj)
+
+            bad_fields = ev_dir / "fields.evidence.json"
+            bad_fields.write_text(
+                json.dumps(
+                    {
+                        "schema_version": check_arch_docs.EVIDENCE_SCHEMA_VERSION,
+                        "requirement_id": "A01-01",
+                        "target_release": "1.2.0",
+                        "workflow": "   ",
+                        "status": "passed",
+                        "release_revision": "not-a-40-hex-sha",
+                        "artifact_path": "../outside.log",
+                        "artifact_sha256": "0" * 64,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs_fields = check_arch_docs._verify_signed_evidence_record(
+                req_id="A01-01",
+                req_rank=1,
+                target_release="1.2.0",
+                target_rank=1,
+                evidence_rel="evidence/fields.evidence.json",
+                repo_root=tmp_root,
+                anchors={},
+                expected_revision="a" * 40,
+                has_git=False,
+                git_cache={},
+            )
+            self.assertTrue(any("missing producing `workflow`" in e for e in errs_fields), errs_fields)
+            self.assertTrue(any("invalid 40-hex `release_revision`" in e for e in errs_fields), errs_fields)
+            self.assertTrue(any("does not resolve inside repo root" in e for e in errs_fields), errs_fields)
+
+    def test_round14_verify_hybrid_pqc_signature_positive_and_negative(self) -> None:
+        # Unit test wrapper behavior directly (always runs)
+        with mock.patch.object(
+            check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, None)
+        ) as m_ok:
+            self.assertTrue(
+                check_arch_docs.verify_hybrid_pqc_signature(
+                    "11" * 32, "22" * 2592, b"payload", "33" * 64, "44" * 4627
+                )
+            )
+            m_ok.assert_called_once()
+
+        with mock.patch.object(
+            check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(False, "bad sig")
+        ) as m_fail:
+            self.assertFalse(
+                check_arch_docs.verify_hybrid_pqc_signature(
+                    "11" * 32, "22" * 2592, b"payload", "33" * 64, "44" * 4627
+                )
+            )
+            m_fail.assert_called_once()
+
+        # Real cryptographic positive/negative check (fails closed in CI if ucc-e6-verify is missing)
+        verifier_bin = self._require_ucc_e6_verify_bin()
+        payload = b"ucc-round14-hybrid-pqc-test-payload"
+        signed = self._sign_hybrid_via_cli(verifier_bin, "42" * 32, "a4" * 32, payload)
+        self.assertTrue(
+            check_arch_docs.verify_hybrid_pqc_signature(
+                signed["ed25519_public_key_hex"],
+                signed["ml_dsa_87_public_key_hex"],
+                payload,
+                signed["ed25519_signature_hex"],
+                signed["ml_dsa_87_signature_hex"],
+                pqc_verifier_bin=verifier_bin,
+            )
+        )
+        self.assertFalse(
+            check_arch_docs.verify_hybrid_pqc_signature(
+                signed["ed25519_public_key_hex"],
+                signed["ml_dsa_87_public_key_hex"],
+                payload + b"-tampered",
+                signed["ed25519_signature_hex"],
+                signed["ml_dsa_87_signature_hex"],
+                pqc_verifier_bin=verifier_bin,
+            )
+        )
+
+    def test_round15_transition_closure_markdown_formatted_label(self) -> None:
+        declared = {"Prepared", "Committed"}
+        bold_plan = "- **Transition**: Running → GhostState\n"
+        errs_bold = check_arch_docs.check_transition_closure(bold_plan, declared)
+        self.assertTrue(any("`GhostState`" in e for e in errs_bold), errs_bold)
+
+        code_plan = "- `Transition`: Running → PhantomState\n"
+        errs_code = check_arch_docs.check_transition_closure(code_plan, declared)
+        self.assertTrue(any("`PhantomState`" in e for e in errs_code), errs_code)
+
+    def test_round15_fail_closed_branches(self) -> None:
+        # 1. _verify_hybrid_pqc_signature_detailed (:750 invalid hex length, :753 missing binary)
+        with self.subTest("hybrid_pqc_invalid_hex_length"):
+            ok, err = check_arch_docs._verify_hybrid_pqc_signature_detailed(
+                "abcd", "22" * 2592, b"payload", "33" * 64, "44" * 4627
+            )
+            self.assertFalse(ok)
+            self.assertIn("invalid hex length", err or "")
+
+        with self.subTest("hybrid_pqc_missing_verifier_bin"):
+            with mock.patch.object(check_arch_docs, "_resolve_pqc_verifier_cmd", return_value=None):
+                ok, err = check_arch_docs._verify_hybrid_pqc_signature_detailed(
+                    "11" * 32, "22" * 2592, b"payload", "33" * 64, "44" * 4627
+                )
+            self.assertFalse(ok)
+            self.assertIn("`ucc-e6-verify` not found", err or "")
+
+        # 2. _load_trust_anchors (:805, :815, :820, :829, :843)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            with self.subTest("trust_anchors_not_found"):
+                anchors, errs = check_arch_docs._load_trust_anchors(td_path / "missing.json")
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("trust anchors file not found" in e for e in errs), errs)
+
+            with self.subTest("trust_anchors_empty_signers"):
+                ta_empty = td_path / "empty_signers.json"
+                ta_empty.write_text(
+                    json.dumps({"schema_version": check_arch_docs.EVIDENCE_SCHEMA_VERSION, "signers": []}),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_empty)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("must contain a non-empty `signers` list" in e for e in errs), errs)
+
+            with self.subTest("trust_anchors_bad_entries"):
+                ta_entries = td_path / "bad_entries.json"
+                ta_entries.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": check_arch_docs.EVIDENCE_SCHEMA_VERSION,
+                            "signers": [
+                                "not-an-object",
+                                {"key_id": "   "},
+                                {
+                                    "key_id": "bad-composite-key",
+                                    "algorithm": check_arch_docs.EVIDENCE_SIGNATURE_ALGORITHM,
+                                    "ed25519_public_key_hex": "deadbeef",
+                                    "ml_dsa_87_public_key_hex": "22" * 2592,
+                                    "key_fingerprint_sha256": "33" * 32,
+                                    "status": "active",
+                                },
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_entries)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("entry #0 must be an object" in e for e in errs), errs)
+                self.assertTrue(any("entry #1 missing valid `key_id`" in e for e in errs), errs)
+                self.assertTrue(
+                    any("signer `bad-composite-key` has invalid" in e and "composite public key or fingerprint" in e for e in errs),
+                    errs,
+                )
+
+        # 3. check_release_evidence_gate (:1137, :1143, :1179)
+        with self.subTest("release_gate_missing_evidence_list"):
+            toml_empty_ev = {
+                "requirement": [
+                    {
+                        "id": "A01-01",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": [],
+                    }
+                ]
+            }
+            errs = check_arch_docs.check_release_evidence_gate(toml_empty_ev, "1.2.0")
+            self.assertTrue(any("missing evidence entries" in e for e in errs), errs)
+
+        with self.subTest("release_gate_empty_evidence_entry"):
+            toml_blank_item = {
+                "requirement": [
+                    {
+                        "id": "A01-01",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": ["   "],
+                    }
+                ]
+            }
+            errs = check_arch_docs.check_release_evidence_gate(toml_blank_item, "1.2.0")
+            self.assertTrue(any("empty evidence entry" in e for e in errs), errs)
+
+        with self.subTest("release_gate_unresolvable_default_trust_anchors"):
+            with tempfile.TemporaryDirectory() as td:
+                tmp_root = Path(td) / "repo"
+                (tmp_root / "evidence").mkdir(parents=True)
+                toml_signed = {
+                    "requirement": [
+                        {
+                            "id": "A01-01",
+                            "release": "1.2.0",
+                            "status": "verified",
+                            "evidence_status": "verified",
+                            "evidence": ["evidence/a01.evidence.json"],
+                        }
+                    ]
+                }
+                errs = check_arch_docs.check_release_evidence_gate(
+                    toml_signed, "1.2.0", repo_root=tmp_root, trust_anchors_path=None
+                )
+                self.assertTrue(
+                    any(
+                        f"trust anchors file `{check_arch_docs.TRUST_ANCHORS_REL}` does not resolve inside repo root"
+                        in e
+                        for e in errs
+                    ),
+                    errs,
+                )
+
+    def test_round15_additional_branch_coverage(self) -> None:
+        with self.subTest("dod_arithmetic_ungrouped_s51_body"):
+            ungrouped_plan = (
+                "### 5.1. Definition of Done (2 пунктов)\n"
+                "Plain prose body without numbered bold DoD groups.\n"
+                "#### 5.1.1. Gate policy\n"
+                "Status must remain BLOCKED until verified.\n"
+            )
+            errs = check_arch_docs.check_dod_arithmetic(ungrouped_plan)
+            self.assertTrue(any("No numbered DoD groups found in §5.1." in e for e in errs), errs)
+
+        with self.subTest("ico_dib_paletted_8bpp_and_invalid_bi_clr_used"):
+            # 4x4 8-bpp paletted DIB: biHeight=8 (2*4), xor_stride=4, and_stride=4
+            hdr_default_palette = struct.pack("<IiiHHIIiiII", 40, 4, 8, 1, 8, 0, 0, 0, 0, 0, 0)
+            dib_default = hdr_default_palette + b"\x00" * (256 * 4 + 4 * 4 + 4 * 4)
+            self.assertTrue(check_arch_docs._is_valid_ico_dib(dib_default, 0, len(dib_default)))
+
+            hdr_16_colors = struct.pack("<IiiHHIIiiII", 40, 4, 8, 1, 8, 0, 0, 0, 0, 16, 0)
+            dib_16 = hdr_16_colors + b"\x00" * (16 * 4 + 4 * 4 + 4 * 4)
+            self.assertTrue(check_arch_docs._is_valid_ico_dib(dib_16, 0, len(dib_16)))
+
+            hdr_invalid_clr_used = struct.pack("<IiiHHIIiiII", 40, 4, 8, 1, 8, 0, 0, 0, 0, 257, 0)
+            dib_invalid = hdr_invalid_clr_used + b"\x00" * (257 * 4 + 4 * 4 + 4 * 4)
+            self.assertFalse(check_arch_docs._is_valid_ico_dib(dib_invalid, 0, len(dib_invalid)))
+
+        with self.subTest("check_repo_consistency_release_gate_missing_target_release"):
+            with self._cached_live_leak_guard():
+                errs = check_arch_docs.check_repo_consistency(REPO_ROOT, mode="release-gate")
+            self.assertTrue(
+                any("`--target-release` is required when `--mode release-gate` is selected." in e for e in errs),
+                errs,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,11 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use ucc_hardware::TelemetrySnapshot;
 
+/// Minimum allowed NVIDIA GPU power offset in watts (SSOT: `CoreCommand::SetNvidiaPowerOffset`).
+pub const NVIDIA_POWER_OFFSET_MIN_W: i32 = -50;
+/// Maximum allowed NVIDIA GPU power offset in watts (SSOT: `CoreCommand::SetNvidiaPowerOffset`).
+pub const NVIDIA_POWER_OFFSET_MAX_W: i32 = 100;
+
 /// Unified NVIDIA power-limit baseline, applied offset, and invalidation epoch under one lock.
 #[derive(Debug, Default)]
 pub(super) struct NvmlPowerCache {
@@ -311,7 +316,7 @@ impl LiveUccdBackend {
         let Some(applied_offset) = self.set_nvidia_power_offset_internal_value(offset) else {
             return false;
         };
-        let target_profile_offset = if (0..=1000).contains(&applied_offset) {
+        let target_profile_offset = if (0..=NVIDIA_POWER_OFFSET_MAX_W).contains(&applied_offset) {
             Some(applied_offset)
         } else {
             None
@@ -396,13 +401,16 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview()
             || aborted()
             || !self.capabilities.device.ctgp_supported
+            || !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset)
         {
             return None;
         }
 
         // Priority aligned with `read_ctgp_baseline`: sysfs -> platform -> NVML.
         if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {
-            if !(-1000..=1000).contains(&offset) || aborted() {
+            if !(NVIDIA_POWER_OFFSET_MIN_W..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset)
+                || aborted()
+            {
                 return None;
             }
             let prev_sysfs = self
@@ -446,7 +454,7 @@ impl LiveUccdBackend {
                 tracing::warn!(min_w, max_w, "Invalid platform cTGP limits (min_w > max_w)");
                 return None;
             }
-            if !(0..=1000).contains(&offset) || aborted() {
+            if !(0..=NVIDIA_POWER_OFFSET_MAX_W).contains(&offset) || aborted() {
                 return None;
             }
             let target_w = min_w.saturating_add(offset).clamp(min_w, max_w);

@@ -241,9 +241,10 @@ LEAK_GUARD_CLEANROOM_PREFIX = "tools/cleanroom-stubs/"
 LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
 _ASCII_LOWER_TABLE = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
 _IASL_COMMENT_RE = re.compile(
-    rb'"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])*\'|//[^\r\n]*|/\*.*?\*/',
+    rb'"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])\'|//[^\r\n]*|/\*.*?\*/',
     re.DOTALL,
 )
+_IASL_RAW_COMMENT_RE = re.compile(rb"//[^\r\n]*|/\*.*?\*/", re.DOTALL)
 _DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
 _OPERATION_REGION_EC_LOWER_RE = re.compile(
     rb"\boperationregion\s*\([^,)]*,\s*(?:embeddedcontrol|0x0*3|0*3)\b"
@@ -310,12 +311,34 @@ _PNG_ADAM7_PASSES: tuple[tuple[int, int, int, int], ...] = (
 )
 
 
+CONTRACT_HEADING_RE = re.compile(r"^##\s+(C\d{2})\b", flags=re.MULTILINE)
+ROADMAP_GATE_HEADING_RE = re.compile(r"^##\s+(G-[A-Z0-9-]+)\s*$", flags=re.MULTILINE)
+
+
+def _find_duplicate_tokens(tokens: list[str]) -> list[str]:
+    seen: set[str] = set()
+    dups: list[str] = []
+    for token in tokens:
+        if token in seen and token not in dups:
+            dups.append(token)
+        seen.add(token)
+    return dups
+
+
 def parse_contract_ids(contracts_text: str) -> set[str]:
-    return set(re.findall(r"^##\s+(C\d{2})\b", contracts_text, flags=re.MULTILINE))
+    return set(CONTRACT_HEADING_RE.findall(contracts_text))
+
+
+def find_duplicate_contract_ids(contracts_text: str) -> list[str]:
+    return _find_duplicate_tokens(CONTRACT_HEADING_RE.findall(contracts_text))
 
 
 def parse_roadmap_gates(roadmap_text: str) -> set[str]:
-    return set(re.findall(r"^##\s+(G-[A-Z0-9-]+)\s*$", roadmap_text, flags=re.MULTILINE))
+    return set(ROADMAP_GATE_HEADING_RE.findall(roadmap_text))
+
+
+def find_duplicate_roadmap_gates(roadmap_text: str) -> list[str]:
+    return _find_duplicate_tokens(ROADMAP_GATE_HEADING_RE.findall(roadmap_text))
 
 
 def parse_versioned_manifests_count(xtask_text: str) -> int:
@@ -386,15 +409,14 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
             if next_paren == cleaned_paren:
                 break
             cleaned_paren = next_paren
-        is_explicit_transition = EXPLICIT_TRANSITION_RE.search(line) is not None
+        cleaned = cleaned_paren.replace("`", "").replace("*", "")
+        is_explicit_transition = EXPLICIT_TRANSITION_RE.search(cleaned) is not None
         if not is_explicit_transition:
             if writestate_re is None or not (
                 writestate_re.search(line) is not None
                 and TRANSITION_RHS_CHECK_RE.search(cleaned_paren) is not None
             ):
                 continue
-
-        cleaned = cleaned_paren.replace("`", "").replace("*", "")
 
         seen_bad_states: set[str] = set()
 
@@ -422,6 +444,16 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
 
 def check_dod_arithmetic(plan_text: str) -> list[str]:
     errors: list[str] = []
+    s51_headings = re.findall(r"^### 5\.1\.", plan_text, flags=re.MULTILINE)
+    if len(s51_headings) > 1:
+        errors.append(
+            f"Duplicate §5.1 heading detected in Master Plan (found {len(s51_headings)}, expected 1)."
+        )
+    s511_headings = re.findall(r"^#### 5\.1\.1\.", plan_text, flags=re.MULTILINE)
+    if len(s511_headings) > 1:
+        errors.append(
+            f"Duplicate §5.1.1 heading detected in Master Plan (found {len(s511_headings)}, expected 1)."
+        )
     heading = re.search(r"^### 5\.1\..*?\((\d+) пунктов", plan_text, flags=re.MULTILINE)
     declared_total: int | None = None
     if not heading:
@@ -1231,6 +1263,19 @@ def _normalize_asl_bytes(data: bytes, has_nul: bool | None = None) -> tuple[byte
             lambda m: m.group(0) if m.group(0)[:1] in (b'"', b"'") else b" ",
             asl_raw,
         )
+        if (
+            b"definitionblock" in asl_raw
+            and not _has_asl_definition_block(asl_raw, asl_stripped)
+        ) or (
+            b"operationregion" in asl_raw
+            and not _has_asl_operation_region_ec(asl_raw, asl_stripped)
+        ):
+            asl_raw_stripped = _IASL_RAW_COMMENT_RE.sub(b" ", asl_raw)
+            if (
+                _DEFINITION_BLOCK_LOWER_RE.search(asl_raw_stripped) is not None
+                or _OPERATION_REGION_EC_LOWER_RE.search(asl_raw_stripped) is not None
+            ):
+                asl_stripped = asl_stripped + b"\n" + asl_raw_stripped
         return asl_raw, asl_stripped
     return asl_raw, asl_raw
 
@@ -1297,8 +1342,6 @@ def _decompress_png_metadata_chunk(
     try:
         dec = zlib.decompressobj()
         decompressed = dec.decompress(compressed, max_output)
-        if not dec.eof and len(decompressed) < max_output:
-            decompressed += dec.flush(max_output - len(decompressed))
     except zlib.error:
         return False, None
     if not dec.eof or dec.unused_data:
@@ -1307,13 +1350,20 @@ def _decompress_png_metadata_chunk(
 
 
 def _scan_png_compressed_metadata_for_leaks(
-    data: bytes, *, metadata_budget: list[int] | None = None
+    data: bytes,
+    *,
+    metadata_budget: list[int] | None = None,
+    start_offset: int = 0,
+    _depth: int = 0,
+    max_depth: int = 4,
 ) -> str | None:
     """Scan PNG zTXt/iCCP/compressed iTXt chunks for ACPI/ASL leaks or oversized uncompressed metadata."""
-    if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
-        return None
-    offset = 8
+    if _depth > max_depth:
+        return f"nested PNG metadata recursion depth exceeded (max {max_depth})"
     total = len(data)
+    if start_offset < 0 or total - start_offset < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n", start_offset):
+        return None
+    offset = start_offset + 8
     metadata_bytes = metadata_budget[0] if metadata_budget is not None else 0
     while offset + 12 <= total:
         length = struct.unpack_from(">I", data, offset)[0]
@@ -1336,6 +1386,21 @@ def _scan_png_compressed_metadata_for_leaks(
                     return f"uncompressed PNG `{chunk_type.decode('ascii')}` metadata exceeds {LEAK_GUARD_MAX_BINARY_BYTES} bytes"
                 if _has_acpi_or_asl_signature(decompressed):
                     return f"ACPI/ASL signature detected in compressed PNG `{chunk_type.decode('ascii')}` metadata"
+                if b"\x89PNG\r\n\x1a\n" in decompressed:
+                    nested_budget = [metadata_bytes]
+                    emb_pos = decompressed.find(b"\x89PNG\r\n\x1a\n", 0)
+                    while emb_pos != -1:
+                        nested_err = _scan_png_compressed_metadata_for_leaks(
+                            decompressed,
+                            metadata_budget=nested_budget,
+                            start_offset=emb_pos,
+                            _depth=_depth + 1,
+                            max_depth=max_depth,
+                        )
+                        if nested_err is not None:
+                            return nested_err
+                        emb_pos = decompressed.find(b"\x89PNG\r\n\x1a\n", emb_pos + 8)
+                    metadata_bytes = nested_budget[0]
             else:
                 metadata_bytes += length
                 if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
@@ -1450,6 +1515,23 @@ def _is_valid_png_structure(
                         return False
                     if _has_acpi_or_asl_signature(decompressed):
                         return False
+                    if b"\x89PNG\r\n\x1a\n" in decompressed:
+                        nested_budget = [metadata_bytes]
+                        emb_pos = decompressed.find(b"\x89PNG\r\n\x1a\n", 0)
+                        while emb_pos != -1:
+                            if (
+                                _scan_png_compressed_metadata_for_leaks(
+                                    decompressed,
+                                    metadata_budget=nested_budget,
+                                    start_offset=emb_pos,
+                                    _depth=1,
+                                    max_depth=4,
+                                )
+                                is not None
+                            ):
+                                return False
+                            emb_pos = decompressed.find(b"\x89PNG\r\n\x1a\n", emb_pos + 8)
+                        metadata_bytes = nested_budget[0]
                 else:
                     metadata_bytes += length
                     if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
@@ -1538,7 +1620,12 @@ ICNS_LEGACY_MAX_PAYLOAD: dict[bytes, int] = {
 }
 
 
-def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
+def _is_valid_jpeg_structure(
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    metadata_budget: list[int] | None = None,
+) -> bool:
     """Walk allowlisted JPEG markers from SOI and require valid SOF, bounded APPn/COM, SOS, and EOI at exact EOF."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
@@ -1553,7 +1640,7 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
     saw_sos = False
     saw_dnl = False
     sos_count = 0
-    metadata_bytes = 0
+    metadata_bytes = metadata_budget[0] if metadata_budget is not None else 0
     table_bytes = 0
     bitstream_bytes = 0
     while offset < total:
@@ -1574,7 +1661,11 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
         if marker == 0x00 or marker == 0xD8:
             return False
         if marker == 0xD9:  # EOI
-            return offset == total and saw_sof and saw_sos
+            if offset == total and saw_sof and saw_sos:
+                if metadata_budget is not None:
+                    metadata_budget[0] = metadata_bytes + table_bytes
+                return True
+            return False
         if marker not in JPEG_ALLOWED_SEGMENT_MARKERS:
             return False
         if offset + 2 > total:
@@ -1690,7 +1781,13 @@ def _is_valid_ico_dib(data: bytes, img_offset: int, size: int) -> bool:
     return (xor_only <= size <= xor_only + 16) or (full_expected <= size <= full_expected + 64)
 
 
-def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
+def _is_valid_ico_structure(
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    metadata_budget: list[int] | None = None,
+    validated_png_offsets: set[int] | None = None,
+) -> bool:
     """Validate ICONDIR header, entry bounds, entry payloads (PNG or DIB), non-overlapping spans, and EOF coverage."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
@@ -1721,7 +1818,8 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
     if (total - covered_bytes) > 64:
         return False
     decomp_budget = [PNG_MAX_DECOMPRESSED_BYTES]
-    meta_budget = [0]
+    meta_budget = [metadata_budget[0]] if metadata_budget is not None else [0]
+    png_offsets: set[int] = set()
     for start, end in spans:
         size = end - start
         if data.startswith(b"\x89PNG\r\n\x1a\n", start, end):
@@ -1733,14 +1831,24 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
                 metadata_budget=meta_budget,
             ):
                 return False
+            png_offsets.add(start)
         else:
             if size > decomp_budget[0] or not _is_valid_ico_dib(data, start, size):
                 return False
             decomp_budget[0] -= size
+    if metadata_budget is not None:
+        metadata_budget[0] = meta_budget[0]
+    if validated_png_offsets is not None:
+        validated_png_offsets.update(png_offsets)
     return True
 
 
-def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
+def _is_valid_webp_structure(
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    metadata_budget: list[int] | None = None,
+) -> bool:
     """Walk WebP RIFF chunks to exact EOF, requiring allowlisted FourCCs, bounded metadata/ALPH, and valid bitstreams."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
@@ -1756,7 +1864,7 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
     anmf_count = 0
     total_anmf_bitstream = 0
     total_anmf_pixels = 0
-    metadata_bytes = 0
+    metadata_bytes = metadata_budget[0] if metadata_budget is not None else 0
     alph_bytes = 0
     seen_unique_chunks: set[bytes] = set()
     while offset < total:
@@ -1895,7 +2003,11 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
             saw_anmf = True
             saw_bitstream = True
         offset = chunk_end
-    return saw_bitstream and offset == total
+    if not (saw_bitstream and offset == total):
+        return False
+    if metadata_budget is not None:
+        metadata_budget[0] = metadata_bytes + alph_bytes
+    return True
 
 
 JP2_ALLOWED_BOXES = frozenset({b"jP  ", b"ftyp", b"jp2h", b"jp2c"})
@@ -2085,7 +2197,13 @@ def _is_valid_jp2_structure(
     return True
 
 
-def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
+def _is_valid_icns_structure(
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    metadata_budget: list[int] | None = None,
+    validated_png_offsets: set[int] | None = None,
+) -> bool:
     """Walk ICNS elements to exact EOF, requiring allowlisted Apple OSTypes and valid payloads."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
@@ -2099,7 +2217,8 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
     saw_image = False
     legacy_mask_bytes = 0
     decomp_budget = [PNG_MAX_DECOMPRESSED_BYTES]
-    meta_budget = [0]
+    meta_budget = [metadata_budget[0]] if metadata_budget is not None else [0]
+    png_offsets: set[int] = set()
     seen_ostypes: set[bytes] = set()
     while offset < total:
         if offset + 8 > total:
@@ -2123,6 +2242,7 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
                     metadata_budget=meta_budget,
                 ):
                     return False
+                png_offsets.add(payload_start)
             elif data.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n", payload_start, payload_end):
                 if not _is_valid_jp2_structure(
                     data[payload_start:payload_end],
@@ -2163,23 +2283,50 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
             return False
         offset = payload_end
         elem_count += 1
-    return saw_image and elem_count >= 1 and offset == total
+    if not (saw_image and elem_count >= 1 and offset == total):
+        return False
+    if metadata_budget is not None:
+        metadata_budget[0] = meta_budget[0]
+    if validated_png_offsets is not None:
+        validated_png_offsets.update(png_offsets)
+    return True
 
 
-def _has_valid_image_magic(suffix: str, data: bytes, check_acpi: bool = True) -> bool:
+def _has_valid_image_magic(
+    suffix: str,
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    metadata_budget: list[int] | None = None,
+    validated_png_offsets: set[int] | None = None,
+) -> bool:
     """Validate magic bytes and structural integrity for allowlisted image extensions."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
     if suffix == ".png":
-        return _is_valid_png_structure(data, check_acpi=False)
+        if not _is_valid_png_structure(data, check_acpi=False, metadata_budget=metadata_budget):
+            return False
+        if validated_png_offsets is not None:
+            validated_png_offsets.add(0)
+        return True
     if suffix in (".jpg", ".jpeg"):
-        return _is_valid_jpeg_structure(data, check_acpi=False)
+        return _is_valid_jpeg_structure(data, check_acpi=False, metadata_budget=metadata_budget)
     if suffix == ".webp":
-        return _is_valid_webp_structure(data, check_acpi=False)
+        return _is_valid_webp_structure(data, check_acpi=False, metadata_budget=metadata_budget)
     if suffix == ".ico":
-        return _is_valid_ico_structure(data, check_acpi=False)
+        return _is_valid_ico_structure(
+            data,
+            check_acpi=False,
+            metadata_budget=metadata_budget,
+            validated_png_offsets=validated_png_offsets,
+        )
     if suffix == ".icns":
-        return _is_valid_icns_structure(data, check_acpi=False)
+        return _is_valid_icns_structure(
+            data,
+            check_acpi=False,
+            metadata_budget=metadata_budget,
+            validated_png_offsets=validated_png_offsets,
+        )
     return False
 
 
@@ -2251,11 +2398,7 @@ def _list_tracked_files(repo_root: Path) -> list[str]:
             full = os.path.join(dirpath, fname)
             if os.path.isfile(full):
                 rel = f"{rel_dir_prefix}{fname}"
-                if (
-                    not rel.startswith(_fallback_skip_prefixes)
-                    and not rel.startswith("build-")
-                    and not rel.startswith("cmake-build-")
-                ):
+                if not rel.startswith("build-"):
                     rels.append(rel)
     return rels
 
@@ -2347,13 +2490,19 @@ def check_firmware_leak_guard(
                 errors.append(
                     f"Leak-Guard (B5): ACPI `DSDT`/`SSDT` token forbidden in cleanroom stubs: `{rel_posix}`."
                 )
+        outer_meta_budget = [0]
+        validated_png_offsets: set[int] = set()
         if is_binary and len(data) >= LEAK_GUARD_MAX_BINARY_BYTES:
             if not rel_posix.startswith(LEAK_GUARD_ALLOWED_BINARY_DIRS):
                 errors.append(
                     f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) outside allowed directories: `{rel_posix}`."
                 )
             elif suffix not in LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS or not _has_valid_image_magic(
-                suffix, data, check_acpi=False
+                suffix,
+                data,
+                check_acpi=False,
+                metadata_budget=outer_meta_budget,
+                validated_png_offsets=validated_png_offsets,
             ):
                 errors.append(
                     f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) in allowed directory lacks allowlisted image extension/magic bytes: `{rel_posix}`."
@@ -2365,20 +2514,21 @@ def check_firmware_leak_guard(
                 errors.append(
                     f"Leak-Guard (B5): ACPI `{acpi_sig}` binary table header detected: `{rel_posix}`."
                 )
-            if len(data) < LEAK_GUARD_MAX_BINARY_BYTES or suffix not in (".png", ".ico", ".icns"):
-                png_sig = b"\x89PNG\r\n\x1a\n"
-                png_pos = data.find(png_sig)
-                if png_pos != -1:
-                    png_meta_budget = [0]
-                    while png_pos != -1:
+            png_sig = b"\x89PNG\r\n\x1a\n"
+            png_pos = data.find(png_sig, 0)
+            if png_pos != -1:
+                png_meta_budget = outer_meta_budget
+                while png_pos != -1:
+                    if png_pos not in validated_png_offsets:
                         png_meta_err = _scan_png_compressed_metadata_for_leaks(
-                            data if png_pos == 0 else data[png_pos:],
+                            data,
                             metadata_budget=png_meta_budget,
+                            start_offset=png_pos,
                         )
                         if png_meta_err is not None:
                             errors.append(f"Leak-Guard (B5): {png_meta_err}: `{rel_posix}`.")
                             break
-                        png_pos = data.find(png_sig, png_pos + len(png_sig))
+                    png_pos = data.find(png_sig, png_pos + len(png_sig))
 
         # Strip NUL bytes, ASCII-lowercase, and strip IASL /* ... */ and // comments (string-aware).
         asl_raw, asl_stripped = _normalize_asl_bytes(data, has_nul=has_nul)
@@ -2393,6 +2543,15 @@ def check_firmware_leak_guard(
             )
 
     return errors
+
+
+def _read_utf8_text(path: Path, rel: str, errors: list[str]) -> str | None:
+    """Read a UTF-8 text file, appending a diagnostic error and returning None on failure."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"Failed to read UTF-8 text `{rel}`: {exc}")
+        return None
 
 
 def check_repo_consistency(
@@ -2419,8 +2578,9 @@ def check_repo_consistency(
         return errors
 
     plan_path = repo_root / PLAN_REL
-    plan_text = plan_path.read_text(encoding="utf-8")
-    errors.extend(check_dod_arithmetic(plan_text))
+    plan_text = _read_utf8_text(plan_path, PLAN_REL, errors)
+    if plan_text is not None:
+        errors.extend(check_dod_arithmetic(plan_text))
     v11_architecture_docs = (
         "docs/rust/execution/decisions/ADR-15a-clock-boot-id-and-execution-ports.md",
         "docs/rust/execution/decisions/ADR-15b-sim-runtime-numerics-and-world-snapshot.md",
@@ -2433,120 +2593,182 @@ def check_repo_consistency(
         if not extra_path.is_file():
             errors.append(f"Missing required v1.1 architecture doc: `{extra_rel}`.")
         else:
-            extra_text = extra_path.read_text(encoding="utf-8")
-            v11_texts[extra_rel] = extra_text
-            for phrase in FORBIDDEN_CONTRADICTION_PHRASES:
-                if phrase in extra_text:
-                    errors.append(f"{extra_rel} contains forbidden contradiction phrase: {phrase!r}")
+            extra_text = _read_utf8_text(extra_path, extra_rel, errors)
+            if extra_text is not None:
+                v11_texts[extra_rel] = extra_text
+                for phrase in FORBIDDEN_CONTRADICTION_PHRASES:
+                    if phrase in extra_text:
+                        errors.append(f"{extra_rel} contains forbidden contradiction phrase: {phrase!r}")
 
     # 1. Check WriteState completeness & transition closure
-    try:
-        variants = parse_writestate_variants(plan_text)
-    except ValueError as exc:
-        errors.append(str(exc))
-        variants = set()
+    if plan_text is not None:
+        try:
+            variants = parse_writestate_variants(plan_text)
+        except ValueError as exc:
+            errors.append(str(exc))
+            variants = set()
 
-    required_variants = {
-        "NotStarted",
-        "Dispatched",
-        "ConfirmedApplied",
-        "ConfirmedNotApplied",
-        "OutcomeUnknown",
-        "Superseded",
-        "CompensationPending",
-        "Compensated",
-        "CompensationUnknown",
-        "CompensationFailed",
-        "CompensationConflict",
-    }
-    missing_variants = sorted(required_variants - variants)
-    if missing_variants:
-        errors.append(f"WriteState missing required variants: {', '.join(missing_variants)}")
+        required_variants = {
+            "NotStarted",
+            "Dispatched",
+            "ConfirmedApplied",
+            "ConfirmedNotApplied",
+            "OutcomeUnknown",
+            "Superseded",
+            "CompensationPending",
+            "Compensated",
+            "CompensationUnknown",
+            "CompensationFailed",
+            "CompensationConflict",
+        }
+        missing_variants = sorted(required_variants - variants)
+        if missing_variants:
+            errors.append(f"WriteState missing required variants: {', '.join(missing_variants)}")
 
-    if variants:
-        errors.extend(check_transition_closure(plan_text, variants))
+        if variants:
+            errors.extend(check_transition_closure(plan_text, variants))
 
     # 2. Parse authoritative contracts (C01..C13) & roadmap gates (G-*)
-    valid_contracts = parse_contract_ids((repo_root / CONTRACTS_REL).read_text(encoding="utf-8"))
-    valid_gates = parse_roadmap_gates((repo_root / ROADMAP_REL).read_text(encoding="utf-8"))
-    if len(valid_contracts) < 13:
-        errors.append(f"{CONTRACTS_REL}: expected >= 13 contracts (C01..C13), found {len(valid_contracts)}.")
-    if len(valid_gates) < 20:
-        errors.append(f"{ROADMAP_REL}: expected >= 20 gate headings, found {len(valid_gates)}.")
+    contracts_text = _read_utf8_text(repo_root / CONTRACTS_REL, CONTRACTS_REL, errors)
+    roadmap_text = _read_utf8_text(repo_root / ROADMAP_REL, ROADMAP_REL, errors)
+    valid_contracts: set[str] = set()
+    valid_gates: set[str] = set()
+    if contracts_text is not None:
+        valid_contracts = parse_contract_ids(contracts_text)
+        dup_contracts = find_duplicate_contract_ids(contracts_text)
+        if dup_contracts:
+            errors.append(
+                f"{CONTRACTS_REL}: duplicate contract heading(s): {', '.join(dup_contracts)}."
+            )
+        if len(valid_contracts) < 13:
+            errors.append(f"{CONTRACTS_REL}: expected >= 13 contracts (C01..C13), found {len(valid_contracts)}.")
+    if roadmap_text is not None:
+        valid_gates = parse_roadmap_gates(roadmap_text)
+        dup_gates = find_duplicate_roadmap_gates(roadmap_text)
+        if dup_gates:
+            errors.append(
+                f"{ROADMAP_REL}: duplicate roadmap gate heading(s): {', '.join(dup_gates)}."
+            )
+        if len(valid_gates) < 20:
+            errors.append(f"{ROADMAP_REL}: expected >= 20 gate headings, found {len(valid_gates)}.")
 
     # 3. Validate REQUIREMENTS_TRACEABILITY.toml graph
     toml_data: dict | None = None
-    try:
-        toml_data = tomllib.loads((repo_root / TRACEABILITY_REL).read_text(encoding="utf-8"))
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"Failed to parse {TRACEABILITY_REL}: {exc}")
+    traceability_text = _read_utf8_text(repo_root / TRACEABILITY_REL, TRACEABILITY_REL, errors)
+    if traceability_text is not None:
+        try:
+            toml_data = tomllib.loads(traceability_text)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"Failed to parse {TRACEABILITY_REL}: {exc}")
 
     if toml_data is not None:
-        errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
-        if mode == "design" and ((repo_root / TRUST_ANCHORS_REL).exists() or (repo_root / TRUST_ANCHORS_REL).is_symlink()):
-            resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
-            if resolved_ta is None:
-                errors.append(f"Design evidence check: trust anchors `{TRUST_ANCHORS_REL}` does not resolve inside repo root.")
+        if contracts_text is not None and roadmap_text is not None:
+            errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
+        if mode == "design":
+            reqs = toml_data.get("requirement")
+            has_evidence_refs = False
+            if isinstance(reqs, list):
+                for req in reqs:
+                    if not isinstance(req, dict):
+                        continue
+                    if req.get("evidence_status") == "verified" or req.get("status") == "verified":
+                        has_evidence_refs = True
+                        break
+                    ev_list = req.get("evidence")
+                    if isinstance(ev_list, list):
+                        for item in ev_list:
+                            if not isinstance(item, str):
+                                continue
+                            item_s = item.strip()
+                            if item_s.startswith("evidence:") or _extract_signed_evidence_rel(item_s) is not None:
+                                has_evidence_refs = True
+                                break
+                    if has_evidence_refs:
+                        break
+            ta_candidate = repo_root / TRUST_ANCHORS_REL
+            if not (ta_candidate.exists() or ta_candidate.is_symlink()):
+                if has_evidence_refs:
+                    errors.append(
+                        f"Design evidence check: missing trust anchors `{TRUST_ANCHORS_REL}` required to verify referenced evidence."
+                    )
             else:
-                design_anchors, design_anchor_errs = _load_trust_anchors(resolved_ta)
-                if design_anchor_errs:
-                    errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)
+                resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
+                if resolved_ta is None:
+                    errors.append(f"Design evidence check: trust anchors `{TRUST_ANCHORS_REL}` does not resolve inside repo root.")
                 else:
-                    max_rank = max(RELEASE_ORDER.values())
-                    design_sha_cache: dict[Path, str] = {}
-                    reqs = toml_data.get("requirement")
-                    if isinstance(reqs, list):
-                        for req in reqs:
-                            if not isinstance(req, dict):
-                                continue
-                            req_id = req.get("id", "<unknown>")
-                            req_rel = req.get("release")
-                            if not isinstance(req_rel, str) or req_rel not in RELEASE_ORDER:
-                                continue
-                            evidence = req.get("evidence")
-                            if not isinstance(evidence, list):
-                                continue
-                            req_is_verified = (
-                                req.get("status") == "verified"
-                                or req.get("evidence_status") == "verified"
-                            )
-                            for item in evidence:
-                                if not isinstance(item, str):
+                    design_anchors, design_anchor_errs = _load_trust_anchors(resolved_ta)
+                    if design_anchor_errs:
+                        errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)
+                    else:
+                        max_rank = max(RELEASE_ORDER.values())
+                        design_sha_cache: dict[Path, str] = {}
+                        if isinstance(reqs, list):
+                            for req in reqs:
+                                if not isinstance(req, dict):
                                     continue
-                                item_stripped = item.strip()
-                                ev_rel = _extract_signed_evidence_rel(item_stripped)
-                                if ev_rel is None:
-                                    if req_is_verified and item_stripped.startswith("evidence:"):
-                                        raw_ev = item_stripped[len("evidence:") :].strip()
+                                req_id = req.get("id", "<unknown>")
+                                req_rel = req.get("release")
+                                if not isinstance(req_rel, str) or req_rel not in RELEASE_ORDER:
+                                    continue
+                                req_is_verified = (
+                                    req.get("status") == "verified"
+                                    or req.get("evidence_status") == "verified"
+                                )
+                                evidence = req.get("evidence")
+                                if not isinstance(evidence, list) or not evidence:
+                                    if req_is_verified:
                                         errors.append(
-                                            f"Design evidence check `{req_id}` (`{raw_ev}`): evidence path must end with `.evidence.json` and resolve inside repo root."
+                                            f"Design evidence check `{req_id}`: verified requirement must declare a non-empty `evidence` list."
                                         )
                                     continue
-                                errors.extend(
-                                    _verify_signed_evidence_record(
-                                        req_id=req_id,
-                                        req_rank=RELEASE_ORDER[req_rel],
-                                        target_release=req_rel,
-                                        target_rank=max_rank,
-                                        evidence_rel=ev_rel,
-                                        repo_root=repo_root,
-                                        anchors=design_anchors,
-                                        expected_revision=None,
-                                        has_git=False,
-                                        git_cache={},
-                                        artifact_sha_cache=design_sha_cache,
-                                        verify_revision=False,
-                                        verify_signature=False,
-                                        prefix_label="Design evidence check",
+                                for item in evidence:
+                                    if not isinstance(item, str) or not item.strip():
+                                        if req_is_verified:
+                                            errors.append(
+                                                f"Design evidence check `{req_id}`: evidence entries must be non-empty strings."
+                                            )
+                                        continue
+                                    item_stripped = item.strip()
+                                    ev_rel = _extract_signed_evidence_rel(item_stripped)
+                                    if ev_rel is None:
+                                        if req_is_verified or item_stripped.startswith("evidence:"):
+                                            raw_ev = (
+                                                item_stripped[len("evidence:") :].strip()
+                                                if item_stripped.startswith("evidence:")
+                                                else item_stripped
+                                            )
+                                            errors.append(
+                                                f"Design evidence check `{req_id}` (`{raw_ev}`): evidence path must end with `.evidence.json` and resolve inside repo root."
+                                            )
+                                        continue
+                                    errors.extend(
+                                        _verify_signed_evidence_record(
+                                            req_id=req_id,
+                                            req_rank=RELEASE_ORDER[req_rel],
+                                            target_release=req_rel,
+                                            target_rank=max_rank,
+                                            evidence_rel=ev_rel,
+                                            repo_root=repo_root,
+                                            anchors=design_anchors,
+                                            expected_revision=None,
+                                            has_git=False,
+                                            git_cache={},
+                                            artifact_sha_cache=design_sha_cache,
+                                            verify_revision=False,
+                                            verify_signature=False,
+                                            prefix_label="Design evidence check",
+                                        )
                                     )
-                                )
 
     # 4. Verify all gate IDs referenced in Master Plan, Migration Plan & v1.1 ADRs/Feasibility exist in FINAL_ROADMAP.md
-    migration_text = (repo_root / MIGRATION_REL).read_text(encoding="utf-8")
-    errors.extend(_check_gate_references_text(plan_text, valid_gates, PLAN_REL))
-    errors.extend(_check_gate_references_text(migration_text, valid_gates, MIGRATION_REL))
-    for v11_rel, v11_text in v11_texts.items():
-        errors.extend(_check_gate_references_text(v11_text, valid_gates, v11_rel))
+    migration_text = _read_utf8_text(repo_root / MIGRATION_REL, MIGRATION_REL, errors)
+    if roadmap_text is not None:
+        if plan_text is not None:
+            errors.extend(_check_gate_references_text(plan_text, valid_gates, PLAN_REL))
+        if migration_text is not None:
+            errors.extend(_check_gate_references_text(migration_text, valid_gates, MIGRATION_REL))
+        for v11_rel, v11_text in v11_texts.items():
+            errors.extend(_check_gate_references_text(v11_text, valid_gates, v11_rel))
 
     # 5. Check live D-Bus method/signal parity across Master Plan, M16 plan, and Migration Plan
     dbus_rel = "crates/ucc-dbus/src/interface.rs"
@@ -2554,52 +2776,58 @@ def check_repo_consistency(
     if not dbus_path.is_file():
         errors.append(f"Missing {dbus_rel} required for live D-Bus parity check.")
     else:
-        try:
-            dbus = badge_stats.parse_dbus_interface(dbus_path.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            errors.append(f"Failed to parse {dbus_rel}: {exc}")
-            dbus = None
+        dbus = None
+        dbus_text = _read_utf8_text(dbus_path, dbus_rel, errors)
+        if dbus_text is not None:
+            try:
+                dbus = badge_stats.parse_dbus_interface(dbus_text)
+            except ValueError as exc:
+                errors.append(f"Failed to parse {dbus_rel}: {exc}")
 
         if dbus is not None:
             expected_dbus = f"{dbus.methods} D-Bus методов + {dbus.signals} сигналов"
-            if re.search(rf"(?<!\d){re.escape(expected_dbus)}", plan_text) is None:
+            if plan_text is not None and re.search(rf"(?<!\d){re.escape(expected_dbus)}", plan_text) is None:
                 errors.append(f"Master Plan missing exact live D-Bus count `{expected_dbus}`.")
 
-            m16_text = (repo_root / M16_REL).read_text(encoding="utf-8")
+            m16_text = _read_utf8_text(repo_root / M16_REL, M16_REL, errors)
             expected_m16_dbus = f"{dbus.methods} D-Bus/IPC методов и {dbus.signals} сигналов"
-            if re.search(rf"(?<!\d){re.escape(expected_m16_dbus)}", m16_text) is None:
+            if m16_text is not None and re.search(rf"(?<!\d){re.escape(expected_m16_dbus)}", m16_text) is None:
                 errors.append(f"{M16_REL} out of sync with live D-Bus count ({dbus.methods}/{dbus.signals}).")
 
-            if re.search(rf"(?<!\d){re.escape(expected_dbus)}", migration_text) is None:
+            if migration_text is not None and re.search(rf"(?<!\d){re.escape(expected_dbus)}", migration_text) is None:
                 errors.append(f"{MIGRATION_REL} missing exact live D-Bus count `{expected_dbus}`.")
 
     # 6. Check dynamic VERSIONED_MANIFESTS count parity in AGENTS.md, Master Plan & Migration Plan
+    agents_read_attempted = False
     agents_text: str | None = None
     xtask_path = repo_root / XTASK_MAIN_REL
     if not xtask_path.is_file():
         errors.append(f"Missing {XTASK_MAIN_REL} required for VERSIONED_MANIFESTS parity check.")
     else:
-        try:
-            manifest_count = parse_versioned_manifests_count(xtask_path.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            errors.append(str(exc))
-            manifest_count = None
+        manifest_count = None
+        xtask_text = _read_utf8_text(xtask_path, XTASK_MAIN_REL, errors)
+        if xtask_text is not None:
+            try:
+                manifest_count = parse_versioned_manifests_count(xtask_text)
+            except ValueError as exc:
+                errors.append(str(exc))
 
         if manifest_count is not None:
-            agents_text = (repo_root / AGENTS_REL).read_text(encoding="utf-8")
+            agents_read_attempted = True
+            agents_text = _read_utf8_text(repo_root / AGENTS_REL, AGENTS_REL, errors)
             expected_agents = f"syncs all {manifest_count} manifests"
-            if expected_agents not in agents_text:
+            if agents_text is not None and expected_agents not in agents_text:
                 errors.append(
                     f"AGENTS.md missing `{expected_agents}` (live VERSIONED_MANIFESTS count: {manifest_count})."
                 )
-            if (
+            if plan_text is not None and (
                 re.search(rf"(?<!\d){re.escape(f'{manifest_count} версионируемых манифестов')}", plan_text) is None
                 and re.search(rf"(?<!\d){re.escape(f'{manifest_count} манифестов')}", plan_text) is None
             ):
                 errors.append(
                     f"Master Plan missing `{manifest_count} манифестов` reference (live VERSIONED_MANIFESTS count: {manifest_count})."
                 )
-            if (
+            if migration_text is not None and (
                 re.search(rf"(?<!\d){re.escape(f'{manifest_count} версионируемых манифестов')}", migration_text) is None
                 and re.search(rf"(?<!\d){re.escape(f'{manifest_count} манифестов')}", migration_text) is None
                 and re.search(rf"(?<!\d){re.escape(f'`{manifest_count}` манифестов')}", migration_text) is None
@@ -2609,11 +2837,12 @@ def check_repo_consistency(
                 )
 
     # 7. Check zero stale references to old versioned filename
-    if (repo_root / "docs/architecture" / OLD_PLAN_NAME).exists():
+    old_plan_path = repo_root / "docs/architecture" / OLD_PLAN_NAME
+    if old_plan_path.exists() or old_plan_path.is_symlink():
         errors.append(f"Old versioned plan file still exists: docs/architecture/{OLD_PLAN_NAME}")
 
-    cached_scan_texts: dict[str, str] = {MIGRATION_REL: migration_text}
-    if agents_text is not None:
+    cached_scan_texts: dict[str, str | None] = {MIGRATION_REL: migration_text}
+    if agents_read_attempted:
         cached_scan_texts[AGENTS_REL] = agents_text
 
     scan_rels = (
@@ -2631,8 +2860,8 @@ def check_repo_consistency(
             path = repo_root / rel
             if not path.is_file():
                 continue
-            scan_text = path.read_text(encoding="utf-8")
-        if OLD_PLAN_NAME in scan_text:
+            scan_text = _read_utf8_text(path, rel, errors)
+        if scan_text is not None and OLD_PLAN_NAME in scan_text:
             errors.append(f"Stale reference to `{OLD_PLAN_NAME}` in {Path(rel)}")
 
     # 8. Firmware/AML Leak-Guard (B5 / C07) over git-tracked files
@@ -2768,7 +2997,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if errors:
         for err in errors:
-            print(f"error: {err}", file=sys.stderr)
+            print(
+                f"error: {err}".encode("utf-8", errors="backslashreplace").decode("utf-8"),
+                file=sys.stderr,
+            )
         return 1
     if effective_mode == "release-gate":
         print(f"Release evidence gate ({effective_target}): PASS")

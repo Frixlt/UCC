@@ -27,9 +27,9 @@ pub use ipc::{
     decode_frame, decode_frame_bounded, dispatch_json_rpc_authorized,
     dispatch_json_rpc_with_identity, dispatch_json_rpc_with_identity_and_clock, encode_frame,
     is_valid_hotkey_action, is_valid_hotkey_id, is_valid_mode_button_action,
-    is_valid_pump_voltage_code, required_access_level, validate_profile_json, CallerIdentity,
-    IpcAccessLevel, IpcFrameError, IpcRequest, IpcResponse, IpcTransportKind,
-    FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_IPC_FRAME_BYTES, VALID_MODE_BUTTON_ACTIONS,
+    is_valid_pump_voltage_code, method_privilege, required_access_level, validate_profile_json,
+    CallerIdentity, IpcAccessLevel, IpcFrameError, IpcRequest, IpcResponse, IpcTransportKind,
+    PrivilegeLevel, FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_IPC_FRAME_BYTES, VALID_MODE_BUTTON_ACTIONS,
     WINDOWS_NAMED_PIPE_PATH,
 };
 pub use named_pipe::{
@@ -40,6 +40,11 @@ pub use named_pipe::{
 #[cfg(windows)]
 pub use named_pipe::{Win32NamedPipeClient, Win32NamedPipeConnection, Win32NamedPipeTransport};
 pub use proxy::{UccdLegacyProxy, UccdProxy};
+
+/// Single source of truth for the maximum JSON payload / IPC frame size in bytes (256 KiB).
+pub const MAX_JSON_PAYLOAD_BYTES: usize = 256 * 1024;
+/// Single source of truth for the maximum byte length of short D-Bus / IPC identifiers (64 bytes).
+pub const MAX_IDENTIFIER_BYTES: usize = 64;
 
 pub const DBUS_SERVICE: &str = "com.uniwill.uccd";
 pub const DBUS_SERVICE_ALT: &str = "de.uniwill.uccd";

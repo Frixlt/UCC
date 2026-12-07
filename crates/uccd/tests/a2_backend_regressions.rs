@@ -1199,3 +1199,226 @@ fn r2_save_custom_profile_cannot_disable_active_water_cooler() {
     );
     backend.shutdown();
 }
+
+#[test]
+fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
+    use ucc_daemon_core::HardwareDomain;
+    use uccd::backend::MutationGatePolicy;
+
+    #[derive(Clone, Copy)]
+    enum BlockedState {
+        EcPoisoned,
+        CoolerSuspending,
+        ShuttingDown,
+        JournalBlocked,
+    }
+
+    let cases = [
+        ("ec_poisoned", BlockedState::EcPoisoned),
+        ("cooler_suspending", BlockedState::CoolerSuspending),
+        ("shutting_down", BlockedState::ShuttingDown),
+        ("journal_blocked", BlockedState::JournalBlocked),
+    ];
+
+    for (label, state) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysfs = Arc::new(MockSysfs::new());
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/class/backlight/intel_backlight/max_brightness"),
+            "1000",
+        );
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/class/backlight/intel_backlight/brightness"),
+            "500",
+        );
+        sysfs.set_file(tmp.path().join("sys/devices/platform/uniwill/fn_lock"), "0");
+
+        let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+
+        // Healthy baseline: all three SSOT policies permit mutation and seed fixtures succeed.
+        assert_eq!(
+            backend.check_mutation_gate(MutationGatePolicy::PreLock),
+            Ok(()),
+            "{label}: healthy baseline PreLock must succeed"
+        );
+        assert_eq!(
+            backend.check_mutation_gate(MutationGatePolicy::PreLockWithJournal),
+            Ok(()),
+            "{label}: healthy baseline PreLockWithJournal must succeed"
+        );
+        assert_eq!(
+            backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+            Ok(()),
+            "{label}: healthy baseline UnderHwLock must succeed"
+        );
+
+        let mut custom_prof = default_office_profile();
+        custom_prof.id = "rca-gate-prof".to_string();
+        custom_prof.name = "RCA Gate Profile".to_string();
+        let prof_json = serde_json::to_string(&custom_prof).unwrap();
+        assert!(
+            backend.save_custom_profile(&prof_json),
+            "{label}: baseline save_custom_profile must succeed"
+        );
+        assert!(
+            backend.set_active_profile("rca-gate-prof"),
+            "{label}: baseline set_active_profile must succeed"
+        );
+        assert!(
+            backend.save_custom_keyboard_profile(
+                "rca-gate-kb",
+                "RCA Gate KB",
+                r#"[{"brightness":100,"red":10,"green":20,"blue":30}]"#,
+            ),
+            "{label}: baseline save_custom_keyboard_profile must succeed"
+        );
+        assert!(
+            backend.set_display_brightness(60),
+            "{label}: baseline set_display_brightness must succeed"
+        );
+
+        // Induce the blocked state under test.
+        match state {
+            BlockedState::EcPoisoned => {
+                backend
+                    .facade()
+                    .arbiter()
+                    .mark_domain_poisoned(HardwareDomain::Ec);
+            }
+            BlockedState::CoolerSuspending => {
+                backend.on_system_suspend();
+            }
+            BlockedState::ShuttingDown => {
+                backend.begin_shutdown();
+            }
+            BlockedState::JournalBlocked => {
+                backend.facade().mark_journal_durability_unknown();
+            }
+        }
+
+        // Verify check_mutation_gate across all three policies.
+        match state {
+            BlockedState::EcPoisoned => {
+                assert!(
+                    backend
+                        .check_mutation_gate(MutationGatePolicy::PreLock)
+                        .is_err(),
+                    "{label}: PreLock must fail closed when EC is poisoned"
+                );
+                assert!(
+                    backend
+                        .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+                        .is_err(),
+                    "{label}: PreLockWithJournal must fail closed when EC is poisoned"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+                    Err("daemon lifecycle or journal state does not permit mutations"),
+                    "{label}: UnderHwLock must reject when EC is poisoned"
+                );
+            }
+            BlockedState::CoolerSuspending => {
+                assert!(
+                    backend
+                        .check_mutation_gate(MutationGatePolicy::PreLock)
+                        .is_err(),
+                    "{label}: PreLock must reject during suspend"
+                );
+                assert!(
+                    backend
+                        .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+                        .is_err(),
+                    "{label}: PreLockWithJournal must reject during suspend"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+                    Err("daemon lifecycle or journal state does not permit mutations"),
+                    "{label}: UnderHwLock must reject during suspend"
+                );
+            }
+            BlockedState::ShuttingDown => {
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLock),
+                    Err("Daemon shutting down"),
+                    "{label}: PreLock must reject during shutdown"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLockWithJournal),
+                    Err("Daemon shutting down"),
+                    "{label}: PreLockWithJournal must reject during shutdown"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+                    Err("Daemon shutting down"),
+                    "{label}: UnderHwLock must reject during shutdown"
+                );
+            }
+            BlockedState::JournalBlocked => {
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLock),
+                    Ok(()),
+                    "{label}: PreLock does not check profile journal state"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::PreLockWithJournal),
+                    Err("daemon lifecycle or journal state does not permit mutations"),
+                    "{label}: PreLockWithJournal must reject when journal is blocked"
+                );
+                assert_eq!(
+                    backend.check_mutation_gate(MutationGatePolicy::UnderHwLock),
+                    Err("daemon lifecycle or journal state does not permit mutations"),
+                    "{label}: UnderHwLock must reject when journal is blocked"
+                );
+            }
+        }
+
+        // Clear hardware journal before probing D-Bus mutators so we also verify zero EC writes.
+        platform.clear_journal();
+
+        let mut updated_prof = custom_prof.clone();
+        updated_prof.name = "RCA Gate Profile Updated".to_string();
+        let updated_prof_json = serde_json::to_string(&updated_prof).unwrap();
+
+        assert!(
+            !backend.set_display_brightness(75),
+            "{label}: set_display_brightness must be blocked"
+        );
+        assert!(
+            !backend.set_webcam(false),
+            "{label}: set_webcam must be blocked"
+        );
+        assert!(
+            backend.set_fn_lock_status(true).is_err(),
+            "{label}: set_fn_lock_status must be blocked"
+        );
+        assert!(
+            !backend.set_hotkey_action("mode_button".to_string(), "cycle_profiles".to_string()),
+            "{label}: set_hotkey_action(mode_button) must be blocked"
+        );
+        assert!(
+            !backend.save_custom_profile(&updated_prof_json),
+            "{label}: save_custom_profile must be blocked"
+        );
+        assert!(
+            !backend.delete_custom_profile("rca-gate-prof"),
+            "{label}: delete_custom_profile must be blocked"
+        );
+        if !matches!(state, BlockedState::EcPoisoned) {
+            assert!(
+                !backend.delete_custom_keyboard_profile("rca-gate-kb"),
+                "{label}: delete_custom_keyboard_profile must be blocked"
+            );
+        }
+
+        assert!(
+            platform.journal().is_empty(),
+            "{label}: blocked mutators must not issue EC writes; journal: {:?}",
+            platform.journal()
+        );
+
+        backend.shutdown();
+    }
+}

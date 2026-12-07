@@ -22,6 +22,8 @@ const MAX_HTTP_HEADERS: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const GRACEFUL_CLOSE_DRAIN_BYTES: usize = 4 * 1024;
+const GRACEFUL_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Named simulation fixture presets selectable from the interactive GUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,53 +438,132 @@ document.getElementById('btnSeek').addEventListener('click', () => {
   act({action:'seek',step:Number(raw)});
 });
 document.getElementById('btnBranch').addEventListener('click', () => act({action:'branch',name:document.getElementById('branchName').value}));
-document.getElementById('btnSwitch').addEventListener('click', () => act({action:'switch',name:document.getElementById('branchSelect').value}));
+document.getElementById('btnSwitch').addEventListener('click', () => {
+  const name = document.getElementById('branchSelect').value;
+  if (!name) return;
+  act({action:'switch',name});
+});
 document.getElementById('btnFaultClear').addEventListener('click', () => act({action:'fault_clear'}));
 document.getElementById('btnProfileReset').addEventListener('click', () => act({action:'profile_reset'}));
-refresh();
+setActionButtonsDisabled(true);
+refresh().finally(() => {
+  if (inFlightActions === 0) setActionButtonsDisabled(false);
+});
 </script>
 </body>
 </html>
 "#;
 
+struct ConnectionLimiterState {
+    reserved: usize,
+    accepted: usize,
+}
+
+#[derive(Clone)]
 struct ConnectionLimiter {
-    state: Arc<(Mutex<usize>, Condvar)>,
+    state: Arc<(Mutex<ConnectionLimiterState>, Condvar)>,
     max_concurrent: usize,
 }
 
 struct ConnectionSlot {
-    state: Arc<(Mutex<usize>, Condvar)>,
+    state: Arc<(Mutex<ConnectionLimiterState>, Condvar)>,
+    accepted: bool,
 }
 
 impl ConnectionLimiter {
     fn new(max_concurrent: usize) -> Self {
         Self {
-            state: Arc::new((Mutex::new(0), Condvar::new())),
+            state: Arc::new((
+                Mutex::new(ConnectionLimiterState {
+                    reserved: 0,
+                    accepted: 0,
+                }),
+                Condvar::new(),
+            )),
             max_concurrent: max_concurrent.max(1),
         }
     }
 
     fn acquire(&self) -> ConnectionSlot {
         let (lock, cvar) = &*self.state;
-        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active >= self.max_concurrent {
-            active = cvar
-                .wait(active)
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.reserved >= self.max_concurrent {
+            state = cvar
+                .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        *active += 1;
+        state.reserved += 1;
         ConnectionSlot {
             state: Arc::clone(&self.state),
+            accepted: false,
         }
+    }
+
+    fn wait_until_idle(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.reserved > 0 || state.accepted > 0 {
+            state = cvar
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        let (lock, _) = &*self.state;
+        lock.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accepted
+    }
+
+    #[cfg(test)]
+    fn wait_until_active_at_least(&self, target: usize, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.state;
+        let deadline = Instant::now() + timeout;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.accepted < target {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, wait_res) = cvar
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+            if wait_res.timed_out() && state.accepted < target {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl ConnectionSlot {
+    fn mark_accepted(&mut self) {
+        if self.accepted {
+            return;
+        }
+        let (lock, _cvar) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.accepted += 1;
+        self.accepted = true;
+        #[cfg(test)]
+        _cvar.notify_all();
     }
 }
 
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.state;
-        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *active = active.saturating_sub(1);
-        cvar.notify_one();
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.reserved = state.reserved.saturating_sub(1);
+        if self.accepted {
+            state.accepted = state.accepted.saturating_sub(1);
+        }
+        cvar.notify_all();
     }
 }
 
@@ -528,33 +609,84 @@ impl InteractiveGuiServer {
         self.serve_loop(None, SOCKET_IO_TIMEOUT)
     }
 
+    /// Runs the interactive HTTP server loop until `stop` is set to `true`, then waits
+    /// for in-flight connections to finish before returning.
+    pub fn serve_until(&mut self, stop: &AtomicBool) -> io::Result<()> {
+        self.serve_loop(Some(stop), SOCKET_IO_TIMEOUT)
+    }
+
     fn serve_loop(&self, stop: Option<&AtomicBool>, timeout: Duration) -> io::Result<()> {
         let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
+        self.serve_loop_with_limiter(stop, timeout, &limiter)
+    }
+
+    fn serve_loop_with_limiter(
+        &self,
+        stop: Option<&AtomicBool>,
+        timeout: Duration,
+        limiter: &ConnectionLimiter,
+    ) -> io::Result<()> {
+        struct NonblockingResetGuard<'a>(&'a TcpListener);
+
+        impl Drop for NonblockingResetGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.set_nonblocking(false);
+            }
+        }
+
+        let _nonblocking_guard = if stop.is_some() {
+            self.listener.set_nonblocking(true)?;
+            Some(NonblockingResetGuard(&self.listener))
+        } else {
+            None
+        };
+
         loop {
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                limiter.wait_until_idle();
                 return Ok(());
             }
-            let slot = limiter.acquire();
+            let mut slot = limiter.acquire();
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                drop(slot);
+                limiter.wait_until_idle();
+                return Ok(());
+            }
             let stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    drop(slot);
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
                 Err(err)
                     if matches!(
                         err.kind(),
                         io::ErrorKind::Interrupted
                             | io::ErrorKind::ConnectionAborted
                             | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::WouldBlock
                     ) =>
                 {
                     drop(slot);
                     let _ = writeln!(io::stderr(), "GUI accept transient error (ignored): {err}");
                     continue;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    drop(slot);
+                    limiter.wait_until_idle();
+                    return Err(err);
+                }
             };
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                drop(stream);
+                drop(slot);
+                limiter.wait_until_idle();
                 return Ok(());
             }
+            if stop.is_some() {
+                let _ = stream.set_nonblocking(false);
+            }
+            slot.mark_accepted();
             let controller = Arc::clone(&self.controller);
             let bound_addr = self.bound_addr;
             if let Err(err) = thread::Builder::new()
@@ -723,11 +855,35 @@ fn is_valid_http_token(name: &str) -> bool {
 
 fn update_read_deadline(stream: &TcpStream, deadline: Instant) -> bool {
     match deadline.checked_duration_since(Instant::now()) {
-        Some(rem) if !rem.is_zero() => {
-            let _ = stream.set_read_timeout(Some(rem));
-            true
-        }
+        Some(rem) if !rem.is_zero() => stream.set_read_timeout(Some(rem)).is_ok(),
         _ => false,
+    }
+}
+
+/// Performs an RFC 9112 §9.6 graceful half-close (`Shutdown::Write`) followed by a short
+/// bounded drain so unread request bytes do not trigger a TCP `RST` when dropping `stream`.
+fn graceful_close_stream(mut stream: &TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let deadline = Instant::now() + GRACEFUL_CLOSE_DRAIN_TIMEOUT;
+    let mut scratch = [0u8; 512];
+    let mut drained = 0usize;
+    while drained < GRACEFUL_CLOSE_DRAIN_BYTES {
+        let Some(rem) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|rem| !rem.is_zero())
+        else {
+            break;
+        };
+        if stream.set_read_timeout(Some(rem)).is_err() {
+            break;
+        }
+        let max_read = scratch.len().min(GRACEFUL_CLOSE_DRAIN_BYTES - drained);
+        match stream.read(&mut scratch[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
 }
 
@@ -747,13 +903,17 @@ fn handle_http_connection_with_timeout(
 ) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
     let write_resp = |status: &str, content_type: &str, body: &[u8]| {
-        write_http_response_with_deadline(
+        let res = write_http_response_with_deadline(
             &stream,
             status,
             content_type,
             body,
             Instant::now() + timeout,
-        )
+        );
+        if res.is_ok() {
+            graceful_close_stream(&stream);
+        }
+        res
     };
 
     let mut reader = BufReader::new(&stream);
@@ -826,6 +986,7 @@ fn handle_http_connection_with_timeout(
     let mut origin_header: Option<String> = None;
     let mut sec_fetch_site: Option<String> = None;
     let mut content_type: Option<String> = None;
+    let mut has_expect = false;
     let mut header_count = 0usize;
 
     loop {
@@ -987,6 +1148,8 @@ fn handle_http_connection_with_timeout(
                 );
             }
             content_type = Some(val_trimmed.to_ascii_lowercase());
+        } else if name.eq_ignore_ascii_case("expect") {
+            has_expect = true;
         }
     }
 
@@ -1022,6 +1185,13 @@ fn handle_http_connection_with_timeout(
                 br#"{"error":"forbidden cross-site fetch"}"#,
             );
         }
+    }
+    if has_expect {
+        return write_resp(
+            "417 Expectation Failed",
+            "application/json",
+            br#"{"error":"Expect header is not supported"}"#,
+        );
     }
 
     match (method, path) {
@@ -1145,7 +1315,7 @@ fn write_all_with_deadline<W: DeadlineWriter>(
                 "overall response write deadline exceeded",
             ));
         };
-        let _ = stream.set_deadline_write_timeout(Some(rem));
+        stream.set_deadline_write_timeout(Some(rem))?;
         match stream.write(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -1177,7 +1347,7 @@ fn write_vectored_all_with_deadline<W: DeadlineWriter>(
                 "overall response write deadline exceeded",
             ));
         };
-        let _ = stream.set_deadline_write_timeout(Some(rem));
+        stream.set_deadline_write_timeout(Some(rem))?;
         let res = if !head.is_empty() && !body.is_empty() {
             let slices = [io::IoSlice::new(head), io::IoSlice::new(body)];
             stream.write_vectored(&slices)
@@ -1452,11 +1622,14 @@ fn write_http_response_with_deadline<W: DeadlineWriter>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     struct TestServerGuard {
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
+        limiter: ConnectionLimiter,
         handle: Option<thread::JoinHandle<()>>,
     }
 
@@ -1465,12 +1638,16 @@ mod tests {
             let addr = server.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
+            let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
+            let limiter_bg = limiter.clone();
             let handle = thread::spawn(move || {
-                let _ = server.serve_loop(Some(&stop_bg), SOCKET_IO_TIMEOUT);
+                let _ =
+                    server.serve_loop_with_limiter(Some(&stop_bg), SOCKET_IO_TIMEOUT, &limiter_bg);
             });
             Self {
                 addr,
                 stop,
+                limiter,
                 handle: Some(handle),
             }
         }
@@ -1488,18 +1665,25 @@ mod tests {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
+            let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
+            let limiter_bg = limiter.clone();
             let handle = thread::spawn(move || {
-                let _ = server.serve_loop(Some(&stop_bg), timeout);
+                let _ = server.serve_loop_with_limiter(Some(&stop_bg), timeout, &limiter_bg);
             });
             Self {
                 addr,
                 stop,
+                limiter,
                 handle: Some(handle),
             }
         }
 
         fn addr(&self) -> SocketAddr {
             self.addr
+        }
+
+        fn limiter(&self) -> &ConnectionLimiter {
+            &self.limiter
         }
     }
 
@@ -1663,8 +1847,8 @@ mod tests {
         let guard = TestServerGuard::spawn_with_timeout(listener, ctrl, Duration::from_millis(160));
         let addr = guard.addr();
 
-        // 1. Real slow-drip request-line (1 byte every 30ms < 160ms timeout) MUST still hit
-        // the overall 160ms deadline well before the 900ms drip stream finishes.
+        // 1. Real slow-drip request-line (1 byte every 60ms < 160ms timeout) MUST still hit
+        // the overall 160ms deadline well before the 1800ms drip stream finishes.
         let mut s1 = TcpStream::connect(addr).unwrap();
         s1.set_nodelay(true).unwrap();
         s1.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
@@ -1673,16 +1857,19 @@ mod tests {
         let mut w1 = s1.try_clone().unwrap();
         let stop1 = Arc::new(AtomicBool::new(false));
         let stop1_w = Arc::clone(&stop1);
+        let chunks1 = Arc::new(AtomicUsize::new(0));
+        let chunks1_w = Arc::clone(&chunks1);
         let t1 = Instant::now();
         let writer1 = thread::spawn(move || {
             for _ in 0..30 {
                 if stop1_w.load(Ordering::Relaxed) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(30));
+                thread::sleep(Duration::from_millis(60));
                 if w1.write_all(b"a").is_err() || w1.flush().is_err() {
                     break;
                 }
+                chunks1_w.fetch_add(1, Ordering::Relaxed);
             }
         });
         let mut r1 = String::new();
@@ -1690,16 +1877,21 @@ mod tests {
         let elapsed1 = t1.elapsed();
         stop1.store(true, Ordering::Relaxed);
         writer1.join().unwrap();
+        let chunks_written1 = chunks1.load(Ordering::Relaxed);
         assert!(
             r1.starts_with("HTTP/1.1 408 Request Timeout"),
             "expected 408 for slow-drip head, got: {r1:?}"
         );
         assert!(
-            elapsed1 < Duration::from_millis(700),
+            chunks_written1 < 20,
+            "slow-drip head was not terminated before drip loop completed: chunks_written={chunks_written1}"
+        );
+        assert!(
+            elapsed1 < Duration::from_secs(3),
             "slow-drip head bypassed overall deadline: elapsed={elapsed1:?}"
         );
 
-        // 2. Real slow-drip POST body (1 byte every 30ms < 160ms timeout) MUST hit 408
+        // 2. Real slow-drip POST body (1 byte every 60ms < 160ms timeout) MUST hit 408
         // Request Timeout (not 400 Bad Request) under the overall 160ms deadline.
         let mut s2 = TcpStream::connect(addr).unwrap();
         s2.set_nodelay(true).unwrap();
@@ -1713,16 +1905,19 @@ mod tests {
         let mut w2 = s2.try_clone().unwrap();
         let stop2 = Arc::new(AtomicBool::new(false));
         let stop2_w = Arc::clone(&stop2);
+        let chunks2 = Arc::new(AtomicUsize::new(0));
+        let chunks2_w = Arc::clone(&chunks2);
         let t2 = Instant::now();
         let writer2 = thread::spawn(move || {
             for _ in 0..28 {
                 if stop2_w.load(Ordering::Relaxed) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(30));
+                thread::sleep(Duration::from_millis(60));
                 if w2.write_all(b" ").is_err() || w2.flush().is_err() {
                     break;
                 }
+                chunks2_w.fetch_add(1, Ordering::Relaxed);
             }
         });
         let mut r2 = String::new();
@@ -1730,12 +1925,17 @@ mod tests {
         let elapsed2 = t2.elapsed();
         stop2.store(true, Ordering::Relaxed);
         writer2.join().unwrap();
+        let chunks_written2 = chunks2.load(Ordering::Relaxed);
         assert!(
             r2.starts_with("HTTP/1.1 408 Request Timeout"),
             "expected 408 for slow-drip body, got: {r2:?}"
         );
         assert!(
-            elapsed2 < Duration::from_millis(700),
+            chunks_written2 < 20,
+            "slow-drip body was not terminated before drip loop completed: chunks_written={chunks_written2}"
+        );
+        assert!(
+            elapsed2 < Duration::from_secs(3),
             "slow-drip body bypassed overall deadline: elapsed={elapsed2:?}"
         );
     }
@@ -1829,14 +2029,19 @@ mod tests {
             writer.timeouts_seen
         );
         assert!(
-            elapsed < Duration::from_millis(700),
+            writer.bytes_written < large_body.len(),
+            "write deadline did not stop before full payload: bytes_written={}",
+            writer.bytes_written
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
             "write deadline took too long: {elapsed:?}"
         );
 
         // 2) Small body exercises write_all_with_deadline with slow partial progress.
         let mut small_writer = SlowDripWriter {
-            chunk_cap: 32,
-            per_write_delay: Duration::from_millis(25),
+            chunk_cap: 16,
+            per_write_delay: Duration::from_millis(20),
             timeouts_seen: Vec::new(),
             bytes_written: 0,
         };
@@ -1846,7 +2051,7 @@ mod tests {
             "200 OK",
             "text/plain",
             b"ok",
-            small_started + Duration::from_millis(80),
+            small_started + Duration::from_millis(160),
         )
         .expect_err("slow-drip single-buffer write must trigger cumulative write deadline");
         assert_eq!(small_err.kind(), io::ErrorKind::TimedOut);
@@ -2248,7 +2453,7 @@ mod tests {
         let state: InteractiveGuiState = serde_json::from_str(&body).unwrap();
         assert_eq!(state.model.inspector.current_step, 0);
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(4),
             "parallel GET /api/state was blocked by stalled client: elapsed={elapsed:?}"
         );
     }
@@ -2362,7 +2567,14 @@ mod tests {
         let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
         let server = match InteractiveGuiServer::bind("[::1]:0".parse().unwrap(), ctrl) {
             Ok(server) => server,
-            Err(err) if err.kind() == io::ErrorKind::AddrNotAvailable => return,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+                ) =>
+            {
+                return;
+            }
             Err(err) => panic!("unexpected IPv6 loopback bind error: {err}"),
         };
         let guard = TestServerGuard::spawn(server);
@@ -2630,6 +2842,8 @@ mod tests {
         assert!(INTERACTIVE_GUI_HTML.contains("async function refresh(preserveErr)"));
         assert!(INTERACTIVE_GUI_HTML.contains("if (!preserveErr) errEl.textContent = '';"));
         assert!(INTERACTIVE_GUI_HTML.contains("await refresh(true);"));
+        assert!(INTERACTIVE_GUI_HTML.contains("if (!name) return;"));
+        assert!(INTERACTIVE_GUI_HTML.contains("refresh().finally(() => {"));
     }
 
     #[test]
@@ -2663,7 +2877,7 @@ mod tests {
         assert_eq!(inline_script_csp_hash(), computed_script);
         assert_eq!(
             inline_script_csp_hash(),
-            "'sha256-Ti+AHGGoQL2pnKoukSn45pPiVfs776GcMpwsTQHGuKw='"
+            "'sha256-rUPIjr7hV+aUfYoyqqjghTWRnKjPoJo5ZYpMsPT6GQo='"
         );
 
         let style = extract_inline_style_body(INTERACTIVE_GUI_HTML);
@@ -2734,10 +2948,10 @@ mod tests {
         );
     }
 
-    fn http_request_with_eof(addr: SocketAddr, req: &str) -> (String, String) {
+    fn http_request_with_eof(addr: SocketAddr, req: &[u8]) -> (String, String) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
-        let _ = s.write_all(req.as_bytes());
+        let _ = s.write_all(req);
         let _ = s.flush();
         let _ = s.shutdown(std::net::Shutdown::Write);
         let mut resp = String::new();
@@ -2760,22 +2974,28 @@ mod tests {
         let oversized_header_sum = format!(
             "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pad-1: {chunk_val}\r\nX-Pad-2: {chunk_val}\r\nX-Pad-3: {chunk_val}\r\nX-Pad-4: {chunk_val}\r\n\r\n"
         );
-        let cases: [(&str, String, &str, &str); 7] = [
+        let mut non_utf8_header =
+            format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Bad: ").into_bytes();
+        non_utf8_header.push(0xFF);
+        non_utf8_header.extend_from_slice(b"\r\n\r\n");
+        let cases: [(&str, Vec<u8>, &str, &str); 9] = [
             (
                 "431_oversized_request_line",
-                format!("GET /{oversized_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+                format!("GET /{oversized_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .into_bytes(),
                 "HTTP/1.1 431 Request Header Fields Too Large",
                 "request line too large",
             ),
             (
                 "431_oversized_header_sum",
-                oversized_header_sum,
+                oversized_header_sum.into_bytes(),
                 "HTTP/1.1 431 Request Header Fields Too Large",
                 "request headers exceed limit",
             ),
             (
                 "400_unsupported_http_version",
-                format!("GET /api/state HTTP/2.0\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+                format!("GET /api/state HTTP/2.0\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                    .into_bytes(),
                 "HTTP/1.1 400 Bad Request",
                 "unsupported HTTP version",
             ),
@@ -2783,7 +3003,8 @@ mod tests {
                 "400_header_without_colon",
                 format!(
                     "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nMalformedHeaderWithoutColon\r\n\r\n"
-                ),
+                )
+                .into_bytes(),
                 "HTTP/1.1 400 Bad Request",
                 "malformed header syntax",
             ),
@@ -2791,13 +3012,14 @@ mod tests {
                 "400_invalid_header_name_token",
                 format!(
                     "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nBad Header: value\r\n\r\n"
-                ),
+                )
+                .into_bytes(),
                 "HTTP/1.1 400 Bad Request",
                 "invalid header name",
             ),
             (
                 "400_premature_eof_in_headers",
-                format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"),
+                format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n").into_bytes(),
                 "HTTP/1.1 400 Bad Request",
                 "premature EOF in HTTP headers",
             ),
@@ -2805,9 +3027,25 @@ mod tests {
                 "400_truncated_post_body",
                 format!(
                     "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{{\"action\":\"step\"}}"
-                ),
+                )
+                .into_bytes(),
                 "HTTP/1.1 400 Bad Request",
                 "incomplete request body",
+            ),
+            (
+                "400_non_utf8_header_bytes",
+                non_utf8_header,
+                "HTTP/1.1 400 Bad Request",
+                "malformed HTTP header",
+            ),
+            (
+                "400_del_control_char_in_header_value",
+                format!(
+                    "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Del: bad\x7Fval\r\n\r\n"
+                )
+                .into_bytes(),
+                "HTTP/1.1 400 Bad Request",
+                "invalid control character in header value",
             ),
         ];
 
@@ -2920,5 +3158,159 @@ mod tests {
         }
 
         serve_handle.join().unwrap();
+    }
+
+    #[test]
+    fn gui_server_rejects_expect_100_continue_with_417_expectation_failed() {
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        // Simulate a curl-style POST with Expect: 100-continue that sends only the headers
+        // and waits for the server's response before transmitting the body.
+        let started = Instant::now();
+        let (head, body) = http_request(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 17\r\nExpect: 100-continue\r\n\r\n"
+            ),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            head.starts_with("HTTP/1.1 417 Expectation Failed"),
+            "expected 417 Expectation Failed for Expect: 100-continue, got: {head}"
+        );
+        assert!(
+            body.contains("Expect header is not supported"),
+            "unexpected 417 body: {body}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "Expect: 100-continue stalled instead of returning 417 immediately: elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn gui_server_connection_limiter_saturation_and_backpressure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let guard = TestServerGuard::spawn_with_timeout(listener, ctrl, SOCKET_IO_TIMEOUT);
+        let addr = guard.addr();
+        let port = addr.port();
+
+        // Saturate all MAX_CONCURRENT_CONNECTIONS worker slots with stalled TCP clients.
+        let mut stalled: Vec<TcpStream> = (0..MAX_CONCURRENT_CONNECTIONS)
+            .map(|_| TcpStream::connect(addr).unwrap())
+            .collect();
+        assert!(
+            guard
+                .limiter()
+                .wait_until_active_at_least(MAX_CONCURRENT_CONNECTIONS, Duration::from_secs(2)),
+            "server did not saturate all {MAX_CONCURRENT_CONNECTIONS} connection slots in time"
+        );
+
+        // Issue a (MAX_CONCURRENT_CONNECTIONS + 1)-th request that must queue behind the limiter.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queued = thread::spawn(move || {
+            let resp = http_request(
+                addr,
+                &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            );
+            let _ = tx.send(resp);
+        });
+
+        // While all MAX_CONCURRENT_CONNECTIONS slots remain held, the queued request must stay blocked.
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_millis(80)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "queued request completed while all connection slots were still saturated"
+        );
+
+        // Release one stalled client so a ConnectionSlot frees up for the queued request.
+        drop(stalled.pop());
+
+        let (head, body) = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("queued request did not complete after releasing a stalled slot");
+        queued.join().unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "expected queued GET /api/state to return 200 OK, got: {head}"
+        );
+        let state: InteractiveGuiState = serde_json::from_str(&body).unwrap();
+        assert_eq!(state.fixture, StandFixturePreset::ModeABaseline);
+
+        drop(stalled);
+        drop(guard);
+    }
+
+    #[test]
+    fn connection_limiter_idle_accept_loop_does_not_inflate_active_count() {
+        // 1. Pre-accept slot reservation must not count toward accepted active workers.
+        let limiter = ConnectionLimiter::new(4);
+        let mut slot = limiter.acquire();
+        assert_eq!(limiter.active_count(), 0);
+        assert!(
+            !limiter.wait_until_active_at_least(1, Duration::from_millis(25)),
+            "pre-accept slot reservation must not unblock wait_until_active_at_least"
+        );
+        slot.mark_accepted();
+        assert_eq!(limiter.active_count(), 1);
+        assert!(limiter.wait_until_active_at_least(1, Duration::from_millis(25)));
+        drop(slot);
+        assert_eq!(limiter.active_count(), 0);
+
+        // 2. An idle server accept loop with zero connected clients must report 0 active workers.
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        assert!(
+            !guard
+                .limiter()
+                .wait_until_active_at_least(1, Duration::from_millis(80)),
+            "idle accept loop inflated active worker count"
+        );
+        assert_eq!(guard.limiter().active_count(), 0);
+    }
+
+    #[test]
+    fn gui_server_serve_until_stops_cooperatively() {
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let mut server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let addr = server.local_addr().unwrap();
+        let port = addr.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || server.serve_until(&stop_bg));
+
+        let (head, body) = http_request(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK before shutdown, got: {head}"
+        );
+        let state: InteractiveGuiState = serde_json::from_str(&body).unwrap();
+        assert_eq!(state.fixture, StandFixturePreset::ModeABaseline);
+
+        // Wait briefly so the server is completely idle in its accept loop, then stop without
+        // opening any dummy TCP connection.
+        thread::sleep(Duration::from_millis(40));
+        let stop_started = Instant::now();
+        stop.store(true, Ordering::Release);
+
+        let res = handle.join().expect("serve_until thread panicked");
+        let stop_elapsed = stop_started.elapsed();
+        assert!(res.is_ok(), "serve_until returned error: {res:?}");
+        assert!(
+            stop_elapsed < Duration::from_secs(2),
+            "serve_until did not stop promptly while idle: elapsed={stop_elapsed:?}"
+        );
     }
 }

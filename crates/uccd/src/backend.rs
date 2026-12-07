@@ -455,6 +455,17 @@ impl Drop for InFlightTxGuard<'_> {
     }
 }
 
+/// Single source of truth for mutation-gate checks across direct D-Bus mutators (`RC-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationGatePolicy {
+    /// Pre-lock gate checking read-only preview, daemon lifecycle, and shutdown abort.
+    PreLock,
+    /// Pre-lock gate additionally rejecting mutations while the profile journal is blocked.
+    PreLockWithJournal,
+    /// Under-hardware-lock gate checking shutdown, suspend, EC poison, lifecycle, and journal block.
+    UnderHwLock,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ApplyOutcome {
     Committed,
@@ -2010,6 +2021,44 @@ impl LiveUccdBackend {
             || self.shutdown_wait_expired.load(Ordering::SeqCst)
     }
 
+    /// Evaluates the centralized SSOT mutation gate for `policy` (`RC-1`).
+    pub fn check_mutation_gate(&self, policy: MutationGatePolicy) -> Result<(), &'static str> {
+        match policy {
+            MutationGatePolicy::PreLock => {
+                if ucc_config::is_read_only_preview() {
+                    return Err("Daemon is running in read-only preview mode");
+                }
+                if !self.facade.allows_mutation() {
+                    return Err("daemon lifecycle does not permit mutations");
+                }
+                if self.write_aborted_by_shutdown() {
+                    return Err("Daemon shutting down");
+                }
+                Ok(())
+            }
+            MutationGatePolicy::PreLockWithJournal => {
+                self.check_mutation_gate(MutationGatePolicy::PreLock)?;
+                if self.facade.is_profile_journal_blocked() {
+                    return Err("daemon lifecycle or journal state does not permit mutations");
+                }
+                Ok(())
+            }
+            MutationGatePolicy::UnderHwLock => {
+                if self.write_aborted_by_shutdown() {
+                    return Err("Daemon shutting down");
+                }
+                if self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !self.facade.allows_mutation()
+                    || self.facade.is_profile_journal_blocked()
+                {
+                    return Err("daemon lifecycle or journal state does not permit mutations");
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Records whether startup priming timed out (`DEEP-03`).
     pub fn mark_prime_degraded(&self, degraded: bool) {
         self.prime_degraded.store(degraded, Ordering::SeqCst);
@@ -2167,7 +2216,10 @@ impl LiveUccdBackend {
         }
         let test_path = self.sys_root.join("run/ucc/sleep-state.json");
         if std::fs::symlink_metadata(&test_path).is_ok() {
+            #[cfg(unix)]
             let owner_uid = nix::unistd::geteuid().as_raw();
+            #[cfg(not(unix))]
+            let owner_uid = 0;
             return Some(SleepStateStore::new(test_path, owner_uid));
         }
         None

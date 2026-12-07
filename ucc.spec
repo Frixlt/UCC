@@ -206,3 +206,7 @@ fi
 %{_datadir}/gnome-shell/extensions/ucc@uniwill.com/extension.js
 %{_datadir}/gnome-shell/extensions/ucc@uniwill.com/uccdClient.js
 %{_datadir}/gnome-shell/extensions/ucc@uniwill.com/stylesheet.css
+
+%changelog
+* Thu Dec 03 2026 frixit <05mba0622@gmail.com> - 1:1.1.3-1
+- Release 1.1.3-1: kernel dead-man switch, Clock Tier-1 & ExecutionPorts, simulation stand, HardwareSpec SSOT, and Hyprland refresh-rate switching.

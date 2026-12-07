@@ -43,9 +43,11 @@
 #include "KeyboardVisualizerWidget.hpp"
 #include "DashboardTab.hpp"
 #include "FanControlTab.hpp"
+#include "AsyncOpSlot.hpp"
 #include "MonitorTab.hpp"
 
 class TestGuiMemoryLifetime;
+class TestRepro1d07126Gui;
 
 namespace ucc
 {
@@ -138,12 +140,14 @@ namespace ucc
 
     // Slot: called when DBus connection status changes
     void onUccdConnectionChanged( bool connected );
+    void resetAllAsyncOpsOnDisconnect();
     void loadProfileDetails( const QString &profileId );
-    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId );
+    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId, bool force = false );
     void updateFanEditorFromProfile( const QString &fanProfileId );
     QString buildProfileJSON() const;
     void markChanged();
     void updateButtonStates();
+    bool isFanMutationBusy() const;
     void setupFanControlTab();
     void connectFanControlTab();
     void updateProfileEditingWidgets( bool isCustom );
@@ -186,17 +190,15 @@ namespace ucc
     QHash< QString, QComboBox * > m_hotkeyActionCombos;
     QHash< QString, QString > m_lastHotkeyActions;
     QLabel *m_modeButtonStatusLabel = nullptr;
-    bool m_modeButtonBusy = false;
+    AsyncOpSlot m_modeButtonOp;
     QSet< QString > m_syncedHotkeyKeys;
-    quint64 m_modeButtonGen = 0;
     bool m_experimentalRisksAccepted = false;
     QPointer< QDialog > m_experimentalRiskDialog;
     bool m_experimentalPromptOpen = false;
     bool m_muxAvailable = false;
     bool m_muxSupportsDds = true;
     bool m_muxWritable = true;
-    bool m_muxBusy = false;
-    quint64 m_muxGen = 0;
+    AsyncOpSlot m_muxOp;
     QString m_lastMuxBootMode;
     QPushButton *m_aboutNavButton = nullptr;
     FluentEntrance *m_entrance = nullptr;
@@ -324,8 +326,10 @@ namespace ucc
     bool m_closing = false;
     bool m_resumingFromSleep = false;
     QPointer<QDBusPendingCallWatcher> m_pendingApplyWatcher;
+    AsyncOpSlot m_applyOp;
     QPointer<QDBusPendingCallWatcher> m_pendingFanApplyWatcher;
-    bool m_fanApplyInProgress = false;
+    AsyncOpSlot m_fanApplyOp;
+    AsyncOpSlot m_fanMutationOp;
     bool m_initializing = true;  // true during constructor, prevents hardware writes
 
     // Device capability flags (queried from daemon at startup)
@@ -348,6 +352,7 @@ namespace ucc
     quint64 m_profileLoadGen = 0;
     quint64 m_capabilitiesGen = 0;
     quint64 m_keyboardLightingGen = 0;
+    AsyncOpSlot m_powerModeOp;
 
     // Statusbar connection indicator
     QLabel *m_connectionLabel = nullptr;
@@ -359,5 +364,6 @@ namespace ucc
     QLabel *m_waterCoolerStatusBarLabel = nullptr;
 
     friend class ::TestGuiMemoryLifetime;
+    friend class ::TestRepro1d07126Gui;
   };
 }

@@ -23,7 +23,9 @@
 #include "SystemMonitor.hpp"
 
 #include <QDBusConnection>
-#include <QDBusConnectionInterface>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QHBoxLayout>
 #include <QMainWindow>
 #include <QStatusBar>
@@ -121,10 +123,27 @@ void HardwareTab::connectSignals()
       refreshCapabilities();
     }
   } );
-  if ( auto *busIface = QDBusConnection::systemBus().interface() )
-    m_daemonConnected = busIface->isServiceRegistered( dbusService() ).value();
-  else
-    m_daemonConnected = false;
+  m_daemonConnected = false;
+  auto bus = QDBusConnection::systemBus();
+  if ( bus.isConnected() )
+  {
+    auto msg = QDBusMessage::createMethodCall(
+        QStringLiteral( "org.freedesktop.DBus" ),
+        QStringLiteral( "/org/freedesktop/DBus" ),
+        QStringLiteral( "org.freedesktop.DBus" ),
+        QStringLiteral( "NameHasOwner" ) );
+    msg << dbusService();
+    auto *watcher = new QDBusPendingCallWatcher( bus.asyncCall( msg, 1500 ), this );
+    connect( watcher, &QDBusPendingCallWatcher::finished, this, [this]( QDBusPendingCallWatcher *w ) {
+      const QDBusPendingReply< bool > reply = *w;
+      w->deleteLater();
+      if ( reply.isValid() && reply.value() && !m_daemonConnected )
+      {
+        m_daemonConnected = true;
+        refreshCapabilities();
+      }
+    } );
+  }
 }
 
 void HardwareTab::initializeFromMonitor()

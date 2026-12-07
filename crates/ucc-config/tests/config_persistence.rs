@@ -266,13 +266,19 @@ fn test_permission_denied_on_readonly_directory() {
 
     if nix::unistd::geteuid().is_root() {
         let _ = fs::remove_dir_all(&temp_dir);
-        if std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").as_deref() == Ok("1") {
+        let in_ci = ["CI", "GITHUB_ACTIONS"].iter().any(|k| {
+            matches!(
+                std::env::var(k).ok().as_deref().map(str::trim),
+                Some(v) if !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+            )
+        });
+        if std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").as_deref() == Ok("1") || in_ci {
             panic!(
-                "test_permission_denied_on_readonly_directory cannot be skipped under root when UCC_REQUIRE_NON_ROOT_TESTS=1"
+                "test_permission_denied_on_readonly_directory cannot be skipped under root when UCC_REQUIRE_NON_ROOT_TESTS=1 or in CI (CI/GITHUB_ACTIONS)"
             );
         }
         eprintln!(
-            "SKIPPED (running as root): test_permission_denied_on_readonly_directory requires non-root EUID"
+            "SKIPPED (running as root): test_permission_denied_on_readonly_directory requires non-root EUID (set CI=1 or UCC_REQUIRE_NON_ROOT_TESTS=1 to fail)"
         );
         return;
     }

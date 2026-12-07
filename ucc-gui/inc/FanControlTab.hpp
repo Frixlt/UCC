@@ -30,6 +30,7 @@
 #include "PumpCurveEditorWidget.hpp"
 #include "CommonTypes.hpp"
 #include "../../libucc-dbus/UccdClient.hpp"
+#include "AsyncOpSlot.hpp"
 #include "ProfileManager.hpp"
 
 namespace ucc
@@ -92,6 +93,9 @@ public:
 
   /** Update button enable states. */
   void updateButtonStates( bool uccdConnected );
+  bool isRenameBusy() const { return m_renameOp.busy; }
+  void setMutationBusy( bool busy );
+  void resetAllAsyncOpsOnDisconnect();
 
   /** Set editor editability. */
   void setEditorsEditable( bool editable );
@@ -104,6 +108,7 @@ signals:
   void removeRequested();
   void fanProfileChanged( const QString &fanProfileId );
   void fanProfileRenamed( const QString &oldName, const QString &newName );
+  void renameBusyChanged( bool busy );
   void cpuPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
   void gpuPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
   void wcFanPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
@@ -174,21 +179,17 @@ private:
   bool m_waterCoolerSupported = false;
   bool m_waterCoolerMode = false;
 
-  bool m_wcEnableBusy = false;
-  quint64 m_wcEnableGen = 0;
+  AsyncOpSlot m_wcEnableOp;
   bool m_lastAppliedWcEnabled = WATER_COOLER_INITIAL_STATE;
-  bool m_wcPumpBusy = false;
-  quint64 m_wcPumpGen = 0;
+  AsyncOpSlot m_wcPumpOp;
   int m_lastAppliedPumpIndex = 0;
-  bool m_wcFanBusy = false;
-  quint64 m_wcFanGen = 0;
+  AsyncOpSlot m_wcFanOp;
   int m_lastAppliedFanSpeed = 0;
-  bool m_wcLedBusy = false;
-  quint64 m_wcLedGen = 0;
+  AsyncOpSlot m_wcLedOp;
   bool m_lastAppliedLedEnabled = true;
   int m_lastAppliedLedModeIndex = 0;
-  bool m_renameBusy = false;
-  quint64 m_renameGen = 0;
+  AsyncOpSlot m_renameOp;
+  bool m_mutationBusy = false;
 };
 
 } // namespace ucc

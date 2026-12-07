@@ -211,21 +211,26 @@ void GuiAudit::overviewRowsAlignWithExtraGpuMetadata() {
     QVERIFY(gpuCard->findChild<QWidget*>("gpuDetails"));
     QVERIFY2(cpuCard->height()<=250,"CPU card should use compact vertical spacing");
     QVERIFY2(gpuCard->height()<=250,"GPU metadata must fit a compact card");
-    window.resize(1024,768);QTest::qWait(100);
-    QCOMPARE(cpu->mapTo(&window,QPoint()).y(),gpu->mapTo(&window,QPoint()).y());
-    QVERIFY(cpuCard->height()<=270);QVERIFY(gpuCard->height()<=270);
+    window.resize(1024,768);
+    QTRY_COMPARE_WITH_TIMEOUT(window.size(),QSize(1024,768),2000);
+    QTRY_COMPARE_WITH_TIMEOUT(cpu->mapTo(&window,QPoint()).y(),gpu->mapTo(&window,QPoint()).y(),2000);
+    QTRY_VERIFY_WITH_TIMEOUT(cpuCard->height()<=270 && gpuCard->height()<=270,2000);
     QVERIFY(stats().value("writes").toArray().isEmpty());
   }
 void GuiAudit::monitorPowerAxisUsesLaptopRange() {
     control("TestVisualFixture");
     ucc::MonitorTab tab(client.get());tab.show();tab.setMonitoringActive(true);
     QValueAxis *powerAxis=nullptr;
+    QLineSeries *powerSeries=nullptr;
     for(auto *view:tab.findChildren<QChartView*>())
       for(auto *series:view->chart()->series())
-        if(series->property("_metricKey").toString()=="cpuPower")
+        if(series->property("_metricKey").toString()=="cpuPower") {
+          powerSeries=qobject_cast<QLineSeries*>(series);
           powerAxis=qobject_cast<QValueAxis*>(view->chart()->axes(Qt::Vertical).value(0));
-    QVERIFY(powerAxis);QCOMPARE(powerAxis->min(),0.0);QCOMPARE(powerAxis->max(),250.0);
-    QTest::qWait(250);QCOMPARE(powerAxis->max(),250.0);
+        }
+    QVERIFY(powerAxis);QVERIFY(powerSeries);QCOMPARE(powerAxis->min(),0.0);QCOMPARE(powerAxis->max(),250.0);
+    QTRY_VERIFY_WITH_TIMEOUT(powerSeries->count()>0,3000);
+    QCOMPARE(powerAxis->max(),250.0);
     QVERIFY(stats().value("writes").toArray().isEmpty());
   }
 void GuiAudit::pageEntranceFinishesAfterRapidNavigation() {

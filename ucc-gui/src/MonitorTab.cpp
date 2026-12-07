@@ -409,31 +409,34 @@ void MonitorTab::setMonitoringActive( bool active )
   m_fetchPending = false;
   if ( active )
   {
-    // Clear all in-memory buffers and series to avoid overlapping time ranges
-    // (which cause crossed lines when the same timestamps appear twice).
-    for ( auto &info : m_series )
+    if ( !m_paused )
     {
-      info.buffer.clear();
-      info.lastTimestamp = 0;
-      info.dirty = false;
-      info.uniDirty = false;
-      info.series->clear();
+      // Clear all in-memory buffers and series to avoid overlapping time ranges
+      // (which cause crossed lines when the same timestamps appear twice).
+      for ( auto &info : m_series )
+      {
+        info.buffer.clear();
+        info.lastTimestamp = 0;
+        info.dirty = false;
+        info.uniDirty = false;
+        info.series->clear();
 
-      if ( info.uniSeries )
-        info.uniSeries->clear();
+        if ( info.uniSeries )
+          info.uniSeries->clear();
+      }
+      m_prevCoreSamples.clear();
+      if ( m_coreLoadGrid )
+        m_coreLoadGrid->clearLoads();
+
+      // Only fetch data that fits in the current visible window - not the full
+      // daemon history horizon (which can be 30 minutes). This bounds the
+      // initial render cost to m_windowSeconds worth of points.
+      const qint64 now = QDateTime::currentMSecsSinceEpoch();
+      m_lastTimestamp = now - m_fetchTimer.interval() - static_cast< qint64 >( m_windowSeconds ) * 1000;
+      if ( !m_client )
+        sampleAndUpdateCoreLoad();
+      fetchData();
     }
-    m_prevCoreSamples.clear();
-    if ( m_coreLoadGrid )
-      m_coreLoadGrid->clearLoads();
-
-    // Only fetch data that fits in the current visible window - not the full
-    // daemon history horizon (which can be 30 minutes). This bounds the
-    // initial render cost to m_windowSeconds worth of points.
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    m_lastTimestamp = now - m_fetchTimer.interval() - static_cast< qint64 >( m_windowSeconds ) * 1000;
-    if ( !m_client )
-      sampleAndUpdateCoreLoad();
-    fetchData();
     m_fetchTimer.start();
     m_unifiedChartView->setFocus();  // Immediate key events (crosshair Ctrl)
   }
@@ -1174,6 +1177,7 @@ void MonitorTab::addStickyMarkGroup( qint64 ts, double clickDataY,
                                      const std::vector< StickyMetricEntry > &entries )
 {
   StickyMark mark;
+  mark.id            = m_nextStickyMarkId++;
   mark.timestamp     = ts;
   mark.clickDataY    = clickDataY;
   mark.timestampText = QDateTime::fromMSecsSinceEpoch( ts ).toString( QStringLiteral( "HH:mm:ss" ) );
@@ -1196,14 +1200,14 @@ void MonitorTab::addStickyMarkGroup( qint64 ts, double clickDataY,
   }
 
   // Build a remove callback
-  const qint64 capturedTs = ts;
+  const quint64 capturedId = mark.id;
   QPointer< MonitorTab > self( this );
-  auto removeCb = [self, capturedTs]() {
+  auto removeCb = [self, capturedId]() {
     if ( !self )
       return;
     for ( auto it = self->m_stickyMarks.begin(); it != self->m_stickyMarks.end(); ++it )
     {
-      if ( it->timestamp == capturedTs )
+      if ( it->id == capturedId )
       {
         self->removeStickyMark( it );
         return;
@@ -1448,14 +1452,14 @@ void MonitorTab::createUnifiedMarkGfx()
     if ( mark.uniBg )
       continue;  // Already has unified graphics
 
-    const qint64 capturedTs = mark.timestamp;
+    const quint64 capturedId = mark.id;
     QPointer< MonitorTab > self( this );
-    auto removeCb = [self, capturedTs]() {
+    auto removeCb = [self, capturedId]() {
       if ( !self )
         return;
       for ( auto it = self->m_stickyMarks.begin(); it != self->m_stickyMarks.end(); ++it )
       {
-        if ( it->timestamp == capturedTs )
+        if ( it->id == capturedId )
         {
           self->removeStickyMark( it );
           return;

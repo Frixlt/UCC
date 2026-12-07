@@ -15,8 +15,8 @@ use thiserror::Error;
 /// Standard Windows Named Pipe endpoint mirroring `com.uniwill.uccd`.
 pub const WINDOWS_NAMED_PIPE_PATH: &str = r"\\.\pipe\ucc-rusted";
 
-/// Maximum permitted IPC frame size in bytes (256 KiB, matching `MAX_DBUS_JSON_PAYLOAD_BYTES`).
-pub const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
+/// Maximum permitted IPC frame size in bytes (256 KiB, aliased to [`crate::MAX_JSON_PAYLOAD_BYTES`]).
+pub const MAX_IPC_FRAME_BYTES: usize = crate::MAX_JSON_PAYLOAD_BYTES;
 
 /// Forbidden manual water-cooler pump voltage code (`V12` is banned across all interfaces).
 pub const FORBIDDEN_PUMP_VOLTAGE_CODE: i32 = 1;
@@ -94,12 +94,24 @@ impl From<IpcAccessLevel> for AuthAction {
     }
 }
 
+pub use ucc_contracts::PrivilegeLevel;
+
 impl From<AuthAction> for IpcAccessLevel {
     fn from(action: AuthAction) -> Self {
         match action {
             AuthAction::Read => Self::Read,
             AuthAction::Control => Self::Control,
             AuthAction::ManageHardware => Self::ManageHardware,
+        }
+    }
+}
+
+impl From<PrivilegeLevel> for IpcAccessLevel {
+    fn from(level: PrivilegeLevel) -> Self {
+        match level {
+            PrivilegeLevel::Read => Self::Read,
+            PrivilegeLevel::Control => Self::Control,
+            PrivilegeLevel::ManageHardware | PrivilegeLevel::ManagePlugins => Self::ManageHardware,
         }
     }
 }
@@ -320,8 +332,8 @@ fn has_active_charging_value(v: &Value) -> bool {
     }
 }
 
-/// Maximum byte length for short IPC identifiers such as display names.
-const MAX_IPC_IDENTIFIER_BYTES: usize = 64;
+/// Maximum byte length for short IPC identifiers such as display names (aliased to [`crate::MAX_IDENTIFIER_BYTES`]).
+pub const MAX_IPC_IDENTIFIER_BYTES: usize = crate::MAX_IDENTIFIER_BYTES;
 
 /// Returns `true` if a water-cooler fan table value is malformed or contains any point
 /// whose speed is `<= 0` (including floats that round to `<= 0`).
@@ -644,11 +656,20 @@ pub fn validate_profile_json(profile_json: &str) -> Result<ucc_core::UccProfile,
     validate_and_classify_profile_json(profile_json).map(|(p, _)| p)
 }
 
-/// Determines the [`IpcAccessLevel`] required to invoke `req`.
+/// Single source of truth mapping every known D-Bus / IPC method name to its static
+/// (fail-closed) [`PrivilegeLevel`].
 ///
-/// Strictly fail-closed: unknown method names return `None` and must be rejected.
-pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
-    match req.method.as_str() {
+/// Methods whose effective privilege depends on request parameters (such as
+/// `ApplyProfile`, `ApplyFanProfiles`, `SetWaterCoolerFanSpeed`, or `ExecuteActionJSON`)
+/// fail closed to [`PrivilegeLevel::ManageHardware`] here; [`required_access_level`]
+/// narrows them to [`PrivilegeLevel::Control`] (or [`PrivilegeLevel::Read`] for
+/// `ExecuteActionJSON`) only when the validated payload proves no privileged mutation is
+/// requested.
+///
+/// Strictly fail-closed: unknown method names return `None`.
+pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
+    match method {
+        // Static ManageHardware methods (12)
         "SetChargeStartThreshold"
         | "SetChargeEndThreshold"
         | "SetChargeType"
@@ -660,30 +681,24 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "TurnOffWaterCoolerPump"
         | "SetMuxBootMode"
         | "SetModeButtonAction"
-        | "SetHotkeyAction" => Some(IpcAccessLevel::ManageHardware),
+        | "SetHotkeyAction" => Some(PrivilegeLevel::ManageHardware),
 
-        "ApplyProfile" | "AddCustomProfile" | "SaveCustomProfile" | "UpdateCustomProfile" => {
-            match str_param(&req.params, "profileJson")
-                .or_else(|| str_param(&req.params, "profile_json"))
-            {
-                Some(profile_json) if !profile_requires_manage_hardware(profile_json) => {
-                    Some(IpcAccessLevel::Control)
-                }
-                _ => Some(IpcAccessLevel::ManageHardware),
-            }
-        }
+        // Payload-classified methods (fail closed to ManageHardware without payload) (13)
+        "ApplyProfile"
+        | "AddCustomProfile"
+        | "SaveCustomProfile"
+        | "UpdateCustomProfile"
+        | "SetFanProfileCPU"
+        | "SetFanProfileDGPU"
+        | "SetWaterCoolerAutoControl"
+        | "ApplyFanProfiles"
+        | "SetFanProfile"
+        | "SaveCustomFanProfile"
+        | "EnableWaterCooler"
+        | "SetWaterCoolerFanSpeed"
+        | "ExecuteActionJSON" => Some(PrivilegeLevel::ManageHardware),
 
-        "SetFanProfileCPU" | "SetFanProfileDGPU" => {
-            match str_param(&req.params, "pointsJson")
-                .or_else(|| str_param(&req.params, "points_json"))
-            {
-                Some(points_json) if !fan_points_require_manage_hardware(points_json) => {
-                    Some(IpcAccessLevel::Control)
-                }
-                _ => Some(IpcAccessLevel::ManageHardware),
-            }
-        }
-
+        // Static Control methods (28)
         "SetManualPowerMode"
         | "SetActiveProfile"
         | "SetTempProfile"
@@ -711,40 +726,9 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "TurnOffWaterCoolerLED"
         | "SetSensorDataCollectionStatus"
         | "SetDGpuD0Metrics"
-        | "SetMonitorHistoryHorizon" => Some(IpcAccessLevel::Control),
+        | "SetMonitorHistoryHorizon" => Some(PrivilegeLevel::Control),
 
-        "SetWaterCoolerAutoControl" => match bool_param(&req.params, "enabled") {
-            Some(true) => Some(IpcAccessLevel::Control),
-            _ => Some(IpcAccessLevel::ManageHardware),
-        },
-
-        "ApplyFanProfiles" => {
-            let fan_json = str_param(&req.params, "fanProfilesJson")
-                .or_else(|| str_param(&req.params, "fan_profiles_json"));
-            match fan_json {
-                Some(s) if !fan_profile_requires_manage_hardware(s) => {
-                    Some(IpcAccessLevel::Control)
-                }
-                _ => Some(IpcAccessLevel::ManageHardware),
-            }
-        }
-        "SetFanProfile" | "SaveCustomFanProfile" => match str_param(&req.params, "json") {
-            Some(s) if !fan_profile_requires_manage_hardware(s) => Some(IpcAccessLevel::Control),
-            _ => Some(IpcAccessLevel::ManageHardware),
-        },
-        "EnableWaterCooler" => match bool_param(&req.params, "enable") {
-            Some(true) => Some(IpcAccessLevel::Control),
-            _ => Some(IpcAccessLevel::ManageHardware),
-        },
-        "SetWaterCoolerFanSpeed" => {
-            match i32_param(&req.params, "speed")
-                .or_else(|| i32_param(&req.params, "duty_cycle_percent"))
-            {
-                Some(speed) if (1..=100).contains(&speed) => Some(IpcAccessLevel::Control),
-                _ => Some(IpcAccessLevel::ManageHardware),
-            }
-        }
-
+        // Static Read methods (82)
         "GetDeviceName"
         | "UccdVersion"
         | "IsDeviceSupported"
@@ -826,7 +810,75 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "GetHotkeyActionsJSON"
         | "GetCapabilitiesJSON"
         | "GetActiveLeasesJSON"
-        | "GetDiagnosticsJSON" => Some(IpcAccessLevel::Read),
+        | "GetDiagnosticsJSON" => Some(PrivilegeLevel::Read),
+
+        _ => None,
+    }
+}
+
+/// Determines the [`IpcAccessLevel`] required to invoke `req`.
+///
+/// Delegates static method classification to the SSOT [`method_privilege`] table and narrows
+/// payload-classified methods only when the validated request parameters prove no privileged
+/// hardware mutation is requested. Strictly fail-closed: unknown method names return `None`.
+pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
+    match req.method.as_str() {
+        "ApplyProfile" | "AddCustomProfile" | "SaveCustomProfile" | "UpdateCustomProfile" => {
+            match str_param(&req.params, "profileJson")
+                .or_else(|| str_param(&req.params, "profile_json"))
+            {
+                Some(profile_json) if !profile_requires_manage_hardware(profile_json) => {
+                    Some(IpcAccessLevel::Control)
+                }
+                _ => Some(IpcAccessLevel::ManageHardware),
+            }
+        }
+
+        "SetFanProfileCPU" | "SetFanProfileDGPU" => {
+            match str_param(&req.params, "pointsJson")
+                .or_else(|| str_param(&req.params, "points_json"))
+            {
+                Some(points_json) if !fan_points_require_manage_hardware(points_json) => {
+                    Some(IpcAccessLevel::Control)
+                }
+                _ => Some(IpcAccessLevel::ManageHardware),
+            }
+        }
+
+        "SetWaterCoolerAutoControl" => match bool_param(&req.params, "enabled") {
+            Some(true) => Some(IpcAccessLevel::Control),
+            _ => Some(IpcAccessLevel::ManageHardware),
+        },
+
+        "ApplyFanProfiles" => {
+            let fan_json = str_param(&req.params, "fanProfilesJson")
+                .or_else(|| str_param(&req.params, "fan_profiles_json"));
+            match fan_json {
+                Some(s) if !fan_profile_requires_manage_hardware(s) => {
+                    Some(IpcAccessLevel::Control)
+                }
+                _ => Some(IpcAccessLevel::ManageHardware),
+            }
+        }
+
+        "SetFanProfile" | "SaveCustomFanProfile" => match str_param(&req.params, "json") {
+            Some(s) if !fan_profile_requires_manage_hardware(s) => Some(IpcAccessLevel::Control),
+            _ => Some(IpcAccessLevel::ManageHardware),
+        },
+
+        "EnableWaterCooler" => match bool_param(&req.params, "enable") {
+            Some(true) => Some(IpcAccessLevel::Control),
+            _ => Some(IpcAccessLevel::ManageHardware),
+        },
+
+        "SetWaterCoolerFanSpeed" => {
+            match i32_param(&req.params, "speed")
+                .or_else(|| i32_param(&req.params, "duty_cycle_percent"))
+            {
+                Some(speed) if (1..=100).contains(&speed) => Some(IpcAccessLevel::Control),
+                _ => Some(IpcAccessLevel::ManageHardware),
+            }
+        }
 
         "ExecuteActionJSON" => {
             let raw = str_param(&req.params, "requestJson")
@@ -837,24 +889,17 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
                 }
                 ucc_contracts::ActionRequest::parse_pre_auth_and_privilege(s).ok()
             }) {
-                Some((parsed, base_required)) => {
-                    match crate::interface::effective_required_privilege_with_base(
+                Some((parsed, base_required)) => Some(IpcAccessLevel::from(
+                    crate::interface::effective_required_privilege_with_base(
                         &parsed.payload,
                         base_required,
-                    ) {
-                        ucc_contracts::PrivilegeLevel::Read => Some(IpcAccessLevel::Read),
-                        ucc_contracts::PrivilegeLevel::Control => Some(IpcAccessLevel::Control),
-                        ucc_contracts::PrivilegeLevel::ManageHardware
-                        | ucc_contracts::PrivilegeLevel::ManagePlugins => {
-                            Some(IpcAccessLevel::ManageHardware)
-                        }
-                    }
-                }
+                    ),
+                )),
                 None => Some(IpcAccessLevel::ManageHardware),
             }
         }
 
-        _ => None,
+        method => method_privilege(method).map(IpcAccessLevel::from),
     }
 }
 

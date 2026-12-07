@@ -814,12 +814,10 @@ impl LiveUccdBackend {
     /// restoring previous live states when reopened without mutating `settings.json`.
     /// Returns `true` when the lid state actually transitioned.
     pub fn on_lid_state_changed(&self, closed: bool) -> bool {
-        if self.shutting_down.load(Ordering::SeqCst)
+        if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
-            || self.facade.is_profile_journal_blocked()
-            || !self.facade.allows_mutation()
         {
             self.lid_closed.store(closed, Ordering::SeqCst);
             return false;
@@ -829,14 +827,19 @@ impl LiveUccdBackend {
             return false;
         }
         tracing::info!(closed, "Lid state changed");
-        let src = self.detect_physical_power_source();
-        let ac_online = matches!(src, ProfileState::Ac | ProfileState::TypeC);
         if !closed {
+            let src = self.detect_physical_power_source();
+            let ac_online = matches!(src, ProfileState::Ac | ProfileState::TypeC);
             self.lock_mutex(&self.lid_controller).evaluate_lid_event(
                 self.clock.now(),
                 ac_online,
                 false,
             );
+        }
+        if self.facade.is_profile_journal_blocked() || !self.facade.allows_mutation() {
+            return true;
+        }
+        if !closed {
             {
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                 if self.write_aborted_by_shutdown()

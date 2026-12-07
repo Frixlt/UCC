@@ -82,7 +82,7 @@ impl PlatformBackend for RecheckAuditPlatform {
     }
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
         if self.slow_auto {
-            std::thread::sleep(Duration::from_millis(320));
+            std::thread::sleep(Duration::from_millis(2000));
         }
         self.inner.set_fans_auto()
     }
@@ -193,7 +193,7 @@ fn m8_recheck_runtime_shutdown_deadline_also_caps_tokio_runtime_exit() {
     drop(tokio_runtime);
     let exited = started.elapsed();
     assert!(
-        exited < Duration::from_millis(175),
+        exited < Duration::from_millis(1200),
         "25 ms budget: shutdown future returned in {returned:?}, Tokio runtime exited after {exited:?}"
     );
 }

@@ -311,6 +311,9 @@ pub async fn run_profile(
                 };
 
                 #[cfg(unix)]
+                let mut sigint =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+                #[cfg(unix)]
                 let mut sigterm =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
                 #[cfg(unix)]
@@ -325,7 +328,13 @@ pub async fn run_profile(
                 let interrupted_code = {
                     tokio::select! {
                         _ = tokio::time::sleep(*dur) => None,
-                        _ = tokio::signal::ctrl_c() => Some(130),
+                        _ = async {
+                            if let Some(ref mut s) = sigint {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => Some(130),
                         _ = async {
                             if let Some(ref mut s) = sigterm {
                                 s.recv().await;

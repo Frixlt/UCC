@@ -78,6 +78,7 @@ private:
     QPoint m_rubberBandOrigin;
     QRect m_rubberBandRect;
     QVector<double> m_dragStartTemps;
+    QList<int> m_dragSortedSelected;
     double m_dragStartX = 0.0;
     QSet<int> m_selectionBeforeBand;
 

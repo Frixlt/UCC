@@ -135,8 +135,12 @@ WORK_DIR=""
 GPG_TMP=""
 PASS_FILE=""
 GPG_FPR=""
+ACTIVE_TMP_FILE=""
 
 cleanup() {
+  if [[ -n "$ACTIVE_TMP_FILE" && -f "$ACTIVE_TMP_FILE" ]]; then
+    rm -f "$ACTIVE_TMP_FILE"
+  fi
   if [[ -n "$PASS_FILE" && -f "$PASS_FILE" ]]; then
     rm -f "$PASS_FILE"
   fi
@@ -238,14 +242,18 @@ gpg_detach_sign() {
   local dir tmp_file
   dir="$(dirname "$target_file")"
   tmp_file="$(mktemp "${dir}/.tmp.XXXXXX")"
+  ACTIVE_TMP_FILE="$tmp_file"
   if ! gpg "${gpg_args[@]}" --output "$tmp_file" "$target_file"; then
     rm -f "$tmp_file"
+    ACTIVE_TMP_FILE=""
     return 1
   fi
   if ! chmod 0644 "$tmp_file" || ! mv -f "$tmp_file" "${target_file}.sig"; then
     rm -f "$tmp_file"
+    ACTIVE_TMP_FILE=""
     return 1
   fi
+  ACTIVE_TMP_FILE=""
 }
 
 atomic_write_cmd() {
@@ -255,15 +263,18 @@ atomic_write_cmd() {
   dir="$(dirname "$dest")"
   mkdir -p "$dir"
   tmp_file="$(mktemp "${dir}/.tmp.XXXXXX")"
+  ACTIVE_TMP_FILE="$tmp_file"
   if ! "$@" > "$tmp_file"; then
     rm -f "$tmp_file"
+    ACTIVE_TMP_FILE=""
     return 1
   fi
-  chmod 0644 "$tmp_file"
-  if ! mv -f "$tmp_file" "$dest"; then
+  if ! chmod 0644 "$tmp_file" || ! mv -f "$tmp_file" "$dest"; then
     rm -f "$tmp_file"
+    ACTIVE_TMP_FILE=""
     return 1
   fi
+  ACTIVE_TMP_FILE=""
 }
 
 export_public_key() {
@@ -309,7 +320,7 @@ run_build_only() {
   local q_ucc_dir q_ucc_pkgdest
   printf -v q_ucc_dir '%q' "${WORK_DIR}/ucc-rusted"
   printf -v q_ucc_pkgdest '%q' "${WORK_DIR}/pkgs/ucc-rusted"
-  su -s /bin/bash builder -c \
+  env -u ARCH_REPO_GPG_KEY -u ARCH_REPO_GPG_PASSPHRASE su -s /bin/bash builder -c \
     "cd ${q_ucc_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_ucc_pkgdest} BUILDDIR=${q_ucc_dir} SRCDEST=${q_ucc_dir} PKGEXT='.pkg.tar.zst' makepkg ${makepkg_flags[*]}"
 
   if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
@@ -322,7 +333,7 @@ run_build_only() {
     local q_ldd_script q_built_gui
     printf -v q_ldd_script '%q' "$ldd_script"
     printf -v q_built_gui '%q' "$built_gui"
-    su -s /bin/bash builder -c "bash ${q_ldd_script} ${q_built_gui}"
+    env -u ARCH_REPO_GPG_KEY -u ARCH_REPO_GPG_PASSPHRASE su -s /bin/bash builder -c "bash ${q_ldd_script} ${q_built_gui}"
   fi
 
   local dkms_dir="${WORK_DIR}/ucc-rusted/src/ucc-${VERSION}/kernel/uwcc-rs/packaging/arch"
@@ -335,7 +346,7 @@ run_build_only() {
   local q_dkms_dir q_dkms_pkgdest
   printf -v q_dkms_dir '%q' "$dkms_dir"
   printf -v q_dkms_pkgdest '%q' "${WORK_DIR}/pkgs/uwcc-dkms"
-  su -s /bin/bash builder -c \
+  env -u ARCH_REPO_GPG_KEY -u ARCH_REPO_GPG_PASSPHRASE su -s /bin/bash builder -c \
     "cd ${q_dkms_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_dkms_pkgdest} BUILDDIR=${q_dkms_dir} PKGEXT='.pkg.tar.zst' makepkg --noconfirm --nodeps"
 
   mkdir -p "$ARCH_OUT_DIR"
@@ -352,9 +363,13 @@ run_build_only() {
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
+    if [[ -L "$pkg" || ! -f "$pkg" ]]; then
+      echo "ERROR: built package entry is not a regular file: ${pkg}" >&2
+      exit 1
+    fi
     base_name="$(basename "$pkg")"
     safe_name="${base_name//:/_}"
-    cp "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
+    cp --no-dereference "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
     copied_main=$((copied_main + 1))
   done
 
@@ -363,9 +378,13 @@ run_build_only() {
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
+    if [[ -L "$pkg" || ! -f "$pkg" ]]; then
+      echo "ERROR: built package entry is not a regular file: ${pkg}" >&2
+      exit 1
+    fi
     base_name="$(basename "$pkg")"
     safe_name="${base_name//:/_}"
-    cp "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
+    cp --no-dereference "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
     copied_dkms=$((copied_dkms + 1))
   done
   shopt -u nullglob
@@ -376,10 +395,10 @@ run_build_only() {
   fi
 
   atomic_write_cmd "${ARCH_OUT_DIR}/VERSION.txt" printf '%s\n' "$VERSION"
-  (
-    cd "$ARCH_OUT_DIR"
-    atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
-  )
+  pushd "$ARCH_OUT_DIR" >/dev/null
+  atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
+  popd >/dev/null
+  verify_expected_packages
   chmod -R a+rX "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
 }
@@ -500,14 +519,13 @@ run_sign_packages() {
 
   echo "==> Signing Arch binary packages (${#pkgs[@]}) with key ${GPG_FPR}"
   rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig
-  (
-    cd "$ARCH_OUT_DIR"
-    local pkg
-    for pkg in ./*.pkg.tar.zst; do
-      gpg_detach_sign "$pkg"
-      gpg --batch --verify "${pkg}.sig" "$pkg"
-    done
-  )
+  pushd "$ARCH_OUT_DIR" >/dev/null
+  local pkg
+  for pkg in ./*.pkg.tar.zst; do
+    gpg_detach_sign "$pkg"
+    gpg --batch --verify "${pkg}.sig" "$pkg"
+  done
+  popd >/dev/null
 
   export_public_key
   chmod -R a+rX "$OUT_DIR"
@@ -520,40 +538,39 @@ run_index_db() {
     exit 1
   fi
 
-  (
-    cd "$ARCH_OUT_DIR"
-    shopt -s nullglob
-    local pkgs=(./*.pkg.tar.zst)
-    shopt -u nullglob
-    if [[ "${#pkgs[@]}" -eq 0 ]]; then
-      echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
-      exit 1
-    fi
+  pushd "$ARCH_OUT_DIR" >/dev/null
+  shopt -s nullglob
+  local pkgs=(./*.pkg.tar.zst)
+  shopt -u nullglob
+  if [[ "${#pkgs[@]}" -eq 0 ]]; then
+    echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
+    exit 1
+  fi
 
-    rm -f ucc-rusted.db* ucc-rusted.files*
-    local repo_add_help
-    repo_add_help="$(repo-add --help 2>&1 || true)"
-    if [[ "$repo_add_help" == *"--include-sigs"* ]]; then
-      repo-add --include-sigs ucc-rusted.db.tar.gz "${pkgs[@]}"
-    else
-      repo-add ucc-rusted.db.tar.gz "${pkgs[@]}"
-    fi
+  rm -f ucc-rusted.db* ucc-rusted.files*
+  local repo_add_help
+  repo_add_help="$(repo-add --help 2>&1 || true)"
+  if [[ "$repo_add_help" == *"--include-sigs"* ]]; then
+    repo-add --include-sigs ucc-rusted.db.tar.gz "${pkgs[@]}"
+  else
+    repo-add ucc-rusted.db.tar.gz "${pkgs[@]}"
+  fi
 
-    # GitHub Pages does not serve pacman symlinks reliably; materialize regular files.
-    local link_name target_file
-    for link_name in ucc-rusted.db ucc-rusted.files; do
-      if [[ -L "$link_name" ]]; then
-        target_file="$(readlink -f "$link_name")"
-        atomic_write_cmd "$link_name" cat "$target_file"
-      fi
-    done
-
-    if [[ -s SHA256SUMS ]]; then
-      sha256sum -c SHA256SUMS
-    else
-      atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
+  # GitHub Pages does not serve pacman symlinks reliably; materialize regular files.
+  local link_name target_file
+  for link_name in ucc-rusted.db ucc-rusted.files; do
+    if [[ -L "$link_name" ]]; then
+      target_file="$(readlink -f "$link_name")"
+      atomic_write_cmd "$link_name" cat "$target_file"
     fi
-  )
+  done
+
+  if [[ -s SHA256SUMS ]]; then
+    sha256sum -c SHA256SUMS
+  else
+    atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
+  fi
+  popd >/dev/null
   chmod -R a+rX "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
 }
@@ -761,7 +778,7 @@ verify_pacman_db_contents() {
     fi
 
     files_entry="${entry%/desc}/files"
-    if ! grep -Fxq "$files_entry" <<<"$files_tar_listing"; then
+    if ! grep -Fxq -- "$files_entry" <<<"$files_tar_listing"; then
       echo "ERROR: missing '${files_entry}' in ucc-rusted.files.tar.gz" >&2
       exit 1
     fi
@@ -794,45 +811,44 @@ run_finalize_signed() {
   verify_expected_packages
   setup_gpg_home
 
-  (
-    cd "$ARCH_OUT_DIR"
-    local req
-    for req in ucc-rusted.db.tar.gz ucc-rusted.db ucc-rusted.files.tar.gz ucc-rusted.files; do
-      if [[ -L "$req" || ! -f "$req" || ! -s "$req" ]]; then
-        echo "ERROR: missing or invalid pacman database file '${req}' in ${ARCH_OUT_DIR}" >&2
-        exit 1
-      fi
-    done
-
-    verify_pacman_db_contents
-
-    shopt -s nullglob
-    local pkgs=(./*.pkg.tar.zst)
-    shopt -u nullglob
-    if [[ "${#pkgs[@]}" -eq 0 ]]; then
-      echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
+  pushd "$ARCH_OUT_DIR" >/dev/null
+  local req
+  for req in ucc-rusted.db.tar.gz ucc-rusted.db ucc-rusted.files.tar.gz ucc-rusted.files; do
+    if [[ -L "$req" || ! -f "$req" || ! -s "$req" ]]; then
+      echo "ERROR: missing or invalid pacman database file '${req}' in ${ARCH_OUT_DIR}" >&2
       exit 1
     fi
+  done
 
-    local pkg
-    for pkg in "${pkgs[@]}"; do
-      if [[ -L "${pkg}.sig" || ! -f "${pkg}.sig" || ! -s "${pkg}.sig" ]]; then
-        echo "ERROR: missing package signature '${pkg}.sig'" >&2
-        exit 1
-      fi
-      gpg --batch --verify "${pkg}.sig" "$pkg"
-    done
+  verify_pacman_db_contents
 
-    gpg_detach_sign "ucc-rusted.db.tar.gz"
-    gpg_detach_sign "ucc-rusted.files.tar.gz"
-    atomic_write_cmd "ucc-rusted.db.sig" cat "ucc-rusted.db.tar.gz.sig"
-    atomic_write_cmd "ucc-rusted.files.sig" cat "ucc-rusted.files.tar.gz.sig"
+  shopt -s nullglob
+  local pkgs=(./*.pkg.tar.zst)
+  shopt -u nullglob
+  if [[ "${#pkgs[@]}" -eq 0 ]]; then
+    echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
+    exit 1
+  fi
 
-    gpg --batch --verify "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.tar.gz"
-    gpg --batch --verify "ucc-rusted.db.sig" "ucc-rusted.db"
-    gpg --batch --verify "ucc-rusted.files.tar.gz.sig" "ucc-rusted.files.tar.gz"
-    gpg --batch --verify "ucc-rusted.files.sig" "ucc-rusted.files"
-  )
+  local pkg
+  for pkg in "${pkgs[@]}"; do
+    if [[ -L "${pkg}.sig" || ! -f "${pkg}.sig" || ! -s "${pkg}.sig" ]]; then
+      echo "ERROR: missing package signature '${pkg}.sig'" >&2
+      exit 1
+    fi
+    gpg --batch --verify "${pkg}.sig" "$pkg"
+  done
+
+  gpg_detach_sign "ucc-rusted.db.tar.gz"
+  gpg_detach_sign "ucc-rusted.files.tar.gz"
+  atomic_write_cmd "ucc-rusted.db.sig" cat "ucc-rusted.db.tar.gz.sig"
+  atomic_write_cmd "ucc-rusted.files.sig" cat "ucc-rusted.files.tar.gz.sig"
+
+  gpg --batch --verify "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.tar.gz"
+  gpg --batch --verify "ucc-rusted.db.sig" "ucc-rusted.db"
+  gpg --batch --verify "ucc-rusted.files.tar.gz.sig" "ucc-rusted.files.tar.gz"
+  gpg --batch --verify "ucc-rusted.files.sig" "ucc-rusted.files"
+  popd >/dev/null
 
   export_public_key
   atomic_write_cmd "${ARCH_OUT_DIR}/VERSION.txt" printf '%s\n' "$VERSION"
@@ -867,6 +883,9 @@ case "$MODE" in
     else
       echo "::warning::Assembling unsigned pacman repository (--allow-unsigned)"
       run_index_db
+      pushd "$ARCH_OUT_DIR" >/dev/null
+      verify_pacman_db_contents
+      popd >/dev/null
       render_site_html 0
       chmod -R a+rX "$OUT_DIR"
     fi

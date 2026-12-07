@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -198,17 +201,24 @@ class DbusAndSpdxTests(unittest.TestCase):
                 String::new()
             }
         """
-        stripped = badge_stats._strip_rust_comments(sample)
-        self.assertIn('r"// not a comment"', stripped)
-        self.assertIn('r#"// still not /* a comment */ "#', stripped)
-        self.assertIn('br#"/* keep */"#', stripped)
-        self.assertIn('cr##"keep "# // inside"##', stripped)
-        self.assertNotIn("real line comment", stripped)
-        self.assertNotIn("real block", stripped)
-        self.assertNotIn("CommentedAfterChar", stripped)
-        self.assertNotIn("CommentedAfterEscapedQuote", stripped)
-        self.assertNotIn("CommentedAfterHexQuote", stripped)
-        self.assertNotIn("CommentedAfterUniQuote", stripped)
+        cleaned = badge_stats._clean_rust_for_zbus(sample)
+        self.assertIn('let raw1 = "";', cleaned)
+        self.assertIn('let raw2 = "";', cleaned)
+        self.assertIn('let raw3 = "";', cleaned)
+        self.assertIn('let raw4 = "";', cleaned)
+        self.assertIn("let q = '\"';", cleaned)
+        self.assertIn("let bq = b'\"';", cleaned)
+        self.assertIn(r"let esc = '\'';", cleaned)
+        self.assertIn(r"let hex_q = '\x22';", cleaned)
+        self.assertIn(r"let uni_q = '\u{22}';", cleaned)
+        self.assertIn('#[zbus(signal)]', cleaned)
+        self.assertIn('#[zbus(name = "RealMethod")]', cleaned)
+        self.assertNotIn("real line comment", cleaned)
+        self.assertNotIn("real block", cleaned)
+        self.assertNotIn("CommentedAfterChar", cleaned)
+        self.assertNotIn("CommentedAfterEscapedQuote", cleaned)
+        self.assertNotIn("CommentedAfterHexQuote", cleaned)
+        self.assertNotIn("CommentedAfterUniQuote", cleaned)
 
         stats = badge_stats.parse_dbus_interface(sample)
         self.assertEqual(stats.methods, 1)
@@ -939,7 +949,8 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             tests_payload = json.loads((out_dir / "tests.json").read_text(encoding="utf-8"))
             self.assertEqual(tests_payload["message"], "1194 Rust · 25 CTest")
 
-            # Stale candidate returns exit code 2
+            # Stale candidate returns EXIT_STALE (10, distinct from argparse exit code 2)
+            self.assertEqual(badge_stats.EXIT_STALE, 10)
             self.assertEqual(
                 badge_stats.main(
                     [
@@ -1063,6 +1074,190 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             run_generate(valid_rust, valid_ctest, ["not", "a", "dict"]),
             1,
         )
+        # Invalid rust.suites <= 0 and rust.passed <= 0
+        self.assertEqual(
+            run_generate({**valid_rust, "suites": 0}, valid_ctest, valid_repo),
+            1,
+        )
+        self.assertEqual(
+            run_generate({**valid_rust, "passed": 0}, valid_ctest, valid_repo),
+            1,
+        )
+        # Invalid dbus (methods <= 0, signals <= 0, non-dict)
+        self.assertEqual(
+            run_generate(
+                valid_rust,
+                valid_ctest,
+                {**valid_repo, "dbus": {"methods": 0, "signals": 2}},
+            ),
+            1,
+        )
+        self.assertEqual(
+            run_generate(
+                valid_rust,
+                valid_ctest,
+                {**valid_repo, "dbus": {"methods": 10, "signals": 0}},
+            ),
+            1,
+        )
+        self.assertEqual(
+            run_generate(valid_rust, valid_ctest, {**valid_repo, "dbus": "not-a-dict"}),
+            1,
+        )
+        # Invalid spdx (total <= 0, covered > total, non-dict)
+        self.assertEqual(
+            run_generate(
+                valid_rust,
+                valid_ctest,
+                {**valid_repo, "spdx": {"covered": 0, "total": 0}},
+            ),
+            1,
+        )
+        self.assertEqual(
+            run_generate(
+                valid_rust,
+                valid_ctest,
+                {**valid_repo, "spdx": {"covered": 6, "total": 5}},
+            ),
+            1,
+        )
+        self.assertEqual(
+            run_generate(valid_rust, valid_ctest, {**valid_repo, "spdx": ["not", "a", "dict"]}),
+            1,
+        )
+        # Directory passed to --existing-meta in check-freshness
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_dir = Path(tmp) / "meta_dir"
+            meta_dir.mkdir()
+            self.assertEqual(
+                badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_dir),
+                        "--commit-sha",
+                        "1111111111111111111111111111111111111111",
+                        "--commit-timestamp",
+                        "1700000500",
+                        "--run-number",
+                        "1",
+                    ]
+                ),
+                1,
+            )
+
+    def test_cli_allow_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # parse-rust --allow-failures
+            rust_log = tmp_dir / "cargo.log"
+            rust_out = tmp_dir / "rust.json"
+            rust_log.write_text(
+                "test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                badge_stats.main(["parse-rust", "--log", str(rust_log)]),
+                1,
+            )
+            self.assertEqual(
+                badge_stats.main(
+                    ["parse-rust", "--log", str(rust_log), "--out", str(rust_out), "--allow-failures"]
+                ),
+                0,
+            )
+            rust_data = json.loads(rust_out.read_text(encoding="utf-8"))
+            self.assertEqual(rust_data["passed"], 3)
+            self.assertEqual(rust_data["failed"], 1)
+
+            # parse-ctest --allow-failures
+            junit_xml = tmp_dir / "ctest.xml"
+            ctest_out = tmp_dir / "ctest.json"
+            junit_xml.write_text(
+                '<testsuite tests="2" failures="1" errors="0" skipped="0">'
+                '<testcase name="t1"/><testcase name="t2"><failure message="boom"/></testcase>'
+                "</testsuite>\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                badge_stats.main(["parse-ctest", "--junit", str(junit_xml)]),
+                1,
+            )
+            self.assertEqual(
+                badge_stats.main(
+                    ["parse-ctest", "--junit", str(junit_xml), "--out", str(ctest_out), "--allow-failures"]
+                ),
+                0,
+            )
+            ctest_data = json.loads(ctest_out.read_text(encoding="utf-8"))
+            self.assertEqual(ctest_data["passed"], 1)
+            self.assertEqual(ctest_data["failed"], 1)
+
+            # scan-repo --allow-missing-spdx
+            repo_dir = tmp_dir / "repo"
+            iface = repo_dir / "crates/ucc-dbus/src/interface.rs"
+            iface.parent.mkdir(parents=True)
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith("GIT_")
+            }
+            clean_env.update(
+                {
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_TERMINAL_PROMPT": "0",
+                }
+            )
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "init", "-q"],
+                check=True,
+                env=clean_env,
+            )
+            iface.write_text(
+                "// SPDX-License-Identifier: GPL-3.0-or-later\n"
+                "#[zbus(signal)]\n"
+                "async fn sig();\n"
+                '#[zbus(name = "Ping")]\n'
+                "async fn ping(&self) {}\n",
+                encoding="utf-8",
+            )
+            missing_spdx = repo_dir / "crates/ucc-dbus/src/no_header.rs"
+            missing_spdx.write_text("pub fn helper() {}\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "add", "."],
+                check=True,
+                env=clean_env,
+            )
+            repo_out = tmp_dir / "repo.json"
+
+            self.assertEqual(
+                badge_stats.main(["scan-repo", "--repo-root", str(repo_dir)]),
+                1,
+            )
+            self.assertEqual(
+                badge_stats.main(
+                    [
+                        "scan-repo",
+                        "--repo-root",
+                        str(repo_dir),
+                        "--out",
+                        str(repo_out),
+                        "--allow-missing-spdx",
+                    ]
+                ),
+                0,
+            )
+            repo_data = json.loads(repo_out.read_text(encoding="utf-8"))
+            self.assertEqual(repo_data["dbus"], {"methods": 1, "signals": 1})
+            self.assertEqual(repo_data["spdx"]["covered"], 1)
+            self.assertEqual(repo_data["spdx"]["total"], 2)
+            self.assertEqual(repo_data["spdx"]["missing_count"], 1)
+
+    def test_coerce_meta_int_rejects_float(self) -> None:
+        for bad_value in (1.5, 1.0, float("inf"), float("nan")):
+            with self.subTest(value=bad_value):
+                with self.assertRaisesRegex(ValueError, "float is not a valid integer"):
+                    badge_stats._coerce_meta_int(bad_value, "commit_timestamp")
 
     def test_malformed_existing_meta_types(self) -> None:
         with self.assertRaises(ValueError):
@@ -1078,6 +1273,8 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             {"commit_sha": "aaaa", "commit_timestamp": True, "run_number": 1},
             {"commit_sha": "aaaa", "commit_timestamp": "not-an-int", "run_number": 1},
             {"commit_sha": "aaaa", "commit_timestamp": 1700000200, "run_number": False},
+            {"commit_sha": "aaaa", "commit_timestamp": 1700000200.5, "run_number": 1},
+            {"commit_sha": "aaaa", "commit_timestamp": 1700000200, "run_number": 1.0},
         ):
             with self.assertRaises(ValueError):
                 badge_stats.is_stale_publish(
@@ -1107,6 +1304,385 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                     ),
                     1,
                 )
+
+
+    def test_check_freshness_shallow_clone_warns_and_falls_back(self) -> None:
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("GIT_")
+        }
+        clean_env.update(
+            {
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            origin_repo = tmp_dir / "origin"
+            origin_repo.mkdir()
+            subprocess.run(
+                ["git", "-C", str(origin_repo), "init", "-q"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                ["git", "-C", str(origin_repo), "config", "user.name", "UCC Test"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(origin_repo),
+                    "config",
+                    "user.email",
+                    "ucc-test@example.invalid",
+                ],
+                check=True,
+                env=clean_env,
+            )
+            (origin_repo / "file.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(origin_repo), "add", "file.txt"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(origin_repo),
+                    "commit",
+                    "-q",
+                    "--no-gpg-sign",
+                    "-m",
+                    "parent",
+                ],
+                check=True,
+                env=clean_env,
+            )
+            parent_sha = subprocess.check_output(
+                ["git", "-C", str(origin_repo), "rev-parse", "HEAD"],
+                text=True,
+                env=clean_env,
+            ).strip()
+
+            (origin_repo / "file.txt").write_text("v2\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(origin_repo), "add", "file.txt"],
+                check=True,
+                env=clean_env,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(origin_repo),
+                    "commit",
+                    "-q",
+                    "--no-gpg-sign",
+                    "-m",
+                    "head",
+                ],
+                check=True,
+                env=clean_env,
+            )
+            head_sha = subprocess.check_output(
+                ["git", "-C", str(origin_repo), "rev-parse", "HEAD"],
+                text=True,
+                env=clean_env,
+            ).strip()
+
+            shallow_repo = tmp_dir / "shallow"
+            subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "-q",
+                    "--no-local",
+                    "--depth=1",
+                    str(origin_repo),
+                    str(shallow_repo),
+                ],
+                check=True,
+                env=clean_env,
+            )
+            is_shallow = subprocess.check_output(
+                ["git", "-C", str(shallow_repo), "rev-parse", "--is-shallow-repository"],
+                text=True,
+                env=clean_env,
+            ).strip()
+            self.assertEqual(is_shallow, "true")
+
+            meta_path = tmp_dir / "meta.json"
+            meta_path.write_text(
+                json.dumps(
+                    {
+                        "commit_sha": parent_sha,
+                        "commit_timestamp": 1700000100,
+                        "run_number": 10,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_path),
+                        "--repo-root",
+                        str(shallow_repo),
+                        "--commit-sha",
+                        head_sha,
+                        "--commit-timestamp",
+                        "1700000200",
+                        "--run-number",
+                        "11",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            stderr_text = stderr_buf.getvalue()
+            self.assertIn("shallow", stderr_text.lower())
+            self.assertIn("merge-base", stderr_text)
+            self.assertIn("128", stderr_text)
+
+            stale_stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stale_stderr_buf):
+                stale_rc = badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_path),
+                        "--repo-root",
+                        str(shallow_repo),
+                        "--commit-sha",
+                        head_sha,
+                        "--commit-timestamp",
+                        "1700000050",
+                        "--run-number",
+                        "11",
+                    ]
+                )
+            self.assertEqual(stale_rc, badge_stats.EXIT_STALE)
+            stale_stderr_text = stale_stderr_buf.getvalue()
+            self.assertIn("shallow", stale_stderr_text.lower())
+            self.assertIn("merge-base", stale_stderr_text)
+            self.assertIn("128", stale_stderr_text)
+
+            # Invalid non-git --repo-root should exit 1 cleanly.
+            not_a_repo = tmp_dir / "not_a_repo"
+            not_a_repo.mkdir()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                bad_rc = badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_path),
+                        "--repo-root",
+                        str(not_a_repo),
+                        "--commit-sha",
+                        head_sha,
+                        "--commit-timestamp",
+                        "1700000200",
+                        "--run-number",
+                        "11",
+                    ]
+                )
+            self.assertEqual(bad_rc, 1)
+            self.assertIn("error:", err_buf.getvalue())
+
+    def test_write_json_cleans_up_tmp_file_on_replace_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            target = tmp_dir / "badge.json"
+            with mock.patch.object(
+                badge_stats.os,
+                "replace",
+                side_effect=OSError("simulated replace failure"),
+            ):
+                with self.assertRaises(OSError):
+                    badge_stats._write_json(target, {"schemaVersion": 1})
+            self.assertFalse(target.exists())
+            self.assertEqual(list(tmp_dir.glob(".*.tmp")), [])
+
+    def test_cli_exits_cleanly_on_missing_input_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            missing = tmp_dir / "does-not-exist"
+            cases = [
+                ["parse-rust", "--log", str(missing / "rust.log")],
+                ["parse-ctest", "--junit", str(missing / "ctest.xml")],
+                ["scan-repo", "--repo-root", str(missing)],
+                [
+                    "generate",
+                    "--rust-stats",
+                    str(missing / "rust.json"),
+                    "--ctest-stats",
+                    str(missing / "ctest.json"),
+                    "--repo-stats",
+                    str(missing / "repo.json"),
+                    "--out-dir",
+                    str(tmp_dir / "out"),
+                    "--commit-sha",
+                    "1111111111111111111111111111111111111111",
+                    "--commit-timestamp",
+                    "1700000500",
+                    "--run-id",
+                    "1",
+                    "--run-number",
+                    "1",
+                ],
+            ]
+            for argv in cases:
+                with self.subTest(argv=argv):
+                    stderr_buf = io.StringIO()
+                    with contextlib.redirect_stderr(stderr_buf):
+                        rc = badge_stats.main(argv)
+                    self.assertEqual(rc, 1)
+                    self.assertIn("error:", stderr_buf.getvalue())
+
+    def test_cmd_generate_rejects_invalid_metadata_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            rust_path = tmp_dir / "rust.json"
+            ctest_path = tmp_dir / "ctest.json"
+            repo_path = tmp_dir / "repo.json"
+            rust_path.write_text(
+                json.dumps({"passed": 100, "failed": 0, "ignored": 0, "suites": 2}),
+                encoding="utf-8",
+            )
+            ctest_path.write_text(
+                json.dumps({"passed": 10, "failed": 0, "skipped": 0, "total": 10}),
+                encoding="utf-8",
+            )
+            repo_path.write_text(
+                json.dumps(
+                    {
+                        "dbus": {"methods": 10, "signals": 2},
+                        "spdx": {"covered": 5, "total": 5},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            invalid_cases = [
+                ("bad-sha-nonhex", "zzzzzzzzzz", "1700000500", "1"),
+                ("bad-sha-short", "123456", "1700000500", "1"),
+                ("bad-sha-long", "a" * 41, "1700000500", "1"),
+                ("bad-ts-zero", "abcdef1", "0", "1"),
+                ("bad-ts-negative", "abcdef1", "-5", "1"),
+                ("bad-run-negative", "abcdef1", "1700000500", "-1"),
+            ]
+            for label, sha, ts, run_num in invalid_cases:
+                with self.subTest(case=label):
+                    out_dir = tmp_dir / f"out-{label}"
+                    stderr_buf = io.StringIO()
+                    with contextlib.redirect_stderr(stderr_buf):
+                        rc = badge_stats.main(
+                            [
+                                "generate",
+                                "--rust-stats",
+                                str(rust_path),
+                                "--ctest-stats",
+                                str(ctest_path),
+                                "--repo-stats",
+                                str(repo_path),
+                                "--out-dir",
+                                str(out_dir),
+                                "--commit-sha",
+                                sha,
+                                "--commit-timestamp",
+                                ts,
+                                "--run-id",
+                                "42",
+                                "--run-number",
+                                run_num,
+                            ]
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertIn("error:", stderr_buf.getvalue())
+                    self.assertFalse(out_dir.exists())
+
+            # Boundary valid values (7-char hex SHA, timestamp=1, run_number=0)
+            ok_dir = tmp_dir / "out-valid"
+            rc = badge_stats.main(
+                [
+                    "generate",
+                    "--rust-stats",
+                    str(rust_path),
+                    "--ctest-stats",
+                    str(ctest_path),
+                    "--repo-stats",
+                    str(repo_path),
+                    "--out-dir",
+                    str(ok_dir),
+                    "--commit-sha",
+                    "AbCdEf1",
+                    "--commit-timestamp",
+                    "1",
+                    "--run-id",
+                    "42",
+                    "--run-number",
+                    "0",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue((ok_dir / "meta.json").is_file())
+
+    def test_cmd_check_freshness_rejects_invalid_metadata_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            missing_meta = tmp_dir / "does-not-exist.json"
+            invalid_cases = [
+                ("bad-sha-nonhex", "zzzzzzzzzz", "1700000500", "1"),
+                ("bad-sha-short", "123456", "1700000500", "1"),
+                ("bad-sha-long", "a" * 41, "1700000500", "1"),
+                ("bad-ts-zero", "abcdef1", "0", "1"),
+                ("bad-ts-negative", "abcdef1", "-5", "1"),
+                ("bad-run-negative", "abcdef1", "1700000500", "-1"),
+            ]
+            for label, sha, ts, run_num in invalid_cases:
+                with self.subTest(case=label):
+                    stderr_buf = io.StringIO()
+                    with contextlib.redirect_stderr(stderr_buf):
+                        rc = badge_stats.main(
+                            [
+                                "check-freshness",
+                                "--existing-meta",
+                                str(missing_meta),
+                                "--commit-sha",
+                                sha,
+                                "--commit-timestamp",
+                                ts,
+                                "--run-number",
+                                run_num,
+                            ]
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertIn("error:", stderr_buf.getvalue())
+
+            # Boundary valid values (7-char hex SHA, timestamp=1, run_number=0)
+            rc = badge_stats.main(
+                [
+                    "check-freshness",
+                    "--existing-meta",
+                    str(missing_meta),
+                    "--commit-sha",
+                    "AbCdEf1",
+                    "--commit-timestamp",
+                    "1",
+                    "--run-number",
+                    "0",
+                ]
+            )
+            self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":
