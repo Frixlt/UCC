@@ -7,10 +7,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ucc_contracts::{
-    ActionEnvelope, ActionId, ActionOrigin, ActionPayload, ActionRequest, AuthContext,
-    CallerPrincipal, CapabilitySnapshot, CoreCommand, JournalEntry, LeasePriority, LeaseRequest,
-    LeaseResource, LeaseScope, LifecycleState, OpId, PrivilegeLevel, ResourceKey, ResourceValue,
-    TrustZone, WriteState, CONTRACT_VERSION,
+    ActionEnvelope, ActionId, ActionOrigin, ActionOutcome, ActionPayload, ActionRequest,
+    AuthContext, CallerPrincipal, CapabilitySnapshot, CoreCommand, JournalEntry, LeasePriority,
+    LeaseRequest, LeaseResource, LeaseScope, LifecycleState, OpId, PrivilegeLevel, ResourceKey,
+    ResourceValue, TrustZone, WriteState, CONTRACT_VERSION,
 };
 use ucc_core::clock::MockDeterministicClock;
 use ucc_daemon_core::arbiter::{ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain};
@@ -195,7 +195,7 @@ fn ha08_reproducible_core_benchmarks() {
     );
     let make_env = || ActionEnvelope {
         request: ActionRequest {
-            id: ActionId("bench-req".into()),
+            id: ActionId("core.lease.acquire".into()),
             schema_version: CONTRACT_VERSION,
             payload: ActionPayload::Core(CoreCommand::AcquireLease {
                 resource: LeaseResource::PowerInhibit,
@@ -216,11 +216,17 @@ fn ha08_reproducible_core_benchmarks() {
         session: None,
         correlation_id: 1,
     };
-    let _ = exec.execute(make_env());
+    let first = exec.execute(make_env());
+    assert!(
+        matches!(first.outcome, ActionOutcome::Applied { .. }),
+        "priming call must apply and populate idempotency cache, got {:?}",
+        first.outcome
+    );
     samples.clear();
     for _ in 0..5_000 {
         let t0 = Instant::now();
         let out = exec.execute(make_env());
+        assert!(matches!(out.outcome, ActionOutcome::Applied { .. }));
         std::hint::black_box(out);
         samples.push(t0.elapsed().as_nanos() as u64);
     }

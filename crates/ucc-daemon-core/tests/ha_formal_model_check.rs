@@ -89,7 +89,7 @@ fn ha01_p1_p2_fencing_epoch_monotonicity_and_p0_preemption() {
         )
     });
 
-    std::thread::sleep(Duration::from_millis(25));
+    std::thread::sleep(Duration::from_millis(60));
 
     let arb_p0 = Arc::clone(&arbiter);
     let log_p0 = Arc::clone(&log);
@@ -106,7 +106,7 @@ fn ha01_p1_p2_fencing_epoch_monotonicity_and_p0_preemption() {
         )
     });
 
-    std::thread::sleep(Duration::from_millis(25));
+    std::thread::sleep(Duration::from_millis(60));
     release.wait();
 
     assert!(blocker.join().unwrap().is_ok());
@@ -226,7 +226,7 @@ fn ha01_p5_write_state_dag_exhaustive_and_journal_transition_soundness() {
         assert_eq!(st.allows_rolled_back_outcome(), expected_rb);
     }
 
-    // Verify TxJournal rejects illegal backwards regression (ConfirmedApplied -> Dispatched).
+    // Verify TxJournal exhaustively rejects EVERY illegal backwards/cross-branch transition (i != j && !reach[i][j]).
     let dir = std::env::temp_dir().join(format!(
         "ucc_ha01_dag_journal_{}_{}",
         std::process::id(),
@@ -236,8 +236,6 @@ fn ha01_p5_write_state_dag_exhaustive_and_journal_transition_soundness() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let jpath = dir.join("tx.jsonl");
-    let journal = TxJournal::new(jpath);
     let mk = |state: WriteState| JournalEntry {
         op_id: OpId(1),
         resource: ResourceKey::new("ec:tdp"),
@@ -246,16 +244,26 @@ fn ha01_p5_write_state_dag_exhaustive_and_journal_transition_soundness() {
         target_value: ResourceValue::Text("45".to_string()),
         state,
     };
-    journal
-        .append_durable_batch(
-            1,
-            &[mk(WriteState::ConfirmedApplied), mk(WriteState::Dispatched)],
-        )
-        .unwrap();
-    let err = journal
-        .replay_and_recover()
-        .expect_err("backwards WriteState regression in journal must fail closed");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let mut checked_illegal = 0usize;
+    for i in 0..11 {
+        for j in 0..11 {
+            if i == j || reach[i][j] {
+                continue;
+            }
+            let jpath = dir.join(format!("tx_{i}_{j}.jsonl"));
+            let journal = TxJournal::new(jpath);
+            journal
+                .append_durable_batch(1, &[mk(ALL[i]), mk(ALL[j])])
+                .unwrap();
+            let err = journal.replay_and_recover().expect_err(&format!(
+                "illegal WriteState transition {:?} -> {:?} must fail closed",
+                ALL[i], ALL[j]
+            ));
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            checked_illegal += 1;
+        }
+    }
+    assert!(checked_illegal > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -516,7 +524,7 @@ fn ha01_p3_p4_p11_p12_lifecycle_m16_order_and_bounded_p0_lane() {
     while queued_count.load(Ordering::Acquire) < 2 {
         std::thread::yield_now();
     }
-    std::thread::sleep(Duration::from_millis(30));
+    std::thread::sleep(Duration::from_millis(80));
 
     let overflow = bounded_arb.execute_sync(
         HardwareDomain::SysfsDevice,

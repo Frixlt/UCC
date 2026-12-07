@@ -101,7 +101,10 @@ impl ActionExecutor {
                 let (rev, _) = self.state_store.commit_transition(|st| {
                     st.desired.sensor_data_collection = enabled;
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                    st.applied.committed_at_ns = st
+                        .applied
+                        .committed_at_ns
+                        .max(self.clock.awake_now().as_nanos());
                 });
                 ActionOutcome::Applied {
                     generation: rev,
@@ -133,7 +136,10 @@ impl ActionExecutor {
                 let (rev, _) = self.state_store.commit_transition(|st| {
                     st.desired.mode_button_action = action.clone();
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                    st.applied.committed_at_ns = st
+                        .applied
+                        .committed_at_ns
+                        .max(self.clock.awake_now().as_nanos());
                 });
                 ActionOutcome::Applied {
                     generation: rev,
@@ -157,7 +163,10 @@ impl ActionExecutor {
                     st.desired.revisions.display_gen =
                         st.desired.revisions.display_gen.saturating_add(1);
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                    st.applied.committed_at_ns = st
+                        .applied
+                        .committed_at_ns
+                        .max(self.clock.awake_now().as_nanos());
                     st.observed.ec_live.display_brightness = Observation::write_through(
                         percent,
                         now_ns,
@@ -187,7 +196,10 @@ impl ActionExecutor {
                     st.desired.revisions.power_devices_gen =
                         st.desired.revisions.power_devices_gen.saturating_add(1);
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                    st.applied.committed_at_ns = st
+                        .applied
+                        .committed_at_ns
+                        .max(self.clock.awake_now().as_nanos());
                     st.observed.ec_live.webcam_enabled = Observation::write_through(
                         enabled,
                         now_ns,
@@ -217,7 +229,10 @@ impl ActionExecutor {
                     st.desired.revisions.power_devices_gen =
                         st.desired.revisions.power_devices_gen.saturating_add(1);
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                    st.applied.committed_at_ns = st
+                        .applied
+                        .committed_at_ns
+                        .max(self.clock.awake_now().as_nanos());
                     st.observed.ec_live.fn_lock_enabled = Observation::write_through(
                         enabled,
                         now_ns,
@@ -541,9 +556,11 @@ impl ActionExecutor {
                                         *st.transition_status = TransitionStatus::Converged;
                                     }
                                 }
+                                let commit_ns = self.clock.awake_now().as_nanos();
                                 st.applied.committed_gen =
                                     st.applied.committed_gen.saturating_add(1);
-                                st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                                st.applied.committed_at_ns =
+                                    st.applied.committed_at_ns.max(commit_ns);
                             });
                             if profile_changed {
                                 self.publish_profile_applied(effective_id, rev);
@@ -695,14 +712,16 @@ impl ActionExecutor {
                 ) {
                     Ok(data) => {
                         if let CoreCommand::SetActiveProfile { ref profile_id } = cmd {
+                            let post_io_now_ns = self.clock.awake_now().as_nanos();
                             // Profile switch revokes ExplicitOrProfileBound TempProfile leases (M16 §4.4).
-                            let _ = self
-                                .lease_manager
-                                .revoke_profile_bound_at(&LeaseResource::TempProfile, now_ns);
+                            let _ = self.lease_manager.revoke_profile_bound_at(
+                                &LeaseResource::TempProfile,
+                                post_io_now_ns,
+                            );
                             self.set_base_profile_id_locked(profile_id.clone());
                             let remaining_temp = self
                                 .lease_manager
-                                .effective_lease(&LeaseResource::TempProfile, now_ns);
+                                .effective_lease(&LeaseResource::TempProfile, post_io_now_ns);
                             if let Some(temp_id) = lease_temp_profile_id(remaining_temp.as_ref()) {
                                 if let Err(err) = port.apply_temp_profile(temp_id) {
                                     if became_unknown() {
@@ -736,10 +755,11 @@ impl ActionExecutor {
                                     st.desired.active_profile_id = temp_owned.clone();
                                     st.desired.revisions.profile_gen =
                                         st.desired.revisions.profile_gen.saturating_add(1);
+                                    let commit_ns = self.clock.awake_now().as_nanos();
                                     st.applied.committed_gen =
                                         st.applied.committed_gen.saturating_add(1);
                                     st.applied.committed_at_ns =
-                                        st.applied.committed_at_ns.max(now_ns);
+                                        st.applied.committed_at_ns.max(commit_ns);
                                 });
                                 self.publish_profile_applied(temp_owned, rev);
                             }

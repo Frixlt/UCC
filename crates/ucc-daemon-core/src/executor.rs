@@ -389,11 +389,12 @@ impl ActionExecutor {
             return Err(err);
         }
 
+        let post_io_now_ns = self.clock.awake_now().as_nanos();
         let (rev, _) = self.state_store.commit_transition(|st| {
             st.desired.active_profile_id = target_profile.clone();
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+            st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
             if !st.applied.mode_reapply_pending
                 && !st.applied.durability_unknown
                 && (self.hardware_port.is_some()
@@ -537,6 +538,12 @@ impl ActionExecutor {
                 Ok(d) => d,
                 Err(err) => return ActionOutcome::Rejected(err),
             };
+            let wait_deadline_ns = deadline_awake_ns.unwrap_or_else(|| {
+                self.clock
+                    .awake_now()
+                    .as_nanos()
+                    .saturating_add(ucc_contracts::MAX_ACTION_DEADLINE_MS.saturating_mul(1_000_000))
+            });
             let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match cache.get(env.auth.principal.quota_key.as_str(), idem_key.as_str()) {
@@ -564,61 +571,31 @@ impl ActionExecutor {
                                 ),
                             ));
                         }
-                        if let Some(deadline_ns) = deadline_awake_ns {
-                            let now_ns = self.clock.awake_now().as_nanos();
-                            if now_ns >= deadline_ns {
-                                return ActionOutcome::Rejected(ActionError::retryable(
-                                    ActionErrorCode::DeadlineExceeded,
-                                    "action deadline expired while waiting on in-flight idempotency key",
-                                ));
-                            }
-                            let remaining = Duration::from_nanos(deadline_ns - now_ns);
-                            cache.inc_waiters();
-                            let (mut guard_next, wait_res) = self
-                                .idempotency_cv
-                                .wait_timeout(cache, remaining)
-                                .unwrap_or_else(|e| e.into_inner());
-                            guard_next.dec_waiters();
-                            cache = guard_next;
-                            if wait_res.timed_out()
-                                && matches!(
-                                    cache.get(
-                                        env.auth.principal.quota_key.as_str(),
-                                        idem_key.as_str()
-                                    ),
-                                    Some(IdempotencyEntry::InFlight { .. })
-                                )
-                            {
-                                return ActionOutcome::Rejected(ActionError::retryable(
-                                    ActionErrorCode::DeadlineExceeded,
-                                    "action deadline expired while waiting on in-flight idempotency key",
-                                ));
-                            }
-                        } else {
-                            cache.inc_waiters();
-                            let (mut guard_next, wait_res) = self
-                                .idempotency_cv
-                                .wait_timeout(
-                                    cache,
-                                    Duration::from_millis(ucc_contracts::MAX_ACTION_DEADLINE_MS),
-                                )
-                                .unwrap_or_else(|e| e.into_inner());
-                            guard_next.dec_waiters();
-                            cache = guard_next;
-                            if wait_res.timed_out()
-                                && matches!(
-                                    cache.get(
-                                        env.auth.principal.quota_key.as_str(),
-                                        idem_key.as_str()
-                                    ),
-                                    Some(IdempotencyEntry::InFlight { .. })
-                                )
-                            {
-                                return ActionOutcome::Rejected(ActionError::retryable(
-                                    ActionErrorCode::DeadlineExceeded,
-                                    "default wait bound expired while waiting on in-flight idempotency key",
-                                ));
-                            }
+                        let now_ns = self.clock.awake_now().as_nanos();
+                        if now_ns >= wait_deadline_ns {
+                            return ActionOutcome::Rejected(ActionError::retryable(
+                                ActionErrorCode::DeadlineExceeded,
+                                "action deadline expired while waiting on in-flight idempotency key",
+                            ));
+                        }
+                        let remaining = Duration::from_nanos(wait_deadline_ns - now_ns);
+                        cache.inc_waiters();
+                        let (mut guard_next, wait_res) = self
+                            .idempotency_cv
+                            .wait_timeout(cache, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard_next.dec_waiters();
+                        cache = guard_next;
+                        if wait_res.timed_out()
+                            && matches!(
+                                cache.get(env.auth.principal.quota_key.as_str(), idem_key.as_str()),
+                                Some(IdempotencyEntry::InFlight { .. })
+                            )
+                        {
+                            return ActionOutcome::Rejected(ActionError::retryable(
+                                ActionErrorCode::DeadlineExceeded,
+                                "action deadline expired while waiting on in-flight idempotency key",
+                            ));
                         }
                     }
                     None => {

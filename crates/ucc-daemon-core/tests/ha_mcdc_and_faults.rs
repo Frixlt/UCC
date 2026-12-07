@@ -112,12 +112,29 @@ fn ha06_mcdc_d6_d7_d8_thermal_plausibility_recovery_and_watchdog() {
     assert_eq!(st_repeat, ThermalSafetyState::SensorInvalid);
     assert_eq!(escalations.load(Ordering::SeqCst), 1);
 
-    // D7a (T, F): valid sample with max_valid_temp >= 80.0 must NOT clear SensorInvalid.
+    // D7a (T, F): valid sample with exact boundary max_valid_temp == 80.0 must NOT clear SensorInvalid.
     tel.publish_sample(TelemetrySampleInput {
         sample_started_at_ns: 8_100_000_000,
         sampled_committed_gen: 0,
         cancelled: false,
         cpu_temp_c: Some(80.0),
+        gpu_temp_c: Some(60.0),
+        cpu_power_draw_w: None,
+        gpu_power_draw_w: None,
+        fan_rpms: vec![],
+        pl1_w: None,
+    });
+    assert_eq!(
+        store.load().observed.thermal_safety,
+        ThermalSafetyState::SensorInvalid
+    );
+
+    // Raise GPU back to >= 80°C so omitting GPU on the next sample exercises D7c/D7d.
+    tel.publish_sample(TelemetrySampleInput {
+        sample_started_at_ns: 8_150_000_000,
+        sampled_committed_gen: 0,
+        cancelled: false,
+        cpu_temp_c: Some(50.0),
         gpu_temp_c: Some(82.0),
         cpu_power_draw_w: None,
         gpu_power_draw_w: None,
@@ -245,16 +262,22 @@ fn ha06_mcdc_d13_d14_d16_privilege_and_lease_auth() {
     });
     assert_eq!(smuggle.required_privilege(), PrivilegeLevel::ManageHardware);
 
-    // D14a: non-bool enableWaterCooler & manualFanSpeed==0 require ManageHardware.
+    // D14a: top-level fan profile objects — non-bool enableWaterCooler & manualFanSpeed==0
+    // require ManageHardware, while benign bool enableWaterCooler & manualFanSpeed==50 stay Control.
+    let benign_wc = ActionPayload::Core(CoreCommand::ApplyFanProfiles {
+        fan_profiles_json: serde_json::json!({ "enableWaterCooler": true, "manualFanSpeed": 50 })
+            .to_string(),
+    });
+    assert_eq!(benign_wc.required_privilege(), PrivilegeLevel::Control);
     let non_bool_wc = ActionPayload::Core(CoreCommand::ApplyFanProfiles {
-        fan_profiles_json: serde_json::json!([{ "enableWaterCooler": "yes" }]).to_string(),
+        fan_profiles_json: serde_json::json!({ "enableWaterCooler": "yes" }).to_string(),
     });
     assert_eq!(
         non_bool_wc.required_privilege(),
         PrivilegeLevel::ManageHardware
     );
     let zero_manual = ActionPayload::Core(CoreCommand::ApplyFanProfiles {
-        fan_profiles_json: serde_json::json!([{ "manualFanSpeed": 0 }]).to_string(),
+        fan_profiles_json: serde_json::json!({ "manualFanSpeed": 0 }).to_string(),
     });
     assert_eq!(
         zero_manual.required_privilege(),
@@ -426,7 +449,7 @@ fn ha02_combined_fault_lease_expiry_during_hw_io_does_not_resurrect() {
 
     let env = ActionEnvelope {
         request: ActionRequest {
-            id: ActionId("req-1".into()),
+            id: ActionId("core.profile.set_temp".into()),
             schema_version: CONTRACT_VERSION,
             payload: ActionPayload::Core(CoreCommand::SetTempProfile {
                 profile_id: "new_temp".into(),
@@ -445,12 +468,25 @@ fn ha02_combined_fault_lease_expiry_during_hw_io_does_not_resurrect() {
         correlation_id: 99,
     };
     let out = exec.execute(env);
-    assert!(matches!(out.outcome, ActionOutcome::Rejected(_)));
-
+    match out.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(
+                err.code,
+                ActionErrorCode::HardwareUnavailable,
+                "expected hardware IO failure (not validation error), got {err:?}"
+            );
+        }
+        other => panic!("expected Rejected(HardwareUnavailable), got {other:?}"),
+    }
+    use ucc_core::clock::DeterministicClock;
+    assert_eq!(
+        clock.awake_now().as_nanos(),
+        1_200_000_000,
+        "AdvancingFailingPort must have executed and advanced clock past prior lease TTL"
+    );
     assert!(
-        lm.effective_lease(&LeaseResource::TempProfile, 1_200_000_000)
-            .is_none(),
-        "expired prior lease must not be resurrected after post-IO rollback"
+        lm.is_empty(),
+        "expired prior lease must be pruned and not resurrected after post-IO rollback"
     );
 }
 
