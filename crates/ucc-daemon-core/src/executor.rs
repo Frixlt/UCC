@@ -337,6 +337,9 @@ impl ActionExecutor {
         } else {
             Ok(None)
         };
+        if fan_res.is_err() || temp_res.is_err() {
+            self.mark_reconcile_partial_degraded();
+        }
         fan_res?;
         temp_res
     }
@@ -368,6 +371,9 @@ impl ActionExecutor {
         } else {
             Ok(())
         };
+        if temp_res.is_err() || fan_res.is_err() {
+            self.mark_reconcile_partial_degraded();
+        }
         temp_res?;
         fan_res?;
         Ok(count)
@@ -402,6 +408,9 @@ impl ActionExecutor {
         } else {
             Ok(())
         };
+        if temp_res.is_err() || fan_res.is_err() {
+            self.mark_reconcile_partial_degraded();
+        }
         temp_res?;
         fan_res?;
         Ok(count)
@@ -483,15 +492,7 @@ impl ActionExecutor {
         };
         if let Err(err) = io_res {
             if degrade_on_error {
-                let (rev, _) = self.state_store.commit_transition(|st| {
-                    if matches!(
-                        *st.transition_status,
-                        TransitionStatus::Converged | TransitionStatus::InProgress
-                    ) {
-                        *st.transition_status = TransitionStatus::PartialDegraded;
-                    }
-                });
-                self.event_bus.notify_stream(rev);
+                self.mark_reconcile_partial_degraded();
             }
             return Err(err);
         }
@@ -505,10 +506,13 @@ impl ActionExecutor {
                 post_io_now_ns,
                 post_io_now_boot,
             );
-            let post_target =
-                effective_temp_or_base(post_eff.as_ref(), &st.desired.base_profile_id);
-            if post_target == target_profile {
-                st.desired.active_profile_id = target_profile.clone();
+            let matches_target =
+                effective_temp_or_base(post_eff.as_ref(), &st.desired.base_profile_id)
+                    == target_profile;
+
+            st.desired.active_profile_id = target_profile.clone();
+
+            if matches_target {
                 st.desired.revisions.profile_gen =
                     st.desired.revisions.profile_gen.saturating_add(1);
                 if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
@@ -523,8 +527,24 @@ impl ActionExecutor {
             self.publish_profile_applied(target_profile.clone(), rev);
             Ok(Some(target_profile))
         } else {
-            Ok(None)
+            self.reconcile_temp_profile_io_locked(
+                post_io_now_ns,
+                post_io_now_boot,
+                degrade_on_error,
+            )
         }
+    }
+
+    pub(crate) fn mark_reconcile_partial_degraded(&self) {
+        let (rev, _) = self.state_store.commit_transition(|st| {
+            if matches!(
+                *st.transition_status,
+                TransitionStatus::Converged | TransitionStatus::InProgress
+            ) {
+                *st.transition_status = TransitionStatus::PartialDegraded;
+            }
+        });
+        self.event_bus.notify_stream(rev);
     }
 
     pub(crate) fn publish_profile_applied(&self, profile_id: String, generation: u64) {

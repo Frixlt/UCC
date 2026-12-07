@@ -532,10 +532,13 @@ impl ActionExecutor {
                         post_io_now_ns,
                         post_io_now_boot,
                     );
-                    let post_target =
-                        effective_temp_or_base(post_eff.as_ref(), &st.desired.base_profile_id);
-                    if post_target == temp_id {
-                        st.desired.active_profile_id = temp_id.clone();
+                    let matches_target =
+                        effective_temp_or_base(post_eff.as_ref(), &st.desired.base_profile_id)
+                            == temp_id;
+
+                    st.desired.active_profile_id = temp_id.clone();
+
+                    if matches_target {
                         st.desired.revisions.profile_gen =
                             st.desired.revisions.profile_gen.saturating_add(1);
                         if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
@@ -551,6 +554,9 @@ impl ActionExecutor {
             });
             if committed_profile {
                 self.publish_profile_applied(temp_id.clone(), rev);
+            } else if needs_hw_apply {
+                let _ =
+                    self.reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, false);
             }
             let data = json!({
                 "profile_id": profile_id,

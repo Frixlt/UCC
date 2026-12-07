@@ -125,10 +125,13 @@ impl ActionExecutor {
                     post_io_now_ns,
                     post_io_now_boot,
                 );
-                let post_target =
-                    effective_temp_or_base(post_eff.as_ref(), &st.desired.base_profile_id);
-                if post_target == effective_id {
-                    st.desired.active_profile_id = effective_id.clone();
+                let matches_target =
+                    effective_temp_or_base(post_eff.as_ref(), &st.desired.base_profile_id)
+                        == effective_id;
+
+                st.desired.active_profile_id = effective_id.clone();
+
+                if matches_target {
                     st.desired.revisions.profile_gen =
                         st.desired.revisions.profile_gen.saturating_add(1);
                     if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
@@ -142,6 +145,8 @@ impl ActionExecutor {
         });
         if committed_profile {
             self.publish_profile_applied(effective_id.clone(), rev);
+        } else if profile_changed {
+            let _ = self.reconcile_temp_profile_io_locked(post_io_now_ns, post_io_now_boot, false);
         }
         let data = if include_effective_in_data {
             json!({
@@ -611,7 +616,12 @@ impl ActionExecutor {
         let resource = lease_snap.handle().resource.clone();
 
         if resource == LeaseResource::TempProfile {
-            return match self.reconcile_temp_profile_io_locked(now_ns, now_boot, false) {
+            let rec = if _profile_io.is_some() {
+                self.reconcile_temp_profile_io_locked(now_ns, now_boot, false)
+            } else {
+                self.reconcile_temp_profile_io(now_ns, now_boot, false)
+            };
+            return match rec {
                 Ok(changed) => {
                     let rev = if changed.is_some() {
                         self.state_store.load().published_revision
@@ -661,6 +671,15 @@ impl ActionExecutor {
 
         // F-12: Reconcile TempFanCurves release against hardware port (next lease or RevertFanProfiles).
         if resource == LeaseResource::TempFanCurves {
+            let _late_fan_io = if _fan_io.is_none() {
+                Some(
+                    self.fan_curves_io_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                )
+            } else {
+                None
+            };
             let next_fan = self.lease_manager.effective_lease_dual(
                 &LeaseResource::TempFanCurves,
                 now_ns,

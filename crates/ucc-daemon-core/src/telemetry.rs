@@ -169,14 +169,8 @@ impl TelemetryStore {
     pub fn arm_watchdog_boot(&self, now_awake_ns: u64, now_boot: BootTimestamp) {
         self.arm_watchdog(now_awake_ns);
         let mut guard = self.boot_clock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.last_boot_timestamp = Some(now_boot);
-        if now_boot.boot_id != [0u8; 16] {
-            let deadline_ns = now_boot.boot_ns.saturating_add(SENSOR_WATCHDOG_TIMEOUT_NS);
-            guard.watchdog_boot_deadline = Some(OpDeadline::Boot(BootTimestamp::new(
-                now_boot.boot_id,
-                deadline_ns,
-            )));
-        }
+        guard.record_boot_timestamp(now_boot);
+        guard.extend_watchdog_boot_deadline(now_boot);
     }
 
     /// Returns the most recent `BootTimestamp` observed by `TelemetryStore` (`F-05`).

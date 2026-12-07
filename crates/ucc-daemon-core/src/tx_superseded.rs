@@ -93,17 +93,21 @@ impl ProfileTxEngine {
             || entries
                 .iter()
                 .any(|e| e.state == WriteState::CompensationUnknown);
-        let any_mutated = entries.iter().any(|e| {
-            matches!(
-                e.state,
-                WriteState::ConfirmedApplied
-                    | WriteState::OutcomeUnknown
-                    | WriteState::CompensationPending
-                    | WriteState::CompensationFailed
-                    | WriteState::CompensationConflict
-                    | WriteState::CompensationUnknown
-            )
-        });
+        let has_superseded = entries.iter().any(|e| e.state == WriteState::Superseded);
+        let has_uncompensated_superseded =
+            has_superseded && !entries.iter().any(|e| e.state == WriteState::Compensated);
+        let any_mutated = has_uncompensated_superseded
+            || entries.iter().any(|e| {
+                matches!(
+                    e.state,
+                    WriteState::ConfirmedApplied
+                        | WriteState::OutcomeUnknown
+                        | WriteState::CompensationPending
+                        | WriteState::CompensationFailed
+                        | WriteState::CompensationConflict
+                        | WriteState::CompensationUnknown
+                )
+            });
         let mut cancel_batch: Vec<JournalEntry> = Vec::new();
         let mut cancel_indices: Vec<usize> = Vec::new();
         for (idx, entry) in entries.iter().enumerate() {
@@ -196,7 +200,7 @@ impl ProfileTxEngine {
         TxExecutionReport {
             tx_id,
             outcome,
-            superseded: false,
+            superseded: has_superseded,
             durability_unknown: effective_dur_unknown,
             mode_reapply_pending: effective_pending,
             entries,
@@ -216,6 +220,9 @@ impl ProfileTxEngine {
         prior_unknown_domains: &[HardwareDomain],
     ) -> TxExecutionReport {
         let winner_gen = self.latest_profile_gen.load(Ordering::Acquire);
+        let prior_superseded = entries.iter().any(|e| e.state == WriteState::Superseded);
+        let prior_uncompensated_superseded =
+            prior_superseded && !entries.iter().any(|e| e.state == WriteState::Compensated);
         let mut repair_failed = false;
         let mut failed_domains: Vec<HardwareDomain> = Vec::new();
         let mut reconcile_indices: Vec<usize> = Vec::new();
@@ -274,7 +281,7 @@ impl ProfileTxEngine {
 
         let outcome = if repair_failed || !prior_unknown_domains.is_empty() {
             TxOutcome::Unknown
-        } else if has_reconcile_work {
+        } else if has_reconcile_work || prior_uncompensated_superseded {
             TxOutcome::PartiallyApplied
         } else if entries.is_empty() || (!prior_comp_failure && !journal_write_degraded) {
             TxOutcome::RolledBack
@@ -283,6 +290,9 @@ impl ProfileTxEngine {
         };
         if !entries.is_empty() && !journal_blocked {
             let barrier_state = match outcome {
+                TxOutcome::RolledBack if prior_superseded && !prior_comp_failure => {
+                    WriteState::Superseded
+                }
                 TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
                 TxOutcome::Unknown => WriteState::OutcomeUnknown,
                 _ => WriteState::Superseded,
@@ -304,6 +314,7 @@ impl ProfileTxEngine {
         let mode_reapply_pending = repair_failed
             || prior_comp_failure
             || has_reconcile_work
+            || prior_uncompensated_superseded
             || outcome == TxOutcome::Unknown;
         let mut effective_dur_unknown = journal_write_degraded;
         let mut effective_pending = mode_reapply_pending;
@@ -335,7 +346,9 @@ impl ProfileTxEngine {
                         );
                     }
                     st.mark_unknown_outcome();
-                } else if (prior_comp_failure || has_reconcile_work)
+                } else if (prior_comp_failure
+                    || has_reconcile_work
+                    || prior_uncompensated_superseded)
                     && matches!(
                         *st.transition_status,
                         TransitionStatus::Converged | TransitionStatus::InProgress
