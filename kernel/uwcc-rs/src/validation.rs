@@ -3,7 +3,6 @@
 //!
 //! Shared between the `uwcc-rs` kernel module and host-side unit tests.
 
-#[cfg_attr(test, allow(unused_imports))]
 pub(crate) use super::validation_gen::{
     EC_READ_ADDR_MAX, EC_READ_ADDR_MIN, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_GEN_JUMP,
     UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_FAN_DUTY_MAX_RAW, UWCC_GPU_POWER_OP_BASE_TGP,

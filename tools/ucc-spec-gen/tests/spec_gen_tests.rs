@@ -15,7 +15,7 @@ use ucc_spec_gen::{
 };
 
 #[path = "../../../kernel/uwcc-rs/src/validation.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 mod kernel_validation;
 
 #[rustfmt::skip]
