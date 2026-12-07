@@ -22,6 +22,7 @@ use ucc_cleanroom_sim::{It5571BoardConfig, Tier2It5571Vm};
 
 const QUANTUM_SIZE: u64 = 10_000;
 const DEFAULT_MAX_STEPS: u64 = 5_000_000;
+const EC_PWR_STATE_S0: u8 = 0x01;
 
 struct CliArgs {
     repo_root: PathBuf,
@@ -729,7 +730,14 @@ fn run() -> Result<bool, String> {
             }
         }
 
-        if !host_ap_injected && proj_ok && chip_ok && steps_done >= half_steps {
+        if should_inject_host_ap_oem(
+            host_ap_injected,
+            pwr_state,
+            proj_ok,
+            chip_ok,
+            steps_done,
+            half_steps,
+        ) {
             let cur = vm.xdata_read(0x0741);
             vm.xdata_write(0x0741, cur | 0x05);
             host_ap_injected = true;
@@ -1122,6 +1130,24 @@ fn write_report_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[must_use]
+fn should_inject_host_ap_oem(
+    host_ap_injected: bool,
+    pwr_state: u8,
+    proj_ok: bool,
+    chip_ok: bool,
+    steps_done: u64,
+    half_steps: u64,
+) -> bool {
+    // Only inject the S0 OS daemon handshake (0x0741 |= 0x05) once the EC reaches S0 (0x01);
+    // in S5 cold-boot idle (0x05), EC firmware clears host AP_OEM state.
+    !host_ap_injected
+        && pwr_state == EC_PWR_STATE_S0
+        && proj_ok
+        && chip_ok
+        && steps_done >= half_steps
+}
+
+#[must_use]
 fn compute_overall_ok(
     core_milestones_ok: bool,
     hil_all_ok: Option<bool>,
@@ -1133,7 +1159,7 @@ fn compute_overall_ok(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_overall_ok, parse_hil_snapshot_text};
+    use super::{compute_overall_ok, parse_hil_snapshot_text, should_inject_host_ap_oem};
 
     #[test]
     fn parse_hil_snapshot_reads_nested_dmi_metadata() -> Result<(), String> {
@@ -1193,5 +1219,25 @@ mod tests {
         // Milestone or HIL failure still fails closed.
         assert!(!compute_overall_ok(false, Some(true), true, true));
         assert!(!compute_overall_ok(true, Some(false), true, true));
+    }
+
+    #[test]
+    fn host_ap_oem_injection_requires_s0_power_state() {
+        // S5 cold-boot idle (0x05) must not inject the S0 host AP_OEM handshake.
+        assert!(!should_inject_host_ap_oem(
+            false, 0x05, true, true, 2_500_000, 2_500_000
+        ));
+        // Before half_steps in S0, injection stays deferred.
+        assert!(!should_inject_host_ap_oem(
+            false, 0x01, true, true, 2_490_000, 2_500_000
+        ));
+        // S0 (0x01) with initialized identity + half_steps triggers once.
+        assert!(should_inject_host_ap_oem(
+            false, 0x01, true, true, 2_500_000, 2_500_000
+        ));
+        // Already injected does not repeat.
+        assert!(!should_inject_host_ap_oem(
+            true, 0x01, true, true, 2_600_000, 2_500_000
+        ));
     }
 }
