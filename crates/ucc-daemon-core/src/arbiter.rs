@@ -29,6 +29,11 @@ use arbiter_conflict::{
     unpack_ownership_epoch, ConflictLocks, EnqueueOutcome, InFlightGuard, TaskSlot, EPOCH_MASK,
     HEALTH_DEGRADED, HEALTH_HEALTHY, HEALTH_POISONED, TASK_ABORTED, TASK_PENDING, TASK_STARTED,
 };
+#[cfg(kani)]
+pub(crate) use arbiter_conflict::{
+    pack_ownership_epoch as pack_ownership_epoch_for_proof,
+    unpack_ownership_epoch as unpack_ownership_epoch_for_proof, EPOCH_MASK as EPOCH_MASK_FOR_PROOF,
+};
 pub use arbiter_conflict::{PhysicalBus, PhysicalConflictSet};
 
 thread_local! {

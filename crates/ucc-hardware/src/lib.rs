@@ -88,8 +88,6 @@ pub use traits::{
     ProcessOutput, ProcessRunner, RealClock, RealProcessRunner, RealSysfs, ScopedSysfs, Sysfs,
     SysfsWrite, DEFAULT_MAX_EINTR_RETRIES,
 };
-#[cfg(unix)]
-pub use uwcc::LinuxUinputEmitter;
 pub use uwcc::{
     decode_tachometer_rpm, ec_duty_to_percent, hotkey_to_linux_keycode, parse_backend_selection,
     percent_to_ec_duty, translate_wmi_event, uwcc_ec_reg, MockUinputEmitter, MockUwccTransport,
@@ -113,6 +111,8 @@ pub use uwcc::{
     UWCC_NR_GET_INFO, UWCC_NR_GPU_POWER, UWCC_NR_HEARTBEAT, UWCC_NR_MUX_GET, UWCC_NR_MUX_SET,
     UWCC_NR_PWUP, UWCC_NR_SMRW, UWCC_SMRW_MAX_LEN, UWCC_WMI_RING_CAPACITY,
 };
+#[cfg(unix)]
+pub use uwcc::{LinuxUinputEmitter, UWCC_DEVICE_OPEN_FLAGS};
 pub use win_guid::WinGuid;
 pub use windows_display::{
     DisplayModeSpec, MockWindowsDisplayTransport, WindowsDisplayController, WindowsDisplayError,

@@ -190,14 +190,36 @@ pub fn verify_bug_case(id: BugId, inject_bug: bool) -> Result<(), String> {
     }
 }
 
-/// BUG-01: `0x07A6` mask `0x38` instead of `0x30` clobbers `BIT(3)` (touchpad LED).
+/// BUG-01: `0x07A6` mask `0x38` instead of `0x30` clobbers `BIT(3)` (touchpad LED) —
+/// backed by real production `ucc_hardware::UwccBackend::set_charging_profile` + `MockUwccTransport`.
 fn check_bug_01_07a6_mask(inject_bug: bool) -> Result<(), String> {
+    use std::sync::Arc;
+    use ucc_hardware::{
+        uwcc_ec_reg, MockUwccTransport, PlatformBackend, UwccBackend, UwccTransport,
+    };
+
     let initial = 0x89u8; // BIT(7)=1, BIT(3)=1 (touchpad LED), BIT(0)=1
     let written = if inject_bug {
         // Buggy v1.0 mask 0x38 clears BIT(3)!
         (initial & !0x38) | ChargeMode07A6::Balanced.bits()
     } else {
-        rmw_charge_mode_07a6(initial, ChargeMode07A6::Balanced)
+        let transport = Arc::new(MockUwccTransport::new());
+        transport.set_reg(uwcc_ec_reg::BATTERY_CHARGE_MODE, initial);
+        let backend =
+            UwccBackend::new(Arc::clone(&transport) as Arc<dyn UwccTransport>, None, None);
+        backend
+            .set_charging_profile("balanced")
+            .map_err(|e| format!("production UwccBackend::set_charging_profile failed: {e}"))?;
+        let hw_val = transport
+            .ec_read(uwcc_ec_reg::BATTERY_CHARGE_MODE)
+            .map_err(|e| format!("MockUwccTransport::ec_read(0x07A6) failed: {e}"))?;
+        let rmw_val = rmw_charge_mode_07a6(initial, ChargeMode07A6::Balanced);
+        if hw_val != rmw_val {
+            return Err(format!(
+                "production 0x07A6 write 0x{hw_val:02X} diverged from expected 0x{rmw_val:02X}"
+            ));
+        }
+        hw_val
     };
     validate_charge_mode_07a6_transition(initial, written)
         .map(|_| ())
@@ -276,20 +298,96 @@ fn check_bug_03_0743_ctgp_only(inject_bug: bool) -> Result<(), String> {
         .map_err(|e| format!("BUG-03 caught: cTGP-only wrote 0x{written:02X}: {e:?}"))
 }
 
-/// BUG-04: `UWCC_PWBT_MAX_WATTS` 300 W without `1/8 W` scale check (`> 2400`).
+/// BUG-04: `UWCC_PWBT_MAX_WATTS` 300 W without `1/8 W` scale check (`> 2400`) —
+/// backed by real production `ucc_hardware::UwccBackend::set_ctgp` (`UWCC_FLAG_GPU_POWER_EIGHTH_WATTS`)
+/// + `ec_regs::validate_pwbt_eighth_watts`.
 fn check_bug_04_pwbt_eighth_watts(inject_bug: bool) -> Result<(), String> {
-    let raw_eighth_watts = if inject_bug { 2500u16 } else { 2400u16 };
-    validate_pwbt_eighth_watts(raw_eighth_watts)
+    use std::sync::Arc;
+    use ucc_hardware::{
+        MockUwccTransport, UwccBackend, UwccTransport, UwccTransportWrite,
+        UWCC_GPU_POWER_OP_BASE_TGP,
+    };
+
+    let transport = Arc::new(MockUwccTransport::new());
+    let backend = UwccBackend::new(Arc::clone(&transport) as Arc<dyn UwccTransport>, None, None);
+    let (_min_w, max_w) = backend.read_ctgp_limits();
+
+    if inject_bug {
+        // Out-of-bounds wattage (> 300 W) must be rejected by production UwccBackend AND 1/8 W validator.
+        let prod_rejected = backend.set_ctgp(301).is_err();
+        let reg_res = validate_pwbt_eighth_watts(2500u16);
+        if let Err(err) = reg_res {
+            if prod_rejected {
+                return Err(format!(
+                    "BUG-04 caught by production UwccBackend::set_ctgp(301) and PWBT validator: {err:?}"
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    backend
+        .set_ctgp(max_w)
+        .map_err(|e| format!("production UwccBackend::set_ctgp({max_w}) failed: {e}"))?;
+    let writes = transport.journal();
+    let pwbt_eighth = writes
+        .iter()
+        .rev()
+        .find_map(|w| match w {
+            UwccTransportWrite::GpuPower { op, value } if *op == UWCC_GPU_POWER_OP_BASE_TGP => {
+                u16::try_from(*value).ok()
+            }
+            _ => None,
+        })
+        .ok_or_else(|| "production UwccBackend::set_ctgp did not emit PWBT ioctl".to_string())?;
+    validate_pwbt_eighth_watts(pwbt_eighth)
         .map(|_| ())
-        .map_err(|e| format!("BUG-04 caught: PWBT value {raw_eighth_watts}: {e:?}"))
+        .map_err(|e| format!("BUG-04 caught: PWBT value {pwbt_eighth}: {e:?}"))?;
+    validate_pwbt_eighth_watts(2400u16)
+        .map(|_| ())
+        .map_err(|e| format!("BUG-04 boundary 2400 (300 W) failed: {e:?}"))
 }
 
-/// BUG-05: `0x07C5 BIT(4)` disabling EC hardware thermal protection.
+/// BUG-05: `0x07C5 BIT(4)` disabling EC hardware thermal protection —
+/// backed by real production `ucc_hardware::RamFanController` and `UwccBackend::set_lid_logo_ec`
+/// (verifying production `0x07C5` RMW never sets `BIT(4)`) + `ec_regs::validate_oem_byte5_07c5`.
 fn check_bug_05_07c5_thermal_disable(inject_bug: bool) -> Result<(), String> {
+    use std::sync::Arc;
+    use ucc_hardware::{
+        uwcc_ec_reg, MockUwccTransport, PlatformBackend, RamFanController, RamFanCurve,
+        RamFanPoint, UwccBackend, UwccTransport,
+    };
+
     let proposed = if inject_bug {
         0x08u8 | mask::THERMAL_DISABLE_07C5_BIT4
     } else {
-        0x08u8
+        let transport = Arc::new(MockUwccTransport::new());
+        transport.set_reg(uwcc_ec_reg::OEM_BYTE5, 0x08);
+        transport.set_reg(uwcc_ec_reg::LOGO_BRIGHTNESS, 0x01);
+        let backend =
+            UwccBackend::new(Arc::clone(&transport) as Arc<dyn UwccTransport>, None, None);
+        backend
+            .set_lid_logo_ec(true, 100, 150, 200, 128)
+            .map_err(|e| format!("production set_lid_logo_ec failed: {e}"))?;
+        let ramfan = RamFanController::new(Arc::clone(&transport) as Arc<dyn UwccTransport>);
+        let pts = [
+            RamFanPoint::new(40, 20),
+            RamFanPoint::new(50, 30),
+            RamFanPoint::new(60, 40),
+            RamFanPoint::new(70, 55),
+            RamFanPoint::new(80, 70),
+            RamFanPoint::new(85, 80),
+            RamFanPoint::new(90, 90),
+            RamFanPoint::new(95, 100),
+        ];
+        let curve = RamFanCurve::from_points(&pts, &pts)
+            .map_err(|e| format!("RamFanCurve::from_points failed: {e}"))?;
+        ramfan
+            .apply_curve(&curve)
+            .map_err(|e| format!("production RamFanController::apply_curve failed: {e}"))?;
+        transport
+            .ec_read(uwcc_ec_reg::OEM_BYTE5)
+            .map_err(|e| format!("MockUwccTransport::ec_read(0x07C5) failed: {e}"))?
     };
     validate_oem_byte5_07c5(proposed)
         .map(|_| ())
@@ -370,15 +468,33 @@ fn check_bug_07_pump_v12_blocked(inject_bug: bool) -> Result<(), String> {
     }
 }
 
-/// BUG-08: `enable_logo` left enabled on `(0, 0, 0)` RGB fallback — backed by `domain_guards::resolve_logo_enable`.
+/// BUG-08: `enable_logo` left enabled on `(0, 0, 0)` RGB fallback —
+/// backed by real production `ucc_hardware::UwccBackend::set_lid_logo_ec` + `domain_guards::resolve_logo_enable`.
 fn check_bug_08_enable_logo_black_fallback(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::resolve_logo_enable;
+    use std::sync::Arc;
+    use ucc_hardware::{
+        uwcc_ec_reg, MockUwccTransport, PlatformBackend, UwccBackend, UwccTransport,
+    };
 
     let rgb = (0u8, 0u8, 0u8);
     let enable_logo = if inject_bug {
         true
     } else {
-        resolve_logo_enable(rgb)
+        let transport = Arc::new(MockUwccTransport::new());
+        transport.set_reg(uwcc_ec_reg::LOGO_BRIGHTNESS, 0x81);
+        transport.set_reg(uwcc_ec_reg::OEM_BYTE5, uwcc_ec_reg::OEM_BYTE5_LOGO_BIT);
+        let backend =
+            UwccBackend::new(Arc::clone(&transport) as Arc<dyn UwccTransport>, None, None);
+        backend
+            .set_lid_logo_ec(true, rgb.0, rgb.1, rgb.2, 255)
+            .map_err(|e| format!("production UwccBackend::set_lid_logo_ec failed: {e}"))?;
+        let oem5 = transport
+            .ec_read(uwcc_ec_reg::OEM_BYTE5)
+            .map_err(|e| format!("ec_read(0x07C5) failed: {e}"))?;
+        let hw_enabled = (oem5 & uwcc_ec_reg::OEM_BYTE5_LOGO_BIT) != 0;
+        let guard_enabled = resolve_logo_enable(rgb);
+        hw_enabled || guard_enabled
     };
     if rgb == (0, 0, 0) && enable_logo {
         return Err("BUG-08 caught: enable_logo remained true on (0, 0, 0) fallback".to_string());
@@ -386,7 +502,8 @@ fn check_bug_08_enable_logo_black_fallback(inject_bug: bool) -> Result<(), Strin
     Ok(())
 }
 
-/// BUG-09: `fan_writers` TOCTOU race during concurrent `release()` — backed by `domain_guards::FanWritersRefcount`.
+/// BUG-09: `fan_writers` TOCTOU race during concurrent `release()` in Linux kernel module `kernel/uwcc-rs` —
+/// kernel-only defect modeled in userspace via `domain_guards::FanWritersRefcount` (kernel verification runs in `driver-in-vm`).
 fn check_bug_09_fan_writers_toctou(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::FanWritersRefcount;
     use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -444,15 +561,22 @@ fn check_bug_09_fan_writers_toctou(inject_bug: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// BUG-10: Missing `O_CLOEXEC` leaks `/dev/uwcc` fd into child process across `exec` — backed by `domain_guards::validate_uwcc_open_flags`.
+/// BUG-10: Missing `O_CLOEXEC` leaks `/dev/uwcc` fd into child process across `exec` —
+/// backed by real production `ucc_hardware::UWCC_DEVICE_OPEN_FLAGS` (used by `UwccDevice::open`)
+/// + `domain_guards::validate_uwcc_open_flags`.
 fn check_bug_10_o_cloexec_fd_leak(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::{validate_uwcc_open_flags, O_CLOEXEC_FLAG};
 
     const O_RDWR: u32 = 0x0002;
+    #[cfg(unix)]
+    let prod_flags = ucc_hardware::UWCC_DEVICE_OPEN_FLAGS as u32;
+    #[cfg(not(unix))]
+    let prod_flags = O_RDWR | O_CLOEXEC_FLAG;
+
     let open_flags = if inject_bug {
-        O_RDWR
+        prod_flags & !O_CLOEXEC_FLAG
     } else {
-        O_RDWR | O_CLOEXEC_FLAG
+        prod_flags | O_RDWR
     };
     if validate_uwcc_open_flags(open_flags).is_err() {
         return Err(
@@ -489,10 +613,91 @@ fn check_bug_11_windows_ctgp_fail_closed(inject_bug: bool) -> Result<(), String>
         .map_err(|e| format!("BUG-11 caught: {e}"))
 }
 
-/// BUG-12: `NVML` stale cache after WMI `0xAB` / suspend-resume — backed by `domain_guards::NvmlPowerLimitCache`.
+/// BUG-12: `NVML` / dGPU stale cache after WMI `0xAB` / suspend-resume —
+/// backed by real production `ucc_hardware::TelemetryCollector::reset_energy_baselines`
+/// (verifying cached dGPU sample is invalidated on resume) + `domain_guards::NvmlPowerLimitCache`.
 fn check_bug_12_nvml_stale_cache_after_resume(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::NvmlPowerLimitCache;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use ucc_hardware::{MetricsHistoryStore, MockSysfs, TelemetryCollector, TelemetryConfig};
 
+    // 1. Real production TelemetryCollector dGPU cache invalidation on resume:
+    let sysfs = Arc::new(MockSysfs::default());
+    let pci_dir = PathBuf::from("/sys/bus/pci/devices/0000:03:00.0");
+    let hwmon_dir = pci_dir.join("hwmon/hwmon3");
+    sysfs.set_file(
+        pci_dir.join("vendor"),
+        "0x1002
+",
+    );
+    sysfs.set_file(
+        pci_dir.join("device"),
+        "0x7480
+",
+    );
+    sysfs.set_file(
+        pci_dir.join("class"),
+        "0x030000
+",
+    );
+    sysfs.set_file(
+        pci_dir.join("power/runtime_status"),
+        "active
+",
+    );
+    sysfs.set_file(
+        pci_dir.join("power/control"),
+        "auto
+",
+    );
+    sysfs.set_file(
+        hwmon_dir.join("name"),
+        "amdgpu
+",
+    );
+    sysfs.set_file(
+        hwmon_dir.join("temp1_input"),
+        "55000
+",
+    );
+
+    let mut collector = TelemetryCollector::new(
+        Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+        TelemetryConfig {
+            sys_root: PathBuf::from("/"),
+            ..TelemetryConfig::default()
+        },
+        Arc::new(MetricsHistoryStore::new()),
+    );
+    let t0 = Instant::now();
+    let initial = collector.poll(t0, 1_000).dgpu.ok_or_else(|| {
+        "production TelemetryCollector did not produce initial dGPU sample".to_string()
+    })?;
+    if initial.from_cache {
+        return Err("initial dGPU poll unexpectedly served from cache".to_string());
+    }
+    // Simulate hardware state change across suspend/resume.
+    sysfs.set_file(
+        hwmon_dir.join("temp1_input"),
+        "72000
+",
+    );
+    if !inject_bug {
+        collector.reset_energy_baselines();
+        let after_resume = collector.poll(t0 + Duration::from_secs(1), 2_000);
+        if let Some(dgpu) = after_resume.dgpu {
+            if dgpu.from_cache {
+                return Err(
+                    "BUG-12 caught: TelemetryCollector served stale cached dGPU sample after reset_energy_baselines"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    // 2. NVML power limit cache invalidation model:
     let mut cache = NvmlPowerLimitCache::new(115);
     cache.set_hardware_limit(80);
     if !inject_bug {

@@ -1648,3 +1648,84 @@ fn r5_6_sidecar_tmp_collision_retry_durability_unknown_and_pin_preserved_on_erro
     assert!(exec.reconcile_unresolved_idempotency("uid:1000", "k0"));
     assert_eq!(exec.unresolved_idempotency_count(), 1);
 }
+
+#[test]
+fn r6_w5_1_partial_boot_sample_after_s3_does_not_flap_sensor_invalid() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use ucc_core::clock::BootTimestamp;
+    use ucc_daemon_core::telemetry::{TelemetrySampleInput, TelemetryStore};
+
+    let store = Arc::new(StateStore::default());
+    let telemetry = TelemetryStore::new(Arc::clone(&store));
+    let boot_id = [0xA5u8; 16];
+
+    // 1. Pre-suspend valid sample with both CPU and GPU sensors at awake=10s, boot=10s.
+    let _ = telemetry.publish_sample_with_boot(
+        TelemetrySampleInput {
+            sample_started_at_ns: 10_000_000_000,
+            cpu_temp_c: Some(50.0),
+            gpu_temp_c: Some(50.0),
+            ..Default::default()
+        },
+        BootTimestamp::new(boot_id, 10_000_000_000),
+    );
+    assert_eq!(
+        store.load().observed.thermal_safety,
+        ThermalSafetyState::Normal
+    );
+
+    // 2. S3 suspend for 60s (CLOCK_MONOTONIC frozen at 10s, CLOCK_BOOTTIME advances to 70s).
+    let escalations = AtomicUsize::new(0);
+    let state = telemetry.evaluate_sensor_watchdog_dual_with(
+        10_000_000_000,
+        BootTimestamp::new(boot_id, 70_000_000_000),
+        || {
+            escalations.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    assert_eq!(state, ThermalSafetyState::SensorInvalid);
+    assert_eq!(escalations.load(Ordering::SeqCst), 1);
+
+    // 3. Partial post-resume sample with only CPU (GPU omitted -> still 60.1s stale on boot clock).
+    let _ = telemetry.publish_sample_with_boot(
+        TelemetrySampleInput {
+            sample_started_at_ns: 10_100_000_000,
+            cpu_temp_c: Some(50.0),
+            gpu_temp_c: None,
+            ..Default::default()
+        },
+        BootTimestamp::new(boot_id, 70_100_000_000),
+    );
+    assert_eq!(
+        store.load().observed.thermal_safety,
+        ThermalSafetyState::SensorInvalid,
+        "partial boot sample with stale omitted GPU sensor must NOT exit SensorInvalid"
+    );
+
+    // Next watchdog tick must NOT re-escalate (no flapping).
+    let state2 = telemetry.evaluate_sensor_watchdog_dual_with(
+        10_200_000_000,
+        BootTimestamp::new(boot_id, 70_200_000_000),
+        || {
+            escalations.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    assert_eq!(state2, ThermalSafetyState::SensorInvalid);
+    assert_eq!(escalations.load(Ordering::SeqCst), 1);
+
+    // 4. Fresh GPU sample at post-trip boot timestamp recovers cleanly to Normal.
+    let _ = telemetry.publish_sample_with_boot(
+        TelemetrySampleInput {
+            sample_started_at_ns: 10_300_000_000,
+            cpu_temp_c: None,
+            gpu_temp_c: Some(50.0),
+            ..Default::default()
+        },
+        BootTimestamp::new(boot_id, 70_300_000_000),
+    );
+    assert_eq!(
+        store.load().observed.thermal_safety,
+        ThermalSafetyState::Normal,
+        "fresh post-trip boot samples for both sensors must recover to Normal"
+    );
+}

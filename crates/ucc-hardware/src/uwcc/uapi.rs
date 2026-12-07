@@ -24,6 +24,10 @@ use std::sync::OnceLock;
 /// Canonical `/dev/uwcc` character device path.
 pub const UWCC_DEVICE_PATH: &str = "/dev/uwcc";
 
+/// Mandatory Unix `open(2)` flags for `/dev/uwcc` (`O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`).
+#[cfg(unix)]
+pub const UWCC_DEVICE_OPEN_FLAGS: i32 = libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
 /// Ioctl type magic byte (`'U'`, `0x55`) matching `UWCC_IOCTL_MAGIC` in `uapi/uwcc.h`.
 pub const UWCC_MAGIC: u8 = b'U';
 
@@ -457,7 +461,7 @@ impl UwccDevice {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(UWCC_DEVICE_OPEN_FLAGS)
             .open(&path_buf)
             .map_err(|source| {
                 PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {

@@ -20,6 +20,8 @@ pub use ramfan::{
     RamFanCurve, RamFanPoint, RamFanTableMode, RAMFAN_BASE, RAMFAN_END, RAMFAN_HYSTERESIS_C,
     RAMFAN_MAX_TEMP_C, RAMFAN_PADDING_TEMP, RAMFAN_POINTS,
 };
+#[cfg(unix)]
+pub use uapi::UWCC_DEVICE_OPEN_FLAGS;
 pub use uapi::{
     MockUwccTransport, UwccDevice, UwccEcReg, UwccGpuPower, UwccHeartbeat, UwccInfo, UwccMuxState,
     UwccPwup, UwccSmrw, UwccTransport, UwccTransportWrite, UwccWmiEvent, UWCC_API_VERSION,

@@ -18,6 +18,8 @@ mod executor_helpers;
 pub mod idempotency;
 pub mod journal;
 pub mod journal_guard;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod lease;
 mod lease_types;
 pub mod lifecycle;

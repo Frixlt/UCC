@@ -93,6 +93,7 @@ impl CapabilityRegistry {
 struct TelemetryBootClockState {
     last_boot_timestamp: Option<BootTimestamp>,
     watchdog_boot_deadline: Option<OpDeadline>,
+    watchdog_tripped_boot_ts: Option<BootTimestamp>,
     last_cpu_boot_ts: Option<BootTimestamp>,
     last_gpu_boot_ts: Option<BootTimestamp>,
 }
@@ -367,13 +368,38 @@ impl TelemetryStore {
                             | Observation::Unknown
                             | Observation::Unsupported => true,
                         };
+                        let mut boot_unsafe = false;
+                        if let Some(bts) = boot_ts.filter(|b| b.boot_id != [0u8; 16]) {
+                            let guard = boot_clock_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            let tripped_boot = guard.watchdog_tripped_boot_ts;
+                            let boot_pre_trip = tripped_boot.is_some_and(|tb| {
+                                tb.boot_id == bts.boot_id && bts.boot_ns < tb.boot_ns
+                            });
+                            let boot_sensor_unsafe = |last: Option<BootTimestamp>| match last {
+                                Some(prev) if prev.boot_id == bts.boot_id => {
+                                    bts.boot_ns.saturating_sub(prev.boot_ns)
+                                        > SENSOR_WATCHDOG_TIMEOUT_NS
+                                        || tripped_boot.is_some_and(|tb| {
+                                            tb.boot_id == bts.boot_id && prev.boot_ns < tb.boot_ns
+                                        })
+                                }
+                                _ => true,
+                            };
+                            let omitted_boot_unsafe = (sample.cpu_temp_c.is_none()
+                                && cpu_seen
+                                && boot_sensor_unsafe(guard.last_cpu_boot_ts))
+                                || (sample.gpu_temp_c.is_none()
+                                    && gpu_seen
+                                    && boot_sensor_unsafe(guard.last_gpu_boot_ts));
+                            boot_unsafe = boot_pre_trip || omitted_boot_unsafe;
+                        }
                         let omitted_sensor_unsafe = (sample.cpu_temp_c.is_none()
                             && cpu_seen
                             && obs_unsafe(&obs.cpu_temp_c))
                             || (sample.gpu_temp_c.is_none()
                                 && gpu_seen
                                 && obs_unsafe(&obs.gpu_temp_c));
-                        if ts >= tripped_at && !omitted_sensor_unsafe {
+                        if ts >= tripped_at && !omitted_sensor_unsafe && !boot_unsafe {
                             obs.thermal_safety = ThermalSafetyState::Normal;
                         }
                     }
@@ -529,6 +555,15 @@ impl TelemetryStore {
                 st.observed.thermal_safety = ThermalSafetyState::SensorInvalid;
                 self.watchdog_tripped_at_ns
                     .fetch_max(now_awake_ns, Ordering::AcqRel);
+                if let Some(bts) = now_boot.filter(|b| b.boot_id != [0u8; 16]) {
+                    let mut guard = self.boot_clock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.watchdog_tripped_boot_ts = Some(match guard.watchdog_tripped_boot_ts {
+                        Some(prev) if prev.boot_id == bts.boot_id => {
+                            BootTimestamp::new(bts.boot_id, prev.boot_ns.max(bts.boot_ns))
+                        }
+                        _ => bts,
+                    });
+                }
                 escalated = true;
                 result_state = ThermalSafetyState::SensorInvalid;
                 Ok(())

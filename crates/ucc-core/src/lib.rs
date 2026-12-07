@@ -16,6 +16,8 @@ pub mod dto;
 pub mod error;
 pub mod execution;
 pub mod fan;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod led;
 pub mod power;
 pub mod profile;
