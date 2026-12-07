@@ -2700,38 +2700,32 @@ impl PlatformBackend for UwccBackend {
             ));
         }
         let _ec_guard = self.lock_ec_rmw();
-        let prev_start = self.transport.ec_read(uwcc_ec_reg::CHARGE_LIMIT_DOWN).ok();
-        let prev_end = self.transport.ec_read(uwcc_ec_reg::CHARGE_CTRL).ok();
+        let prev_start = self.transport.ec_read(uwcc_ec_reg::CHARGE_LIMIT_DOWN)?;
+        let prev_end = self.transport.ec_read(uwcc_ec_reg::CHARGE_CTRL)?;
         // NEVER write back BIT(7) (CHARGE_CTRL_REACHED); write literal 100 (0x64) for 100%.
         // Skip unchanged writes to avoid wearing the external I2C EEPROM (0xA0:0xF3).
+        let prev_end_masked = prev_end & uwcc_ec_reg::CHARGE_CTRL_MASK;
         let end_raw = end & uwcc_ec_reg::CHARGE_CTRL_MASK;
-        let end_needs_write = prev_end.map(|v| v & uwcc_ec_reg::CHARGE_CTRL_MASK) != Some(end_raw);
-        let raise_end_first = prev_end
-            .map(|v| {
-                let current_end = match v & uwcc_ec_reg::CHARGE_CTRL_MASK {
-                    0 => MAX_CHARGE_THRESHOLD_PCT,
-                    other => other,
-                };
-                start >= current_end
-            })
-            .unwrap_or(false);
+        let end_needs_write = prev_end_masked != end_raw;
+        let current_end = match prev_end_masked {
+            0 => MAX_CHARGE_THRESHOLD_PCT,
+            other => other,
+        };
+        let raise_end_first = start >= current_end;
 
         if raise_end_first && end_needs_write {
             self.transport.ec_write(uwcc_ec_reg::CHARGE_CTRL, end_raw)?;
         }
         let mut mutated_start = false;
-        if prev_start != Some(start) {
+        if prev_start != start {
             if let Err(err) = self
                 .transport
                 .ec_write(uwcc_ec_reg::CHARGE_LIMIT_DOWN, start)
             {
                 if raise_end_first && end_needs_write {
-                    if let Some(prev) = prev_end {
-                        let _ = self.transport.ec_write(
-                            uwcc_ec_reg::CHARGE_CTRL,
-                            prev & uwcc_ec_reg::CHARGE_CTRL_MASK,
-                        );
-                    }
+                    let _ = self
+                        .transport
+                        .ec_write(uwcc_ec_reg::CHARGE_CTRL, prev_end_masked);
                 }
                 return Err(err);
             }
@@ -2740,11 +2734,9 @@ impl PlatformBackend for UwccBackend {
         if !raise_end_first && end_needs_write {
             if let Err(err) = self.transport.ec_write(uwcc_ec_reg::CHARGE_CTRL, end_raw) {
                 if mutated_start {
-                    if let Some(prev) = prev_start {
-                        let _ = self
-                            .transport
-                            .ec_write(uwcc_ec_reg::CHARGE_LIMIT_DOWN, prev);
-                    }
+                    let _ = self
+                        .transport
+                        .ec_write(uwcc_ec_reg::CHARGE_LIMIT_DOWN, prev_start);
                 }
                 return Err(err);
             }

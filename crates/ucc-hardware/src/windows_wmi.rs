@@ -437,7 +437,7 @@ impl WindowsWmiEcBackend {
                 tdp_control: true,
                 webcam_switch: true,
                 charging_thresholds: true,
-                ctgp_supported: true,
+                ctgp_supported: false,
                 ..Default::default()
             },
             tdp_channels: 3,
@@ -734,15 +734,11 @@ impl WindowsWmiEcBackend {
             ));
         }
         let _ec_guard = self.lock_ec();
-        let prev_end_raw = self
-            .transport
-            .read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)
-            .ok();
-        let prev_end_masked = prev_end_raw.map(|raw| raw & ec_reg::CHARGE_END_MASK);
-        let current_end =
-            prev_end_raw.map_or(MAX_CHARGE_THRESHOLD_PERCENT, Self::decode_charge_end);
+        let prev_end_raw = self.transport.read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)?;
+        let prev_end_masked = prev_end_raw & ec_reg::CHARGE_END_MASK;
+        let current_end = Self::decode_charge_end(prev_end_raw);
         let end_masked = end_percent & ec_reg::CHARGE_END_MASK;
-        let need_write_end = prev_end_masked != Some(end_masked);
+        let need_write_end = prev_end_masked != end_masked;
         if start_percent >= current_end {
             let wrote_end = if need_write_end {
                 self.transport
@@ -756,20 +752,17 @@ impl WindowsWmiEcBackend {
                 .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)
             {
                 if wrote_end {
-                    if let Some(prev) = prev_end_masked {
-                        let _ = self
-                            .transport
-                            .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, prev);
-                    }
+                    let _ = self
+                        .transport
+                        .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, prev_end_masked);
                 }
                 return Err(err);
             }
         } else {
             let prev_start = self
                 .transport
-                .read_ec_byte(ec_reg::CHARGE_START_THRESHOLD)
-                .ok();
-            let wrote_start = if prev_start != Some(start_percent) {
+                .read_ec_byte(ec_reg::CHARGE_START_THRESHOLD)?;
+            let wrote_start = if prev_start != start_percent {
                 self.transport
                     .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)?;
                 true
@@ -782,11 +775,9 @@ impl WindowsWmiEcBackend {
                     .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_masked)
                 {
                     if wrote_start {
-                        if let Some(prev) = prev_start {
-                            let _ = self
-                                .transport
-                                .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, prev);
-                        }
+                        let _ = self
+                            .transport
+                            .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, prev_start);
                     }
                     return Err(err);
                 }
@@ -1092,6 +1083,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
                     | uwcc_ec_reg::FAN_MODE_HIGH_BIT
                     | uwcc_ec_reg::FAN_MODE_TURBO_BIT,
             )?;
+            self.explicit_fan_boost.store(false, Ordering::Release);
             self.disable_custom_mode_0x1a_locked(&guard)?;
         } else {
             self.rmw_ec_bits_locked(
@@ -1349,8 +1341,10 @@ impl PlatformBackend for WindowsWmiEcBackend {
     }
 
     fn read_pwup_level(&self) -> Result<u32, PlatformError> {
-        let raw = self.transport.read_ec_byte(0x07C7)?;
-        Ok(u32::from((raw >> 2) & 0x07))
+        let raw = self.transport.read_ec_byte(uwcc_ec_reg::LC_STATUS)?;
+        Ok(u32::from(
+            (raw >> uwcc_ec_reg::LC_OC_LEVEL_SHIFT) & uwcc_ec_reg::LC_OC_LEVEL_MASK,
+        ))
     }
 
     fn read_ctgp_watts(&self) -> Result<i32, PlatformError> {
@@ -2138,10 +2132,20 @@ mod win32_wmi {
         Ulong(Result<u64, PlatformError>),
     }
 
+    struct ActiveWorkerGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for ActiveWorkerGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     fn run_wmi_worker(
         rx: mpsc::Receiver<WmiWorkerRequest>,
         reply_tx: mpsc::SyncSender<WmiWorkerReply>,
+        active_workers: Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        let _active_guard = ActiveWorkerGuard(active_workers);
         let _com = match ComInitGuard::init() {
             Ok(guard) => guard,
             Err(_) => return,
@@ -2209,14 +2213,29 @@ mod win32_wmi {
         timed_out: bool,
     }
 
+    const MAX_HUNG_WMI_WORKERS: usize = 2;
+
     impl WmiWorkerHandle {
-        fn spawn() -> Result<Self, PlatformError> {
+        fn spawn(
+            active_workers: &Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Result<Self, PlatformError> {
+            if active_workers.load(Ordering::Acquire) >= MAX_HUNG_WMI_WORKERS {
+                return Err(PlatformError::Unavailable);
+            }
+            active_workers.fetch_add(1, Ordering::AcqRel);
+            let counter = Arc::clone(active_workers);
             let (tx, rx) = mpsc::sync_channel(1);
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            let join_handle = thread::Builder::new()
+            let join_handle = match thread::Builder::new()
                 .name("ucc-wmi-ec".to_string())
-                .spawn(move || run_wmi_worker(rx, reply_tx))
-                .map_err(|_| PlatformError::Unavailable)?;
+                .spawn(move || run_wmi_worker(rx, reply_tx, counter))
+            {
+                Ok(h) => h,
+                Err(_) => {
+                    active_workers.fetch_sub(1, Ordering::AcqRel);
+                    return Err(PlatformError::Unavailable);
+                }
+            };
             Ok(Self {
                 tx: Some(tx),
                 reply_rx,
@@ -2252,6 +2271,7 @@ mod win32_wmi {
     pub struct Win32WmiEcTransport {
         worker: Mutex<Option<WmiWorkerHandle>>,
         available_cached: AtomicBool,
+        active_workers: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Win32WmiEcTransport {
@@ -2259,13 +2279,14 @@ mod win32_wmi {
             Self {
                 worker: Mutex::new(None),
                 available_cached: AtomicBool::new(false),
+                active_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
 
         fn send_request(&self, req: WmiWorkerRequest) -> Result<WmiWorkerReply, PlatformError> {
             let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
-                *guard = Some(WmiWorkerHandle::spawn()?);
+                *guard = Some(WmiWorkerHandle::spawn(&self.active_workers)?);
             }
             let send_res = guard
                 .as_ref()

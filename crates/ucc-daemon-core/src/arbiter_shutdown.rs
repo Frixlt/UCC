@@ -63,11 +63,23 @@ impl HardwareArbiter {
                         catch_unwind(AssertUnwindSafe(|| task.cancel(&self.fence, err.clone())));
                 }
             }
-            let total = self.executors.len();
+            let self_is_worker = self.executors.iter().any(|exec| {
+                exec.handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|h| h.thread().id() == current_tid)
+            });
+            let target_exited = self
+                .executors
+                .len()
+                .saturating_sub(usize::from(self_is_worker));
             let (cnt_lock, cnt_cv) = &*self.exited_workers;
             let guard = cnt_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = cnt_cv
-                .wait_timeout_while(guard, Duration::from_millis(200), |cnt| *cnt < total)
+                .wait_timeout_while(guard, Duration::from_millis(200), |cnt| {
+                    *cnt < target_exited
+                })
                 .unwrap_or_else(|e| e.into_inner());
             let mut st = st_lock.lock().unwrap_or_else(|e| e.into_inner());
             *st = ShutdownState::Completed;

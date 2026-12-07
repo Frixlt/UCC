@@ -521,17 +521,24 @@ impl Drop for FanWorkerHandle {
         if !self.shutdown_completed {
             // Avoid blocking a Tokio async worker thread if the handle is dropped without
             // awaiting `shutdown()` while the blocking worker still holds `io_lock`.
-            if tokio::runtime::Handle::try_current().is_ok() {
-                if let Ok(_io_guard) = self.io_lock.try_lock() {
-                    let _ = self.backend.set_fans_auto();
-                } else {
-                    let io_lock = Arc::clone(&self.io_lock);
-                    let backend = Arc::clone(&self.backend);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let io_lock = Arc::clone(&self.io_lock);
+                let backend = Arc::clone(&self.backend);
+                // Always offload blocking hardware I/O off the Tokio async worker thread.
+                let io_lock_fb = Arc::clone(&io_lock);
+                let backend_fb = Arc::clone(&backend);
+                let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle.spawn_blocking(move || {
+                        let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = backend.set_fans_auto();
+                    });
+                }));
+                if spawned.is_err() {
                     let _ = std::thread::Builder::new()
                         .name("ucc-fan-drop-auto".to_string())
                         .spawn(move || {
-                            let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = backend.set_fans_auto();
+                            let _io_guard = io_lock_fb.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = backend_fb.set_fans_auto();
                         });
                 }
             } else {

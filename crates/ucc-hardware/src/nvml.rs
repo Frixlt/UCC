@@ -707,6 +707,17 @@ pub struct NvmlTelemetrySnapshot {
 
 /// Dynamically loaded NVML client
 #[allow(clippy::type_complexity)]
+#[repr(C)]
+struct NvmlPciInfo {
+    bus_id_legacy: [c_char; 16],
+    domain: c_uint,
+    bus: c_uint,
+    device: c_uint,
+    pci_device_id: c_uint,
+    pci_sub_system_id: c_uint,
+    bus_id: [c_char; 32],
+}
+
 pub struct NvmlWrapper {
     _lib: Library,
     init_ok: AtomicBool,
@@ -726,6 +737,7 @@ pub struct NvmlWrapper {
     fn_device_get_handle_by_index: unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_uint,
     fn_device_get_handle_by_pci_bus_id:
         Option<unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_uint>,
+    fn_device_get_pci_info: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlPciInfo) -> c_uint>,
     fn_device_get_name: unsafe extern "C" fn(*mut c_void, *mut c_char, c_uint) -> c_uint,
     fn_device_get_temperature: unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_uint,
     fn_device_get_power_usage: unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_uint,
@@ -904,6 +916,14 @@ impl NvmlWrapper {
                 .or_else(|_| lib.get(b"nvmlDeviceGetHandleByPciBusId"))
                 .ok()
                 .map(|s| *s);
+            let fn_device_get_pci_info: Option<
+                unsafe extern "C" fn(*mut c_void, *mut NvmlPciInfo) -> c_uint,
+            > = lib
+                .get(b"nvmlDeviceGetPciInfo_v3")
+                .or_else(|_| lib.get(b"nvmlDeviceGetPciInfo_v2"))
+                .or_else(|_| lib.get(b"nvmlDeviceGetPciInfo"))
+                .ok()
+                .map(|s| *s);
             let fn_device_get_name: unsafe extern "C" fn(
                 *mut c_void,
                 *mut c_char,
@@ -1063,6 +1083,7 @@ impl NvmlWrapper {
                 fn_device_get_count,
                 fn_device_get_handle_by_index,
                 fn_device_get_handle_by_pci_bus_id,
+                fn_device_get_pci_info,
                 fn_device_get_name,
                 fn_device_get_temperature,
                 fn_device_get_power_usage,
@@ -1342,13 +1363,29 @@ impl NvmlWrapper {
         index: u32,
     ) -> Result<(RwLockReadGuard<'_, ()>, *mut c_void, String), NvmlError> {
         let dev_path = self.resolve_active_device_path(index)?;
-        let bdf = dev_path
+        let mut bdf = dev_path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or(NvmlError::NoGpuFound)?
             .to_string();
         let session_guard = self.ensure_active_and_initialized_for_path(&dev_path, true)?;
         let (session_guard, handle) = self.get_device_handle_for_path(&dev_path, session_guard)?;
+        if self.power_guard.is_windows_native_mode() {
+            if let Some(get_pci_info) = self.fn_device_get_pci_info {
+                let mut pci = NvmlPciInfo {
+                    bus_id_legacy: [0; 16],
+                    domain: 0,
+                    bus: 0,
+                    device: 0,
+                    pci_device_id: 0,
+                    pci_sub_system_id: 0,
+                    bus_id: [0; 32],
+                };
+                if unsafe { get_pci_info(handle, &mut pci) } == NVML_SUCCESS {
+                    bdf = format!("{:04x}:{:02x}:{:02x}.0", pci.domain, pci.bus, pci.device);
+                }
+            }
+        }
         Ok((session_guard, handle, bdf))
     }
 

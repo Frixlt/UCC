@@ -469,22 +469,23 @@ impl CpuWorker {
 
         for (i, core) in self.cpu_ctrl.cores.iter().enumerate() {
             let (controllable, online_opt) = core.read_online_state();
+            let Some(is_online) = online_opt else {
+                return false;
+            };
 
             if let Some(ref set) = enabled_set {
-                let is_online = online_opt.unwrap_or(true);
                 let should_be_online = set.contains(&core.core_index);
                 if is_online != should_be_online {
                     return false;
                 }
             } else if let Some(count) = target_online_count {
-                let is_online = online_opt.unwrap_or(true);
                 let should_be_online = (i as u32) < count || !controllable;
                 if is_online != should_be_online {
                     return false;
                 }
             }
 
-            if !online_opt.unwrap_or(false) {
+            if !is_online {
                 continue;
             }
 

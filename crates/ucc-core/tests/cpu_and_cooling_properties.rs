@@ -732,7 +732,7 @@ fn prop_cooling_controller_hw_limits_filtering_and_critical_override() {
             } else if filtered >= FanControlLogic::CRITICAL_TEMPERATURE_C {
                 assert!(
                     spd >= 80,
-                    "critical temp (>= 85C) must force at least 80% fan speed, got {spd}"
+                    "critical temp (>= 80C) must force at least 80% fan speed, got {spd}"
                 );
             }
         }

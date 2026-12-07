@@ -101,8 +101,13 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
             )
         }));
     }
-    // Deterministically wait until both stale P0 tasks are queued (zero sleep).
+    // Deterministically wait until both stale P0 tasks are queued (bounded deadline).
+    let q_deadline = std::time::Instant::now() + Duration::from_secs(2);
     while arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) < 2 {
+        assert!(
+            std::time::Instant::now() < q_deadline,
+            "timed out waiting for 2 stale P0 tasks to enqueue"
+        );
         std::thread::yield_now();
     }
 
@@ -126,7 +131,16 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
     {
         std::thread::yield_now();
     }
+    let fenced_and_pruned = !matches!(
+        arbiter.ownership(),
+        ucc_contracts::OwnershipState::Claimed(_)
+    ) && arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety)
+        == 1;
     release.wait();
+    assert!(
+        fenced_and_pruned,
+        "shutdown must fence and prune stale P0s before worker is released"
+    );
 
     let report = shutdown_thr.join().unwrap();
     assert!(
@@ -153,9 +167,7 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
         assert!(
             matches!(
                 r,
-                Err(ArbiterError::StaleEpoch { .. })
-                    | Err(ArbiterError::CancelledBeforeStart)
-                    | Err(ArbiterError::WorkerStopped { .. })
+                Err(ArbiterError::StaleEpoch { .. }) | Err(ArbiterError::CancelledBeforeStart)
             ),
             "older-epoch P0 task must be cleanly cancelled/fenced, got {r:?}"
         );
@@ -284,8 +296,10 @@ fn ha_plus_06_long_running_soak_rss_and_thread_stability() {
         transport_id: Some(":1.1".into()),
     };
 
-    let threads_t0 = read_proc_metric_kib("Threads:").unwrap_or(0);
-    let rss_t0 = read_proc_metric_kib("VmRSS:").unwrap_or(0);
+    let threads_t0 =
+        read_proc_metric_kib("Threads:").expect("/proc/self/status must expose Threads:");
+    let rss_t0 = read_proc_metric_kib("VmRSS:").expect("/proc/self/status must expose VmRSS:");
+    assert!(threads_t0 > 0 && rss_t0 > 0);
     println!("SOAK_T0|rss_kib={rss_t0}|threads={threads_t0}");
 
     let mut rss_series = Vec::with_capacity(10);
@@ -343,14 +357,15 @@ fn ha_plus_06_long_running_soak_rss_and_thread_stability() {
             a.shutdown_workers();
         }
 
-        let rss = read_proc_metric_kib("VmRSS:").unwrap_or(0);
-        let thr = read_proc_metric_kib("Threads:").unwrap_or(0);
+        let rss = read_proc_metric_kib("VmRSS:").expect("/proc/self/status must expose VmRSS:");
+        let thr = read_proc_metric_kib("Threads:").expect("/proc/self/status must expose Threads:");
         rss_series.push(rss);
         println!("SOAK_T{cp}|rss_kib={rss}|threads={thr}|lm_len={}", lm.len());
         assert_eq!(lm.len(), 0, "all revoked leases must be reclaimed");
     }
 
-    let threads_end = read_proc_metric_kib("Threads:").unwrap_or(0);
+    let threads_end =
+        read_proc_metric_kib("Threads:").expect("/proc/self/status must expose Threads:");
     // Steady-state plateau check: RSS after warmup (T2 -> T10) must not grow unboundedly (< 4 MiB drift).
     let rss_t2 = rss_series[1];
     let rss_t10 = rss_series[9];

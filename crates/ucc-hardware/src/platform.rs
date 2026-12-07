@@ -397,6 +397,7 @@ pub struct TuxedoIoBackend<H: HardwareIo> {
     sysfs: Option<std::sync::Arc<dyn Sysfs>>,
     production_sysfs: Option<crate::sysfs::SysfsRoot>,
     cached_perf_profile: std::sync::Mutex<Option<i32>>,
+    clevo_fan_lock: std::sync::Mutex<()>,
 }
 
 fn detect_readable_platform_profile(
@@ -610,6 +611,7 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
             sysfs: owned_sysfs,
             production_sysfs,
             cached_perf_profile: std::sync::Mutex::new(initial_perf_profile),
+            clevo_fan_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -724,6 +726,10 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                 set_uniwill_fan_speed(&self.hw, fan_idx, percent).map_err(map_ioctl_err)
             }
             DeviceVendor::Clevo => {
+                let _guard = self
+                    .clevo_fan_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 set_clevo_fan_speed(&self.hw, fan_idx, percent).map_err(map_ioctl_err)
             }
             DeviceVendor::Unsupported => Err(PlatformError::Unsupported("No supported vendor")),
@@ -733,7 +739,13 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
         match self.require_available()? {
             DeviceVendor::Uniwill => set_uniwill_fans_auto(&self.hw).map_err(map_ioctl_err),
-            DeviceVendor::Clevo => set_clevo_fans_auto(&self.hw).map_err(map_ioctl_err),
+            DeviceVendor::Clevo => {
+                let _guard = self
+                    .clevo_fan_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                set_clevo_fans_auto(&self.hw).map_err(map_ioctl_err)
+            }
             DeviceVendor::Unsupported => Err(PlatformError::Unsupported("No supported vendor")),
         }
     }

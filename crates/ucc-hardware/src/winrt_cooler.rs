@@ -68,6 +68,7 @@ impl From<WinRtBleError> for CoolerError {
 /// Parses a colon- or hyphen-separated BLE MAC address (`"AA:BB:CC:DD:EE:FF"`) into the 48-bit
 /// `u64` representation expected by WinRT `BluetoothLEDevice::FromBluetoothAddressAsync`.
 pub fn parse_ble_address_u64(mac: &str) -> Result<u64, WinRtBleError> {
+    let mac = mac.trim();
     let sep = if mac.contains(':') {
         ':'
     } else if mac.contains('-') {
@@ -801,8 +802,8 @@ mod winrt_ffi {
         }
     }
 
-    /// Live Windows WinRT BLE GATT bridge using direct `combase.dll` FFI with zero external crates.
-    #[derive(Debug, Default)]
+    /// Live Windows WinRT BLE GATT bridge using direct `runtimeobject` / `combase` FFI with zero external crates.
+    #[derive(Debug)]
     pub struct LiveWinRtGattBridge {
         sessions: Mutex<BTreeMap<u64, WinRtGattHandles>>,
     }

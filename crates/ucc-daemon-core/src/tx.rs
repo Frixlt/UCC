@@ -45,7 +45,17 @@ impl ProfileTxEngine {
                         st.mark_unknown_outcome();
                     });
                 }
-                (report.max_tx_id.saturating_add(1).max(1), None)
+                match report.max_tx_id.checked_add(1) {
+                    Some(next) => (next.max(1), None),
+                    None => {
+                        state_store.commit_transition(|st| {
+                            st.applied.mode_reapply_pending = true;
+                            st.applied.durability_unknown = true;
+                            st.mark_unknown_outcome();
+                        });
+                        (u64::MAX, Some("journal tx_id space exhausted".to_owned()))
+                    }
+                }
             }
             Err(err) => {
                 state_store.commit_transition(|st| {

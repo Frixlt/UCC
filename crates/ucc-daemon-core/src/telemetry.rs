@@ -141,32 +141,31 @@ impl TelemetryStore {
             sample.sampled_committed_gen,
             sample.cancelled,
             move |obs| {
-                obs.freshness.last_tick_attempt_ns = Some(ts);
                 let mut cpu_valid = false;
                 let mut gpu_valid = false;
                 let mut max_valid_temp: f64 = 0.0;
                 let mut device_contact = false;
 
                 if let Some(t) = sample.cpu_temp_c {
+                    if !cpu_seen_ref.load(Ordering::Relaxed) {
+                        cpu_seen_ref.store(true, Ordering::Release);
+                    }
                     if is_valid_temperature_c(t) {
                         obs.cpu_temp_c = Observation::verified(t, ts, "telemetry_p4", 0);
                         cpu_valid = true;
                         max_valid_temp = max_valid_temp.max(t);
-                        if !cpu_seen_ref.load(Ordering::Relaxed) {
-                            cpu_seen_ref.store(true, Ordering::Release);
-                        }
                     } else {
                         obs.cpu_temp_c = Observation::Unavailable;
                     }
                 }
                 if let Some(t) = sample.gpu_temp_c {
+                    if !gpu_seen_ref.load(Ordering::Relaxed) {
+                        gpu_seen_ref.store(true, Ordering::Release);
+                    }
                     if is_valid_temperature_c(t) {
                         obs.gpu_temp_c = Observation::verified(t, ts, "telemetry_p4", 0);
                         gpu_valid = true;
                         max_valid_temp = max_valid_temp.max(t);
-                        if !gpu_seen_ref.load(Ordering::Relaxed) {
-                            gpu_seen_ref.store(true, Ordering::Release);
-                        }
                     } else {
                         obs.gpu_temp_c = Observation::Unavailable;
                     }

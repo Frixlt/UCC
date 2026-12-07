@@ -146,7 +146,6 @@ pub fn is_valid_path(device_type: &str, path: &str) -> bool {
             // Interface name: 1..=32 chars in [A-Za-z0-9_.:-], must start with ASCII alphanumeric
             !path.is_empty()
                 && path.len() <= 32
-                && path != "."
                 && path
                     .chars()
                     .next()

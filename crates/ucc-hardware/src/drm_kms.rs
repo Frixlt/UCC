@@ -146,10 +146,14 @@ mod linux_ioctl {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
-    const DRM_IOCTL_MODE_GETRESOURCES: u64 = 0xc040_64a0;
-    const DRM_IOCTL_MODE_GETCRTC: u64 = 0xc068_64a1;
-    const DRM_IOCTL_MODE_GETENCODER: u64 = 0xc014_64a6;
-    const DRM_IOCTL_MODE_GETCONNECTOR: u64 = 0xc050_64a7;
+    const DRM_IOCTL_MODE_GETRESOURCES: u64 =
+        nix::request_code_readwrite!(b'd', 0xA0, std::mem::size_of::<DrmModeCardRes>()) as u64;
+    const DRM_IOCTL_MODE_GETCRTC: u64 =
+        nix::request_code_readwrite!(b'd', 0xA1, std::mem::size_of::<DrmModeCrtc>()) as u64;
+    const DRM_IOCTL_MODE_GETENCODER: u64 =
+        nix::request_code_readwrite!(b'd', 0xA6, std::mem::size_of::<DrmModeGetEncoder>()) as u64;
+    const DRM_IOCTL_MODE_GETCONNECTOR: u64 =
+        nix::request_code_readwrite!(b'd', 0xA7, std::mem::size_of::<DrmModeGetConnector>()) as u64;
 
     const DRM_MODE_CONNECTED: u32 = 1;
     const INITIAL_MODES_CAP: usize = 64;

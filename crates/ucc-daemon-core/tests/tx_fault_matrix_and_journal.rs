@@ -475,7 +475,7 @@ fn tx_journal_enospc_torn_tail_downgrade_fail_closed_and_tx_id_resume() {
     }
     let replay = journal.replay_and_recover().expect("torn tail recovery");
     assert!(replay.truncated_torn_tail);
-    assert!(replay.max_tx_id >= ok_rep.tx_id);
+    assert_eq!(replay.max_tx_id, ok_rep.tx_id);
 
     // New engine instance resumes next_tx_id > max_tx_id (no tx_id collision across restarts!).
     let engine2 = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));

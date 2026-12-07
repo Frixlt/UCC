@@ -74,7 +74,7 @@ Analyzed **15 single and combined failure modes** across Agent 1's 5 crates.
 | **FM-08** | Corrupted journal reorders records backwards (valid checksum) | State regresses (`ConfirmedApplied -> Dispatched`) | **FIXED (`HA-01-P1`)** at `2647286`: transitive `WriteState` DAG validation rejects illegal regressions (`journal.rs:410-430`) | **FIXED & TESTED** (`ha01_p5`) |
 | **FM-09** | `ProfileTxEngine` step returns `OutcomeUnknown` (timeout/I/O ambiguity) | Blind rollback corrupts unknown hardware state | Engine marks `OutcomeUnknown`, forbids `RolledBack`, sets `unknown_outcome_epoch` (`tx.rs:244-590`, `state.rs:656`) | **MITIGATED & TESTED** |
 | **FM-10** | NTP / RTC wall-clock jump during fan write-failsafe backoff | Backoff sleeps for hours or never retries | **FIXED (`HA-02-P3-01`)** at `2647286`: `fan_controller.rs::current_epoch_ms` migrated from `SystemTime::now()` to `RealClock::monotonic_now()` | **FIXED** |
-| **FM-11** | `FanWorkerHandle` dropped on Tokio async thread without `shutdown()` | Blocks Tokio async worker on `io_lock.lock()` | **FIXED (`HA-03-P2`)** at `2647286`: `try_lock` + OS fallback thread `ucc-fan-drop-auto` when `Handle::try_current().is_ok()` | **FIXED** |
+| **FM-11** | `FanWorkerHandle` dropped on Tokio async thread without `shutdown()` | Blocks Tokio async worker on `io_lock.lock()` or blocking `set_fans_auto()` I/O | **FIXED (`HA-03-P2`)**: unconditionally offloads `io_lock.lock()` + `set_fans_auto()` via `handle.spawn_blocking(...)` (with OS fallback thread `ucc-fan-drop-auto`) whenever `Handle::try_current().is_ok()` | **FIXED** |
 | **FM-12** | Disconnected client session races with late `AcquireLease` | Zombie lease resurrected after disconnect | `LeaseManager` tombstones revoked sessions (`MAX_REVOKED_SESSIONS = 4096` LRU) and rejects `SessionBound` re-acquire | **MITIGATED & TESTED** (`ha01_p7`) |
 | **FM-13** | Pump `V12` command injected via legacy DTO, JSON profile, or raw BLE packet | Physical pump hardware damage | Defense-in-depth ban at 6 layers (`ucc-contracts`, `ucc-core`, `ucc-daemon-core`, `cooler.rs`, `bluez_cooler.rs`, `winrt_cooler.rs`) | **MITIGATED & TESTED** |
 | **FM-14** | NVML query while NVIDIA dGPU is in D3cold | Unwanted dGPU wakeup / power drain | `NvidiaPowerGuard` checks sysfs `runtime_status` before every NVML call (`nvml.rs:1204-1215`); bounded init retry (`MAX_INIT_ATTEMPTS = 4`) | **MITIGATED & TESTED** |
@@ -92,21 +92,22 @@ Analyzed **15 single and combined failure modes** across Agent 1's 5 crates.
 Across all 5 Agent 1 crates, all mutexes/rwlocks form a **strict cycle-free Directed Acyclic Graph (DAG)** with **zero nested lock cycles**:
 
 ```text
-Level 0 (Ingress Serialization):
-  ActionExecutor::dispatch_lock
-    ├──> Level 1 (State / Lease / Idempotency — never nest into each other):
-    │      ├── StateStore::writer_lock (ArcSwap readers are lock-free)
-    │      ├── LeaseManager::state
-    │      ├── ActionExecutor::idempotency (paired with idempotency_cv)
-    │      └── CapabilityRegistry::writer_lock (ArcSwap readers are lock-free)
-    └──> Level 2 (Hardware Execution):
-           └── HardwareArbiter::executors[i].queue (`Arc<(Mutex<DomainQueue>, Condvar)>`; NEVER held across task `op()` execution!)
-                 └── Level 3 (Backend Transport Locks — acquired only inside worker `op()`):
-                       ├── UwccBackend::ec_rmw_lock -> UwccBackend::deadman_lease
-                       ├── FanWorkerHandle::io_lock (independent of FanWorkerHandle::shared)
-                       ├── NvmlWrapper::session_lock (RwLock)
-                       ├── HandleSlotCache::slots -> HandleSlotCache::slot[key] (slots released before acquiring slot[key])
-                       └── Win32WmiEcTransport::worker
+Level 0 (Ingress Serialization — sibling locks, never nested):
+  ├── ActionExecutor::idempotency (paired with idempotency_cv; acquired strictly before/after dispatch_lock)
+  └── ActionExecutor::dispatch_lock
+        ├──> Level 1 (State / Lease / Capability):
+        │      ├── StateStore::writer_lock (ArcSwap readers are lock-free)
+        │      │     └──> LeaseManager::state (strict one-way edge in set_base_profile_id_locked; never reversed)
+        │      └── CapabilityRegistry::writer_lock (ArcSwap readers are lock-free)
+        └──> Level 2 (Hardware Execution):
+               └── HardwareArbiter::executors[i].queue (`Arc<(Mutex<DomainQueue>, Condvar)>`; NEVER held across task `op()` execution!)
+                     └── Level 3 (Backend Transport Locks — acquired only inside worker `op()`):
+                           ├── UwccBackend::manual_fan_targets -> RamFanController::state -> UwccBackend::ec_rmw_lock -> UwccBackend::deadman_lease
+                           ├── TuxedoIoBackend::clevo_fan_lock
+                           ├── FanWorkerHandle::io_lock (independent of FanWorkerHandle::shared)
+                           ├── NvmlWrapper::session_lock (RwLock)
+                           ├── HandleSlotCache::slots -> HandleSlotCache::slot[key] (slots released before acquiring slot[key])
+                           └── Win32WmiEcTransport::worker
 ```
 
 - **Reentrant Arbiter Guard:** `HardwareArbiter` uses thread-local `CURRENT_WORKER_DOMAIN` to reject any worker-to-arbiter reentrant call with `ArbiterError::ReentrantCall`, making cross-domain worker deadlock structurally impossible.
@@ -149,8 +150,8 @@ Level 0 (Ingress Serialization):
 
 - **Tooling Note:** `cargo-mutants` binary is **BLOCKED** in this offline VM (logged for Agent 4 CI). Instead, an automated Python semantic mutation harness executed **24 concrete single-line semantic mutations** spanning **all 12 mandatory HA-05 classes** violating `C01–C13`, restoring each file cleanly after every test run.
 - **Measured Kill Rate on Tested Applicable Semantic Mutations:** **22 / 22 KILLED** in Wave HA + **7 / 7 additional non-equivalent mutations KILLED** in Wave HA+ = **29 / 29 KILLED** within the declared manual corpus (`M02` and single-site `M34` documented as equivalent; `M16` `fsync` strictly **`UNVERIFIED`**; full `cargo-mutants` **`BLOCKED`** locally).
-- **Equivalent / Host-Unobservable Mutants (Documented Separately, 2):**
-  - `M02` (`arbiter.rs:549` `p0_latch` check): **EQUIVALENT** — structurally shadowed by `arbiter.rs:543` (`!matches!(ownership, OwnershipState::Claimed(_))`) because `engage_p0_fence` and `mark_domain_poisoned` always transition ownership away from `Claimed` atomically with `p0_latch = true`.
+- **Concurrent-Window / Host-Unobservable Mutants (Documented Separately, 2):**
+  - `M02` (`arbiter.rs:549` `p0_latch` check): **CONCURRENT-WINDOW DEFENSE-IN-DEPTH (NOT EQUIVALENT UNDER INTERLEAVING)** — in single-threaded / coarse-grained TLA+ transitions it is shadowed by `arbiter.rs:543`, but in concurrent Rust execution `p0_latch` (`arbiter.rs:415,438`) is stored in a separate atomic before `ownership_epoch` (`arbiter.rs:426,441`), so line `549` actively closes that transient `(Claimed, p0_latch = true)` fail-closed window.
   - `M16` (`journal.rs:239` `file.sync_all()`): **UNOBSERVABLE WITHOUT POWER-LOSS INJECTION** — Linux tmpfs/ext4 page cache exposes buffered `write_all` bytes to subsequent opens even without `fsync`. Logged in Handoff to Agent 4 for `dm-flakey` / `strace` verification in CI.
 
 | ID | Mutation Class | Target (`file:line`) | Violated Contract | Killing Test (`2647286`) | Result |

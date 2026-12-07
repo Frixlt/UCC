@@ -834,8 +834,14 @@ impl LightbarController {
                 }
             }
         } else {
-            self.last_ok = true;
-            self.last_error.clear();
+            if self.caps.is_some() || self.config.lid_logo.is_none() {
+                self.last_ok = true;
+                self.last_error.clear();
+            } else if !self.last_ok {
+                return Err(LightingError::Io(std::io::Error::other(
+                    self.last_error.clone(),
+                )));
+            }
             if was_managed && self.caps.is_some() {
                 self.write_color_result(RgbColor::BLACK)?;
                 self.write_brightness_result(0)?;
@@ -997,7 +1003,7 @@ impl LightbarController {
             return Ok(());
         }
         self.lid_closed = false;
-        let res = if self.config.managed {
+        let res = if self.config.managed && !self.animating {
             self.apply_idle_result()
         } else {
             self.apply_unmanaged_lid_logo_result()
@@ -1190,6 +1196,7 @@ impl LightbarController {
         if self.config.managed
             && !self.animating
             && self.current_profile().enabled
+            && self.current_profile().brightness_val > 0
             && self.current_profile().color_mode == LightbarColorMode::Auto
             && !self.flash_off
         {

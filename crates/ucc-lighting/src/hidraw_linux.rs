@@ -720,27 +720,22 @@ mod tests {
 
     #[test]
     fn read_sysfs_attr_bounded_rejects_symlinks_and_oversized_files() {
-        let base = std::env::temp_dir().join(format!(
-            "ucc_lighting_sysfs_attr_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
 
         let target = base.join("target");
         fs::write(&target, "0001").unwrap();
         let link = base.join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(read_sysfs_attr_bounded(&link, &base, MAX_SYSFS_SHORT_ATTR_BYTES).is_none());
+        assert!(read_sysfs_attr_bounded(&link, base, MAX_SYSFS_SHORT_ATTR_BYTES).is_none());
 
         let big = base.join("big");
         fs::write(&big, vec![b'a'; MAX_SYSFS_SHORT_ATTR_BYTES + 1]).unwrap();
-        assert!(read_sysfs_attr_bounded(&big, &base, MAX_SYSFS_SHORT_ATTR_BYTES).is_none());
+        assert!(read_sysfs_attr_bounded(&big, base, MAX_SYSFS_SHORT_ATTR_BYTES).is_none());
 
         assert_eq!(
-            read_sysfs_attr_string_bounded(&target, &base, MAX_SYSFS_SHORT_ATTR_BYTES).as_deref(),
+            read_sysfs_attr_string_bounded(&target, base, MAX_SYSFS_SHORT_ATTR_BYTES).as_deref(),
             Some("0001")
         );
-        let _ = fs::remove_dir_all(&base);
     }
 }

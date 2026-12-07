@@ -517,10 +517,15 @@ mod win32 {
     }
 
     impl WideDeviceName {
-        fn encode(device_name: Option<&str>) -> Self {
+        fn encode(device_name: Option<&str>) -> Result<Self, WindowsDisplayError> {
             let Some(name) = device_name else {
-                return Self::None;
+                return Ok(Self::None);
             };
+            if name.contains('\0') {
+                return Err(WindowsDisplayError::InvalidArgument(
+                    "display device_name must not contain NUL characters",
+                ));
+            }
             let mut buf = [0u16; CCHDEVICENAME];
             let mut len = 0usize;
             let mut iter = name.encode_utf16();
@@ -534,11 +539,11 @@ mod win32 {
                     heap.push(unit);
                     heap.extend(iter);
                     heap.push(0);
-                    return Self::Heap(heap);
+                    return Ok(Self::Heap(heap));
                 }
             }
             buf[len] = 0;
-            Self::Stack(buf)
+            Ok(Self::Stack(buf))
         }
 
         fn as_ptr(&self) -> *const u16 {
@@ -640,7 +645,7 @@ mod win32 {
             &self,
             device_name: Option<&str>,
         ) -> Result<DisplayModeSpec, WindowsDisplayError> {
-            let wide = WideDeviceName::encode(device_name);
+            let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
             let mut mode = DevModeW::zeroed();
             let ok =
@@ -658,7 +663,7 @@ mod win32 {
             &self,
             device_name: Option<&str>,
         ) -> Result<Vec<DisplayModeSpec>, WindowsDisplayError> {
-            let wide = WideDeviceName::encode(device_name);
+            let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
             const MAX_DISPLAY_MODES: u32 = 512;
             let mut modes = Vec::new();
@@ -686,7 +691,7 @@ mod win32 {
             device_name: Option<&str>,
             target: DisplayModeSpec,
         ) -> Result<bool, WindowsDisplayError> {
-            let wide = WideDeviceName::encode(device_name);
+            let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
             let mut mode = DevModeW::zeroed();
             const MAX_DISPLAY_MODES: u32 = 512;
@@ -717,7 +722,7 @@ mod win32 {
             device_name: Option<&str>,
             refresh_hz: u32,
         ) -> Result<(), WindowsDisplayError> {
-            let wide = WideDeviceName::encode(device_name);
+            let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
             let mut mode = DevModeW::zeroed();
             let ok =

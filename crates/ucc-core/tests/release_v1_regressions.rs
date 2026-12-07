@@ -580,7 +580,7 @@ fn regression_fan_control_empty_curve_thermal_safety_override() {
             assert_eq!(logic.speed_percent(), 100);
         }
 
-        // Critical (>= 85C, < 90C) enforces high (>= 80%) fan in report_temperature() while checked returns None.
+        // Critical (>= 80C, < 90C) enforces high (>= 80%) fan in report_temperature() while checked returns None.
         for temp in [FanControlLogic::CRITICAL_TEMPERATURE_C, 89] {
             let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), logic_type);
             assert_eq!(logic.report_temperature_checked(temp), None);
@@ -589,7 +589,7 @@ fn regression_fan_control_empty_curve_thermal_safety_override() {
             assert_eq!(logic.speed_percent(), 80);
         }
 
-        // Below critical (< 85C) returns 0% on empty curve while checked still returns None.
+        // Below critical (< 80C) returns 0% on empty curve while checked still returns None.
         for temp in [60, FanControlLogic::CRITICAL_TEMPERATURE_C - 1] {
             let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), logic_type);
             assert_eq!(logic.report_temperature_checked(temp), None);

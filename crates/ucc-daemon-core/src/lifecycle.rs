@@ -146,6 +146,9 @@ impl LifecycleCoordinator {
     }
 
     /// Transitions `Starting -> Running` or `Resuming -> Running` and claims hardware ownership.
+    ///
+    /// Returns `LifecycleError::InvalidTransition` if the current FSM phase cannot transition
+    /// to `Running` or if the arbiter workers have already been stopped.
     pub fn mark_running(&self, degraded: bool) -> Result<u64, LifecycleError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !Self::is_valid_transition(inner.phase, LifecycleState::Running) {
@@ -253,10 +256,10 @@ impl LifecycleCoordinator {
 
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::sync_report_poison(&self.arbiter, &mut report);
             // Only advance to Suspended if shutdown() did not pre-empt Suspending -> ShuttingDown.
             if inner.phase == LifecycleState::Suspending {
                 let (own, epoch) = self.arbiter.release_ownership(OwnershipState::Fenced(0));
-                Self::sync_report_poison(&self.arbiter, &mut report);
                 let ec_health = Self::ec_health_for_report(&report);
                 let ts = if report.all_ok() {
                     None

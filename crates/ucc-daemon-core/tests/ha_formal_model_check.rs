@@ -89,8 +89,13 @@ fn ha01_p1_p2_fencing_epoch_monotonicity_and_p0_preemption() {
         )
     });
 
-    // Deterministically wait until P1 is observed inside the Ec queue (zero sleep).
+    // Deterministically wait until P1 is observed inside the Ec queue (bounded deadline).
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
     while arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx) < 1 {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "timed out waiting for P1 to enqueue"
+        );
         std::thread::yield_now();
     }
 
@@ -110,7 +115,12 @@ fn ha01_p1_p2_fencing_epoch_monotonicity_and_p0_preemption() {
     });
 
     // Deterministically wait until P0 is observed inside the Ec queue before releasing blocker.
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
     while arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) < 1 {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "timed out waiting for P0 to enqueue"
+        );
         std::thread::yield_now();
     }
     release.wait();
@@ -286,6 +296,13 @@ fn ha01_p6_state_store_ryw_and_stale_p4_exhaustive() {
                         store.commit_transition(|st| {
                             st.applied.committed_gen = prev_committed_gen;
                             st.applied.committed_at_ns = prev_committed_at_ns;
+                            st.observed.ec_live.display_brightness =
+                                ucc_daemon_core::state::Observation::verified(
+                                    75,
+                                    prev_committed_at_ns,
+                                    "commit",
+                                    prev_committed_gen,
+                                );
                         });
                     }
                     let expected_stale = ((prev_committed_gen > 0 || prev_committed_at_ns > 0)
@@ -299,17 +316,36 @@ fn ha01_p6_state_store_ryw_and_stale_p4_exhaustive() {
                         |obs| {
                             obs.thermal_safety = ThermalSafetyState::Warning;
                         },
-                        |_| {},
+                        |obs| {
+                            obs.ec_live.display_brightness =
+                                ucc_daemon_core::state::Observation::verified(
+                                    40,
+                                    sample_started_at_ns,
+                                    "p4",
+                                    sampled_gen,
+                                );
+                        },
                     );
+                    let snap = store.load();
                     if expected_stale {
                         assert!(
-                            !matches!(outcome, TelemetryPatchOutcome::PublishedFull { .. }),
-                            "stale P4 must not publish full: prev_gen={prev_committed_gen} prev_at={prev_committed_at_ns} start={sample_started_at_ns} samp_gen={sampled_gen}"
+                            matches!(outcome, TelemetryPatchOutcome::PublishedSensorsOnly { .. }),
+                            "stale P4 must publish sensors only: prev_gen={prev_committed_gen} prev_at={prev_committed_at_ns} start={sample_started_at_ns} samp_gen={sampled_gen}, got {outcome:?}"
+                        );
+                        assert_eq!(
+                            snap.observed.ec_live.display_brightness.value(),
+                            Some(&75),
+                            "stale P4 must not overwrite managed ec_live fields"
                         );
                     } else {
                         assert!(
                             matches!(outcome, TelemetryPatchOutcome::PublishedFull { .. }),
                             "fresh P4 must publish full: prev_gen={prev_committed_gen} prev_at={prev_committed_at_ns} start={sample_started_at_ns} samp_gen={sampled_gen}"
+                        );
+                        assert_eq!(
+                            snap.observed.ec_live.display_brightness.value(),
+                            Some(&40),
+                            "fresh P4 must update managed ec_live fields"
                         );
                     }
                 }
@@ -527,9 +563,14 @@ fn ha01_p3_p4_p11_p12_lifecycle_m16_order_and_bounded_p0_lane() {
             )
         }));
     }
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
     while queued_count.load(Ordering::Acquire) < 2
         || bounded_arb.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P0Safety) < 2
     {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "timed out waiting for 2 P0 tasks to enqueue"
+        );
         std::thread::yield_now();
     }
 

@@ -395,11 +395,7 @@ impl ActionExecutor {
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_io_now_ns);
-            if !st.applied.mode_reapply_pending
-                && !st.applied.durability_unknown
-                && (self.hardware_port.is_some()
-                    || *st.transition_status != TransitionStatus::Unknown)
-            {
+            if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
                 *st.transition_status = TransitionStatus::Converged;
             }
         });

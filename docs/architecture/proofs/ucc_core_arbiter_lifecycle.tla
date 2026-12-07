@@ -67,6 +67,9 @@ EnqueueP1 ==
     /\ enqueued_total' = enqueued_total + 1
     /\ UNCHANGED <<ownership, epoch, p0_latch, running_pri, running_epoch, q_p0>>
 
+\* Coarse-grained abstraction: in Rust (`arbiter.rs:415-428`), `p0_latch` is stored
+\* before `ownership_epoch` in two separate atomics, creating a fail-closed transient
+\* `(Claimed, p0_latch = TRUE)` window intercepted by `arbiter.rs:549`.
 EngageP0Fence ==
     /\ ownership = "Claimed"
     /\ epoch < MaxEpoch

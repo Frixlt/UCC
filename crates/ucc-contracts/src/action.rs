@@ -535,7 +535,7 @@ impl ActionPayload {
                         let Some(s) = pid_val.as_str() else {
                             return Err(ActionError::non_retryable(
                                 ActionErrorCode::ValidationError,
-                                "AcquireLease(TempProfile) payload.profile_id must be a 1..=256 byte string",
+                                format!("AcquireLease(TempProfile) payload.profile_id must be a 1..={MAX_IDENTIFIER_LEN} byte string"),
                             ));
                         };
                         validate_identifier(s, "AcquireLease(TempProfile) payload.profile_id")?;
@@ -547,7 +547,6 @@ impl ActionPayload {
                 app_id,
                 mode,
                 ttl_ms,
-                ..
             } => {
                 validate_identifier_with_max_len(app_id, "app_id", 128)?;
                 if !matches!(mode.as_str(), "" | "ac" | "type_c" | "bat") {
@@ -667,7 +666,7 @@ impl ActionPayload {
                 resource: LeaseResource::TempProfile,
                 payload,
                 ..
-            } if payload.get("fan").is_some() => {
+            } => {
                 validate_profile_pump_safety(payload)?;
             }
             _ => {}
@@ -938,7 +937,7 @@ impl ActionRequest {
             {
                 return Err(ActionError::non_retryable(
                     ActionErrorCode::ValidationError,
-                    "idempotency_key must be 1..=128 printable non-whitespace ASCII bytes",
+                    format!("idempotency_key must be 1..={MAX_IDEMPOTENCY_KEY_LEN} printable non-whitespace ASCII bytes"),
                 ));
             }
         }

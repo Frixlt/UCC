@@ -206,6 +206,14 @@ fn ha06_mcdc_d11_timeout_poison_latching_non_ec() {
     arbiter.claim_ownership().expect("claim");
 
     let started = Arc::new(std::sync::Barrier::new(2));
+    struct ReleaseOnDrop(Option<Arc<std::sync::Barrier>>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(b) = self.0.take() {
+                b.wait();
+            }
+        }
+    }
     let release = Arc::new(std::sync::Barrier::new(2));
     let s1 = Arc::clone(&started);
     let r1 = Arc::clone(&release);
@@ -224,6 +232,7 @@ fn ha06_mcdc_d11_timeout_poison_latching_non_ec() {
         )
     });
     started.wait();
+    let _release_guard = ReleaseOnDrop(Some(Arc::clone(&release)));
     let res = t1.join().unwrap();
     assert!(matches!(res, Err(ArbiterError::TimedOut { .. })));
 
@@ -238,7 +247,6 @@ fn ha06_mcdc_d11_timeout_poison_latching_non_ec() {
         matches!(follow_up, Err(ArbiterError::DomainPoisoned { .. })),
         "started non-EC task timeout must poison its domain; got {follow_up:?}"
     );
-    release.wait();
 }
 
 /// HA-06 D13, D14, D16: MC/DC independence pairs for contract privilege elevation &
@@ -513,8 +521,8 @@ fn ha05_m04_stale_software_only_tx_short_circuits_before_persist() {
     use ucc_daemon_core::journal::TxJournal;
     use ucc_daemon_core::tx::{PersistOutcome, ProfileTxEngine, TxRequest};
 
-    let dir = std::env::temp_dir().join(format!("ucc_ha05_m04_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path();
     let journal = Arc::new(TxJournal::new(dir.join("tx.jsonl")));
     let store = Arc::new(StateStore::new(StateSnapshot::default()));
     let engine = ProfileTxEngine::new(store, journal);
@@ -558,7 +566,6 @@ fn ha05_m04_stale_software_only_tx_short_circuits_before_persist() {
         0,
         "stale software_only tx must never call persist_fn"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// HA+-04 M32 killer: ProfileTxEngine compensation MUST execute in strict reverse order
@@ -618,8 +625,8 @@ fn ha_plus_04_tx_compensation_executes_in_strict_reverse_order() {
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("ucc_ha_plus_m32_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path();
     let journal = Arc::new(TxJournal::new(dir.join("tx.jsonl")));
     let store = Arc::new(StateStore::new(StateSnapshot::default()));
     let engine = ProfileTxEngine::new(store, journal);
@@ -663,5 +670,4 @@ fn ha_plus_04_tx_compensation_executes_in_strict_reverse_order() {
         vec![2, 1],
         "compensation must run in strict reverse order [2, 1]"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

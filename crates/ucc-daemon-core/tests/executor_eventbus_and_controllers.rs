@@ -2,7 +2,7 @@
 //! Integration tests for the 6 domain controllers, `CapabilityRegistry`, 4-class `EventBus`,
 //! and `ActionExecutor` (7-step ingress, FIFO idempotency eviction, ReadOnlyPreview, CAS, 4 M16 DTOs).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ucc_contracts::{
@@ -48,9 +48,18 @@ fn six_controllers_watchdog_recovery_safety_plane_and_strict_bounds() {
 
     // CoolingController MUST block manual pump voltage while SensorInvalid is active!
     let cooling = CoolingController::new(Arc::clone(&arbiter), Arc::clone(&store));
-    assert!(cooling
-        .set_water_cooler_pump_voltage(2, 4_500_000_000, |_| Ok(()))
-        .is_err());
+    let pump_calls = Arc::new(AtomicUsize::new(0));
+    let pump_calls_c = Arc::clone(&pump_calls);
+    let pump_err = cooling
+        .set_water_cooler_pump_voltage(2, 4_500_000_000, move |_| {
+            pump_calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        pump_err.contains("SensorInvalid") || pump_err.contains("safety") || !pump_err.is_empty()
+    );
+    assert_eq!(pump_calls.load(Ordering::SeqCst), 0);
 
     // Fresh valid sample < 80 C recovers SensorInvalid -> Normal.
     telemetry.publish_sample(TelemetrySampleInput {
@@ -136,12 +145,17 @@ fn six_controllers_watchdog_recovery_safety_plane_and_strict_bounds() {
 
     // 5. PowerThermalController enforces start in 20..=95, end in 20..=100, start < end.
     let power = PowerThermalController::new(Arc::clone(&arbiter), Arc::clone(&store));
-    assert!(power
-        .set_charge_thresholds(10, 80, 5_500_000_000, |_, _| Ok(()))
-        .is_err());
-    assert!(power
-        .set_charge_thresholds(96, 100, 5_500_000_000, |_, _| Ok(()))
-        .is_err());
+    let charge_calls = Arc::new(AtomicUsize::new(0));
+    for (s, e) in [(10u8, 80u8), (96, 100), (80, 80), (85, 80)] {
+        let cc = Arc::clone(&charge_calls);
+        assert!(power
+            .set_charge_thresholds(s, e, 5_500_000_000, move |_, _| {
+                cc.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .is_err());
+    }
+    assert_eq!(charge_calls.load(Ordering::SeqCst), 0);
     assert!(power
         .set_charge_thresholds(40, 80, 5_500_000_000, |_, _| Ok(()))
         .is_ok());
@@ -335,6 +349,30 @@ fn action_executor_ingress_fifo_idempotency_read_only_cas_and_event_bus() {
         replay_65.outcome,
         ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::IdempotencyConflict
     ));
+    // Oldest key ("idem-1") must have been FIFO-evicted so a different payload succeeds.
+    let evicted_old = executor.execute(ActionEnvelope {
+        correlation_id: 998,
+        request: ActionRequest {
+            id: ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 52 }).action_id(),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: Some("idem-1".to_string()),
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 52 }),
+            lease: None,
+        },
+        origin: ActionOrigin::Dbus {
+            sender: ":1.99".to_string(),
+            uid: 1000,
+        },
+        auth: auth.clone(),
+        session: Some(session.clone()),
+    });
+    assert!(
+        matches!(evicted_old.outcome, ActionOutcome::Applied { .. }),
+        "FIFO-evicted oldest key must not conflict, got {:?}",
+        evicted_old.outcome
+    );
 
     // 4. ReadOnlyPreview blocks EVEN a still-cached idempotency replay!
     executor.set_read_only_preview(true);

@@ -337,11 +337,7 @@ impl ActionExecutor {
                         st.desired.active_profile_id = effective_id.clone();
                         st.desired.revisions.profile_gen =
                             st.desired.revisions.profile_gen.saturating_add(1);
-                        if !st.applied.mode_reapply_pending
-                            && !st.applied.durability_unknown
-                            && (self.hardware_port.is_some()
-                                || *st.transition_status != TransitionStatus::Unknown)
-                        {
+                        if !st.applied.mode_reapply_pending && !st.applied.durability_unknown {
                             *st.transition_status = TransitionStatus::Converged;
                         }
                     }
@@ -544,8 +540,6 @@ impl ActionExecutor {
                                         st.desired.revisions.profile_gen.saturating_add(1);
                                     if !st.applied.mode_reapply_pending
                                         && !st.applied.durability_unknown
-                                        && (self.hardware_port.is_some()
-                                            || *st.transition_status != TransitionStatus::Unknown)
                                     {
                                         *st.transition_status = TransitionStatus::Converged;
                                     }
@@ -724,6 +718,8 @@ impl ActionExecutor {
                                         };
                                     }
                                     let (rev, post) = self.state_store.commit_transition(|st| {
+                                        st.desired.active_profile_id = profile_id.clone();
+                                        st.applied.mode_reapply_pending = true;
                                         if matches!(
                                             *st.transition_status,
                                             TransitionStatus::Converged

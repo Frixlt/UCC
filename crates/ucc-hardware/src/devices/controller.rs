@@ -397,16 +397,15 @@ impl PowerDeviceController {
                             if let Some(parent) = p.parent().and_then(|p| p.parent()) {
                                 let vendor =
                                     self.read_file(&parent.join("vendor").to_string_lossy());
-                                if vendor == "0x10de"
-                                    && self
-                                        .read_file(&parent.join("class").to_string_lossy())
-                                        .starts_with("0x03")
+                                let class = self.read_file(&parent.join("class").to_string_lossy());
+                                if vendor.trim().eq_ignore_ascii_case("0x10de")
+                                    && class.trim().to_ascii_lowercase().starts_with("0x03")
                                 {
                                     let rt_status = self.read_file(
                                         &parent.join("power/runtime_status").to_string_lossy(),
                                     );
                                     let is_active =
-                                        matches!(rt_status.as_str(), "active" | "unsupported");
+                                        matches!(rt_status.trim(), "active" | "unsupported");
                                     let mode_val =
                                         dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
                                     let should_wake = keep_awake || mode_val == "on";

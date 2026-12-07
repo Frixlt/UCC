@@ -119,6 +119,15 @@ fn lease_manager_anti_resurrection_core_slots_safety_protection_and_tie_breakers
         )
         .expect("gen 2 acquire");
 
+    // Tie-breaker check before Safety: active-console h2 beats non-active-console h1 at same priority.
+    assert_eq!(
+        mgr.effective_lease(&LeaseResource::TempFanCurves, 2_100)
+            .unwrap()
+            .lease_id,
+        h2.lease_id,
+        "active console lease h2 must win User tie-breaker over h1"
+    );
+
     // User quota (2) is now full, but Core reserved slots STILL allow Safety acquisition!
     let safety = mgr
         .acquire(
@@ -294,8 +303,8 @@ fn p0_shutdown_completes_under_250ms_while_non_ec_wedged_and_uses_m16_order() {
 
     assert!(report.all_ok(), "P0 triad must succeed: {report:?}");
     assert!(
-        elapsed < Duration::from_secs(2),
-        "shutdown (P0 EC handoff + 200 ms wedged-worker join budget) exceeded 2s: {elapsed:?}"
+        elapsed < Duration::from_millis(500),
+        "shutdown (P0 EC handoff + 200 ms wedged-worker join budget) exceeded 500ms: {elapsed:?}"
     );
     assert_eq!(
         hw.calls(),

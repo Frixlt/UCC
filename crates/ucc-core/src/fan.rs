@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FanPoint {
     /// Temperature in degrees Celsius
+    #[serde(deserialize_with = "deserialize_rounded_temp")]
     pub temp: i32,
     /// Fan speed percentage (0..=100)
     pub speed: u8,
@@ -140,7 +141,7 @@ impl FanCurve {
 }
 
 /// Discrete pump voltage levels for external liquid coolers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PumpVoltage {
     V11 = 0x00,
@@ -148,6 +149,23 @@ pub enum PumpVoltage {
     V7 = 0x02,
     V8 = 0x03,
     Off = 0x04,
+}
+
+impl serde::Serialize for PumpVoltage {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::V11 => serializer.serialize_str("V11"),
+            Self::V12 => Err(serde::ser::Error::custom(
+                "PumpVoltage::V12 is forbidden in production",
+            )),
+            Self::V7 => serializer.serialize_str("V7"),
+            Self::V8 => serializer.serialize_str("V8"),
+            Self::Off => serializer.serialize_str("Off"),
+        }
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for PumpVoltage {
@@ -324,7 +342,7 @@ pub fn pump_speed_to_voltage(speed_idx: u8) -> Result<PumpVoltage, ValidationErr
     }
 }
 
-/// Translates a `PumpVoltage` to the tablePump discrete speed step index (0..4).
+/// Translates a `PumpVoltage` to the tablePump discrete speed step index (0..=4).
 pub const fn voltage_to_pump_speed(voltage: PumpVoltage) -> u8 {
     match voltage {
         PumpVoltage::Off => 0,

@@ -294,7 +294,7 @@ mod tests {
             scope: LeaseScope::ExplicitOrProfileBound,
             priority: LeasePriority::User,
             principal: owner.quota_key.clone(),
-            session: None,
+            session: Some(SessionIdentity::new(":1.10", 1, owner.quota_key.clone())),
             acquired_seq: 1,
             acquired_at_awake_ns: 0,
             expires_at_awake_ns: Some(9_999),
@@ -302,12 +302,40 @@ mod tests {
             is_active_console: false,
             payload: serde_json::json!({"profile_id": "custom"}),
         };
-        assert_eq!(handle.redacted_for(&owner).payload["profile_id"], "custom");
+        let owner_view = handle.redacted_for(&owner);
+        assert_eq!(owner_view.payload["profile_id"], "custom");
+        assert_eq!(owner_view.principal, owner.quota_key);
         assert_eq!(
-            handle.redacted_for(&win_admin).payload["profile_id"],
-            "custom"
+            owner_view
+                .session
+                .as_ref()
+                .map(|s| s.connection_id.as_str()),
+            Some(":1.10")
         );
-        assert!(handle.redacted_for(&other).payload.is_null());
+        let admin_view = handle.redacted_for(&win_admin);
+        assert_eq!(admin_view.payload["profile_id"], "custom");
+        assert_eq!(admin_view.principal, owner.quota_key);
+        assert_eq!(
+            admin_view.session.as_ref().map(|s| s.principal.as_str()),
+            Some(owner.quota_key.as_str())
+        );
+        let other_view = handle.redacted_for(&other);
+        assert!(other_view.payload.is_null());
+        assert_eq!(other_view.principal, "<redacted>");
+        assert_eq!(
+            other_view
+                .session
+                .as_ref()
+                .map(|s| s.connection_id.as_str()),
+            Some("<redacted>")
+        );
+        assert_eq!(
+            other_view.session.as_ref().map(|s| s.principal.as_str()),
+            Some("<redacted>")
+        );
+        let mut in_place = handle.clone();
+        in_place.redact_in_place(&other);
+        assert_eq!(in_place, other_view);
     }
 
     #[test]
@@ -366,5 +394,169 @@ mod tests {
         assert!(fan_profile_requires_manage_hardware(
             r#"{"tableWaterCoolerFan":[],"waterCoolerFan":[{"temp":40,"speed":50}],"tableCPU":[{"temp":40,"speed":0}]}"#
         ));
+    }
+
+    #[test]
+    fn pre_auth_and_privilege_boundaries_and_safety_checks() {
+        let mk = |payload: ActionPayload,
+                  idem: Option<&str>,
+                  deadline: Option<u64>,
+                  lease: Option<LeaseSpec>| {
+            serde_json::to_string(&ActionRequest {
+                id: payload.action_id(),
+                schema_version: CONTRACT_VERSION,
+                idempotency_key: idem.map(str::to_owned),
+                expected_revision: None,
+                deadline_ms: deadline,
+                payload,
+                lease,
+            })
+            .unwrap()
+        };
+
+        // 1. Control path via parse_pre_auth_and_privilege
+        let control_json = mk(
+            ActionPayload::Core(CoreCommand::SetActiveProfile {
+                profile_id: "balanced".into(),
+            }),
+            Some("idem-key-1"),
+            Some(5000),
+            None,
+        );
+        let (req, priv_level) = ActionRequest::parse_pre_auth_and_privilege(&control_json)
+            .expect("valid control request");
+        assert_eq!(priv_level, PrivilegeLevel::Control);
+        assert_eq!(
+            req.validate_pre_auth_and_privilege().unwrap(),
+            PrivilegeLevel::Control
+        );
+
+        // 2. ManageHardware escalation path
+        let mh_json = mk(
+            ActionPayload::Core(CoreCommand::ApplyProfile {
+                profile_json: r#"{"id":"p","name":"P","fan":{"autoControlWC":false}}"#.into(),
+            }),
+            None,
+            None,
+            None,
+        );
+        let (_, mh_priv) =
+            ActionRequest::parse_pre_auth_and_privilege(&mh_json).expect("valid ManageHardware");
+        assert_eq!(mh_priv, PrivilegeLevel::ManageHardware);
+
+        // 3. SafetyRejected for V12 in ApplyProfile and AcquireLease(TempProfile)
+        let v12_apply = mk(
+            ActionPayload::Core(CoreCommand::ApplyProfile {
+                profile_json:
+                    r#"{"id":"p","name":"P","fan":{"tablePump":[{"temp":50,"speed":4}]}}"#.into(),
+            }),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            ActionRequest::parse_pre_auth_and_privilege(&v12_apply)
+                .unwrap_err()
+                .code,
+            ActionErrorCode::SafetyRejected
+        );
+
+        let v12_lease = mk(
+            ActionPayload::Core(CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                ttl_ms: Some(10_000),
+                payload: serde_json::json!({"profile_id": "p", "fan": {"manualPumpVoltage": "V12"}}),
+            }),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            ActionRequest::parse_pre_auth_and_privilege(&v12_lease)
+                .unwrap_err()
+                .code,
+            ActionErrorCode::SafetyRejected
+        );
+
+        // 4. Pre-auth boundaries: idempotency_key, deadline_ms, ttl_ms, MAX_ACTION_REQUEST_BYTES
+        let bad_idem = mk(
+            ActionPayload::Core(CoreCommand::SetActiveProfile {
+                profile_id: "p".into(),
+            }),
+            Some("has space"),
+            None,
+            None,
+        );
+        assert_eq!(
+            ActionRequest::parse_pre_auth_and_privilege(&bad_idem)
+                .unwrap_err()
+                .code,
+            ActionErrorCode::ValidationError
+        );
+
+        let bad_deadline = mk(
+            ActionPayload::Core(CoreCommand::SetActiveProfile {
+                profile_id: "p".into(),
+            }),
+            None,
+            Some(0),
+            None,
+        );
+        assert_eq!(
+            ActionRequest::parse_pre_auth_and_privilege(&bad_deadline)
+                .unwrap_err()
+                .code,
+            ActionErrorCode::ValidationError
+        );
+
+        let bad_ttl = mk(
+            ActionPayload::Core(CoreCommand::SetActiveProfile {
+                profile_id: "p".into(),
+            }),
+            None,
+            None,
+            Some(LeaseSpec {
+                scope: LeaseScope::SessionBound,
+                ttl_ms: Some(0),
+            }),
+        );
+        assert_eq!(
+            ActionRequest::parse_pre_auth_and_privilege(&bad_ttl)
+                .unwrap_err()
+                .code,
+            ActionErrorCode::ValidationError
+        );
+
+        let oversized = " ".repeat(MAX_ACTION_REQUEST_BYTES + 1);
+        assert_eq!(
+            ActionRequest::parse_pre_auth_and_privilege(&oversized)
+                .unwrap_err()
+                .code,
+            ActionErrorCode::ValidationError
+        );
+
+        // 5. Command-specific boundaries
+        for bad_cmd in [
+            CoreCommand::SetChargeThresholds {
+                start_percent: 80,
+                end_percent: 80,
+            },
+            CoreCommand::SetNvidiaPowerOffset { offset_watts: 999 },
+            CoreCommand::SetMuxBootMode { mode: 99 },
+            CoreCommand::RegisterPowerRequest {
+                app_id: "app1".into(),
+                mode: "invalid".into(),
+                ttl_ms: Some(1000),
+            },
+        ] {
+            let body = mk(ActionPayload::Core(bad_cmd), None, None, None);
+            assert_eq!(
+                ActionRequest::parse_pre_auth_and_privilege(&body)
+                    .unwrap_err()
+                    .code,
+                ActionErrorCode::ValidationError
+            );
+        }
     }
 }

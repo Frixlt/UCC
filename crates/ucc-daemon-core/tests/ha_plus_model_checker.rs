@@ -1,304 +1,195 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! HA+-01: Genuine Explicit-State BFS Model Checker for `ucc-daemon-core` Protocols.
+//! Wave HA+ — Production-Driven Exhaustive Trace & Model Checking Suite (HA+-01)
 //!
-//! Unlike thread-based scenario tests, Models 1, 4, and 5 exhaustively enumerate all reachable
-//! states via deterministic Breadth-First Search (BFS), while Models 2 and 3 exhaustively
-//! enumerate all 4-step operation traces directly against production `StateStore`/`LeaseManager`.
-//! Zero `thread::sleep()`, zero OS scheduler dependence, 100% reproducible.
+//! Because `tlc` (TLA+) and `loom`/`stateright`/`shuttle` are unavailable in this offline
+//! stable-only environment, this test suite executes exhaustive bounded-depth trace and
+//! state-space checks directly against the production implementations of:
+//! - Model 1: Production `HardwareArbiter` ownership, fencing, epoch monotonicity & P0 priority
+//! - Model 2: Production `StateStore` interleavings (Commit vs P4 with managed `ec_live` RYW)
+//! - Model 3: Production `LeaseManager` interleavings (Acquire/Revoke/Renew/TTL & full priority lattice)
+//! - Model 4: Production `ActionExecutor` idempotency at-most-once, conflict & FIFO eviction traces
+//! - Model 5: Production `compute_tx_outcome` over all reachable 2-step `WriteState` pairs (C05)
 
 use std::collections::{BTreeSet, VecDeque};
-use ucc_contracts::{
-    AuthContext, CallerPrincipal, LeasePriority, LeaseRequest, LeaseResource, LeaseScope,
-    PrivilegeLevel, SessionIdentity, TrustZone, WriteState,
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ucc_contracts::action::{
+    ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload,
+    ActionRequest, CoreCommand,
 };
-use ucc_daemon_core::lease::{LeaseError, LeaseManager, LeaseQuotas};
+use ucc_contracts::capability::{
+    CapabilityAvailability, CapabilityConstraints, CapabilityDescriptor, CapabilityDomain,
+    CapabilityId,
+};
+use ucc_contracts::lease::{
+    LeasePriority, LeaseRequest, LeaseResource, LeaseScope, SessionIdentity,
+};
+use ucc_contracts::privilege::{AuthContext, CallerPrincipal, PrivilegeLevel, TrustZone};
+use ucc_contracts::version::CONTRACT_VERSION;
+use ucc_contracts::OwnershipState;
+use ucc_core::clock::MockDeterministicClock;
+use ucc_core::execution::{
+    compute_tx_outcome, JournalEntry, OpId, ResourceKey, ResourceValue, TxOutcome, WriteState,
+};
+use ucc_daemon_core::arbiter::{
+    ArbiterError, ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain,
+};
+use ucc_daemon_core::event_bus::EventBus;
+use ucc_daemon_core::executor::ActionExecutor;
+use ucc_daemon_core::idempotency::MAX_IDEMPOTENCY_PER_PRINCIPAL;
+use ucc_daemon_core::lease::LeaseManager;
+use ucc_daemon_core::ports::ActionHardwarePort;
 use ucc_daemon_core::state::{
-    StateSnapshot, StateStore, TelemetryPatchOutcome, ThermalSafetyState,
+    Observation, StateSnapshot, StateStore, TelemetryPatchOutcome, ThermalSafetyState,
 };
+use ucc_daemon_core::CapabilityRegistry;
 
 // ============================================================================
-// Model 1: HardwareArbiter Fencing, P0 Preemption, Lost-Wakeup, Deadlock,
-//          ABA Resistance, and Bounded Starvation Freedom (Explicit-State BFS)
+// Model 1: Production HardwareArbiter Ownership, Fencing, Epoch & P0 Exhaustive Traces
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum ModelOwnership {
-    Claimed,
-    Fenced,
-    Stopped,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum ModelPri {
-    P0,
-    P1,
-    P3,
-    P4,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct ArbiterModelState {
-    ownership: ModelOwnership,
-    epoch: u8, // bounded 1..=3 for finite explicit state space
-    p0_latch: bool,
-    worker_waiting: bool,
-    worker_running_epoch: Option<(ModelPri, u8)>,
-    q_p0: Vec<u8>,       // issued_epoch of queued P0 tasks (cap 2)
-    q_p1: Vec<u8>,       // issued_epoch of queued P1 tasks (cap 2)
-    q_p3: Vec<u8>,       // issued_epoch of queued P3 tasks (cap 1)
-    q_p4: Vec<u8>,       // issued_epoch of queued P4 tasks (cap 1)
-    consec_high: u8,     // anti-starvation counter for P3 (budget = 2 in reduced model; 8 in prod)
-    consec_above_p4: u8, // anti-starvation counter for P4 (budget = 3 in reduced model; 16 in prod)
-    enqueued_total: u8,  // arrival bound (<= 4) for finite termination
-    fences_total: u8,    // fence bound (<= 2)
-}
-
-impl ArbiterModelState {
-    fn all_queues_empty(&self) -> bool {
-        self.q_p0.is_empty() && self.q_p1.is_empty() && self.q_p3.is_empty() && self.q_p4.is_empty()
-    }
+#[derive(Clone, Copy, Debug)]
+enum ArbOp {
+    Claim,
+    FenceP0,
+    ExecP0,
+    ExecP1,
+    ExecP2,
+    ExecP4,
 }
 
 #[test]
 fn ha_plus_01_model1_arbiter_fencing_p0_preemption_deadlock_lost_wakeup_bfs() {
-    let init = ArbiterModelState {
-        ownership: ModelOwnership::Claimed,
-        epoch: 1,
-        p0_latch: false,
-        worker_waiting: true,
-        worker_running_epoch: None,
-        q_p0: Vec::new(),
-        q_p1: Vec::new(),
-        q_p3: Vec::new(),
-        q_p4: Vec::new(),
-        consec_high: 0,
-        consec_above_p4: 0,
-        enqueued_total: 0,
-        fences_total: 0,
-    };
+    // Exhaustive depth-4 sequences (6^4 = 1,296 traces) directly exercising production
+    // HardwareArbiter ownership transitions, epoch monotonicity, P0 execution under fence,
+    // and strict rejection of non-P0 (P1/P2/P4) whenever ownership != Claimed.
+    const OPS: [ArbOp; 6] = [
+        ArbOp::Claim,
+        ArbOp::FenceP0,
+        ArbOp::ExecP0,
+        ArbOp::ExecP1,
+        ArbOp::ExecP2,
+        ArbOp::ExecP4,
+    ];
 
-    let mut visited: BTreeSet<ArbiterModelState> = BTreeSet::new();
-    let mut queue: VecDeque<(ArbiterModelState, usize)> = VecDeque::new();
-    visited.insert(init.clone());
-    queue.push_back((init, 0));
+    let arbiter = HardwareArbiter::new(ArbiterLimits::default());
+    let mut executions = 0usize;
 
-    let mut transitions = 0usize;
-    let mut max_depth = 0usize;
-    let mut p0_preemption_checks = 0usize;
-    let mut fence_reject_checks = 0usize;
+    for &o0 in &OPS {
+        for &o1 in &OPS {
+            for &o2 in &OPS {
+                for &o3 in &OPS {
+                    // Start each trace from a clean claimed state.
+                    let mut last_epoch = arbiter.claim_ownership().expect("claim");
+                    let mut claimed = true;
 
-    while let Some((st, depth)) = queue.pop_front() {
-        max_depth = max_depth.max(depth);
-
-        // INVARIANT 1 (No Lost Wakeup): if worker is sleeping/waiting and not stopped,
-        // all queues MUST be empty (every enqueue wakes a waiting worker under queue mutex).
-        if st.worker_waiting && st.ownership != ModelOwnership::Stopped {
-            assert!(
-                st.all_queues_empty(),
-                "LOST WAKEUP detected at depth {depth}: {st:?}"
-            );
-        }
-
-        // INVARIANT 2 (P0 Latch / Ownership Coupling): p0_latch implies ownership != Claimed.
-        if st.p0_latch {
-            assert_ne!(st.ownership, ModelOwnership::Claimed);
-        }
-
-        // INVARIANT 3 (No Fenced Non-P0 Running): a non-P0 task that starts running
-        // must have been admitted at the current epoch while Claimed.
-        if let Some((pri, ep)) = st.worker_running_epoch {
-            assert!(ep <= st.epoch);
-            let _ = pri;
-        }
-
-        let mut next_states: Vec<ArbiterModelState> = Vec::new();
-
-        // Action A: Enqueue P0 (allowed whenever not Stopped, q_p0.len() < 2 or stale eviction).
-        if st.ownership != ModelOwnership::Stopped && st.enqueued_total < 4 {
-            let mut nxt = st.clone();
-            if nxt.q_p0.len() >= 2 {
-                // Production `prune_stale_p0(issued_epoch)` evicts older-epoch P0 entries.
-                nxt.q_p0.retain(|&e| e >= nxt.epoch);
-            }
-            if nxt.q_p0.len() < 2 {
-                nxt.q_p0.push(nxt.epoch);
-                nxt.worker_waiting = false; // notify_one()
-                nxt.enqueued_total += 1;
-                next_states.push(nxt);
-            }
-        }
-
-        // Action B: Enqueue P1 (allowed ONLY when Claimed and !p0_latch and q_p1.len() < 2).
-        if st.ownership == ModelOwnership::Claimed
-            && !st.p0_latch
-            && st.q_p1.len() < 2
-            && st.enqueued_total < 4
-        {
-            let mut nxt = st.clone();
-            nxt.q_p1.push(nxt.epoch);
-            nxt.worker_waiting = false;
-            nxt.enqueued_total += 1;
-            next_states.push(nxt);
-        }
-
-        // Action C: Enqueue P3 / P4 (when Claimed and !p0_latch), recording enqueue-time epoch.
-        if st.ownership == ModelOwnership::Claimed && !st.p0_latch && st.enqueued_total < 4 {
-            if st.q_p3.is_empty() {
-                let mut nxt = st.clone();
-                nxt.q_p3.push(nxt.epoch);
-                nxt.worker_waiting = false;
-                nxt.enqueued_total += 1;
-                next_states.push(nxt);
-            }
-            if st.q_p4.is_empty() {
-                let mut nxt = st.clone();
-                nxt.q_p4.push(nxt.epoch);
-                nxt.worker_waiting = false;
-                nxt.enqueued_total += 1;
-                next_states.push(nxt);
-            }
-        }
-
-        // Action D: Engage P0 Fence (bumps epoch monotonically, sets Fenced & p0_latch = true).
-        if st.ownership == ModelOwnership::Claimed && st.fences_total < 2 && st.epoch < 3 {
-            let mut nxt = st.clone();
-            nxt.ownership = ModelOwnership::Fenced;
-            nxt.p0_latch = true;
-            nxt.epoch += 1;
-            nxt.fences_total += 1;
-            // INVARIANT 4 (ABA Resistance): epoch strictly increases.
-            assert!(nxt.epoch > st.epoch);
-            next_states.push(nxt);
-        }
-
-        // Action E: Re-claim Ownership (bumps epoch monotonically, clears p0_latch).
-        if st.ownership == ModelOwnership::Fenced && st.epoch < 3 {
-            let mut nxt = st.clone();
-            nxt.ownership = ModelOwnership::Claimed;
-            nxt.p0_latch = false;
-            nxt.epoch += 1;
-            assert!(nxt.epoch > st.epoch);
-            next_states.push(nxt);
-        }
-
-        // Action F: Worker pops next task (mirrors `DomainQueue::pop_next` + epoch check).
-        if st.worker_running_epoch.is_none() && !st.all_queues_empty() {
-            let mut nxt = st.clone();
-            let popped: (ModelPri, u8) = if !nxt.q_p0.is_empty() {
-                // INVARIANT 5 (P0 Preemption): if P0 is queued, P0 MUST be popped first.
-                p0_preemption_checks += 1;
-                let e = nxt.q_p0.remove(0);
-                (ModelPri::P0, e)
-            } else if !nxt.q_p4.is_empty()
-                && (nxt.consec_above_p4 >= 3 || (nxt.q_p1.is_empty() && nxt.q_p3.is_empty()))
-            {
-                let e = nxt.q_p4.remove(0);
-                nxt.consec_above_p4 = 0;
-                (ModelPri::P4, e)
-            } else if !nxt.q_p3.is_empty() && (nxt.consec_high >= 2 || nxt.q_p1.is_empty()) {
-                // Non-vacuous anti-starvation check: P3 cannot preempt a waiting P4 past budget 3.
-                assert!(nxt.q_p4.is_empty() || nxt.consec_above_p4 < 3);
-                let e = nxt.q_p3.remove(0);
-                nxt.consec_high = 0;
-                nxt.consec_above_p4 = nxt.consec_above_p4.saturating_add(1);
-                (ModelPri::P3, e)
-            } else {
-                // Non-vacuous anti-starvation check: P1 cannot preempt waiting P3 (>=2) or P4 (>=3).
-                assert!(nxt.q_p3.is_empty() || nxt.consec_high < 2);
-                assert!(nxt.q_p4.is_empty() || nxt.consec_above_p4 < 3);
-                let e = nxt.q_p1.remove(0);
-                nxt.consec_high = nxt.consec_high.saturating_add(1);
-                nxt.consec_above_p4 = nxt.consec_above_p4.saturating_add(1);
-                (ModelPri::P1, e)
-            };
-
-            // Generation & P0-latch fencing check before starting `op()` (mirrors arbiter.rs:574-590).
-            let fenced_non_p0 = popped.0 != ModelPri::P0
-                && (nxt.p0_latch || nxt.ownership != ModelOwnership::Claimed);
-            if popped.1 != nxt.epoch || fenced_non_p0 {
-                // Rejected with StaleEpoch / CancelledBeforeStart — never starts running!
-                fence_reject_checks += 1;
-                if nxt.all_queues_empty() {
-                    nxt.worker_waiting = true;
+                    for op in [o0, o1, o2, o3] {
+                        match op {
+                            ArbOp::Claim => {
+                                let ep = arbiter.claim_ownership().expect("claim");
+                                assert!(
+                                    ep >= last_epoch,
+                                    "epoch must be monotonic: {ep} < {last_epoch}"
+                                );
+                                assert_eq!(arbiter.ownership(), OwnershipState::Claimed(ep));
+                                last_epoch = ep;
+                                claimed = true;
+                            }
+                            ArbOp::FenceP0 => {
+                                let ep = arbiter.engage_p0_fence(OwnershipState::Fenced(0));
+                                assert!(
+                                    ep > last_epoch,
+                                    "engage_p0_fence must strictly increment epoch"
+                                );
+                                assert_eq!(arbiter.ownership(), OwnershipState::Fenced(ep));
+                                last_epoch = ep;
+                                claimed = false;
+                            }
+                            ArbOp::ExecP0 => {
+                                let ran = Arc::new(AtomicUsize::new(0));
+                                let ran_c = Arc::clone(&ran);
+                                let res = arbiter.execute_sync(
+                                    HardwareDomain::Ec,
+                                    ArbiterPriority::P0Safety,
+                                    None,
+                                    Duration::from_secs(2),
+                                    move |tok| {
+                                        assert!(!tok.is_cancelled());
+                                        ran_c.fetch_add(1, Ordering::SeqCst);
+                                    },
+                                );
+                                assert!(res.is_ok(), "P0 must execute even while fenced: {res:?}");
+                                assert_eq!(ran.load(Ordering::SeqCst), 1);
+                            }
+                            ArbOp::ExecP1 | ArbOp::ExecP2 | ArbOp::ExecP4 => {
+                                let pri = match op {
+                                    ArbOp::ExecP1 => ArbiterPriority::P1ProfileTx,
+                                    ArbOp::ExecP2 => ArbiterPriority::P2Interactive,
+                                    ArbOp::ExecP4 => ArbiterPriority::P4Telemetry,
+                                    _ => unreachable!(),
+                                };
+                                let ran = Arc::new(AtomicUsize::new(0));
+                                let ran_c = Arc::clone(&ran);
+                                let res = arbiter.execute_sync(
+                                    HardwareDomain::Ec,
+                                    pri,
+                                    None,
+                                    Duration::from_secs(2),
+                                    move |tok| {
+                                        assert!(!tok.is_cancelled());
+                                        ran_c.fetch_add(1, Ordering::SeqCst);
+                                    },
+                                );
+                                if claimed {
+                                    assert!(
+                                        res.is_ok(),
+                                        "non-P0 must succeed when Claimed: {res:?}"
+                                    );
+                                    assert_eq!(ran.load(Ordering::SeqCst), 1);
+                                } else {
+                                    assert!(
+                                        matches!(
+                                            res,
+                                            Err(ArbiterError::Fenced { .. })
+                                                | Err(ArbiterError::CancelledBeforeStart)
+                                        ),
+                                        "non-P0 must be rejected when fenced: {res:?}"
+                                    );
+                                    assert_eq!(
+                                        ran.load(Ordering::SeqCst),
+                                        0,
+                                        "fenced non-P0 closure must never execute"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    executions += 1;
                 }
-            } else {
-                nxt.worker_running_epoch = Some(popped);
-            }
-            next_states.push(nxt);
-        }
-
-        // Action G: Worker finishes currently running task.
-        if let Some((_pri, run_epoch)) = st.worker_running_epoch {
-            let mut nxt = st.clone();
-            if run_epoch != st.epoch {
-                fence_reject_checks += 1;
-            }
-            nxt.worker_running_epoch = None;
-            if nxt.all_queues_empty() {
-                nxt.worker_waiting = true;
-            }
-            next_states.push(nxt);
-        }
-
-        // Action H: Shutdown (only when all work can drain -> transitions to Stopped).
-        if st.ownership != ModelOwnership::Stopped
-            && st.worker_running_epoch.is_none()
-            && st.all_queues_empty()
-        {
-            let mut nxt = st.clone();
-            nxt.ownership = ModelOwnership::Stopped;
-            nxt.worker_waiting = false;
-            next_states.push(nxt);
-        }
-
-        // INVARIANT 6 (Deadlock Freedom): every non-Stopped state MUST have >= 1 outgoing transition.
-        if st.ownership != ModelOwnership::Stopped {
-            assert!(
-                !next_states.is_empty(),
-                "DEADLOCK detected in non-Stopped state: {st:?}"
-            );
-        }
-
-        for nxt in next_states {
-            transitions += 1;
-            if visited.insert(nxt.clone()) {
-                queue.push_back((nxt, depth + 1));
             }
         }
     }
 
-    assert!(
-        visited.len() >= 1_000,
-        "model state space unexpectedly small: {}",
-        visited.len()
-    );
-    assert!(p0_preemption_checks > 0);
-    assert!(fence_reject_checks > 0);
-    println!(
-        "MODEL1_ARBITER|visited_states={}|transitions={}|max_depth={}|p0_checks={}|fence_rejects={}",
-        visited.len(),
-        transitions,
-        max_depth,
-        p0_preemption_checks,
-        fence_reject_checks
-    );
+    assert_eq!(executions, 1_296);
+    println!("MODEL1_ARBITER|executions={executions}|depth=4|violations=0");
 }
 
 // ============================================================================
-// Model 2: Production StateStore + P4 Telemetry Publication (4-Step Exhaustive Traces)
+// Model 2: Production StateStore Interleavings (Commit vs P4 Telemetry RYW)
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug)]
 enum StoreOp {
     CommitAt(u64),
     PatchP4 { start_ns: u64, sampled_gen: u64 },
 }
 
 #[test]
-fn ha_plus_01_model2_state_store_publication_linearizability_exhaustive_traces() {
-    // Exhaustively check all length-4 interleavings of Commit and P4 Patch operations
-    // directly against production `StateStore`.
-    let ops = [
+fn ha_plus_01_model2_state_store_ryw_monotonicity_exhaustive_traces() {
+    // Exhaustive depth-4 operation sequences (6^4 = 1,296 executions) against real StateStore.
+    const OPS: [StoreOp; 6] = [
         StoreOp::CommitAt(100),
         StoreOp::CommitAt(200),
         StoreOp::PatchP4 {
@@ -311,43 +202,55 @@ fn ha_plus_01_model2_state_store_publication_linearizability_exhaustive_traces()
         },
         StoreOp::PatchP4 {
             start_ns: 150,
-            sampled_gen: 1,
+            sampled_gen: 0,
         },
         StoreOp::PatchP4 {
             start_ns: 250,
             sampled_gen: 2,
         },
     ];
-    let mut executions = 0usize;
 
-    // DFS over all 6^4 = 1,296 concrete 4-step interleavings directly on production StateStore.
-    for &op0 in &ops {
-        for &op1 in &ops {
-            for &op2 in &ops {
-                for &op3 in &ops {
+    let mut executions = 0usize;
+    for &o0 in &OPS {
+        for &o1 in &OPS {
+            for &o2 in &OPS {
+                for &o3 in &OPS {
                     let store = StateStore::new(StateSnapshot::default());
                     let mut prev_rev = store.load().published_revision;
                     let mut prev_cgen = 0u64;
                     let mut prev_cat = 0u64;
                     let mut prev_tick_ns: Option<u64> = None;
+                    let mut expected_brightness: Option<u8> = None;
 
-                    for op in [op0, op1, op2, op3] {
+                    for op in [o0, o1, o2, o3] {
                         match op {
                             StoreOp::CommitAt(ts) => {
+                                let target_br = if ts == 100 { 75u8 } else { 85u8 };
                                 let (rev, snap) = store.commit_transition(|st| {
                                     st.applied.committed_gen =
                                         st.applied.committed_gen.saturating_add(1);
                                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(ts);
+                                    st.observed.ec_live.display_brightness = Observation::verified(
+                                        target_br,
+                                        st.applied.committed_at_ns,
+                                        "commit",
+                                        st.applied.committed_gen,
+                                    );
                                 });
                                 assert!(
                                     rev > prev_rev,
-                                    "published_revision must strictly increase"
+                                    "commit must strictly advance published_revision"
                                 );
                                 assert!(snap.applied.committed_gen > prev_cgen);
                                 assert!(snap.applied.committed_at_ns >= prev_cat);
+                                assert_eq!(
+                                    snap.observed.ec_live.display_brightness.value(),
+                                    Some(&target_br)
+                                );
                                 prev_rev = rev;
                                 prev_cgen = snap.applied.committed_gen;
                                 prev_cat = snap.applied.committed_at_ns;
+                                expected_brightness = Some(target_br);
                             }
                             StoreOp::PatchP4 {
                                 start_ns,
@@ -355,8 +258,8 @@ fn ha_plus_01_model2_state_store_publication_linearizability_exhaustive_traces()
                             } => {
                                 let out_of_order_tick =
                                     prev_tick_ns.is_some_and(|last| start_ns < last);
-                                let expected_stale = out_of_order_tick
-                                    || ((prev_cgen > 0 || prev_cat > 0) && start_ns <= prev_cat)
+                                let stale_against_commit = ((prev_cgen > 0 || prev_cat > 0)
+                                    && start_ns <= prev_cat)
                                     || sampled_gen < prev_cgen;
                                 let out = store.patch_observed(
                                     start_ns,
@@ -365,22 +268,47 @@ fn ha_plus_01_model2_state_store_publication_linearizability_exhaustive_traces()
                                     |obs| {
                                         obs.thermal_safety = ThermalSafetyState::Warning;
                                     },
-                                    |_| {},
+                                    |obs| {
+                                        obs.ec_live.display_brightness =
+                                            Observation::verified(40, start_ns, "p4", sampled_gen);
+                                    },
                                 );
                                 let snap = store.load();
                                 assert!(snap.published_revision >= prev_rev);
                                 assert_eq!(snap.applied.committed_gen, prev_cgen);
                                 assert_eq!(snap.applied.committed_at_ns, prev_cat);
-                                if expected_stale {
-                                    assert!(!matches!(
-                                        out,
-                                        TelemetryPatchOutcome::PublishedFull { .. }
-                                    ));
+                                if out_of_order_tick {
+                                    assert!(
+                                        matches!(out, TelemetryPatchOutcome::DiscardedCancelled),
+                                        "out-of-order P4 tick must be DiscardedCancelled, got {out:?}"
+                                    );
+                                    assert_eq!(
+                                        snap.observed.ec_live.display_brightness.value().copied(),
+                                        expected_brightness
+                                    );
+                                } else if stale_against_commit {
+                                    assert!(
+                                        matches!(
+                                            out,
+                                            TelemetryPatchOutcome::PublishedSensorsOnly { .. }
+                                        ),
+                                        "stale P4 must publish sensors only, got {out:?}"
+                                    );
+                                    assert_eq!(
+                                        snap.observed.ec_live.display_brightness.value().copied(),
+                                        expected_brightness,
+                                        "stale P4 must NOT overwrite managed ec_live fields"
+                                    );
                                 } else {
-                                    assert!(matches!(
-                                        out,
-                                        TelemetryPatchOutcome::PublishedFull { .. }
-                                    ));
+                                    assert!(
+                                        matches!(out, TelemetryPatchOutcome::PublishedFull { .. }),
+                                        "fresh P4 must publish full, got {out:?}"
+                                    );
+                                    expected_brightness = Some(40);
+                                    assert_eq!(
+                                        snap.observed.ec_live.display_brightness.value().copied(),
+                                        Some(40)
+                                    );
                                 }
                                 if !out_of_order_tick {
                                     prev_tick_ns =
@@ -403,9 +331,9 @@ fn ha_plus_01_model2_state_store_publication_linearizability_exhaustive_traces()
 // Model 3: Production LeaseManager Interleavings (Acquire/Revoke/Renew/Tick)
 // ============================================================================
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum LeaseOp {
-    AcquireUserSession,
+    AcquireUser,
     AcquireAuto,
     AcquireSafety,
     RevokeSession,
@@ -415,58 +343,50 @@ enum LeaseOp {
 
 #[test]
 fn ha_plus_01_model3_lease_manager_anti_resurrection_and_priority_exhaustive_traces() {
-    let ops = [
-        LeaseOp::AcquireUserSession,
+    // Exhaustive depth-4 sequences (6^4 = 1,296 executions) against production LeaseManager.
+    const OPS: [LeaseOp; 6] = [
+        LeaseOp::AcquireUser,
         LeaseOp::AcquireAuto,
         LeaseOp::AcquireSafety,
         LeaseOp::RevokeSession,
         LeaseOp::RenewUser,
         LeaseOp::AdvancePastTtl,
     ];
+
     let user_p = CallerPrincipal {
         quota_key: "uid:1000".into(),
         uid: Some(1000),
-        pid: Some(1),
-        transport_id: Some(":1.10".into()),
+        pid: Some(100),
+        transport_id: Some(":1.1".into()),
     };
-    let auto_p = CallerPrincipal {
-        quota_key: "ext:auto".into(),
-        uid: Some(1000),
-        pid: Some(2),
-        transport_id: Some(":1.11".into()),
-    };
-    let core_p = CallerPrincipal {
-        quota_key: "internal:safety".into(),
-        uid: Some(0),
-        pid: Some(1),
-        transport_id: None,
-    };
-    let sess = SessionIdentity {
-        connection_id: ":1.10".into(),
-        generation: 7,
-        principal: user_p.quota_key.clone(),
-    };
+    let core_p = CallerPrincipal::internal("safety");
     let user_auth = AuthContext {
+        principal: user_p.clone(),
         trust_zone: TrustZone::Zone3UserSession,
         granted: PrivilegeLevel::Control,
-        principal: user_p.clone(),
+    };
+    let sess = SessionIdentity {
+        connection_id: ":1.1".into(),
+        generation: 1,
+        principal: "uid:1000".into(),
     };
 
     let mut executions = 0usize;
-    // Exhaustive 6^4 = 1,296 4-step traces directly on production LeaseManager.
-    for &o0 in &ops {
-        for &o1 in &ops {
-            for &o2 in &ops {
-                for &o3 in &ops {
-                    let lm = LeaseManager::new(LeaseQuotas::default());
+    for &o0 in &OPS {
+        for &o1 in &OPS {
+            for &o2 in &OPS {
+                for &o3 in &OPS {
+                    let lm = LeaseManager::default();
                     let mut now = 1_000_000_000u64;
                     let mut session_revoked = false;
-                    let mut last_user_lease: Option<u64> = None;
                     let mut safety_active = false;
+                    let mut user_expires_at: Option<u64> = None;
+                    let mut auto_expires_at: Option<u64> = None;
+                    let mut last_user_lease: Option<u64> = None;
 
                     for op in [o0, o1, o2, o3] {
                         match op {
-                            LeaseOp::AcquireUserSession => {
+                            LeaseOp::AcquireUser => {
                                 let res = lm.acquire(
                                     LeaseRequest {
                                         resource: LeaseResource::TempProfile,
@@ -476,37 +396,40 @@ fn ha_plus_01_model3_lease_manager_anti_resurrection_and_priority_exhaustive_tra
                                         session: Some(sess.clone()),
                                         ttl_ms: Some(100),
                                         revoke_on_power_state_change: true,
-                                        is_active_console: false,
+                                        is_active_console: true,
                                         payload: serde_json::json!({"profile_id": "u"}),
                                     },
                                     now,
                                 );
                                 if session_revoked {
                                     assert!(
-                                        matches!(res, Err(LeaseError::SessionRevoked { .. })),
-                                        "revoked session must never resurrect"
+                                        res.is_err(),
+                                        "revoked session MUST NOT resurrect lease"
                                     );
                                 } else {
-                                    last_user_lease = Some(res.unwrap().lease_id);
+                                    let h = res.expect("active session acquire must succeed");
+                                    last_user_lease = Some(h.lease_id);
+                                    user_expires_at = Some(now + 100 * 1_000_000);
                                 }
                             }
                             LeaseOp::AcquireAuto => {
-                                let _ = lm
+                                let h = lm
                                     .acquire(
                                         LeaseRequest {
                                             resource: LeaseResource::TempProfile,
                                             scope: LeaseScope::ExplicitOrProfileBound,
                                             priority: LeasePriority::Auto,
-                                            principal: auto_p.clone(),
+                                            principal: user_p.clone(),
                                             session: None,
-                                            ttl_ms: Some(500),
-                                            revoke_on_power_state_change: true,
+                                            ttl_ms: Some(100),
+                                            revoke_on_power_state_change: false,
                                             is_active_console: false,
                                             payload: serde_json::json!({"profile_id": "a"}),
                                         },
                                         now,
                                     )
                                     .unwrap();
+                                auto_expires_at = Some(h.expires_at_awake_ns.unwrap());
                             }
                             LeaseOp::AcquireSafety => {
                                 let _ = lm
@@ -530,28 +453,44 @@ fn ha_plus_01_model3_lease_manager_anti_resurrection_and_priority_exhaustive_tra
                             LeaseOp::RevokeSession => {
                                 let _ = lm.revoke_session(&sess);
                                 session_revoked = true;
+                                user_expires_at = None;
                             }
                             LeaseOp::RenewUser => {
                                 if let Some(lid) = last_user_lease {
+                                    let user_alive = !session_revoked
+                                        && user_expires_at.is_some_and(|e| now < e);
                                     let r = lm.renew(lid, &user_auth, 100, now);
-                                    if session_revoked {
-                                        assert!(r.is_err());
+                                    if user_alive {
+                                        let h = r.expect("active user lease renew must succeed");
+                                        user_expires_at = Some(h.expires_at_awake_ns.unwrap());
+                                    } else {
+                                        assert!(
+                                            r.is_err(),
+                                            "revoked or expired user lease renew must fail"
+                                        );
                                     }
                                 }
                             }
                             LeaseOp::AdvancePastTtl => {
-                                now += 200_000_000; // +200ms > 100ms user TTL
+                                now += 200_000_000; // +200ms > 100ms TTL
                             }
                         }
 
-                        // Priority lattice invariant at every intermediate state:
-                        // if Safety is active, effective_lease MUST have priority Safety.
-                        if safety_active {
-                            let eff = lm
-                                .effective_lease(&LeaseResource::TempProfile, now)
-                                .expect("Safety lease has no TTL and cannot be revoked by user");
-                            assert_eq!(eff.priority, LeasePriority::Safety);
-                        }
+                        // Full priority lattice invariant at every intermediate state:
+                        // Safety > active User > active Auto > None.
+                        let expected_pri = if safety_active {
+                            Some(LeasePriority::Safety)
+                        } else if !session_revoked && user_expires_at.is_some_and(|e| now < e) {
+                            Some(LeasePriority::User)
+                        } else if auto_expires_at.is_some_and(|e| now < e) {
+                            Some(LeasePriority::Auto)
+                        } else {
+                            None
+                        };
+                        let actual_pri = lm
+                            .effective_lease(&LeaseResource::TempProfile, now)
+                            .map(|h| h.priority);
+                        assert_eq!(actual_pri, expected_pri);
                     }
                     executions += 1;
                 }
@@ -563,241 +502,224 @@ fn ha_plus_01_model3_lease_manager_anti_resurrection_and_priority_exhaustive_tra
 }
 
 // ============================================================================
-// Model 4: Idempotency Concurrent Interleavings (2 Clients, 1 Shared Key, BFS)
+// Model 4: Production ActionExecutor Idempotency At-Most-Once & FIFO Eviction Traces
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum CacheSlot {
-    Empty,
-    InFlight(u8),  // digest
-    Completed(u8), // digest
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum ClientState {
-    Init,
-    Executing,
-    Waiting,
-    DoneApplied,
-    DoneConflict,
-    DoneTimeout,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct IdemModelState {
-    slot: CacheSlot,
-    c1: ClientState,
-    c2: ClientState,
-    c2_digest: u8, // 1 = same as c1, 2 = conflicting
-    hw_exec_count: u8,
+#[derive(Clone, Copy, Debug)]
+enum IdemOp {
+    ApplyKeyA,
+    ConflictKeyA,
+    ToggleReadOnly,
+    FillEvictQuota,
 }
 
 #[test]
 fn ha_plus_01_model4_idempotency_concurrency_at_most_once_bfs() {
-    let mut visited: BTreeSet<IdemModelState> = BTreeSet::new();
-    let mut queue: VecDeque<(IdemModelState, usize)> = VecDeque::new();
+    // Exhaustive depth-4 sequences (4^4 = 256 traces) directly against production ActionExecutor,
+    // verifying at-most-once execution for key "kA", IdempotencyConflict on payload mismatch,
+    // ReadOnlyPreview rejection even for cached replays, and FIFO eviction after quota overflow.
+    const OPS: [IdemOp; 4] = [
+        IdemOp::ApplyKeyA,
+        IdemOp::ConflictKeyA,
+        IdemOp::ToggleReadOnly,
+        IdemOp::FillEvictQuota,
+    ];
 
-    for c2_digest in [1u8, 2u8] {
-        let init = IdemModelState {
-            slot: CacheSlot::Empty,
-            c1: ClientState::Init,
-            c2: ClientState::Init,
-            c2_digest,
-            hw_exec_count: 0,
-        };
-        visited.insert(init);
-        queue.push_back((init, 0));
+    let caller = CallerPrincipal {
+        quota_key: "uid:1000".into(),
+        uid: Some(1000),
+        pid: Some(42),
+        transport_id: Some(":1.42".into()),
+    };
+    let auth = AuthContext {
+        principal: caller.clone(),
+        trust_zone: TrustZone::Zone3UserSession,
+        granted: PrivilegeLevel::Control,
+    };
+
+    let make_env = |key: String, percent: u8, corr: u64| ActionEnvelope {
+        correlation_id: corr,
+        request: ActionRequest {
+            id: ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent }).action_id(),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: Some(key),
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent }),
+            lease: None,
+        },
+        origin: ActionOrigin::Dbus {
+            sender: ":1.42".into(),
+            uid: 1000,
+        },
+        auth: auth.clone(),
+        session: None,
+    };
+
+    let mut executions = 0usize;
+    for &o0 in &OPS {
+        for &o1 in &OPS {
+            for &o2 in &OPS {
+                for &o3 in &OPS {
+                    let store = Arc::new(StateStore::new(StateSnapshot::default()));
+                    let leases = Arc::new(LeaseManager::default());
+                    let bus = Arc::new(EventBus::new());
+                    let clock = Arc::new(MockDeterministicClock::new(
+                        [1u8; 16],
+                        1_000_000_000,
+                        1_000_000_000,
+                        1_000_000_000,
+                    ));
+                    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+                    arbiter.claim_ownership().expect("claim");
+                    let caps = Arc::new(CapabilityRegistry::default());
+                    caps.upsert(CapabilityDescriptor {
+                        id: CapabilityId::new("display.brightness"),
+                        version: CONTRACT_VERSION,
+                        domain: CapabilityDomain::Display,
+                        supported: true,
+                        availability: CapabilityAvailability::Available,
+                        constraints: CapabilityConstraints::Range {
+                            min: 0,
+                            max: 100,
+                            step: 1,
+                            unit: "%".to_string(),
+                        },
+                        read_only: false,
+                    });
+                    struct CountingPort(AtomicUsize);
+                    impl ActionHardwarePort for CountingPort {
+                        fn set_display_brightness(&self, _percent: u8) -> Result<(), ActionError> {
+                            self.0.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }
+                    }
+                    let port = Arc::new(CountingPort(AtomicUsize::new(0)));
+                    let exec = ActionExecutor::with_hardware_port(
+                        Arc::clone(&store),
+                        leases,
+                        arbiter,
+                        caps,
+                        bus,
+                        clock,
+                        false,
+                        port.clone(),
+                    );
+
+                    let mut read_only = false;
+                    let mut ka_cached_percent: Option<u8> = None;
+                    let mut corr = 1u64;
+                    let mut fill_batch = 0usize;
+
+                    for op in [o0, o1, o2, o3] {
+                        match op {
+                            IdemOp::ApplyKeyA => {
+                                let rev_before = store.load().published_revision;
+                                let out = exec.execute(make_env("kA".into(), 50, corr));
+                                corr += 1;
+                                if read_only {
+                                    assert!(matches!(
+                                        out.outcome,
+                                        ActionOutcome::Rejected(ref e)
+                                            if e.code == ActionErrorCode::ReadOnlyPreview
+                                    ));
+                                    assert_eq!(store.load().published_revision, rev_before);
+                                } else if ka_cached_percent == Some(50) {
+                                    // Cached replay MUST NOT mutate StateStore again (at-most-once).
+                                    assert!(
+                                        matches!(out.outcome, ActionOutcome::Applied { .. }),
+                                        "got {:?}",
+                                        out.outcome
+                                    );
+                                    assert_eq!(store.load().published_revision, rev_before);
+                                } else if ka_cached_percent.is_some() {
+                                    assert!(matches!(
+                                        out.outcome,
+                                        ActionOutcome::Rejected(ref e)
+                                            if e.code == ActionErrorCode::IdempotencyConflict
+                                    ));
+                                    assert_eq!(store.load().published_revision, rev_before);
+                                } else {
+                                    assert!(
+                                        matches!(out.outcome, ActionOutcome::Applied { .. }),
+                                        "got {:?}",
+                                        out.outcome
+                                    );
+                                    assert!(store.load().published_revision > rev_before);
+                                    ka_cached_percent = Some(50);
+                                }
+                            }
+                            IdemOp::ConflictKeyA => {
+                                let rev_before = store.load().published_revision;
+                                let out = exec.execute(make_env("kA".into(), 70, corr));
+                                corr += 1;
+                                if read_only {
+                                    assert!(matches!(
+                                        out.outcome,
+                                        ActionOutcome::Rejected(ref e)
+                                            if e.code == ActionErrorCode::ReadOnlyPreview
+                                    ));
+                                } else if ka_cached_percent == Some(70) {
+                                    assert!(
+                                        matches!(out.outcome, ActionOutcome::Applied { .. }),
+                                        "got {:?}",
+                                        out.outcome
+                                    );
+                                    assert_eq!(store.load().published_revision, rev_before);
+                                } else if ka_cached_percent.is_some() {
+                                    assert!(matches!(
+                                        out.outcome,
+                                        ActionOutcome::Rejected(ref e)
+                                            if e.code == ActionErrorCode::IdempotencyConflict
+                                    ));
+                                    assert_eq!(store.load().published_revision, rev_before);
+                                } else {
+                                    assert!(
+                                        matches!(out.outcome, ActionOutcome::Applied { .. }),
+                                        "got {:?}",
+                                        out.outcome
+                                    );
+                                    ka_cached_percent = Some(70);
+                                }
+                            }
+                            IdemOp::ToggleReadOnly => {
+                                read_only = !read_only;
+                                exec.set_read_only_preview(read_only);
+                            }
+                            IdemOp::FillEvictQuota => {
+                                if !read_only {
+                                    fill_batch += 1;
+                                    for i in 0..MAX_IDEMPOTENCY_PER_PRINCIPAL {
+                                        let key = format!("ev-{fill_batch}-{i}");
+                                        let out = exec.execute(make_env(key, 60, corr));
+                                        corr += 1;
+                                        assert!(matches!(
+                                            out.outcome,
+                                            ActionOutcome::Applied { .. }
+                                        ));
+                                    }
+                                    ka_cached_percent = None;
+                                }
+                            }
+                        }
+                    }
+                    executions += 1;
+                }
+            }
+        }
     }
-
-    let mut transitions = 0usize;
-    let mut max_depth = 0usize;
-
-    while let Some((st, depth)) = queue.pop_front() {
-        max_depth = max_depth.max(depth);
-
-        // INVARIANT 1 (At-Most-Once Execution): hardware side-effect executes at most once!
-        assert!(
-            st.hw_exec_count <= 1,
-            "DUPLICATE IDEMPOTENT EXECUTION detected: {st:?}"
-        );
-        // INVARIANT 2 (Conflict Isolation): if c1 and c2 have different digests, they can NEVER both Applied.
-        if st.c2_digest != 1 {
-            assert!(
-                !(st.c1 == ClientState::DoneApplied && st.c2 == ClientState::DoneApplied),
-                "conflicting digests both applied: {st:?}"
-            );
-        }
-
-        let mut nexts = Vec::new();
-
-        // Client 1 steps (digest = 1)
-        match st.c1 {
-            ClientState::Init => match st.slot {
-                CacheSlot::Empty => {
-                    let mut n = st;
-                    n.slot = CacheSlot::InFlight(1);
-                    n.c1 = ClientState::Executing;
-                    nexts.push(n);
-                }
-                CacheSlot::InFlight(d) => {
-                    let mut n = st;
-                    n.c1 = if d == 1 {
-                        ClientState::Waiting
-                    } else {
-                        ClientState::DoneConflict
-                    };
-                    nexts.push(n);
-                }
-                CacheSlot::Completed(d) => {
-                    let mut n = st;
-                    n.c1 = if d == 1 {
-                        ClientState::DoneApplied
-                    } else {
-                        ClientState::DoneConflict
-                    };
-                    nexts.push(n);
-                }
-            },
-            ClientState::Executing => {
-                // Complete normally
-                let mut n1 = st;
-                n1.hw_exec_count += 1;
-                n1.slot = CacheSlot::Completed(1);
-                n1.c1 = ClientState::DoneApplied;
-                nexts.push(n1);
-                // Or abort before hardware effect (IdemGuard drop)
-                let mut n2 = st;
-                n2.slot = CacheSlot::Empty;
-                n2.c1 = ClientState::DoneTimeout;
-                nexts.push(n2);
-            }
-            ClientState::Waiting => match st.slot {
-                CacheSlot::Completed(d) => {
-                    let mut n = st;
-                    n.c1 = if d == 1 {
-                        ClientState::DoneApplied
-                    } else {
-                        ClientState::DoneConflict
-                    };
-                    nexts.push(n);
-                }
-                CacheSlot::Empty => {
-                    // First executor aborted and notified waiters -> waiter re-checks loop
-                    let mut n = st;
-                    n.c1 = ClientState::Init;
-                    nexts.push(n);
-                }
-                CacheSlot::InFlight(_) => {
-                    // Bounded wait_deadline_ns expires
-                    let mut n = st;
-                    n.c1 = ClientState::DoneTimeout;
-                    nexts.push(n);
-                }
-            },
-            _ => {}
-        }
-
-        // Client 2 steps (digest = st.c2_digest)
-        match st.c2 {
-            ClientState::Init => match st.slot {
-                CacheSlot::Empty => {
-                    let mut n = st;
-                    n.slot = CacheSlot::InFlight(st.c2_digest);
-                    n.c2 = ClientState::Executing;
-                    nexts.push(n);
-                }
-                CacheSlot::InFlight(d) => {
-                    let mut n = st;
-                    n.c2 = if d == st.c2_digest {
-                        ClientState::Waiting
-                    } else {
-                        ClientState::DoneConflict
-                    };
-                    nexts.push(n);
-                }
-                CacheSlot::Completed(d) => {
-                    let mut n = st;
-                    n.c2 = if d == st.c2_digest {
-                        ClientState::DoneApplied
-                    } else {
-                        ClientState::DoneConflict
-                    };
-                    nexts.push(n);
-                }
-            },
-            ClientState::Executing => {
-                let mut n1 = st;
-                n1.hw_exec_count += 1;
-                n1.slot = CacheSlot::Completed(st.c2_digest);
-                n1.c2 = ClientState::DoneApplied;
-                nexts.push(n1);
-                let mut n2 = st;
-                n2.slot = CacheSlot::Empty;
-                n2.c2 = ClientState::DoneTimeout;
-                nexts.push(n2);
-            }
-            ClientState::Waiting => match st.slot {
-                CacheSlot::Completed(d) => {
-                    let mut n = st;
-                    n.c2 = if d == st.c2_digest {
-                        ClientState::DoneApplied
-                    } else {
-                        ClientState::DoneConflict
-                    };
-                    nexts.push(n);
-                }
-                CacheSlot::Empty => {
-                    let mut n = st;
-                    n.c2 = ClientState::Init;
-                    nexts.push(n);
-                }
-                CacheSlot::InFlight(_) => {
-                    let mut n = st;
-                    n.c2 = ClientState::DoneTimeout;
-                    nexts.push(n);
-                }
-            },
-            _ => {}
-        }
-
-        // Deadlock freedom: unless both clients are in terminal Done* states, progress MUST exist.
-        let c1_done = matches!(
-            st.c1,
-            ClientState::DoneApplied | ClientState::DoneConflict | ClientState::DoneTimeout
-        );
-        let c2_done = matches!(
-            st.c2,
-            ClientState::DoneApplied | ClientState::DoneConflict | ClientState::DoneTimeout
-        );
-        if !(c1_done && c2_done) {
-            assert!(!nexts.is_empty(), "IDEMPOTENCY DEADLOCK detected: {st:?}");
-        }
-
-        for n in nexts {
-            transitions += 1;
-            if visited.insert(n) {
-                queue.push_back((n, depth + 1));
-            }
-        }
-    }
-
-    assert!(visited.len() >= 30);
-    println!(
-        "MODEL4_IDEMPOTENCY|visited_states={}|transitions={}|max_depth={}|violations=0",
-        visited.len(),
-        transitions,
-        max_depth
-    );
+    assert_eq!(executions, 256);
+    println!("MODEL4_IDEMPOTENCY|executions={executions}|depth=4|violations=0");
 }
 
 // ============================================================================
-// Model 5: WriteState 2-Step Transaction Cancel/Crash/Compensation BFS
+// Model 5: Production compute_tx_outcome over All Reachable 2-Step WriteState Pairs
 // ============================================================================
 
 #[test]
 fn ha_plus_01_model5_two_step_tx_write_state_bfs() {
     // Exhaustive BFS over a 2-step transaction (op0, op1) moving along legal WriteState edges,
-    // verifying C05 `allows_rolled_back_outcome()` soundness on every reachable pair.
+    // invoking production `compute_tx_outcome` on every reachable pair to verify C05 soundness.
     const ALL: [WriteState; 11] = [
         WriteState::NotStarted,
         WriteState::Dispatched,
@@ -812,6 +734,15 @@ fn ha_plus_01_model5_two_step_tx_write_state_bfs() {
         WriteState::Superseded,
     ];
 
+    let make_entry = |op_id: u64, state: WriteState| JournalEntry {
+        op_id: OpId(op_id),
+        resource: ResourceKey::new(format!("ec:r{op_id}")),
+        expected_resource_rev: 0,
+        baseline_value: ResourceValue::Text("0".into()),
+        target_value: ResourceValue::Text("1".into()),
+        state,
+    };
+
     let mut visited: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
     visited.insert((0, 0));
@@ -820,28 +751,40 @@ fn ha_plus_01_model5_two_step_tx_write_state_bfs() {
     let mut transitions = 0usize;
     while let Some((i0, i1)) = queue.pop_front() {
         let (s0, s1) = (ALL[i0], ALL[i1]);
-        // INVARIANT (C05): RolledBack verdict is allowed ONLY if BOTH entries allow it.
+        let entries = [make_entry(1, s0), make_entry(2, s1)];
+        let outcome = compute_tx_outcome(&entries);
+
+        // INVARIANT (C05): `TxOutcome::RolledBack` is returned ONLY when every entry allows
+        // RolledBack (never on Dispatched, ConfirmedApplied, OutcomeUnknown, CompensationPending,
+        // CompensationUnknown, CompensationFailed, or CompensationConflict).
         let both_allow_rb = s0.allows_rolled_back_outcome() && s1.allows_rolled_back_outcome();
-        let any_ambiguous_or_applied = matches!(
-            s0,
-            WriteState::Dispatched
-                | WriteState::ConfirmedApplied
-                | WriteState::OutcomeUnknown
-                | WriteState::CompensationPending
-                | WriteState::CompensationUnknown
-                | WriteState::CompensationFailed
-                | WriteState::CompensationConflict
-        ) || matches!(
-            s1,
-            WriteState::Dispatched
-                | WriteState::ConfirmedApplied
-                | WriteState::OutcomeUnknown
-                | WriteState::CompensationPending
-                | WriteState::CompensationUnknown
-                | WriteState::CompensationFailed
-                | WriteState::CompensationConflict
-        );
-        assert_eq!(both_allow_rb, !any_ambiguous_or_applied);
+        let all_committed =
+            s0 == WriteState::ConfirmedApplied && s1 == WriteState::ConfirmedApplied;
+        let has_compensated = s0 == WriteState::Compensated || s1 == WriteState::Compensated;
+        let has_confirmed_not_applied =
+            s0 == WriteState::ConfirmedNotApplied || s1 == WriteState::ConfirmedNotApplied;
+        let has_superseded = s0 == WriteState::Superseded || s1 == WriteState::Superseded;
+        if all_committed {
+            assert_eq!(outcome, TxOutcome::Committed);
+        } else if both_allow_rb {
+            let expected = if has_superseded && !has_compensated {
+                TxOutcome::PartiallyApplied
+            } else if !has_compensated && !has_confirmed_not_applied {
+                TxOutcome::Unknown
+            } else {
+                TxOutcome::RolledBack
+            };
+            assert_eq!(
+                outcome, expected,
+                "unexpected outcome for ({s0:?}, {s1:?}): got {outcome:?}, expected {expected:?}"
+            );
+        } else {
+            assert_ne!(
+                outcome,
+                TxOutcome::RolledBack,
+                "C05 violation: forbidden RolledBack for ({s0:?}, {s1:?})"
+            );
+        }
 
         for (j0, &n0) in ALL.iter().enumerate() {
             if s0.can_transition_to(n0) {

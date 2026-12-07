@@ -85,7 +85,7 @@ Audited all `sleep()` calls across tests in all 5 Agent 1 crates (`11` actual `s
 ## 5. HA+-04 — Expanded Semantic Mutation Corpus (Wave HA + Wave HA+)
 
 - **Wave HA Base Corpus (`M01..M24`, `2647286`):** `22/22` applicable killed (`M02` equivalent, `M16` `UNVERIFIED`).
-- **Re-evaluation of `M02` (`arbiter.rs:549` `p0_latch` check):** Confirmed **EQUIVALENT** under the current `HardwareArbiter` invariant (`Model 1` BFS `InvLatchCoupling` verified across all `5,223` reachable states that `p0_latch == true => ownership != Claimed`, so line `543` always rejects before line `549` is reached). Retained as defense-in-depth.
+- **Re-evaluation of `M02` (`arbiter.rs:549` `p0_latch` check):** **NON-EQUIVALENT UNDER CONCURRENT INTERLEAVING** — although the coarse-grained TLA+ abstraction updates `p0_latch` and `ownership` together, the Rust implementation stores `p0_latch` (`arbiter.rs:415,438`) in a separate atomic before `ownership_epoch` (`arbiter.rs:426,441`). Line `549` actively intercepts non-P0 callers observing the transient `(Claimed, p0_latch == true)` window fail-closed.
 - **Status of `M16` (`journal.rs:239` `file.sync_all()`):** Strictly **`UNVERIFIED`** (requires block-layer power-loss injection via `dm-flakey` / `strace` in Agent 4 CI).
 - **Wave HA+ Expansion (`8ca02e8`, complex concurrency/boundary/order mutations):**
 

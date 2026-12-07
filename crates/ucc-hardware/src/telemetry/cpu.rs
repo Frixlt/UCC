@@ -499,7 +499,7 @@ impl CpuTelemetryReader {
                 if p.is_none() && !sysfs.exists(rapl.energy_uj_path()) {
                     clear_rapl = true;
                 }
-                (p, lim)
+                (p, if clear_rapl { None } else { lim })
             }
             None => (None, None),
         };

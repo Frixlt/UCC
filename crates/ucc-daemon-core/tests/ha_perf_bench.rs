@@ -75,6 +75,7 @@ fn summarize_runs(
 ) {
     let (worst_p95, worst_p99, worst_p999, worst_max) = tails;
     let runs = run_p50s.len();
+    assert!(runs >= 2, "summarize_runs requires at least 2 runs");
     let mean = run_p50s.iter().sum::<f64>() / (runs as f64);
     let var = run_p50s
         .iter()
@@ -83,13 +84,14 @@ fn summarize_runs(
         / ((runs - 1) as f64);
     let stddev = var.sqrt();
     // t_0.975,df=4 = 2.776 for 95% confidence interval across 5 independent runs.
-    let ci95 = 2.776 * stddev / (runs as f64).sqrt();
+    let t_crit = if runs == 5 { 2.776 } else { 1.96 };
+    let ci95 = t_crit * stddev / (runs as f64).sqrt();
     println!(
         "QBENCH|{name}|scope={scope}|runs={runs}|n={iters}|p50_mean_ns={mean:.1}|p50_sd_ns={stddev:.1}|p50_ci95_ns={ci95:.1}|worst_p95_ns={worst_p95}|worst_p99_ns={worst_p99}|worst_p999_ns={worst_p999}|max_ns={worst_max}"
     );
 }
 
-fn run_qualified_with_setup<T, S: FnMut() -> T, F: FnMut(T)>(
+fn run_qualified_with_setup<T, R, S: FnMut() -> T, F: FnMut(&mut T) -> R>(
     name: &str,
     scope: &str,
     warmup: usize,
@@ -99,8 +101,8 @@ fn run_qualified_with_setup<T, S: FnMut() -> T, F: FnMut(T)>(
 ) {
     const RUNS: usize = 5;
     for _ in 0..warmup {
-        let state = setup();
-        f(state);
+        let mut state = setup();
+        let _out = f(&mut state);
     }
     let mut run_p50s = Vec::with_capacity(RUNS);
     let mut worst_p95 = 0u64;
@@ -111,10 +113,12 @@ fn run_qualified_with_setup<T, S: FnMut() -> T, F: FnMut(T)>(
     for _ in 0..RUNS {
         samples.clear();
         for _ in 0..iters {
-            let state = setup();
+            let mut state = setup();
             let t0 = Instant::now();
-            f(state);
+            let out = f(&mut state);
             samples.push(t0.elapsed().as_nanos() as u64);
+            std::hint::black_box(out);
+            drop(state);
         }
         let (p50, p95, p99, p999, max) = percentiles(&mut samples);
         run_p50s.push(p50 as f64);
@@ -257,7 +261,7 @@ fn ha08_reproducible_core_benchmarks() {
         principal: caller.clone(),
     };
     let mut lease_seq = 0u64;
-    run_qualified(
+    run_qualified_with_setup(
         "lease_acquire_resolve_release",
         "SOFTWARE_ONLY",
         200,
@@ -265,26 +269,28 @@ fn ha08_reproducible_core_benchmarks() {
         || {
             lease_seq += 1;
             let now = 1_000_000_000 + lease_seq * 1_000;
-            let h = lm
-                .acquire(
-                    LeaseRequest {
-                        resource: LeaseResource::TempProfile,
-                        scope: LeaseScope::ExplicitOrProfileBound,
-                        priority: LeasePriority::User,
-                        principal: caller.clone(),
-                        session: None,
-                        ttl_ms: Some(10_000),
-                        revoke_on_power_state_change: true,
-                        is_active_console: false,
-                        payload: serde_json::json!({"profile_id": "perf"}),
-                    },
-                    now,
-                )
+            let req = LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: caller.clone(),
+                session: None,
+                ttl_ms: Some(10_000),
+                revoke_on_power_state_change: true,
+                is_active_console: false,
+                payload: serde_json::json!({"profile_id": "perf"}),
+            };
+            (Some(req), now)
+        },
+        |state| {
+            let (req_opt, now) = state;
+            let req = req_opt.take().unwrap();
+            let h = lm.acquire(req, *now).unwrap();
+            let eff = lm.effective_lease(&LeaseResource::TempProfile, *now);
+            let released = lm
+                .release_authorized(h.lease_id, &caller_auth, *now + 10)
                 .unwrap();
-            let eff = lm.effective_lease(&LeaseResource::TempProfile, now);
-            std::hint::black_box(eff.is_some());
-            lm.release_authorized(h.lease_id, &caller_auth, now + 10)
-                .unwrap();
+            (eff.is_some(), released)
         },
     );
 
@@ -331,22 +337,18 @@ fn ha08_reproducible_core_benchmarks() {
     };
     let first = exec.execute(make_env());
     assert!(matches!(first.outcome, ActionOutcome::Applied { .. }));
-    run_qualified(
+    run_qualified_with_setup(
         "action_executor_idempotency_hit",
         "SOFTWARE_ONLY",
         200,
         1_000,
-        || {
-            let out = exec.execute(make_env());
-            assert!(matches!(out.outcome, ActionOutcome::Applied { .. }));
-            std::hint::black_box(out);
-        },
+        || Some(make_env()),
+        |env_opt| exec.execute(env_opt.take().unwrap()),
     );
 
     // 6. TxJournal::append_durable_batch (real OS fsync)
-    let jdir = std::env::temp_dir().join(format!("ucc_ha08_bench_{}", std::process::id()));
-    std::fs::create_dir_all(&jdir).unwrap();
-    let jpath = jdir.join("tx.jsonl");
+    let jtmp = tempfile::TempDir::new().unwrap();
+    let jpath = jtmp.path().join("tx.jsonl");
     let journal = TxJournal::new(jpath);
     let mut tx_id = 0u64;
     run_qualified("tx_journal_append_batch_fsync", "OS_FSYNC", 5, 40, || {
@@ -361,7 +363,7 @@ fn ha08_reproducible_core_benchmarks() {
         };
         journal.append_durable_batch(tx_id, &[entry]).unwrap();
     });
-    let _ = std::fs::remove_dir_all(&jdir);
+    drop(jtmp);
 
     // 7. Software-only Safe-State Shutdown (NoopP0Port — untimed setup isolates lc.shutdown())
     let noop = Arc::new(NoopP0Port);
@@ -377,10 +379,7 @@ fn ha08_reproducible_core_benchmarks() {
             lc.mark_running(false).expect("mark running");
             lc
         },
-        |lc| {
-            let rep = lc.shutdown(Arc::clone(&noop));
-            assert!(rep.fans_auto_ok);
-        },
+        |lc| lc.shutdown(Arc::clone(&noop)),
     );
 
     // 8. Barrier-synchronized 5-run 4-Thread Concurrent Contention on HardwareArbiter

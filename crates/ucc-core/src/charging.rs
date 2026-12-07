@@ -102,7 +102,7 @@ pub struct ChargingPolicy {
     /// USB-C Power Delivery charging priority (e.g. "performance", "charge_battery")
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charging_priority: Option<String>,
-    /// Charge mode type: Standard or Custom
+    /// Charge mode type (see [`ChargeType`]).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

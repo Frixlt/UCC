@@ -63,26 +63,29 @@ fn cooling_hw_min_1_allows_fan_off_when_available() {
 }
 
 #[test]
-fn cooling_critical_temp_hysteresis_prevents_85_84_whipsaw() {
+fn cooling_critical_temp_hysteresis_prevents_80_79_whipsaw() {
     let mut profile = FanProfile::new("low-curve", "Low Curve");
     profile.table_cpu = vec![FanPoint::new(30, 20), FanPoint::new(90, 40)];
     profile.table_gpu = profile.table_cpu.clone();
 
     let mut ctrl = FanControlLogic::new(profile, FanLogicType::Cpu);
+    let crit = FanControlLogic::CRITICAL_TEMPERATURE_C;
 
-    // Hit 85°C critical threshold -> forces >= 80%.
-    let at_85 = ctrl.report_temperature_checked(85).unwrap();
-    assert!(at_85 >= 80, "expected >=80% at 85°C, got {at_85}%");
+    // Hit CRITICAL_TEMPERATURE_C (80°C) -> forces >= 80%.
+    let at_crit = ctrl.report_temperature_checked(crit).unwrap();
+    assert!(at_crit >= 80, "expected >=80% at {crit}°C, got {at_crit}%");
 
-    // Oscillating 84°C / 85°C must NOT whipsaw back down to 40% while inside the 3°C hysteresis band.
+    // Oscillating (crit - 1) / crit must NOT whipsaw back down to 40% while inside the 3°C hysteresis band.
+    // Because raw_temp = crit - 1 < CRITICAL_TEMPERATURE_C, this specifically exercises apply_hysteresis.
     for _ in 0..5 {
-        let s84 = ctrl.report_temperature_checked(84).unwrap();
+        let s_below = ctrl.report_temperature_checked(crit - 1).unwrap();
         assert!(
-            s84 >= 80,
-            "84°C within hysteresis band after 85°C must hold >=80%, got {s84}%"
+            s_below >= 80,
+            "{}°C within hysteresis band after {crit}°C must hold >=80%, got {s_below}%",
+            crit - 1
         );
-        let s85 = ctrl.report_temperature_checked(85).unwrap();
-        assert!(s85 >= 80, "85°C must hold >=80%, got {s85}%");
+        let s_crit = ctrl.report_temperature_checked(crit).unwrap();
+        assert!(s_crit >= 80, "{crit}°C must hold >=80%, got {s_crit}%");
     }
 
     // Once cooled well below the hysteresis band (e.g. 60°C), speed ramps down smoothly via EWMA
@@ -158,4 +161,33 @@ fn borrowed_legacy_profile_dto_to_json_matches_from_profile_exactly() {
     let via_owned = serde_json::to_string(&LegacyProfileDto::from_profile(&profile))
         .expect("from_profile serialize");
     assert_eq!(via_ref, via_owned);
+}
+
+#[test]
+fn fan_point_deserializes_fractional_temperatures_and_pump_voltage_rejects_v12_serde() {
+    use ucc_core::fan::PumpVoltage;
+
+    let pt: FanPoint = serde_json::from_str(r#"{"temp":65.012,"speed":50}"#)
+        .expect("fractional FanPoint temp should deserialize via rounding");
+    assert_eq!(pt, FanPoint::new(65, 50));
+
+    for v in [
+        PumpVoltage::Off,
+        PumpVoltage::V7,
+        PumpVoltage::V8,
+        PumpVoltage::V11,
+    ] {
+        let s = serde_json::to_string(&v).expect("allowed PumpVoltage should serialize");
+        let back: PumpVoltage =
+            serde_json::from_str(&s).expect("allowed PumpVoltage should deserialize");
+        assert_eq!(back, v);
+    }
+    assert!(
+        serde_json::to_string(&PumpVoltage::V12).is_err(),
+        "PumpVoltage::V12 must fail serialization"
+    );
+    assert!(
+        serde_json::from_str::<PumpVoltage>(r#""V12""#).is_err(),
+        "PumpVoltage::V12 must fail deserialization"
+    );
 }

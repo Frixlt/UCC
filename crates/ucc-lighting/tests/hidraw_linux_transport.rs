@@ -565,7 +565,7 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
 }
 
 #[test]
-fn lightbar_controller_over_hid_preserves_all_5_animations_and_flash_stays_off() {
+fn lightbar_controller_over_hid_preserves_all_animations_and_flash_stays_off() {
     let mock_hid = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
         vendor_id: ITE_VENDOR_ID,
         product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
@@ -618,7 +618,7 @@ fn lightbar_controller_over_hid_preserves_all_5_animations_and_flash_stays_off()
         assert!(lb.trigger(true), "animation {:?} must trigger", anim);
         assert!(lb.is_animating());
 
-        // Step mid-animation and verify 5-zone HID color reports are emitted
+        // Step mid-animation and verify front-zone HID color reports are emitted
         lb.advance(anim.duration_ms() / 2);
         assert!(lb.is_animating());
         let mid_reports = mock_hid.recorded_reports();
