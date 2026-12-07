@@ -1635,3 +1635,70 @@ fn r2_w4_2_observed_domain_health_degraded_blocks_convergence() {
         "convergence must succeed once observed.domain_health recovers to Healthy"
     );
 }
+
+#[test]
+fn r2_w5_1_reconciled_degraded_startup_is_not_repoisoned_by_repeated_try_mark_running() {
+    use ucc_daemon_core::{ThermalSafetyState, TransitionStatus};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _platform) = build_test_backend(tmp.path());
+    let facade = backend.facade();
+
+    // 1. Enter Running in degraded mode; convergence must stay blocked until explicit reconciliation.
+    facade.state_store().commit_transition(|st| {
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    assert!(facade.try_mark_running(true));
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::PartialDegraded
+    );
+
+    // Clear reconciliation preconditions and explicitly mark reconciled.
+    facade.state_store().commit_transition(|st| {
+        st.observed.thermal_safety = ThermalSafetyState::Normal;
+        st.applied.durability_unknown = false;
+        st.applied.mode_reapply_pending = false;
+    });
+    facade
+        .mark_reconciled()
+        .expect("mark_reconciled must succeed once preconditions are clean");
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::Converged
+    );
+
+    // 2. Repeated try_mark_running calls while already Running fail with InvalidTransition
+    //    and must NOT re-poison the degraded-startup gate from stale lifecycle.startup_degraded().
+    assert!(
+        !facade.try_mark_running(false),
+        "try_mark_running(false) in Running must return false"
+    );
+    assert!(
+        !facade.try_mark_running(true),
+        "try_mark_running(true) in Running must return false"
+    );
+
+    // 3. Subsequent PartialDegraded -> Converged transitions must remain allowed.
+    facade.state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    let _ = facade.commit_reconciled_temp_profile_with_pending("office", "office", false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "commit_reconciled_temp_profile must still converge PartialDegraded -> Converged after repeated try_mark_running"
+    );
+
+    facade.state_store().commit_transition(|st| {
+        st.applied.mode_reapply_pending = true;
+        *st.transition_status = TransitionStatus::PartialDegraded;
+    });
+    facade.sync_committed_base_profile("high_performance", false, false);
+    assert_eq!(
+        facade.state_store().load().transition_status,
+        TransitionStatus::Converged,
+        "sync_committed_base_profile must still converge PartialDegraded -> Converged after repeated try_mark_running"
+    );
+}

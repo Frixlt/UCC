@@ -2433,14 +2433,16 @@ fn r3_w4_1_nvidia_power_offset_domain_matches_ctgp_limits_not_platform_availabil
 
 #[test]
 fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_domain_reentry() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{mpsc, Mutex};
+    use ucc_contracts::{CallerPrincipal, LeasePriority, LeaseRequest, LeaseResource, LeaseScope};
     use ucc_daemon_core::{ArbiterError, ArbiterPriority, HardwareDomain};
     use ucc_hardware::PlatformError;
 
     struct GatedEcPlatform {
         inner: Arc<MockPlatformBackend>,
         armed: AtomicBool,
+        set_perf_profile_calls: AtomicUsize,
         entered_tx: Mutex<Option<mpsc::Sender<()>>>,
         release_rx: Mutex<Option<mpsc::Receiver<()>>>,
     }
@@ -2480,6 +2482,7 @@ fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_
             self.inner.read_perf_profile()
         }
         fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.set_perf_profile_calls.fetch_add(1, Ordering::SeqCst);
             if self.armed.swap(false, Ordering::SeqCst) {
                 if let Some(tx) = self.entered_tx.lock().unwrap().take() {
                     let _ = tx.send(());
@@ -2533,6 +2536,7 @@ fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_
     let platform = Arc::new(GatedEcPlatform {
         inner: Arc::clone(&inner),
         armed: AtomicBool::new(false),
+        set_perf_profile_calls: AtomicUsize::new(0),
         entered_tx: Mutex::new(Some(entered_tx)),
         release_rx: Mutex::new(Some(release_rx)),
     });
@@ -2540,7 +2544,7 @@ fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_
     let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
         device_name: "R10-W4-3 Laptop".into(),
         platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
-        sysfs: sysfs as Arc<dyn Sysfs>,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
         lighting_transport: Arc::new(MockLightingTransport::new()),
         config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
         sys_root: tmp.path().to_path_buf(),
@@ -2609,12 +2613,116 @@ fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_
         "HidLighting must succeed after set_temp_profile releases EcAcpi bus, got {after_res:?}"
     );
 
-    // Verify same-domain reentrancy on `Ec` (e.g. power-policy mutators calling
-    // `reconcile_power_state` -> `apply_reconciled_lease_profile` -> `set_temp_profile`)
-    // succeeds cleanly without triggering false reentrancy rejection.
-    assert!(backend.set_manual_power_mode("ac"));
+    // Verify same-domain reentrancy on `Ec` (`R9-W5-1`): power-policy mutators hold
+    // `IN_ARBITED_WRITE = Some(HardwareDomain::Ec)` while calling `reconcile_power_state`.
+    // With a surviving M16 `LeaseResource::TempProfile` lease (`revoke_on_power_state_change: false`),
+    // `reconcile_power_state_checked` enters `apply_reconciled_lease_profile` ->
+    // `set_temp_profile_with_resume_and_lease`, which performs a nested
+    // `run_arbited_write(HardwareDomain::Ec, ...)`. If nested `run_arbited_write` returned `None`,
+    // EC `set_perf_profile(3)` and active-profile/StateStore commits below would not occur.
+    assert!(backend.set_temp_profile(""));
+    let base_active: Value = serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    assert_ne!(
+        base_active["id"], "r10-w4-3-arb-gate",
+        "clearing legacy temp profile must restore base profile before lease re-entry check"
+    );
+
+    let _surviving_lease = backend
+        .facade()
+        .lease_manager()
+        .acquire(
+            LeaseRequest {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::ExplicitOrProfileBound,
+                priority: LeasePriority::User,
+                principal: CallerPrincipal::internal("r10-w4-3-reentry"),
+                session: None,
+                ttl_ms: None,
+                revoke_on_power_state_change: false,
+                is_active_console: false,
+                payload: json!({ "profile_id": "r10-w4-3-arb-gate" }),
+            },
+            0,
+        )
+        .expect("acquire surviving M16 TempProfile lease");
+    assert_eq!(
+        backend
+            .facade()
+            .active_temp_profile_lease_target()
+            .as_deref(),
+        Some("r10-w4-3-arb-gate")
+    );
+
+    // 1. `set_manual_power_mode("bat")`: power_ac -> power_bat triggers
+    //    `apply_reconciled_lease_profile` -> nested EC `set_temp_profile_with_resume_and_lease`.
+    inner.set_perf_profile(1).unwrap();
+    let calls_before_manual = platform.set_perf_profile_calls.load(Ordering::SeqCst);
+    assert!(backend.set_manual_power_mode("bat"));
+    assert!(
+        platform.set_perf_profile_calls.load(Ordering::SeqCst) > calls_before_manual,
+        "set_manual_power_mode must execute nested EC set_perf_profile via apply_reconciled_lease_profile"
+    );
+    assert_eq!(
+        inner.read_perf_profile().unwrap(),
+        3,
+        "nested EC set_temp_profile_with_resume_and_lease must apply overboost (3)"
+    );
+    let active_after_manual: Value =
+        serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    assert_eq!(
+        active_after_manual["id"], "r10-w4-3-arb-gate",
+        "nested lease reconcile must commit leased profile as active_profile"
+    );
+    assert_eq!(
+        backend
+            .facade()
+            .state_store()
+            .snapshot()
+            .desired
+            .active_profile_id,
+        "r10-w4-3-arb-gate",
+        "nested lease reconcile must commit leased profile in M16 StateStore"
+    );
+
+    // 2. `register_power_request` and `unregister_power_request` under physical Battery + Auto
+    //    manual mode transition power_bat -> power_ac -> power_bat, each re-entering the EC
+    //    arbiter via `apply_reconciled_lease_profile` -> `set_temp_profile_with_resume_and_lease`.
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "0");
+    assert!(backend.set_manual_power_mode("auto"));
+
+    inner.set_perf_profile(1).unwrap();
+    let calls_before_reg = platform.set_perf_profile_calls.load(Ordering::SeqCst);
     assert!(backend.register_power_request("r10-w4-3-app", "reentry check", "ac"));
+    assert!(
+        platform.set_perf_profile_calls.load(Ordering::SeqCst) > calls_before_reg,
+        "register_power_request must execute nested EC set_perf_profile via apply_reconciled_lease_profile"
+    );
+    assert_eq!(
+        inner.read_perf_profile().unwrap(),
+        3,
+        "register_power_request nested lease reconcile must re-apply overboost (3)"
+    );
+
+    inner.set_perf_profile(1).unwrap();
+    let calls_before_unreg = platform.set_perf_profile_calls.load(Ordering::SeqCst);
     assert!(backend.unregister_power_request("r10-w4-3-app"));
+    assert!(
+        platform.set_perf_profile_calls.load(Ordering::SeqCst) > calls_before_unreg,
+        "unregister_power_request must execute nested EC set_perf_profile via apply_reconciled_lease_profile"
+    );
+    assert_eq!(
+        inner.read_perf_profile().unwrap(),
+        3,
+        "unregister_power_request nested lease reconcile must re-apply overboost (3)"
+    );
+
+    assert_eq!(
+        backend
+            .facade()
+            .revoke_temp_profile_leases_for("r10-w4-3-arb-gate"),
+        1,
+        "surviving TempProfile lease must be cleanly revocable after re-entry checks"
+    );
     assert!(backend.set_temp_profile(""));
 
     backend.shutdown();

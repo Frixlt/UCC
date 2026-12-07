@@ -306,7 +306,8 @@ struct FacadeAtomics {
     next_correlation_id: AtomicU64,
     session_epoch: AtomicU64,
     journal_recovery_blocked: AtomicBool,
-    started_degraded: AtomicBool,
+    degraded_run_epoch: AtomicU64,
+    reconciled_epoch: AtomicU64,
 }
 
 /// Thin lock-free facade (`<= 12` fields, `0` business mutexes) delegating M16 commands,
@@ -424,7 +425,8 @@ impl UccdFacade {
                 next_correlation_id: AtomicU64::new(1),
                 session_epoch: AtomicU64::new(1),
                 journal_recovery_blocked: AtomicBool::new(blocked),
-                started_degraded: AtomicBool::new(false),
+                degraded_run_epoch: AtomicU64::new(0),
+                reconciled_epoch: AtomicU64::new(0),
             },
         }
     }
@@ -1188,25 +1190,39 @@ impl UccdFacade {
         let _ = self.try_mark_running(degraded);
     }
 
+    /// Returns `true` when the latest `Running` transition entered degraded mode and has not
+    /// yet been superseded by explicit reconciliation or a subsequent non-degraded `Running`
+    /// transition (`R2-W5-1`, `R2-W5-2`).
+    #[inline]
+    fn is_started_degraded(&self) -> bool {
+        // Load `degraded_run_epoch` before `reconciled_epoch` with `SeqCst` so any concurrent
+        // `mark_reconciled()` that sequenced `reconciled_epoch.fetch_max(epoch)` before a
+        // delayed `degraded_run_epoch.fetch_max(epoch)` is guaranteed to be observed here.
+        let deg = self.atomics.degraded_run_epoch.load(Ordering::SeqCst);
+        let rec = self.atomics.reconciled_epoch.load(Ordering::SeqCst);
+        deg > rec
+    }
+
     /// Attempts to transition `Starting | Resuming -> Running` and claim hardware ownership,
-    /// returning `true` when the transition succeeded (`R2-1`).
+    /// returning `true` when the transition succeeded (`R2-1`, `R2-W5-1`, `R2-W5-2`).
     pub fn try_mark_running(&self, degraded: bool) -> bool {
         self.telemetry_store
             .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
-        if degraded {
-            self.atomics.started_degraded.store(true, Ordering::Release);
-        }
         match self.lifecycle.mark_running(degraded) {
-            Ok(_) => {
-                self.atomics
-                    .started_degraded
-                    .store(degraded, Ordering::Release);
+            Ok(epoch) => {
+                let marker = epoch.max(1);
+                if degraded {
+                    self.atomics
+                        .degraded_run_epoch
+                        .fetch_max(marker, Ordering::SeqCst);
+                } else {
+                    self.atomics
+                        .reconciled_epoch
+                        .fetch_max(marker, Ordering::SeqCst);
+                }
                 true
             }
             Err(err) => {
-                self.atomics
-                    .started_degraded
-                    .store(self.lifecycle.startup_degraded(), Ordering::Release);
                 if matches!(err, ucc_daemon_core::lifecycle::LifecycleError::EcPoisoned) {
                     tracing::warn!("UccdFacade::mark_running blocked by EC poisoned latch: {err}");
                 } else if matches!(
@@ -1228,9 +1244,10 @@ impl UccdFacade {
     pub fn mark_reconciled(&self) -> Result<(), ucc_daemon_core::lifecycle::LifecycleError> {
         let res = self.lifecycle.mark_reconciled();
         if res.is_ok() {
+            let epoch = self.state_store.load().observed.arbiter_epoch.max(1);
             self.atomics
-                .started_degraded
-                .store(false, Ordering::Release);
+                .reconciled_epoch
+                .fetch_max(epoch, Ordering::SeqCst);
         }
         res
     }
@@ -1403,7 +1420,7 @@ impl UccdFacade {
         observed_domain_health: &BTreeMap<std::borrow::Cow<'static, str>, HardwareHealth>,
     ) -> bool {
         lifecycle == ucc_contracts::LifecycleState::Running
-            && !self.atomics.started_degraded.load(Ordering::Acquire)
+            && !self.is_started_degraded()
             && !matches!(
                 thermal_safety,
                 ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency

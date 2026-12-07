@@ -388,6 +388,23 @@ impl LiveUccdBackend {
         outcome
     }
 
+    /// Single source of truth for whether a profile transaction updates the committed base
+    /// profile in `StateStore` (`R4-W5-3`).
+    fn txn_updates_base_profile(
+        &self,
+        temp_profile_op: &TempProfileOp,
+        persist_state_updates: Option<&[(String, String)]>,
+        delete_profile_id: Option<&str>,
+        target_state_key: Option<&str>,
+    ) -> bool {
+        let is_ad_hoc_apply_profile = persist_state_updates.is_none()
+            && delete_profile_id.is_none()
+            && target_state_key.is_some();
+        (matches!(temp_profile_op, TempProfileOp::Clear) && !is_ad_hoc_apply_profile)
+            || (matches!(temp_profile_op, TempProfileOp::Keep)
+                && self.read_rw(&self.temp_profile_name).is_none())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn publish_committed_profile_locked(
         &self,
@@ -398,6 +415,7 @@ impl LiveUccdBackend {
         target_state_key: Option<&str>,
         emit_signal: bool,
         commit_epoch: u64,
+        tx_committed_active_rev: Option<u64>,
         _guard: &std::sync::MutexGuard<'_, ()>,
     ) {
         if self.profile_commit_epoch.load(Ordering::SeqCst) != commit_epoch {
@@ -406,25 +424,52 @@ impl LiveUccdBackend {
         let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned();
-        let is_ad_hoc_apply_profile = persist_state_updates.is_none()
-            && delete_profile_id.is_none()
-            && target_state_key.is_some();
-        if matches!(temp_profile_op, TempProfileOp::Clear) && !is_ad_hoc_apply_profile {
-            let _ = self.facade.sync_committed_base_profile_at_epoch(
+        if self.txn_updates_base_profile(
+            temp_profile_op,
+            persist_state_updates,
+            delete_profile_id,
+            target_state_key,
+        ) {
+            let revoke_profile_bound_leases = matches!(temp_profile_op, TempProfileOp::Clear)
+                && (persist_state_updates.is_some() || delete_profile_id.is_some());
+            let pre_sync_active = self
+                .facade
+                .state_store()
+                .load()
+                .desired
+                .active_profile_id
+                .clone();
+            let synced = self.facade.sync_committed_base_profile_at_epoch(
                 &committed_profile.id,
-                persist_state_updates.is_some() || delete_profile_id.is_some(),
+                revoke_profile_bound_leases,
                 reapply_pending,
                 Some((&self.profile_commit_epoch, commit_epoch)),
             );
-        } else if matches!(temp_profile_op, TempProfileOp::Keep)
-            && self.read_rw(&self.temp_profile_name).is_none()
-        {
-            let _ = self.facade.sync_committed_base_profile_at_epoch(
-                &committed_profile.id,
-                false,
-                reapply_pending,
-                Some((&self.profile_commit_epoch, commit_epoch)),
-            );
+            // R4-W5-1: When `execute_profile_tx` already wrote `committed_profile.id` into
+            // `StateStore::desired.active_profile_id`, `sync_committed_base_profile_at_epoch`
+            // observes `active_changed == false` and skips emitting `SystemEvent::ProfileApplied`.
+            // Publish it once here after `active_profile`, `apply_fan_and_device_state_locked`,
+            // and `profile_commit_epoch` have committed cleanly.
+            if synced
+                && pre_sync_active == committed_profile.id
+                && self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
+            {
+                if let Some(tx_rev) = tx_committed_active_rev {
+                    let post_sync_snap = self.facade.state_store().load();
+                    if post_sync_snap.desired.active_profile_id == committed_profile.id
+                        && self.facade.active_temp_profile_lease_target().is_none()
+                    {
+                        self.facade.event_bus().emit_state(
+                            ucc_contracts::SystemEvent::ProfileApplied {
+                                profile_id: committed_profile.id.clone(),
+                                keyboard_profile_id: String::new(),
+                                fan_profile_id: String::new(),
+                                generation: post_sync_snap.published_revision.max(tx_rev),
+                            },
+                        );
+                    }
+                }
+            }
         } else {
             self.facade.state_store().commit_transition(|st| {
                 st.applied.mode_reapply_pending = reapply_pending;
@@ -642,6 +687,7 @@ impl LiveUccdBackend {
                     target_state_key,
                     emit_signal,
                     new_epoch,
+                    None,
                     &_guard,
                 );
             }
@@ -2297,12 +2343,12 @@ impl LiveUccdBackend {
             // terminal `ConfirmedApplied` AFTER both `renameat` and parent-directory `fsync`
             // succeed.
             let pre_tx_snap = self.facade.state_store().load();
-            let persists_base_mapping =
-                persist_state_updates.is_some() || delete_profile_id.is_some();
-            let updates_base_profile = (matches!(temp_profile_op, TempProfileOp::Clear)
-                && persists_base_mapping)
-                || (matches!(temp_profile_op, TempProfileOp::Keep)
-                    && self.read_rw(&self.temp_profile_name).is_none());
+            let updates_base_profile = self.txn_updates_base_profile(
+                temp_profile_op,
+                persist_state_updates,
+                delete_profile_id,
+                target_state_key,
+            );
             let tx_generation = pre_tx_snap
                 .desired
                 .revisions
@@ -2388,24 +2434,62 @@ impl LiveUccdBackend {
                     ucc_daemon_core::PersistOutcome::Durable
                 }
             });
+            let mut tx_committed_active_rev: Option<u64> = None;
             match tx_report.outcome {
                 ucc_contracts::TxOutcome::Committed => {
                     if !updates_base_profile {
+                        // R4-W5-2: Restore only fields written by this tx_generation and consult
+                        // live TempProfile leases so concurrent M16 ActionExecutor transitions are
+                        // never clobbered by a stale `pre_tx_snap`.
                         self.facade.state_store().commit_transition(|st| {
-                            st.desired.base_profile_id =
-                                pre_tx_snap.desired.base_profile_id.clone();
-                            st.desired.active_profile_id =
-                                pre_tx_snap.desired.active_profile_id.clone();
-                            st.applied.committed_profile_id =
-                                pre_tx_snap.applied.committed_profile_id.clone();
+                            let live_lease_target = self.facade.active_temp_profile_lease_target();
+                            if st.desired.revisions.profile_gen == tx_generation {
+                                if st.desired.base_profile_id == committed_profile.id {
+                                    st.desired.base_profile_id =
+                                        pre_tx_snap.desired.base_profile_id.clone();
+                                }
+                                if st.desired.active_profile_id == committed_profile.id {
+                                    st.desired.active_profile_id =
+                                        live_lease_target.clone().unwrap_or_else(|| {
+                                            pre_tx_snap.desired.active_profile_id.clone()
+                                        });
+                                }
+                            }
+                            if st.applied.committed_profile_gen == tx_generation
+                                && st.applied.committed_profile_id.as_deref()
+                                    == Some(committed_profile.id.as_str())
+                            {
+                                st.applied.committed_profile_id = live_lease_target
+                                    .or_else(|| pre_tx_snap.applied.committed_profile_id.clone());
+                            }
                         });
-                    } else if self.facade.active_temp_profile_lease_target().is_some() {
+                    } else if let Some(lease_target) =
+                        self.facade.active_temp_profile_lease_target()
+                    {
                         self.facade.state_store().commit_transition(|st| {
-                            st.desired.active_profile_id =
-                                pre_tx_snap.desired.active_profile_id.clone();
-                            st.applied.committed_profile_id =
-                                pre_tx_snap.applied.committed_profile_id.clone();
+                            let effective_lease = self
+                                .facade
+                                .active_temp_profile_lease_target()
+                                .unwrap_or(lease_target);
+                            if st.desired.revisions.profile_gen == tx_generation
+                                && st.desired.active_profile_id == committed_profile.id
+                            {
+                                st.desired.active_profile_id = effective_lease.clone();
+                            }
+                            if st.applied.committed_profile_gen == tx_generation
+                                && st.applied.committed_profile_id.as_deref()
+                                    == Some(committed_profile.id.as_str())
+                            {
+                                st.applied.committed_profile_id = Some(effective_lease);
+                            }
                         });
+                    } else {
+                        let post_tx_snap = self.facade.state_store().load();
+                        if post_tx_snap.desired.active_profile_id == committed_profile.id
+                            && pre_tx_snap.desired.active_profile_id != committed_profile.id
+                        {
+                            tx_committed_active_rev = Some(post_tx_snap.published_revision);
+                        }
                     }
                 }
                 ucc_contracts::TxOutcome::RolledBack => {
@@ -2602,6 +2686,7 @@ impl LiveUccdBackend {
                 target_state_key,
                 emit_signal,
                 new_epoch,
+                tx_committed_active_rev,
                 &guard,
             );
             drop(_tx_guard);
@@ -3090,13 +3175,35 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let Ok(mut prof) = serde_json::from_str::<UccProfile>(profile_json) else {
-            return false;
+        let prof = match serde_json::from_str::<UccProfile>(profile_json) {
+            Ok(p) => p,
+            Err(_) if !require_existing => {
+                let Ok(mut val) = serde_json::from_str::<serde_json::Value>(profile_json) else {
+                    return false;
+                };
+                let Some(obj) = val.as_object_mut() else {
+                    return false;
+                };
+                let id_is_empty = match obj.get("id") {
+                    None | Some(serde_json::Value::Null) => true,
+                    Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+                    _ => false,
+                };
+                if !id_is_empty {
+                    return false;
+                }
+                let seq = self.next_custom_profile_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                obj.insert(
+                    "id".to_string(),
+                    serde_json::Value::String(format!("custom_{}_{}", unix_ms(), seq)),
+                );
+                let Ok(p) = serde_json::from_value::<UccProfile>(val) else {
+                    return false;
+                };
+                p
+            }
+            Err(_) => return false,
         };
-        if !require_existing && prof.id.trim().is_empty() {
-            let seq = self.next_custom_profile_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            prof.id = format!("custom_{}_{}", unix_ms(), seq);
-        }
         if prof.id.trim().is_empty()
             || super::profile_readback::is_builtin_profile_id(&prof.id)
             || super::profile_readback::is_builtin_profile_name(&prof.name)

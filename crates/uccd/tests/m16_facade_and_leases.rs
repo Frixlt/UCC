@@ -4789,3 +4789,46 @@ fn mode_b_live_entrypoint_session_drop_profile_recovery_and_final_journal_failur
         "latched durability_unknown must block subsequent mutations until recovery"
     );
 }
+
+#[test]
+fn r4_w5_1_base_profile_commit_emits_profile_applied_event() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = build_backend(tmp.path());
+    backend.activate_hardware();
+
+    // Establish a known base profile first, then drain any initial state events.
+    assert!(
+        backend.set_active_profile(ucc_config::PROFILE_ID_OFFICE),
+        "initial set_active_profile(office) must succeed"
+    );
+
+    let mut state_rx = backend.facade().event_bus().subscribe_state();
+    while state_rx.try_recv().is_ok() {}
+
+    // Switching to a distinct base profile must commit StateStore and emit exactly one
+    // SystemEvent::ProfileApplied with the new profile_id on EventBus.
+    assert!(
+        backend.set_active_profile(ucc_config::PROFILE_ID_QUIET),
+        "set_active_profile(quiet) must succeed"
+    );
+
+    let mut applied_profiles = Vec::new();
+    while let Ok(ev) = state_rx.try_recv() {
+        if let ucc_contracts::SystemEvent::ProfileApplied { profile_id, .. } = ev {
+            applied_profiles.push(profile_id);
+        }
+    }
+    assert_eq!(
+        applied_profiles,
+        vec![ucc_config::PROFILE_ID_QUIET.to_string()],
+        "base profile commit via set_active_profile must emit exactly one SystemEvent::ProfileApplied"
+    );
+
+    let snap = backend.facade().state_store().snapshot();
+    assert_eq!(snap.desired.base_profile_id, ucc_config::PROFILE_ID_QUIET);
+    assert_eq!(snap.desired.active_profile_id, ucc_config::PROFILE_ID_QUIET);
+    assert_eq!(
+        snap.applied.committed_profile_id.as_deref(),
+        Some(ucc_config::PROFILE_ID_QUIET)
+    );
+}
