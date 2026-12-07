@@ -2078,40 +2078,29 @@ impl FourWayOracle {
                 .samples
                 .windows(2)
                 .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
-            let mut sorted_samples: Vec<&crate::trace::PlantSample> = if is_monotonic {
-                Vec::new()
-            } else {
-                let mut tmp: Vec<&crate::trace::PlantSample> = trace.samples.iter().collect();
-                tmp.sort_by_key(|s| s.timestamp_ns);
-                tmp
-            };
-            let iter_samples: Vec<&crate::trace::PlantSample> = if is_monotonic {
-                trace.samples.iter().collect()
-            } else {
-                std::mem::take(&mut sorted_samples)
-            };
             let mut prev_cpu: Option<(u64, f64)> = None;
             let mut prev_gpu: Option<(u64, f64)> = None;
             let mut last_ts = None;
-            for sample in iter_samples {
-                for (label, reading_opt, prev_slot) in [
-                    ("CPU", sample.cpu_temp_c, &mut prev_cpu),
-                    ("GPU", sample.gpu_temp_c, &mut prev_gpu),
-                ] {
-                    if let Some(raw_t) = reading_opt {
-                        let t = if raw_t == 0.0 { 0.0 } else { raw_t };
-                        last_ts = Some(sample.timestamp_ns);
-                        if !t.is_finite() {
-                            return InvariantOutcome::violation(
+            let mut check_sample =
+                |sample: &crate::trace::PlantSample| -> Option<InvariantOutcome> {
+                    for (label, reading_opt, prev_slot) in [
+                        ("CPU", sample.cpu_temp_c, &mut prev_cpu),
+                        ("GPU", sample.gpu_temp_c, &mut prev_gpu),
+                    ] {
+                        if let Some(raw_t) = reading_opt {
+                            let t = if raw_t == 0.0 { 0.0 } else { raw_t };
+                            last_ts = Some(sample.timestamp_ns);
+                            if !t.is_finite() {
+                                return Some(InvariantOutcome::violation(
                                 INV_HW_THERMAL_PHYSICAL_CAUSALITY,
                                 domain,
                                 source,
                                 format!("non-finite {label} temperature reading ({t}) violates thermal causality"),
                                 Some(sample.timestamp_ns),
-                            );
-                        }
-                        if t < floor_c {
-                            return InvariantOutcome::violation(
+                            ));
+                            }
+                            if t < floor_c {
+                                return Some(InvariantOutcome::violation(
                                 INV_HW_THERMAL_PHYSICAL_CAUSALITY,
                                 domain,
                                 source,
@@ -2119,12 +2108,12 @@ impl FourWayOracle {
                                     "{label} temperature {t:.2} C fell below physical ambient floor {floor_c:.2} C"
                                 ),
                                 Some(sample.timestamp_ns),
-                            );
-                        }
-                        if let Some((prev_ts, prev_t)) = *prev_slot {
-                            if sample.timestamp_ns == prev_ts {
-                                if (t - prev_t).abs() > 1e-9 {
-                                    return InvariantOutcome::violation(
+                            ));
+                            }
+                            if let Some((prev_ts, prev_t)) = *prev_slot {
+                                if sample.timestamp_ns == prev_ts {
+                                    if (t - prev_t).abs() > 1e-9 {
+                                        return Some(InvariantOutcome::violation(
                                         INV_HW_THERMAL_PHYSICAL_CAUSALITY,
                                         domain,
                                         source,
@@ -2132,13 +2121,14 @@ impl FourWayOracle {
                                             "{label} discontinuous temperature jump ({prev_t:.2} -> {t:.2} C) at dt=0"
                                         ),
                                         Some(sample.timestamp_ns),
-                                    );
-                                }
-                            } else {
-                                let dt_s = (sample.timestamp_ns - prev_ts) as f64 / 1_000_000_000.0;
-                                let slew = (t - prev_t).abs() / dt_s;
-                                if !slew.is_finite() || slew > cfg.max_slew_c_per_s {
-                                    return InvariantOutcome::violation(
+                                    ));
+                                    }
+                                } else {
+                                    let dt_s =
+                                        (sample.timestamp_ns - prev_ts) as f64 / 1_000_000_000.0;
+                                    let slew = (t - prev_t).abs() / dt_s;
+                                    if !slew.is_finite() || slew > cfg.max_slew_c_per_s {
+                                        return Some(InvariantOutcome::violation(
                                         INV_HW_THERMAL_PHYSICAL_CAUSALITY,
                                         domain,
                                         source,
@@ -2147,11 +2137,28 @@ impl FourWayOracle {
                                             cfg.max_slew_c_per_s
                                         ),
                                         Some(sample.timestamp_ns),
-                                    );
+                                    ));
+                                    }
                                 }
                             }
+                            *prev_slot = Some((sample.timestamp_ns, t));
                         }
-                        *prev_slot = Some((sample.timestamp_ns, t));
+                    }
+                    None
+                };
+            if is_monotonic {
+                for sample in &trace.samples {
+                    if let Some(outcome) = check_sample(sample) {
+                        return outcome;
+                    }
+                }
+            } else {
+                let mut sorted_samples: Vec<&crate::trace::PlantSample> =
+                    trace.samples.iter().collect();
+                sorted_samples.sort_by_key(|s| s.timestamp_ns);
+                for sample in sorted_samples {
+                    if let Some(outcome) = check_sample(sample) {
+                        return outcome;
                     }
                 }
             }

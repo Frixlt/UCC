@@ -478,3 +478,61 @@ fn cli_rejects_duplicate_conflicting_and_malformed_flags() {
         );
     }
 }
+
+#[test]
+fn c_uapi_header_and_shim_constants_match_rust_validation() {
+    let root = repo_root();
+    let uwcc_h = std::fs::read_to_string(root.join("kernel/uwcc-rs/include/uapi/uwcc.h"))
+        .expect("read kernel/uwcc-rs/include/uapi/uwcc.h");
+    let validation_gen_rs =
+        std::fs::read_to_string(root.join("kernel/uwcc-rs/src/validation_gen.rs"))
+            .expect("read kernel/uwcc-rs/src/validation_gen.rs");
+    let acpi_shim_c = std::fs::read_to_string(root.join("kernel/uwcc-rs/src/acpi_shim.c"))
+        .expect("read kernel/uwcc-rs/src/acpi_shim.c");
+
+    let expected_c_macros = [
+        ("UWCC_SMRW_MAX_LEN", "64U"),
+        ("UWCC_SMRW_TABLE_LIMIT", "0x0100U"),
+        ("UWCC_WMI_RING_CAPACITY", "64U"),
+        ("UWCC_PWUP_MAX_LEVEL", "7U"),
+        ("UWCC_PWBT_MAX_WATTS", "2400U"),
+        ("UWCC_PWDB_MAX_WATTS", "800U"),
+        ("UWCC_DEADMAN_MIN_MS", "5000U"),
+        ("UWCC_DEADMAN_MAX_MS", "30000U"),
+        ("UWCC_DEADMAN_DEFAULT_MS", "15000U"),
+    ];
+    for (macro_name, val) in expected_c_macros {
+        let found = uwcc_h.lines().any(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with(&format!("#define {macro_name}")) && trimmed.ends_with(val)
+        });
+        assert!(
+            found,
+            "missing or mismatched C macro `{macro_name} {val}` in kernel/uwcc-rs/include/uapi/uwcc.h"
+        );
+    }
+
+    let expected_rust_consts = [
+        "pub(crate) const UWCC_SMRW_MAX_LEN: u16 = 64;",
+        "pub(crate) const UWCC_SMRW_TABLE_LIMIT: u16 = 0x0100;",
+        "pub(crate) const UWCC_PWUP_MAX_LEVEL: u32 = 7;",
+        "pub(crate) const UWCC_PWBT_MAX_WATTS: u32 = 2400;",
+        "pub(crate) const UWCC_PWDB_MAX_WATTS: u32 = 800;",
+        "pub(crate) const UWCC_DEADMAN_MIN_MS: u32 = 5000;",
+        "pub(crate) const UWCC_DEADMAN_MAX_MS: u32 = 30000;",
+        "pub(crate) const UWCC_DEADMAN_DEFAULT_MS: u32 = 15000;",
+    ];
+    for needle in expected_rust_consts {
+        assert!(
+            validation_gen_rs.contains(needle),
+            "missing Rust validation constant `{needle}` in kernel/uwcc-rs/src/validation_gen.rs"
+        );
+    }
+
+    assert!(
+        acpi_shim_c.contains("UWCC_DEADMAN_MIN_MS")
+            && acpi_shim_c.contains("UWCC_DEADMAN_MAX_MS")
+            && acpi_shim_c.contains("UWCC_SMRW_MAX_LEN"),
+        "acpi_shim.c must reference shared UAPI bounds from uwcc.h"
+    );
+}

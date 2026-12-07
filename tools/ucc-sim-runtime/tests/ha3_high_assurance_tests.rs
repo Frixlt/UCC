@@ -52,21 +52,41 @@ fn ha3_03_mode_a_det_rng_and_snapshot_golden_kat() {
             SimEventPayload::SensorSample,
         )
         .expect("schedule sensor sample");
+        rt.schedule(
+            2_500_000_000,
+            SimPhase::OracleAudit,
+            0,
+            3,
+            SimEventPayload::OracleAudit,
+        )
+        .expect("schedule oracle audit");
         let v = rt.run_until(3_000_000_000);
-        assert!(
-            !matches!(
-                v,
-                Verdict::Violation { .. } | Verdict::InfrastructureError { .. }
-            ),
-            "KAT scenario must not fail with {v:?}"
+        assert_eq!(
+            v,
+            Verdict::Pass,
+            "KAT scenario with OracleAudit must produce Verdict::Pass, got {v:?}"
         );
         rt.snapshot().digest_sha256_hex()
     };
 
+    const EXPECTED_RNG_KAT: [u64; 8] = [
+        0x3C05_425B_BECB_C3E9,
+        0x7920_05E4_BE90_29B6,
+        0xA42B_4240_AA80_2CD0,
+        0x5F6D_CE27_C102_3A11,
+        0x5D92_29DE_E3E2_502E,
+        0x5C5D_6E1C_3A96_477A,
+        0x6E53_78EB_5CA7_2960,
+        0xF662_5D04_8F6E_38B1,
+    ];
+    const EXPECTED_SNAPSHOT_DIGEST: &str =
+        "af4ba85eb1e2e9475ebf4a981221c205a36f687e838a3f472e2d6853bbb39892";
+    assert_eq!(seq_a.as_slice(), &EXPECTED_RNG_KAT);
+
     let d1 = run_scenario();
     let d2 = run_scenario();
     assert_eq!(d1, d2);
-    assert_eq!(d1.len(), 64);
+    assert_eq!(d1, EXPECTED_SNAPSHOT_DIGEST);
 }
 
 #[test]
@@ -382,7 +402,13 @@ fn ha3_12_accelerated_virtual_soak_bounded_memory_and_determinism() {
         );
     }
     let verdict = rt.run_until(2_000 * 50_000_000);
-    assert!(!matches!(verdict, Verdict::Violation { .. }));
+    assert!(
+        !matches!(
+            verdict,
+            Verdict::Violation { .. } | Verdict::InfrastructureError { .. }
+        ),
+        "SOAK-01..04 must not trigger safety or infrastructure errors, got {verdict:?}"
+    );
     assert!(bb.used_bytes() <= bb.config().max_bytes);
     assert_eq!(rt.scheduler.total_dispatched(), 2_000);
 

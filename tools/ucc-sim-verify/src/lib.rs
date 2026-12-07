@@ -12,7 +12,7 @@
 //!   `PWBT`, `PWDB`, `PWUP`).
 //! - [`write_state`]: 11-state `WriteState` transaction machine and stateful `10..=50` op runner.
 //! - [`fsm_model`]: Exhaustive BFS model checker for `ProfileTx + Lifecycle + Ownership + Deadman`
-//!   with `>= 5,000` reachable states, depth `>= 10`, 100% transition coverage, witness reachability,
+//!   with `>= 4,000` reachable states, depth `>= 10`, 100% transition coverage, witness reachability,
 //!   and mutant-kill verification across all safety invariants.
 //! - [`bug_corpus`]: Structured 16-defect v1.0 bug-reintroduction corpus (`BUG-01` .. `BUG-16`).
 

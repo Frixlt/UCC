@@ -498,7 +498,11 @@ fn evaluate_trajectory_into(
     let mut pred_peak_cpu = plant.cpu_temp_c;
     let mut obs_peak_cpu = samples[0].observed_cpu_temp_c;
     let mut prev_pred_cpu = plant.cpu_temp_c;
-    let mut deriv_errs = Vec::with_capacity(samples.len().saturating_sub(1));
+    let mut deriv_errs = if compute_metrics {
+        Vec::with_capacity(samples.len().saturating_sub(1))
+    } else {
+        Vec::new()
+    };
     let mut max_abs_deriv = 0.0f64;
 
     for win in samples.windows(2) {
@@ -706,10 +710,10 @@ fn assess_identifiability_validated(
                 for ((bc, bg), (pc, pg)) in base_preds.iter().zip(pert_preds.iter()).skip(1) {
                     let dc = pc - bc;
                     let dg = pg - bg;
-                    col.push(dc / rel_step);
-                    col.push(dg / rel_step);
                     let sc = dc / max_d;
                     let sg = dg / max_d;
+                    col.push(sc);
+                    col.push(sg);
                     sum_sq += sc * sc + sg * sg;
                 }
                 let n = (base_preds.len().saturating_sub(1)).max(1) as f64;
@@ -735,46 +739,26 @@ fn assess_identifiability_validated(
         min_s = 0.0;
     }
     let mut max_collinearity_cosine = 0.0f64;
-    let mut col_scales = [0.0f64; 8];
     for i in 0..8 {
-        col_scales[i] = jacobian_cols[i].iter().fold(0.0f64, |m, &v| m.max(v.abs()));
-    }
-    for i in 0..8 {
-        let si = col_scales[i];
-        if jacobian_cols[i].is_empty() || !si.is_finite() || si <= 1e-12 {
+        if jacobian_cols[i].is_empty() {
             continue;
         }
-        let norm_i = jacobian_cols[i]
-            .iter()
-            .map(|&v| {
-                let u = v / si;
-                u * u
-            })
-            .sum::<f64>()
-            .sqrt();
+        let norm_i = jacobian_cols[i].iter().map(|&u| u * u).sum::<f64>().sqrt();
         if !norm_i.is_finite() || norm_i <= 1e-12 {
             continue;
         }
         for j in (i + 1)..8 {
-            let sj = col_scales[j];
-            if jacobian_cols[j].len() != jacobian_cols[i].len() || !sj.is_finite() || sj <= 1e-12 {
+            if jacobian_cols[j].len() != jacobian_cols[i].len() {
                 continue;
             }
-            let norm_j = jacobian_cols[j]
-                .iter()
-                .map(|&v| {
-                    let u = v / sj;
-                    u * u
-                })
-                .sum::<f64>()
-                .sqrt();
+            let norm_j = jacobian_cols[j].iter().map(|&u| u * u).sum::<f64>().sqrt();
             if !norm_j.is_finite() || norm_j <= 1e-12 {
                 continue;
             }
             let dot: f64 = jacobian_cols[i]
                 .iter()
                 .zip(jacobian_cols[j].iter())
-                .map(|(&a, &b)| (a / si) * (b / sj))
+                .map(|(&a, &b)| a * b)
                 .sum();
             let cos = (dot / (norm_i * norm_j)).abs().min(1.0);
             if cos.is_finite() && cos > max_collinearity_cosine {

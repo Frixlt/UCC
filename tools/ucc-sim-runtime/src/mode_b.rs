@@ -61,8 +61,8 @@ enum IpcRequest {
 /// interleaving, manual-triad arming, safe-auto triad restoration, and generation fencing.
 #[must_use]
 pub fn run_mode_b_concurrent(config: ModeBConfig) -> ModeBReport {
-    let workers = config.worker_threads.max(1);
-    let ops = config.ops_per_worker.max(1);
+    let workers = config.worker_threads.clamp(1, 64);
+    let ops = config.ops_per_worker.clamp(1, 10_000);
 
     let mut ports = SimExecutionPorts::new(16);
     let mut controller = ProfileTxController::new();
@@ -142,7 +142,8 @@ pub fn run_mode_b_concurrent(config: ModeBConfig) -> ModeBReport {
                     auth.owner_generation = ports.current_generation();
                     let t_ns = clock.awake_now().as_nanos().saturating_add(1_000_000);
                     clock.advance_awake(1_000_000);
-                    let target_duty = 40 + ((worker_id * 10 + seq) % 50) as i64;
+                    let target_duty =
+                        40 + (worker_id.saturating_mul(10).saturating_add(seq) % 50) as i64;
                     let deadline =
                         OpDeadline::Awake(AwakeInstant(t_ns.saturating_add(5_000_000_000)));
                     let report = if arm_manual_triad {
@@ -240,9 +241,9 @@ pub fn run_mode_b_concurrent(config: ModeBConfig) -> ModeBReport {
     let total_requests = committed_ops + rejected_or_degraded_ops;
     let disconnect_after_seq = if ops >= 2 { ops / 2 } else { 1 };
     let expected_requests = if config.inject_abrupt_disconnect {
-        disconnect_after_seq + (workers - 1) * ops
+        disconnect_after_seq.saturating_add((workers - 1).saturating_mul(ops))
     } else {
-        workers * ops
+        workers.saturating_mul(ops)
     };
     let positive_witness = committed_ops > 0;
     let liveness_ok = total_requests == expected_requests

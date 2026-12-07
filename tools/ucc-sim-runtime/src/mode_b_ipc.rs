@@ -114,6 +114,7 @@ pub enum IpcInterleavingEventKind {
     ActionRejected,
     SessionRevokedOnDisconnect,
     SessionRevokedOnSigkill,
+    SessionRevokedOnError,
     CleanDisconnect,
 }
 
@@ -332,7 +333,7 @@ fn read_json_line_outcome<T: for<'de> Deserialize<'de>>(
             }
             let trimmed = read_buf.trim();
             if trimmed.is_empty() {
-                return IpcReadOutcome::Disconnected;
+                return IpcReadOutcome::ProtocolError("empty ipc line".to_owned());
             }
             match serde_json::from_str::<T>(trimmed) {
                 Ok(msg) => IpcReadOutcome::Message(msg),
@@ -722,18 +723,22 @@ fn handle_ipc_connection(
                     && err.message.contains("already revoked")
         );
 
-        let kind = match mode {
-            WorkerBehaviorMode::SigkillTarget => {
-                if real_disconnect && none_remaining && fenced {
-                    sigkill_cleanups.fetch_add(1, Ordering::AcqRel);
+        let kind = if !real_disconnect {
+            IpcInterleavingEventKind::SessionRevokedOnError
+        } else {
+            match mode {
+                WorkerBehaviorMode::SigkillTarget => {
+                    if none_remaining && fenced {
+                        sigkill_cleanups.fetch_add(1, Ordering::AcqRel);
+                    }
+                    IpcInterleavingEventKind::SessionRevokedOnSigkill
                 }
-                IpcInterleavingEventKind::SessionRevokedOnSigkill
-            }
-            _ => {
-                if real_disconnect && none_remaining && fenced {
-                    abrupt_disconnect_cleanups.fetch_add(1, Ordering::AcqRel);
+                _ => {
+                    if none_remaining && fenced {
+                        abrupt_disconnect_cleanups.fetch_add(1, Ordering::AcqRel);
+                    }
+                    IpcInterleavingEventKind::SessionRevokedOnDisconnect
                 }
-                IpcInterleavingEventKind::SessionRevokedOnDisconnect
             }
         };
         record_event(&events, worker_id, worker_pid, kind, active_lease_count());
@@ -761,8 +766,17 @@ pub fn run_mode_b_multiprocess_ipc(
         let mut created = None;
         for _ in 0..32 {
             let seq = NEXT_SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate =
-                std::env::temp_dir().join(format!("ucc-mode-b-ipc-{}-{seq}", std::process::id()));
+            let base_dir = std::env::temp_dir();
+            let candidate = {
+                let preferred =
+                    base_dir.join(format!("ucc-mode-b-ipc-{}-{seq}", std::process::id()));
+                if preferred.join("mode_b.sock").as_os_str().len() < 96 {
+                    preferred
+                } else {
+                    std::path::PathBuf::from("/tmp")
+                        .join(format!("ucc-mb-{}-{seq}", std::process::id()))
+                }
+            };
             match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
                 Ok(()) => {
                     created = Some(candidate);

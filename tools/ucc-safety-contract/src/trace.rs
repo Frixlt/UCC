@@ -5,49 +5,80 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum WireOptF64 {
-    Null,
-    Num(f64),
-    NonFinite(String),
-}
+const CANONICAL_QNAN_BITS: u64 = 0x7ff8_0000_0000_0000;
 
-fn serialize_canonical_opt_f64<S>(val: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    match val {
-        None => serializer.serialize_none(),
-        Some(v) if v.is_nan() => serializer.serialize_str("NaN"),
-        Some(v) if *v == f64::INFINITY => serializer.serialize_str("Infinity"),
-        Some(v) if *v == f64::NEG_INFINITY => serializer.serialize_str("-Infinity"),
-        Some(v) => {
-            let normalized = if *v == 0.0 { 0.0 } else { *v };
-            serializer.serialize_f64(normalized)
+struct CanonicalF64Visitor;
+
+impl<'de> serde::de::Visitor<'de> for CanonicalF64Visitor {
+    type Value = f64;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a finite f64 or NaN/Infinity/-Infinity string")
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<f64, E> {
+        Ok(if v == 0.0 { 0.0 } else { v })
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<f64, E> {
+        Ok(if v == 0 { 0.0 } else { v as f64 })
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<f64, E> {
+        Ok(if v == 0 { 0.0 } else { v as f64 })
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<f64, E> {
+        match v {
+            "NaN" => Ok(f64::from_bits(CANONICAL_QNAN_BITS)),
+            "Infinity" => Ok(f64::INFINITY),
+            "-Infinity" => Ok(f64::NEG_INFINITY),
+            other => Err(E::custom(format!(
+                "invalid non-finite float marker `{other}`"
+            ))),
         }
     }
 }
 
-fn deserialize_canonical_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<WireOptF64>::deserialize(deserializer)? {
-        None | Some(WireOptF64::Null) => Ok(None),
-        Some(WireOptF64::Num(v)) => Ok(Some(if v == 0.0 { 0.0 } else { v })),
-        Some(WireOptF64::NonFinite(s)) => match s.as_str() {
-            "NaN" => Ok(Some(f64::NAN)),
-            "Infinity" => Ok(Some(f64::INFINITY)),
-            "-Infinity" => Ok(Some(f64::NEG_INFINITY)),
-            other => Err(serde::de::Error::custom(format!(
-                "invalid non-finite float marker `{other}`"
-            ))),
-        },
+struct CanonicalOptF64Visitor;
+
+impl<'de> serde::de::Visitor<'de> for CanonicalOptF64Visitor {
+    type Value = Option<f64>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("null, a finite f64, or NaN/Infinity/-Infinity string")
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Option<f64>, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Option<f64>, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<f64>, D::Error> {
+        deserializer.deserialize_any(CanonicalF64Visitor).map(Some)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Option<f64>, E> {
+        CanonicalF64Visitor.visit_f64(v).map(Some)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Option<f64>, E> {
+        CanonicalF64Visitor.visit_i64(v).map(Some)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Option<f64>, E> {
+        CanonicalF64Visitor.visit_u64(v).map(Some)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Option<f64>, E> {
+        CanonicalF64Visitor.visit_str(v).map(Some)
     }
 }
 
-fn serialize_canonical_f64<S>(val: &f64, serializer: S) -> Result<S::Ok, S::Error>
+pub(crate) fn serialize_canonical_f64<S>(val: &f64, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -63,22 +94,33 @@ where
     }
 }
 
-fn deserialize_canonical_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+pub(crate) fn deserialize_canonical_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
 where
     D: Deserializer<'de>,
 {
-    match WireOptF64::deserialize(deserializer)? {
-        WireOptF64::Null => Err(serde::de::Error::custom("unexpected null for f64")),
-        WireOptF64::Num(v) => Ok(if v == 0.0 { 0.0 } else { v }),
-        WireOptF64::NonFinite(s) => match s.as_str() {
-            "NaN" => Ok(f64::NAN),
-            "Infinity" => Ok(f64::INFINITY),
-            "-Infinity" => Ok(f64::NEG_INFINITY),
-            other => Err(serde::de::Error::custom(format!(
-                "invalid non-finite float marker `{other}`"
-            ))),
-        },
+    deserializer.deserialize_any(CanonicalF64Visitor)
+}
+
+pub(crate) fn serialize_canonical_opt_f64<S>(
+    val: &Option<f64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match val {
+        None => serializer.serialize_none(),
+        Some(v) => serialize_canonical_f64(v, serializer),
     }
+}
+
+pub(crate) fn deserialize_canonical_opt_f64<'de, D>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_option(CanonicalOptF64Visitor)
 }
 
 /// Observed or commanded water-cooler pump voltage level (Domain 1: Hardware/Plant).

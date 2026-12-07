@@ -196,6 +196,7 @@ pub struct Tier1EcModel {
     ramfan_gpu_step: usize,
     pending_ramfan_magic_0: bool,
     pending_ramfan_magic_1: bool,
+    pending_ramfan_trigger: Option<u8>,
     thermal_override_active: bool,
     thermal_override_c: u8,
     thermal_release_c: u8,
@@ -236,6 +237,7 @@ impl Tier1EcModel {
             ramfan_gpu_step: 0,
             pending_ramfan_magic_0: false,
             pending_ramfan_magic_1: false,
+            pending_ramfan_trigger: None,
             thermal_override_active: false,
             thermal_override_c: DEFAULT_THERMAL_OVERRIDE_C,
             thermal_release_c: DEFAULT_THERMAL_RELEASE_C,
@@ -384,7 +386,8 @@ impl Tier1EcModel {
             let trig = if addr == ec_reg::RAMFAN_FACTORY_TRIGGER {
                 effective_next
             } else {
-                self.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_TRIGGER)
+                self.pending_ramfan_trigger
+                    .unwrap_or_else(|| self.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_TRIGGER))
             };
             m0_ready && m1_ready && (1..=7).contains(&trig)
         };
@@ -393,9 +396,14 @@ impl Tier1EcModel {
         // (prevents both AllZeroFanTable and hysteresis/sentinel corruption).
         let ramfan_latched =
             (self.read_reg_unchecked(ec_reg::AP_OEM_6) & ec_bits::RAMFAN_LATCH_BIT) != 0;
+        let is_latched_factory_trigger = ramfan_latched
+            && !completes_factory_reload
+            && addr == ec_reg::RAMFAN_FACTORY_TRIGGER
+            && (1..=7).contains(&effective_next);
         if ramfan_latched
             && !completes_factory_reload
             && !is_factory_magic
+            && !is_latched_factory_trigger
             && (ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END).contains(&addr)
         {
             let off = usize::from(addr - ec_reg::RAMFAN_CPU_UP_BASE);
@@ -430,8 +438,12 @@ impl Tier1EcModel {
             self.pending_ramfan_magic_0 = effective_next == 0xFD;
         } else if addr == ec_reg::RAMFAN_FACTORY_MAGIC_1 {
             self.pending_ramfan_magic_1 = effective_next == 0xC9;
+        } else if is_latched_factory_trigger {
+            self.pending_ramfan_trigger = Some(effective_next);
+        } else if addr == ec_reg::RAMFAN_FACTORY_TRIGGER {
+            self.pending_ramfan_trigger = None;
         }
-        if !is_factory_magic {
+        if !is_factory_magic && !is_latched_factory_trigger {
             let _ = self
                 .xram
                 .write(addr, effective_next)
@@ -510,6 +522,7 @@ impl Tier1EcModel {
         if completes_factory_reload {
             self.pending_ramfan_magic_0 = false;
             self.pending_ramfan_magic_1 = false;
+            self.pending_ramfan_trigger = None;
             self.write_ramfan_table_internal(&RamFanTable::default())?;
             self.ramfan_cpu_step = 0;
             self.ramfan_gpu_step = 0;
@@ -1451,6 +1464,118 @@ mod tests {
                 host_register_masks(addr),
                 expected,
                 "SSOT parity mismatch at XRAM 0x{addr:04X}"
+            );
+        }
+
+        // Cross-check directly against live `specs/hardware/uniwill/n133mro62.toml` so SSOT drift fails immediately.
+        let ssot_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../specs/hardware/uniwill/n133mro62.toml");
+        let ssot_text = std::fs::read_to_string(&ssot_path)
+            .expect("read specs/hardware/uniwill/n133mro62.toml");
+        let parse_hex_u16 = |s: &str| -> u16 {
+            let trimmed = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+            u16::from_str_radix(trimmed, 16).expect("valid hex u16 in n133mro62.toml")
+        };
+        let mut ssot_writable = std::collections::BTreeSet::<u16>::new();
+        let mut ssot_rmw = std::collections::BTreeMap::<u16, (u8, u8)>::new();
+        let mut section = "";
+        let mut cur_start: Option<u16> = None;
+        let mut cur_end: Option<u16> = None;
+        let mut cur_addr: Option<u16> = None;
+        let mut cur_wmask: Option<u8> = None;
+        let mut cur_fclear: Option<u8> = None;
+        let flush = |sec: &str,
+                     s: &mut Option<u16>,
+                     e: &mut Option<u16>,
+                     a: &mut Option<u16>,
+                     wm: &mut Option<u8>,
+                     fc: &mut Option<u8>,
+                     wset: &mut std::collections::BTreeSet<u16>,
+                     rmap: &mut std::collections::BTreeMap<u16, (u8, u8)>| {
+            if sec == "ec_write_range" {
+                if let (Some(st), Some(en)) = (s.take(), e.take()) {
+                    for addr in st..=en {
+                        if (0x0400..=0x0FFF).contains(&addr) {
+                            wset.insert(addr);
+                        }
+                    }
+                }
+            } else if sec == "ec_rmw_rule" {
+                if let (Some(addr), Some(w), Some(f)) = (a.take(), wm.take(), fc.take()) {
+                    if (0x0400..=0x0FFF).contains(&addr) {
+                        rmap.insert(addr, (w, f));
+                    }
+                }
+            }
+            *s = None;
+            *e = None;
+            *a = None;
+            *wm = None;
+            *fc = None;
+        };
+        for raw_line in ssot_text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("[[") || line.starts_with('[') {
+                flush(
+                    section,
+                    &mut cur_start,
+                    &mut cur_end,
+                    &mut cur_addr,
+                    &mut cur_wmask,
+                    &mut cur_fclear,
+                    &mut ssot_writable,
+                    &mut ssot_rmw,
+                );
+                section = line.trim_matches(|c| c == '[' || c == ']');
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                match (section, k) {
+                    ("ec_write_range", "start") => cur_start = Some(parse_hex_u16(v)),
+                    ("ec_write_range", "end") => cur_end = Some(parse_hex_u16(v)),
+                    ("ec_rmw_rule", "addr") => cur_addr = Some(parse_hex_u16(v)),
+                    ("ec_rmw_rule", "write_mask") => cur_wmask = Some(parse_hex_u16(v) as u8),
+                    ("ec_rmw_rule", "force_clear_mask") => {
+                        cur_fclear = Some(parse_hex_u16(v) as u8)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        flush(
+            section,
+            &mut cur_start,
+            &mut cur_end,
+            &mut cur_addr,
+            &mut cur_wmask,
+            &mut cur_fclear,
+            &mut ssot_writable,
+            &mut ssot_rmw,
+        );
+        assert!(
+            !ssot_writable.is_empty() && !ssot_rmw.is_empty(),
+            "parsed n133mro62.toml must contain ec_write_range and ec_rmw_rule entries"
+        );
+        for addr in 0x0400u16..=0x0FFFu16 {
+            if addr == XRAM_REG_FAN_TARGET_DUTY {
+                continue;
+            }
+            let expected_from_toml = if let Some(&masks) = ssot_rmw.get(&addr) {
+                Some(masks)
+            } else if ssot_writable.contains(&addr) {
+                Some((0xFF, 0x00))
+            } else {
+                None
+            };
+            assert_eq!(
+                host_register_masks(addr),
+                expected_from_toml,
+                "live n133mro62.toml parity mismatch at XRAM 0x{addr:04X}"
             );
         }
 

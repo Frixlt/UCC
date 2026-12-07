@@ -246,8 +246,29 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
         });
     }
 
-    // 5. C05 Ownership fencing (Production / Ownership)
+    // 5. C05 Ownership fencing (Real `SimExecutionPorts::dispatch` + Oracle)
     {
+        use ucc_sim_runtime::ports::{
+            AuthToken, CommandPort, DispatchReject, EffectCommand, SimExecutionPorts, WriteOrigin,
+        };
+        let mut ports = SimExecutionPorts::new(5);
+        let stale_auth = AuthToken {
+            principal: "stale-mut-05".to_owned(),
+            owner_generation: 0,
+            authorized: true,
+        };
+        let cmd = EffectCommand {
+            tx_id: 1,
+            resource: ResourceKey::FanMode,
+            target_value: ResourceValue::Int(1),
+            deadline: OpDeadline::Awake(AwakeInstant(5_000_000_000)),
+            origin: WriteOrigin::Normal(1),
+            lane: "fan".to_owned(),
+        };
+        let port_fenced = matches!(
+            ports.dispatch(cmd, &stale_auth),
+            Err(DispatchReject::StaleGeneration { .. })
+        );
         let mut m = base.clone();
         m.ownership_events[0].writer_generation = 0;
         let rep = oracle.evaluate(&m);
@@ -255,9 +276,10 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
             id: "MUT-05-STALE-OWNER-GEN",
             class: MutationClass::Production,
             category: Ha309Category::C05OwnershipFencing,
-            killed: rep
-                .violations
-                .contains(&InvariantId::from(INV_CTRL_OWNERSHIP_FENCING)),
+            killed: port_fenced
+                && rep
+                    .violations
+                    .contains(&InvariantId::from(INV_CTRL_OWNERSHIP_FENCING)),
         });
     }
 
@@ -466,12 +488,32 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
 
     // 14. C14 Simulator determinism / WorldSnapshot SHA-256 drift detection (Simulator)
     {
-        let rt_a = SimRuntime::new(42, "mut_14_det");
-        let rt_b = SimRuntime::new(42, "mut_14_det");
-        let rt_drifted = SimRuntime::new(43, "mut_14_det");
-        let d_a = rt_a.snapshot().digest_sha256_hex();
-        let d_b = rt_b.snapshot().digest_sha256_hex();
-        let d_mut = rt_drifted.snapshot().digest_sha256_hex();
+        let run_sim = |seed: u64| -> String {
+            let mut rt = SimRuntime::new(seed, "mut_14_det");
+            rt.schedule(
+                1_000_000_000,
+                SimPhase::PlantStep,
+                0,
+                1,
+                SimEventPayload::ThermalPlantStep {
+                    dt_ns: 500_000_000,
+                    power_w: 80.0,
+                },
+            )
+            .unwrap();
+            let _ = rt.run_until(2_000_000_000);
+            let _ = rt.execute_profile_tx(
+                &[ProfileTxStep {
+                    resource: ResourceKey::FanDuty(0),
+                    target_value: ResourceValue::Int(65),
+                }],
+                OpDeadline::Awake(AwakeInstant(5_000_000_000)),
+            );
+            rt.snapshot().digest_sha256_hex()
+        };
+        let d_a = run_sim(42);
+        let d_b = run_sim(42);
+        let d_mut = run_sim(43);
         results.push(MutantResult {
             id: "MUT-14-SIM-SNAPSHOT-DRIFT",
             class: MutationClass::Simulator,

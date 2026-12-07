@@ -117,6 +117,7 @@ pub struct SimEvent {
 
 /// Errors produced when scheduling events.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SchedulerError {
     #[error("retro-event rejected: attempted t_ns={attempted_t_ns} phase={attempted_phase:?} at frontier t_ns={frontier_t_ns} phase={frontier_phase:?}")]
     RetroEvent {
@@ -160,13 +161,16 @@ impl SchedulerState {
             ));
         }
         if let Some(frontier) = self.causal_frontier {
-            if let Some(&next_seq) = self.source_seqs.get(&frontier.source_id) {
-                if next_seq <= frontier.seq {
-                    return Err(format!(
-                        "invalid SchedulerState: source_seqs[{}]={} <= causal_frontier.seq={}",
-                        frontier.source_id, next_seq, frontier.seq
-                    ));
-                }
+            let next_seq = self
+                .source_seqs
+                .get(&frontier.source_id)
+                .copied()
+                .unwrap_or(0);
+            if next_seq <= frontier.seq {
+                return Err(format!(
+                    "invalid SchedulerState: source_seqs[{}]={} <= causal_frontier.seq={}",
+                    frontier.source_id, next_seq, frontier.seq
+                ));
             }
         }
         let mut prev_key: Option<EventKey> = None;
@@ -229,7 +233,7 @@ impl DeterministicScheduler {
             causal_frontier: None,
             source_seqs: BTreeMap::new(),
             same_time_count: 0,
-            max_same_time_microsteps,
+            max_same_time_microsteps: max_same_time_microsteps.max(1),
             retro_policy,
             total_dispatched: 0,
         }

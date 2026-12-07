@@ -52,7 +52,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 
 - **Mode A (Bit-Exact Deterministic)**: `#![forbid(unsafe_code)]`, `clippy::disallowed_types = "deny"` (zero `HashMap`/`HashSet`), zero `SystemTime::now()`/`Instant::now()` in Mode A simulation logic (wall-clock `Instant::now()` is confined strictly to `mode_b_ipc.rs` IPC timeouts and benchmarks), canonical `-0.0 -> 0.0` float serialization, streaming FIPS-180-4 SHA-256 `WorldSnapshot` digests, and pinned golden KATs (`ha3_03_mode_a_det_rng_and_snapshot_golden_kat`).
 - **Mode B (Real Multi-Process Native IPC)**: Live `UnixListener`/`UnixStream` child workers communicating with production `ucc-daemon-core::ActionExecutor` + `LeaseManager`, hardened with `env_clear()`, `MAX_IPC_LINE_BYTES = 64 KiB`, and `normal_workers.clamp(1, 32)`. Non-deterministic OS scheduling interleavings are witnessed and SHA-256 digested.
-- **Mode C (Statistical Monte Carlo Ensemble)**: `ha3_03_mode_c_statistical_monte_carlo_ensemble` executes 32 independent seeded power-perturbation runs (`DetRng::from_seed_and_label`) and computes mean, standard deviation, 95% confidence interval half-width, and p95 tail temperature.
+- **Mode C (In-Process Statistical Monte Carlo Ensemble vs HIL `STAND.MODE-C`)**: `ha3_03_mode_c_statistical_monte_carlo_ensemble` executes 32 independent seeded power-perturbation runs (`DetRng::from_seed_and_label`) in-process and computes mean, standard deviation, 95% confidence interval half-width, and p95 tail temperature. Hardware-in-the-loop `STAND.MODE-C` (real physical hardware target validation) remains `BLOCKED` on external HIL.
 
 ---
 
@@ -88,7 +88,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 | :--- | :--- | :--- |
 | MCS-51 255-opcode ISA, cycle counts, PSW (`CY/AC/OV/P`), `0xA5` fail-closed | **CONFIRMED** | Exhaustive `match`, differential `It5571Vm` vs `Tier2It5571Vm` parity verified on `cleanroom_ec_8051.asm` |
 | Timer 0 Mode 3 + Timer 1 free-run & SMFI SPI Follow Mode CS# (`0xFE`) | **CONFIRMED** | Fixed in `tier2_it5571.rs` and covered by unit tests |
-| `specs/hardware/uniwill/n133mro62.toml` <-> `kernel/uwcc-rs/src/validation_gen.rs` <-> `kernel/uwcc-rs/src/validation.rs` | **CONFIRMED** | Zero-diff + exhaustive 65,536 x 256 parity test (`23/23` `ucc-spec-gen` tests PASS) |
+| `specs/hardware/uniwill/n133mro62.toml` <-> `kernel/uwcc-rs/src/validation_gen.rs` <-> `kernel/uwcc-rs/src/validation.rs` | **CONFIRMED** | Zero-diff + exhaustive 65,536 x 256 parity test (`24/24` `ucc-spec-gen` tests PASS) |
 | `Tier1EcModel` window (`0x0400..=0x0FFF`) vs legacy PWM `0x1804`/`0x1809` | **KNOWN BOUNDARY** | `Tier1EcModel` models `0x0400..=0x0FFF` XRAM; legacy `0x1804`/`0x1809` remain outside Tier 1 |
 | IT5571 SoC peripherals (`INTC`, `KBC`, `PMC1..5`, `GPIO`, `PWM/Tach`, `ADC`, `SMBus`, `ETWD`, `eSPI/PECI`), `MPAGE`/`MCCR`, extended SFRs | **UNKNOWN / UNVERIFIED** | Flat XDATA RAM without hardware FSMs; requires OEM datasheet / HIL |
 | Dynamic OEM ROM runtime thermal/fan loop beyond 9 static ID/cap bytes | **UNVERIFIED (HIL-gated)** | `tier2-oem-runner` validates 9 static bytes against out-of-repo HIL snapshot |
@@ -114,7 +114,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 - **Total Categories Covered**: **15 / 15** (`C01`–`C15`)
 - **Target Classes Covered**: **3 / 3** (`Production`: 9 mutants, `Simulator`: 5 mutants, `Oracle`: 1 compound mutant covering null-exec bypass & limit weakening)
 - **Kill Rate**: **15 / 15 killed (100%), 0 survivors**
-- **Complement**: `bug_reintroduction.rs` (**17/17 PASS**), `exhaustive_fsm.rs` (**2/2 PASS**, every FSM invariant kills >=1 mutant), `property_tests.rs` (**8/8 PASS**).
+- **Complement**: `bug_reintroduction.rs` (**17/17 PASS**), `exhaustive_fsm.rs` (**2/2 PASS**, every FSM invariant kills >=1 mutant), `property_tests.rs` (**9/9 PASS**).
 
 ---
 
@@ -148,7 +148,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 
 - **Traceability Inventory (`1.2.0` release: 47 total requirements = `11 M16.*` + `36 STAND.*`)**:
   - **All 47 `1.2.0` requirements currently remain `status = "open"` (`evidence_status = "required"`) in `docs/architecture/REQUIREMENTS_TRACEABILITY.toml`:**
-  - **Code Ready (awaiting Agent 4 E6 signing / review)**: 31 requirements = **25 automated** (`STAND.TIER0`, `STAND.TIER1`, `STAND.ORACLE`, `STAND.TRACE`, `STAND.INTEGRATION`, `STAND.DIFF`, `STAND.MODE-B`, `STAND.GRAPH`, `STAND.TOOLS`, and `M16.*` core/contract/daemon-core checks) + **6 `G-E6` hardware-evidence-review items** (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`, each requiring `repository + hardware evidence review` before signing).
+  - **Code Ready (awaiting Agent 4 E6 signing / review)**: 31 requirements = **25 automated** (15 Agent 3 `STAND.*`: `STAND.MODE-A`, `STAND.MODE-B`, `STAND.TIER0`, `STAND.TIER1`, `STAND.ORACLE`, `STAND.FAULTS`, `STAND.REPLAY`, `STAND.SNAPSHOT`, `STAND.TIME-TRAVEL`, `STAND.TRACE`, `STAND.DIFF`, `STAND.COVERAGE`, `STAND.INTEGRATION`, `STAND.GRAPH`, `STAND.TOOLS`; 6 Agent 1/2 `M16.*` core/contract/daemon-core checks: `M16.CORE`, `M16.STATE`, `M16.PORTS`, `M16.TRANS`, `M16.LEASES`, `M16.IPC`; plus 4 out-of-scope UI/CLI/migration items owned by Agent 1/2: `STAND.GUI`, `STAND.TUI`, `M16.MIGRATE`, `M16.CLI`) + **6 `G-E6` hardware-evidence-review items** (`STAND.INGEST`, `STAND.ANALYZE`, `STAND.VERIFY`, `STAND.SPEC`, `STAND.EVIDENCE`, `STAND.TRUSTED-E6`, each requiring `repository + hardware evidence review` before signing).
   - **Stale Signed E6 Artifacts (require re-signing on current HEAD)**: 2 (`STAND.TIER2` @ `54810e2c`, `STAND.DRIVER` @ `695998f4`).
   - **Explicitly `BLOCKED` on External Hardware / OS / Runtime**: 14 (7 pure/numerical/workload HIL [`STAND.MODE-C`, `STAND.PM`, `STAND.PLANT`, `STAND.CAL`, `STAND.ENVELOPE`, `STAND.PERIPH`, `STAND.INPUT`] + 2 kernel/driver+HIL [`M16.ARBITER`, `M16.LINUX-DEADMAN`] + 5 VM/Windows/7-day canary [`STAND.LINUX`, `STAND.ISOLATION`, `STAND.WINDOWS`, `M16.WIN-PREVIEW-SAFETY`, `STAND.CANARY`]).
 - **Residual Risks**:

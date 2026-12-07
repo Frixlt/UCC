@@ -141,6 +141,7 @@ pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), Va
         0x07B9 if (val & 0x7F) != 0 && ((val & 0x7F) < 20 || (val & 0x7F) > 100) => {
             Err(ValidationError::InvalidArgument)
         }
+        0x07D0 if val > 100 => Err(ValidationError::InvalidArgument),
         0x1804 | 0x1809 if val > UWCC_FAN_DUTY_MAX_RAW => Err(ValidationError::InvalidArgument),
         _ => Ok(()),
     }
@@ -282,6 +283,7 @@ pub(crate) struct DeadmanState {
     armed: bool,
     tripped: bool,
     suspending: bool,
+    rebooting: bool,
     shutting_down: bool,
     restore_pending: bool,
 }
@@ -300,6 +302,7 @@ impl DeadmanState {
             armed: false,
             tripped: false,
             suspending: false,
+            rebooting: false,
             shutting_down: false,
             restore_pending: false,
         }
@@ -345,7 +348,7 @@ impl DeadmanState {
     ) -> Result<(u64, u32), DeadmanError> {
         let _ = UWCC_DEADMAN_MAX_GEN_JUMP;
         let eff_timeout = Self::validate_timeout_ms(timeout_ms)?;
-        if self.suspending || self.shutting_down {
+        if self.suspending || self.rebooting || self.shutting_down {
             return Err(DeadmanError::Busy);
         }
         if caller_owner_generation != 0 || seq == u64::MAX {
@@ -392,7 +395,7 @@ impl DeadmanState {
         now_ns: u64,
     ) -> Result<u32, DeadmanError> {
         let eff_timeout = Self::validate_timeout_ms(timeout_ms)?;
-        if self.suspending || self.shutting_down {
+        if self.suspending || self.rebooting || self.shutting_down {
             return Err(DeadmanError::Busy);
         }
         if self.tripped || self.restore_pending {
@@ -457,11 +460,12 @@ impl DeadmanState {
     }
 
     /// Transitions the state machine on `SYS_RESTART` / `SYS_HALT` / `SYS_POWER_OFF`
-    /// (`uwcc_reboot_notify`: closes admission via `suspending = true` while keeping
-    /// `shutting_down = false` so deferred restore retries are not suppressed).
+    /// (`uwcc_reboot_notify`: permanently closes admission via sticky `rebooting = true`
+    /// immune to `on_resume()`, while keeping `shutting_down = false` so deferred restore
+    /// retries are not suppressed).
     #[inline]
     pub(crate) fn on_reboot(&mut self) {
-        self.suspending = true;
+        self.rebooting = true;
         self.owner_id = None;
         self.armed = false;
         self.tripped = true;
@@ -513,7 +517,7 @@ impl DeadmanState {
         val: u8,
         now_ns: u64,
     ) -> Result<(), DeadmanError> {
-        if self.suspending || self.shutting_down {
+        if self.suspending || self.rebooting || self.shutting_down {
             return Err(DeadmanError::Busy);
         }
         if is_safe_fan_auto_write(addr, val) {
@@ -554,6 +558,11 @@ impl DeadmanState {
     #[inline]
     pub(crate) const fn is_suspending(&self) -> bool {
         self.suspending
+    }
+
+    #[inline]
+    pub(crate) const fn is_rebooting(&self) -> bool {
+        self.rebooting
     }
 
     #[inline]
@@ -1416,12 +1425,19 @@ mod tests {
             Err(DeadmanError::Stale)
         );
 
-        // Reboot closes admission via suspending=true while scheduling restore_pending=true.
+        // Reboot permanently closes admission via sticky rebooting=true (immune to on_resume())
+        // while scheduling restore_pending=true.
         dm.on_restore_complete();
         dm.on_reboot();
-        assert!(dm.is_suspending());
+        assert!(dm.is_rebooting());
         assert!(dm.is_restore_pending());
         assert!(!dm.is_shutting_down());
+        dm.on_resume();
+        assert!(dm.is_rebooting());
+        assert_eq!(
+            dm.claim(nz(11), 0, 0, 15_000, t0 + 6_500),
+            Err(DeadmanError::Busy)
+        );
 
         // Module exit / shutdown permanently closes admission and clears restore_pending.
         dm.on_shutdown();

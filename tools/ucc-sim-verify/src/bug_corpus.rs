@@ -281,12 +281,21 @@ fn check_bug_07_pump_v12_blocked(inject_bug: bool) -> Result<(), String> {
 
     let code = if inject_bug { 1i32 } else { 0i32 };
     let level = if inject_bug { 4u8 } else { 3u8 };
-    PumpVoltage::from_discrete_code(code)
-        .map_err(|e| format!("BUG-07 caught: PumpVoltage::from_discrete_code({code}): {e}"))?;
-    PumpPoint::new(60, level)
-        .validate()
-        .map_err(|e| format!("BUG-07 caught: PumpPoint::new(60, {level}).validate(): {e}"))?;
-    Ok(())
+    let code_res = PumpVoltage::from_discrete_code(code);
+    let point_res = PumpPoint::new(60, level).validate();
+
+    if inject_bug {
+        match (code_res, point_res) {
+            (Err(e1), Err(e2)) => Err(format!(
+                "BUG-07 caught by both validators: discrete={e1}; point={e2}"
+            )),
+            _ => Ok(()),
+        }
+    } else {
+        code_res.map_err(|e| format!("clean discrete code failed: {e}"))?;
+        point_res.map_err(|e| format!("clean pump point failed: {e}"))?;
+        Ok(())
+    }
 }
 
 /// BUG-08: `enable_logo` left enabled on `(0, 0, 0)` RGB fallback — backed by `domain_guards::resolve_logo_enable`.
@@ -413,22 +422,56 @@ fn check_bug_12_nvml_stale_cache_after_resume(inject_bug: bool) -> Result<(), St
 
 /// BUG-13: False `RolledBack` reported when `OutcomeUnknown` occurred.
 fn check_bug_13_false_rolled_back_on_unknown(inject_bug: bool) -> Result<(), String> {
-    use crate::write_state::{ReconcileOutcome, WriteOp, WriteState, WriteStateMachine};
-    use ucc_core::execution::WriteState as CoreWriteState;
-
-    let mut sm = WriteStateMachine::new();
-    sm.apply(WriteOp::Dispatch);
-    sm.apply(WriteOp::Dispatch); // -> Dispatched
-    sm.apply(WriteOp::Timeout); // -> OutcomeUnknown (epoch_uncertain_taint = true)
-
-    let shadow_state = sm.apply(WriteOp::Reconcile(ReconcileOutcome::ConfirmedRolledBack));
-    let classified_state = if inject_bug {
-        CoreWriteState::ConfirmedNotApplied
-    } else {
-        CoreWriteState::OutcomeUnknown
+    use crate::fsm_model::{
+        next_transitions, FsmAction, FsmMutant, FsmState, SafetyInvariant, TxPhase,
     };
-    if shadow_state == WriteState::RolledBack || classified_state.allows_rolled_back_outcome() {
-        return Err("BUG-13 caught: false RolledBack reported after OutcomeUnknown".to_string());
+    use ucc_core::execution::WriteState as CoreWriteState;
+    use ucc_sim_runtime::{
+        AwakeInstant, FaultKind, FaultPoint, OpDeadline, ProfileTxStep, ResourceKey, ResourceValue,
+        SimRuntime, TxOutcome,
+    };
+
+    let mut rt = SimRuntime::new(1313, "bug13_runtime");
+    rt.faults.add_rule(
+        Some(ResourceKey::FanDuty(0).canonical_label().into_owned()),
+        FaultPoint::AfterEffectBeforeAck,
+        FaultKind::OutcomeUnknown,
+        None,
+    );
+    let tx = rt.execute_profile_tx(
+        &[ProfileTxStep {
+            resource: ResourceKey::FanDuty(0),
+            target_value: ResourceValue::Int(70),
+        }],
+        OpDeadline::Awake(AwakeInstant(5_000_000_000)),
+    );
+    if tx.outcome == TxOutcome::RolledBack
+        || CoreWriteState::OutcomeUnknown.allows_rolled_back_outcome()
+    {
+        return Err(
+            "BUG-13 caught: controller or ucc_core allowed RolledBack after OutcomeUnknown"
+                .to_string(),
+        );
+    }
+
+    let mut st = FsmState::initial();
+    st.tx = TxPhase::RollingBack;
+    st.tx_had_uncertain = true;
+    let mutant = if inject_bug {
+        FsmMutant::AllowFalseRolledBackAfterUnknown
+    } else {
+        FsmMutant::None
+    };
+    let mut transitions = Vec::new();
+    next_transitions(st, mutant, &mut transitions);
+    for (act, next_st) in transitions {
+        if act == FsmAction::TxRollbackAck
+            && !SafetyInvariant::Inv1NoFalseRolledBack.holds(&next_st)
+        {
+            return Err(
+                "BUG-13 caught: false RolledBack transition after OutcomeUnknown".to_string(),
+            );
+        }
     }
     Ok(())
 }
@@ -565,8 +608,17 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         errors.push(e.to_string());
     }
 
+    if inject_bug {
+        if errors.len() == 3 {
+            return Err(format!(
+                "BUG-15 caught by all 3 detectors: {}",
+                errors.join("; ")
+            ));
+        }
+        return Ok(());
+    }
     if !errors.is_empty() {
-        return Err(format!("BUG-15 caught: {}", errors.join("; ")));
+        return Err(format!("BUG-15 clean path failed: {}", errors.join("; ")));
     }
 
     Ok(())

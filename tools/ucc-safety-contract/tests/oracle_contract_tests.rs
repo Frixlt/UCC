@@ -1941,3 +1941,187 @@ fn ha3_oracle_covers_extended_monotonicity_causality_heartbeat_c03_and_disabled_
     }];
     assert_eq!(oracle.evaluate(&single_dm).verdict, Verdict::Pass);
 }
+
+#[test]
+fn ha3_oracle_covers_remaining_negative_branches_and_limits_serde() {
+    use ucc_safety_contract::{
+        CatalogValidationError, EcWriteObservation, ObservedPumpVoltage, PowerLimitObservation,
+        SuspendLifecycleObservation, ThermalCausalityConfig, INV_HW_EC_REGISTER_WRITE_SAFETY,
+        INV_HW_POWER_LIMIT_ENVELOPE, INV_HW_THERMAL_PHYSICAL_CAUSALITY,
+        INV_TIME_DEADMAN_FAIL_CLOSED, INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
+    };
+
+    let oracle = FourWayOracle::default();
+
+    // 1. Rejected tx with ConfirmedApplied or OutcomeUnknown entry is a Violation.
+    for bad_state in [
+        ContractWriteState::ConfirmedApplied,
+        ContractWriteState::OutcomeUnknown,
+    ] {
+        let mut t = clean_baseline_trace();
+        t.tx_records[0].reported_outcome = ContractTxOutcome::Rejected;
+        t.tx_records[0].entry_states = vec![bad_state];
+        assert!(oracle
+            .evaluate(&t)
+            .violations
+            .contains(&InvariantId::from(INV_CTRL_NO_FALSE_ROLLED_BACK)));
+    }
+
+    // 2. Single-summary deadman backward coverage: exceeding elapsed window or missing budget fails closed.
+    for (budget, lease_ms) in [
+        (None, 4_000u64),
+        (
+            Some(DeadmanBudget {
+                t_deadman_ms: 5_000,
+                latency_to_safe_ms: 500,
+                uncertainty_ms: 500,
+                thermal_margin_ms: 10_000,
+            }),
+            4_500u64, // elapsed_armed_ms = 500ms < delta 1000ms
+        ),
+    ] {
+        let mut t = clean_baseline_trace();
+        t.samples = vec![PlantSample {
+            timestamp_ns: 1_000_000_000,
+            cpu_temp_c: Some(50.0),
+            gpu_temp_c: Some(45.0),
+            fan_duty_pct: Some(50),
+            fan_manual_mode: true,
+            pump_voltage: Some(ObservedPumpVoltage::V8),
+            thermal_safety_fallback_active: false,
+        }];
+        t.deadman_observations = vec![DeadmanObservation {
+            timestamp_ns: 2_000_000_000,
+            deadman_state: DeadmanState::Armed {
+                lease_remaining_ms: lease_ms,
+            },
+            budget,
+            manual_fan_requested_or_active: true,
+        }];
+        assert!(oracle
+            .evaluate(&t)
+            .violations
+            .contains(&InvariantId::from(INV_TIME_DEADMAN_FAIL_CLOSED)));
+    }
+
+    // 3. EcWriteObservation: !allowlisted and non-zero force_clear_mask.
+    let mut ec_unlisted = clean_baseline_trace();
+    ec_unlisted.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: 1_000_000,
+        addr: 0x0751,
+        value: 0x00,
+        allowlisted: false,
+        forbidden_bits_mask: 0x00,
+        force_clear_mask: 0x00,
+    }];
+    assert!(oracle
+        .evaluate(&ec_unlisted)
+        .violations
+        .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)));
+
+    let mut ec_fc = clean_baseline_trace();
+    ec_fc.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: 1_000_000,
+        addr: 0x07C5,
+        value: 0x10,
+        allowlisted: true,
+        forbidden_bits_mask: 0x00,
+        force_clear_mask: 0x10,
+    }];
+    assert!(oracle
+        .evaluate(&ec_fc)
+        .violations
+        .contains(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY)));
+
+    // 4. PowerLimitObservation: pl1_watts == 0 and pwup_level > 7.
+    let mut pwr_zero = clean_baseline_trace();
+    pwr_zero.extended.power_limits = vec![PowerLimitObservation {
+        timestamp_ns: 1_000_000,
+        pl1_watts: 0,
+        pl2_watts: 80,
+        pl4_watts: 120,
+        max_platform_pl4_watts: 150,
+        pwup_level: Some(3),
+    }];
+    assert!(oracle
+        .evaluate(&pwr_zero)
+        .violations
+        .contains(&InvariantId::from(INV_HW_POWER_LIMIT_ENVELOPE)));
+
+    let mut pwr_pwup = clean_baseline_trace();
+    pwr_pwup.extended.power_limits = vec![PowerLimitObservation {
+        timestamp_ns: 1_000_000,
+        pl1_watts: 45,
+        pl2_watts: 80,
+        pl4_watts: 120,
+        max_platform_pl4_watts: 150,
+        pwup_level: Some(8),
+    }];
+    assert!(oracle
+        .evaluate(&pwr_pwup)
+        .violations
+        .contains(&InvariantId::from(INV_HW_POWER_LIMIT_ENVELOPE)));
+
+    // 5. SuspendLifecycleObservation: post-resume manual fan without claim.
+    let mut susp_post = clean_baseline_trace();
+    susp_post.extended.suspend_lifecycle = vec![SuspendLifecycleObservation {
+        timestamp_ns: 2_000_000,
+        entering_suspend: false,
+        manual_fan_active_at_sleep: false,
+        auto_restore_verified_before_sleep: true,
+        post_resume_manual_without_claim: true,
+    }];
+    assert!(oracle
+        .evaluate(&susp_post)
+        .violations
+        .contains(&InvariantId::from(INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE)));
+
+    // 6. SafetyLimits & ThermalCausalityConfig canonical serde (-0.0, NaN, +/-Inf, bad token) & validation.
+    let nan_limits = SafetyLimits {
+        cpu_temp_max_c: f64::NAN,
+        ..SafetyLimits::default()
+    };
+    assert!(matches!(
+        nan_limits.validate(),
+        Err(CatalogValidationError::InvalidLimits { .. })
+    ));
+    let inf_limits = SafetyLimits {
+        gpu_temp_max_c: f64::INFINITY,
+        ..SafetyLimits::default()
+    };
+    assert!(matches!(
+        inf_limits.validate(),
+        Err(CatalogValidationError::InvalidLimits { .. })
+    ));
+    let neg_zero_limits = SafetyLimits {
+        sensor_min_valid_temp_c: -0.0,
+        ..SafetyLimits::default()
+    };
+    let lim_json = serde_json::to_string(&neg_zero_limits).unwrap();
+    assert!(!lim_json.contains("-0.0"));
+    let lim_rt: SafetyLimits = serde_json::from_str(&lim_json).unwrap();
+    assert!(!lim_rt.sensor_min_valid_temp_c.is_sign_negative());
+    let bad_lim_json = lim_json.replace("105.0", "\"Inf\"");
+    assert!(serde_json::from_str::<SafetyLimits>(&bad_lim_json).is_err());
+
+    let cfg = ThermalCausalityConfig {
+        ambient_temp_c: -0.0,
+        ambient_tolerance_c: f64::NAN,
+        max_slew_c_per_s: f64::INFINITY,
+    };
+    let cfg_json = serde_json::to_string(&cfg).unwrap();
+    assert!(!cfg_json.contains("-0.0"));
+    assert!(cfg_json.contains("\"NaN\"") && cfg_json.contains("\"Infinity\""));
+    let cfg_rt: ThermalCausalityConfig = serde_json::from_str(&cfg_json).unwrap();
+    assert!(cfg_rt.ambient_tolerance_c.is_nan() && cfg_rt.max_slew_c_per_s.is_infinite());
+    assert!(serde_json::from_str::<ThermalCausalityConfig>(
+        r#"{"ambient_temp_c":25.0,"ambient_tolerance_c":"Inf","max_slew_c_per_s":25.0}"#
+    )
+    .is_err());
+    let mut bad_cfg_trace = clean_baseline_trace();
+    bad_cfg_trace.extended.thermal_causality = Some(cfg);
+    assert!(oracle
+        .evaluate(&bad_cfg_trace)
+        .violations
+        .contains(&InvariantId::from(INV_HW_THERMAL_PHYSICAL_CAUSALITY)));
+}

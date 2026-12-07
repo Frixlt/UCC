@@ -243,15 +243,15 @@ impl WriteStateMachine {
                 }
                 _ => {}
             },
-            WriteOp::Reconcile(outcome) => match self.state {
-                WriteState::CompensationConflict => {
-                    // C04: CompensationConflict is terminal for Reconcile; only explicit
-                    // ResetSafeAuto or ThermalOverride may leave it.
-                    self.epoch_uncertain_taint = true;
-                }
-                WriteState::OutcomeUnknown
+            WriteOp::Reconcile(outcome) if !self.suspended => match self.state {
+                WriteState::CompensationConflict
                 | WriteState::CompensationUnknown
                 | WriteState::CompensationFailed => {
+                    // C04: CompensationConflict / CompensationUnknown / CompensationFailed are
+                    // terminal for Reconcile; only explicit ResetSafeAuto or ThermalOverride leaves them.
+                    self.epoch_uncertain_taint = true;
+                }
+                WriteState::OutcomeUnknown => {
                     self.epoch_uncertain_taint = true;
                     match outcome {
                         ReconcileOutcome::ConfirmedApplied => {
@@ -302,6 +302,7 @@ impl WriteStateMachine {
                 },
                 _ => {}
             },
+            WriteOp::Reconcile(_) => {}
         }
 
         if self.state.is_uncertain_or_failed_compensation() {

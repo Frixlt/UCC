@@ -62,7 +62,15 @@ DMESG_BAD_PATTERNS = [
     "BUG: sleeping function",
     "slab-out-of-bounds",
     "use-after-free",
+    "Kernel panic",
+    "INFO: possible irq lock inversion",
+    "INFO: inconsistent lock state",
+    "INFO: suspicious RCU usage",
+    "BUG: unable to handle",
+    "NULL pointer dereference",
 ]
+MAX_QMP_BUF_BYTES = 1024 * 1024
+MAX_QMP_MESSAGES = 1000
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -338,7 +346,7 @@ def parse_and_verify_observer_log(obs_path: pathlib.Path) -> dict[str, Any]:
 
     final_c6 = ec_state.get("07C6", -1)
     final_51 = ec_state.get("0751", -1)
-    if (final_c6 & 0x04) != 0 or (final_51 & 0xC0) != 0:
+    if (final_c6 & 0x07) != 0 or (final_51 & 0xF0) != 0:
         raise RuntimeError(
             f"final EC fan state not in auto mode: 0x07C6=0x{final_c6:02x} 0x0751=0x{final_51:02x}"
         )
@@ -382,7 +390,7 @@ def qmp_suspend_wakeup_watcher(
 
     try:
         with sock:
-            sock.settimeout(None)
+            sock.settimeout(5.0)
             buf = b""
             greeted = False
             quit_sent = False
@@ -399,6 +407,10 @@ def qmp_suspend_wakeup_watcher(
                 if not chunk:
                     break
                 buf += chunk
+                if len(buf) > MAX_QMP_BUF_BYTES:
+                    with state_lock:
+                        qmp_state["error"] = f"QMP line buffer exceeded {MAX_QMP_BUF_BYTES} bytes"
+                    return
                 while b"\n" in buf:
                     raw_line, buf = buf.split(b"\n", 1)
                     line = raw_line.decode("utf-8", errors="replace").strip()
@@ -411,7 +423,9 @@ def qmp_suspend_wakeup_watcher(
                         sock.sendall(b'{"execute":"qmp_capabilities"}\n')
                         continue
                     with state_lock:
-                        qmp_state.setdefault("messages", []).append(line)
+                        msgs = qmp_state.setdefault("messages", [])
+                        if len(msgs) < MAX_QMP_MESSAGES:
+                            msgs.append(line)
                     try:
                         msg = json.loads(line)
                     except json.JSONDecodeError:
@@ -601,9 +615,10 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
                         saw_power_down = True
                     if saw_init_done and saw_power_down and done_seen_at is None:
                         done_seen_at = time.monotonic()
-                    if len(serial_lines) < MAX_SERIAL_LINES and serial_bytes + len(ln) <= MAX_SERIAL_BYTES:
+                    ln_bytes = len(ln.encode("utf-8", errors="replace"))
+                    if len(serial_lines) < MAX_SERIAL_LINES and serial_bytes + ln_bytes <= MAX_SERIAL_BYTES:
                         serial_lines.append(ln)
-                        serial_bytes += len(ln)
+                        serial_bytes += ln_bytes
                     else:
                         serial_truncated = True
 
@@ -616,22 +631,41 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
                 now = time.monotonic()
                 if obs_log.exists() and obs_log.stat().st_size > MAX_OBS_LOG_BYTES:
                     proc.kill()
-                    proc.wait(timeout=5)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                     raise RuntimeError(
                         f"observer log exceeded {MAX_OBS_LOG_BYTES}-byte live safety cap"
                     )
                 with state_lock:
                     qmp_err = qmp_state["error"]
                     done_ts = done_seen_at
+                    is_truncated = serial_truncated
                     if done_ts is not None and (now - done_ts) >= 1.5 and not qmp_state["request_quit"]:
                         qmp_state["request_quit"] = True
+                if is_truncated:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise RuntimeError(
+                        f"VM serial output exceeded cap ({MAX_SERIAL_LINES} lines / {MAX_SERIAL_BYTES} bytes)"
+                    )
                 if qmp_err:
                     proc.kill()
-                    proc.wait(timeout=5)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                     raise RuntimeError(f"QMP watcher failed during VM run: {qmp_err}")
                 if now >= deadline:
                     proc.kill()
-                    proc.wait(timeout=5)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                     serial_thread.join(timeout=2.0)
                     qmp_stop.set()
                     qmp_thread.join(timeout=2.0)
@@ -712,8 +746,10 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         if obs_log.stat().st_size > MAX_OBS_LOG_BYTES:
             raise RuntimeError(f"observer log exceeds safety bound ({MAX_OBS_LOG_BYTES} bytes)")
 
-        if not qmp_state["suspend_observed"] or not qmp_state["wakeup_observed"]:
-            raise RuntimeError(f"QMP ACPI S3 SUSPEND/WAKEUP witness incomplete: {qmp_state}")
+        with state_lock:
+            qmp_snap_final = dict(qmp_state)
+        if not qmp_snap_final["suspend_observed"] or not qmp_snap_final["wakeup_observed"]:
+            raise RuntimeError(f"QMP ACPI S3 SUSPEND/WAKEUP witness incomplete: {qmp_snap_final}")
 
         observer_summary = parse_and_verify_observer_log(obs_log)
         observer_summary["qmp_acpi_s3_suspend_observed"] = True

@@ -455,6 +455,10 @@ impl BlackBoxRingBuffer {
         }
 
         let needs_eviction = self.used_bytes.saturating_add(approx_bytes) > record_budget;
+        let required_seqs = if needs_eviction { 2 } else { 1 };
+        if self.next_seq.checked_add(required_seqs).is_none() {
+            return false;
+        }
         if needs_eviction {
             let will_add_gap = self.gaps.len() < max_gaps_for(self.config.max_bytes);
             let target_budget = if will_add_gap {

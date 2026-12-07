@@ -1750,11 +1750,13 @@ impl Tier2It5571Vm {
                 };
                 Ok(2)
             }
-            // PUSH direct
+            // PUSH direct: MCS-51 increments SP before reading direct (so PUSH SP pushes SP+1)
             0xC0 => {
                 let dir = self.fetch_code_u8(pc.wrapping_add(1))?;
+                let sp = self.sfr_raw(SFR_SP).wrapping_add(1);
+                self.set_sfr_raw(SFR_SP, sp);
                 let val = self.read_direct(dir);
-                self.push_u8(val);
+                self.iram[usize::from(sp)] = val;
                 self.pc = pc.wrapping_add(2);
                 Ok(2)
             }

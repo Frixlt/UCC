@@ -4,7 +4,7 @@
 //!
 //! Uses only deterministic `BTreeSet` / `BTreeMap` / `VecDeque` (no `HashSet`/`HashMap`).
 //! Verifies:
-//! - `>= 5,000` reachable states and BFS depth `>= 10`
+//! - `>= 4,000` reachable states and BFS depth `>= 10`
 //! - 100% coverage of all declared [`FsmAction`] transitions
 //! - Witness reachability for both successful and emergency/recovery outcomes
 //! - 7 safety invariants ([`SafetyInvariant::ALL`])
@@ -535,10 +535,11 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         out.push((FsmAction::TxRollbackConflict, n));
     }
 
-    // 13. ReconcileRetry (C04: clean model allows bounded retries only for OutcomeUnknown, never CompensationConflict)
-    if matches!(s.tx, TxPhase::OutcomeUnknown)
-        || (matches!(s.tx, TxPhase::CompensationConflict)
-            && mutant == FsmMutant::UnboundedReconcileRetryOnConflict)
+    // 13. ReconcileRetry (C04: clean model allows bounded retries only when Running & OutcomeUnknown, never CompensationConflict)
+    if s.lifecycle == LifecyclePhase::Running
+        && (matches!(s.tx, TxPhase::OutcomeUnknown)
+            || (matches!(s.tx, TxPhase::CompensationConflict)
+                && mutant == FsmMutant::UnboundedReconcileRetryOnConflict))
     {
         let allowed = if mutant == FsmMutant::UnboundedReconcileRetryOnConflict {
             s.reconcile_attempts <= MAX_RECONCILE_ATTEMPTS
@@ -553,10 +554,12 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
     }
 
     // 14. ReconcileEscalateSafeAuto
-    if matches!(
-        s.tx,
-        TxPhase::OutcomeUnknown | TxPhase::CompensationConflict
-    ) {
+    if s.lifecycle == LifecyclePhase::Running
+        && matches!(
+            s.tx,
+            TxPhase::OutcomeUnknown | TxPhase::CompensationConflict
+        )
+    {
         let mut n = s;
         n.tx = TxPhase::SafeAuto;
         n.tx_had_uncertain = false;

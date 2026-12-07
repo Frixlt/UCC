@@ -212,11 +212,13 @@ impl RamFanChannelTable {
         if self.duty_raw[..active_end].iter().all(|&d| d == 0) {
             return Err(EcModelError::AllZeroFanTable);
         }
-        for i in 0..active_end {
+        for i in 1..active_end {
             if self.up_temp_c[i] >= 90 && self.duty_raw[i] < 60 {
-                return Err(EcModelError::FanDutyOutOfRange {
+                return Err(EcModelError::UnsafeHighTempFanDuty {
+                    step: i,
+                    temp_c: self.up_temp_c[i],
                     raw_duty: self.duty_raw[i],
-                    max_duty: 200,
+                    min_duty: 60,
                 });
             }
         }
@@ -372,6 +374,12 @@ pub enum EcModelError {
         max_duty: u8,
     },
     AllZeroFanTable,
+    UnsafeHighTempFanDuty {
+        step: usize,
+        temp_c: u8,
+        raw_duty: u8,
+        min_duty: u8,
+    },
     InvalidRamFanHysteresis {
         step: usize,
         up_temp_c: u8,
@@ -426,6 +434,15 @@ impl fmt::Display for EcModelError {
                     "RamFan 1.5 table must contain at least one non-zero duty point"
                 )
             }
+            Self::UnsafeHighTempFanDuty {
+                step,
+                temp_c,
+                raw_duty,
+                min_duty,
+            } => write!(
+                f,
+                "RamFan step {step} at {temp_c} C has unsafe raw duty {raw_duty} < min {min_duty}"
+            ),
             Self::InvalidRamFanHysteresis {
                 step,
                 up_temp_c,
