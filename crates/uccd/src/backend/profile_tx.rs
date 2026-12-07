@@ -432,26 +432,20 @@ impl LiveUccdBackend {
         ) {
             let revoke_profile_bound_leases = matches!(temp_profile_op, TempProfileOp::Clear)
                 && (persist_state_updates.is_some() || delete_profile_id.is_some());
-            let pre_sync_active = self
+            let (synced, emitted) = self
                 .facade
-                .state_store()
-                .load()
-                .desired
-                .active_profile_id
-                .clone();
-            let synced = self.facade.sync_committed_base_profile_at_epoch(
-                &committed_profile.id,
-                revoke_profile_bound_leases,
-                reapply_pending,
-                Some((&self.profile_commit_epoch, commit_epoch)),
-            );
-            // R4-W5-1: When `execute_profile_tx` already wrote `committed_profile.id` into
-            // `StateStore::desired.active_profile_id`, `sync_committed_base_profile_at_epoch`
-            // observes `active_changed == false` and skips emitting `SystemEvent::ProfileApplied`.
-            // Publish it once here after `active_profile`, `apply_fan_and_device_state_locked`,
-            // and `profile_commit_epoch` have committed cleanly.
+                .sync_committed_base_profile_at_epoch_with_emission(
+                    &committed_profile.id,
+                    revoke_profile_bound_leases,
+                    reapply_pending,
+                    Some((&self.profile_commit_epoch, commit_epoch)),
+                );
+            // R4-W5-1 / R4-W6-1: When `execute_profile_tx` already wrote `committed_profile.id`
+            // into `StateStore::desired.active_profile_id`, `sync_committed_base_profile_at_epoch`
+            // returns `emitted == false`. Publish `SystemEvent::ProfileApplied` once here without
+            // an external `pre_sync_active` TOCTOU read.
             if synced
-                && pre_sync_active == committed_profile.id
+                && !emitted
                 && self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
             {
                 if let Some(tx_rev) = tx_committed_active_rev {

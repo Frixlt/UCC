@@ -308,6 +308,7 @@ struct FacadeAtomics {
     journal_recovery_blocked: AtomicBool,
     degraded_run_epoch: AtomicU64,
     reconciled_epoch: AtomicU64,
+    pending_degraded_starts: std::sync::atomic::AtomicUsize,
 }
 
 /// Thin lock-free facade (`<= 12` fields, `0` business mutexes) delegating M16 commands,
@@ -427,6 +428,7 @@ impl UccdFacade {
                 journal_recovery_blocked: AtomicBool::new(blocked),
                 degraded_run_epoch: AtomicU64::new(0),
                 reconciled_epoch: AtomicU64::new(0),
+                pending_degraded_starts: std::sync::atomic::AtomicUsize::new(0),
             },
         }
     }
@@ -1024,9 +1026,27 @@ impl UccdFacade {
         mode_reapply_pending: bool,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
     ) -> bool {
+        self.sync_committed_base_profile_at_epoch_with_emission(
+            profile_id,
+            revoke_profile_bound_leases,
+            mode_reapply_pending,
+            commit_epoch_guard,
+        )
+        .0
+    }
+
+    /// Epoch-guarded variant returning `(not_rejected_stale_epoch, emitted_profile_applied)`
+    /// directly from the `StateStore` commit result to eliminate external TOCTOU checks (`R4-W6-1`).
+    pub fn sync_committed_base_profile_at_epoch_with_emission(
+        &self,
+        profile_id: &str,
+        revoke_profile_bound_leases: bool,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+    ) -> (bool, bool) {
         if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
             if epoch_src.load(Ordering::SeqCst) != expected_epoch {
-                return false;
+                return (false, false);
             }
         }
         let now_ns = self.clock.awake_now().as_nanos();
@@ -1111,15 +1131,18 @@ impl UccdFacade {
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
             Ok(active_changed.then(|| profile_id.to_string()))
         });
-        if let Ok((rev, _, Some(applied_profile_id))) = commit_res {
+        let emitted = if let Ok((rev, _, Some(applied_profile_id))) = commit_res {
             self.event_bus.emit_state(SystemEvent::ProfileApplied {
                 profile_id: applied_profile_id,
                 keyboard_profile_id: String::new(),
                 fan_profile_id: String::new(),
                 generation: rev,
             });
-        }
-        !rejected_stale_epoch
+            true
+        } else {
+            false
+        };
+        (!rejected_stale_epoch, emitted)
     }
 
     /// Commits a state revision bump after a production hardware controller confirms execution.
@@ -1197,17 +1220,33 @@ impl UccdFacade {
     fn is_started_degraded(&self) -> bool {
         // Load `degraded_run_epoch` before `reconciled_epoch` with `SeqCst` so any concurrent
         // `mark_reconciled()` that sequenced `reconciled_epoch.fetch_max(epoch)` before a
-        // delayed `degraded_run_epoch.fetch_max(epoch)` is guaranteed to be observed here.
+        // delayed `degraded_run_epoch.fetch_max(epoch)` is guaranteed to be observed here,
+        // and fail closed while a degraded `mark_running(true)` transition is in flight (`R2-W6-2`).
         let deg = self.atomics.degraded_run_epoch.load(Ordering::SeqCst);
         let rec = self.atomics.reconciled_epoch.load(Ordering::SeqCst);
-        deg > rec
+        deg > rec || self.atomics.pending_degraded_starts.load(Ordering::SeqCst) > 0
     }
 
     /// Attempts to transition `Starting | Resuming -> Running` and claim hardware ownership,
-    /// returning `true` when the transition succeeded (`R2-1`, `R2-W5-1`, `R2-W5-2`).
+    /// returning `true` when the transition succeeded (`R2-1`, `R2-W5-1`, `R2-W5-2`, `R2-W6-2`).
     pub fn try_mark_running(&self, degraded: bool) -> bool {
+        struct PendingDegradedGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for PendingDegradedGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
         self.telemetry_store
             .arm_watchdog_boot(self.clock.awake_now().as_nanos(), self.clock.boot_now());
+        let _pending_guard = if degraded {
+            self.atomics
+                .pending_degraded_starts
+                .fetch_add(1, Ordering::SeqCst);
+            Some(PendingDegradedGuard(&self.atomics.pending_degraded_starts))
+        } else {
+            None
+        };
         match self.lifecycle.mark_running(degraded) {
             Ok(epoch) => {
                 let marker = epoch.max(1);
@@ -1242,12 +1281,15 @@ impl UccdFacade {
 
     /// Explicitly marks the core lifecycle `TransitionStatus::Converged` after full reconciliation (`F-13`).
     pub fn mark_reconciled(&self) -> Result<(), ucc_daemon_core::lifecycle::LifecycleError> {
+        // Capture `pre_epoch` BEFORE `lifecycle.mark_reconciled()` (`R2-W6-1`) so a delayed
+        // reconciliation from an older epoch can never advance `reconciled_epoch` past a newer
+        // degraded `Running` epoch claimed concurrently after `lifecycle.mark_reconciled()`.
+        let pre_epoch = self.state_store.load().observed.arbiter_epoch;
         let res = self.lifecycle.mark_reconciled();
-        if res.is_ok() {
-            let epoch = self.state_store.load().observed.arbiter_epoch.max(1);
+        if res.is_ok() && pre_epoch > 0 {
             self.atomics
                 .reconciled_epoch
-                .fetch_max(epoch, Ordering::SeqCst);
+                .fetch_max(pre_epoch, Ordering::SeqCst);
         }
         res
     }
