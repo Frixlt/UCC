@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::json;
+#[cfg(unix)]
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use ucc_core::KeyboardBacklightState;
+#[cfg(unix)]
 use ucc_hardware::ScopedSysfs;
 use ucc_lighting::{
     KeyboardBacklightController, KeyboardCapabilities, LightbarAnimation, LightbarCapabilities,
@@ -22,6 +24,7 @@ fn mechrevo_physical_led_constants_match_calibrated_layout() {
     assert_eq!(MECHREVO_PHYSICAL_KEY_COUNT, 101);
 }
 
+#[cfg(unix)]
 #[test]
 fn sysfs_transport_discovers_per_key_kbd_with_numeric_led_ids_and_lightbar_excluding_kbd() {
     let tmp = tempfile::tempdir().unwrap();

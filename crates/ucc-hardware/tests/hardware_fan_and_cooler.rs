@@ -522,23 +522,31 @@ fn p1_cpu_controller_rolls_back_on_partial_core_failure() {
     let cpu1_max = root.join("cpu1/cpufreq/scaling_max_freq");
     #[cfg(unix)]
     let is_root = unsafe { libc::geteuid() } == 0;
-    #[cfg(not(unix))]
-    let is_root = true;
+    #[cfg(unix)]
     if is_root {
         fs::remove_file(&cpu1_max).unwrap();
         fs::create_dir(&cpu1_max).unwrap();
     } else {
-        #[cfg(unix)]
         fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::remove_file(&cpu1_max).unwrap();
+        fs::create_dir(&cpu1_max).unwrap();
     }
 
     let res = ctrl.set_governor_scaling_max_frequency(Some(3200000));
+    #[cfg(unix)]
     if is_root {
         fs::remove_dir(&cpu1_max).unwrap();
         fs::write(&cpu1_max, "4800000").unwrap();
     } else {
-        #[cfg(unix)]
         fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::remove_dir(&cpu1_max).unwrap();
+        fs::write(&cpu1_max, "4800000").unwrap();
     }
 
     assert!(

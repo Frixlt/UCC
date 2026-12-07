@@ -4,13 +4,16 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use ucc_core::KeyboardBacklightState;
-use ucc_hardware::{MockSysfs, ScopedSysfs};
+use ucc_hardware::MockSysfs;
+#[cfg(unix)]
+use ucc_hardware::ScopedSysfs;
 use ucc_lighting::{
     KeyboardBacklightController, KeyboardCapabilities, LightbarCapabilities, LightbarController,
     LightbarPowerMode, LightingError, LightingOp, LightingTransport, MockLightingTransport,
     RgbColor, SysfsLedTransport,
 };
 
+#[cfg(unix)]
 #[test]
 fn t_hw_14a_sysfs_parse_zone_id_handles_hid_prefixed_kbd_backlight_names() {
     let tmp = tempfile::tempdir().unwrap();

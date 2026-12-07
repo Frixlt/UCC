@@ -9,9 +9,9 @@ use ucc_contracts::{
     CasOutcome, JournalEntry, OpId, ResourceKey, ResourceValue, TxOutcome, WriteState,
 };
 use ucc_daemon_core::{
-    ensure_parent_dir_durable, HardwareDomain, HardwareHealth, OdmTdpHardwarePort, OdmTdpStep,
-    PersistOutcome, ProfileTxEngine, StateStore, StepApplyOutcome, StepError, TransitionStatus,
-    TxJournal, TxRequest, TxStep,
+    HardwareDomain, HardwareHealth, OdmTdpHardwarePort, OdmTdpStep, PersistOutcome,
+    ProfileTxEngine, StateStore, StepApplyOutcome, StepError, TransitionStatus, TxJournal,
+    TxRequest, TxStep,
 };
 
 struct ConfigurableStep {
@@ -452,6 +452,7 @@ fn f10_per_step_cancellation_and_odm_tdp_atomic_cas_fail_closed() {
 fn f36_tx_journal_rejects_symlink_and_fifo_and_propagates_parent_dir_error() {
     use std::os::unix::fs::symlink;
     use std::process::Command;
+    use ucc_daemon_core::ensure_parent_dir_durable;
 
     let dir = tempfile::TempDir::new().unwrap();
     let victim = dir.path().join("victim.txt");

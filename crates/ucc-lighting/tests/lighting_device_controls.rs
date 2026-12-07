@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::json;
-use std::{fs, sync::Arc};
+#[cfg(unix)]
+use std::fs;
+use std::sync::Arc;
 use ucc_core::KeyboardBacklightState;
+#[cfg(unix)]
 use ucc_hardware::ScopedSysfs;
 use ucc_lighting::{
     KeyboardBacklightController, KeyboardCapabilities, LightbarCapabilities, LightbarController,
@@ -9,6 +12,7 @@ use ucc_lighting::{
     MECHREVO_ENTER_LED_ID, MECHREVO_EXPECTED_ZONES, MECHREVO_LCTRL_LED_ID, MECHREVO_LSHIFT_LED_ID,
 };
 
+#[cfg(unix)]
 #[test]
 fn keyboard_reports_a_failed_buffer_release() {
     let dir = tempfile::tempdir().unwrap();
@@ -171,6 +175,7 @@ fn mechrevo_126_zone_profile_preserves_physical_led_ids_when_a_zone_is_missing()
     assert_eq!(written[pos_enter], RgbColor::new(0, 0, 33));
 }
 
+#[cfg(unix)]
 #[test]
 fn compact_keyboard_update_preserves_unmentioned_zone_colors() {
     let dir = tempfile::tempdir().unwrap();
@@ -202,6 +207,7 @@ fn compact_keyboard_update_preserves_unmentioned_zone_colors() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn sysfs_keyboard_readback_sorts_zones_numerically_and_hydrates_controller() {
     let dir = tempfile::tempdir().unwrap();

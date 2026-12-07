@@ -525,6 +525,7 @@ fn framing_transient_retry_windows_cache_invalidation_and_resume() {
     ])));
 }
 
+#[cfg(unix)]
 #[test]
 fn hidraw_linux_reads_usb_bcd_device_version_number() {
     let dir = tempfile::tempdir().unwrap();

@@ -5,10 +5,13 @@
 //! - N17: `SysfsLedTransport::detect_keyboard` ignores 1..=3-zone HID RGB keyboards because
 //!   it requires `per_key.len() > 3`.
 
+#[cfg(unix)]
 use std::fs;
 use std::sync::Arc;
+#[cfg(unix)]
 use tempfile::TempDir;
 use ucc_core::KeyboardBacklightState;
+#[cfg(unix)]
 use ucc_hardware::ScopedSysfs;
 use ucc_lighting::{
     KeyboardBacklightController, KeyboardCapabilities, LightingTransport, MockLightingTransport,
@@ -70,6 +73,7 @@ fn n05_snapshot_hardware_state_reads_live_hardware_not_stale_cache() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn n17_sysfs_detect_keyboard_recognizes_1_to_3_hid_zones() {
     let tmp = TempDir::new().unwrap();
