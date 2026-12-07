@@ -2027,10 +2027,17 @@ impl TrustedE6Registry {
     }
 
     /// Verifies a [`SignedEvidenceRecord`] strictly against active, non-expired public trust
-    /// anchors at `self.registry_epoch`, consistent with [`Self::insert_verified_record`] and
-    /// [`Self::capability_coverage`].
+    /// anchors at `self.registry_epoch`, consistent with [`Self::insert_verified_record`].
     pub fn verify_record(&self, record: &SignedEvidenceRecord) -> Result<(), RegistryError> {
-        verify_record_against_keys(record, &self.keys, self.registry_epoch, true)
+        verify_record_against_keys(
+            record,
+            &self.keys,
+            self.registry_epoch,
+            RecordVerificationPolicy {
+                allow_rotated_out: false,
+                check_expiry_at_current_epoch: true,
+            },
+        )
     }
 
     /// Verifies a historical [`SignedEvidenceRecord`] against public trust anchors as of its
@@ -2041,7 +2048,15 @@ impl TrustedE6Registry {
         &self,
         record: &SignedEvidenceRecord,
     ) -> Result<(), RegistryError> {
-        verify_record_against_keys(record, &self.keys, self.registry_epoch, false)
+        verify_record_against_keys(
+            record,
+            &self.keys,
+            self.registry_epoch,
+            RecordVerificationPolicy {
+                allow_rotated_out: true,
+                check_expiry_at_current_epoch: false,
+            },
+        )
     }
 
     /// Verifies and inserts a new [`SignedEvidenceRecord`], requiring an active, non-expired key
@@ -2056,7 +2071,15 @@ impl TrustedE6Registry {
                 record_id: record.record_id,
             });
         }
-        verify_record_against_keys(&record, &self.keys, self.registry_epoch, true)?;
+        verify_record_against_keys(
+            &record,
+            &self.keys,
+            self.registry_epoch,
+            RecordVerificationPolicy {
+                allow_rotated_out: false,
+                check_expiry_at_current_epoch: true,
+            },
+        )?;
         let next_epoch = self.next_epoch()?;
         self.registry_epoch = next_epoch;
         self.records.insert(record.record_id.clone(), record);
@@ -2332,7 +2355,10 @@ impl TrustedE6Registry {
                 Some(&parsed_keys),
                 &mut payload_buf,
                 bundle.registry_epoch,
-                false,
+                RecordVerificationPolicy {
+                    allow_rotated_out: true,
+                    check_expiry_at_current_epoch: false,
+                },
             )?;
         }
 
@@ -2363,6 +2389,7 @@ impl TrustedE6Registry {
         applicability.validate()?;
 
         let mut best: Option<&SignedEvidenceRecord> = None;
+        let mut payload_buf = Vec::new();
         for rec in self.records.values() {
             if rec.capability_id != capability_id
                 || &rec.applicability != applicability
@@ -2380,7 +2407,19 @@ impl TrustedE6Registry {
             if best.is_some_and(|cur| rec.evidence_level <= cur.evidence_level) {
                 continue;
             }
-            if self.verify_record(rec).is_err() {
+            if verify_record_against_keys_cached(
+                rec,
+                &self.keys,
+                None,
+                &mut payload_buf,
+                self.registry_epoch,
+                RecordVerificationPolicy {
+                    allow_rotated_out: true,
+                    check_expiry_at_current_epoch: true,
+                },
+            )
+            .is_err()
+            {
                 continue;
             }
             best = Some(rec);
@@ -2429,11 +2468,17 @@ fn has_active_unexpired_bundle_signer(
 
 type ParsedKeyPair = (Ed25519VerifyingKey, Box<MlDsaVerifyingKey<MlDsa87>>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordVerificationPolicy {
+    allow_rotated_out: bool,
+    check_expiry_at_current_epoch: bool,
+}
+
 fn verify_record_against_keys(
     record: &SignedEvidenceRecord,
     keys: &BTreeMap<String, SigningKeyRecord>,
     current_registry_epoch: u64,
-    require_active_at_current_epoch: bool,
+    policy: RecordVerificationPolicy,
 ) -> Result<(), RegistryError> {
     let mut payload_buf = Vec::new();
     verify_record_against_keys_cached(
@@ -2442,7 +2487,7 @@ fn verify_record_against_keys(
         None,
         &mut payload_buf,
         current_registry_epoch,
-        require_active_at_current_epoch,
+        policy,
     )
 }
 
@@ -2452,7 +2497,7 @@ fn verify_record_against_keys_cached(
     parsed_keys: Option<&BTreeMap<&str, ParsedKeyPair>>,
     payload_buf: &mut Vec<u8>,
     current_registry_epoch: u64,
-    require_active_at_current_epoch: bool,
+    policy: RecordVerificationPolicy,
 ) -> Result<(), RegistryError> {
     validate_record_fields(record)?;
     if record.registry_epoch > current_registry_epoch {
@@ -2477,7 +2522,7 @@ fn verify_record_against_keys_cached(
             });
         }
         KeyStatus::RotatedOut { rotated_at_epoch } => {
-            if require_active_at_current_epoch {
+            if !policy.allow_rotated_out {
                 return Err(RegistryError::KeyNotActive {
                     key_id: key.key_id.clone(),
                 });
@@ -2502,7 +2547,7 @@ fn verify_record_against_keys_cached(
     }
 
     if let Some(exp) = key.expires_at_epoch {
-        let check_epoch = if require_active_at_current_epoch {
+        let check_epoch = if policy.check_expiry_at_current_epoch {
             current_registry_epoch
         } else {
             record.registry_epoch
@@ -7052,6 +7097,197 @@ mod tests {
                 revoked_at_epoch: 3,
             }
         );
+    }
+
+    #[test]
+    fn capability_coverage_preserves_rotated_out_historical_records_until_expiry_or_revocation() {
+        let k_old =
+            MaintainerSigner::from_seed_refs("cov-rot-old", &[0x91u8; 32], &[0x92u8; 32]).unwrap();
+        let k_new =
+            MaintainerSigner::from_seed_refs("cov-rot-new", &[0x93u8; 32], &[0x94u8; 32]).unwrap();
+        let k_rev_old =
+            MaintainerSigner::from_seed_refs("cov-rot-rev-old", &[0x95u8; 32], &[0x96u8; 32])
+                .unwrap();
+        let k_rev_new =
+            MaintainerSigner::from_seed_refs("cov-rot-rev-new", &[0x97u8; 32], &[0x98u8; 32])
+                .unwrap();
+
+        let mut reg = TrustedE6Registry::new();
+
+        // Register k_old with expires_at_epoch = Some(4) (epoch 0 -> 1).
+        reg.register_public_key(
+            k_old.key_id(),
+            "release-maintainer",
+            k_old.ed25519_public_key_hex(),
+            k_old.ml_dsa_87_public_key_hex(),
+            Some(4),
+            vec![],
+        )
+        .unwrap();
+
+        // Insert E6 record signed by k_old at epoch 1 (epoch 1 -> 2).
+        let rec_old = k_old
+            .sign_record(
+                "rec-cov-rot-expiry",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                reg.registry_epoch(),
+                "signed before key rotation",
+            )
+            .unwrap();
+        reg.insert_verified_record(rec_old.clone()).unwrap();
+
+        // 1. Before rotate_key: capability_coverage returns Ok(Some(_)).
+        assert_eq!(
+            reg.capability_coverage("core.fan.set_duty", &sample_hw(), EvidenceLevel::E6)
+                .unwrap()
+                .map(|r| r.record_id.as_str()),
+            Some("rec-cov-rot-expiry"),
+            "active key record must be returned before rotate_key"
+        );
+
+        // Rotate k_old -> k_new (rotated_at_epoch = 2, registry_epoch advances to 3 <= exp 4).
+        reg.rotate_key(
+            k_old.key_id(),
+            k_new.key_id(),
+            "release-maintainer",
+            k_new.ed25519_public_key_hex(),
+            k_new.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+
+        // 2. After rotate_key: rec_old.registry_epoch (1) <= rotated_at_epoch (2) and
+        //    registry_epoch (3) <= expires_at_epoch (4), so capability_coverage returns Ok(Some(_)),
+        //    while strict verify_record still rejects the rotated-out key.
+        assert_eq!(
+            reg.capability_coverage("core.fan.set_duty", &sample_hw(), EvidenceLevel::E6)
+                .unwrap()
+                .map(|r| r.record_id.as_str()),
+            Some("rec-cov-rot-expiry"),
+            "rotated-out historical record <= rotated_at_epoch must remain covered"
+        );
+        assert_eq!(
+            reg.verify_record(&rec_old),
+            Err(RegistryError::KeyNotActive {
+                key_id: k_old.key_id().to_string(),
+            })
+        );
+
+        // A record signed by k_old after rotated_at_epoch (3 > 2) must be rejected even under
+        // capability_coverage's verification policy.
+        let rec_after_rot = k_old
+            .sign_record(
+                "rec-cov-after-rot",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                reg.registry_epoch(),
+                "signed after rotation window",
+            )
+            .unwrap();
+        assert_eq!(
+            verify_record_against_keys(
+                &rec_after_rot,
+                reg.keys(),
+                reg.registry_epoch(),
+                RecordVerificationPolicy {
+                    allow_rotated_out: true,
+                    check_expiry_at_current_epoch: true,
+                },
+            ),
+            Err(RegistryError::RecordEpochOutOfBounds {
+                record_id: "rec-cov-after-rot".to_string(),
+                key_id: k_old.key_id().to_string(),
+                record_epoch: 3,
+            })
+        );
+
+        // Advance registry_epoch from 3 -> 4 -> 5 (> k_old.expires_at_epoch == 4) via unrelated ops.
+        reg.register_public_key(
+            k_rev_old.key_id(),
+            "release-maintainer",
+            k_rev_old.ed25519_public_key_hex(),
+            k_rev_old.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap(); // epoch 3 -> 4
+        let rec_rev = k_rev_old
+            .sign_record(
+                "rec-cov-rot-revoke",
+                "core.thermal.limit",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                reg.registry_epoch(),
+                "signed before rotation and revocation",
+            )
+            .unwrap();
+        reg.insert_verified_record(rec_rev.clone()).unwrap(); // epoch 4 -> 5
+        assert_eq!(reg.registry_epoch(), 5);
+
+        // 3. After expires_at_epoch (4) is exceeded by self.registry_epoch (5): Ok(None).
+        assert_eq!(
+            reg.capability_coverage("core.fan.set_duty", &sample_hw(), EvidenceLevel::E0)
+                .unwrap(),
+            None,
+            "rotated-out key expired at self.registry_epoch must not be covered"
+        );
+
+        // Confirm rec_rev is covered before and after rotate_key, then dropped after revoke_key.
+        assert_eq!(
+            reg.capability_coverage("core.thermal.limit", &sample_hw(), EvidenceLevel::E6)
+                .unwrap()
+                .map(|r| r.record_id.as_str()),
+            Some("rec-cov-rot-revoke")
+        );
+        reg.rotate_key(
+            k_rev_old.key_id(),
+            k_rev_new.key_id(),
+            "release-maintainer",
+            k_rev_new.ed25519_public_key_hex(),
+            k_rev_new.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            reg.capability_coverage("core.thermal.limit", &sample_hw(), EvidenceLevel::E6)
+                .unwrap()
+                .map(|r| r.record_id.as_str()),
+            Some("rec-cov-rot-revoke"),
+            "non-expired rotated-out record must remain covered before revocation"
+        );
+
+        // 4. After revoke_key: capability_coverage returns Ok(None) and policy check rejects.
+        reg.revoke_key(k_rev_old.key_id(), "post-rotation key compromise")
+            .unwrap();
+        assert_eq!(
+            reg.capability_coverage("core.thermal.limit", &sample_hw(), EvidenceLevel::E0)
+                .unwrap(),
+            None,
+            "revoked key record must not be covered"
+        );
+        assert!(matches!(
+            verify_record_against_keys(
+                &rec_rev,
+                reg.keys(),
+                reg.registry_epoch(),
+                RecordVerificationPolicy {
+                    allow_rotated_out: true,
+                    check_expiry_at_current_epoch: true,
+                },
+            ),
+            Err(RegistryError::KeyRevoked { .. })
+        ));
     }
 
     #[test]

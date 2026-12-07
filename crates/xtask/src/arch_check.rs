@@ -750,6 +750,18 @@ pub fn check_no_hardcoded_o_nofollow_octal(repo_root: &Path) -> NoHardcodedONofo
         }
     }
 
+    if rs_files.is_empty() {
+        return NoHardcodedONofollowReport {
+            rule: RULE,
+            passed: false,
+            files_scanned: 0,
+            violations,
+            error: Some(
+                "NO_HARDCODED_O_NOFOLLOW_OCTAL scanned 0 Rust files under crates/*/src".to_string(),
+            ),
+        };
+    }
+
     NoHardcodedONofollowReport {
         rule: RULE,
         passed: violations.is_empty(),
@@ -3639,6 +3651,60 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
                 None => errors.push(
                     "Missing numeric field `workspace_counts.versioned_manifests`".to_string(),
                 ),
+            }
+            if let Some(crates_val) = counts.get("crates") {
+                match crates_val.as_object() {
+                    Some(crates_map) if !crates_map.is_empty() => {
+                        let mut sum_rs_files = 0u64;
+                        let mut sum_loc = 0u64;
+                        let mut sum_tests = 0u64;
+                        let mut all_entries_valid = true;
+                        for (crate_name, entry) in crates_map {
+                            let Some(entry_obj) = entry.as_object() else {
+                                errors.push(format!(
+                                    "Invalid `workspace_counts.crates.{crate_name}`: expected object"
+                                ));
+                                all_entries_valid = false;
+                                continue;
+                            };
+                            for (field, acc) in [
+                                ("rs_files", &mut sum_rs_files),
+                                ("loc", &mut sum_loc),
+                                ("tests", &mut sum_tests),
+                            ] {
+                                match entry_obj.get(field).and_then(Value::as_u64) {
+                                    Some(v) => *acc = acc.saturating_add(v),
+                                    None => {
+                                        errors.push(format!(
+                                            "Missing or invalid numeric field `workspace_counts.crates.{crate_name}.{field}`"
+                                        ));
+                                        all_entries_valid = false;
+                                    }
+                                }
+                            }
+                        }
+                        if all_entries_valid {
+                            for (total_key, crate_key, expected_sum) in [
+                                ("rust_source_files", "rs_files", sum_rs_files),
+                                ("rust_loc", "loc", sum_loc),
+                                ("rust_tests", "tests", sum_tests),
+                            ] {
+                                match counts.get(total_key).and_then(Value::as_u64) {
+                                    Some(declared) if declared == expected_sum => {}
+                                    Some(declared) => errors.push(format!(
+                                        "Arithmetic mismatch in `workspace_counts.{total_key}`: declared {declared} != sum(crates.*.{crate_key}) {expected_sum}"
+                                    )),
+                                    None => errors.push(format!(
+                                        "Missing numeric field `workspace_counts.{total_key}` required to reconcile `workspace_counts.crates`"
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                    _ => errors.push(
+                        "Invalid or empty object field `workspace_counts.crates`".to_string(),
+                    ),
+                }
             }
         }
         _ => errors.push("Missing or empty object field `workspace_counts`".to_string()),
@@ -13355,6 +13421,64 @@ impl Default for SafetyLimits {
                 .any(|e| e.contains("workspace_counts.versioned_manifests")),
             "expected versioned_manifests mismatch error, got: {:?}",
             rep2.errors
+        );
+    }
+
+    #[test]
+    fn r18_no_hardcoded_o_nofollow_octal_fails_closed_on_zero_files() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::create_dir_all(dir.path().join("crates/empty/src")).expect("create empty crate src");
+        let report = check_no_hardcoded_o_nofollow_octal(dir.path());
+        assert!(!report.passed, "zero scanned files must fail closed");
+        assert_eq!(report.files_scanned, 0);
+        assert_eq!(
+            report.error.as_deref(),
+            Some("NO_HARDCODED_O_NOFOLLOW_OCTAL scanned 0 Rust files under crates/*/src")
+        );
+    }
+
+    #[test]
+    fn r18_validate_perf_baseline_schema_checks_crate_sum_arithmetic_consistency() {
+        let consistent: Value = serde_json::from_str(
+            &valid_baseline_json().replace(
+                r#""rust_source_files": 274"#,
+                r#""rust_source_files": 5, "rust_loc": 300, "rust_tests": 12, "crates": { "a": { "rs_files": 2, "loc": 100, "tests": 5 }, "b": { "rs_files": 3, "loc": 200, "tests": 7 } }"#,
+            ),
+        )
+        .unwrap();
+        let ok_errs = validate_perf_baseline_schema(&consistent);
+        assert!(
+            ok_errs.is_empty(),
+            "expected consistent sums to pass: {ok_errs:?}"
+        );
+
+        let inconsistent: Value = serde_json::from_str(
+            &valid_baseline_json().replace(
+                r#""rust_source_files": 274"#,
+                r#""rust_source_files": 9, "rust_loc": 999, "rust_tests": 99, "crates": { "a": { "rs_files": 2, "loc": 100, "tests": 5 }, "b": { "rs_files": 3, "loc": 200, "tests": 7 } }"#,
+            ),
+        )
+        .unwrap();
+        let bad_errs = validate_perf_baseline_schema(&inconsistent);
+        assert!(
+            bad_errs.iter().any(|e| {
+                e.contains("workspace_counts.rust_source_files")
+                    && e.contains("9")
+                    && e.contains("5")
+            }),
+            "expected rust_source_files mismatch: {bad_errs:?}"
+        );
+        assert!(
+            bad_errs.iter().any(|e| {
+                e.contains("workspace_counts.rust_loc") && e.contains("999") && e.contains("300")
+            }),
+            "expected rust_loc mismatch: {bad_errs:?}"
+        );
+        assert!(
+            bad_errs.iter().any(|e| {
+                e.contains("workspace_counts.rust_tests") && e.contains("99") && e.contains("12")
+            }),
+            "expected rust_tests mismatch: {bad_errs:?}"
         );
     }
 }
