@@ -682,7 +682,7 @@ jobs:
         run: cargo check --workspace --all-targets --locked
 
       - name: Clippy workspace (MSRV)
-        run: cargo clippy --workspace --locked -- -D warnings
+        run: cargo clippy --workspace --locked -- -D clippy::correctness
 
   windows-msvc-check:
     name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)

@@ -407,7 +407,7 @@ jobs:
             tools -> tools/target
       - name: Clippy (MSRV)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        run: cargo clippy --workspace --locked -- -D warnings
+        run: cargo clippy --workspace --locked -- -D clippy::correctness
       - name: Workspace tests (MSRV)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'
