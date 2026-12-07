@@ -689,7 +689,13 @@ fn performance_governor_epp_ebusy_does_not_trigger_repeated_reapply() {
 
         fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
             if path.file_name().and_then(|n| n.to_str()) == Some("energy_performance_preference") {
+                #[cfg(unix)]
                 return Err(std::io::Error::from_raw_os_error(nix::libc::EBUSY));
+                #[cfg(not(unix))]
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ResourceBusy,
+                    "EBUSY",
+                ));
             }
             self.inner.write(path, content)
         }

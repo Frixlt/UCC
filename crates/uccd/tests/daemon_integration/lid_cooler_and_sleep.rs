@@ -326,7 +326,6 @@ async fn m5_9_auto_wc_curve_and_aquaris_led_restore_across_suspend_resume() {
 
 #[tokio::test]
 async fn full_27_01_sleep_state_survives_resume_until_daemon_consumes_it() {
-    use std::os::unix::fs::MetadataExt;
     use uccd::{resume_sleep, SleepOperations, SleepState, SleepStateStore};
 
     struct StartSucceedsImmediateOps;
@@ -364,7 +363,13 @@ async fn full_27_01_sleep_state_survives_resume_until_daemon_consumes_it() {
     let root = tempfile::tempdir().unwrap();
     let run_ucc = root.path().join("run/ucc");
     std::fs::create_dir_all(&run_ucc).unwrap();
-    let uid = std::fs::metadata(root.path()).unwrap().uid();
+    #[cfg(unix)]
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(root.path()).unwrap().uid()
+    };
+    #[cfg(not(unix))]
+    let uid = 0;
     let state_path = run_ucc.join("sleep-state.json");
     let store = SleepStateStore::new(&state_path, uid);
 

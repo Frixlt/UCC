@@ -5,6 +5,7 @@
 
 use serde_json::Value;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,9 +18,11 @@ use ucc_hardware::{
     PlatformWrite, PowerDeviceController, Sysfs, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
+#[cfg(unix)]
+use uccd::PidLock;
 use uccd::{
     prepare_sleep_with_ec_handoff, resolve_systemctl_bin, LidPolicyConfig, LiveUccdBackend,
-    PidLock, SleepOperations, SleepState, SleepStateStore, UccdDependencies, WakeupPolicy,
+    SleepOperations, SleepState, SleepStateStore, UccdDependencies, WakeupPolicy,
 };
 
 fn default_uniwill_caps() -> PlatformCapabilities {
@@ -159,6 +162,7 @@ fn on_system_suspend_explicitly_calls_set_mode_enable_false_and_set_fans_auto() 
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn pid_lock_drop_does_not_remove_replaced_file_with_different_inode() {
     let tmp = tempfile::tempdir().unwrap();
@@ -193,6 +197,7 @@ fn pid_lock_drop_does_not_remove_replaced_file_with_different_inode() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn sleep_state_store_creates_directory_with_mode_0700() {
     let tmp = tempfile::tempdir().unwrap();
@@ -268,7 +273,10 @@ impl SleepOperations for FailingStopSleepOps {
 fn ucc_sleep_prepare_does_not_touch_ec_when_stop_daemon_fails() {
     let tmp = tempfile::tempdir().unwrap();
     let state_path = tmp.path().join("ucc/sleep-state.json");
+    #[cfg(unix)]
     let uid = nix::unistd::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let uid = 0;
     let store = SleepStateStore::new(&state_path, uid);
 
     let ec_touched = AtomicBool::new(false);
@@ -359,7 +367,10 @@ fn load_sleep_state_from_syncs_water_cooler_user_disabled_and_ignores_inactive_s
 
     let (backend, _platform) =
         build_test_backend_with(tmp.path(), uniwill_caps(true), Arc::new(MockSysfs::new()));
+    #[cfg(unix)]
     let uid = nix::unistd::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let uid = 0;
 
     // 1. Active sleep snapshot with cooler_enabled=false must sync water_cooler_user_disabled so a
     //    subsequent reconcile_power_state(true) with enable_water_cooler=true does not re-enable it.

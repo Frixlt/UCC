@@ -396,6 +396,7 @@ void DashboardTab::setupUI()
       m_wcFanWriteOp.finish(gen);
       m_waterCoolerFanSelector->setEnabled(!readOnlyPreview && m_waterCoolerConnected && m_waterCoolerEnableCheckBox && m_waterCoolerEnableCheckBox->isChecked());
       if(applied) {
+        m_waterCoolerReadOp.reset();
         m_waterCoolerAutoControl=speed<0;
         emit waterCoolerManualChanged(speed<0, speed<0 ? "Water cooler automatic control enabled" : QString("Water cooler fan set to %1%").arg(speed));
       } else {
@@ -420,6 +421,7 @@ void DashboardTab::setupUI()
       m_wcPumpWriteOp.finish(gen);
       m_waterCoolerPumpSelector->setEnabled(!readOnlyPreview && m_waterCoolerConnected && m_waterCoolerEnableCheckBox && m_waterCoolerEnableCheckBox->isChecked());
       if(applied) {
+        m_waterCoolerReadOp.reset();
         m_waterCoolerAutoControl=false;
         emit waterCoolerManualChanged(false,"Water cooler pump set to "+label);
       } else {
@@ -590,7 +592,7 @@ void DashboardTab::updateWaterCoolerStatus()
     return;
   }
 
-  if ( m_waterCoolerReadOp.busy ) return;
+  if ( m_waterCoolerReadOp.busy || m_wcFanWriteOp.busy || m_wcPumpWriteOp.busy ) return;
   const quint64 gen = m_waterCoolerReadOp.begin();
   static const QStringList kWcMethods = {
     QStringLiteral("GetWaterCoolerAvailable"),

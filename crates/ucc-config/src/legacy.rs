@@ -477,16 +477,26 @@ fn validate_legacy_charging_thresholds(
     end: Option<i32>,
 ) -> Result<(), ConfigError> {
     if let Some(st) = start {
-        if !(20..=95).contains(&st) {
+        if !(i32::from(ucc_core::CHARGE_START_THRESHOLD_MIN)
+            ..=i32::from(ucc_core::CHARGE_START_THRESHOLD_MAX))
+            .contains(&st)
+        {
             return Err(ConfigError::Validation(format!(
-                "Invalid legacy charge start threshold: {st} not in 20..=95"
+                "Invalid legacy charge start threshold: {st} not in {}..={}",
+                ucc_core::CHARGE_START_THRESHOLD_MIN,
+                ucc_core::CHARGE_START_THRESHOLD_MAX
             )));
         }
     }
     if let Some(et) = end {
-        if !(20..=100).contains(&et) {
+        if !(i32::from(ucc_core::CHARGE_END_THRESHOLD_MIN)
+            ..=i32::from(ucc_core::CHARGE_END_THRESHOLD_MAX))
+            .contains(&et)
+        {
             return Err(ConfigError::Validation(format!(
-                "Invalid legacy charge end threshold: {et} not in 20..=100"
+                "Invalid legacy charge end threshold: {et} not in {}..={}",
+                ucc_core::CHARGE_END_THRESHOLD_MIN,
+                ucc_core::CHARGE_END_THRESHOLD_MAX
             )));
         }
     }

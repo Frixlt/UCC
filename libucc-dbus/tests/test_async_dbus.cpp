@@ -56,9 +56,19 @@ public:
     m_fanTempTimestamp = timestamp;
   }
 
+  QString lastModeButtonCaller()
+  {
+    QMutexLocker lock( &m_mutex );
+    return m_lastModeButtonCaller;
+  }
+
 public slots:
   QString GetModeButtonAction()
   {
+    {
+      QMutexLocker lock( &m_mutex );
+      m_lastModeButtonCaller = message().service();
+    }
     ++modeButtonGetCalls;
     return QStringLiteral( "cycle_profiles" );
   }
@@ -142,6 +152,7 @@ private:
   QString m_cpuPowerJson = QStringLiteral( "{\"powerDraw\":24.5}" );
   QVariant m_fanTempData = 52;
   qint64 m_fanTempTimestamp = 12345;
+  QString m_lastModeButtonCaller;
 };
 
 class MockUccdServer
@@ -778,6 +789,9 @@ private slots:
     QVERIFY( sysVal.has_value() );
     QCOMPARE( sysVal->toString(), QStringLiteral( "cycle_profiles" ) );
     QCOMPARE( server.object()->modeButtonGetCalls.load(), 1 );
+    const QString sysBaseService = QDBusConnection::systemBus().baseService();
+    QVERIFY( !sysBaseService.isEmpty() );
+    QCOMPARE( server.object()->lastModeButtonCaller(), sysBaseService );
 
     // Switching UCCD_DBUS_SESSION=1 must resolve to the session bus and run readUccdAsync
     // unconditionally (even when CTest aliases DBUS_SESSION_BUS_ADDRESS == DBUS_SYSTEM_BUS_ADDRESS).
@@ -807,11 +821,16 @@ private slots:
       QVERIFY( sessVal.has_value() );
       QCOMPARE( sessVal->toString(), QStringLiteral( "cycle_profiles" ) );
       QCOMPARE( server.object()->modeButtonGetCalls.load(), 2 );
+      const QString sessBaseService = QDBusConnection::sessionBus().baseService();
+      QVERIFY( !sessBaseService.isEmpty() );
+      QVERIFY( sysBaseService != sessBaseService );
+      QCOMPARE( server.object()->lastModeButtonCaller(), sessBaseService );
     }
     else
     {
       QVERIFY( !sessVal.has_value() );
       QCOMPARE( server.object()->modeButtonGetCalls.load(), 1 );
+      QCOMPARE( server.object()->lastModeButtonCaller(), sysBaseService );
     }
   }
 };

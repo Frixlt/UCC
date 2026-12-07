@@ -1000,6 +1000,7 @@ impl LiveUccdBackend {
                 && !self.shutting_down.load(Ordering::SeqCst)
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
+                && !self.facade.is_manual_thermal_override_blocked()
             {
                 let lifecycle = self.facade.state_store().load().observed.lifecycle;
                 let recovered = match lifecycle {
@@ -1031,12 +1032,14 @@ impl LiveUccdBackend {
         // while another EC control holds a dead-man lease), renew via `heartbeat_deadman_with_proof`
         // ONLY after a confirmed fresh thermal cycle with `ThermalSafetyState::Normal`.
         if enabled {
-            if Self::cooling_cycle_confirms_deadman_renewal(
-                true,
-                self.capabilities.device.number_of_fans,
-                &tick,
-                thermal_safety,
-            ) {
+            if self.platform.deadman_owner_generation().is_some()
+                && Self::cooling_cycle_confirms_deadman_renewal(
+                    true,
+                    self.capabilities.device.number_of_fans,
+                    &tick,
+                    thermal_safety,
+                )
+            {
                 self.deadman_cycle_seq.fetch_add(1, Ordering::SeqCst);
             }
         } else if !watchdog_fenced_recovery

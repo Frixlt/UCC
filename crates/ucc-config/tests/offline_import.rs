@@ -1047,8 +1047,14 @@ fn r5_3_merge_tcc_validates_charging_thresholds_and_gpu_bounds() {
         "fan": { "useControl": true, "fanProfile": "Silent" },
         "chargeStartThreshold": 20,
         "chargeEndThreshold": 100,
-        "nvidiaCTGPOffset": 1000,
+        "nvidiaCTGPOffset": 100,
         "nvidiaDynamicBoostW": 25
+    });
+    let valid_tcc_neg_ctgp = json!({
+        "id": "tcc-neg-ctgp",
+        "name": "TCC Negative cTGP",
+        "fan": { "useControl": true, "fanProfile": "Silent" },
+        "nvidiaPowerCTRLProfile": { "cTGPOffset": -25 }
     });
     let valid_explicit = json!({
         "chargeStartThreshold": 95,
@@ -1058,7 +1064,7 @@ fn r5_3_merge_tcc_validates_charging_thresholds_and_gpu_bounds() {
                 "id": "explicit-ok",
                 "name": "Explicit OK",
                 "charging": { "startThreshold": 20, "endThreshold": 80 },
-                "nvidiaCTGPOffset": 0,
+                "nvidiaCTGPOffset": -50,
                 "nvidiaDynamicBoostW": 0
             }
         }
@@ -1066,14 +1072,23 @@ fn r5_3_merge_tcc_validates_charging_thresholds_and_gpu_bounds() {
     let (merged, _) = merge_tcc(
         &valid_explicit,
         &json!({}),
-        &json!([valid_tcc_profile]),
+        &json!([valid_tcc_profile, valid_tcc_neg_ctgp]),
         &presets,
     )
     .expect("valid boundary charging thresholds and GPU bounds must pass");
     assert_eq!(merged["chargeStartThreshold"], json!(95));
+    assert_eq!(merged["profiles"]["tcc-ok"]["nvidiaCTGPOffset"], json!(100));
     assert_eq!(
         merged["profiles"]["tcc-ok"]["nvidiaDynamicBoostW"],
         json!(25)
+    );
+    assert_eq!(
+        merged["profiles"]["tcc-neg-ctgp"]["nvidiaCTGPOffset"],
+        json!(-25)
+    );
+    assert_eq!(
+        merged["profiles"]["explicit-ok"]["nvidiaCTGPOffset"],
+        json!(-50)
     );
 
     // Invalid global charging thresholds (via tcc_settings or settings)
@@ -1101,8 +1116,10 @@ fn r5_3_merge_tcc_validates_charging_thresholds_and_gpu_bounds() {
         json!({ "chargeStartThreshold": 98, "chargeEndThreshold": 100 }),
         json!({ "chargeStartThreshold": 80, "chargeEndThreshold": 80 }),
         json!({ "charging": { "startThreshold": 10, "endThreshold": 80 } }),
-        json!({ "nvidiaCTGPOffset": -1 }),
-        json!({ "nvidiaCTGPOffset": 1001 }),
+        json!({ "nvidiaCTGPOffset": -51 }),
+        json!({ "nvidiaCTGPOffset": 101 }),
+        json!({ "nvidiaPowerCTRLProfile": { "cTGPOffset": -51 } }),
+        json!({ "nvidiaPowerCTRLProfile": { "cTGPOffset": 101 } }),
         json!({ "nvidiaDynamicBoostW": -1 }),
         json!({ "nvidiaDynamicBoostW": 26 }),
     ] {
@@ -1125,8 +1142,8 @@ fn r5_3_merge_tcc_validates_charging_thresholds_and_gpu_bounds() {
         json!({ "id": "exp-bad", "chargeStartThreshold": 5, "chargeEndThreshold": 15 }),
         json!({ "id": "exp-bad", "chargeStartThreshold": 98, "chargeEndThreshold": 100 }),
         json!({ "id": "exp-bad", "charging": { "startThreshold": 90, "endThreshold": 80 } }),
-        json!({ "id": "exp-bad", "nvidiaCTGPOffset": -5 }),
-        json!({ "id": "exp-bad", "nvidiaCTGPOffset": 1001 }),
+        json!({ "id": "exp-bad", "nvidiaCTGPOffset": -51 }),
+        json!({ "id": "exp-bad", "nvidiaCTGPOffset": 101 }),
         json!({ "id": "exp-bad", "nvidiaDynamicBoostW": -1 }),
         json!({ "id": "exp-bad", "nvidiaDynamicBoostW": 26 }),
     ] {

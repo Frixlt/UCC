@@ -11,9 +11,11 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
@@ -29,7 +31,9 @@ use uccd::{
     DaemonRuntime, LidPolicyConfig, LiveUccdBackend, SleepState, SleepStateStore, UccdDependencies,
 };
 use zbus::connection::Builder;
+#[cfg(unix)]
 use zbus::object_server::SignalEmitter;
+#[cfg(unix)]
 use zbus::zvariant::OwnedFd;
 
 struct PrivateDbusDaemon {
@@ -147,12 +151,14 @@ fn build_backend(tmp: &Path, ac_online: bool) -> Arc<LiveUccdBackend> {
     }))
 }
 
+#[cfg(unix)]
 struct MockLogindManager {
     lid_closed: Arc<AtomicBool>,
     inhibit_calls: Arc<AtomicUsize>,
     suspend_calls: Arc<AtomicUsize>,
 }
 
+#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl MockLogindManager {
     #[zbus(property, name = "LidClosed")]
@@ -196,6 +202,7 @@ impl MockLogindManager {
 /// N01: When `lid.bat = "suspend"` is configured and the laptop is on battery, closing the lid
 /// must invoke `org.freedesktop.login1.Manager.Suspend` instead of holding `handle-lid-switch`
 /// block inhibitor without executing the configured suspend action.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n01_lid_close_on_battery_invokes_logind_suspend() {
     let daemon = PrivateDbusDaemon::spawn();
@@ -459,14 +466,19 @@ fn r06_corrupted_sleep_state_file_can_be_overwritten_and_cleared() {
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("ucc-sleep");
     std::fs::create_dir(&state_dir).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
+    #[cfg(unix)]
     let uid = unsafe { nix::libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0;
     let snapshot_path = state_dir.join("sleep-state.json");
     let store = SleepStateStore::new(&snapshot_path, uid);
 
     // Write truncated JSON with valid 0600 permissions and current UID ownership.
     std::fs::write(&snapshot_path, r#"{"was_active": tru"#).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&snapshot_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     // `save()` must overwrite the corrupted regular file instead of failing on `self.load()?`.
@@ -485,6 +497,7 @@ fn r06_corrupted_sleep_state_file_can_be_overwritten_and_cleared() {
 
     // Re-corrupt and verify `clear()` can remove the corrupted file cleanly.
     std::fs::write(&snapshot_path, r#"{"was_active": tru"#).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&snapshot_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let clear_res = store.clear();
     assert!(
@@ -652,6 +665,7 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
         ),
     )
     .unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&prime_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let backend = build_backend(tmp.path(), true);

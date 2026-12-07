@@ -18,6 +18,8 @@ public:
   explicit LightbarTab(UccdClient *client,QWidget *parent=nullptr);
 signals:
   void message(const QString &text);
+protected:
+  void showEvent(QShowEvent *event) override;
 private:
   void resetAsyncOps();
   void setControlsEnabled(bool enabled);
@@ -40,6 +42,7 @@ private:
   bool m_available = false;
   bool m_updatingUi = false;
   bool m_dirty = false;
+  bool m_statusRefreshPending = false;
 };
 
 class LogoTab:public QWidget {

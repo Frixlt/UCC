@@ -11,6 +11,7 @@
 
 use serde_json::{json, Value};
 use std::future::Future;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -556,9 +557,13 @@ async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
         entered: Arc::clone(&entered),
         signal: Arc::clone(&signal),
     });
+    #[cfg(unix)]
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let sleep_path = root.path().join("sleep-state.json");
+    #[cfg(unix)]
     let uid = unsafe { nix::libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0;
     let store = SleepStateStore::new(&sleep_path, uid);
     store
         .save(&SleepState {
