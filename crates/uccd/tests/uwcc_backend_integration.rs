@@ -319,6 +319,7 @@ fn uwcc_backend_reports_real_rpm_tcc_offset_and_backend_kind_without_breaking_db
     assert_eq!(health["healthy"], true);
 }
 
+#[cfg(not(windows))]
 #[test]
 fn uwcc_driver_health_reports_missing_dev_node_when_uwcc_rs_module_is_loaded() {
     let tmp = tempfile::tempdir().expect("tempdir");

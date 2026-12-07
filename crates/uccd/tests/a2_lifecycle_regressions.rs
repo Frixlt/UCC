@@ -21,9 +21,11 @@ use ucc_hardware::{
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
 #[cfg(unix)]
 use uccd::PidLock;
+#[cfg(unix)]
+use uccd::WakeupPolicy;
 use uccd::{
     prepare_sleep_with_ec_handoff, resolve_systemctl_bin, LidPolicyConfig, LiveUccdBackend,
-    SleepOperations, SleepState, SleepStateStore, UccdDependencies, WakeupPolicy,
+    SleepOperations, SleepState, SleepStateStore, UccdDependencies,
 };
 
 fn default_uniwill_caps() -> PlatformCapabilities {
@@ -504,6 +506,7 @@ fn activate_hardware_clears_stale_mode_enable_bit_when_mode_button_is_firmware()
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn wakeup_policy_rejects_double_slash_curdir_and_parentdir_traversal() {
     let tmp = tempfile::tempdir().unwrap();
