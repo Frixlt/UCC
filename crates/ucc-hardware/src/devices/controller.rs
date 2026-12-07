@@ -716,6 +716,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
+    #[cfg(unix)]
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -751,6 +752,7 @@ mod tests {
         assert!(resolve_trusted_program("/tmp/evil-nvidia-smi").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn apply_calls_nvidia_smi_pm_0_when_runtime_status_is_unsupported() {
         let tmp = tempfile::tempdir().expect("tempdir");

@@ -190,7 +190,7 @@ impl DiscoveryGuard {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn record_adapters(&mut self, paths: Vec<String>) {
         for path in paths {
             self.record_adapter(path);
@@ -1077,7 +1077,7 @@ impl BluezGattSession {
     }
 }
 
-#[cfg(all(test, feature = "bluez"))]
+#[cfg(all(test, unix, feature = "bluez"))]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;

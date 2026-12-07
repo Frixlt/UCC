@@ -531,8 +531,9 @@ fn p1_cpu_controller_rolls_back_on_partial_core_failure() {
     }
     #[cfg(not(unix))]
     {
-        fs::remove_file(&cpu1_max).unwrap();
-        fs::create_dir(&cpu1_max).unwrap();
+        let mut perms = fs::metadata(&cpu1_max).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&cpu1_max, perms).unwrap();
     }
 
     let res = ctrl.set_governor_scaling_max_frequency(Some(3200000));
@@ -544,9 +545,11 @@ fn p1_cpu_controller_rolls_back_on_partial_core_failure() {
         fs::set_permissions(&cpu1_max, fs::Permissions::from_mode(0o644)).unwrap();
     }
     #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
     {
-        fs::remove_dir(&cpu1_max).unwrap();
-        fs::write(&cpu1_max, "4800000").unwrap();
+        let mut perms = fs::metadata(&cpu1_max).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&cpu1_max, perms).unwrap();
     }
 
     assert!(
