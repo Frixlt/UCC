@@ -7,25 +7,42 @@
 //! 4. D-Bus owner disconnect while holding power request override: automatic eviction & restore
 //! 5. Bounded queues, request maps, disconnect cache, metrics history, and lane backpressure
 
+#[cfg(unix)]
 use serde_json::{json, Value};
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::{Condvar, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
-use ucc_config::{ConfigManager, PROFILE_ID_HIGH_PERFORMANCE, PROFILE_ID_OFFICE, PROFILE_ID_QUIET};
+use ucc_config::{ConfigManager, PROFILE_ID_HIGH_PERFORMANCE};
+#[cfg(unix)]
+use ucc_config::{PROFILE_ID_OFFICE, PROFILE_ID_QUIET};
+#[cfg(unix)]
 use ucc_core::UccProfile;
-use ucc_dbus::{AllowAllAuthorizer, UccdBackend, UccdProxy, DBUS_PATH};
+use ucc_dbus::UccdBackend;
+#[cfg(unix)]
+use ucc_dbus::{AllowAllAuthorizer, UccdProxy, DBUS_PATH};
+#[cfg(unix)]
 use ucc_hardware::{
-    decode_history_binary, default_process_runner, DeviceCapabilities, DeviceVendor, MetricId,
-    MetricsHistoryStore, MockPlatformBackend, MockSysfs, PlatformBackend, PlatformBackendKind,
-    PlatformCapabilities, PlatformError, PlatformWrite, PowerDeviceController, Sysfs,
-    TelemetryConfig, MAX_POINTS_PER_SERIES,
+    decode_history_binary, MetricId, MetricsHistoryStore, PlatformError, MAX_POINTS_PER_SERIES,
+};
+use ucc_hardware::{
+    default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
+    PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformWrite,
+    PowerDeviceController, Sysfs, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
-use uccd::{DaemonRuntime, LidPolicyConfig, LiveUccdBackend, UccdDependencies};
+#[cfg(unix)]
+use uccd::DaemonRuntime;
+use uccd::{LidPolicyConfig, LiveUccdBackend, UccdDependencies};
 
+#[cfg(unix)]
 static BUS_SEQ: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(unix)]
 fn next_bus_name(tag: &str) -> String {
     format!(
         "com.uniwill.uccd.Stress.{tag}.p{}.n{}",
@@ -159,6 +176,7 @@ fn build_default_backend(
     (backend, platform, sysfs)
 }
 
+#[cfg(unix)]
 async fn build_proxy(conn: &zbus::Connection, bus_name: String) -> UccdProxy<'static> {
     UccdProxy::builder(conn)
         .destination(bus_name)
@@ -172,6 +190,7 @@ async fn build_proxy(conn: &zbus::Connection, bus_name: String) -> UccdProxy<'st
 
 /// Platform wrapper injecting a configurable latency (300–3000 ms) on a specific target TDP write
 /// so tests can deterministically race a newer profile switch against an in-flight slow write.
+#[cfg(unix)]
 struct SlowTdpPlatform {
     inner: Arc<MockPlatformBackend>,
     armed: Arc<AtomicBool>,
@@ -180,6 +199,7 @@ struct SlowTdpPlatform {
     entered: Arc<(Mutex<bool>, Condvar)>,
 }
 
+#[cfg(unix)]
 impl PlatformBackend for SlowTdpPlatform {
     fn kind(&self) -> PlatformBackendKind {
         self.inner.kind()
@@ -256,6 +276,7 @@ impl PlatformBackend for SlowTdpPlatform {
 
 /// Platform wrapper blocking `set_tdp` on a release gate to exercise bounded D-Bus lane
 /// backpressure.
+#[cfg(unix)]
 struct BlockingProfilePlatform {
     inner: Arc<MockPlatformBackend>,
     armed: Arc<AtomicBool>,
@@ -263,6 +284,7 @@ struct BlockingProfilePlatform {
     release: Arc<(Mutex<bool>, Condvar)>,
 }
 
+#[cfg(unix)]
 impl PlatformBackend for BlockingProfilePlatform {
     fn kind(&self) -> PlatformBackendKind {
         self.inner.kind()
@@ -350,6 +372,7 @@ impl PlatformBackend for BlockingProfilePlatform {
 
 /// Scenario 1: Concurrent storm of read/write D-Bus commands from multiple tasks must complete
 /// without deadlock or panic, return valid responses, and leave a consistent final state.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stress_1_burst_dbus_commands_no_deadlock_and_consistent_final_state() {
     let root = tempfile::tempdir().unwrap();
@@ -505,6 +528,7 @@ async fn stress_1_burst_dbus_commands_no_deadlock_and_consistent_final_state() {
 /// Scenario 2: Profile switch arriving mid-flight during a slow backend reply (1000 ms, within the
 /// 300–3000 ms window) must win via commit-epoch ordering so the stale profile never overwrites
 /// the newer profile, while unrelated read RPCs stay responsive.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stress_2_profile_switch_during_slow_backend_preserves_newer_profile() {
     let root = tempfile::tempdir().unwrap();
@@ -765,6 +789,7 @@ async fn stress_3_sensor_failure_at_high_temperature_triggers_failsafe_cooling()
 /// Scenario 4: Ephemeral D-Bus clients holding power mode overrides under unique bus names must
 /// be automatically evicted on disconnect (`NameOwnerChanged`), restoring the expected effective
 /// power state without leaking stale owners.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stress_4_dbus_owner_disconnect_evicts_override_and_restores_power_state() {
     let root = tempfile::tempdir().unwrap();
@@ -887,6 +912,7 @@ async fn stress_4_dbus_owner_disconnect_evicts_override_and_restores_power_state
 
 /// Scenario 5: Hammering app power requests, disconnected-sender tracking, metrics history, and
 /// D-Bus offload command lanes beyond capacity must remain strictly bounded with backpressure.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stress_5_bounded_queues_requests_history_and_lane_backpressure() {
     let root = tempfile::tempdir().unwrap();
