@@ -920,7 +920,7 @@ mod win32 {
 
     const ERROR_SUCCESS: u32 = 0;
 
-    #[link(name = "powrprof")]
+    #[link(name = "powrprof.dll", kind = "raw-dylib")]
     extern "system" {
         fn PowerGetActiveScheme(
             user_root_power_key: *const c_void,

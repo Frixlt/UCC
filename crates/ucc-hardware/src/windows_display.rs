@@ -484,7 +484,7 @@ mod win32 {
         fn GetLastError() -> u32;
     }
 
-    #[link(name = "dxva2")]
+    #[link(name = "dxva2.dll", kind = "raw-dylib")]
     extern "system" {
         fn GetNumberOfPhysicalMonitorsFromHMONITOR(
             h_monitor: *mut c_void,

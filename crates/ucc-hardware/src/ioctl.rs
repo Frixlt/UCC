@@ -303,6 +303,10 @@ impl TuxedoIoDevice {
         Ok(val)
     }
 
+    /// Non-Unix stub for [`Self::read_i32`] (always returns `DeviceUnavailable`).
+    ///
+    /// # Safety
+    /// Matches the Unix `read_i32` safety contract; performs no unsafe operations on non-Unix targets.
     #[cfg(not(unix))]
     pub unsafe fn read_i32(&self, _request: u64) -> Result<i32, IoctlError> {
         Err(IoctlError::DeviceUnavailable)
@@ -328,6 +332,10 @@ impl TuxedoIoDevice {
         Ok(())
     }
 
+    /// Non-Unix stub for [`Self::write_i32`] (always returns `DeviceUnavailable`).
+    ///
+    /// # Safety
+    /// Matches the Unix `write_i32` safety contract; performs no unsafe operations on non-Unix targets.
     #[cfg(not(unix))]
     pub unsafe fn write_i32(&self, _request: u64, _val: i32) -> Result<(), IoctlError> {
         Err(IoctlError::DeviceUnavailable)
@@ -353,6 +361,10 @@ impl TuxedoIoDevice {
         Ok(())
     }
 
+    /// Non-Unix stub for [`Self::call_none`] (always returns `DeviceUnavailable`).
+    ///
+    /// # Safety
+    /// Matches the Unix `call_none` safety contract; performs no unsafe operations on non-Unix targets.
     #[cfg(not(unix))]
     pub unsafe fn call_none(&self, _request: u64) -> Result<(), IoctlError> {
         Err(IoctlError::DeviceUnavailable)
@@ -420,6 +432,10 @@ impl TuxedoIoDevice {
         Ok(c_str.to_str()?.to_string())
     }
 
+    /// Non-Unix stub for [`Self::read_str`] (always returns `DeviceUnavailable`).
+    ///
+    /// # Safety
+    /// Matches the Unix `read_str` safety contract; performs no unsafe operations on non-Unix targets.
     #[cfg(not(unix))]
     pub unsafe fn read_str(&self, _request: u64, _max_len: usize) -> Result<String, IoctlError> {
         Err(IoctlError::DeviceUnavailable)

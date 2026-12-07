@@ -762,7 +762,7 @@ mod winrt_ffi {
 
     const BLUETOOTH_LE_DEVICE_CLASS: &str = "Windows.Devices.Bluetooth.BluetoothLEDevice";
 
-    #[link(name = "runtimeobject")]
+    #[link(name = "combase.dll", kind = "raw-dylib")]
     extern "system" {
         fn RoInitialize(init_type: i32) -> HResult;
         fn RoUninitialize();

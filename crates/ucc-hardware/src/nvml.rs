@@ -268,7 +268,7 @@ mod windows_cfgmgr32 {
         pid: 32,
     };
 
-    #[link(name = "cfgmgr32")]
+    #[link(name = "cfgmgr32.dll", kind = "raw-dylib")]
     extern "system" {
         fn CM_Get_Device_ID_List_SizeW(
             pul_len: *mut u32,

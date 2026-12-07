@@ -1393,7 +1393,7 @@ mod win32_wmi {
     use std::ffi::c_void;
     use std::ptr::{self, NonNull};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Mutex};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
 
     type HResult = i32;
@@ -1792,7 +1792,7 @@ mod win32_wmi {
             // SAFETY: For a `VT_BSTR` populated by WMI, `ptr` points to a NUL-terminated
             // UTF-16 string whose byte length is stored in the 4 bytes immediately preceding it.
             let len_bytes = unsafe { ptr::read_unaligned(ptr.cast::<u8>().sub(4).cast::<u32>()) };
-            if len_bytes % 2 != 0 || len_bytes > MAX_BSTR_BYTES {
+            if (len_bytes & 1) != 0 || len_bytes > MAX_BSTR_BYTES {
                 return None;
             }
             let len_u16 = (len_bytes / 2) as usize;
