@@ -84,21 +84,27 @@ async fn t_sec_04_offload_concurrency_is_bounded_under_slow_rpc_flood() {
     }
 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while backend.max_in_flight.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline
-    {
+    while backend.max_in_flight.load(Ordering::SeqCst) < 4 && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     let peak = backend.max_in_flight.load(Ordering::SeqCst);
     backend.released.store(true, Ordering::SeqCst);
     backend.gate.notify_waiters();
+    let mut completed_ok = 0usize;
     for h in handles {
-        let _ = h.await;
+        if h.await.expect("RPC task must not panic").is_ok() {
+            completed_ok += 1;
+        }
     }
 
     assert!(
-        (1..=16).contains(&peak),
-        "offload_* spawned {peak} concurrent blocking OS threads on 40 RPCs; concurrency must be bounded (1..=16)"
+        completed_ok >= 4,
+        "expected at least 4 RPCs to complete without D-Bus error, got {completed_ok}"
+    );
+    assert_eq!(
+        peak, 4,
+        "offload_* spawned {peak} concurrent blocking OS threads on 40 RPCs; Display lane concurrency must be exactly 4"
     );
 }
 

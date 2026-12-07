@@ -966,11 +966,19 @@ impl UccdFacade {
             let base_changed = st.desired.base_profile_id != profile_id;
             let active_changed =
                 active_lease_target.is_none() && st.desired.active_profile_id != profile_id;
-            let pending_changed = active_lease_target.is_none()
-                && st.applied.mode_reapply_pending != mode_reapply_pending;
+            let effective_pending = active_lease_target.is_some() || mode_reapply_pending;
+            let pending_changed = st.applied.mode_reapply_pending != effective_pending;
+            let status_changed = active_lease_target.is_some()
+                && *st.transition_status != TransitionStatus::Unknown
+                && *st.transition_status != TransitionStatus::PartialDegraded;
             let committed_changed = active_lease_target.is_none()
                 && st.applied.committed_profile_id.as_deref() != expected_committed;
-            if !base_changed && !active_changed && !pending_changed && !committed_changed {
+            if !base_changed
+                && !active_changed
+                && !pending_changed
+                && !status_changed
+                && !committed_changed
+            {
                 return Err(());
             }
             st.desired.base_profile_id = profile_id.to_string();
@@ -984,6 +992,11 @@ impl UccdFacade {
                     }
                 } else if *st.transition_status == TransitionStatus::PartialDegraded {
                     *st.transition_status = TransitionStatus::Converged;
+                }
+            } else {
+                st.applied.mode_reapply_pending = true;
+                if *st.transition_status != TransitionStatus::Unknown {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
                 }
             }
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);

@@ -100,6 +100,36 @@ impl Drop for TempFileGuard {
     }
 }
 
+#[cfg(all(not(unix), windows))]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(all(not(unix), windows))]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(not(unix))]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg(not(unix))]
+fn open_nofollow_read(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path)
+}
+
 #[cfg(unix)]
 mod unix_io {
     use super::{clamp_file_mode, ConfigError, MAX_CONFIG_FILE_BYTES};
@@ -637,9 +667,9 @@ pub(crate) fn read_bounded_nofollow_with_limit(
         };
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                if pmeta.file_type().is_symlink() {
+                if pmeta.file_type().is_symlink() || is_reparse_point(&pmeta) {
                     return Err(ConfigError::PermissionDenied(format!(
-                        "Refusing to read inside symlink parent directory {}",
+                        "Refusing to read inside symlink/reparse-point parent directory {}",
                         parent.display()
                     )));
                 }
@@ -651,18 +681,21 @@ pub(crate) fn read_bounded_nofollow_with_limit(
                 &format!("Permission denied inspecting {}", path.display()),
             )
         })?;
-        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        if lmeta.file_type().is_symlink()
+            || is_reparse_point(&lmeta)
+            || !lmeta.file_type().is_file()
+        {
             return Err(ConfigError::PermissionDenied(format!(
-                "Refusing to read symlink or non-regular file {}",
+                "Refusing to read symlink/reparse-point or non-regular file {}",
                 path.display()
             )));
         }
-        let file = fs::File::open(path)
+        let file = open_nofollow_read(path)
             .map_err(|e| map_io_err(e, &format!("Permission denied opening {}", path.display())))?;
         let meta = file.metadata()?;
-        if !meta.is_file() {
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
             return Err(ConfigError::PermissionDenied(format!(
-                "Refusing to read non-regular file {}",
+                "Refusing to read symlink/reparse-point or non-regular file {}",
                 path.display()
             )));
         }
@@ -1023,19 +1056,6 @@ pub fn write_atomic_with_gate(
     {
         use std::io::{Read as _, Write as _};
 
-        #[cfg(windows)]
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        #[cfg(windows)]
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-        #[cfg(windows)]
-        let is_reparse_point = |meta: &fs::Metadata| -> bool {
-            use std::os::windows::fs::MetadataExt as _;
-            (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        };
-        #[cfg(not(windows))]
-        let is_reparse_point = |meta: &fs::Metadata| -> bool { meta.file_type().is_symlink() };
-
         let check_parent_and_target =
             |parent: &Path, target_path: &Path| -> Result<(), ConfigError> {
                 if let Ok(pmeta) = fs::symlink_metadata(parent) {
@@ -1062,17 +1082,6 @@ pub fn write_atomic_with_gate(
                 }
                 Ok(())
             };
-
-        let open_nofollow_read = |path: &Path| -> std::io::Result<fs::File> {
-            let mut opts = fs::OpenOptions::new();
-            opts.read(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt as _;
-                opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-            }
-            opts.open(path)
-        };
 
         check_parent_and_target(parent, target_path)?;
 
@@ -1312,33 +1321,6 @@ pub(crate) fn write_atomic_restore(
     {
         use std::io::Write as _;
         let _ = fallback_mode;
-        if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if pmeta.file_type().is_symlink() {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to restore backup inside symlink parent directory {}",
-                    parent.display()
-                )));
-            }
-        }
-        if let Ok(meta) = fs::symlink_metadata(target_path) {
-            if !meta.is_file() {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to restore backup over non-regular target {}",
-                    target_path.display()
-                )));
-            }
-            if meta.permissions().readonly() {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Target file {} is read-only",
-                    target_path.display()
-                )));
-            }
-        }
-        let (pid, seq, nanos) = next_temp_id();
-        let mut temp_name = OsString::from(".");
-        temp_name.push(file_name);
-        temp_name.push(format!(".tmp_restore.{pid}.{seq}.{nanos}"));
-        let temp_path = parent.join(temp_name);
         let map_io_err = |e: std::io::Error, ctx: &str| -> ConfigError {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 ConfigError::PermissionDenied(format!("{ctx}: {e}"))
@@ -1346,6 +1328,68 @@ pub(crate) fn write_atomic_restore(
                 ConfigError::Io(e)
             }
         };
+        let check_parent_and_target = |parent: &Path,
+                                       target_path: &Path|
+         -> Result<(), ConfigError> {
+            if let Ok(pmeta) = fs::symlink_metadata(parent) {
+                if pmeta.file_type().is_symlink() || is_reparse_point(&pmeta) {
+                    return Err(ConfigError::PermissionDenied(format!(
+                            "Refusing to restore backup inside symlink/reparse-point parent directory {}",
+                            parent.display()
+                        )));
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(target_path) {
+                if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to restore backup over non-regular or reparse-point target {}",
+                        target_path.display()
+                    )));
+                }
+                if meta.permissions().readonly() {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Target file {} is read-only",
+                        target_path.display()
+                    )));
+                }
+            }
+            match open_nofollow_read(target_path) {
+                Ok(f) => {
+                    let meta = f.metadata().map_err(|e| {
+                        map_io_err(
+                            e,
+                            &format!("Permission denied inspecting {}", target_path.display()),
+                        )
+                    })?;
+                    if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
+                        return Err(ConfigError::PermissionDenied(format!(
+                                "Refusing to restore backup over non-regular or reparse-point target {}",
+                                target_path.display()
+                            )));
+                    }
+                    if meta.permissions().readonly() {
+                        return Err(ConfigError::PermissionDenied(format!(
+                            "Target file {} is read-only",
+                            target_path.display()
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(map_io_err(
+                        e,
+                        &format!("Permission denied inspecting {}", target_path.display()),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        check_parent_and_target(parent, target_path)?;
+        let (pid, seq, nanos) = next_temp_id();
+        let mut temp_name = OsString::from(".");
+        temp_name.push(file_name);
+        temp_name.push(format!(".tmp_restore.{pid}.{seq}.{nanos}"));
+        let temp_path = parent.join(temp_name);
         let mut guard = {
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create_new(true);
@@ -1361,6 +1405,7 @@ pub(crate) fn write_atomic_restore(
             temp_file.sync_all()?;
             guard
         };
+        check_parent_and_target(parent, target_path)?;
         fs::rename(guard.path(), target_path).map_err(|e| {
             map_io_err(
                 e,

@@ -21,6 +21,9 @@ if [ "$1" = "purge" ]; then
     for _ucc_t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
         rm -f "/etc/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service" "/run/systemd/system/${_ucc_t}.target.wants/uccd-pre-sleep.service"
     done
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
 fi
 
 #DEBHELPER#

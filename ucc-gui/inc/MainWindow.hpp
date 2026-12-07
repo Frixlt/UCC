@@ -348,6 +348,8 @@ namespace ucc
     quint64 m_profileLoadGen = 0;
     quint64 m_capabilitiesGen = 0;
     quint64 m_keyboardLightingGen = 0;
+    quint64 m_powerModeGen = 0;
+    bool m_powerModeBusy = false;
 
     // Statusbar connection indicator
     QLabel *m_connectionLabel = nullptr;

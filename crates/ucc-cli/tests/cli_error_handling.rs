@@ -100,6 +100,11 @@ fn cpp(address: &str, args: &[&str]) -> Option<Output> {
     let bin = match bin {
         Some(b) => b,
         None => {
+            if std::env::var("UCC_REQUIRE_CPP_PARITY").as_deref() == Ok("1") {
+                panic!(
+                    "UCC_REQUIRE_CPP_PARITY=1 is set, but C++ baseline CLI binary was not found (set UCC_AUDIT_CPP_CLI or build audit-cpp-build/bin/ucc-cli)"
+                );
+            }
             eprintln!("Notice: Skipping C++ baseline CLI parity step (binary not present)");
             return None;
         }

@@ -918,7 +918,9 @@ pub fn merge_tcc(
                         )
                     })?;
                 validate_merge_tcc_custom_fan_entry(v)?;
-                custom_fans.insert(id.to_string(), v.clone());
+                let mut cloned_obj = entry_obj.clone();
+                cloned_obj.insert("id".to_string(), Value::String(id.to_string()));
+                custom_fans.insert(id.to_string(), Value::Object(cloned_obj));
             }
         }
         Some(_) => {

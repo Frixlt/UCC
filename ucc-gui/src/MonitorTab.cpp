@@ -1174,6 +1174,7 @@ void MonitorTab::addStickyMarkGroup( qint64 ts, double clickDataY,
                                      const std::vector< StickyMetricEntry > &entries )
 {
   StickyMark mark;
+  mark.id            = m_nextStickyMarkId++;
   mark.timestamp     = ts;
   mark.clickDataY    = clickDataY;
   mark.timestampText = QDateTime::fromMSecsSinceEpoch( ts ).toString( QStringLiteral( "HH:mm:ss" ) );
@@ -1196,14 +1197,14 @@ void MonitorTab::addStickyMarkGroup( qint64 ts, double clickDataY,
   }
 
   // Build a remove callback
-  const qint64 capturedTs = ts;
+  const quint64 capturedId = mark.id;
   QPointer< MonitorTab > self( this );
-  auto removeCb = [self, capturedTs]() {
+  auto removeCb = [self, capturedId]() {
     if ( !self )
       return;
     for ( auto it = self->m_stickyMarks.begin(); it != self->m_stickyMarks.end(); ++it )
     {
-      if ( it->timestamp == capturedTs )
+      if ( it->id == capturedId )
       {
         self->removeStickyMark( it );
         return;
@@ -1448,14 +1449,14 @@ void MonitorTab::createUnifiedMarkGfx()
     if ( mark.uniBg )
       continue;  // Already has unified graphics
 
-    const qint64 capturedTs = mark.timestamp;
+    const quint64 capturedId = mark.id;
     QPointer< MonitorTab > self( this );
-    auto removeCb = [self, capturedTs]() {
+    auto removeCb = [self, capturedId]() {
       if ( !self )
         return;
       for ( auto it = self->m_stickyMarks.begin(); it != self->m_stickyMarks.end(); ++it )
       {
-        if ( it->timestamp == capturedTs )
+        if ( it->id == capturedId )
         {
           self->removeStickyMark( it );
           return;

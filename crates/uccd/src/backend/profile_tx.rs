@@ -465,6 +465,35 @@ impl LiveUccdBackend {
         ApplyOutcome::Failed
     }
 
+    fn check_phase3_abort_locked(
+        &self,
+        allow_during_resume: bool,
+        undo: &mut TxUndo,
+        start_epoch: u64,
+        rollback_failed: &mut bool,
+        guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> Option<ApplyOutcome> {
+        if self.write_aborted_by_shutdown() {
+            return Some(self.abort_apply_on_shutdown_locked(
+                undo,
+                start_epoch,
+                rollback_failed,
+                guard,
+            ));
+        }
+        let lifecycle_ok = if allow_during_resume {
+            self.facade.allows_resume_reconcile()
+        } else {
+            self.facade.allows_mutation()
+        };
+        if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() || !lifecycle_ok {
+            *rollback_failed = true;
+            self.mark_rollback_dirty_if_live_abort();
+            return Some(ApplyOutcome::Failed);
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_profile_txn_inner(
         &self,
@@ -1162,6 +1191,7 @@ impl LiveUccdBackend {
         }
 
         // Phase 2b: CPU TCC offset (`profile.cpu.max_temp_c`, 80..=105 C -> offset 25..=0)
+        let mut applied_tcc: Option<u8> = None;
         if let Some(max_temp_c) = committed_profile.cpu.max_temp_c {
             if self.platform.is_available() {
                 if let Some(prev_tcc) = undo.prev_tcc_offset {
@@ -1171,6 +1201,7 @@ impl LiveUccdBackend {
                 match self.set_tcc_offset_tracked(offset) {
                     Ok(()) => {
                         undo.wrote_tcc = true;
+                        applied_tcc = Some(offset);
                         debug!(
                             profile_id = %profile.id,
                             max_temp_c,
@@ -1230,6 +1261,7 @@ impl LiveUccdBackend {
         }
 
         // Phase 2c: Display brightness & Webcam
+        let mut applied_brightness: Option<i32> = None;
         if profile.display.use_brightness && self.discover_backlight_device().is_some() {
             if let Some(prev_br) = undo.prev_brightness {
                 self.record_in_flight_brightness_baseline(tx_id, prev_br);
@@ -1262,11 +1294,13 @@ impl LiveUccdBackend {
                 return ApplyOutcome::Failed;
             }
             undo.wrote_brightness = true;
+            applied_brightness = Some(profile.display.brightness);
         }
         let post_phase2_brightness_seq = self.brightness_write_seq.load(Ordering::SeqCst);
         if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
             return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
         }
+        let mut applied_webcam: Option<bool> = None;
         if profile.webcam.use_status && self.webcam_sw_available_impl() {
             if let Some(prev_wc) = undo.prev_webcam {
                 self.record_in_flight_webcam_baseline(tx_id, prev_wc);
@@ -1296,6 +1330,7 @@ impl LiveUccdBackend {
                 return ApplyOutcome::Failed;
             }
             undo.wrote_webcam = true;
+            applied_webcam = Some(profile.webcam.status);
         }
         let post_phase2_webcam_seq = self.webcam_write_seq.load(Ordering::SeqCst);
 
@@ -1360,6 +1395,7 @@ impl LiveUccdBackend {
         }
 
         // Phase 2e: NVIDIA cTGP (also reset to 0 when transitioning Some(X) -> None)
+        let mut applied_ctgp: Option<i32> = None;
         if let Some(offset) = target_ctgp_offset {
             if !self.is_vendor_unsupported()
                 && !ucc_config::is_read_only_preview()
@@ -1407,8 +1443,11 @@ impl LiveUccdBackend {
                     }
                     return ApplyOutcome::Failed;
                 }
-                if self.set_nvidia_power_offset_internal(offset) {
+                if let Some(actual_offset) =
+                    self.set_nvidia_power_offset_internal_checked(offset, false)
+                {
                     undo.wrote_ctgp = true;
+                    applied_ctgp = Some(actual_offset);
                 } else {
                     undo.wrote_ctgp = undo.prev_ctgp.is_some();
                     if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
@@ -1450,6 +1489,7 @@ impl LiveUccdBackend {
         }
 
         // Phase 2f: NVIDIA Dynamic Boost (0..=25 W, graceful skip on Unsupported)
+        let mut applied_dynamic_boost: Option<u8> = None;
         if let Some(watts) = committed_profile.nvidia_dynamic_boost_w {
             if !self.is_vendor_unsupported() && !ucc_config::is_read_only_preview() {
                 if let Some(prev_db) = undo.prev_dynamic_boost_w {
@@ -1458,6 +1498,7 @@ impl LiveUccdBackend {
                 match self.apply_platform_dynamic_boost(watts) {
                     Ok(()) => {
                         undo.wrote_dynamic_boost = true;
+                        applied_dynamic_boost = Some(watts);
                         debug!(
                             profile_id = %profile.id,
                             watts,
@@ -1557,7 +1598,7 @@ impl LiveUccdBackend {
                 }
             }
         }
-        let post_phase2_kb_seq = self.kb_write_seq.load(Ordering::SeqCst);
+        let mut post_phase2_kb_seq = self.kb_write_seq.load(Ordering::SeqCst);
 
         if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
             return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
@@ -1570,26 +1611,14 @@ impl LiveUccdBackend {
         // NEVER drop `guard` before completing rollback or reconciliation.
         {
             let guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.shutting_down.load(Ordering::SeqCst) {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
-            }
-            let lifecycle_ok = if allow_during_resume {
-                self.facade.allows_resume_reconcile()
-            } else {
-                self.facade.allows_mutation()
-            };
-            if self.cooler_suspending.load(Ordering::SeqCst)
-                || self.is_ec_poisoned()
-                || !lifecycle_ok
-            {
-                *rollback_failed = true;
-                self.mark_rollback_dirty_if_live_abort();
-                return ApplyOutcome::Failed;
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
             if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                 return self.reconcile_latest_locked_recording(&mut undo, &guard, rollback_failed);
@@ -1598,18 +1627,19 @@ impl LiveUccdBackend {
             let has_other_in_flight_tx = self.in_flight_profile_txs.load(Ordering::SeqCst) > 1;
             let managed_tdp_len = if has_tdps { target_tdps.len() } else { 0 };
             let mut rewrote_odm_in_phase3 = false;
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
+            let mut expected_post_odm_tdp_seq =
+                pre_odm_tdp_seq.wrapping_add(own_post_odm_tdp_writes);
             if let Some(code) = target_odm_code {
                 let odm_dirty = self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq;
-                let expected_post_odm_tdp_seq =
-                    pre_odm_tdp_seq.wrapping_add(own_post_odm_tdp_writes);
                 let tdp_dirty_for_odm = managed_tdp_len < self.capabilities.tdp_channels
                     && self.tdp_write_seq.load(Ordering::SeqCst) != expected_post_odm_tdp_seq;
                 if odm_dirty || tdp_dirty_for_odm {
@@ -1620,6 +1650,7 @@ impl LiveUccdBackend {
                         true
                     } else {
                         rewrote_odm_in_phase3 = true;
+                        expected_post_odm_tdp_seq = self.tdp_write_seq.load(Ordering::SeqCst);
                         odm_write_verified(code, hw_odm_prev_present)
                     };
                     if !odm_ok {
@@ -1658,31 +1689,34 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
             let tdp_dirty = rewrote_odm_in_phase3
                 || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq;
             if tdp_dirty && has_tdps {
                 for (idx, &target_w) in target_tdps.iter().enumerate() {
-                    if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
-                        && !self.write_tdp_verified(idx, target_w)
-                    {
-                        warn!(
-                            profile_id = %profile.id,
-                            channel = idx,
-                            target_w,
-                            "Phase 3 TDP re-verification failed; rolling back under hw_reconcile_lock"
-                        );
-                        if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
-                            *rollback_failed = true;
+                    if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w) {
+                        let ok = self.write_tdp_verified(idx, target_w);
+                        expected_post_odm_tdp_seq = expected_post_odm_tdp_seq.wrapping_add(2);
+                        if !ok {
+                            warn!(
+                                profile_id = %profile.id,
+                                channel = idx,
+                                target_w,
+                                "Phase 3 TDP re-verification failed; rolling back under hw_reconcile_lock"
+                            );
+                            if !self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard) {
+                                *rollback_failed = true;
+                            }
+                            return ApplyOutcome::Failed;
                         }
-                        return ApplyOutcome::Failed;
                     }
                 }
             }
@@ -1709,13 +1743,14 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
             if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq {
                 // Restore unmanaged baselines first so a competing tx's uncommitted complementary
@@ -1776,13 +1811,14 @@ impl LiveUccdBackend {
                 }
                 return ApplyOutcome::Failed;
             }
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
             if self.ctgp_write_seq.load(Ordering::SeqCst) != post_phase2_ctgp_seq
                 || (has_other_in_flight_tx && target_ctgp_offset.is_none())
@@ -1795,11 +1831,15 @@ impl LiveUccdBackend {
                         if undo.prev_ctgp.is_none() {
                             undo.prev_ctgp = self.snapshot_unmanaged_ctgp_baseline(tx_id);
                         }
-                        let ok = self.set_nvidia_power_offset_internal(offset);
-                        if ok {
+                        if let Some(actual_offset) =
+                            self.set_nvidia_power_offset_internal_checked(offset, false)
+                        {
                             undo.wrote_ctgp = true;
+                            applied_ctgp = Some(actual_offset);
+                            true
+                        } else {
+                            false
                         }
-                        ok
                     } else {
                         true
                     }
@@ -1826,13 +1866,14 @@ impl LiveUccdBackend {
                     return ApplyOutcome::Failed;
                 }
             }
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
             if self.kb_write_seq.load(Ordering::SeqCst) != post_phase2_kb_seq
                 || (has_other_in_flight_tx && !Self::profile_has_keyboard(committed_profile))
@@ -1846,6 +1887,7 @@ impl LiveUccdBackend {
                             if applied {
                                 undo.wrote_kb = true;
                             }
+                            post_phase2_kb_seq = self.kb_write_seq.load(Ordering::SeqCst);
                             true
                         }
                         Err(snap) => {
@@ -1872,13 +1914,14 @@ impl LiveUccdBackend {
                     return ApplyOutcome::Failed;
                 }
             }
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
             if self.cpu_write_seq.load(Ordering::SeqCst) != post_phase1_cpu_seq {
                 match self.apply_cpu_settings_deferred_rollback(profile) {
@@ -1908,13 +1951,14 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
             if (self.tcc_write_seq.load(Ordering::SeqCst) != post_phase2_tcc_seq
                 || (has_other_in_flight_tx && committed_profile.cpu.max_temp_c.is_none()))
@@ -1925,6 +1969,7 @@ impl LiveUccdBackend {
                     match self.set_tcc_offset_tracked(offset) {
                         Ok(()) => {
                             undo.wrote_tcc = true;
+                            applied_tcc = Some(offset);
                         }
                         Err(PlatformError::Unsupported(_)) => {}
                         Err(err) => {
@@ -1958,13 +2003,14 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
             if (self.brightness_write_seq.load(Ordering::SeqCst) != post_phase2_brightness_seq
                 || (has_other_in_flight_tx && !profile.display.use_brightness))
@@ -1987,6 +2033,7 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                     undo.wrote_brightness = true;
+                    applied_brightness = Some(profile.display.brightness);
                 } else if let Some(base_br) = self.lookup_other_in_flight_brightness(tx_id) {
                     if !self.set_display_brightness_internal(base_br) {
                         warn!(
@@ -2001,13 +2048,14 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
             if (self.webcam_write_seq.load(Ordering::SeqCst) != post_phase2_webcam_seq
                 || (has_other_in_flight_tx && !profile.webcam.use_status))
@@ -2026,6 +2074,7 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                     undo.wrote_webcam = true;
+                    applied_webcam = Some(profile.webcam.status);
                 } else if let Some(base_wc) = self.lookup_other_in_flight_webcam(tx_id) {
                     if !self.set_webcam_internal(base_wc) {
                         warn!(
@@ -2040,13 +2089,14 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
             if (self.dynamic_boost_write_seq.load(Ordering::SeqCst)
                 != post_phase2_dynamic_boost_seq
@@ -2058,6 +2108,7 @@ impl LiveUccdBackend {
                     match self.apply_platform_dynamic_boost(watts) {
                         Ok(()) => {
                             undo.wrote_dynamic_boost = true;
+                            applied_dynamic_boost = Some(watts);
                         }
                         Err(PlatformError::Unsupported(_)) => {}
                         Err(err) => {
@@ -2092,13 +2143,14 @@ impl LiveUccdBackend {
                 }
             }
 
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(
-                    &mut undo,
-                    start_epoch,
-                    rollback_failed,
-                    &guard,
-                );
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                return outcome;
             }
 
             let mut pending_settings_save: Option<ucc_config::UccSettings> = None;
@@ -2226,6 +2278,17 @@ impl LiveUccdBackend {
                 return ApplyOutcome::OutcomeUnknown;
             }
 
+            if let Some(outcome) = self.check_phase3_abort_locked(
+                allow_during_resume,
+                &mut undo,
+                start_epoch,
+                rollback_failed,
+                &guard,
+            ) {
+                drop(cfg_mgr_guard);
+                return outcome;
+            }
+
             // C05 (#57 / #76): Gate `settings.json` replacement on a durable unresolved
             // `Dispatched` journal fence, and only record terminal `ConfirmedApplied` AFTER both
             // `renameat` and parent-directory `fsync` succeed. If replacement/fsync fails after
@@ -2311,21 +2374,37 @@ impl LiveUccdBackend {
 
             let hw_tdps = (0..self.capabilities.tdp_channels)
                 .map(|idx| {
-                    if idx < committed_profile.odm_power_limits.len() || target_odm_code.is_some() {
+                    if idx < target_tdps.len() {
                         let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
                         inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
                         drop(inflight);
-                        self.platform.read_tdp(idx).ok()
+                        Some(target_tdps[idx])
+                    } else if target_odm_code.is_some() {
+                        let mut inflight = self.lock_mutex(&self.in_flight_tdp_baselines);
+                        inflight.retain(|(id, ch, _)| *id == tx_id || *ch != idx);
+                        drop(inflight);
+                        if self.tdp_write_seq.load(Ordering::SeqCst) == expected_post_odm_tdp_seq {
+                            let val = self.platform.read_tdp(idx).ok();
+                            if self.tdp_write_seq.load(Ordering::SeqCst)
+                                == expected_post_odm_tdp_seq
+                            {
+                                val
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     } else {
                         self.snapshot_unmanaged_tdp_baseline(tx_id, idx)
                     }
                 })
                 .collect();
-            let hw_odm = if target_odm_code.is_some() {
+            let hw_odm = if let Some(code) = target_odm_code {
                 let mut inflight = self.lock_mutex(&self.in_flight_odm_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
                 drop(inflight);
-                self.platform.read_perf_profile().ok()
+                Some(code)
             } else {
                 self.snapshot_unmanaged_odm_baseline(tx_id)
             };
@@ -2333,7 +2412,7 @@ impl LiveUccdBackend {
                 let mut inflight = self.lock_mutex(&self.in_flight_ctgp_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
                 drop(inflight);
-                self.read_ctgp_baseline()
+                applied_ctgp
             } else {
                 self.snapshot_unmanaged_ctgp_baseline(tx_id)
             };
@@ -2341,7 +2420,16 @@ impl LiveUccdBackend {
                 let mut inflight = self.lock_mutex(&self.in_flight_kb_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
                 drop(inflight);
-                self.snapshot_keyboard_rollback()
+                if self.kb_write_seq.load(Ordering::SeqCst) == post_phase2_kb_seq {
+                    let snap = self.snapshot_keyboard_rollback();
+                    if self.kb_write_seq.load(Ordering::SeqCst) == post_phase2_kb_seq {
+                        snap
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 self.snapshot_unmanaged_kb_baseline(tx_id)
             };
@@ -2349,7 +2437,7 @@ impl LiveUccdBackend {
                 let mut inflight = self.lock_mutex(&self.in_flight_tcc_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
                 drop(inflight);
-                self.platform.read_tcc_offset().ok()
+                applied_tcc
             } else {
                 self.snapshot_unmanaged_tcc_baseline(tx_id)
             };
@@ -2357,9 +2445,7 @@ impl LiveUccdBackend {
                 let mut inflight = self.lock_mutex(&self.in_flight_brightness_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
                 drop(inflight);
-                self.discover_backlight_device()
-                    .map(|_| self.get_display_brightness_impl())
-                    .filter(|&b| b >= 0)
+                applied_brightness
             } else {
                 self.snapshot_unmanaged_brightness_baseline(tx_id)
             };
@@ -2367,9 +2453,7 @@ impl LiveUccdBackend {
                 let mut inflight = self.lock_mutex(&self.in_flight_webcam_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
                 drop(inflight);
-                self.webcam_sw_available_impl()
-                    .then(|| self.platform.read_webcam().ok())
-                    .flatten()
+                applied_webcam
             } else {
                 self.snapshot_unmanaged_webcam_baseline(tx_id)
             };
@@ -2377,7 +2461,7 @@ impl LiveUccdBackend {
                 let mut inflight = self.lock_mutex(&self.in_flight_dynamic_boost_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
                 drop(inflight);
-                self.read_platform_dynamic_boost().ok()
+                applied_dynamic_boost
             } else {
                 self.snapshot_unmanaged_dynamic_boost_baseline(tx_id)
             };

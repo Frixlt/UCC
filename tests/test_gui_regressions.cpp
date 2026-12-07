@@ -785,8 +785,11 @@ private slots:
   // N28: SysfsNode::isAvailable() is declared noexcept; calling it on an
   // unreadable path (EACCES) must return false without calling std::terminate.
   void n28_sysfs_node_is_available_does_not_terminate_on_eacces() {
-    if (::geteuid() == 0)
+    if (::geteuid() == 0) {
+      if (qEnvironmentVariable("UCC_REQUIRE_NON_ROOT_TESTS") == QLatin1String("1"))
+        QFAIL("EACCES probe requires non-root UID (UCC_REQUIRE_NON_ROOT_TESTS=1)");
       QSKIP("EACCES probe requires non-root UID");
+    }
 
     QTemporaryDir tmpDir;
     QVERIFY(tmpDir.isValid());
@@ -1002,7 +1005,18 @@ private slots:
     tab.resize(1280, 900);
     tab.show();
     tab.setMonitoringActive(true);
-    QTest::qWait(150);
+    auto hasChartData = [&]() -> bool {
+      for (auto *view : tab.findChildren<QChartView *>()) {
+        if (view->chart()) {
+          for (auto *series : view->chart()->series()) {
+            if (auto *line = qobject_cast<QLineSeries *>(series); line && line->count() > 0)
+              return true;
+          }
+        }
+      }
+      return false;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(hasChartData(), 3000);
 
     QCheckBox *unifiedCheck = nullptr;
     for (auto *cb : tab.findChildren<QCheckBox *>()) {
@@ -1013,16 +1027,23 @@ private slots:
     }
     QVERIFY2(unifiedCheck != nullptr, "Expected 'Unified Graph' checkbox in MonitorTab");
     unifiedCheck->setChecked(true);
-    QCoreApplication::processEvents();
-    QTest::qWait(100);
 
     QChartView *unifiedView = nullptr;
-    for (auto *view : tab.findChildren<QChartView *>()) {
-      if (view->isVisible() && view->chart() && view->scene()) {
-        unifiedView = view;
-        break;
+    auto findReadyUnifiedView = [&]() -> bool {
+      for (auto *view : tab.findChildren<QChartView *>()) {
+        if (view->isVisible() && view->chart() && view->scene() &&
+            !view->chart()->plotArea().isEmpty()) {
+          for (auto *series : view->chart()->series()) {
+            if (auto *line = qobject_cast<QLineSeries *>(series); line && line->count() > 0) {
+              unifiedView = view;
+              return true;
+            }
+          }
+        }
       }
-    }
+      return false;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(findReadyUnifiedView(), 3000);
     QVERIFY2(unifiedView != nullptr, "Expected visible unified QChartView in MonitorTab");
 
     QWidget *vp = unifiedView->viewport();

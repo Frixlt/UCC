@@ -490,9 +490,23 @@ void GuiAudit::watercoolCrosshairsStayVisibleAcrossTabsAndPartialReads() {
     QTRY_VERIFY_WITH_TIMEOUT(wcFan->crosshairVisible() && pump->crosshairVisible(), 3500);
 
     // Switching Cooler Settings <-> Watercool Settings and transient read failures must not erase last valid crosshairs.
+    const auto statsBefore=stats();
+    const int fanReadsBefore=statsBefore.value("reads").toObject().value("GetWaterCoolerFanSpeed").toInt();
+    const int pumpReadsBefore=statsBefore.value("reads").toObject().value("GetWaterCoolerPumpLevel").toInt();
+    const int fanDoneBefore=statsBefore.value("completedReads").toObject().value("GetWaterCoolerFanSpeed").toInt();
+    const int pumpDoneBefore=statsBefore.value("completedReads").toObject().value("GetWaterCoolerPumpLevel").toInt();
     control("TestFailReads",{true});
-    navigation->setCurrentRow(2);QTest::qWait(80);
-    navigation->setCurrentRow(3);QTest::qWait(500);
+    navigation->setCurrentRow(2);QCoreApplication::processEvents();
+    navigation->setCurrentRow(3);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        stats().value("reads").toObject().value("GetWaterCoolerFanSpeed").toInt()>fanReadsBefore &&
+        stats().value("reads").toObject().value("GetWaterCoolerPumpLevel").toInt()>pumpReadsBefore,
+        3000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        stats().value("completedReads").toObject().value("GetWaterCoolerFanSpeed").toInt()>fanDoneBefore &&
+        stats().value("completedReads").toObject().value("GetWaterCoolerPumpLevel").toInt()>pumpDoneBefore,
+        3000);
+    QCoreApplication::processEvents();
     QVERIFY(wcFan->crosshairVisible());
     QVERIFY(pump->crosshairVisible());
     window.hide();

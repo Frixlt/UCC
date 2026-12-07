@@ -271,6 +271,12 @@ pub trait NamedPipeConnection: Send {
         None
     }
 
+    /// Returns a pre-read client identifier (for example `pid:<pid>`) available before reading
+    /// the first frame, used to enforce per-client quotas on unidentified connections.
+    fn pre_read_client_key(&self) -> Option<String> {
+        None
+    }
+
     /// Configures an upper bound on per-I/O wait duration for the next read/write call.
     fn set_io_timeout(&mut self, _timeout: Duration) {}
 }
@@ -443,6 +449,9 @@ pub const DEFAULT_MAX_CONNECTIONS_PER_UNPRIVILEGED_CLIENT: usize = 4;
 pub const FIRST_FRAME_IO_TIMEOUT_MS: u32 = 5_000;
 /// Default timeout waiting for a bounded worker slot before rejecting a new connection.
 pub const DEFAULT_WORKER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on accept-loop wait time for unidentified or unprivileged connections when
+/// quotas are saturated, so silent/flooding clients cannot stall privileged accepts.
+const UNPRIVILEGED_OVERFLOW_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(25);
 /// Default per-connection session timeout.
 pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -472,10 +481,21 @@ fn client_quota_key(principal: &str) -> String {
         .to_string()
 }
 
+fn decrement_key_count(map: &mut HashMap<String, usize>, key: &str) {
+    if let Some(count) = map.get_mut(key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(key);
+        }
+    }
+}
+
 struct PoolState {
     active_total: usize,
     active_unprivileged: usize,
+    active_unidentified: usize,
     unprivileged_by_client: HashMap<String, usize>,
+    active_by_pre_read_key: HashMap<String, usize>,
 }
 
 struct BoundedWorkerPool {
@@ -486,8 +506,15 @@ struct BoundedWorkerPool {
     cvar: Condvar,
 }
 
+#[derive(Clone, Copy)]
+enum AcquireKind<'a> {
+    Privileged,
+    Unprivileged(&'a str),
+    Unidentified(Option<&'a str>),
+}
+
 enum PermitKind {
-    Unidentified,
+    Unidentified(Option<String>),
     Privileged,
     Unprivileged(String),
 }
@@ -499,15 +526,20 @@ struct WorkerPermit<'a> {
 
 impl WorkerPermit<'_> {
     fn classify(&mut self, caller: &CallerIdentity) -> Result<(), String> {
-        if !matches!(self.kind, PermitKind::Unidentified) {
+        if !matches!(self.kind, PermitKind::Unidentified(_)) {
             return Ok(());
         }
+        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         if caller.is_privileged {
-            self.kind = PermitKind::Privileged;
+            let old = std::mem::replace(&mut self.kind, PermitKind::Privileged);
+            state.active_unidentified = state.active_unidentified.saturating_sub(1);
+            if let PermitKind::Unidentified(Some(pre_key)) = old {
+                decrement_key_count(&mut state.active_by_pre_read_key, &pre_key);
+            }
+            self.pool.cvar.notify_all();
             return Ok(());
         }
         let key = client_quota_key(&caller.principal);
-        let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.active_unprivileged >= self.pool.max_unprivileged {
             return Err(format!(
                 "unprivileged connection pool quota ({}/{}) exhausted",
@@ -521,9 +553,14 @@ impl WorkerPermit<'_> {
                 client_active, self.pool.max_per_unprivileged_client
             ));
         }
+        let old = std::mem::replace(&mut self.kind, PermitKind::Unprivileged(key.clone()));
+        state.active_unidentified = state.active_unidentified.saturating_sub(1);
+        if let PermitKind::Unidentified(Some(pre_key)) = old {
+            decrement_key_count(&mut state.active_by_pre_read_key, &pre_key);
+        }
         state.active_unprivileged += 1;
-        *state.unprivileged_by_client.entry(key.clone()).or_insert(0) += 1;
-        self.kind = PermitKind::Unprivileged(key);
+        *state.unprivileged_by_client.entry(key).or_insert(0) += 1;
+        self.pool.cvar.notify_all();
         Ok(())
     }
 }
@@ -532,12 +569,16 @@ impl Drop for WorkerPermit<'_> {
     fn drop(&mut self) {
         let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active_total = state.active_total.saturating_sub(1);
-        if let PermitKind::Unprivileged(ref key) = self.kind {
-            state.active_unprivileged = state.active_unprivileged.saturating_sub(1);
-            if let Some(count) = state.unprivileged_by_client.get_mut(key) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    state.unprivileged_by_client.remove(key);
+        match self.kind {
+            PermitKind::Privileged => {}
+            PermitKind::Unprivileged(ref key) => {
+                state.active_unprivileged = state.active_unprivileged.saturating_sub(1);
+                decrement_key_count(&mut state.unprivileged_by_client, key);
+            }
+            PermitKind::Unidentified(ref pre_read_key) => {
+                state.active_unidentified = state.active_unidentified.saturating_sub(1);
+                if let Some(key) = pre_read_key.as_deref() {
+                    decrement_key_count(&mut state.active_by_pre_read_key, key);
                 }
             }
         }
@@ -566,31 +607,54 @@ impl BoundedWorkerPool {
             state: Mutex::new(PoolState {
                 active_total: 0,
                 active_unprivileged: 0,
+                active_unidentified: 0,
                 unprivileged_by_client: HashMap::new(),
+                active_by_pre_read_key: HashMap::new(),
             }),
             cvar: Condvar::new(),
         }
     }
 
-    fn can_acquire(&self, state: &PoolState, unpriv_key: Option<&str>) -> bool {
+    fn can_acquire(&self, state: &PoolState, kind: AcquireKind<'_>) -> bool {
         if state.active_total >= self.max_workers {
             return false;
         }
-        if let Some(key) = unpriv_key {
-            if state.active_unprivileged >= self.max_unprivileged {
-                return false;
+        match kind {
+            AcquireKind::Privileged => true,
+            AcquireKind::Unprivileged(key) => {
+                if state
+                    .active_unprivileged
+                    .saturating_add(state.active_unidentified)
+                    >= self.max_unprivileged
+                {
+                    return false;
+                }
+                let client_active = state.unprivileged_by_client.get(key).copied().unwrap_or(0);
+                client_active < self.max_per_unprivileged_client
             }
-            let client_active = state.unprivileged_by_client.get(key).copied().unwrap_or(0);
-            if client_active >= self.max_per_unprivileged_client {
-                return false;
+            AcquireKind::Unidentified(pre_read_key) => {
+                if state
+                    .active_unprivileged
+                    .saturating_add(state.active_unidentified)
+                    >= self.max_unprivileged
+                {
+                    return false;
+                }
+                if let Some(key) = pre_read_key {
+                    let key_active = state.active_by_pre_read_key.get(key).copied().unwrap_or(0);
+                    if key_active >= self.max_per_unprivileged_client {
+                        return false;
+                    }
+                }
+                true
             }
         }
-        true
     }
 
     fn acquire_timeout(
         &self,
         caller: Option<&CallerIdentity>,
+        pre_read_key: Option<&str>,
         timeout: Duration,
         clock: &dyn MonotonicClock,
         shutdown: &AtomicBool,
@@ -603,10 +667,19 @@ impl BoundedWorkerPool {
                 Some(client_quota_key(&id.principal))
             }
         });
-        let deadline = clock.now().checked_add(timeout);
+        let req_kind = match (caller, unpriv_key.as_deref()) {
+            (Some(_), None) => AcquireKind::Privileged,
+            (Some(_), Some(key)) => AcquireKind::Unprivileged(key),
+            (None, _) => AcquireKind::Unidentified(pre_read_key),
+        };
+        let deadline = if timeout.is_zero() {
+            None
+        } else {
+            clock.now().checked_add(timeout)
+        };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.can_acquire(&state, unpriv_key.as_deref()) {
-            if shutdown.load(Ordering::SeqCst) {
+        while !self.can_acquire(&state, req_kind) {
+            if shutdown.load(Ordering::SeqCst) || timeout.is_zero() {
                 return None;
             }
             let now = clock.now();
@@ -632,7 +705,14 @@ impl BoundedWorkerPool {
                 *state.unprivileged_by_client.entry(key.clone()).or_insert(0) += 1;
                 PermitKind::Unprivileged(key)
             }
-            (None, _) => PermitKind::Unidentified,
+            (None, _) => {
+                state.active_unidentified += 1;
+                let owned_key = pre_read_key.map(str::to_string);
+                if let Some(ref key) = owned_key {
+                    *state.active_by_pre_read_key.entry(key.clone()).or_insert(0) += 1;
+                }
+                PermitKind::Unidentified(owned_key)
+            }
         };
         Some(WorkerPermit { pool: self, kind })
     }
@@ -922,9 +1002,21 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                     }
                 };
                 let pre_caller = conn.pre_read_caller_identity();
+                let pre_key = if pre_caller.is_none() {
+                    conn.pre_read_client_key()
+                } else {
+                    None
+                };
+                let acquire_timeout = if pre_caller.as_ref().is_some_and(|id| id.is_privileged) {
+                    self.worker_acquire_timeout
+                } else {
+                    self.worker_acquire_timeout
+                        .min(UNPRIVILEGED_OVERFLOW_ACQUIRE_TIMEOUT)
+                };
                 let Some(mut permit) = pool.acquire_timeout(
                     pre_caller.as_ref(),
-                    self.worker_acquire_timeout,
+                    pre_key.as_deref(),
+                    acquire_timeout,
                     self.clock.as_ref(),
                     self.shutdown.as_ref(),
                 ) else {
@@ -939,13 +1031,22 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                             self.max_workers,
                             self.privileged_reserved_workers,
                             self.max_connections_per_unprivileged_client,
-                            self.worker_acquire_timeout
+                            acquire_timeout
+                        );
+                    } else if let Some(ref key) = pre_key {
+                        tracing::warn!(
+                            "Dropping unidentified Named Pipe connection for '{}': unidentified/unprivileged quota limit reached (max_workers={}, reserved_privileged={}, max_per_unprivileged_client={}) after {:?}",
+                            key,
+                            self.max_workers,
+                            self.privileged_reserved_workers,
+                            self.max_connections_per_unprivileged_client,
+                            acquire_timeout
                         );
                     } else {
                         tracing::warn!(
-                            "Dropping Named Pipe connection: bounded worker pool ({}) saturated after {:?}",
+                            "Dropping unidentified Named Pipe connection: bounded worker pool ({}) unidentified/unprivileged quota saturated after {:?}",
                             self.max_workers,
-                            self.worker_acquire_timeout
+                            acquire_timeout
                         );
                     }
                     drop(conn);
@@ -1932,6 +2033,17 @@ mod win32 {
             let id = inspect_pipe_client_identity(self.handle.as_raw())?;
             *cached = Some(id.clone());
             Ok(id)
+        }
+
+        fn pre_read_client_key(&self) -> Option<String> {
+            let mut pid: u32 = 0;
+            // SAFETY: `self.handle` is an active connected named pipe handle and `pid` is valid.
+            let ok = unsafe { GetNamedPipeClientProcessId(self.handle.as_raw(), &mut pid) };
+            if ok != 0 && pid != 0 {
+                Some(format!("pid:{pid}"))
+            } else {
+                None
+            }
         }
 
         fn read_frame(&mut self, max_bytes: usize) -> Result<Option<String>, NamedPipeError> {

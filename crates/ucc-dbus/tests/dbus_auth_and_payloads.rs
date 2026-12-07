@@ -311,13 +311,20 @@ async fn r22_dbus_aliases_share_single_offload_lanes_budget() {
     let peak = backend.max_in_flight.load(Ordering::SeqCst);
     backend.released.store(true, Ordering::SeqCst);
     backend.gate.notify_waiters();
+    let mut completed_ok = 0usize;
     for h in handles {
-        let _ = h.await;
+        if h.await.expect("RPC task must not panic").is_ok() {
+            completed_ok += 1;
+        }
     }
 
     assert!(
-        (1..=4).contains(&peak),
-        "R22: aliases across {DBUS_PATH} and {DBUS_PATH_ALT} spawned {peak} concurrent Display-lane ops; expected 1..=4"
+        completed_ok >= 4,
+        "R22: expected at least 4 Display-lane RPCs to complete without D-Bus error, got {completed_ok}"
+    );
+    assert_eq!(
+        peak, 4,
+        "R22: aliases across {DBUS_PATH} and {DBUS_PATH_ALT} spawned {peak} concurrent Display-lane ops; expected exactly 4"
     );
 }
 

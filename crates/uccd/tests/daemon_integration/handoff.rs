@@ -541,10 +541,20 @@ async fn m8_handoff_power_request_cannot_be_installed_after_its_sender_disconnec
         .await
         .unwrap()
         .unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(1), request).await;
+    let request_res = tokio::time::timeout(Duration::from_secs(1), request)
+        .await
+        .expect("disconnected power request task must finish within timeout")
+        .expect("disconnected power request task must not panic");
+    assert!(
+        request_res.is_err(),
+        "request over closed connection must not succeed, got {request_res:?}"
+    );
     // Barrier round-trip on the same D-Bus server + bounded shutdown drain of all in-flight ops
     // guarantees the resumed server handler has completely finished before asserting final state.
-    let _ = observer_api.unregister_power_request("sync-barrier").await;
+    observer_api
+        .unregister_power_request("sync-barrier")
+        .await
+        .expect("sync-barrier unregister_power_request D-Bus call must succeed");
     let decision = observer_api.get_power_policy_json().await.unwrap();
     let state = observer_api.get_power_state().await.unwrap();
     runtime.shutdown(Duration::from_secs(1)).await;

@@ -348,8 +348,9 @@ void MainWindow::setupUI()
   };
   auto refreshPowerPolicy = [this, showPowerPolicy] {
     if (m_closing) return;
-    readUccdAsync(this, QStringLiteral("GetPowerPolicyJSON"), {}, [this, showPowerPolicy](std::optional<QVariant> val) {
-      if (m_closing || !val) return;
+    const quint64 gen = ++m_powerModeGen;
+    readUccdAsync(this, QStringLiteral("GetPowerPolicyJSON"), {}, [this, gen, showPowerPolicy](std::optional<QVariant> val) {
+      if (m_closing || gen != m_powerModeGen || m_powerModeBusy || !val) return;
       showPowerPolicy(val->toString());
     });
   };
@@ -357,16 +358,26 @@ void MainWindow::setupUI()
   connect(m_UccdClient.get(), &UccdClient::connectionStatusChanged, this,
     [this, powerModeGuard, refreshPowerPolicy](bool connected) {
       if (m_closing || !powerModeGuard) return;
-      powerModeGuard->setEnabled(connected && !readOnlyPreview);
-      if (connected) refreshPowerPolicy();
+      if (!connected) {
+        m_powerModeBusy = false;
+        ++m_powerModeGen;
+        powerModeGuard->setEnabled(false);
+        return;
+      }
+      powerModeGuard->setEnabled(!readOnlyPreview && !m_powerModeBusy);
+      if (!m_powerModeBusy) refreshPowerPolicy();
     });
   connect(powerMode, QOverload<int>::of(&QComboBox::activated), this,
     [this, powerModeGuard, refreshPowerPolicy](int index) {
-      if (m_closing || readOnlyPreview || !m_UccdClient || !powerModeGuard) return;
+      if (m_closing || readOnlyPreview || m_powerModeBusy || !m_UccdClient || !m_UccdClient->isConnected() || !powerModeGuard) return;
+      m_powerModeBusy = true;
+      const quint64 gen = ++m_powerModeGen;
       powerModeGuard->setEnabled(false);
       m_UccdClient->setManualPowerModeAsync(powerModeGuard->itemData(index).toString().toStdString(), this,
-        [this, powerModeGuard, refreshPowerPolicy](bool ok, const QString &) {
-          if (m_closing || !powerModeGuard) return;
+        [this, gen, powerModeGuard, refreshPowerPolicy](bool ok, const QString &) {
+          if (m_closing || gen != m_powerModeGen) return;
+          m_powerModeBusy = false;
+          if (!powerModeGuard) return;
           powerModeGuard->setEnabled(m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview);
           if (!ok) {
             statusBar()->showMessage("Could not change power mode");
@@ -2361,12 +2372,19 @@ void MainWindow::refreshKeyboardLightingState()
   // Reload keyboard profiles and reflect the active profile selection without pushing stale
   // profile brightness/colors over live hardware state.
   reloadKeyboardProfiles();
-  if ( QString activeProfileId = m_profileManager->activeProfileId(); !activeProfileId.isEmpty() )
+  if ( !m_keyboardProfileDirty && !m_keyboardSaveInProgress )
   {
-    if ( const auto obj = m_profileManager->profileObjectById( activeProfileId ) )
+    const QString liveKbId = m_profileManager->activeKeyboardProfileId();
+    if ( !selectComboByData( m_keyboardProfileCombo, liveKbId ) )
     {
-      const QString keyboardProfileId = obj->value( QStringLiteral( "selectedKeyboardProfile" ) ).toString();
-      selectComboByData( m_keyboardProfileCombo, keyboardProfileId );
+      if ( QString activeProfileId = m_profileManager->activeProfileId(); !activeProfileId.isEmpty() )
+      {
+        if ( const auto obj = m_profileManager->profileObjectById( activeProfileId ) )
+        {
+          const QString keyboardProfileId = obj->value( QStringLiteral( "selectedKeyboardProfile" ) ).toString();
+          selectComboByData( m_keyboardProfileCombo, keyboardProfileId );
+        }
+      }
     }
   }
 }
@@ -3795,7 +3813,7 @@ void MainWindow::updateButtonStates( void)
   {
     const bool isCustom = m_profileManager && m_profileCombo
                           && m_profileManager->isCustomProfile( m_profileCombo->currentData().toString() );
-    m_removeProfileButton->setEnabled( canMutate && isCustom );
+    m_removeProfileButton->setEnabled( canMutate && isCustom && !m_saveInProgress );
   }
   if ( m_saveButton )
     m_saveButton->setEnabled( canMutate && !m_saveInProgress );
@@ -4196,7 +4214,7 @@ void MainWindow::onCopyProfileClicked()
 
 void MainWindow::onRemoveProfileClicked()
 {
-  if ( readOnlyPreview )
+  if ( readOnlyPreview || m_saveInProgress || !m_UccdClient || !m_UccdClient->isConnected() )
     return;
   QString currentProfile = m_profileCombo->currentText();
   QString currentProfileId = m_profileCombo->currentData().toString();
@@ -4216,11 +4234,18 @@ void MainWindow::onRemoveProfileClicked()
     QMessageBox::Yes | QMessageBox::No
   );
   if ( !self || m_closing ) return;
+  if ( m_saveInProgress || !m_UccdClient || !m_UccdClient->isConnected() )
+    return;
 
   if (reply == QMessageBox::Yes) {
+    m_saveInProgress = true;
+    const quint64 saveGen = ++m_saveGen;
+    updateButtonStates();
     m_profileManager->deleteProfileAsync(currentProfileId, this,
-      [this, currentProfile](bool ok, const QString &err) {
-        if (m_closing) return;
+      [this, saveGen, currentProfile](bool ok, const QString &err) {
+        if (m_closing || saveGen != m_saveGen) return;
+        m_saveInProgress = false;
+        updateButtonStates();
         if (ok) {
           statusBar()->showMessage( QString("Profile '%1' removed").arg(currentProfile) );
         } else {
@@ -4349,15 +4374,21 @@ void MainWindow::onKeyboardProfileComboRenamed()
     return;
   }
 
+  m_keyboardSaveInProgress = true;
+  const quint64 saveGen = ++m_keyboardSaveGen;
+  updateKeyboardProfileButtonStates();
+
   m_profileManager->renameKeyboardProfileAsync( keyboardProfileId, newName, this,
-    [this, keyboardProfileId, oldName, newName]( bool ok, const QString & ) {
-      if ( m_closing || !m_keyboardProfileCombo ) return;
+    [this, saveGen, keyboardProfileId, oldName, newName]( bool ok, const QString & ) {
+      if ( m_closing || saveGen != m_keyboardSaveGen ) return;
+      m_keyboardSaveInProgress = false;
+      updateKeyboardProfileButtonStates();
+      if ( !m_keyboardProfileCombo ) return;
       if ( ok ) {
         int curIdx = m_keyboardProfileCombo->findData( keyboardProfileId );
         if ( curIdx >= 0 )
           m_keyboardProfileCombo->setItemText( curIdx, newName );
         statusBar()->showMessage( QString("Keyboard profile renamed from '%1' to '%2'").arg( oldName, newName ) );
-        updateKeyboardProfileButtonStates();
       } else {
         if ( m_keyboardProfileCombo->currentData().toString() == keyboardProfileId )
           m_keyboardProfileCombo->setEditText( oldName );

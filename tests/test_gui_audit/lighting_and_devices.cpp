@@ -44,7 +44,11 @@ void GuiAudit::batteryAndProcessPageStaysReadOnlyUntilConfirmed() {
   }
 void GuiAudit::sessionAgentRelaysOnlyNotificationEvents() {
     const auto agentPath=QCoreApplication::applicationDirPath()+"/ucc-session-agent";
-    if(!QFile::exists(agentPath)) QSKIP("Session agent not built");
+    if(!QFile::exists(agentPath)) {
+      if(qEnvironmentVariable("UCC_REQUIRE_SESSION_AGENT_TEST")==QLatin1String("1"))
+        QFAIL("Session agent not built (UCC_REQUIRE_SESSION_AGENT_TEST=1)");
+      QSKIP("Session agent not built");
+    }
     control("TestVisualFixture");QTemporaryDir root;QVERIFY(root.isValid());
     QFile monitor(root.path()+"/dbus-monitor");QVERIFY(monitor.open(QIODevice::WriteOnly));
     monitor.write("#!/bin/sh\nprintf '%s\\n' 'method call time=1 sender=:1.2 -> destination=:1.3 serial=4 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify' '   string \"private body\"'\nexec /bin/sleep 5\n");monitor.close();QVERIFY(monitor.setPermissions(QFile::ReadOwner|QFile::WriteOwner|QFile::ExeOwner));
