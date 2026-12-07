@@ -234,23 +234,9 @@ void MainWindow::hideEvent(QHideEvent *event)
 void MainWindow::closeEvent(QCloseEvent *event)
 {
   m_closing = true;
-  ++m_applyGen;
-  ++m_fanApplyGen;
-  ++m_fanMutationGen;
-  if ( m_pendingApplyWatcher )
-  {
-    m_pendingApplyWatcher->disconnect( this );
-    m_pendingApplyWatcher->deleteLater();
-    m_pendingApplyWatcher.clear();
-  }
-  if ( m_pendingFanApplyWatcher )
-  {
-    m_pendingFanApplyWatcher->disconnect( this );
-    m_pendingFanApplyWatcher->deleteLater();
-    m_pendingFanApplyWatcher.clear();
-  }
-  m_fanApplyInProgress = false;
-  m_fanMutationInProgress = false;
+  resetAllAsyncOpsOnDisconnect();
+  if ( m_fanControlTab )
+    m_fanControlTab->resetAllAsyncOpsOnDisconnect();
   QMainWindow::closeEvent( event );
 }
 
@@ -352,9 +338,9 @@ void MainWindow::setupUI()
   };
   auto refreshPowerPolicy = [this, showPowerPolicy] {
     if (m_closing) return;
-    const quint64 gen = ++m_powerModeGen;
+    const quint64 gen = m_powerModeOp.beginRead();
     readUccdAsync(this, QStringLiteral("GetPowerPolicyJSON"), {}, [this, gen, showPowerPolicy](std::optional<QVariant> val) {
-      if (m_closing || gen != m_powerModeGen || m_powerModeBusy || !val) return;
+      if (m_closing || !m_powerModeOp.isCurrent(gen) || m_powerModeOp.busy || !val) return;
       showPowerPolicy(val->toString());
     });
   };
@@ -363,24 +349,22 @@ void MainWindow::setupUI()
     [this, powerModeGuard, refreshPowerPolicy](bool connected) {
       if (m_closing || !powerModeGuard) return;
       if (!connected) {
-        m_powerModeBusy = false;
-        ++m_powerModeGen;
+        m_powerModeOp.reset();
         powerModeGuard->setEnabled(false);
         return;
       }
-      powerModeGuard->setEnabled(!readOnlyPreview && !m_powerModeBusy);
-      if (!m_powerModeBusy) refreshPowerPolicy();
+      powerModeGuard->setEnabled(!readOnlyPreview && !m_powerModeOp.busy);
+      if (!m_powerModeOp.busy) refreshPowerPolicy();
     });
   connect(powerMode, QOverload<int>::of(&QComboBox::activated), this,
     [this, powerModeGuard, refreshPowerPolicy](int index) {
-      if (m_closing || readOnlyPreview || m_powerModeBusy || !m_UccdClient || !m_UccdClient->isConnected() || !powerModeGuard) return;
-      m_powerModeBusy = true;
-      const quint64 gen = ++m_powerModeGen;
+      if (m_closing || readOnlyPreview || m_powerModeOp.busy || !m_UccdClient || !m_UccdClient->isConnected() || !powerModeGuard) return;
+      const quint64 gen = m_powerModeOp.begin();
       powerModeGuard->setEnabled(false);
       m_UccdClient->setManualPowerModeAsync(powerModeGuard->itemData(index).toString().toStdString(), this,
         [this, gen, powerModeGuard, refreshPowerPolicy](bool ok, const QString &) {
-          if (m_closing || gen != m_powerModeGen) return;
-          m_powerModeBusy = false;
+          if (m_closing || !m_powerModeOp.isCurrent(gen)) return;
+          m_powerModeOp.finish(gen);
           if (!powerModeGuard) return;
           powerModeGuard->setEnabled(m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview);
           if (!ok) {
@@ -1940,16 +1924,16 @@ void MainWindow::updateExperimentalLockState()
     m_experimentalUnlockButton->setVisible( !m_experimentalRisksAccepted );
   if ( m_experimentalOptionsCard )
     m_experimentalOptionsCard->setEnabled( m_experimentalRisksAccepted );
-  const bool muxEditable = m_experimentalRisksAccepted && m_muxAvailable && m_muxWritable && !readOnlyPreview && !m_muxBusy && connected;
+  const bool muxEditable = m_experimentalRisksAccepted && m_muxAvailable && m_muxWritable && !readOnlyPreview && !m_muxOp.busy && connected;
   if ( m_muxBootModeCombo )
     m_muxBootModeCombo->setEnabled( muxEditable );
   if ( m_muxApplyButton )
     m_muxApplyButton->setEnabled( muxEditable );
   if ( m_muxReloadButton )
-    m_muxReloadButton->setEnabled( m_experimentalRisksAccepted && !m_muxBusy && connected );
+    m_muxReloadButton->setEnabled( m_experimentalRisksAccepted && !m_muxOp.busy && connected );
   if ( m_modeButtonCard )
     m_modeButtonCard->setEnabled( m_experimentalRisksAccepted );
-  const bool hotkeysEnabled = m_experimentalRisksAccepted && !readOnlyPreview && !m_modeButtonBusy && connected;
+  const bool hotkeysEnabled = m_experimentalRisksAccepted && !readOnlyPreview && !m_modeButtonOp.busy && connected;
   for ( auto *combo : std::as_const( m_hotkeyActionCombos ) )
   {
     if ( combo )
@@ -2140,9 +2124,9 @@ void MainWindow::applyMuxStateJson( const QJsonObject &obj )
 
 void MainWindow::refreshMuxState()
 {
-  if ( !m_UccdClient || !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel || m_muxBusy )
+  if ( !m_UccdClient || !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel || m_muxOp.busy )
     return;
-  const quint64 gen = ++m_muxGen;
+  const quint64 gen = m_muxOp.beginRead();
   if ( !m_UccdClient->isConnected() )
   {
     m_muxAvailable = false;
@@ -2155,7 +2139,7 @@ void MainWindow::refreshMuxState()
   }
   readUccdAsync( this, QStringLiteral( "GetMuxStateJSON" ), {},
     [this, gen]( std::optional< QVariant > val ) {
-      if ( m_closing || gen != m_muxGen || m_muxBusy || !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel )
+      if ( m_closing || !m_muxOp.isCurrent( gen ) || m_muxOp.busy || !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel )
         return;
       const auto doc = val ? QJsonDocument::fromJson( val->toString().toUtf8() ) : QJsonDocument();
       const QJsonObject obj = doc.isObject() ? doc.object() : QJsonObject();
@@ -2165,7 +2149,7 @@ void MainWindow::refreshMuxState()
 
 void MainWindow::applyMuxBootMode()
 {
-  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_muxAvailable || !m_muxWritable || m_muxBusy
+  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_muxAvailable || !m_muxWritable || m_muxOp.busy
        || !m_UccdClient || !m_UccdClient->isConnected() || !m_muxBootModeCombo )
     return;
   const QString mode = m_muxBootModeCombo->currentData().toString();
@@ -2173,16 +2157,15 @@ void MainWindow::applyMuxBootMode()
     return;
   const QString previousMode = m_lastMuxBootMode;
   const QString labelText = m_muxBootModeCombo->currentText();
-  const quint64 gen = ++m_muxGen;
-  m_muxBusy = true;
+  const quint64 gen = m_muxOp.begin();
   updateExperimentalLockState();
   if ( m_muxStatusLabel )
     m_muxStatusLabel->setText( QStringLiteral( "Saving Display MUX boot mode..." ) );
   m_UccdClient->setMuxBootModeAsync( mode.toStdString(), this,
     [this, gen, mode, previousMode, labelText]( bool ok, const QString &error ) {
-      if ( m_closing || gen != m_muxGen )
+      if ( m_closing || !m_muxOp.isCurrent( gen ) )
         return;
-      m_muxBusy = false;
+      m_muxOp.finish( gen );
       if ( ok )
       {
         m_lastMuxBootMode = mode;
@@ -2213,9 +2196,9 @@ void MainWindow::applyMuxBootMode()
 
 void MainWindow::refreshModeButtonAction()
 {
-  if ( !m_UccdClient || m_hotkeyActionCombos.isEmpty() || !m_modeButtonStatusLabel || m_modeButtonBusy )
+  if ( !m_UccdClient || m_hotkeyActionCombos.isEmpty() || !m_modeButtonStatusLabel || m_modeButtonOp.busy )
     return;
-  const quint64 gen = ++m_modeButtonGen;
+  const quint64 gen = m_modeButtonOp.beginRead();
   if ( !m_UccdClient->isConnected() )
   {
     m_syncedHotkeyKeys.clear();
@@ -2225,7 +2208,7 @@ void MainWindow::refreshModeButtonAction()
   }
   m_UccdClient->getHotkeyActionsJsonAsync( this,
     [this, gen]( const std::optional< std::string > &rawJson, const QString &error ) {
-      if ( m_closing || gen != m_modeButtonGen || m_modeButtonBusy || !m_modeButtonStatusLabel )
+      if ( m_closing || !m_modeButtonOp.isCurrent( gen ) || m_modeButtonOp.busy || !m_modeButtonStatusLabel )
         return;
       if ( !rawJson )
       {
@@ -2280,24 +2263,23 @@ void MainWindow::refreshModeButtonAction()
 void MainWindow::applyHotkeyAction( const QString &key )
 {
   QComboBox *combo = m_hotkeyActionCombos.value( key, nullptr );
-  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_UccdClient || !combo || m_modeButtonBusy )
+  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_UccdClient || !combo || m_modeButtonOp.busy )
     return;
   const QString newAction = combo->currentData().toString();
   const QString previousAction = m_lastHotkeyActions.value( key, defaultHotkeyAction( key ) );
   if ( newAction.isEmpty() || ( m_syncedHotkeyKeys.contains( key ) && newAction == previousAction ) )
     return;
-  const quint64 gen = ++m_modeButtonGen;
+  const quint64 gen = m_modeButtonOp.begin();
   const QString labelText = combo->currentText();
-  m_modeButtonBusy = true;
   updateExperimentalLockState();
   if ( m_modeButtonStatusLabel )
     m_modeButtonStatusLabel->setText( QStringLiteral( "Applying %1 → %2…" ).arg( key, labelText ) );
 
   m_UccdClient->setHotkeyActionAsync( key.toStdString(), newAction.toStdString(), this,
     [this, gen, key, newAction, previousAction, labelText]( bool ok, const QString &error ) {
-      if ( m_closing || gen != m_modeButtonGen )
+      if ( m_closing || !m_modeButtonOp.isCurrent( gen ) )
         return;
-      m_modeButtonBusy = false;
+      m_modeButtonOp.finish( gen );
       if ( ok )
       {
         m_lastHotkeyActions.insert( key, newAction );
@@ -3815,7 +3797,7 @@ void MainWindow::updateButtonStates( void)
 
   // Update profile page buttons if available
   if ( m_applyButton )
-    m_applyButton->setEnabled( canMutate && !m_pendingApplyWatcher );
+    m_applyButton->setEnabled( canMutate && !m_applyOp.busy && !m_pendingApplyWatcher );
   if ( m_copyProfileButton )
     m_copyProfileButton->setEnabled( canMutate && !m_saveInProgress );
   if ( m_removeProfileButton )
@@ -3830,9 +3812,9 @@ void MainWindow::updateButtonStates( void)
   // Delegate fan profile button states to FanControlTab
   if ( m_fanControlTab )
   {
-    m_fanControlTab->setMutationBusy( m_fanMutationInProgress );
+    m_fanControlTab->setMutationBusy( m_fanMutationOp.busy );
     m_fanControlTab->updateButtonStates( m_UccdClient && m_UccdClient->isConnected() );
-    if ( m_fanApplyInProgress && m_fanControlTab->applyButton() )
+    if ( m_fanApplyOp.busy && m_fanControlTab->applyButton() )
       m_fanControlTab->applyButton()->setEnabled( false );
   }
 
@@ -3841,7 +3823,7 @@ void MainWindow::updateButtonStates( void)
 
 bool MainWindow::isFanMutationBusy() const
 {
-  return m_fanMutationInProgress || ( m_fanControlTab && m_fanControlTab->isRenameBusy() );
+  return m_fanMutationOp.busy || ( m_fanControlTab && m_fanControlTab->isRenameBusy() );
 }
 
 QString MainWindow::buildProfileJSON() const
@@ -4038,7 +4020,7 @@ void MainWindow::onApplyClicked()
     statusBar()->showMessage( "No profile selected" );
     return;
   }
-  if ( m_pendingApplyWatcher )
+  if ( m_applyOp.busy || m_pendingApplyWatcher )
     return;
 
   const QString appliedName = m_profileCombo->currentText();
@@ -4047,13 +4029,14 @@ void MainWindow::onApplyClicked()
     m_applyButton->setEnabled( false );
   statusBar()->showMessage( QStringLiteral( "Applying profile: " ) + appliedName + QStringLiteral( "…" ) );
 
-  const quint64 applyGen = ++m_applyGen;
+  const quint64 applyGen = m_applyOp.begin();
   m_pendingApplyWatcher = m_profileManager->getClient()->applyProfileAsync(
     profileJSON.toStdString(),
     this,
     [this, appliedName, applyGen]( bool ok, const QString &err ) {
-      if ( m_closing || applyGen != m_applyGen )
+      if ( m_closing || !m_applyOp.isCurrent( applyGen ) )
         return;
+      m_applyOp.finish( applyGen );
       m_pendingApplyWatcher.clear();
       updateButtonStates();
       if ( !ok )
@@ -4484,13 +4467,12 @@ void MainWindow::onRemoveFanProfileClicked()
     return;
 
   if (reply == QMessageBox::Yes) {
-    m_fanMutationInProgress = true;
-    const quint64 fanMutGen = ++m_fanMutationGen;
+    const quint64 fanMutGen = m_fanMutationOp.begin();
     updateButtonStates();
     m_profileManager->deleteFanProfileAsync( fanProfileId, this,
       [this, fanProfileId, currentProfile, fanMutGen]( bool ok, const QString & ) {
-        if ( m_closing || fanMutGen != m_fanMutationGen ) return;
-        m_fanMutationInProgress = false;
+        if ( m_closing || !m_fanMutationOp.isCurrent( fanMutGen ) ) return;
+        m_fanMutationOp.finish( fanMutGen );
         updateButtonStates();
         if ( ok ) {
           if ( m_fanControlTab && m_fanControlTab->fanProfileCombo() ) {
@@ -4676,6 +4658,46 @@ void MainWindow::reloadFanProfiles( bool notifyCurrent )
 
 
 
+void MainWindow::resetAllAsyncOpsOnDisconnect()
+{
+  ++m_capabilitiesGen;
+  m_capabilitiesInFlight = false;
+  ++m_profileLoadGen;
+  ++m_keyboardLightingGen;
+  ++m_kbInfoReadGen;
+  ++m_governorReadGen;
+  ++m_eppReadGen;
+
+  m_applyOp.reset();
+  if ( m_pendingApplyWatcher )
+  {
+    m_pendingApplyWatcher->disconnect( this );
+    m_pendingApplyWatcher->deleteLater();
+    m_pendingApplyWatcher.clear();
+  }
+
+  m_fanApplyOp.reset();
+  if ( m_pendingFanApplyWatcher )
+  {
+    m_pendingFanApplyWatcher->disconnect( this );
+    m_pendingFanApplyWatcher->deleteLater();
+    m_pendingFanApplyWatcher.clear();
+  }
+
+  m_fanMutationOp.reset();
+
+  ++m_saveGen;
+  m_saveInProgress = false;
+
+  ++m_keyboardSaveGen;
+  m_keyboardSaveInProgress = false;
+  m_keyboardDeleteInProgress = false;
+
+  m_muxOp.reset();
+  m_modeButtonOp.reset();
+  m_powerModeOp.reset();
+}
+
 void MainWindow::onUccdConnectionChanged( bool connected )
 {
   qDebug() << "[MainWindow] uccd connection changed:" << connected;
@@ -4702,54 +4724,26 @@ void MainWindow::onUccdConnectionChanged( bool connected )
 
   if ( !connected )
   {
-    ++m_capabilitiesGen;
-    ++m_profileLoadGen;
-    ++m_keyboardLightingGen;
-    ++m_kbInfoReadGen;
-    ++m_governorReadGen;
-    ++m_eppReadGen;
-    m_capabilitiesInFlight = false;
+    const bool wasMuxBusy = m_muxOp.busy;
+    const bool wasModeButtonBusy = m_modeButtonOp.busy;
+    resetAllAsyncOpsOnDisconnect();
     m_systemInfoLoaded = false;
     m_cpuCoreCountLoaded = false;
-    ++m_applyGen;
-    if ( m_pendingApplyWatcher )
-    {
-      m_pendingApplyWatcher->disconnect( this );
-      m_pendingApplyWatcher->deleteLater();
-      m_pendingApplyWatcher.clear();
-    }
-    ++m_fanApplyGen;
-    m_fanApplyInProgress = false;
-    if ( m_pendingFanApplyWatcher )
-    {
-      m_pendingFanApplyWatcher->disconnect( this );
-      m_pendingFanApplyWatcher->deleteLater();
-      m_pendingFanApplyWatcher.clear();
-    }
-    ++m_fanMutationGen;
-    m_fanMutationInProgress = false;
-    ++m_saveGen;
-    m_saveInProgress = false;
-    ++m_keyboardSaveGen;
-    m_keyboardSaveInProgress = false;
-    m_keyboardDeleteInProgress = false;
-    ++m_muxGen;
-    if ( m_muxBusy && m_muxBootModeCombo && !m_lastMuxBootMode.isEmpty() )
+
+    if ( wasMuxBusy && m_muxBootModeCombo && !m_lastMuxBootMode.isEmpty() )
     {
       const QSignalBlocker blocked( m_muxBootModeCombo );
       const int prevIdx = m_muxBootModeCombo->findData( m_lastMuxBootMode );
       if ( prevIdx >= 0 )
         m_muxBootModeCombo->setCurrentIndex( prevIdx );
     }
-    m_muxBusy = false;
     m_muxAvailable = false;
     if ( m_muxActiveGpuLabel )
       m_muxActiveGpuLabel->setText( QStringLiteral( "Unavailable" ) );
     if ( m_muxStatusLabel )
       m_muxStatusLabel->setText( QStringLiteral( "Daemon is disconnected." ) );
 
-    ++m_modeButtonGen;
-    if ( m_modeButtonBusy )
+    if ( wasModeButtonBusy )
     {
       for ( auto it = m_hotkeyActionCombos.constBegin(); it != m_hotkeyActionCombos.constEnd(); ++it )
       {
@@ -4765,7 +4759,6 @@ void MainWindow::onUccdConnectionChanged( bool connected )
         }
       }
     }
-    m_modeButtonBusy = false;
     m_syncedHotkeyKeys.clear();
     if ( m_modeButtonStatusLabel )
       m_modeButtonStatusLabel->setText( QStringLiteral( "Daemon is disconnected." ) );
@@ -4806,9 +4799,9 @@ void MainWindow::onPumpPointsChanged(const QVector<PumpCurveEditorWidget::Point>
   // Pump points changed - refresh fan control button states
   if ( m_fanControlTab )
   {
-    m_fanControlTab->setMutationBusy( m_fanMutationInProgress );
+    m_fanControlTab->setMutationBusy( m_fanMutationOp.busy );
     m_fanControlTab->updateButtonStates( m_UccdClient && m_UccdClient->isConnected() );
-    if ( m_fanApplyInProgress && m_fanControlTab->applyButton() )
+    if ( m_fanApplyOp.busy && m_fanControlTab->applyButton() )
       m_fanControlTab->applyButton()->setEnabled( false );
   }
 }
@@ -4830,21 +4823,20 @@ void MainWindow::onCopyFanProfileClicked()
   if ( currentName.endsWith(" [Built-in]") )
     currentName = currentName.left( currentName.size() - 11 ); // 11 is length of " [Built-in]"
 
-  m_fanMutationInProgress = true;
-  const quint64 fanMutGen = ++m_fanMutationGen;
+  const quint64 fanMutGen = m_fanMutationOp.begin();
   updateButtonStates();
 
   auto copyWithJson = [this, currentName, fanMutGen]( const QString &json ) {
-    if ( m_closing || fanMutGen != m_fanMutationGen )
+    if ( m_closing || !m_fanMutationOp.isCurrent( fanMutGen ) )
       return;
     if ( !m_fanControlTab || !m_fanControlTab->fanProfileCombo() ) {
-      m_fanMutationInProgress = false;
+      m_fanMutationOp.finish( fanMutGen );
       updateButtonStates();
       return;
     }
     const QString trimmed = json.trimmed();
     if ( trimmed.isEmpty() || trimmed == QLatin1String( "{}" ) ) {
-      m_fanMutationInProgress = false;
+      m_fanMutationOp.finish( fanMutGen );
       updateButtonStates();
       QMessageBox::warning( this, "Error", "Failed to get fan profile data." );
       return;
@@ -4864,8 +4856,8 @@ void MainWindow::onCopyFanProfileClicked()
     QString newId = QUuid::createUuid().toString( QUuid::WithoutBraces );
     m_profileManager->setFanProfileAsync( newId, profileName, trimmed, this,
       [this, newId, profileName, fanMutGen]( bool ok, const QString & ) {
-      if ( m_closing || fanMutGen != m_fanMutationGen ) return;
-      m_fanMutationInProgress = false;
+      if ( m_closing || !m_fanMutationOp.isCurrent( fanMutGen ) ) return;
+      m_fanMutationOp.finish( fanMutGen );
       updateButtonStates();
       if ( ok ) {
         if ( m_fanControlTab && m_fanControlTab->fanProfileCombo() ) {
@@ -4896,7 +4888,7 @@ void MainWindow::onCopyFanProfileClicked()
 
 void MainWindow::onApplyFanProfilesClicked()
 {
-  if ( readOnlyPreview || m_fanApplyInProgress )
+  if ( readOnlyPreview || m_fanApplyOp.busy )
     return;
 
   if ( !m_fanControlTab || ( !m_fanControlTab->cpuEditor() && !m_fanControlTab->gpuEditor() ) )
@@ -4922,18 +4914,17 @@ void MainWindow::onApplyFanProfilesClicked()
   QJsonDocument doc( root );
   QString json = QString::fromUtf8( doc.toJson( QJsonDocument::Compact ) );
 
-  m_fanApplyInProgress = true;
-  const quint64 fanApplyGen = ++m_fanApplyGen;
+  const quint64 fanApplyGen = m_fanApplyOp.begin();
   if ( m_fanControlTab && m_fanControlTab->applyButton() )
     m_fanControlTab->applyButton()->setEnabled( false );
   statusBar()->showMessage( "Applying fan profiles..." );
 
   m_pendingFanApplyWatcher = m_UccdClient->callBoolAsync( QStringLiteral( "ApplyFanProfiles" ), { json }, this,
     [this, fanApplyGen]( bool ok, const QString & ) {
-      if ( m_closing || fanApplyGen != m_fanApplyGen )
+      if ( m_closing || !m_fanApplyOp.isCurrent( fanApplyGen ) )
         return;
       m_pendingFanApplyWatcher.clear();
-      m_fanApplyInProgress = false;
+      m_fanApplyOp.finish( fanApplyGen );
       updateButtonStates();
       if ( ok )
       {
@@ -4986,15 +4977,14 @@ void MainWindow::saveFanPoints()
     return;
   }
 
-  m_fanMutationInProgress = true;
-  const quint64 fanMutGen = ++m_fanMutationGen;
+  const quint64 fanMutGen = m_fanMutationOp.begin();
   updateButtonStates();
 
   // Save into selected custom profile (by ID) asynchronously
   m_profileManager->setFanProfileAsync( currentId, currentName, json, this,
     [this, fanMutGen]( bool ok, const QString &err ) {
-      if ( m_closing || fanMutGen != m_fanMutationGen ) return;
-      m_fanMutationInProgress = false;
+      if ( m_closing || !m_fanMutationOp.isCurrent( fanMutGen ) ) return;
+      m_fanMutationOp.finish( fanMutGen );
       updateButtonStates();
       if ( ok )
         statusBar()->showMessage( "Fan profiles saved" );

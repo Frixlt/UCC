@@ -293,3 +293,128 @@ fn t_sec_08_dangling_symlink_parent_and_target_return_permission_denied() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn rca_ssot_symlink_rejection_across_persistence_and_import() {
+    use std::os::unix::fs::symlink;
+    use ucc_config::{
+        read_tcc_fan_presets, write_offline_import_bundle, ConfigError, OfflineImportOutput,
+    };
+
+    let dir = unique_temp_dir("rca_ssot_symlink");
+    let real_dir = dir.join("real_dir");
+    fs::create_dir_all(&real_dir).unwrap();
+
+    let symlink_dir = dir.join("symlink_dir");
+    symlink(&real_dir, &symlink_dir).unwrap();
+
+    let settings = ucc_config::create_default_settings();
+    let settings_json = serde_json::to_string_pretty(&settings).unwrap();
+
+    let real_config = real_dir.join("settings.json");
+    fs::write(&real_config, &settings_json).unwrap();
+    let symlink_config = dir.join("settings_link.json");
+    symlink(&real_config, &symlink_config).unwrap();
+
+    let real_archive = real_dir.join("app.asar");
+    fs::write(&real_archive, b"dummy-asar-bytes").unwrap();
+    let symlink_archive = dir.join("archive_link.asar");
+    symlink(&real_archive, &symlink_archive).unwrap();
+
+    let real_bundle_target = real_dir.join("bundle_target");
+    fs::create_dir_all(&real_bundle_target).unwrap();
+    let symlink_bundle = dir.join("bundle_link");
+    symlink(&real_bundle_target, &symlink_bundle).unwrap();
+
+    let import_output = OfflineImportOutput {
+        settings: serde_json::to_value(&settings).unwrap(),
+        report: json!({}),
+        pending: json!({}),
+    };
+    let prefs = json!({});
+
+    // 1. Persistence: symlink target file (read & write)
+    let persist_read_target_err = ConfigManager::load_from_path(&symlink_config)
+        .expect_err("persistence load must reject symlink target file");
+    assert!(
+        matches!(persist_read_target_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for persistence read of symlink target, got {persist_read_target_err:?}"
+    );
+
+    let persist_save_target_err = ConfigManager::with_custom_path(&symlink_config)
+        .save(&settings)
+        .expect_err("persistence save must reject symlink target file");
+    assert!(
+        matches!(persist_save_target_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for persistence save of symlink target, got {persist_save_target_err:?}"
+    );
+
+    let persist_write_escape_err = write_atomic(&symlink_config, settings_json.as_bytes())
+        .expect_err("write_atomic must reject escaping symlink target file");
+    assert!(
+        matches!(persist_write_escape_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for write_atomic on escaping symlink target, got {persist_write_escape_err:?}"
+    );
+
+    // 2. Persistence: symlink parent directory (read & write)
+    let persist_read_parent_err = ConfigManager::load_from_path(&symlink_dir.join("settings.json"))
+        .expect_err("persistence load must reject symlink parent directory");
+    assert!(
+        matches!(persist_read_parent_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for persistence read via symlink parent, got {persist_read_parent_err:?}"
+    );
+
+    let persist_save_parent_err =
+        ConfigManager::with_custom_path(symlink_dir.join("settings.json"))
+            .save(&settings)
+            .expect_err("persistence save must reject symlink parent directory");
+    assert!(
+        matches!(persist_save_parent_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for persistence save via symlink parent, got {persist_save_parent_err:?}"
+    );
+
+    let persist_write_parent_err = write_atomic(
+        symlink_dir.join("new_settings.json"),
+        settings_json.as_bytes(),
+    )
+    .expect_err("write_atomic must reject symlink parent directory");
+    assert!(
+        matches!(persist_write_parent_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for write_atomic via symlink parent, got {persist_write_parent_err:?}"
+    );
+
+    // 3. Import: read_tcc_fan_presets (symlink target & symlink parent)
+    let import_read_target_err = read_tcc_fan_presets(&symlink_archive)
+        .expect_err("read_tcc_fan_presets must reject symlink archive target");
+    assert!(
+        matches!(import_read_target_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for read_tcc_fan_presets on symlink target, got {import_read_target_err:?}"
+    );
+
+    let import_read_parent_err = read_tcc_fan_presets(&symlink_dir.join("app.asar"))
+        .expect_err("read_tcc_fan_presets must reject symlink parent directory");
+    assert!(
+        matches!(import_read_parent_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for read_tcc_fan_presets via symlink parent, got {import_read_parent_err:?}"
+    );
+
+    // 4. Import: write_offline_import_bundle (symlink target & symlink parent)
+    let import_write_target_err =
+        write_offline_import_bundle(&symlink_bundle, &import_output, &prefs)
+            .expect_err("write_offline_import_bundle must reject symlink target");
+    assert!(
+        matches!(import_write_target_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for write_offline_import_bundle on symlink target, got {import_write_target_err:?}"
+    );
+
+    let import_write_parent_err =
+        write_offline_import_bundle(&symlink_dir.join("bundle_out"), &import_output, &prefs)
+            .expect_err("write_offline_import_bundle must reject symlink parent directory");
+    assert!(
+        matches!(import_write_parent_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for write_offline_import_bundle via symlink parent, got {import_write_parent_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

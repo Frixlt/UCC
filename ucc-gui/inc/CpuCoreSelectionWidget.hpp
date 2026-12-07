@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "AsyncOpSlot.hpp"
 #include "AsyncRead.hpp"
 #include "PreviewMode.hpp"
 #include <QWidget>
@@ -44,9 +45,9 @@ public:
   }
   bool isAvailable() const {return m_available;}
   void reloadTopology() {
-    const quint64 gen=++m_topologyGen;
+    const quint64 gen=m_topologyOp.beginRead();
     readUccdAsync(this,"GetCpuTopologyJSON",{},[this,gen](std::optional<QVariant> reply){
-      if(gen!=m_topologyGen) return;
+      if(!m_topologyOp.isCurrent(gen)) return;
       const QJsonArray topology=reply ? QJsonDocument::fromJson(reply->toString().toUtf8()).array() : QJsonArray{};
       if((!reply.has_value() || topology.isEmpty()) && m_available) return;
       setTopology(topology);
@@ -167,7 +168,7 @@ private:
   QMap<QString,QPushButton*> m_presets;
   QSet<int> m_mandatory;
   QJsonObject m_loaded;
-  quint64 m_topologyGen=0;
+  AsyncOpSlot m_topologyOp;
   bool m_loading=false,m_editable=false,m_available=false,m_userEdited=false;
 };
 }

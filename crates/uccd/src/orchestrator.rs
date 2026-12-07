@@ -947,7 +947,23 @@ impl DaemonRuntime {
                         };
                         if let Err(payload) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                tel_backend.poll_telemetry_once();
+                                let snap = tel_backend.poll_telemetry_once();
+                                let cpu_temp = snap
+                                    .cpu
+                                    .temp_c
+                                    .filter(|t| ucc_daemon_core::is_valid_temperature_c(*t));
+                                let gpu_temp = snap
+                                    .dgpu
+                                    .as_ref()
+                                    .filter(|g| !g.is_sleeping && !g.from_cache)
+                                    .and_then(|g| g.temp_c)
+                                    .or_else(|| snap.igpu.as_ref().and_then(|g| g.temp_c))
+                                    .filter(|t| ucc_daemon_core::is_valid_temperature_c(*t));
+                                if cpu_temp.is_some() || gpu_temp.is_some() {
+                                    tel_backend
+                                        .facade()
+                                        .record_thermal_sample(cpu_temp, gpu_temp);
+                                }
                             }))
                         {
                             error!(

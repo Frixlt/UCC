@@ -45,6 +45,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "AsyncOpSlot.hpp"
 #include "FanControlTab.hpp"
 #include "FanCurveEditorWidget.hpp"
 #include "FluentTheme.hpp"
@@ -1170,6 +1171,108 @@ private slots:
     QCOMPARE(key.value(QStringLiteral("green")).toInt(), 0);
     QCOMPARE(key.value(QStringLiteral("blue")).toInt(), 220);
     QCOMPARE(key.value(QStringLiteral("brightness")).toInt(), 255);
+  }
+
+  void asyncOpSlotDisconnectAndDirtyInvariants() {
+    // 1. Verify AsyncOpSlot state machine semantics (begin / beginRead / isCurrent / finish / reset).
+    ucc::AsyncOpSlot slot;
+    QCOMPARE(slot.gen, quint64(0));
+    QVERIFY(!slot.busy);
+    QVERIFY(slot.isCurrent(0));
+
+    const quint64 g1 = slot.begin();
+    QCOMPARE(g1, quint64(1));
+    QVERIFY(slot.busy);
+    QVERIFY(slot.isCurrent(g1));
+    QVERIFY(!slot.isCurrent(0));
+
+    const quint64 g2 = slot.beginRead();
+    QCOMPARE(g2, quint64(2));
+    QVERIFY(slot.busy);
+    QVERIFY(slot.isCurrent(g2));
+    QVERIFY(!slot.isCurrent(g1));
+
+    // Stale finish must not clear busy.
+    slot.finish(g1);
+    QVERIFY(slot.busy);
+    slot.finish(g2);
+    QVERIFY(!slot.busy);
+
+    const quint64 g3 = slot.begin();
+    QCOMPARE(g3, quint64(3));
+    QVERIFY(slot.busy);
+
+    // Disconnect reset invalidates in-flight generation and clears busy.
+    slot.reset();
+    QVERIFY(!slot.busy);
+    QVERIFY(!slot.isCurrent(g3));
+    QCOMPARE(slot.gen, quint64(4));
+    slot.finish(g3);
+    QVERIFY(!slot.busy);
+    QCOMPARE(slot.gen, quint64(4));
+
+    // 2. Verify MainWindow disconnect resets all async op slots/flags while preserving dirty user edits.
+    control(QStringLiteral("TestVisualFixture"));
+    control(QStringLiteral("TestCustomProfiles"),
+            {QStringLiteral(R"([{"id":"custom-dirty","name":"Custom Dirty","description":"Initial","fan":{"fanProfile":"fan-balanced"}}])")});
+
+    ucc::MainWindow window;
+    window.resize(1280, 960);
+    window.show();
+
+    auto *profileCombo = window.findChild<QComboBox *>(QStringLiteral("profileName"));
+    QVERIFY(profileCombo != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(profileCombo->findData(QStringLiteral("custom-dirty")) >= 0, 3000);
+    const int idx = profileCombo->findData(QStringLiteral("custom-dirty"));
+    QVERIFY(idx >= 0);
+    profileCombo->setCurrentIndex(idx);
+    QCoreApplication::processEvents();
+
+    QVERIFY(window.m_descriptionEdit != nullptr);
+    window.m_descriptionEdit->setPlainText(QStringLiteral("Unsaved dirty edit"));
+    window.m_keyboardProfileDirty = true;
+    QVERIFY(window.m_profileChanged);
+
+    // Simulate in-flight async operations across MainWindow slots and legacy flags.
+    const quint64 applyGen = window.m_applyOp.begin();
+    const quint64 fanApplyGen = window.m_fanApplyOp.begin();
+    const quint64 fanMutGen = window.m_fanMutationOp.begin();
+    const quint64 powerGen = window.m_powerModeOp.begin();
+    const quint64 muxGen = window.m_muxOp.begin();
+    const quint64 modeBtnGen = window.m_modeButtonOp.begin();
+    window.m_saveInProgress = true;
+    const quint64 saveGen = ++window.m_saveGen;
+    window.m_keyboardSaveInProgress = true;
+    window.m_keyboardDeleteInProgress = true;
+    const quint64 kbSaveGen = ++window.m_keyboardSaveGen;
+    window.m_capabilitiesInFlight = true;
+    const quint64 capGen = ++window.m_capabilitiesGen;
+
+    // Trigger disconnect.
+    window.onUccdConnectionChanged(false);
+
+    QVERIFY(!window.m_applyOp.busy && !window.m_applyOp.isCurrent(applyGen));
+    QVERIFY(!window.m_fanApplyOp.busy && !window.m_fanApplyOp.isCurrent(fanApplyGen));
+    QVERIFY(!window.m_fanMutationOp.busy && !window.m_fanMutationOp.isCurrent(fanMutGen));
+    QVERIFY(!window.m_powerModeOp.busy && !window.m_powerModeOp.isCurrent(powerGen));
+    QVERIFY(!window.m_muxOp.busy && !window.m_muxOp.isCurrent(muxGen));
+    QVERIFY(!window.m_modeButtonOp.busy && !window.m_modeButtonOp.isCurrent(modeBtnGen));
+    QVERIFY(!window.m_saveInProgress && window.m_saveGen != saveGen);
+    QVERIFY(!window.m_keyboardSaveInProgress && !window.m_keyboardDeleteInProgress && window.m_keyboardSaveGen != kbSaveGen);
+    QVERIFY(!window.m_capabilitiesInFlight && window.m_capabilitiesGen != capGen);
+    QVERIFY(window.m_pendingApplyWatcher.isNull());
+    QVERIFY(window.m_pendingFanApplyWatcher.isNull());
+
+    // Dirty edits must survive disconnect and subsequent reconnect without being clobbered.
+    QVERIFY(window.m_profileChanged);
+    QVERIFY(window.m_keyboardProfileDirty);
+    QCOMPARE(window.m_descriptionEdit->toPlainText(), QStringLiteral("Unsaved dirty edit"));
+
+    window.onUccdConnectionChanged(true);
+    QCoreApplication::processEvents();
+    QVERIFY(window.m_profileChanged);
+    QVERIFY(window.m_keyboardProfileDirty);
+    QCOMPARE(window.m_descriptionEdit->toPlainText(), QStringLiteral("Unsaved dirty edit"));
   }
 };
 

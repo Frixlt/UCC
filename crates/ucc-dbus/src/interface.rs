@@ -16,8 +16,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedValue;
 
-pub const MAX_DBUS_JSON_PAYLOAD_BYTES: usize = 256 * 1024;
-const MAX_DBUS_IDENTIFIER_BYTES: usize = 64;
+pub const MAX_DBUS_JSON_PAYLOAD_BYTES: usize = crate::MAX_JSON_PAYLOAD_BYTES;
+pub const MAX_DBUS_IDENTIFIER_BYTES: usize = crate::MAX_IDENTIFIER_BYTES;
 
 /// Subsystem lanes isolating D-Bus offload threads so a stall in one subsystem
 /// (e.g. Charging) never starves independent subsystems (`DEEP-02`).
@@ -3285,7 +3285,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 offset: i32,
             ) -> bool {
-                if !(-1000..=1000).contains(&offset) {
+                if !(-50..=100).contains(&offset) {
                     tracing::debug!("Rejecting out-of-range NVIDIA power offset {offset} on D-Bus");
                     return false;
                 }

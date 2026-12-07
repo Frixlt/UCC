@@ -387,16 +387,16 @@ impl ConfigManager {
 
     fn validate_global_settings(settings: &UccSettings) -> Result<(), ConfigError> {
         if let Some(start) = settings.charge_start_threshold {
-            if !(0..=100).contains(&start) {
+            if !(20..=95).contains(&start) {
                 return Err(ConfigError::Validation(format!(
-                    "Invalid charge start threshold: {start} not in 0..=100"
+                    "Invalid charge start threshold: {start} not in 20..=95"
                 )));
             }
         }
         if let Some(end) = settings.charge_end_threshold {
-            if !(0..=100).contains(&end) {
+            if !(20..=100).contains(&end) {
                 return Err(ConfigError::Validation(format!(
-                    "Invalid charge end threshold: {end} not in 0..=100"
+                    "Invalid charge end threshold: {end} not in 20..=100"
                 )));
             }
         }

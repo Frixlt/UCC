@@ -60,11 +60,11 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
     mode.color->addItem("Custom…","custom");form->addRow("Color",mode.color);
     mode.custom=new QPushButton("Choose custom color");form->addRow(QString(),mode.custom);
     connect(mode.custom,&QPushButton::clicked,this,[this,i] {
-      if(readOnlyPreview || m_saving) return;
+      if(readOnlyPreview || m_op.busy) return;
       const QPointer<LightbarTab> self(this);
       const QColor initial=m_modes[static_cast<size_t>(i)].rgb;
       const auto picked=QColorDialog::getColor(initial,this,"Lightbar color");
-      if(!self || self->m_saving) return;
+      if(!self || self->m_op.busy) return;
       if(picked.isValid()) {
         auto &current=self->m_modes[static_cast<size_t>(i)];
         current.rgb=picked;
@@ -97,35 +97,39 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
   connect(reloadButton,&QPushButton::clicked,this,&LightbarTab::reload);
   connect(m_save,&QPushButton::clicked,this,&LightbarTab::save);
   connect(m_test,&QPushButton::clicked,this,[this] {
-    if(readOnlyPreview || m_saving || m_testing || !m_client || !m_client->isConnected()) return;
-    const auto gen=m_generation;
-    m_testing=true;
+    if(readOnlyPreview || m_op.busy || m_testOp.busy || !m_client || !m_client->isConnected()) return;
+    const auto testGen=m_testOp.begin();
     m_test->setEnabled(false);
-    m_client->triggerLightbarAnimationAsync(true,this,[this,gen](bool ok,const QString &) {
-      if(gen!=m_generation) return;
-      m_testing=false;
-      m_test->setEnabled(m_available && !readOnlyPreview && !m_saving && !m_testing && m_client && m_client->isConnected());
+    m_client->triggerLightbarAnimationAsync(true,this,[this,testGen](bool ok,const QString &) {
+      if(!m_testOp.isCurrent(testGen)) return;
+      m_testOp.finish(testGen);
+      m_test->setEnabled(m_available && !readOnlyPreview && !m_op.busy && !m_testOp.busy && m_client && m_client->isConnected());
       emit message(ok ? "Lightbar animation started" : "Animation did not start; check hardware, control enable and the current power mode");
       showStatus();
     });
   });
   if(m_client) {
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
-      if(connected) {m_saving=false;m_testing=false;reload();}
-      else {++m_generation;m_saving=false;m_testing=false;m_available=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lightbar status unavailable"));}
+      if(connected) {resetAsyncOps();reload();}
+      else {resetAsyncOps();m_available=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lightbar status unavailable"));}
     });
-    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_saving && !m_dirty) reload();});
-    connect(m_client,&UccdClient::powerPolicyChanged,this,[this](const QString &){if(isVisible() && !m_saving) showStatus();});
+    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_op.busy && !m_dirty) reload();});
+    connect(m_client,&UccdClient::powerPolicyChanged,this,[this](const QString &){if(isVisible() && !m_op.busy) showStatus();});
   }
   reload();
 }
+void LightbarTab::resetAsyncOps() {
+  m_op.reset();
+  m_testOp.reset();
+  m_statusOp.reset();
+}
 void LightbarTab::setControlsEnabled(bool enabled) {
-  const bool interactive=enabled && !readOnlyPreview && !m_saving && m_client && m_client->isConnected();
+  const bool interactive=enabled && !readOnlyPreview && !m_op.busy && m_client && m_client->isConnected();
   m_managed->setEnabled(interactive);
   m_silent->setEnabled(interactive);
   m_welcome->setEnabled(interactive);
   m_save->setEnabled(interactive);
-  m_test->setEnabled(interactive && !m_testing);
+  m_test->setEnabled(interactive && !m_testOp.busy);
   for(auto &mode : m_modes) {
     mode.enabled->setEnabled(interactive);
     mode.animation->setEnabled(interactive);
@@ -162,17 +166,18 @@ void LightbarTab::applyStatusObject(const QJsonObject &status) {
   setStatusText(text);
 }
 void LightbarTab::reload() {
-  if(m_saving) return;
+  if(m_op.busy) return;
   if(!m_client || !m_client->isConnected()) {
     setControlsEnabled(false);
     setStatusText(QStringLiteral("Lightbar status unavailable"));
     return;
   }
-  m_testing=false;
-  const auto gen=++m_generation;
+  m_testOp.reset();
+  m_statusOp.reset();
+  const auto gen=m_op.beginRead();
   readUccdBatch(this,{QStringLiteral("GetLightbarSettingsJSON"),QStringLiteral("GetLightbarStatusJSON")},
     [this,gen](const QVariantMap &values) {
-      if(gen!=m_generation) return;
+      if(!m_op.isCurrent(gen)) return;
       const auto settingsIt=values.constFind(QStringLiteral("GetLightbarSettingsJSON"));
       const auto doc=(settingsIt!=values.constEnd())
         ? QJsonDocument::fromJson(settingsIt.value().toString().toUtf8())
@@ -239,24 +244,24 @@ QJsonObject LightbarTab::collect() const {
   return settings;
 }
 void LightbarTab::save() {
-  if(readOnlyPreview || m_saving || !m_client || !m_client->isConnected()) return;
+  if(readOnlyPreview || m_op.busy || !m_client || !m_client->isConnected()) return;
   auto frontOnly=collect();
   frontOnly.remove(QStringLiteral("lid_logo"));
-  m_saving=true;
-  m_testing=false;
-  const auto gen=++m_generation;
+  m_testOp.reset();
+  m_statusOp.reset();
+  const auto gen=m_op.begin();
   setControlsEnabled(false);
   setStatusText(QStringLiteral("Saving lightbar settings..."));
   const auto payload=QJsonDocument(frontOnly).toJson(QJsonDocument::Compact).toStdString();
   m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen,frontOnly](bool ok,const QString &errMsg) {
-    if(gen!=m_generation) return;
+    if(!m_op.isCurrent(gen)) return;
     if(ok) {
       for(auto it=frontOnly.constBegin(); it!=frontOnly.constEnd(); ++it)
         m_settings[it.key()]=it.value();
     }
     readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg](std::optional<QVariant> val) {
-      if(gen!=m_generation) return;
-      m_saving=false;
+      if(!m_op.isCurrent(gen)) return;
+      m_op.finish(gen);
       const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
       if(ok) {
         m_dirty=false;
@@ -279,9 +284,10 @@ void LightbarTab::save() {
   });
 }
 void LightbarTab::showStatus() {
-  const auto gen=m_generation;
-  readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen](std::optional<QVariant> val) {
-    if(gen!=m_generation) return;
+  const auto statusGen=m_statusOp.beginRead();
+  const auto opGen=m_op.gen;
+  readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,statusGen,opGen](std::optional<QVariant> val) {
+    if(!m_statusOp.isCurrent(statusGen) || !m_op.isCurrent(opGen) || m_op.busy) return;
     const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
     applyStatusObject(status);
   });
@@ -305,11 +311,11 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
   m_brightness=new Brightness;m_brightness->setRange(0,255);m_brightness->setValue(255);m_brightness->setObjectName("lidLogoBrightness");form->addRow("Brightness (0–255)",m_brightness);
   m_colorButton=new QPushButton("Color: #ffffff");m_colorButton->setObjectName("lidLogoColor");form->addRow("Color",m_colorButton);
   connect(m_colorButton,&QPushButton::clicked,this,[this] {
-    if(readOnlyPreview || m_saving) return;
+    if(readOnlyPreview || m_op.busy) return;
     const QPointer<LogoTab> self(this);
     const QColor initial=m_rgb;
     const auto picked=QColorDialog::getColor(initial,this,"Lid logo color");
-    if(!self || self->m_saving) return;
+    if(!self || self->m_op.busy) return;
     if(picked.isValid()) {
       self->m_rgb=picked;
       self->m_colorButton->setText("Color: "+picked.name());
@@ -334,16 +340,16 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
   connect(m_save,&QPushButton::clicked,this,&LogoTab::save);
   if(m_client) {
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
-      if(connected) {m_saving=false;reload();}
-      else {++m_generation;m_saving=false;m_hasLidLogo=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lid logo status unavailable"));}
+      if(connected) {m_op.reset();reload();}
+      else {m_op.reset();m_hasLidLogo=false;m_dirty=false;setControlsEnabled(false);setStatusText(QStringLiteral("Lid logo status unavailable"));}
     });
-    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_saving && !m_dirty) reload();});
+    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_op.busy && !m_dirty) reload();});
   }
   reload();
 }
 
 void LogoTab::setControlsEnabled(bool enabled) {
-  const bool interactive=enabled && m_hasLidLogo && !readOnlyPreview && !m_saving && m_client && m_client->isConnected();
+  const bool interactive=enabled && m_hasLidLogo && !readOnlyPreview && !m_op.busy && m_client && m_client->isConnected();
   m_enabled->setEnabled(interactive);
   m_brightness->setEnabled(interactive);
   m_colorButton->setEnabled(interactive);
@@ -378,16 +384,16 @@ void LogoTab::applyStatusObject(const QJsonObject &status) {
 }
 
 void LogoTab::reload() {
-  if(m_saving) return;
+  if(m_op.busy) return;
   if(!m_client || !m_client->isConnected()) {
     setControlsEnabled(false);
     setStatusText(QStringLiteral("Lid logo status unavailable"));
     return;
   }
-  const auto gen=++m_generation;
+  const auto gen=m_op.beginRead();
   readUccdBatch(this,{QStringLiteral("GetLightbarSettingsJSON"),QStringLiteral("GetLightbarStatusJSON")},
     [this,gen](const QVariantMap &values) {
-      if(gen!=m_generation) return;
+      if(!m_op.isCurrent(gen)) return;
       const auto settingsIt=values.constFind(QStringLiteral("GetLightbarSettingsJSON"));
       const auto doc=(settingsIt!=values.constEnd())
         ? QJsonDocument::fromJson(settingsIt.value().toString().toUtf8())
@@ -428,23 +434,22 @@ void LogoTab::reload() {
 }
 
 void LogoTab::save() {
-  if(readOnlyPreview || m_saving || !m_hasLidLogo || !m_client || !m_client->isConnected()) return;
+  if(readOnlyPreview || m_op.busy || !m_hasLidLogo || !m_client || !m_client->isConnected()) return;
   QJsonObject logo;
   logo[QStringLiteral("enabled")]=m_enabled->isChecked();
   logo[QStringLiteral("brightness")]=m_brightness->value();
   logo[QStringLiteral("color")]=QJsonArray{m_rgb.red(),m_rgb.green(),m_rgb.blue()};
   QJsonObject logoOnly;
   logoOnly[QStringLiteral("lid_logo")]=logo;
-  m_saving=true;
-  const auto gen=++m_generation;
+  const auto gen=m_op.begin();
   setControlsEnabled(false);
   setStatusText(QStringLiteral("Saving lid logo settings..."));
   const auto payload=QJsonDocument(logoOnly).toJson(QJsonDocument::Compact).toStdString();
   m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen,logo](bool ok,const QString &errMsg) {
-    if(gen!=m_generation) return;
+    if(!m_op.isCurrent(gen)) return;
     readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg,logo](std::optional<QVariant> val) {
-      if(gen!=m_generation) return;
-      m_saving=false;
+      if(!m_op.isCurrent(gen)) return;
+      m_op.finish(gen);
       const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
       if(ok) {
         m_dirty=false;

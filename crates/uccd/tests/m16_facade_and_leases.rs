@@ -4151,3 +4151,108 @@ fn issue78_dnd_notification_flashes_only_opted_out_lid_logo_when_both_zones_enab
         .unwrap_or_else(|e| e.into_inner())
         .is_empty());
 }
+
+#[test]
+fn ha09_2_thermal_watchdog_three_second_escalation_and_recovery() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use ucc_daemon_core::ThermalSafetyState;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let clock = Arc::new(MockClock::new());
+    let platform = Arc::new(MockPlatformBackend::new(PlatformCapabilities::default()));
+    let backend = make_test_backend_with_sysfs(
+        tmp.path(),
+        Arc::clone(&platform),
+        Arc::new(MockSysfs::new()),
+        Arc::clone(&clock),
+    );
+    backend.facade().mark_running(false);
+
+    // Seed an initial valid thermal sample at t = 0 ns.
+    backend
+        .facade()
+        .record_thermal_sample(Some(55.0), Some(50.0));
+    assert_eq!(
+        backend.facade().thermal_safety_state(),
+        ThermalSafetyState::Normal
+    );
+    assert!(!backend.facade().is_manual_thermal_override_blocked());
+
+    let escalations = AtomicUsize::new(0);
+
+    // At t = 3_000_000_000 ns (exact 3s boundary): watchdog must remain Normal.
+    clock.advance(Duration::from_nanos(3_000_000_000));
+    let state_at_3s = backend.facade().evaluate_sensor_watchdog_with(|| {
+        escalations.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(state_at_3s, ThermalSafetyState::Normal);
+    assert_eq!(
+        backend.facade().thermal_safety_state(),
+        ThermalSafetyState::Normal
+    );
+    assert_eq!(escalations.load(Ordering::SeqCst), 0);
+    assert!(!backend.facade().is_manual_thermal_override_blocked());
+
+    // At t = 3_000_000_001 ns (1 ns past 3s): watchdog escalates to SensorInvalid,
+    // invokes failsafe callback once, and blocks manual thermal overrides.
+    clock.advance(Duration::from_nanos(1));
+    let state_after_3s = backend.facade().evaluate_sensor_watchdog_with(|| {
+        escalations.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(state_after_3s, ThermalSafetyState::SensorInvalid);
+    assert_eq!(
+        backend.facade().thermal_safety_state(),
+        ThermalSafetyState::SensorInvalid
+    );
+    assert_eq!(escalations.load(Ordering::SeqCst), 1);
+    assert!(backend.facade().is_manual_thermal_override_blocked());
+
+    // Manual cooling overrides must be blocked while SensorInvalid is active,
+    // whereas restoring auto control must remain permitted.
+    assert!(
+        !backend.set_water_cooler_fan_speed(50),
+        "manual water cooler fan speed must be blocked during SensorInvalid"
+    );
+    assert!(
+        !backend.set_water_cooler_pump_voltage(2),
+        "manual water cooler pump level must be blocked during SensorInvalid"
+    );
+    assert!(
+        backend.set_water_cooler_auto_control(true),
+        "restoring water cooler auto control must NOT be blocked during SensorInvalid"
+    );
+
+    // Repeated watchdog evaluation while already SensorInvalid must not re-fire escalation callback.
+    let state_repeat = backend.facade().evaluate_sensor_watchdog_with(|| {
+        escalations.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(state_repeat, ThermalSafetyState::SensorInvalid);
+    assert_eq!(escalations.load(Ordering::SeqCst), 1);
+
+    // Fresh valid sample >= 80 °C must NOT exit SensorInvalid.
+    clock.advance(Duration::from_millis(100));
+    backend
+        .facade()
+        .record_thermal_sample(Some(82.0), Some(75.0));
+    assert_eq!(
+        backend.facade().thermal_safety_state(),
+        ThermalSafetyState::SensorInvalid
+    );
+    assert!(backend.facade().is_manual_thermal_override_blocked());
+
+    // Fresh valid sample < 80 °C recovers to ThermalSafetyState::Normal and unblocks manual overrides.
+    clock.advance(Duration::from_millis(100));
+    backend
+        .facade()
+        .record_thermal_sample(Some(68.0), Some(62.0));
+    assert_eq!(
+        backend.facade().thermal_safety_state(),
+        ThermalSafetyState::Normal
+    );
+    assert!(!backend.facade().is_manual_thermal_override_blocked());
+    assert!(
+        backend.set_water_cooler_fan_speed(50),
+        "manual water cooler fan speed must be unblocked after recovery to Normal"
+    );
+}

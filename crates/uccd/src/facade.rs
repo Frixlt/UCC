@@ -2,7 +2,7 @@
 //! Thin M16 daemon facade (`UccdFacade`) delegating to `ucc-daemon-core` (`M16.5`).
 //!
 //! Strictly adheres to `xtask phase3-check` (`UCCD_FACADE_COMPLEXITY`):
-//! - `<= 12` fields (12 fields total)
+//! - `<= 12` fields (11 fields total)
 //! - `0` business `Mutex` / `RwLock` fields (all synchronization lives inside `ucc-daemon-core`)
 
 use std::cell::RefCell;
@@ -23,7 +23,8 @@ use ucc_core::clock::{AwakeInstant, BootTimestamp, CalendarTimestamp, Determinis
 use ucc_daemon_core::{
     ActionExecutor, ActionHardwarePort, ArbiterLimits, CapabilityRegistry, EventBus,
     HardwareArbiter, LeaseManager, LeaseQuotas, LifecycleCoordinator, P0SafetyHardwarePort,
-    ProfileTxEngine, StateSnapshot, StateStore, TransitionStatus, TxJournal,
+    ProfileTxEngine, StateSnapshot, StateStore, TelemetrySampleInput, TelemetryStore,
+    ThermalSafetyState, TransitionStatus, TxJournal,
 };
 use ucc_hardware::traits::Clock as HardwareClock;
 use ucc_hardware::{PlatformBackend, PlatformCapabilities, PlatformError};
@@ -301,6 +302,12 @@ pub fn capability_snapshot_from_platform(caps: &PlatformCapabilities) -> Capabil
     }
 }
 
+struct FacadeAtomics {
+    next_correlation_id: AtomicU64,
+    session_epoch: AtomicU64,
+    journal_recovery_blocked: AtomicBool,
+}
+
 /// Thin lock-free facade (`<= 12` fields, `0` business mutexes) delegating M16 commands,
 /// leases, diagnostics, capabilities, and lifecycle/transactions to `ucc-daemon-core`.
 pub struct UccdFacade {
@@ -312,10 +319,9 @@ pub struct UccdFacade {
     executor: Arc<ActionExecutor>,
     lifecycle: Arc<LifecycleCoordinator>,
     tx_engine: Arc<ProfileTxEngine>,
+    telemetry_store: Arc<TelemetryStore>,
     clock: Arc<dyn DeterministicClock>,
-    next_correlation_id: AtomicU64,
-    session_epoch: AtomicU64,
-    journal_recovery_blocked: AtomicBool,
+    atomics: FacadeAtomics,
 }
 
 impl UccdFacade {
@@ -366,6 +372,8 @@ impl UccdFacade {
             ucc_daemon_core::lifecycle::MAX_P0_TIMEOUT,
         ));
         let tx_engine = Arc::new(ProfileTxEngine::new(Arc::clone(&state_store), journal));
+        let telemetry_store = Arc::new(TelemetryStore::new(Arc::clone(&state_store)));
+        telemetry_store.arm_watchdog(clock.awake_now().as_nanos());
         let post_replay = state_store.snapshot();
         let blocked = post_replay.applied.durability_unknown
             || (post_replay.applied.mode_reapply_pending
@@ -379,10 +387,13 @@ impl UccdFacade {
             executor,
             lifecycle,
             tx_engine,
+            telemetry_store,
             clock,
-            next_correlation_id: AtomicU64::new(1),
-            session_epoch: AtomicU64::new(1),
-            journal_recovery_blocked: AtomicBool::new(blocked),
+            atomics: FacadeAtomics {
+                next_correlation_id: AtomicU64::new(1),
+                session_epoch: AtomicU64::new(1),
+                journal_recovery_blocked: AtomicBool::new(blocked),
+            },
         }
     }
 
@@ -430,7 +441,9 @@ impl UccdFacade {
     /// Latches `journal_recovery_blocked` and marks `StateStore` durability unknown when a
     /// live durable journal commit fails (`W2-R2 P2-4`).
     pub fn mark_journal_durability_unknown(&self) {
-        self.journal_recovery_blocked.store(true, Ordering::Release);
+        self.atomics
+            .journal_recovery_blocked
+            .store(true, Ordering::Release);
         self.state_store.commit_transition(|st| {
             st.applied.durability_unknown = true;
             st.applied.mode_reapply_pending = true;
@@ -442,7 +455,11 @@ impl UccdFacade {
     /// unresolved transactions requiring recovery (`#57`, `C05`).
     #[must_use]
     pub fn is_profile_journal_blocked(&self) -> bool {
-        if self.journal_recovery_blocked.load(Ordering::Acquire) {
+        if self
+            .atomics
+            .journal_recovery_blocked
+            .load(Ordering::Acquire)
+        {
             return true;
         }
         self.state_store.load().applied.durability_unknown
@@ -491,7 +508,10 @@ impl UccdFacade {
         granted: PrivilegeLevel,
         is_named_pipe: bool,
     ) -> Result<ActionEnvelope, ExecuteActionResponseDto> {
-        let correlation_id = self.next_correlation_id.fetch_add(1, Ordering::Relaxed);
+        let correlation_id = self
+            .atomics
+            .next_correlation_id
+            .fetch_add(1, Ordering::Relaxed);
         self.executor
             .set_read_only_preview(ucc_config::is_read_only_preview());
         let request = ActionRequest::parse_pre_auth(request_json).map_err(|err| {
@@ -597,9 +617,9 @@ impl UccdFacade {
                         }
                     })
                 })
-                .unwrap_or_else(|| self.session_epoch.load(Ordering::Acquire))
+                .unwrap_or_else(|| self.atomics.session_epoch.load(Ordering::Acquire))
         } else {
-            self.session_epoch.load(Ordering::Acquire)
+            self.atomics.session_epoch.load(Ordering::Acquire)
         };
         Ok(ActionEnvelope {
             correlation_id,
@@ -1070,7 +1090,7 @@ impl UccdFacade {
         if session_key.is_empty() {
             return 0;
         }
-        let rev_gen = self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        let rev_gen = self.atomics.session_epoch.fetch_add(1, Ordering::AcqRel);
         let session = SessionIdentity::new(session_key, rev_gen, session_key);
         // #55: Revoke session-bound leases in LeaseManager without prematurely committing
         // StateStore or emitting ProfileApplied; callers (on_dbus_client_disconnected) run
@@ -1080,6 +1100,8 @@ impl UccdFacade {
 
     /// Marks the core lifecycle as running after startup hardware activation or resume.
     pub fn mark_running(&self, degraded: bool) {
+        self.telemetry_store
+            .arm_watchdog(self.clock.awake_now().as_nanos());
         if let Err(err) = self.lifecycle.mark_running(degraded) {
             if matches!(err, ucc_daemon_core::lifecycle::LifecycleError::EcPoisoned) {
                 tracing::warn!("UccdFacade::mark_running blocked by EC poisoned latch: {err}");
@@ -1130,6 +1152,8 @@ impl UccdFacade {
 
     /// Transitions the core lifecycle to `Resuming` on wake (`PrepareForSleep(false)`).
     pub fn mark_resuming(&self) {
+        self.telemetry_store
+            .arm_watchdog(self.clock.awake_now().as_nanos());
         if let Err(err) = self.lifecycle.begin_resume() {
             tracing::debug!("UccdFacade::mark_resuming transition skipped: {err}");
         }
@@ -1193,6 +1217,49 @@ impl UccdFacade {
     #[must_use]
     pub fn tx_engine(&self) -> &Arc<ProfileTxEngine> {
         &self.tx_engine
+    }
+
+    /// Returns a reference to the underlying `TelemetryStore`.
+    #[must_use]
+    pub fn telemetry_store(&self) -> &Arc<TelemetryStore> {
+        &self.telemetry_store
+    }
+
+    /// Records fresh CPU/GPU thermal sensor readings into `TelemetryStore` (`HA09-2`).
+    pub fn record_thermal_sample(&self, cpu_temp_c: Option<f64>, gpu_temp_c: Option<f64>) {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let sampled_committed_gen = self.state_store.load().applied.committed_gen;
+        let _ = self.telemetry_store.publish_sample(TelemetrySampleInput {
+            sample_started_at_ns: now_ns,
+            sampled_committed_gen,
+            cancelled: false,
+            cpu_temp_c,
+            gpu_temp_c,
+            ..TelemetrySampleInput::default()
+        });
+    }
+
+    /// Evaluates the 3-second thermal sensor watchdog at the current awake clock instant,
+    /// invoking `on_escalate` once on transition into `ThermalSafetyState::SensorInvalid` (`HA09-2`).
+    pub fn evaluate_sensor_watchdog_with<F: FnOnce()>(&self, on_escalate: F) -> ThermalSafetyState {
+        self.telemetry_store
+            .evaluate_sensor_watchdog_with(self.clock.awake_now().as_nanos(), on_escalate)
+    }
+
+    /// Returns the current `ThermalSafetyState` from `StateStore` (`HA09-2`).
+    #[must_use]
+    pub fn thermal_safety_state(&self) -> ThermalSafetyState {
+        self.state_store.load().observed.thermal_safety
+    }
+
+    /// Returns `true` when manual thermal/cooling overrides are blocked by thermal safety
+    /// (`ThermalSafetyState::Emergency | ThermalSafetyState::SensorInvalid`) (`HA09-2`).
+    #[must_use]
+    pub fn is_manual_thermal_override_blocked(&self) -> bool {
+        matches!(
+            self.thermal_safety_state(),
+            ThermalSafetyState::Emergency | ThermalSafetyState::SensorInvalid
+        )
     }
 
     /// Returns a reference to the underlying `DeterministicClock`.

@@ -1920,24 +1920,24 @@ impl LiveUccdBackend {
                 "daemon is shutting down or hardware operations are fenced",
             ));
         };
-        if !(1..=100).contains(&end) || start >= end {
+        if !(20..=95).contains(&start) || !(20..=100).contains(&end) || start >= end {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::ValidationError,
-                format!("invalid charge threshold pair start={start}, end={end}"),
+                format!(
+                    "invalid charge threshold pair start={start} (20..=95), end={end} (20..=100), start < end required"
+                ),
             ));
         }
-        let Some(bat) = self.discover_battery_dir() else {
-            return Err(ActionError::non_retryable(
-                ActionErrorCode::HardwareUnavailable,
-                "battery sysfs directory not found",
-            ));
-        };
-        let start_path = bat.join("charge_control_start_threshold");
-        let end_path = bat.join("charge_control_end_threshold");
-        if !self.sysfs.exists(&start_path) || !self.sysfs.exists(&end_path) {
+        let sysfs_paths = self.discover_battery_dir().and_then(|bat| {
+            let start_path = bat.join("charge_control_start_threshold");
+            let end_path = bat.join("charge_control_end_threshold");
+            (self.sysfs.exists(&start_path) && self.sysfs.exists(&end_path))
+                .then_some((start_path, end_path))
+        });
+        if sysfs_paths.is_none() && !self.platform.is_available() {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::CapabilityUnavailable,
-                "charge threshold sysfs controls are unavailable",
+                "charge threshold sysfs controls and platform EC backend are unavailable",
             ));
         }
 
@@ -1955,17 +1955,18 @@ impl LiveUccdBackend {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             if self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
+                || (sysfs_paths.is_none() && self.is_ec_poisoned())
                 || !self.facade.allows_mutation()
                 || self.facade.is_profile_journal_blocked()
             {
                 return Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
-                    "charge threshold update aborted by shutdown, lifecycle, or journal block",
+                    "charge threshold update aborted by shutdown, EC poison, lifecycle, or journal block",
                 ));
             }
             let my_start_seq = start_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
             let my_end_seq = end_seq_ctl.seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let res = {
+            let res = if let Some((start_path, end_path)) = sysfs_paths {
                 let (inflight_start, live_start) =
                     self.snapshot_charging_u8_baseline(&start_path, true, Some(my_start_seq));
                 let (inflight_end, live_end) =
@@ -2108,6 +2109,121 @@ impl LiveUccdBackend {
                         "cannot read current charge threshold baselines",
                     )),
                 }
+            } else {
+                // HA09-4: EC fallback when battery sysfs threshold nodes are absent
+                // but the platform EC backend is available.
+                let prev_ec = match self.platform.read_charge_thresholds() {
+                    Ok(pair) => Some(pair),
+                    Err(ucc_hardware::PlatformError::Unsupported(_)) => None,
+                    Err(_) => {
+                        return Err(ActionError::retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            "cannot read current EC charge threshold baselines",
+                        ));
+                    }
+                };
+                let _ec_baseline_guards = prev_ec.map(|(ps, pe)| {
+                    (
+                        self.register_in_flight_charging_u8_baseline(true, my_start_seq, ps),
+                        self.register_in_flight_charging_u8_baseline(false, my_end_seq, pe),
+                    )
+                });
+                let eff_prev_ec = _ec_baseline_guards
+                    .as_ref()
+                    .map(|((_, ps), (_, pe))| (*ps, *pe));
+                match self.platform.set_charge_thresholds(start, end) {
+                    Err(ucc_hardware::PlatformError::Unsupported(msg)) => Err(
+                        ActionError::non_retryable(ActionErrorCode::CapabilityUnavailable, msg),
+                    ),
+                    Err(ucc_hardware::PlatformError::InvalidArgument(msg)) => Err(
+                        ActionError::non_retryable(ActionErrorCode::ValidationError, msg),
+                    ),
+                    Err(err) => {
+                        if let Some((prev_start, prev_end)) = eff_prev_ec {
+                            let unchanged = self.platform.read_charge_thresholds().ok()
+                                == Some((prev_start, prev_end));
+                            let restored = unchanged
+                                || self.restore_ec_charge_pair_hardware(prev_start, prev_end);
+                            if restored {
+                                clean_rollback = Some("EC charge threshold write failed");
+                            } else {
+                                degraded_rollback = Some("EC charge threshold write failed");
+                            }
+                        }
+                        Err(ActionError::retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            format!("EC charge threshold write failed: {err}"),
+                        ))
+                    }
+                    Ok(()) => {
+                        let readback_ok = match self.platform.read_charge_thresholds() {
+                            Ok((obs_start, obs_end)) => obs_start == start && obs_end == end,
+                            Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
+                            Err(_) => false,
+                        };
+                        if !readback_ok {
+                            if let Some((prev_start, prev_end)) = eff_prev_ec {
+                                let restored =
+                                    self.restore_ec_charge_pair_hardware(prev_start, prev_end);
+                                if restored {
+                                    clean_rollback = Some("EC charge threshold readback mismatch");
+                                } else {
+                                    degraded_rollback =
+                                        Some("EC charge threshold readback mismatch");
+                                }
+                            }
+                            Err(ActionError::retryable(
+                                ActionErrorCode::HardwareUnavailable,
+                                "EC charge threshold readback verification failed",
+                            ))
+                        } else {
+                            let persisted = self
+                                .update_settings_with_commit(
+                                    |s| {
+                                        s.charge_start_threshold = Some(start);
+                                        s.charge_end_threshold = Some(end);
+                                        Some(())
+                                    },
+                                    || {
+                                        let mut committed =
+                                            self.lock_mutex(&self.charging_commit_state);
+                                        committed.start_threshold = Some(start);
+                                        committed.end_threshold = Some(end);
+                                        committed.start_seq = committed.start_seq.max(my_start_seq);
+                                        committed.end_seq = committed.end_seq.max(my_end_seq);
+                                    },
+                                )
+                                .is_some();
+                            if !persisted {
+                                if let Some((prev_start, prev_end)) = eff_prev_ec {
+                                    let restored =
+                                        self.restore_ec_charge_pair_hardware(prev_start, prev_end);
+                                    if restored {
+                                        clean_rollback =
+                                            Some("failed to persist charge threshold pair");
+                                    } else {
+                                        degraded_rollback =
+                                            Some("failed to persist charge threshold pair");
+                                    }
+                                }
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "failed to persist charge threshold pair",
+                                ))
+                            } else if self.facade.is_profile_journal_blocked() {
+                                Err(ActionError::retryable(
+                                    ActionErrorCode::HardwareUnavailable,
+                                    "charge threshold settings durability uncertain",
+                                ))
+                            } else {
+                                Ok(serde_json::json!({
+                                    "start_percent": start,
+                                    "end_percent": end,
+                                }))
+                            }
+                        }
+                    }
+                }
             };
             (res, my_start_seq, my_end_seq)
         }; // _reconcile_guard dropped BEFORE touching StateStore (prevents W-R2 P0-1 AB-BA deadlock!)
@@ -2184,6 +2300,24 @@ impl LiveUccdBackend {
             .ok()
             .and_then(|s| s.trim().parse::<u8>().ok());
         obs_start == Some(prev_start) && obs_end == Some(prev_end)
+    }
+
+    fn restore_ec_charge_pair_hardware(&self, prev_start: u8, prev_end: u8) -> bool {
+        if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+            return false;
+        }
+        if self
+            .platform
+            .set_charge_thresholds(prev_start, prev_end)
+            .is_err()
+        {
+            return false;
+        }
+        match self.platform.read_charge_thresholds() {
+            Ok((obs_start, obs_end)) => obs_start == prev_start && obs_end == prev_end,
+            Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
+            Err(_) => false,
+        }
     }
 
     fn paired_charge_rollback_error(

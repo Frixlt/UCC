@@ -75,130 +75,8 @@ pub struct OfflineImportOutput {
     pub pending: Value,
 }
 
-#[cfg(all(not(unix), windows))]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-#[cfg(all(not(unix), windows))]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-#[cfg(not(unix))]
-fn is_reparse_point(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
-
-fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let file_name = path.file_name().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Path has no file name: {}", path.display()),
-            )
-        })?;
-        let parent_fd = nix::fcntl::open(
-            parent,
-            nix::fcntl::OFlag::O_RDONLY
-                | nix::fcntl::OFlag::O_DIRECTORY
-                | nix::fcntl::OFlag::O_NOFOLLOW
-                | nix::fcntl::OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::empty(),
-        )
-        .map_err(|e| match e {
-            nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR => std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "Refusing to traverse symlink or non-directory parent {}",
-                    parent.display()
-                ),
-            ),
-            other => std::io::Error::from_raw_os_error(other as i32),
-        })?;
-        let fd = nix::fcntl::openat(
-            &parent_fd,
-            file_name,
-            nix::fcntl::OFlag::O_RDONLY
-                | nix::fcntl::OFlag::O_NONBLOCK
-                | nix::fcntl::OFlag::O_NOFOLLOW
-                | nix::fcntl::OFlag::O_NOCTTY
-                | nix::fcntl::OFlag::O_CLOEXEC,
-            nix::sys::stat::Mode::empty(),
-        )
-        .map_err(|e| match e {
-            nix::errno::Errno::ELOOP => std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("Refusing to read symlink {}", path.display()),
-            ),
-            other => std::io::Error::from_raw_os_error(other as i32),
-        })?;
-        let st =
-            nix::sys::stat::fstat(&fd).map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
-        let ftype = nix::sys::stat::SFlag::from_bits_truncate(st.st_mode);
-        if ftype != nix::sys::stat::SFlag::S_IFREG {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("Refusing to read non-regular file {}", path.display()),
-            ));
-        }
-        Ok(File::from(fd))
-    }
-    #[cfg(not(unix))]
-    {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let pmeta = fs::symlink_metadata(parent)?;
-            if pmeta.file_type().is_symlink() || is_reparse_point(&pmeta) || !pmeta.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "Refusing to traverse symlink/reparse-point or non-directory parent {}",
-                        parent.display()
-                    ),
-                ));
-            }
-        }
-        let lmeta = fs::symlink_metadata(path)?;
-        if lmeta.file_type().is_symlink()
-            || is_reparse_point(&lmeta)
-            || !lmeta.file_type().is_file()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "Refusing to read symlink/reparse-point or non-regular file {}",
-                    path.display()
-                ),
-            ));
-        }
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let file = opts.open(path)?;
-        let fmeta = file.metadata()?;
-        if fmeta.file_type().is_symlink() || is_reparse_point(&fmeta) || !fmeta.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "Refusing to read symlink/reparse-point or non-regular file {}",
-                    path.display()
-                ),
-            ));
-        }
-        Ok(file)
-    }
+fn open_regular_nonblocking(path: &Path) -> Result<File, ConfigError> {
+    crate::persistence::open_nofollow_read(path)
 }
 
 fn read_json_file(path: &Path) -> Result<Value, ConfigError> {
@@ -511,13 +389,7 @@ fn normalize_js_literal(raw: &str, allowed_keys: &[&str], convert_single_quotes:
 
 /// Reads named TCC fan presets from an ASAR package without executing any JavaScript.
 pub fn read_tcc_fan_presets(archive: &Path) -> Result<BTreeMap<String, TccFanPreset>, ConfigError> {
-    let mut file = open_regular_nonblocking(archive).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
-            ConfigError::PermissionDenied(err.to_string())
-        } else {
-            ConfigError::Io(err)
-        }
-    })?;
+    let mut file = open_regular_nonblocking(archive)?;
     let mut prefix = [0_u8; 16];
     file.read_exact(&mut prefix)
         .map_err(|_| ConfigError::Validation("Truncated TCC archive".to_string()))?;
@@ -1034,6 +906,14 @@ fn validate_merge_tcc_custom_fan_entry(entry: &Value) -> Result<(), ConfigError>
     validate_merge_tcc_pump_safety(fan_obj)
 }
 
+fn parse_curve_coord(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && (-1_000_000.0..=1_000_000.0).contains(f))
+            .map(|f| f.round() as i64)
+    })
+}
+
 fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), ConfigError> {
     if let Some(v) = fan.get("manualPumpVoltage").filter(|v| !v.is_null()) {
         let code = require_strict_int(v, "Invalid manualPumpVoltage")?;
@@ -1060,11 +940,11 @@ fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), Config
             let mut prev_speed: Option<i64> = None;
             for point in arr {
                 let obj = require_object(point, "Invalid tablePump point")?;
-                let temp = require_strict_int(
+                let temp = parse_curve_coord(
                     obj.get("temp")
                         .ok_or_else(|| ConfigError::Validation(format!("Missing {key} temp")))?,
-                    "Invalid tablePump temp",
-                )?;
+                )
+                .ok_or_else(|| ConfigError::Validation("Invalid tablePump temp".to_string()))?;
                 if !(0..=120).contains(&temp) {
                     return Err(ConfigError::Validation(format!(
                         "{key} temp={temp} out of range 0..=120"
@@ -1115,11 +995,11 @@ fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), Config
             let mut prev_speed: Option<i64> = None;
             for point in arr {
                 let obj = require_object(point, "Invalid fan curve point")?;
-                let temp = require_strict_int(
+                let temp = parse_curve_coord(
                     obj.get("temp")
                         .ok_or_else(|| ConfigError::Validation(format!("Missing {key} temp")))?,
-                    "Invalid fan curve temp",
-                )?;
+                )
+                .ok_or_else(|| ConfigError::Validation("Invalid fan curve temp".to_string()))?;
                 if !(0..=120).contains(&temp) {
                     return Err(ConfigError::Validation(format!(
                         "{key} temp={temp} out of range 0..=120"
@@ -2186,7 +2066,7 @@ pub fn write_offline_import_bundle(
                 ConfigError::Io(err)
             }
         })?;
-        if pmeta.file_type().is_symlink() || is_reparse_point(&pmeta) || !pmeta.is_dir() {
+        if crate::persistence::is_reparse_point_or_symlink(&pmeta) || !pmeta.is_dir() {
             return Err(ConfigError::PermissionDenied(format!(
                 "Refusing to write import bundle inside symlink/reparse-point or non-directory parent {}",
                 parent.display()
@@ -2196,13 +2076,19 @@ pub fn write_offline_import_bundle(
 
     #[cfg(unix)]
     {
-        if nix::sys::stat::fstatat(
+        if let Ok(st) = nix::sys::stat::fstatat(
             &parent_dir,
             target_name,
             nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
-        )
-        .is_ok()
-        {
+        ) {
+            if (st.st_mode & nix::sys::stat::SFlag::S_IFMT.bits())
+                == nix::sys::stat::SFlag::S_IFLNK.bits()
+            {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to write import bundle over symlink target {}",
+                    output_dir.display()
+                )));
+            }
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!("Output directory already exists: {}", output_dir.display()),
@@ -2210,7 +2096,13 @@ pub fn write_offline_import_bundle(
         }
     }
     #[cfg(not(unix))]
-    if fs::symlink_metadata(output_dir).is_ok() {
+    if let Ok(meta) = fs::symlink_metadata(output_dir) {
+        if crate::persistence::is_reparse_point_or_symlink(&meta) {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Refusing to write import bundle over symlink/reparse-point target {}",
+                output_dir.display()
+            )));
+        }
         return Err(ConfigError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             format!("Output directory already exists: {}", output_dir.display()),

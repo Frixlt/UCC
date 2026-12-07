@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QJsonObject>
 #include <array>
+#include "AsyncOpSlot.hpp"
 #include "UccdClient.hpp"
 namespace ucc {
 class LightbarTab:public QWidget {
@@ -18,6 +19,7 @@ public:
 signals:
   void message(const QString &text);
 private:
+  void resetAsyncOps();
   void setControlsEnabled(bool enabled);
   void setStatusText(const QString &text);
   void applyStatusObject(const QJsonObject &status);
@@ -32,9 +34,9 @@ private:
   QPushButton *m_save,*m_test;
   QLabel *m_status;
   std::array<Mode,3> m_modes;
-  quint64 m_generation = 0;
-  bool m_saving = false;
-  bool m_testing = false;
+  AsyncOpSlot m_op;
+  AsyncOpSlot m_testOp;
+  AsyncOpSlot m_statusOp;
   bool m_available = false;
   bool m_updatingUi = false;
   bool m_dirty = false;
@@ -60,8 +62,7 @@ private:
   QLabel *m_status = nullptr;
   QJsonObject m_logoSettings;
   QColor m_rgb = Qt::white;
-  quint64 m_generation = 0;
-  bool m_saving = false;
+  AsyncOpSlot m_op;
   bool m_hasLidLogo = false;
   bool m_updatingUi = false;
   bool m_dirty = false;
