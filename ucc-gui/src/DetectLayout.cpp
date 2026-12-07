@@ -228,16 +228,44 @@ QString detectKeyboardLayout()
 
   if ( auto output = runBounded( QStringLiteral( "localectl" ), {} ) )
   {
+    auto isPlaceholderValue = []( const QString &value ) -> bool {
+      const QString lower = value.trimmed().toLower();
+      return lower.isEmpty() || lower == QLatin1String( "n/a" ) ||
+             lower == QLatin1String( "(unset)" ) || lower == QLatin1String( "none" );
+    };
+
+    QString x11Layout;
+    QString vcKeymap;
     for ( const QString &line : output->split( '\n' ) )
     {
-      if ( line.contains( "X11 Layout:" ) || line.contains( "VC Keymap:" ) )
+      if ( line.contains( QLatin1String( "X11 Layout:" ) ) )
       {
-        QString layout = line.split( ':' ).value( 1 ).trimmed();
-        QString normalized = extractPrimaryLayout( layout );
-        if ( !normalized.isEmpty() )
-          return normalized;
+        const QString raw = line.section( ':', 1 ).trimmed();
+        if ( !isPlaceholderValue( raw ) )
+        {
+          const QString normalized = extractPrimaryLayout( raw );
+          if ( !isPlaceholderValue( normalized ) )
+            x11Layout = normalized;
+        }
+      }
+      else if ( line.contains( QLatin1String( "VC Keymap:" ) ) )
+      {
+        const QString raw = line.section( ':', 1 ).trimmed();
+        if ( !isPlaceholderValue( raw ) )
+        {
+          QString base = raw.section( ',', 0, 0 ).trimmed().section( '-', 0, 0 ).trimmed();
+          if ( base.compare( QLatin1String( "uk" ), Qt::CaseInsensitive ) == 0 )
+            base = QStringLiteral( "gb" );
+          const QString normalized = extractPrimaryLayout( base );
+          if ( !isPlaceholderValue( normalized ) )
+            vcKeymap = normalized;
+        }
       }
     }
+    if ( !x11Layout.isEmpty() )
+      return x11Layout;
+    if ( !vcKeymap.isEmpty() )
+      return vcKeymap;
   }
 
   if ( isInterrupted() )

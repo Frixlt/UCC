@@ -884,9 +884,10 @@ impl LiveUccdBackend {
                     fallback_auto: true,
                 });
         }
-        let enabled =
-            self.fan_control_enabled.load(Ordering::SeqCst) && self.capabilities.device.fan_control;
-        let tick = ctrl.tick_cancellable(self.platform.as_ref(), enabled, ts, || {
+        let enabled = self.fan_control_enabled.load(Ordering::SeqCst)
+            && self.capabilities.device.fan_control
+            && !self.facade.is_manual_thermal_override_blocked();
+        let mut tick = ctrl.tick_cancellable(self.platform.as_ref(), enabled, ts, || {
             self.shutting_down.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
@@ -901,6 +902,31 @@ impl LiveUccdBackend {
         {
             return tick;
         }
+
+        let cpu_temp_c = tick.temps_c.first().copied().flatten().map(f64::from);
+        let gpu_temp_c = tick.temps_c.get(1).copied().flatten().map(f64::from);
+        if cpu_temp_c.is_some() || gpu_temp_c.is_some() {
+            self.facade.record_thermal_sample(cpu_temp_c, gpu_temp_c);
+        }
+        let thermal_safety = self.facade.evaluate_sensor_watchdog_with(|| {
+            let mut fc = self.lock_mutex(&self.fan_controller);
+            if let Err(err) = fc.restore_auto(self.platform.as_ref()) {
+                warn!(
+                    %err,
+                    "Thermal watchdog (>3s sensor loss) failed restoring fans to firmware auto"
+                );
+                let _ = self.platform.set_fans_auto();
+            }
+            tick.fallback_auto = true;
+        });
+        if matches!(
+            thermal_safety,
+            ucc_daemon_core::ThermalSafetyState::SensorInvalid
+                | ucc_daemon_core::ThermalSafetyState::Emergency
+        ) {
+            tick.fallback_auto = true;
+        }
+
         let num_fans = tick
             .speeds_percent
             .len()
@@ -917,7 +943,10 @@ impl LiveUccdBackend {
                     .copied()
                     .flatten()
                     .is_none_or(|t| !(1..=150).contains(&t));
-            let max_temp = if (enabled && tick.fallback_auto) || primary_cpu_unreadable {
+            let max_temp = if (enabled && tick.fallback_auto)
+                || primary_cpu_unreadable
+                || self.facade.is_manual_thermal_override_blocked()
+            {
                 Some(0)
             } else {
                 tick.temps_c
@@ -966,7 +995,9 @@ impl LiveUccdBackend {
     where
         F: FnOnce(&mut ucc_hardware::CoolerController) -> bool,
     {
-        if self.facade.is_profile_journal_blocked() {
+        if self.facade.is_profile_journal_blocked()
+            || self.facade.is_manual_thermal_override_blocked()
+        {
             return false;
         }
         let (prev_fan, was_auto) = {
@@ -1190,6 +1221,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_manual_thermal_override_blocked()
         {
             return false;
         }
@@ -1216,6 +1248,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_manual_thermal_override_blocked()
         {
             return false;
         }
@@ -1377,6 +1410,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_manual_thermal_override_blocked()
         {
             return false;
         }
@@ -1393,6 +1427,7 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
+            || self.facade.is_manual_thermal_override_blocked()
         {
             return false;
         }
@@ -1402,13 +1437,17 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_water_cooler_auto_control_impl(&self, enabled: bool) -> bool {
-        if self.facade.is_profile_journal_blocked() {
+        if self.facade.is_profile_journal_blocked()
+            || (!enabled && self.facade.is_manual_thermal_override_blocked())
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if self.facade.is_profile_journal_blocked() {
+        if self.facade.is_profile_journal_blocked()
+            || (!enabled && self.facade.is_manual_thermal_override_blocked())
+        {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -1416,6 +1455,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
             || self.facade.is_profile_journal_blocked()
+            || (!enabled && self.facade.is_manual_thermal_override_blocked())
         {
             return false;
         }
@@ -1456,7 +1496,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_fan_profile_cpu_impl(&self, points_json: &str) -> bool {
-        if self.facade.is_profile_journal_blocked() {
+        if self.facade.is_profile_journal_blocked()
+            || self.facade.is_manual_thermal_override_blocked()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1476,6 +1518,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
             || self.facade.is_profile_journal_blocked()
+            || self.facade.is_manual_thermal_override_blocked()
         {
             return false;
         }
@@ -1501,7 +1544,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_fan_profile_dgpu_impl(&self, points_json: &str) -> bool {
-        if self.facade.is_profile_journal_blocked() {
+        if self.facade.is_profile_journal_blocked()
+            || self.facade.is_manual_thermal_override_blocked()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1521,6 +1566,7 @@ impl LiveUccdBackend {
             || self.cooler_suspending.load(Ordering::SeqCst)
             || !self.facade.allows_mutation()
             || self.facade.is_profile_journal_blocked()
+            || self.facade.is_manual_thermal_override_blocked()
         {
             return false;
         }
@@ -1546,7 +1592,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn apply_fan_profiles_impl(&self, fan_profiles_json: &str) -> bool {
-        if self.facade.is_profile_journal_blocked() {
+        if self.facade.is_profile_journal_blocked()
+            || self.facade.is_manual_thermal_override_blocked()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1664,6 +1712,7 @@ impl LiveUccdBackend {
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || !self.facade.allows_mutation()
                 || self.facade.is_profile_journal_blocked()
+                || self.facade.is_manual_thermal_override_blocked()
             {
                 return false;
             }

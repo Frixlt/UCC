@@ -854,3 +854,180 @@ fn water_cooler_led_mode_and_pump_bounds_validation() {
     assert!(!backend.set_water_cooler_pump_voltage(1));
     assert_eq!(backend.get_water_cooler_pump_level(), 4);
 }
+
+/// RCA-9 architectural regression gate for Wave RCA invariants:
+/// - RC-1: No mutation gateway bypasses in `LiveUccdBackend`'s `UccdBackend` impl (`check_mutation_gate`)
+/// - RC-3: `nix` dependency scoped to `[target.'cfg(unix)'.dependencies]` in `crates/uccd/Cargo.toml`
+/// - RC-4 / HA09-5: SSOT NVIDIA GPU power offset bounds (`-50..=100`, no legacy `-1000..=1000`)
+/// - HA09-2: Thermal sensor watchdog wired across `facade.rs`, `cooling.rs`, and `orchestrator.rs`
+#[test]
+fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
+    fn extract_fn_slice<'a>(src: &'a str, fn_name: &str) -> Option<&'a str> {
+        let needle = format!("fn {fn_name}(");
+        let start = src.find(&needle)?;
+        let rest = &src[start + needle.len()..];
+        let next_boundary = [
+            "\n    fn ",
+            "\n    pub(super) fn ",
+            "\n    pub(crate) fn ",
+            "\n    pub fn ",
+            "\n}\n",
+        ]
+        .into_iter()
+        .filter_map(|pat| rest.find(pat))
+        .min()
+        .unwrap_or(rest.len());
+        Some(&src[start..start + needle.len() + next_boundary])
+    }
+
+    fn parse_i32_const(src: &str, name: &str) -> Option<i32> {
+        let needle = format!("const {name}");
+        let line = src
+            .lines()
+            .find(|l| l.contains(&needle) && l.contains('='))?;
+        let rhs = line.split_once('=')?.1.split(';').next()?.trim();
+        rhs.parse::<i32>().ok()
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. RC-1: No mutation gateway bypasses in `crates/uccd/src/backend/dbus_impl.rs`.
+    let dbus_impl_path = manifest_dir.join("src/backend/dbus_impl.rs");
+    let dbus_impl_src = std::fs::read_to_string(&dbus_impl_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dbus_impl_path.display()));
+    let gate_calls = dbus_impl_src.matches("check_mutation_gate").count();
+    assert!(
+        gate_calls >= 25,
+        "RC-1: expected at least 25 `check_mutation_gate` calls in dbus_impl.rs, found {gate_calls}"
+    );
+
+    let impl_start = dbus_impl_src
+        .find("impl UccdBackend for LiveUccdBackend")
+        .expect("RC-1: `impl UccdBackend for LiveUccdBackend` must exist in dbus_impl.rs");
+    let impl_body = &dbus_impl_src[impl_start..];
+
+    const PROTECTED_MUTATORS: &[&str] = &[
+        "set_display_brightness",
+        "set_webcam",
+        "set_fn_lock_status",
+        "set_charge_type",
+        "set_charging_profile",
+        "set_charging_priority",
+        "set_charge_start_threshold",
+        "set_charge_end_threshold",
+        "set_mux_boot_mode",
+        "set_hotkey_action",
+        "save_custom_profile",
+        "delete_custom_profile",
+        "save_custom_keyboard_profile",
+        "delete_custom_keyboard_profile",
+        "save_custom_fan_profile",
+        "delete_custom_fan_profile",
+    ];
+
+    for &mutator in PROTECTED_MUTATORS {
+        let fn_body = extract_fn_slice(impl_body, mutator).unwrap_or_else(|| {
+            panic!("RC-1: mutator `{mutator}` not found in `impl UccdBackend for LiveUccdBackend`")
+        });
+        let directly_gated = fn_body.contains("check_mutation_gate");
+        let delegated_impl_name = format!("{mutator}_impl");
+        let delegated_gated = fn_body.contains(&format!("self.{delegated_impl_name}("))
+            && extract_fn_slice(&dbus_impl_src, &delegated_impl_name)
+                .is_some_and(|impl_fn| impl_fn.contains("check_mutation_gate"));
+        assert!(
+            directly_gated || delegated_gated,
+            "RC-1: mutator `{mutator}` in `impl UccdBackend for LiveUccdBackend` must invoke `check_mutation_gate`"
+        );
+    }
+
+    // 2. RC-3: Windows Cargo.toml guard (`nix` only under `[target.'cfg(unix)'.dependencies]`).
+    let cargo_toml_path = manifest_dir.join("Cargo.toml");
+    let cargo_toml_src = std::fs::read_to_string(&cargo_toml_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", cargo_toml_path.display()));
+    let mut current_section = "";
+    let mut nix_in_unconditional_deps = false;
+    let mut nix_in_unix_target_deps = false;
+    for raw_line in cargo_toml_src.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current_section = line;
+            continue;
+        }
+        let is_nix_dep =
+            line.starts_with("nix ") || line.starts_with("nix=") || line.starts_with("nix.");
+        if is_nix_dep {
+            if current_section == "[dependencies]" {
+                nix_in_unconditional_deps = true;
+            } else if current_section == "[target.'cfg(unix)'.dependencies]" {
+                nix_in_unix_target_deps = true;
+            }
+        }
+    }
+    assert!(
+        !nix_in_unconditional_deps,
+        "RC-3: `nix` must NOT be in unconditional `[dependencies]` in crates/uccd/Cargo.toml"
+    );
+    assert!(
+        nix_in_unix_target_deps,
+        "RC-3: `nix` must be declared under `[target.'cfg(unix)'.dependencies]` in crates/uccd/Cargo.toml"
+    );
+
+    // 3. RC-4 / HA09-5: SSOT GPU power offset bounds (`-50..=100`, no legacy `-1000..=1000`).
+    let interface_path = manifest_dir.join("../ucc-dbus/src/interface.rs");
+    let interface_src = std::fs::read_to_string(&interface_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", interface_path.display()));
+    let nvml_cache_path = manifest_dir.join("src/backend/nvml_cache.rs");
+    let nvml_cache_src = std::fs::read_to_string(&nvml_cache_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", nvml_cache_path.display()));
+
+    assert!(
+        !interface_src.contains("-1000..=1000"),
+        "RC-4 / HA09-5: stale `-1000..=1000` range must not remain in crates/ucc-dbus/src/interface.rs"
+    );
+    assert!(
+        !nvml_cache_src.contains("-1000..=1000"),
+        "RC-4 / HA09-5: stale `-1000..=1000` range must not remain in crates/uccd/src/backend/nvml_cache.rs"
+    );
+
+    assert_eq!(
+        parse_i32_const(&nvml_cache_src, "NVIDIA_POWER_OFFSET_MIN_W"),
+        Some(-50),
+        "RC-4 / HA09-5: NVIDIA_POWER_OFFSET_MIN_W must be -50 in nvml_cache.rs"
+    );
+    assert_eq!(
+        parse_i32_const(&nvml_cache_src, "NVIDIA_POWER_OFFSET_MAX_W"),
+        Some(100),
+        "RC-4 / HA09-5: NVIDIA_POWER_OFFSET_MAX_W must be 100 in nvml_cache.rs"
+    );
+
+    // 4. HA09-2: Thermal watchdog wired across facade, cooling, and orchestrator.
+    let facade_path = manifest_dir.join("src/facade.rs");
+    let facade_src = std::fs::read_to_string(&facade_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", facade_path.display()));
+    let cooling_path = manifest_dir.join("src/backend/cooling.rs");
+    let cooling_src = std::fs::read_to_string(&cooling_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", cooling_path.display()));
+    let orchestrator_path = manifest_dir.join("src/orchestrator.rs");
+    let orchestrator_src = std::fs::read_to_string(&orchestrator_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", orchestrator_path.display()));
+
+    assert!(
+        facade_src.contains("record_thermal_sample")
+            && facade_src.contains("evaluate_sensor_watchdog_with")
+            && facade_src.contains("is_manual_thermal_override_blocked"),
+        "HA09-2: facade.rs must wire record_thermal_sample, evaluate_sensor_watchdog_with, and is_manual_thermal_override_blocked"
+    );
+    assert!(
+        cooling_src.contains("record_thermal_sample")
+            && cooling_src.contains("evaluate_sensor_watchdog_with")
+            && cooling_src.contains("is_manual_thermal_override_blocked"),
+        "HA09-2: cooling.rs must wire record_thermal_sample, evaluate_sensor_watchdog_with, and is_manual_thermal_override_blocked"
+    );
+    assert!(
+        orchestrator_src.contains("record_thermal_sample"),
+        "HA09-2: orchestrator.rs must feed thermal samples via record_thermal_sample"
+    );
+}

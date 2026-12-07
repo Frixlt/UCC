@@ -305,6 +305,11 @@ mod tests {
         assert!(parse_cli_args(["--mode", "gui-serve", "--bind", "not-an-addr"]).is_err());
         assert!(parse_cli_args(["--mode", "gui-serve", "--bind", "0.0.0.0:8787"]).is_err());
         assert!(parse_cli_args(["--mode", "gui-serve", "--bind", "192.168.1.10:8787"]).is_err());
+        assert!(
+            parse_cli_args(["--mode", "gui-serve", "--bind", "[::]:8787"])
+                .unwrap_err()
+                .contains("loopback")
+        );
         assert!(parse_cli_args(["--mode", "tui", "--bind", "127.0.0.1:9000"]).is_err());
         assert!(parse_cli_args(["--mode", "tui", "--mode", "gui-html"])
             .unwrap_err()
@@ -372,6 +377,15 @@ mod tests {
             CliAction::Run {
                 mode: CliMode::Tui,
                 steps: 0,
+                seed: 1,
+                bind: "127.0.0.1:8787".parse().unwrap(),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["--mode", "tui-interactive"]).unwrap(),
+            CliAction::Run {
+                mode: CliMode::TuiInteractive,
+                steps: 5,
                 seed: 1,
                 bind: "127.0.0.1:8787".parse().unwrap(),
             }

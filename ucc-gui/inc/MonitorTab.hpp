@@ -310,6 +310,7 @@ private:
   /// A grouped sticky mark at a single timestamp, shown as one label box + vertical line
   struct StickyMark
   {
+    quint64                           id         = 0;
     qint64                            timestamp  = 0;
     double                            clickDataY = 0.5; ///< Fractional Y within plot area (0=top,1=bottom)
     QString                           timestampText{};  ///< Cached formatted "HH:mm:ss"
@@ -325,6 +326,7 @@ private:
   };
 
   std::vector< StickyMark > m_stickyMarks;
+  quint64                   m_nextStickyMarkId = 1;
 
   void handleSeriesClick( QLineSeries *ls, const QPointF &point );
   MarkGfx createMarkGfx( QChart *chart, const QColor &borderColor,

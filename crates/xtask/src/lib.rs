@@ -163,8 +163,19 @@ pub fn sha256_reader<R: io::Read>(mut reader: R) -> io::Result<(u64, String)> {
 
 #[cfg(unix)]
 pub const fn o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
     #[cfg(all(
-        target_os = "linux",
+        any(target_os = "linux", target_os = "android"),
         any(
             target_arch = "aarch64",
             target_arch = "arm",
@@ -176,66 +187,148 @@ pub const fn o_nofollow_flag() -> i32 {
         0o100000
     }
     #[cfg(all(
-        target_os = "linux",
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6"
+        )
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
     ))]
     {
         0o400000
     }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
     #[cfg(not(any(
-        target_os = "linux",
         target_os = "macos",
+        target_os = "ios",
         target_os = "freebsd",
+        target_os = "dragonfly",
         target_os = "openbsd",
         target_os = "netbsd",
-        target_os = "dragonfly"
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "mips32r6",
+                target_arch = "mips64r6",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )
     )))]
     {
-        0
+        compile_error!("unsupported Unix target for O_NOFOLLOW flag");
     }
 }
 
 #[cfg(unix)]
 pub const fn o_nonblock_flag() -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        0o4000
-    }
     #[cfg(any(
         target_os = "macos",
+        target_os = "ios",
         target_os = "freebsd",
+        target_os = "dragonfly",
         target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
+        target_os = "netbsd"
     ))]
     {
         0x0004
     }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6"
+        )
+    ))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0o4000
+    }
     #[cfg(not(any(
-        target_os = "linux",
         target_os = "macos",
+        target_os = "ios",
         target_os = "freebsd",
+        target_os = "dragonfly",
         target_os = "openbsd",
         target_os = "netbsd",
-        target_os = "dragonfly"
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "mips32r6",
+                target_arch = "mips64r6",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )
     )))]
     {
-        0
+        compile_error!("unsupported Unix target for O_NONBLOCK flag");
     }
 }
 
@@ -354,7 +447,33 @@ where
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    sync_parent_dir(path)?;
     Ok(out)
+}
+
+/// Flushes the parent directory of `path` on Unix after an atomic rename so directory entries are
+/// durable across crashes. Ignores `EINVAL` (`InvalidInput`) and `EROFS` (`ReadOnlyFilesystem`)
+/// for virtual filesystems that do not support directory `fsync`.
+pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir = fs::File::open(parent)?;
+        if let Err(err) = dir.sync_all() {
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::ReadOnlyFilesystem
+            ) {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Atomically writes `data` to `path` via [`atomic_write_with`].
@@ -379,6 +498,7 @@ pub fn atomic_symlink(target: impl AsRef<Path>, link: &Path) -> io::Result<()> {
                     let _ = fs::remove_file(&tmp);
                     return Err(err);
                 }
+                sync_parent_dir(link)?;
                 return Ok(());
             }
             Err(err)
@@ -414,10 +534,48 @@ struct CmakeToken<'a> {
     is_quoted: bool,
 }
 
+/// Advances `i` past a CMake line (`# ...`) or bracket (`#[[...]]`, `#[=[...]=]`) comment.
+fn skip_cmake_comment(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    debug_assert!(i < len && bytes[i] == b'#');
+    i += 1;
+    if i < len && bytes[i] == b'[' {
+        let mut eq_count = 0usize;
+        let mut j = i + 1;
+        while j < len && bytes[j] == b'=' {
+            eq_count += 1;
+            j += 1;
+        }
+        if j < len && bytes[j] == b'[' {
+            i = j + 1;
+            while i < len {
+                if bytes[i] == b']' {
+                    let mut k = i + 1;
+                    let mut matched_eq = 0usize;
+                    while k < len && matched_eq < eq_count && bytes[k] == b'=' {
+                        matched_eq += 1;
+                        k += 1;
+                    }
+                    if matched_eq == eq_count && k < len && bytes[k] == b']' {
+                        return k + 1;
+                    }
+                }
+                i += 1;
+            }
+            return len;
+        }
+    }
+    while i < len && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
 /// Shared CMake lexer for `project(... VERSION ...)` and `set(UCC_PRERELEASE ...)`.
 ///
-/// Properly tracks double-quoted strings (`"` and `\"` / `\\` escapes), `#` comments outside
-/// quotes, nested parentheses depth, and multi-line arguments such as `VERSION\n  1.2.0`.
+/// Properly tracks double-quoted strings (`"` and `\"` / `\\` escapes), `#` line and
+/// `#[[...]]` / `#[=[...]=]` bracket comments outside quotes, nested parentheses depth, and
+/// multi-line arguments such as `VERSION\n  1.2.0`.
 pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
     let bytes = content.as_bytes();
     let len = bytes.len();
@@ -435,9 +593,7 @@ pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
             continue;
         }
         if bytes[i] == b'#' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = skip_cmake_comment(bytes, i);
             continue;
         }
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
@@ -462,9 +618,7 @@ pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
                         continue;
                     }
                     if b == b'#' {
-                        while i < len && bytes[i] != b'\n' {
-                            i += 1;
-                        }
+                        i = skip_cmake_comment(bytes, i);
                         continue;
                     }
                     if b == b'(' {
@@ -978,5 +1132,30 @@ mod tests {
             "2.3.4"
         );
         assert_eq!(nested_info.prerelease.as_deref(), Some("beta.2"));
+    }
+
+    #[test]
+    fn scan_cmake_version_skips_multiline_bracket_comments() {
+        let cmake = concat!(
+            "#[[\n",
+            "project(fake VERSION 0.0.0)\n",
+            "set(UCC_PRERELEASE fake-1)\n",
+            "]]\n",
+            "#[==[\n",
+            "  still commented ]] and ]=]\n",
+            "  project(fake2 VERSION 9.9.9)\n",
+            "]==]\n",
+            "project(ucc\n",
+            "  #[=[ VERSION 8.8.8\n",
+            "     nested ) inside bracket comment\n",
+            "  ]=]\n",
+            "  VERSION 3.4.5\n",
+            ")\n",
+            "set(UCC_PRERELEASE \"rc.2\")\n",
+        );
+        let info = scan_cmake_version(cmake).unwrap();
+        assert_eq!(info.base, "3.4.5");
+        assert_eq!(&cmake[info.base_span.0..info.base_span.1], "3.4.5");
+        assert_eq!(info.prerelease.as_deref(), Some("rc.2"));
     }
 }

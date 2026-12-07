@@ -43,6 +43,7 @@ struct ProdAuditPlatform {
     inner: Arc<MockPlatformBackend>,
     startup_gate: std::sync::Mutex<Option<RecheckStartupGate>>,
     slow_auto: bool,
+    auto_done: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
     tdp_gate: std::sync::Mutex<Option<RecheckStartupGate>>,
 }
 
@@ -52,6 +53,7 @@ impl ProdAuditPlatform {
             inner,
             startup_gate: std::sync::Mutex::new(None),
             slow_auto: false,
+            auto_done: std::sync::Mutex::new(None),
             tdp_gate: std::sync::Mutex::new(None),
         }
     }
@@ -84,7 +86,11 @@ impl PlatformBackend for ProdAuditPlatform {
         if self.slow_auto {
             std::thread::sleep(Duration::from_millis(320));
         }
-        self.inner.set_fans_auto()
+        let result = self.inner.set_fans_auto();
+        if let Some(done) = self.auto_done.lock().unwrap().take() {
+            let _ = done.send(());
+        }
+        result
     }
     fn read_tdp(&self, idx: usize) -> Result<i32, PlatformError> {
         self.inner.read_tdp(idx)
@@ -275,6 +281,7 @@ async fn m8_prod_startup_exclusive_name_blocks_rival_and_loser_never_writes_fans
 async fn m8_prod_restarted_daemon_is_not_overwritten_by_timed_out_predecessor_cleanup() {
     let root = tempfile::tempdir().unwrap();
     let name = unique_bus_name("org.test.uccd.production.restart");
+    let (auto_done_tx, auto_done_rx) = std::sync::mpsc::channel();
     let (old, platform, _, _) = build_custom_backend(
         root.path(),
         true,
@@ -282,6 +289,7 @@ async fn m8_prod_restarted_daemon_is_not_overwritten_by_timed_out_predecessor_cl
         |p| {
             let mut wrapper = ProdAuditPlatform::new(p);
             wrapper.slow_auto = true;
+            *wrapper.auto_done.lock().unwrap() = Some(auto_done_tx);
             Arc::new(wrapper)
         },
     );
@@ -291,7 +299,10 @@ async fn m8_prod_restarted_daemon_is_not_overwritten_by_timed_out_predecessor_cl
         build_custom_backend(root.path(), true, |_| {}, |_| platform.clone());
     let replacement = start_runtime(replacement, name, false).await;
     platform.clear_journal();
-    tokio::time::sleep(Duration::from_millis(390)).await;
+    tokio::task::spawn_blocking(move || auto_done_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("timed-out predecessor cleanup thread should complete");
     let writes = platform.journal();
     replacement.shutdown(Duration::from_secs(1)).await;
     assert!(

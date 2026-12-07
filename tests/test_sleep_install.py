@@ -64,9 +64,11 @@ class SleepInstallTest(unittest.TestCase):
         if migrate:
             lines.append('ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"')
             lines.append('state=$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT"); printf "AFTER=%s\\n" "$state"')
+        env = {k: v for k, v in os.environ.items() if k not in {'BASH_ENV', 'ENV'}}
+        env['UCC_SLEEP_TEST_ROOT'] = str(self.root)
         result = subprocess.run(
             ['bash', '-c', '\n'.join(lines), 'test', str(SOURCE / 'ucc.install')],
-            env={**os.environ, 'UCC_SLEEP_TEST_ROOT': str(self.root)},
+            env=env,
             capture_output=True,
             text=True,
             check=True,
@@ -145,6 +147,17 @@ class SleepInstallTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
         self.assertFalse(os.path.lexists(self.root / 'run/systemd/system/suspend.target.wants/uccd-pre-sleep.service'))
 
+    def test_runtime_mask_is_preserved_even_with_legacy_links(self):
+        self.unit_link('run/systemd/system/uccd-sleep.service', '/dev/null')
+        self.unit_link('run/systemd/system/suspend.target.wants/uccd-pre-sleep.service',
+                       '/usr/lib/systemd/system/uccd-pre-sleep.service')
+        res = self._run_sleep_sequence(check_enabled=True, migrate=True)
+        self.assertEqual(res['ENABLED'], '1')
+        self.assertEqual(res['BEFORE'], 'masked')
+        self.assertEqual(res['AFTER'], 'masked')
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
+        self.assertFalse(os.path.lexists(self.root / 'run/systemd/system/sleep.target.requires/uccd-sleep.service'))
+
 
 class PackageSettingsUpgradeTest(unittest.TestCase):
     def setUp(self):
@@ -167,6 +180,8 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 timeout=30,
             )
             self.assertTrue(preserved.is_file())
+            self.assertEqual(preserved.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(preserved.stat().st_mode & 0o777, 0o600)
             self.assertEqual(preserved.read_text(), original)
             self.assertTrue(pending.is_file())
             # Simulate pacman's retirement of the old backup-marked package file.
@@ -181,16 +196,27 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
             self.assertFalse(os.path.lexists(pacsave))
             self.assertFalse(os.path.lexists(pending))
+            self.assertFalse(os.path.lexists(preserved))
             # A later daemon write must not be replaced with the old saved copy.
+            preserved.parent.mkdir(parents=True, exist_ok=True)
+            preserved.write_text(original)
+            pending.write_text('')
             settings.write_text('{"profiles":{"new":{}}}')
             subprocess.run(['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
                             'test', str(SOURCE / 'ucc.install'), str(root)], check=True, timeout=30)
             self.assertEqual(settings.read_text(), '{"profiles":{"new":{}}}')
+            self.assertFalse(os.path.lexists(pending))
+            self.assertFalse(os.path.lexists(preserved))
             # Deleting a configuration intentionally must not resurrect stale data.
+            preserved.parent.mkdir(parents=True, exist_ok=True)
+            preserved.write_text(original)
+            pending.write_text('')
             settings.unlink()
             subprocess.run(['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"; ucc_restore_settings "$2"',
                             'test', str(SOURCE / 'ucc.install'), str(root)], check=True, timeout=30)
             self.assertFalse(settings.exists())
+            self.assertFalse(os.path.lexists(pending))
+            self.assertFalse(os.path.lexists(preserved))
 
     def test_restore_from_preserved_settings_without_pacsave(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -208,6 +234,8 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 timeout=30,
             )
             self.assertTrue(preserved.is_file())
+            self.assertEqual(preserved.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(preserved.stat().st_mode & 0o777, 0o600)
             self.assertTrue(pending.is_file())
             settings.unlink()
             subprocess.run(
@@ -219,6 +247,162 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             self.assertEqual(settings.read_text(), original)
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
             self.assertFalse(os.path.lexists(pending))
+            self.assertFalse(os.path.lexists(preserved))
+
+    def test_restore_keeps_backup_when_install_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = root / 'etc/ucc/settings'
+            preserved = root / 'var/lib/ucc/package-upgrade/settings'
+            pending = root / 'var/lib/ucc/package-upgrade/pending'
+            settings.parent.mkdir(parents=True)
+            original = '{"profiles":{"personal":{"name":"Keep backup"}}}\n'
+            settings.write_text(original)
+            subprocess.run(
+                ['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"',
+                 'test', str(SOURCE / 'ucc.install'), str(root)],
+                check=True,
+                timeout=30,
+            )
+            self.assertEqual(preserved.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(preserved.stat().st_mode & 0o777, 0o600)
+            settings.unlink()
+
+            result = subprocess.run(
+                [
+                    'bash', '-c',
+                    'set -e; source "$1"; '
+                    'install() { if [[ "$1" == "-d" ]]; then command install "$@"; else return 1; fi; }; '
+                    'ucc_restore_settings "$2"',
+                    'test', str(SOURCE / 'ucc.install'), str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            self.assertIn('failed to restore /etc/ucc/settings', result.stderr)
+            self.assertFalse(os.path.lexists(settings))
+            self.assertTrue(preserved.is_file())
+            self.assertEqual(preserved.read_text(), original)
+            self.assertTrue(pending.is_file())
+
+    def test_preserve_and_restore_refuse_symlinks(self):
+        with self.subTest(case='preserve_symlinked_settings'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                external = root / 'external-settings'
+                external.write_text('secret\n')
+                settings = root / 'etc/ucc/settings'
+                settings.parent.mkdir(parents=True)
+                settings.symlink_to(external)
+                preserved = root / 'var/lib/ucc/package-upgrade/settings'
+                pending = root / 'var/lib/ucc/package-upgrade/pending'
+                subprocess.run(
+                    ['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"',
+                     'test', str(SOURCE / 'ucc.install'), str(root)],
+                    check=True,
+                    timeout=30,
+                )
+                self.assertFalse(os.path.lexists(preserved))
+                self.assertFalse(os.path.lexists(pending))
+                self.assertTrue(settings.is_symlink())
+                self.assertEqual(external.read_text(), 'secret\n')
+
+        with self.subTest(case='restore_symlinked_settings_target'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                settings = root / 'etc/ucc/settings'
+                settings.parent.mkdir(parents=True)
+                dangling = root / 'nonexistent-target'
+                settings.symlink_to(dangling)
+                preserved = root / 'var/lib/ucc/package-upgrade/settings'
+                pending = root / 'var/lib/ucc/package-upgrade/pending'
+                preserved.parent.mkdir(parents=True)
+                preserved.write_text('backup\n')
+                pending.write_text('')
+                subprocess.run(
+                    ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
+                     'test', str(SOURCE / 'ucc.install'), str(root)],
+                    check=True,
+                    timeout=30,
+                )
+                self.assertTrue(settings.is_symlink())
+                self.assertEqual(os.readlink(settings), str(dangling))
+                self.assertFalse(os.path.lexists(dangling))
+                self.assertFalse(os.path.lexists(preserved))
+                self.assertFalse(os.path.lexists(pending))
+
+        with self.subTest(case='restore_symlinked_preserved'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                external = root / 'external-preserved'
+                external.write_text('do-not-restore\n')
+                settings = root / 'etc/ucc/settings'
+                preserved = root / 'var/lib/ucc/package-upgrade/settings'
+                pending = root / 'var/lib/ucc/package-upgrade/pending'
+                preserved.parent.mkdir(parents=True)
+                preserved.symlink_to(external)
+                pending.write_text('')
+                subprocess.run(
+                    ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
+                     'test', str(SOURCE / 'ucc.install'), str(root)],
+                    check=True,
+                    timeout=30,
+                )
+                self.assertFalse(os.path.lexists(settings))
+                self.assertEqual(external.read_text(), 'do-not-restore\n')
+                self.assertFalse(os.path.lexists(preserved))
+                self.assertFalse(os.path.lexists(pending))
+
+        with self.subTest(case='restore_symlinked_pending'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                external = root / 'external-pending'
+                external.write_text('marker\n')
+                settings = root / 'etc/ucc/settings'
+                preserved = root / 'var/lib/ucc/package-upgrade/settings'
+                pending = root / 'var/lib/ucc/package-upgrade/pending'
+                preserved.parent.mkdir(parents=True)
+                preserved.write_text('backup\n')
+                pending.symlink_to(external)
+                subprocess.run(
+                    ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
+                     'test', str(SOURCE / 'ucc.install'), str(root)],
+                    check=True,
+                    timeout=30,
+                )
+                self.assertFalse(os.path.lexists(settings))
+                self.assertEqual(external.read_text(), 'marker\n')
+                self.assertFalse(os.path.lexists(preserved))
+                self.assertFalse(os.path.lexists(pending))
+
+        with self.subTest(case='restore_symlinked_pacsave'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                external = root / 'external-pacsave'
+                external.write_text('keep-me\n')
+                settings = root / 'etc/ucc/settings'
+                pacsave = root / 'etc/ucc/settings.pacsave'
+                settings.parent.mkdir(parents=True)
+                pacsave.symlink_to(external)
+                preserved = root / 'var/lib/ucc/package-upgrade/settings'
+                pending = root / 'var/lib/ucc/package-upgrade/pending'
+                preserved.parent.mkdir(parents=True)
+                preserved.write_text('restored\n')
+                pending.write_text('')
+                subprocess.run(
+                    ['bash', '-c', 'set -e; source "$1"; ucc_restore_settings "$2"',
+                     'test', str(SOURCE / 'ucc.install'), str(root)],
+                    check=True,
+                    timeout=30,
+                )
+                self.assertEqual(settings.read_text(), 'restored\n')
+                self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+                self.assertTrue(pacsave.is_symlink())
+                self.assertEqual(external.read_text(), 'keep-me\n')
+                self.assertFalse(os.path.lexists(preserved))
+                self.assertFalse(os.path.lexists(pending))
 
     def test_recover_pacsave_configs_without_pending(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -303,12 +487,16 @@ class PkgbuildParallelismTest(unittest.TestCase):
     def setUp(self):
         _require_tools(self, 'bash', 'nproc', reason='bash and nproc required')
 
+    def _host_nproc(self) -> str:
+        clean_env = {k: v for k, v in os.environ.items() if k not in {'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT'}}
+        return subprocess.check_output(['nproc'], env=clean_env, text=True, timeout=30).strip()
+
     def _resolve_jobs_batch(self, cases: list[dict[str, str]]) -> list[tuple[str, str]]:
         import shlex
 
         env = {k: v for k, v in os.environ.items() if k not in {
             'CMAKE_BUILD_PARALLEL_LEVEL', 'MAKEFLAGS', 'CARGO_BUILD_JOBS',
-            'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT',
+            'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT', 'BASH_ENV', 'ENV',
         }}
         lines = ['set -e', 'source "$1"']
         for overrides in cases:
@@ -333,24 +521,40 @@ class PkgbuildParallelismTest(unittest.TestCase):
         return [tuple(line.split(None, 1)) for line in out_lines]
 
     def test_makeflags_limits_both_cargo_and_cmake_stages(self):
-        flags = ('-j2', '-j 2', '--jobs=2', '--jobs 2', '-l4 -j2', '-j4 -j2', '-j -j2', '-j --jobs=2')
+        host_nproc = int(self._host_nproc())
+        n1 = str(host_nproc + 1)
+        n2 = str(host_nproc + 2)
+        flags = (
+            f'-j{n1}',
+            f'-j {n1}',
+            f'--jobs={n1}',
+            f'--jobs {n1}',
+            f'-l{n2} -j{n1}',
+            f'-j{n2} -j{n1}',
+            f'-j -j{n1}',
+            f'-j --jobs={n1}',
+        )
         results = self._resolve_jobs_batch([{'MAKEFLAGS': mf} for mf in flags])
         for mf, pair in zip(flags, results):
-            self.assertEqual(pair, ('2', '2'), f'failed for MAKEFLAGS={mf!r}')
+            self.assertEqual(pair, (n1, n1), f'failed for MAKEFLAGS={mf!r}')
 
     def test_cargo_build_jobs_limits_cmake_stage_too(self):
-        self.assertEqual(self._resolve_jobs_batch([{'CARGO_BUILD_JOBS': '2'}]), [('2', '2')])
+        n1 = str(int(self._host_nproc()) + 1)
+        self.assertEqual(self._resolve_jobs_batch([{'CARGO_BUILD_JOBS': n1}]), [(n1, n1)])
 
     def test_cmake_parallel_level_takes_precedence_for_cmake(self):
+        host_nproc = int(self._host_nproc())
+        n1 = str(host_nproc + 1)
+        n2 = str(host_nproc + 2)
+        n3 = str(host_nproc + 3)
         results = self._resolve_jobs_batch([
-            {'CMAKE_BUILD_PARALLEL_LEVEL': '3', 'CARGO_BUILD_JOBS': '2'},
-            {'CMAKE_BUILD_PARALLEL_LEVEL': '2', 'MAKEFLAGS': '-j8'},
+            {'CMAKE_BUILD_PARALLEL_LEVEL': n2, 'CARGO_BUILD_JOBS': n1},
+            {'CMAKE_BUILD_PARALLEL_LEVEL': n1, 'MAKEFLAGS': f'-j{n3}'},
         ])
-        self.assertEqual(results, [('2', '3'), ('2', '2')])
+        self.assertEqual(results, [(n1, n2), (n1, n1)])
 
     def test_invalid_or_empty_settings_fall_back_to_nproc(self):
-        clean_env = {k: v for k, v in os.environ.items() if k not in {'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT'}}
-        expected = subprocess.check_output(['nproc'], env=clean_env, text=True, timeout=30).strip()
+        expected = self._host_nproc()
         cases = [
             {},
             {'MAKEFLAGS': '-j'},

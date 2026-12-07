@@ -84,21 +84,27 @@ async fn t_sec_04_offload_concurrency_is_bounded_under_slow_rpc_flood() {
     }
 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while backend.max_in_flight.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline
-    {
+    while backend.max_in_flight.load(Ordering::SeqCst) < 4 && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     let peak = backend.max_in_flight.load(Ordering::SeqCst);
     backend.released.store(true, Ordering::SeqCst);
     backend.gate.notify_waiters();
+    let mut completed_ok = 0usize;
     for h in handles {
-        let _ = h.await;
+        if h.await.expect("RPC task must not panic").is_ok() {
+            completed_ok += 1;
+        }
     }
 
     assert!(
-        (1..=16).contains(&peak),
-        "offload_* spawned {peak} concurrent blocking OS threads on 40 RPCs; concurrency must be bounded (1..=16)"
+        completed_ok >= 4,
+        "expected at least 4 RPCs to complete without D-Bus error, got {completed_ok}"
+    );
+    assert_eq!(
+        peak, 4,
+        "offload_* spawned {peak} concurrent blocking OS threads on 40 RPCs; Display lane concurrency must be exactly 4"
     );
 }
 
@@ -246,7 +252,7 @@ async fn t_sec_06_read_auth_denial_returns_clean_sentinel_values() {
         .unwrap();
     register_uccd_service(
         &server,
-        Arc::new(DefaultUccdBackend),
+        Arc::new(DefaultUccdBackend::new()),
         Arc::new(DenyAllAuthorizer),
     )
     .await
@@ -297,9 +303,13 @@ async fn t_sec_07_auth_action_matrix_for_privileged_and_wc_methods() {
         .build()
         .await
         .unwrap();
-    register_uccd_service(&server, Arc::new(DefaultUccdBackend), tracker.clone())
-        .await
-        .unwrap();
+    register_uccd_service(
+        &server,
+        Arc::new(DefaultUccdBackend::new()),
+        tracker.clone(),
+    )
+    .await
+    .unwrap();
 
     let client_conn = zbus::Connection::session().await.unwrap();
     let proxy = UccdProxy::builder(&client_conn)
@@ -421,7 +431,7 @@ fn t_sec_08_dbus_policy_conf_allows_legacy_alias_and_restricts_method_call() {
 // Re-export check helper to keep UccdInterface directly constructible
 #[allow(dead_code)]
 fn _ensure_interface_type_constructible() -> UccdInterface<DefaultUccdBackend> {
-    UccdInterface::new(DefaultUccdBackend)
+    UccdInterface::new(DefaultUccdBackend::new())
 }
 
 struct ReadEnabledBackend;
@@ -732,7 +742,7 @@ async fn t_sec_ipc03_oversized_json_payloads_rejected_before_auth_and_backend() 
         .build()
         .await
         .unwrap();
-    register_uccd_service(&server, Arc::new(DefaultUccdBackend), auth.clone())
+    register_uccd_service(&server, Arc::new(DefaultUccdBackend::new()), auth.clone())
         .await
         .unwrap();
 
@@ -921,9 +931,13 @@ async fn set_monitor_history_horizon_out_of_range_rejected_before_auth() {
         .build()
         .await
         .unwrap();
-    register_uccd_service(&server_conn, Arc::new(DefaultUccdBackend), auth.clone())
-        .await
-        .unwrap();
+    register_uccd_service(
+        &server_conn,
+        Arc::new(DefaultUccdBackend::new()),
+        auth.clone(),
+    )
+    .await
+    .unwrap();
 
     let client_conn = Builder::address(daemon.address.as_str())
         .unwrap()

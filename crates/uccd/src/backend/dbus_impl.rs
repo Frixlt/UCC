@@ -5,7 +5,7 @@
 use super::cooling::builtin_fan_profiles_cached;
 use super::profile_readback::is_builtin_profile_id;
 use super::profile_tx::TempProfileOp;
-use super::{unix_ms, ApplyOutcome, DbusSignalEvent, LiveUccdBackend};
+use super::{unix_ms, ApplyOutcome, DbusSignalEvent, LiveUccdBackend, MutationGatePolicy};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -70,13 +70,19 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_sensor_data_collection_status_impl(&self, status: bool) -> bool {
-        if !self.facade.allows_mutation() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.update_settings_with_commit(
@@ -95,7 +101,10 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_mode_button_action_impl(&self, action: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         let trimmed = action.trim();
@@ -105,15 +114,10 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
-            return false;
-        }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
+        if self
+            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+            .is_err()
         {
             return false;
         }
@@ -197,7 +201,10 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_hotkey_action_impl(&self, key: &str, action: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
         let key_t = key.trim();
@@ -210,16 +217,17 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
         if key_t == "mode_button" {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.write_aborted_by_shutdown()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.is_ec_poisoned()
-                || !self.facade.allows_mutation()
-                || self.facade.is_profile_journal_blocked()
+            if self
+                .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                .is_err()
             {
                 return false;
             }
@@ -340,7 +348,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_mux_boot_mode(&self, mode: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
         self.set_mux_boot_mode_impl(mode)
@@ -486,24 +497,19 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_webcam(&self, enabled: bool) -> bool {
-        if !self.facade.allows_mutation()
-            || ucc_config::is_read_only_preview()
-            || self.facade.is_profile_journal_blocked()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
         {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if self.write_aborted_by_shutdown() {
-            return false;
-        }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
+        if self
+            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+            .is_err()
         {
             return false;
         }
@@ -582,23 +588,19 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_display_brightness(&self, brightness: i32) -> bool {
-        if !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
-            || ucc_config::is_read_only_preview()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
         {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if self.write_aborted_by_shutdown() {
-            return false;
-        }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
+        if self
+            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+            .is_err()
         {
             return false;
         }
@@ -730,14 +732,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_power_device_settings_json(&self, json_str: &str) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.set_power_device_settings_json_impl(json_str)
     }
 
     fn scan_power_devices(&self) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.scan_power_devices_impl()
@@ -756,31 +764,32 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_lightbar_settings_json(&self, json_str: &str) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.set_lightbar_settings_json_impl(json_str)
     }
 
     fn trigger_lightbar_animation(&self, force: bool) -> bool {
-        if !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
-            || ucc_config::is_read_only_preview()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
         {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if self.is_vendor_unsupported() || self.write_aborted_by_shutdown() {
+        if self.is_vendor_unsupported() {
             return false;
         }
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-        if self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
+        if self
+            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+            .is_err()
         {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             return false;
@@ -805,24 +814,22 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn trigger_lightbar_notification(&self, dnd_active: bool) -> bool {
-        if !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
-            || ucc_config::is_read_only_preview()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
         {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if self.is_vendor_unsupported() || self.write_aborted_by_shutdown() {
+        if self.is_vendor_unsupported() {
             return false;
         }
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-        if self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
+        if self
+            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+            .is_err()
         {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             return false;
@@ -851,9 +858,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_manual_power_mode(&self, mode_val: &str) -> bool {
-        if !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
-            || ucc_config::is_read_only_preview()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
         {
             return false;
         }
@@ -886,9 +893,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn unregister_power_request_with_sender(&self, sender: &str, name: &str) -> bool {
-        if !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
-            || ucc_config::is_read_only_preview()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
         {
             return false;
         }
@@ -1005,28 +1012,40 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_fan_profile_cpu(&self, points_json: &str) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.set_fan_profile_cpu_impl(points_json)
     }
 
     fn set_fan_profile_dgpu(&self, points_json: &str) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.set_fan_profile_dgpu_impl(points_json)
     }
 
     fn apply_fan_profiles(&self, fan_profiles_json: &str) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.apply_fan_profiles_impl(fan_profiles_json)
     }
 
     fn revert_fan_profiles(&self) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.revert_fan_profiles_impl()
@@ -1085,18 +1104,42 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn add_custom_profile(&self, profile_json: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
         self.persist_or_reapply_custom_profile(profile_json, false)
     }
 
     fn save_custom_profile(&self, profile_json: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
         self.persist_or_reapply_custom_profile(profile_json, false)
     }
 
     fn delete_custom_profile(&self, profile_id: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
         self.delete_custom_profile_impl(profile_id)
     }
 
     fn update_custom_profile(&self, profile_json: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
         self.persist_or_reapply_custom_profile(profile_json, true)
     }
 
@@ -1131,7 +1174,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_fan_profile(&self, name: &str, json_str: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
         self.save_custom_fan_profile_impl(name, name, json_str)
@@ -1183,9 +1229,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_state_map(&self, state: &str, profile_id: &str) -> bool {
-        if !self.facade.allows_mutation()
-            || ucc_config::is_read_only_preview()
-            || self.facade.is_profile_journal_blocked()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
         {
             return false;
         }
@@ -1273,9 +1319,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_batch_state_map(&self, state_map_json: &str) -> bool {
-        if !self.facade.allows_mutation()
-            || ucc_config::is_read_only_preview()
-            || self.facade.is_profile_journal_blocked()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
         {
             return false;
         }
@@ -1455,7 +1501,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_keyboard_backlight_states_json(&self, keyboard_backlight_states_json: &str) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.set_keyboard_backlight_states_json_impl(keyboard_backlight_states_json)
@@ -1472,30 +1521,71 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn save_custom_keyboard_profile(&self, id: &str, name: &str, json_str: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
         self.save_custom_keyboard_profile_impl(id, name, json_str)
     }
 
     fn delete_custom_keyboard_profile(&self, id: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        let id = id.trim();
+        if id.is_empty() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
-        self.update_settings(|s| {
-            s.custom_keyboard_profiles
-                .as_mut()
-                .and_then(|m| m.remove(id))
-                .map(|_| ())
-        })
-        .is_some()
-            && !self.facade.is_profile_journal_blocked()
+        let deleted = self
+            .update_settings_with_commit(
+                |s| {
+                    s.custom_keyboard_profiles
+                        .as_mut()
+                        .and_then(|m| m.remove(id))?;
+                    for prof in s.profiles.values_mut() {
+                        if prof.selected_keyboard_profile.as_deref().map(str::trim) == Some(id) {
+                            prof.selected_keyboard_profile = None;
+                        }
+                        if prof.keyboard.keyboard_profile_id.trim() == id {
+                            prof.keyboard.keyboard_profile_id.clear();
+                        }
+                    }
+                    Some(())
+                },
+                || {
+                    let mut active = self.write_rw(&self.active_profile);
+                    let mut active_changed = false;
+                    if active.selected_keyboard_profile.as_deref().map(str::trim) == Some(id) {
+                        active.selected_keyboard_profile = None;
+                        active_changed = true;
+                    }
+                    if active.keyboard.keyboard_profile_id.trim() == id {
+                        active.keyboard.keyboard_profile_id.clear();
+                        active_changed = true;
+                    }
+                    let updated = active_changed.then(|| active.clone());
+                    drop(active);
+                    if let Some(ref prof) = updated {
+                        self.sync_latest_committed_profile(prof);
+                    }
+                },
+            )
+            .is_some();
+        deleted && !self.facade.is_profile_journal_blocked()
     }
 
     fn get_custom_fan_profiles_json(&self) -> String {
@@ -1509,14 +1599,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn save_custom_fan_profile(&self, id: &str, name: &str, json_str: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
         self.save_custom_fan_profile_impl(id, name, json_str)
     }
 
     fn delete_custom_fan_profile(&self, id: &str) -> bool {
-        if !self.facade.allows_mutation() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
             return false;
         }
         self.delete_custom_fan_profile_impl(id)
@@ -1554,10 +1650,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charging_profile(&self, profile_descriptor: &str) -> bool {
-        if !self.facade.allows_mutation() {
-            return false;
-        }
-        if ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1568,7 +1664,10 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let Some((avail_path, current_path)) = self.charging_profile_paths() else {
-            if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+            if self
+                .check_mutation_gate(MutationGatePolicy::PreLock)
+                .is_err()
+            {
                 return false;
             }
             let avail = self.platform.charging_profiles_available();
@@ -1620,7 +1719,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charging_priority(&self, priority_descriptor: &str) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1684,13 +1786,16 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charge_start_threshold(&self, value: i32) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if !(0..=100).contains(&value) {
+        if !(20..=95).contains(&value) {
             return false;
         }
         let Some(bat) = self.discover_battery_dir() else {
@@ -1720,13 +1825,16 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charge_end_threshold(&self, value: i32) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if !(1..=100).contains(&value) {
+        if !(20..=100).contains(&value) {
             return false;
         }
         let Some(bat) = self.discover_battery_dir() else {
@@ -1766,7 +1874,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_charge_type(&self, type_val: &str) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1800,78 +1911,113 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fn_lock_supported(&self) -> bool {
-        self.discover_fn_lock_path().is_some()
+        if self.discover_fn_lock_path().is_some() {
+            return true;
+        }
+        if !self.platform.is_available()
+            || self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.platform.read_fn_lock().is_ok()
     }
 
     fn get_fn_lock_status(&self) -> bool {
-        let Some(path) = self.discover_fn_lock_path() else {
+        if let Some(path) = self.discover_fn_lock_path() {
+            return self
+                .sysfs
+                .read(&path)
+                .ok()
+                .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"));
+        }
+        if !self.platform.is_available()
+            || self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
             return false;
-        };
-        self.sysfs
-            .read(&path)
-            .ok()
-            .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"))
+        }
+        self.platform.read_fn_lock().unwrap_or(false)
     }
 
     fn set_fn_lock_status(&self, status: bool) -> Result<(), String> {
-        if ucc_config::is_read_only_preview() {
-            return Err("Daemon is running in read-only preview mode".to_string());
-        }
-        if !self.facade.allows_mutation() {
-            return Err("daemon lifecycle does not permit mutations".to_string());
-        }
+        self.check_mutation_gate(MutationGatePolicy::PreLock)
+            .map_err(str::to_string)?;
         let Some(_op_guard) = self.enter_hardware_op() else {
             return Err("Hardware control is unavailable".to_string());
         };
-        let Some(path) = self.discover_fn_lock_path() else {
+        let path = self.discover_fn_lock_path();
+        if path.is_none() && !self.platform.is_available() {
             return Err("Fn-Lock control is not supported on this device".to_string());
-        };
-        if self.write_aborted_by_shutdown() {
-            return Err("Daemon shutting down".to_string());
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
-            return Err("Daemon shutting down".to_string());
-        }
-        if self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
-            || !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
-        {
-            return Err("daemon lifecycle or journal state does not permit mutations".to_string());
-        }
-        let prev_val = self
-            .sysfs
-            .read(&path)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        self.sysfs
-            .write(&path, if status { "1" } else { "0" })
-            .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
-        let persisted = self
-            .update_settings(|s| {
-                s.fn_lock_enabled = Some(status);
-                Some(())
-            })
-            .is_some();
-        if !persisted {
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_ec_poisoned()
-            {
-                if let Some(prev) = prev_val {
-                    if let Err(err) = self.sysfs.write(&path, &prev) {
-                        tracing::warn!(
-                            path = %path.display(),
-                            prev,
-                            error = %err,
-                            "set_fn_lock_status: failed rolling back sysfs value"
-                        );
+        self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
+            .map_err(str::to_string)?;
+        if let Some(path) = path {
+            let prev_val = self
+                .sysfs
+                .read(&path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            self.sysfs
+                .write(&path, if status { "1" } else { "0" })
+                .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
+            let persisted = self
+                .update_settings(|s| {
+                    s.fn_lock_enabled = Some(status);
+                    Some(())
+                })
+                .is_some();
+            if !persisted {
+                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
+                {
+                    if let Some(prev) = prev_val {
+                        if let Err(err) = self.sysfs.write(&path, &prev) {
+                            tracing::warn!(
+                                path = %path.display(),
+                                prev,
+                                error = %err,
+                                "set_fn_lock_status: failed rolling back sysfs value"
+                            );
+                        }
                     }
                 }
+                return Err("Failed to persist Fn-Lock status".to_string());
             }
-            return Err("Failed to persist Fn-Lock status".to_string());
+        } else {
+            let prev_val = self.platform.read_fn_lock().ok();
+            self.platform.set_fn_lock(status).map_err(|e| match e {
+                ucc_hardware::PlatformError::Unsupported(_) => {
+                    "Fn-Lock control is not supported on this device".to_string()
+                }
+                other => format!("Failed to write Fn-Lock status: {other}"),
+            })?;
+            let persisted = self
+                .update_settings(|s| {
+                    s.fn_lock_enabled = Some(status);
+                    Some(())
+                })
+                .is_some();
+            if !persisted {
+                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
+                {
+                    if let Some(prev) = prev_val {
+                        if let Err(err) = self.platform.set_fn_lock(prev) {
+                            tracing::warn!(
+                                prev,
+                                error = %err,
+                                "set_fn_lock_status: failed rolling back platform fn_lock value"
+                            );
+                        }
+                    }
+                }
+                return Err("Failed to persist Fn-Lock status".to_string());
+            }
         }
         if self.facade.is_profile_journal_blocked() {
             return Err("Fn-Lock settings durability uncertain".to_string());
@@ -1882,10 +2028,8 @@ impl UccdBackend for LiveUccdBackend {
     fn set_sensor_data_collection_status(&self, status: bool) -> Result<(), String> {
         if self.set_sensor_data_collection_status_impl(status) {
             Ok(())
-        } else if ucc_config::is_read_only_preview() {
-            Err("Daemon is running in read-only preview mode".to_string())
-        } else if !self.facade.allows_mutation() || self.write_aborted_by_shutdown() {
-            Err("Daemon lifecycle does not currently permit mutations".to_string())
+        } else if let Err(msg) = self.check_mutation_gate(MutationGatePolicy::PreLock) {
+            Err(msg.to_string())
         } else {
             Err("Failed to persist sensor data collection status".to_string())
         }
@@ -1896,18 +2040,13 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_dgpu_d0_metrics(&self, status: bool) -> Result<(), String> {
-        if ucc_config::is_read_only_preview() {
-            return Err("Daemon is running in read-only preview mode".to_string());
-        }
-        if !self.facade.allows_mutation() {
-            return Err("Daemon lifecycle does not currently permit mutations".to_string());
-        }
+        self.check_mutation_gate(MutationGatePolicy::PreLock)
+            .map_err(str::to_string)?;
         let Some(_op_guard) = self.enter_hardware_op() else {
-            return Err("Daemon is shutting down".to_string());
+            return Err("Daemon shutting down".to_string());
         };
-        if self.write_aborted_by_shutdown() {
-            return Err("Daemon is shutting down".to_string());
-        }
+        self.check_mutation_gate(MutationGatePolicy::PreLock)
+            .map_err(str::to_string)?;
         if self
             .update_settings_with_commit(
                 |s| {
@@ -1990,7 +2129,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_nvidia_power_offset(&self, offset: i32) -> bool {
-        if !self.facade.allows_mutation() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         if !self.get_nvidia_power_ctrl_available() {
@@ -2044,23 +2186,22 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn enable_water_cooler(&self, enable: bool) -> bool {
-        if !self.facade.allows_mutation()
-            || ucc_config::is_read_only_preview()
-            || self.facade.is_profile_journal_blocked()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
         {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if !self.water_cooler_available.load(Ordering::SeqCst) || self.write_aborted_by_shutdown() {
+        if !self.water_cooler_available.load(Ordering::SeqCst) {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
+        if self
+            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+            .is_err()
         {
             return false;
         }
@@ -2101,42 +2242,60 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_water_cooler_fan_speed(&self, duty_cycle_percent: i32) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.set_water_cooler_fan_speed_impl(duty_cycle_percent)
     }
 
     fn set_water_cooler_pump_voltage(&self, voltage: i32) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.set_water_cooler_pump_voltage_impl(voltage)
     }
 
     fn set_water_cooler_led_color(&self, red: i32, green: i32, blue: i32, mode_val: i32) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.set_water_cooler_led_color_impl(red, green, blue, mode_val)
     }
 
     fn turn_off_water_cooler_led(&self) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.turn_off_water_cooler_led_impl()
     }
 
     fn turn_off_water_cooler_fan(&self) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.turn_off_water_cooler_fan_impl()
     }
 
     fn turn_off_water_cooler_pump(&self) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.turn_off_water_cooler_pump_impl()
@@ -2147,7 +2306,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_water_cooler_auto_control(&self, enabled: bool) -> bool {
-        if !self.facade.allows_mutation() || ucc_config::is_read_only_preview() {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
             return false;
         }
         self.set_water_cooler_auto_control_impl(enabled)
@@ -2170,18 +2332,13 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_monitor_history_horizon(&self, seconds: i32) -> Result<(), String> {
-        if ucc_config::is_read_only_preview() {
-            return Err("Daemon is running in read-only preview mode".to_string());
-        }
-        if !self.facade.allows_mutation() {
-            return Err("Daemon lifecycle does not currently permit mutations".to_string());
-        }
+        self.check_mutation_gate(MutationGatePolicy::PreLock)
+            .map_err(str::to_string)?;
         let Some(_op_guard) = self.enter_hardware_op() else {
-            return Err("Daemon is shutting down".to_string());
+            return Err("Daemon shutting down".to_string());
         };
-        if self.write_aborted_by_shutdown() {
-            return Err("Daemon is shutting down".to_string());
-        }
+        self.check_mutation_gate(MutationGatePolicy::PreLock)
+            .map_err(str::to_string)?;
         let clamped = seconds.clamp(
             MetricsHistoryStore::MIN_HORIZON_S,
             MetricsHistoryStore::MAX_HORIZON_S,
@@ -2841,9 +2998,9 @@ impl LiveUccdBackend {
         mode_val: &str,
         ttl_ms: Option<u64>,
     ) -> bool {
-        if !self.facade.allows_mutation()
-            || self.facade.is_profile_journal_blocked()
-            || ucc_config::is_read_only_preview()
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
         {
             return false;
         }

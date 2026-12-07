@@ -741,6 +741,8 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     }
 
     #[cfg(unix)]
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    #[cfg(unix)]
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     #[cfg(unix)]
@@ -790,6 +792,61 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
             return code;
         }
         active_client = Some(client);
+    }
+
+    #[cfg(unix)]
+    {
+        let pending_sig_code = tokio::select! {
+            biased;
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Some(130),
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Some(143),
+            _ = async {
+                if let Some(ref mut s) = sighup {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Some(129),
+            _ = std::future::ready(()) => None,
+        };
+        if let Some(sig_code) = pending_sig_code {
+            if let (Some(client), Some(prev_id)) =
+                (active_client.as_ref(), previous_profile_id.as_deref())
+            {
+                match crate::client::with_write_rpc_timeout(
+                    client.proxy().set_active_profile(prev_id),
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        crate::format::write_stderr_line(&format!(
+                            "Warning: daemon rejected restoring previous profile '{prev_id}'"
+                        ));
+                    }
+                    Err(restore_err) => {
+                        let (_, msg) = crate::client::classify_rpc_error(
+                            &restore_err,
+                            &format!("Failed to restore previous profile '{prev_id}'"),
+                        );
+                        crate::format::write_stderr_line(&format!("Warning: {msg}"));
+                    }
+                }
+            }
+            return sig_code;
+        }
     }
 
     let mut child = match tokio::process::Command::new(&args.command[0])
@@ -870,7 +927,13 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     let (status, interrupted_code) = {
         tokio::select! {
             res = child.wait() => (res, None),
-            _ = tokio::signal::ctrl_c() => {
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
                 (forward_signal_and_wait(&mut child, "INT").await, Some(130))
             }
             _ = async {

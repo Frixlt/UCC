@@ -242,6 +242,8 @@ class UccIndicator extends PanelMenu.Button {
         this._client.watch(connected => {
             if (this._destroyed) return;
             this._connectionGeneration++;
+            this._uccrcCancellable?.cancel();
+            this._uccrcCancellable = null;
             this._pendingReads.clear();
             this._inFlightWrites?.clear();
             this._slowPollQueued = false;
@@ -269,6 +271,7 @@ class UccIndicator extends PanelMenu.Button {
         // Watch ~/.config/uccrc for changes (so we pick up edits from the GUI)
         this._uccrcPath = GLib.build_filenamev([GLib.get_user_config_dir(), 'uccrc']);
         this._uccrcMonitor = null;
+        this._uccrcCancellable = null;
         this._startUccrcMonitor();
         this.connect('destroy', () => this._cleanup());
     }
@@ -345,6 +348,7 @@ class UccIndicator extends PanelMenu.Button {
             label,
             style_class: 'ucc-tab-button',
             toggle_mode: true,
+            can_focus: true,
             x_expand: true,
         });
         btn.connect('clicked', () => this._selectTab(id));
@@ -509,6 +513,8 @@ class UccIndicator extends PanelMenu.Button {
         this._fnLockSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Fn Lock',
             label: 'OFF',
         });
         this._fnLockSwitch.connect('clicked', async () => {
@@ -543,6 +549,8 @@ class UccIndicator extends PanelMenu.Button {
         this._webcamSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Webcam',
             label: 'OFF',
         });
         this._webcamSwitch.connect('clicked', async () => {
@@ -601,6 +609,8 @@ class UccIndicator extends PanelMenu.Button {
                     } finally {
                         this._updatingControls = false;
                     }
+                } else {
+                    this._brightnessValueLabel.text = '—';
                 }
                 this._pollSlowState();
             }
@@ -618,6 +628,7 @@ class UccIndicator extends PanelMenu.Button {
         const openBtn = new St.Button({
             label: 'Open Control Center',
             style_class: 'ucc-open-btn',
+            can_focus: true,
             x_expand: true,
         });
         openBtn.connect('clicked', () => {
@@ -659,6 +670,8 @@ class UccIndicator extends PanelMenu.Button {
         this._wcEnableSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Water Cooler',
             label: 'OFF',
         });
         this._wcEnableSwitch.connect('clicked', async () => {
@@ -746,6 +759,7 @@ class UccIndicator extends PanelMenu.Button {
                 label,
                 style_class: 'ucc-combo-btn',
                 toggle_mode: true,
+                can_focus: true,
                 x_expand: true,
             });
             btn._voltageCode = code;
@@ -780,6 +794,8 @@ class UccIndicator extends PanelMenu.Button {
         this._wcLedSwitch = new St.Button({
             style_class: 'ucc-toggle',
             toggle_mode: true,
+            can_focus: true,
+            accessible_name: 'Water Cooler LED',
             label: 'OFF',
         });
         this._wcLedSwitch.connect('clicked', async () => {
@@ -1116,14 +1132,20 @@ class UccIndicator extends PanelMenu.Button {
         const startProfileSeq = this._profileReqSeq ?? 0;
         const startFanProfileSeq = this._fanProfileReqSeq ?? 0;
         const startKbProfileSeq = this._kbProfileReqSeq ?? 0;
-        return this._readState('profiles', () => Promise.all([
-            this._client.getDefaultProfilesJSON(),
-            this._client.getCustomProfilesJSON(),
-            this._client.getActiveProfileJSON(),
-            this._client.getFanProfileNames(),
-            this._client.getCustomFanProfiles(),
-            this._client.getCustomKeyboardProfiles()
-        ]), ([rawDef, rawCust, ap, fpRaw, rawFanCust, rawKbCust]) => {
+        return this._readState('profiles', () => {
+            this._uccrcCancellable?.cancel();
+            const cancellable = new Gio.Cancellable();
+            this._uccrcCancellable = cancellable;
+            return Promise.all([
+                this._client.getDefaultProfilesJSON(),
+                this._client.getCustomProfilesJSON(),
+                this._client.getActiveProfileJSON(),
+                this._client.getFanProfileNames(),
+                this._client.getCustomFanProfiles(),
+                this._client.getCustomKeyboardProfiles(),
+                this._readUccrcAsync(cancellable),
+            ]);
+        }, ([rawDef, rawCust, ap, fpRaw, rawFanCust, rawKbCust, uccrcContents]) => {
             const hasProfiles = rawDef !== null && rawCust !== null;
             const hasFans = fpRaw !== null && rawFanCust !== null;
             const hasKb = rawKbCust !== null;
@@ -1134,16 +1156,18 @@ class UccIndicator extends PanelMenu.Button {
             this._profilesLoaded = hasProfiles && hasFans && hasKb;
             const s = this._state;
 
-            // Load uccrc once - QSettings (IniFormat) wraps byte arrays with
+            // Parse uccrc once - QSettings (IniFormat) wraps byte arrays with
             // @ByteArray(...) which GLib.KeyFile returns verbatim.
             // We must use get_value() (raw) instead of get_string() because
             // GLib cannot interpret the @ByteArray encoding.
             let uccrcKf = null;
-            try {
-                const uccrc = this._uccrcPath ?? GLib.build_filenamev([GLib.get_user_config_dir(), 'uccrc']);
-                uccrcKf = new GLib.KeyFile();
-                uccrcKf.load_from_file(uccrc, GLib.KeyFileFlags.NONE);
-            } catch { /* file may not exist */ }
+            if (uccrcContents && uccrcContents.length > 0) {
+                try {
+                    const kf = new GLib.KeyFile();
+                    kf.load_from_bytes(new GLib.Bytes(uccrcContents), GLib.KeyFileFlags.NONE);
+                    uccrcKf = kf;
+                } catch { /* ignore malformed uccrc */ }
+            }
 
             const prevProfileIds = s.profileIds;
             const prevProfileNames = s.profileNames;
@@ -1496,6 +1520,7 @@ class UccIndicator extends PanelMenu.Button {
                 if (br >= 0) {
                     if (this._brightnessSlider) {
                         if (!this._brightnessSlider.reactive) this._brightnessSlider.reactive = true;
+                        if (this._brightnessSlider.can_focus !== true) this._brightnessSlider.can_focus = true;
                         if (this._brightnessSlider.opacity !== 255) this._brightnessSlider.opacity = 255;
                     }
                     const sliderVal = this._brightnessSlider ? Math.round(this._brightnessSlider.value * 100) : br;
@@ -1509,6 +1534,7 @@ class UccIndicator extends PanelMenu.Button {
                     s.displayBrightness = -1;
                     if (this._brightnessSlider) {
                         if (this._brightnessSlider.reactive) this._brightnessSlider.reactive = false;
+                        if (this._brightnessSlider.can_focus !== false) this._brightnessSlider.can_focus = false;
                         if (this._brightnessSlider.opacity !== 128) this._brightnessSlider.opacity = 128;
                     }
                     setLabelText(this._brightnessValueLabel, '—');
@@ -1754,10 +1780,43 @@ class UccIndicator extends PanelMenu.Button {
         }
     }
 
+    _readUccrcAsync(cancellable) {
+        const uccrc = this._uccrcPath ?? GLib.build_filenamev([GLib.get_user_config_dir(), 'uccrc']);
+        const file = Gio.File.new_for_path(uccrc);
+        return new Promise(resolve => {
+            try {
+                file.load_contents_async(cancellable, (src, res) => {
+                    if (this._uccrcCancellable === cancellable) this._uccrcCancellable = null;
+                    try {
+                        const [ok, contents] = src.load_contents_finish(res);
+                        resolve(ok && contents && contents.length > 0 ? contents : null);
+                    } catch (e) {
+                        if (e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND) ||
+                            e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
+                            resolve(null);
+                            return;
+                        }
+                        console.warn('[UCC] Failed to read uccrc:', e);
+                        resolve(null);
+                    }
+                });
+            } catch (e) {
+                if (this._uccrcCancellable === cancellable) this._uccrcCancellable = null;
+                if (!e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND) &&
+                    !e?.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
+                    console.warn('[UCC] Failed to start uccrc read:', e);
+                }
+                resolve(null);
+            }
+        });
+    }
+
     _cleanup() {
         if (this._destroyed) return;
         this._destroyed = true;
         this._connectionGeneration++;
+        this._uccrcCancellable?.cancel();
+        this._uccrcCancellable = null;
         this._pendingReads.clear();
         this._inFlightWrites?.clear();
         this._slowPollQueued = false;

@@ -42,7 +42,7 @@ SPDX_SOURCE_EXTS = {
 }
 SPDX_EXCLUDED_PREFIXES = ("uccd/3rdparty/", "target/", "docs/")
 
-EXIT_STALE = 2
+EXIT_STALE = 10  # Distinct from argparse CLI parse error exit code 2
 
 
 @dataclass(frozen=True)
@@ -168,91 +168,7 @@ def parse_ctest_junit(xml_text: str, *, require_passing: bool = True) -> CTestSt
 _RUST_CHAR_LITERAL_RE = re.compile(
     r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\r\n])'"
 )
-_RUST_COMMENT_TOKEN_RE = re.compile(r'//|/\*|"|\'|(?:[bc])?r#*"')
 _RUST_ZBUS_TOKEN_RE = re.compile(r'//|/\*|#\[zbus\(|#\[cfg\(test\)\]|"|\'|(?:[bc])?r#*"|[()]')
-
-
-def _strip_rust_comments(text: str) -> str:
-    """Remove Rust `//` line comments and (possibly nested) `/* ... */` block comments."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        m = _RUST_COMMENT_TOKEN_RE.search(text, i)
-        if m is None:
-            out.append(text[i:])
-            break
-        if m.start() > i:
-            out.append(text[i : m.start()])
-        i = m.start()
-        ch = text[i]
-        prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
-
-        # Rust raw string literals: [bc]?r(#*)"..."\1
-        if not prev_is_ident and (
-            ch == "r" or (ch in ("b", "c") and i + 1 < n and text[i + 1] == "r")
-        ):
-            prefix_end = i + 1 if ch == "r" else i + 2
-            j = prefix_end
-            while j < n and text[j] == "#":
-                j += 1
-            if j < n and text[j] == '"':
-                hashes = j - prefix_end
-                closing = '"' + ("#" * hashes)
-                end_idx = text.find(closing, j + 1)
-                if end_idx == -1:
-                    out.append(text[i:])
-                    i = n
-                else:
-                    end_pos = end_idx + len(closing)
-                    out.append(text[i:end_pos])
-                    i = end_pos
-                continue
-
-        # Rust char and byte-char literals: '(?:\\.|[^'\\])'
-        if ch == "'":
-            char_match = _RUST_CHAR_LITERAL_RE.match(text, i)
-            if char_match is not None:
-                out.append(char_match.group(0))
-                i = char_match.end()
-                continue
-
-        if ch == '"':
-            out.append(ch)
-            i += 1
-            while i < n:
-                c = text[i]
-                out.append(c)
-                i += 1
-                if c == "\\" and i < n:
-                    out.append(text[i])
-                    i += 1
-                elif c == '"':
-                    break
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            i += 2
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    if text[i] == "\n":
-                        out.append("\n")
-                    i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
 
 
 def _clean_rust_for_zbus(text: str) -> str:
@@ -459,8 +375,10 @@ def _require_int(value: object, field: str, *, min_value: int | None = None) -> 
 def _coerce_meta_int(value: object, field: str) -> int:
     if value is None:
         return 0
-    if isinstance(value, bool):
-        raise ValueError(f"Invalid metadata field '{field}': boolean is not a valid integer")
+    if isinstance(value, (bool, float)):
+        raise ValueError(
+            f"Invalid metadata field '{field}': {type(value).__name__} is not a valid integer"
+        )
     try:
         return int(value)
     except (TypeError, ValueError) as exc:
@@ -616,13 +534,18 @@ def _resolve_commit_sha(repo_dir: str, sha: str) -> str:
     """Resolve a commit SHA to its canonical lowercase 40-char object ID if possible."""
     if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
         return sha.lower()
-    proc = subprocess.run(
-        ["git", "-C", repo_dir, "rev-parse", "--verify", f"{sha}^{{commit}}"],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_dir, "rev-parse", "--verify", f"{sha}^{{commit}}"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f"git executable not found while resolving commit {sha}: {exc}"
+        ) from exc
     if proc.returncode == 0:
         resolved = proc.stdout.strip().lower()
         if re.fullmatch(r"[0-9a-f]{40}", resolved):
@@ -630,9 +553,31 @@ def _resolve_commit_sha(repo_dir: str, sha: str) -> str:
     return sha.lower()
 
 
+def _validate_run_metadata(
+    commit_sha: str,
+    commit_timestamp: int,
+    run_number: int,
+) -> None:
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit_sha):
+        raise ValueError(
+            f"Invalid --commit-sha {commit_sha!r}: expected 7-40 hex characters."
+        )
+    if commit_timestamp <= 0:
+        raise ValueError(
+            f"Invalid --commit-timestamp {commit_timestamp!r}: expected positive integer."
+        )
+    if run_number < 0:
+        raise ValueError(
+            f"Invalid --run-number {run_number!r}: expected non-negative integer."
+        )
+
+
 def cmd_check_freshness(args: argparse.Namespace) -> int:
+    _validate_run_metadata(args.commit_sha, args.commit_timestamp, args.run_number)
     meta_path = Path(args.existing_meta)
     existing_meta = None
+    if meta_path.exists() and not meta_path.is_file():
+        raise ValueError(f"Invalid existing_meta ({meta_path}): expected regular file")
     if meta_path.is_file():
         existing_meta = _load_json_dict(meta_path, "existing_meta")
 
@@ -651,6 +596,35 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
             raise ValueError(f"Invalid metadata field 'commit_sha': {prev_sha_raw!r}")
 
         repo_dir = str(Path(args.repo_root).resolve())
+        try:
+            shallow_proc = subprocess.run(
+                ["git", "-C", repo_dir, "rev-parse", "--is-shallow-repository"],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except FileNotFoundError as exc:
+            raise ValueError(
+                f"git executable not found while checking repository {repo_dir}: {exc}"
+            ) from exc
+
+        if shallow_proc.returncode != 0:
+            err_detail = (
+                shallow_proc.stderr.strip() or f"exit status {shallow_proc.returncode}"
+            )
+            raise ValueError(
+                f"Invalid git repository for --repo-root ({repo_dir}): {err_detail}"
+            )
+
+        is_shallow = shallow_proc.stdout.strip().lower() == "true"
+        if is_shallow:
+            print(
+                f"warning: repository at {repo_dir} is shallow; git ancestry checks "
+                "may be incomplete and fall back to timestamp/run_number",
+                file=sys.stderr,
+            )
+
         norm_cand_sha = _resolve_commit_sha(repo_dir, args.commit_sha)
         norm_prev_sha = _resolve_commit_sha(repo_dir, prev_sha) if prev_sha else ""
         resolved_commit_sha = norm_cand_sha
@@ -664,37 +638,72 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
             and re.fullmatch(r"[0-9a-f]{7,40}", norm_cand_sha)
             and re.fullmatch(r"[0-9a-f]{7,40}", norm_prev_sha)
         ):
-            proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    repo_dir,
-                    "merge-base",
-                    "--is-ancestor",
-                    norm_cand_sha,
-                    norm_prev_sha,
-                ],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            existing_is_descendant = proc.returncode == 0
-            if not existing_is_descendant:
-                proc_cand = subprocess.run(
+            try:
+                proc = subprocess.run(
                     [
                         "git",
                         "-C",
                         repo_dir,
                         "merge-base",
                         "--is-ancestor",
-                        norm_prev_sha,
                         norm_cand_sha,
+                        norm_prev_sha,
                     ],
                     check=False,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
                 )
-                candidate_is_descendant = proc_cand.returncode == 0
+            except FileNotFoundError as exc:
+                raise ValueError(
+                    f"git executable not found while checking ancestry in {repo_dir}: {exc}"
+                ) from exc
+
+            if proc.returncode == 0:
+                existing_is_descendant = True
+            elif proc.returncode > 1:
+                err_detail = proc.stderr.strip() or f"exit status {proc.returncode}"
+                print(
+                    f"warning: git merge-base --is-ancestor {norm_cand_sha[:12]} {norm_prev_sha[:12]} "
+                    f"exited with status {proc.returncode} ({err_detail}); "
+                    "falling back to timestamp/run_number comparison",
+                    file=sys.stderr,
+                )
+
+            if not existing_is_descendant and proc.returncode <= 1:
+                try:
+                    proc_cand = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            repo_dir,
+                            "merge-base",
+                            "--is-ancestor",
+                            norm_prev_sha,
+                            norm_cand_sha,
+                        ],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                except FileNotFoundError as exc:
+                    raise ValueError(
+                        f"git executable not found while checking ancestry in {repo_dir}: {exc}"
+                    ) from exc
+
+                if proc_cand.returncode == 0:
+                    candidate_is_descendant = True
+                elif proc_cand.returncode > 1:
+                    err_detail = (
+                        proc_cand.stderr.strip() or f"exit status {proc_cand.returncode}"
+                    )
+                    print(
+                        f"warning: git merge-base --is-ancestor {norm_prev_sha[:12]} {norm_cand_sha[:12]} "
+                        f"exited with status {proc_cand.returncode} ({err_detail}); "
+                        "falling back to timestamp/run_number comparison",
+                        file=sys.stderr,
+                    )
 
     stale, reason = is_stale_publish(
         effective_meta,
@@ -709,6 +718,7 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
+    _validate_run_metadata(args.commit_sha, args.commit_timestamp, args.run_number)
     rust_raw = _load_json_dict(Path(args.rust_stats), "rust_stats")
     ctest_raw = _load_json_dict(Path(args.ctest_stats), "ctest_stats")
     repo_raw = _load_json_dict(Path(args.repo_stats), "repo_stats")
@@ -801,7 +811,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_fresh = sub.add_parser(
         "check-freshness",
-        help="Exit 0 if safe to publish, or 2 if candidate run is stale.",
+        help=f"Exit 0 if safe to publish, or {EXIT_STALE} if candidate run is stale.",
     )
     p_fresh.add_argument("--existing-meta", required=True)
     p_fresh.add_argument("--commit-sha", required=True)
@@ -829,7 +839,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

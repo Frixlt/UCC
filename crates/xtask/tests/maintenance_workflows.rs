@@ -14,9 +14,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use xtask::maintenance::{
     capture_gallery, find_duplicate_json_keys, prepare_deployment, verify_cyclonedx_sbom_json,
-    verify_gallery_output, CaptureGalleryArgs, CmdOutput, CommandRunner, DeploymentManager,
-    DesktopTransition, PrepareDeploymentArgs, DESKTOP_ACTIVATE_UNITS, DESKTOP_STOP_UNITS,
-    GALLERY_PAGES, NEW_UNITS, OLD_UNITS, PACKAGE_NAME,
+    verify_gallery_output, verify_junit_report, CaptureGalleryArgs, CmdOutput, CommandRunner,
+    DeploymentManager, DesktopTransition, PrepareDeploymentArgs, DESKTOP_ACTIVATE_UNITS,
+    DESKTOP_STOP_UNITS, GALLERY_PAGES, NEW_UNITS, OLD_UNITS, PACKAGE_NAME,
 };
 use xtask::sha256_hex;
 
@@ -323,6 +323,18 @@ fn prepare_deployment_stages_package_and_validates_junit() {
         ..args
     };
     assert!(prepare_deployment(&allowed_args, &repo_root, &runner, true).is_ok());
+
+    let mixed_failing_xml = tmp.path().join("mixed-failing.xml");
+    fs::write(
+        &mixed_failing_xml,
+        "<testsuite><testcase name=\"test_gui_audit\"><failure message=\"boom\"/></testcase><testcase name=\"test_power_policy\"><failure message=\"policy boom\"/></testcase></testsuite>",
+    )
+    .unwrap();
+    assert!(verify_junit_report(&mixed_failing_xml, true).is_err());
+
+    let empty_xml = tmp.path().join("empty.xml");
+    fs::write(&empty_xml, "<testsuite/>").unwrap();
+    assert!(verify_junit_report(&empty_xml, true).is_err());
 }
 
 #[test]
@@ -1242,7 +1254,7 @@ fn prepare_deployment_uses_offline_manifest_and_rust_import_check_fallback() {
         runtime_call.0,
         std::env::current_exe().unwrap().display().to_string()
     );
-    assert_eq!(runtime_call.1.len(), 3);
+    assert_eq!(runtime_call.1.len(), 4);
 
     let pkginfo = fs::read_to_string(args.output_dir.join("stage/.PKGINFO"))
         .expect("stage/.PKGINFO must be written");
@@ -1504,7 +1516,7 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
 
     let err = rx
         .recv_timeout(Duration::from_secs(2))
-        .expect("verify_bundle blocked on FIFO (O_NONBLOCK regression)")
+        .expect("verify_bundle timed out instead of rejecting FIFO in preflight metadata check")
         .expect_err("FIFO input must be rejected");
     verify_handle.join().unwrap();
     assert!(
@@ -1593,6 +1605,39 @@ fn release_compute_file_sha256_rejects_fifo_without_blocking() {
 
 #[cfg(unix)]
 #[test]
+fn open_regular_file_nonblock_rejects_fifo_without_blocking() {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let fifo_path = tmp.path().join("direct.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo should be available on unix");
+    assert!(status.success(), "mkfifo failed");
+
+    let (tx, rx) = mpsc::channel();
+    let fifo_clone = fifo_path.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(xtask::open_regular_file_nonblock(&fifo_clone));
+    });
+
+    let err = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("open_regular_file_nonblock blocked on FIFO (O_NONBLOCK regression)")
+        .expect_err("FIFO must be rejected as non-regular file");
+    handle.join().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("not a regular file"),
+        "expected non-regular file rejection from open_regular_file_nonblock, got: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn desktop_transition_restore_rejects_intermediate_symlink_in_backup_files() {
     use std::os::unix::fs::symlink;
 
@@ -1631,5 +1676,219 @@ fn desktop_transition_restore_rejects_intermediate_symlink_in_backup_files() {
     assert!(
         !home.join(rel).exists(),
         "restore must not copy file through symlinked backup directory"
+    );
+}
+
+#[test]
+fn desktop_transition_quiesce_stop_failure_cleans_up_and_activate_rejects_non_quiesced() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let source = tmp.path().join("old-tcc");
+    let state_dir = tmp.path().join("state-stop-fail");
+    fs::create_dir_all(home.join(".config/autostart")).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        home.join(".config/autostart/control-center.desktop"),
+        "[Desktop Entry]\nName=Old CC\n",
+    )
+    .unwrap();
+
+    let runner = RecordingRunner::default();
+    runner.push_reply(
+        "systemctl",
+        CmdOutput::ok(r#"[{"unit":"tuxedo-power-tray.service","active":"active"}]"#),
+    );
+    runner.push_reply(
+        "systemctl",
+        CmdOutput::fail(1, "failed to stop legacy unit"),
+    );
+
+    let transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
+    let err = transition
+        .quiesce(&source)
+        .expect_err("quiesce must fail when systemctl --user stop fails");
+    assert!(
+        err.contains("failed to stop legacy unit"),
+        "expected stop failure error, got: {err}"
+    );
+    assert!(
+        !state_dir.exists(),
+        "state directory must be removed when systemctl --user stop fails"
+    );
+
+    // activate() must reject any state whose phase is not "quiesced".
+    let prefs_file = tmp.path().join("desktop-preferences.json");
+    fs::write(&prefs_file, r#"{"theme":"auto","startMinimized":false}"#).unwrap();
+
+    for phase in ["quiescing", "activated", "restored"] {
+        let non_quiesced_dir = tmp.path().join(format!("state-{phase}"));
+        fs::create_dir_all(&non_quiesced_dir).unwrap();
+        fs::write(
+            non_quiesced_dir.join("state.json"),
+            serde_json::to_string_pretty(&json!({
+                "phase": phase,
+                "source": source.display().to_string(),
+                "oldUnits": [],
+                "files": {},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let act_runner = RecordingRunner::default();
+        let act_transition =
+            DesktopTransition::new(&non_quiesced_dir, &home, &act_runner).without_user_unit_dir();
+        let err = act_transition
+            .activate(&prefs_file)
+            .expect_err("activate must reject non-quiesced phase");
+        assert!(
+            err.contains(phase) && err.contains("quiesced"),
+            "expected phase validation error for '{phase}', got: {err}"
+        );
+        assert!(
+            act_runner.calls().is_empty(),
+            "activate must fail before invoking any external commands for phase '{phase}'"
+        );
+    }
+}
+
+#[test]
+fn desktop_transition_restore_rejects_already_restored_state() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let source = tmp.path().join("old-tcc");
+    let state_dir = tmp.path().join("state-restored");
+    fs::create_dir_all(home.join(".config/autostart")).unwrap();
+    fs::create_dir_all(&source).unwrap();
+
+    let runner = RecordingRunner::default();
+    runner.push_reply("systemctl", CmdOutput::ok("[]")); // list-units during quiesce
+    runner.push_reply("systemctl", CmdOutput::ok("")); // stop DESKTOP_STOP_UNITS
+    runner.push_reply("systemctl", CmdOutput::ok("")); // user daemon-reload
+
+    let transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
+    let quiesced = transition.quiesce(&source).unwrap();
+    assert_eq!(quiesced.phase, "quiesced");
+
+    let restored = transition.restore().unwrap();
+    assert_eq!(restored.phase, "restored");
+
+    let calls_before = runner.calls().len();
+    let err = transition
+        .restore()
+        .expect_err("restore must reject an already-restored state");
+    assert!(
+        err.contains("already been restored"),
+        "expected already-restored error, got: {err}"
+    );
+    assert_eq!(
+        runner.calls().len(),
+        calls_before,
+        "second restore must fail before invoking any commands"
+    );
+}
+
+#[test]
+fn prepare_deployment_cleans_up_new_output_dir_on_failure_and_preserves_existing() {
+    let tmp = TempDir::new().unwrap();
+    let (data, tcc_dir, tcc_archive, sysfs_leds, build_dir, normal_tests, preview_tests) =
+        write_sample_inputs(tmp.path());
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    let base_args = PrepareDeploymentArgs {
+        build_dir,
+        data_dir: data,
+        tcc_dir,
+        tcc_archive,
+        normal_tests,
+        preview_tests,
+        sysfs_leds,
+        allow_gui_audit_failure: false,
+        output_dir: tmp.path().join("unused"),
+    };
+
+    // 1) Newly created output_dir is removed when `cmake --install` fails.
+    let cmake_fail_dir = tmp.path().join("bundle-cmake-fail");
+    let cmake_fail_runner = RecordingRunner {
+        on_call: Some(Box::new(|prog, _, _| match prog {
+            "cmake" => Some(CmdOutput::fail(1, "cmake install failed")),
+            _ => Some(CmdOutput::ok("")),
+        })),
+        ..Default::default()
+    };
+    let cmake_args = PrepareDeploymentArgs {
+        output_dir: cmake_fail_dir.clone(),
+        ..base_args.clone()
+    };
+    assert!(prepare_deployment(&cmake_args, &repo_root, &cmake_fail_runner, true).is_err());
+    assert!(
+        !cmake_fail_dir.exists(),
+        "newly created output_dir must be removed when cmake fails"
+    );
+
+    // 2) Newly created output_dir is removed when `bsdtar` fails.
+    let tar_fail_dir = tmp.path().join("bundle-bsdtar-fail");
+    let tar_fail_runner = RecordingRunner {
+        on_call: Some(Box::new(|prog, args, envs| match prog {
+            "cmake" => {
+                let dest = envs
+                    .iter()
+                    .find(|(k, _)| *k == "DESTDIR")
+                    .map(|(_, v)| PathBuf::from(v))
+                    .unwrap();
+                fs::create_dir_all(dest.join("usr/bin")).unwrap();
+                fs::write(dest.join("usr/bin/uccd"), b"elf").unwrap();
+                Some(CmdOutput::ok("installed"))
+            }
+            "git" => {
+                if args.iter().any(|a| a == "rev-parse") {
+                    Some(CmdOutput::ok("deadbeefcafebabe\n"))
+                } else {
+                    Some(CmdOutput::ok("42\n"))
+                }
+            }
+            "bsdtar" => Some(CmdOutput::fail(1, "bsdtar failed")),
+            _ => Some(CmdOutput::ok("")),
+        })),
+        ..Default::default()
+    };
+    let tar_args = PrepareDeploymentArgs {
+        output_dir: tar_fail_dir.clone(),
+        ..base_args.clone()
+    };
+    let err = prepare_deployment(&tar_args, &repo_root, &tar_fail_runner, true)
+        .expect_err("prepare_deployment must fail when bsdtar fails");
+    assert!(
+        err.contains("bsdtar failed"),
+        "expected bsdtar failure, got: {err}"
+    );
+    assert!(
+        !tar_fail_dir.exists(),
+        "newly created output_dir must be removed when bsdtar fails"
+    );
+
+    // 3) Pre-existing output_dir and its contents are preserved on failure.
+    let existing_dir = tmp.path().join("bundle-existing");
+    fs::create_dir_all(&existing_dir).unwrap();
+    let sentinel = existing_dir.join("keep.txt");
+    fs::write(&sentinel, b"do-not-delete").unwrap();
+    let existing_args = PrepareDeploymentArgs {
+        output_dir: existing_dir.clone(),
+        ..base_args
+    };
+    assert!(prepare_deployment(&existing_args, &repo_root, &cmake_fail_runner, true).is_err());
+    assert!(
+        existing_dir.is_dir(),
+        "pre-existing output_dir must be preserved"
+    );
+    assert_eq!(
+        fs::read(&sentinel).unwrap(),
+        b"do-not-delete",
+        "pre-existing output_dir contents must remain intact"
     );
 }

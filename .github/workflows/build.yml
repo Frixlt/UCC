@@ -29,7 +29,9 @@ jobs:
           persist-credentials: false
       - name: Detect PKGBUILD _release_sha256-only PR
         id: detect
+        shell: bash
         run: |
+          set -euo pipefail
           if git cat-file -e HEAD^1:scripts/check_pkgbuild_sha_only.py 2>/dev/null; then
             git show HEAD^1:scripts/check_pkgbuild_sha_only.py | python3 - \
               --event-name "$GITHUB_EVENT_NAME" \
@@ -131,29 +133,29 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
-        if: needs.changes.outputs.pkgbuild_sha_only == 'true'
+        if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
-      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
       - name: Install cargo-audit and cargo-deny
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.1
       - name: Run cargo audit
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           cargo audit
           cargo audit --file tools/Cargo.lock
       - name: Run cargo deny check
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           cargo deny --locked check
           cargo deny --config deny.toml --manifest-path tools/Cargo.toml --locked check
@@ -166,20 +168,20 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
-        if: needs.changes.outputs.pkgbuild_sha_only == 'true'
+        if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
-      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           components: rustfmt
       - name: Verify C11 & C++20 UAPI ABI layout and ioctl definitions
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           gcc -std=gnu11 -Wall -Wextra -Werror -pedantic -x c - -o /tmp/uwcc_uapi_abi << 'EOF'
           #include <stddef.h>
@@ -212,10 +214,10 @@ jobs:
           static_assert(sizeof(uwcc_heartbeat) == 24);
           EOF
       - name: Check kernel Rust formatting
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
       - name: Run kernel no_std Rust unit tests (ring_buffer & validation)
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
           /tmp/uwcc_ring_buffer_test
@@ -227,7 +229,7 @@ jobs:
           EOF
           /tmp/uwcc_validation_test
       - name: Verify DKMS, udev, modprobe & modules-load configs
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           bash -n kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
           bash -n kernel/uwcc-rs/dkms.conf
@@ -249,30 +251,30 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
-        if: needs.changes.outputs.pkgbuild_sha_only == 'true'
+        if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
-      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           # Full history is required for live evidence git-ancestry checks on verified requirements.
           fetch-depth: 0
           persist-credentials: false
       - name: Install D-Bus runtime
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           if ! command -v dbus-run-session >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
           fi
       - name: Install Rust toolchain
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           components: clippy, rustfmt
       - name: Format check
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cargo fmt --all -- --check
-      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: rust-primary-1.99.1
@@ -280,7 +282,7 @@ jobs:
             . -> target
             tools -> tools/target
       - name: Check manifest version parity & architecture gates
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           cargo build -p xtask --locked
           target/debug/xtask check-versions
@@ -290,7 +292,7 @@ jobs:
           target/debug/xtask phase2-check
           target/debug/xtask phase3-check
       - name: Phase 2/3 simulation workspace (fmt, sim-mode-a clippy & tests)
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
@@ -298,19 +300,19 @@ jobs:
           cargo build --manifest-path tools/Cargo.toml --profile sim-mode-a --bin ucc-e6-verify --locked
           UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 -m unittest tests/test_arch_docs.py -v
       - name: Clippy
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace tests
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
         run: |
           set -o pipefail
           dbus-run-session -- cargo test --workspace --locked --no-fail-fast 2>&1 | tee rust-tests.log
       - name: Parse canonical Rust test statistics
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: python3 scripts/badge_stats.py parse-rust --log rust-tests.log --out rust-test-stats.json
       - name: Upload Rust test statistics
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: badge-stats-rust
@@ -326,30 +328,30 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
-        if: needs.changes.outputs.pkgbuild_sha_only == 'true'
+        if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
-      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
-      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: rust-interop-fixtures-1.99.1
       - name: Build interop_daemon & ucc-import-check test fixtures
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           cargo build -p uccd --example interop_daemon --bin ucc-import-check --locked
           mkdir -p ci-interop
           cp target/debug/examples/interop_daemon ci-interop/interop_daemon
           cp target/debug/ucc-import-check ci-interop/ucc-import-check
       - name: Upload Rust test fixtures
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: interop-daemon
@@ -368,29 +370,29 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.89.0"
     steps:
       - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
-        if: needs.changes.outputs.pkgbuild_sha_only == 'true'
+        if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
-      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Install D-Bus runtime
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           if ! command -v dbus-run-session >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
           fi
       - name: Install Rust toolchain
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.89.0"
       - name: Verify active MSRV toolchain
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           rustc --version
           rustc --version | grep -q '^rustc 1\.89\.0 '
-      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: rust-msrv-1.89.0
@@ -398,10 +400,10 @@ jobs:
             . -> target
             tools -> tools/target
       - name: Workspace tests (MSRV)
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'
       - name: Phase 2/3 simulation workspace tests (MSRV)
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cargo test --manifest-path tools/Cargo.toml --workspace --locked --no-fail-fast
 
   build:
@@ -421,11 +423,11 @@ jobs:
 
     steps:
       - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
-        if: needs.changes.outputs.pkgbuild_sha_only == 'true'
+        if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
 
       - name: Install build dependencies
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           sudo apt-get update -o Acquire::Retries=5
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
@@ -443,32 +445,32 @@ jobs:
             libxcb1-dev \
             dbus gjs nodejs python3 fonts-dejavu-core
 
-      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
       - name: Restore ccache
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2
         with:
           key: cmake-${{ matrix.build_type }}
 
       - name: Download prebuilt interop_daemon
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: interop-daemon
           path: ci-interop
 
       - name: Prepare runtime environment
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           chmod +x ci-interop/interop_daemon ci-interop/ucc-import-check
           install -d -m 0700 "$XDG_RUNTIME_DIR"
 
       - name: Configure
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         env:
           BUILD_TYPE: ${{ matrix.build_type }}
         run: |
@@ -480,19 +482,20 @@ jobs:
             -DBUILD_GUI=ON \
             -DBUILD_GNOME=ON \
             -DBUILD_TESTS=ON \
+            -DUCC_STRICT_TEST_DEPS=ON \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cmake --build build --parallel "$(nproc)"
 
       - name: Verify ucc-gui ldd invariants (M12.7 / ADR-01)
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         # Direct invocation required by tests/test_contrib_packaging.py and packaging_contracts.rs.
         run: bash scripts/check_gui_ldd.sh build/bin/ucc-gui
 
       - name: Run CTest
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         working-directory: build
         env:
           # Cryptographic verification via ucc-e6-verify runs in rust-primary.
@@ -503,11 +506,11 @@ jobs:
             ctest --no-tests=error --output-on-failure --output-junit ctest-results.xml --parallel "$(nproc)"
 
       - name: Parse canonical CTest statistics (RelWithDebInfo)
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true' && matrix.build_type == 'RelWithDebInfo'
+        if: (needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true') && matrix.build_type == 'RelWithDebInfo'
         run: python3 scripts/badge_stats.py parse-ctest --junit build/ctest-results.xml --out ctest-stats.json
 
       - name: Upload CTest statistics
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true' && matrix.build_type == 'RelWithDebInfo'
+        if: (needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true') && matrix.build_type == 'RelWithDebInfo'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: badge-stats-ctest
@@ -516,7 +519,7 @@ jobs:
           retention-days: 7
 
       - name: Verify standalone packaged Rust runtime build (UCC_PACKAGE_RUST_RUNTIME=ON)
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true' && matrix.build_type == 'RelWithDebInfo'
+        if: (needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true') && matrix.build_type == 'RelWithDebInfo'
         run: |
           cmake -S . -B build-rust-runtime -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -524,14 +527,15 @@ jobs:
             -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
             -DUCC_WERROR=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
-            -DBUILD_TESTS=ON
+            -DBUILD_TESTS=ON \
+            -DUCC_STRICT_TEST_DEPS=ON
           cmake --build build-rust-runtime --parallel "$(nproc)" --target ucc-gui test_gui_instance
           # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
           bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
           ctest --test-dir build-rust-runtime --no-tests=error -R "^test_gui_instance$" --output-on-failure
 
       - name: Verify read-only preview build (UCC_READ_ONLY_PREVIEW=ON)
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true' && matrix.build_type == 'RelWithDebInfo'
+        if: (needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true') && matrix.build_type == 'RelWithDebInfo'
         run: |
           cmake -S . -B build-preview -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -540,14 +544,15 @@ jobs:
             -DUCC_WERROR=ON \
             -DUCC_READ_ONLY_PREVIEW=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
-            -DBUILD_TESTS=ON
+            -DBUILD_TESTS=ON \
+            -DUCC_STRICT_TEST_DEPS=ON
           cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_regressions test_gui_instance test_app_logging ucc-gui
           # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
           bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
           ctest --test-dir build-preview --no-tests=error -R "^(test_gui_audit_preview_gallery|test_gui_regressions|test_gui_instance|test_app_logging)$" --output-on-failure --parallel "$(nproc)"
 
       - name: Upload compile_commands.json
-        if: needs.changes.outputs.pkgbuild_sha_only != 'true' && matrix.build_type == 'RelWithDebInfo'
+        if: (needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true') && matrix.build_type == 'RelWithDebInfo'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: compile-commands
@@ -644,7 +649,7 @@ jobs:
           FRESH_RC=$?
           set -e
 
-          if [ "$FRESH_RC" -eq 2 ]; then
+          if [ "$FRESH_RC" -eq 10 ]; then
             echo "::notice::Skipping badge publish because existing badges are newer than ${GITHUB_SHA}."
             exit 0
           elif [ "$FRESH_RC" -ne 0 ]; then

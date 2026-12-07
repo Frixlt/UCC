@@ -31,7 +31,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{
@@ -936,7 +936,7 @@ impl DurableTrustFloor {
     /// OS-level exclusive sidecar file lock (`create_new` + `write` + `sync_all` + `rename` +
     /// parent dir `sync_all`).
     pub fn save_atomic(&self, path: &Path) -> Result<(), RegistryError> {
-        type PathLockMap = Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>;
+        type PathLockMap = Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>;
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         static SAVE_LOCKS: OnceLock<PathLockMap> = OnceLock::new();
         self.validate_fields()?;
@@ -961,17 +961,29 @@ impl DurableTrustFloor {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        let canonical_parent = fs::canonicalize(parent).map_err(|e| RegistryError::IoError {
+            reason: format!(
+                "failed to canonicalize parent directory {}: {e}",
+                parent.display()
+            ),
+        })?;
+        let canonical_target = canonical_parent.join(file_name);
         let mut lock_name = OsString::from(".");
         lock_name.push(file_name);
         lock_name.push(".lock");
-        let lock_path = parent.join(lock_name);
+        let lock_path = canonical_parent.join(&lock_name);
+        let lock_key = lock_path.clone();
         let path_lock = {
             let table = SAVE_LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
             let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(
-                map.entry(lock_path.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
+            map.retain(|_, w| w.strong_count() > 0);
+            if let Some(existing) = map.get(&lock_key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(Mutex::new(()));
+                map.insert(lock_key, Arc::downgrade(&fresh));
+                fresh
+            }
         };
         let _save_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(meta) = fs::symlink_metadata(&lock_path) {
@@ -1014,7 +1026,7 @@ impl DurableTrustFloor {
         lock_file.lock().map_err(|e| RegistryError::IoError {
             reason: format!("failed to lock {}: {e}", lock_path.display()),
         })?;
-        self.ensure_monotonic_over_existing(path)?;
+        self.ensure_monotonic_over_existing(&canonical_target)?;
         let mut created: Option<(PathBuf, fs::File)> = None;
         for _ in 0..64 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1025,7 +1037,7 @@ impl DurableTrustFloor {
             let mut tmp_name = OsString::from(".");
             tmp_name.push(file_name);
             tmp_name.push(format!(".tmp.{}.{nanos}.{seq}", std::process::id()));
-            let candidate = parent.join(tmp_name);
+            let candidate = canonical_parent.join(tmp_name);
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1046,7 +1058,7 @@ impl DurableTrustFloor {
         let (tmp_path, mut f) = created.ok_or_else(|| RegistryError::IoError {
             reason: format!(
                 "exhausted temporary file retry attempts while saving {}",
-                path.display()
+                canonical_target.display()
             ),
         })?;
         let write_res: Result<(), RegistryError> = (|| {
@@ -1072,24 +1084,24 @@ impl DurableTrustFloor {
                 return Err(RegistryError::IoError {
                     reason: format!(
                         "pre-rename parent directory open failed for {}: injected I/O error",
-                        parent.display()
+                        canonical_parent.display()
                     ),
                 });
             }
-            match fs::File::open(parent) {
+            match fs::File::open(&canonical_parent) {
                 Ok(dir) => dir,
                 Err(e) => {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(RegistryError::IoError {
                         reason: format!(
                             "pre-rename parent directory open failed for {}: {e}",
-                            parent.display()
+                            canonical_parent.display()
                         ),
                     });
                 }
             }
         };
-        if let Err(e) = fs::rename(&tmp_path, path) {
+        if let Err(e) = fs::rename(&tmp_path, &canonical_target) {
             let _ = fs::remove_file(&tmp_path);
             return Err(RegistryError::IoError {
                 reason: e.to_string(),
@@ -1102,7 +1114,7 @@ impl DurableTrustFloor {
                 return Err(RegistryError::DurabilityUncertain {
                     reason: format!(
                         "post-rename parent directory fsync failed for {}: injected EIO",
-                        parent.display()
+                        canonical_parent.display()
                     ),
                 });
             }
@@ -1113,7 +1125,7 @@ impl DurableTrustFloor {
                     return Err(RegistryError::DurabilityUncertain {
                         reason: format!(
                             "post-rename parent directory fsync failed for {}: {e}",
-                            parent.display()
+                            canonical_parent.display()
                         ),
                     });
                 }
@@ -1294,6 +1306,22 @@ impl UpgradeBundleV2ToV3 {
             return Err(RegistryError::UnknownKeyId {
                 key_id: self.v2_continuity_signer_key_id.clone(),
             });
+        }
+        if let Some(known_anchor) = known_v2_keys.get(trusted_v2_key_id) {
+            match known_anchor.status {
+                KeyStatus::Active => {}
+                KeyStatus::Revoked { revoked_at_epoch } => {
+                    return Err(RegistryError::KeyRevoked {
+                        key_id: trusted_v2_key_id.to_string(),
+                        revoked_at_epoch,
+                    });
+                }
+                KeyStatus::RotatedOut { .. } => {
+                    return Err(RegistryError::KeyNotActive {
+                        key_id: trusted_v2_key_id.to_string(),
+                    });
+                }
+            }
         }
 
         // 1. Verify v2 continuity Ed25519 signature over canonical upgrade payload.
@@ -2775,6 +2803,23 @@ pub fn decode_hex_fixed<const N: usize>(hex: &str, field: &str) -> Result<[u8; N
     Ok(out)
 }
 
+/// Constant-time branchless lowercase hex nibble decoder returning `(nibble, valid_mask)`
+/// where `valid_mask` is `0xff` if `b` is in `b'0'..=b'9' | b'a'..=b'f'` and `0x00` otherwise.
+#[inline]
+fn hex_nibble_ct(b: u8) -> (u8, u8) {
+    let digit_off = b.wrapping_sub(b'0');
+    let is_digit = (u16::from(digit_off).wrapping_sub(10) >> 15) as u8;
+    let digit_mask = 0u8.wrapping_sub(is_digit);
+
+    let lower_off = b.wrapping_sub(b'a');
+    let is_lower = (u16::from(lower_off).wrapping_sub(6) >> 15) as u8;
+    let lower_mask = 0u8.wrapping_sub(is_lower);
+
+    let nibble = (digit_off & digit_mask) | (lower_off.wrapping_add(10) & lower_mask);
+    let valid_mask = digit_mask | lower_mask;
+    (nibble, valid_mask)
+}
+
 /// Decodes `N` bytes of lowercase hex directly into a [`Zeroizing`] fixed-size array so
 /// secret material is never held in an unzeroized stack buffer on success or error.
 pub fn decode_hex_fixed_zeroizing<const N: usize>(
@@ -2790,14 +2835,18 @@ pub fn decode_hex_fixed_zeroizing<const N: usize>(
         });
     }
     let mut out = Zeroizing::new([0u8; N]);
+    let mut valid_mask = 0xffu8;
     for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
-        let (Some(hi), Some(lo)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
-            return Err(RegistryError::InvalidField {
-                field: field.to_string(),
-                reason: format!("expected {expected_len} lowercase hex characters"),
-            });
-        };
+        let (hi, hi_valid) = hex_nibble_ct(pair[0]);
+        let (lo, lo_valid) = hex_nibble_ct(pair[1]);
+        valid_mask &= hi_valid & lo_valid;
         *slot = (hi << 4) | lo;
+    }
+    if valid_mask != 0xff {
+        return Err(RegistryError::InvalidField {
+            field: field.to_string(),
+            reason: format!("expected {expected_len} lowercase hex characters"),
+        });
     }
     Ok(out)
 }
@@ -6634,5 +6683,346 @@ mod tests {
                 key_id: k1.key_id().to_string(),
             })
         );
+    }
+
+    #[test]
+    fn insert_verified_record_rejects_duplicate_record_id_without_advancing_epoch() {
+        let signer =
+            MaintainerSigner::from_seed_refs("dup-rec-signer", &[0xe7u8; 32], &[0xf7u8; 32])
+                .unwrap();
+        let mut reg = TrustedE6Registry::new();
+        reg.register_public_key(
+            signer.key_id(),
+            "release-maintainer",
+            signer.ed25519_public_key_hex(),
+            signer.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+
+        let rec1 = signer
+            .sign_record(
+                "rec-dup-001",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                reg.registry_epoch(),
+                "initial record",
+            )
+            .unwrap();
+        reg.insert_verified_record(rec1.clone())
+            .expect("initial insert_verified_record must succeed");
+        let epoch_after_first = reg.registry_epoch();
+        assert_eq!(reg.records().len(), 1);
+
+        let rec2 = signer
+            .sign_record(
+                "rec-dup-001",
+                "core.fan.set_duty",
+                EvidenceLevel::E6,
+                sample_hw(),
+                sample_sha256(),
+                sample_commit(),
+                epoch_after_first,
+                "duplicate record_id at newer epoch",
+            )
+            .unwrap();
+        assert_eq!(
+            reg.insert_verified_record(rec2),
+            Err(RegistryError::DuplicateRecordId {
+                record_id: "rec-dup-001".to_string(),
+            })
+        );
+        assert_eq!(
+            reg.registry_epoch(),
+            epoch_after_first,
+            "registry_epoch must remain unchanged on DuplicateRecordId"
+        );
+        assert_eq!(reg.records().len(), 1);
+        assert_eq!(reg.records().get("rec-dup-001"), Some(&rec1));
+    }
+
+    #[test]
+    fn durable_trust_floor_save_atomic_serializes_concurrent_aliased_paths() {
+        let dir = TempDirGuard::new("ucc_e6_floor_concurrent_alias");
+        let subdir = dir.path().join("sub");
+        fs::create_dir(&subdir).unwrap();
+        let canonical_path = dir.path().join("trust_floor.json");
+        let dot_aliased_path = dir.path().join(".").join("trust_floor.json");
+        let parent_aliased_path = subdir.join("..").join("trust_floor.json");
+        assert_ne!(canonical_path.as_os_str(), dot_aliased_path.as_os_str());
+        assert_ne!(canonical_path, parent_aliased_path);
+
+        let threads = 9usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+
+        let outcomes: Vec<Result<(), RegistryError>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for idx in 0..threads {
+                let path = match idx % 3 {
+                    0 => canonical_path.as_path(),
+                    1 => dot_aliased_path.as_path(),
+                    _ => parent_aliased_path.as_path(),
+                };
+                let bar = std::sync::Arc::clone(&barrier);
+                handles.push(s.spawn(move || {
+                    let floor =
+                        DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, idx as u64 + 1).unwrap();
+                    bar.wait();
+                    floor.save_atomic(path)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let mut ok_count = 0usize;
+        for res in outcomes {
+            match res {
+                Ok(()) => ok_count += 1,
+                Err(RegistryError::RollbackDetected { .. }) => {}
+                Err(other) => {
+                    panic!("unexpected concurrent aliased save_atomic error: {other:?}")
+                }
+            }
+        }
+        assert!(ok_count >= 1, "at least one concurrent save must succeed");
+
+        let final_floor = DurableTrustFloor::load(&canonical_path).unwrap();
+        assert_eq!(final_floor.last_registry_epoch, threads as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_trust_floor_load_and_save_atomic_reject_fifo_without_blocking() {
+        let dir = TempDirGuard::new("ucc_e6_floor_fifo");
+        let fifo_floor_path = dir.path().join("trust_floor.json");
+        let status = match std::process::Command::new("mkfifo")
+            .arg(&fifo_floor_path)
+            .status()
+        {
+            Ok(status) => status,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("failed to invoke mkfifo: {e}"),
+        };
+        assert!(
+            status.success(),
+            "mkfifo for trust floor path must succeed (status: {status})"
+        );
+
+        let floor = DurableTrustFloor::new(E6_REGISTRY_SCHEMA_VERSION, 2).unwrap();
+        let start = std::time::Instant::now();
+        assert!(matches!(
+            DurableTrustFloor::load(&fifo_floor_path),
+            Err(RegistryError::IoError { ref reason })
+                if reason.contains("is not a regular file")
+        ));
+        assert!(matches!(
+            floor.save_atomic(&fifo_floor_path),
+            Err(RegistryError::IoError { ref reason })
+                if reason.contains("is not a regular file")
+        ));
+
+        let dir_lock_fifo = TempDirGuard::new("ucc_e6_floor_lock_fifo");
+        let fifo_lock_path = dir_lock_fifo.path().join(".trust_floor.json.lock");
+        let lock_status = std::process::Command::new("mkfifo")
+            .arg(&fifo_lock_path)
+            .status()
+            .expect("mkfifo already verified available");
+        assert!(lock_status.success(), "mkfifo for lock path must succeed");
+        let floor_under_fifo_lock = dir_lock_fifo.path().join("trust_floor.json");
+        assert!(matches!(
+            floor.save_atomic(&floor_under_fifo_lock),
+            Err(RegistryError::IoError { ref reason })
+                if reason.contains("is not a regular file")
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "FIFO rejection must complete without blocking"
+        );
+    }
+
+    #[test]
+    fn verify_bundle_rejects_rotated_signer_at_rotated_at_epoch_plus_two() {
+        let k_root =
+            MaintainerSigner::from_seed_refs("rot-gap-root", &[0x91u8; 32], &[0xa1u8; 32]).unwrap();
+        let k_next =
+            MaintainerSigner::from_seed_refs("rot-gap-next", &[0x92u8; 32], &[0xa2u8; 32]).unwrap();
+
+        let mut reg = TrustedE6Registry::new();
+        // Epoch 1: register active unrestricted root.
+        reg.register_public_key(
+            k_root.key_id(),
+            "release-maintainer",
+            k_root.ed25519_public_key_hex(),
+            k_root.ml_dsa_87_public_key_hex(),
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(reg.registry_epoch(), 1);
+
+        let rotated_at_epoch = 1u64;
+        let bundle_epoch = rotated_at_epoch + 2; // epoch 3 != rotated_at_epoch + 1
+        let mut candidate_keys = reg.keys().clone();
+        candidate_keys.get_mut(k_root.key_id()).unwrap().status =
+            KeyStatus::RotatedOut { rotated_at_epoch };
+        candidate_keys.insert(
+            k_next.key_id().to_string(),
+            SigningKeyRecord {
+                key_id: k_next.key_id().to_string(),
+                ed25519_public_key_hex: k_next.ed25519_public_key_hex(),
+                ml_dsa_87_public_key_hex: k_next.ml_dsa_87_public_key_hex(),
+                key_fingerprint_sha256: k_next.key_fingerprint_sha256(),
+                owner_role: "release-maintainer".to_string(),
+                status: KeyStatus::Active,
+                created_at_epoch: 2,
+                expires_at_epoch: None,
+                allowed_capability_prefixes: vec![],
+                revocation_reason: None,
+            },
+        );
+
+        let bundle = k_root
+            .sign_bundle(bundle_epoch, candidate_keys, BTreeMap::new())
+            .unwrap();
+        assert!(
+            matches!(
+                reg.verify_bundle(&bundle),
+                Err(RegistryError::IllegalKeyTransition { ref key_id, ref reason })
+                    if key_id == k_root.key_id()
+                        && reason.contains("rotated out at epoch 1, cannot sign bundle@3")
+            ),
+            "expected IllegalKeyTransition for rotated signer at rotated_at_epoch + 2"
+        );
+    }
+
+    #[test]
+    fn verify_and_upgrade_with_known_v2_rejects_already_rotated_or_revoked_anchor() {
+        let v2_anchor_sk = Ed25519SigningKey::from_bytes(&[0x93u8; 32]);
+        let v2_anchor_pk_hex = encode_hex(&v2_anchor_sk.verifying_key().to_bytes());
+        let v3_signer =
+            MaintainerSigner::from_seed_refs("upg-rot-v3", &[0x94u8; 32], &[0xa4u8; 32]).unwrap();
+
+        let mut keys = BTreeMap::new();
+        keys.insert(
+            "upg-rot-v2-root".to_string(),
+            VersionedKeyRecord::V2(LegacySigningKeyRecordV2 {
+                key_id: "upg-rot-v2-root".to_string(),
+                ed25519_public_key_hex: v2_anchor_pk_hex.clone(),
+                status: KeyStatus::RotatedOut {
+                    rotated_at_epoch: 4,
+                },
+                created_at_epoch: 1,
+                revocation_reason: None,
+            }),
+        );
+        keys.insert(
+            v3_signer.key_id().to_string(),
+            VersionedKeyRecord::V3(SigningKeyRecord {
+                key_id: v3_signer.key_id().to_string(),
+                ed25519_public_key_hex: v3_signer.ed25519_public_key_hex(),
+                ml_dsa_87_public_key_hex: v3_signer.ml_dsa_87_public_key_hex(),
+                key_fingerprint_sha256: v3_signer.key_fingerprint_sha256(),
+                owner_role: "release-maintainer".to_string(),
+                status: KeyStatus::Active,
+                created_at_epoch: 5,
+                expires_at_epoch: None,
+                allowed_capability_prefixes: vec![],
+                revocation_reason: None,
+            }),
+        );
+
+        let mut upgrade = UpgradeBundleV2ToV3 {
+            target_schema_version: E6_REGISTRY_SCHEMA_VERSION,
+            registry_epoch: 5,
+            signature_algorithm: SignatureAlgorithm::HybridEd25519MlDsa87,
+            keys,
+            v2_continuity_signer_key_id: "upg-rot-v2-root".to_string(),
+            v2_continuity_ed25519_signature_hex: String::new(),
+            v3_self_attestation_key_id: v3_signer.key_id().to_string(),
+            v3_self_attestation_signature: HybridSignature {
+                ed25519_signature_hex: String::new(),
+                ml_dsa_87_signature_hex: String::new(),
+            },
+        };
+        let payload = upgrade.canonical_signing_payload();
+        upgrade.v2_continuity_ed25519_signature_hex =
+            encode_hex(&v2_anchor_sk.sign(&payload).to_bytes());
+        upgrade.v3_self_attestation_signature = v3_signer.sign_payload_hybrid(&payload).unwrap();
+
+        let mut known_rotated = BTreeMap::new();
+        known_rotated.insert(
+            "upg-rot-v2-root".to_string(),
+            LegacySigningKeyRecordV2 {
+                key_id: "upg-rot-v2-root".to_string(),
+                ed25519_public_key_hex: v2_anchor_pk_hex.clone(),
+                status: KeyStatus::RotatedOut {
+                    rotated_at_epoch: 4,
+                },
+                created_at_epoch: 1,
+                revocation_reason: None,
+            },
+        );
+        assert_eq!(
+            upgrade
+                .verify_and_upgrade_with_known_v2(
+                    "upg-rot-v2-root",
+                    &v2_anchor_pk_hex,
+                    4,
+                    &known_rotated,
+                )
+                .unwrap_err(),
+            RegistryError::KeyNotActive {
+                key_id: "upg-rot-v2-root".to_string(),
+            }
+        );
+
+        let mut known_revoked = BTreeMap::new();
+        known_revoked.insert(
+            "upg-rot-v2-root".to_string(),
+            LegacySigningKeyRecordV2 {
+                key_id: "upg-rot-v2-root".to_string(),
+                ed25519_public_key_hex: v2_anchor_pk_hex.clone(),
+                status: KeyStatus::Revoked {
+                    revoked_at_epoch: 3,
+                },
+                created_at_epoch: 1,
+                revocation_reason: Some("compromised legacy root".to_string()),
+            },
+        );
+        assert_eq!(
+            upgrade
+                .verify_and_upgrade_with_known_v2(
+                    "upg-rot-v2-root",
+                    &v2_anchor_pk_hex,
+                    4,
+                    &known_revoked,
+                )
+                .unwrap_err(),
+            RegistryError::KeyRevoked {
+                key_id: "upg-rot-v2-root".to_string(),
+                revoked_at_epoch: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn hex_nibble_ct_matches_hex_nibble_exhaustively() {
+        for b in 0u8..=255u8 {
+            let (nibble, valid_mask) = hex_nibble_ct(b);
+            match hex_nibble(b) {
+                Some(expected) => {
+                    assert_eq!(valid_mask, 0xff, "byte {b:#04x} must be valid");
+                    assert_eq!(nibble, expected, "nibble mismatch for byte {b:#04x}");
+                }
+                None => {
+                    assert_eq!(valid_mask, 0x00, "byte {b:#04x} must be invalid");
+                    assert_eq!(nibble, 0, "invalid byte {b:#04x} must yield zero nibble");
+                }
+            }
+        }
     }
 }
