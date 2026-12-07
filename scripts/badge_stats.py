@@ -551,7 +551,27 @@ def _resolve_commit_sha(repo_dir: str, sha: str) -> str:
     return sha.lower()
 
 
+def _validate_run_metadata(
+    commit_sha: str,
+    commit_timestamp: int,
+    run_number: int,
+) -> None:
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit_sha):
+        raise ValueError(
+            f"Invalid --commit-sha {commit_sha!r}: expected 7-40 hex characters."
+        )
+    if commit_timestamp <= 0:
+        raise ValueError(
+            f"Invalid --commit-timestamp {commit_timestamp!r}: expected positive integer."
+        )
+    if run_number < 0:
+        raise ValueError(
+            f"Invalid --run-number {run_number!r}: expected non-negative integer."
+        )
+
+
 def cmd_check_freshness(args: argparse.Namespace) -> int:
+    _validate_run_metadata(args.commit_sha, args.commit_timestamp, args.run_number)
     meta_path = Path(args.existing_meta)
     existing_meta = None
     if meta_path.exists() and not meta_path.is_file():
@@ -696,6 +716,7 @@ def cmd_check_freshness(args: argparse.Namespace) -> int:
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
+    _validate_run_metadata(args.commit_sha, args.commit_timestamp, args.run_number)
     rust_raw = _load_json_dict(Path(args.rust_stats), "rust_stats")
     ctest_raw = _load_json_dict(Path(args.ctest_stats), "ctest_stats")
     repo_raw = _load_json_dict(Path(args.repo_stats), "repo_stats")
@@ -737,18 +758,6 @@ def cmd_generate(args: argparse.Namespace) -> int:
         raise ValueError(f"Refusing to publish invalid D-Bus stats: {dbus}")
     if spdx.total <= 0 or not (0 <= spdx.covered <= spdx.total):
         raise ValueError(f"Refusing to publish invalid SPDX stats: {spdx}")
-    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", args.commit_sha):
-        raise ValueError(
-            f"Invalid --commit-sha {args.commit_sha!r}: expected 7-40 hex characters."
-        )
-    if args.commit_timestamp <= 0:
-        raise ValueError(
-            f"Invalid --commit-timestamp {args.commit_timestamp!r}: expected positive integer."
-        )
-    if args.run_number < 0:
-        raise ValueError(
-            f"Invalid --run-number {args.run_number!r}: expected non-negative integer."
-        )
 
     out_dir = Path(args.out_dir)
     _write_json(out_dir / "tests.json", build_tests_badge(rust, ctest))

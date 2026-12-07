@@ -655,7 +655,10 @@ fn extract_type_rhs_target(raw_rhs: &str) -> Option<TypeRhsTarget<'_>> {
     }
 
     if i < len {
-        return None;
+        let trailing_is_where = matches!(read_ident(bytes, i), Some(("where", _)));
+        if !trailing_is_where {
+            return None;
+        }
     }
 
     let root = last_seg?;
@@ -1659,6 +1662,15 @@ fn scan_rust_source_for_instant_now(
                                 .iter()
                                 .filter(|&&b| b == b'\n')
                                 .count();
+                            for &ch in &bytes[end..method_end] {
+                                match ch {
+                                    b'(' => paren_depth += 1,
+                                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                                    b'[' => bracket_depth += 1,
+                                    b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                                    _ => {}
+                                }
+                            }
                             i = method_end;
                             break;
                         }
@@ -3501,8 +3513,15 @@ fn preprocess_rust_source_impl(
     let mut angle_depth = 0usize;
     let mut pending_angle = 0usize;
     let mut in_pipe_params = false;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PendingItemKw {
+        Unknown,
+        SemiInit,
+        Other,
+    }
     let mut pending_in_pipe = false;
     let mut pending_semi_terminated = false;
+    let mut pending_item_kw = PendingItemKw::Unknown;
     let mut in_cfg_test = false;
     let mut cfg_test_depth = 0usize;
     let mut cfg_test_is_inner = false;
@@ -3999,6 +4018,7 @@ fn preprocess_rust_source_impl(
                     if is_inner_attr {
                         pending_cfg_test = false;
                         pending_semi_terminated = false;
+                        pending_item_kw = PendingItemKw::Unknown;
                         in_cfg_test = true;
                         cfg_test_is_inner = true;
                         if brace_depth == 0 {
@@ -4016,6 +4036,7 @@ fn preprocess_rust_source_impl(
                         pending_angle = angle_depth;
                         pending_in_pipe = in_pipe_params;
                         pending_semi_terminated = false;
+                        pending_item_kw = PendingItemKw::Unknown;
                     }
                     push_masked_both(&mut out_unmasked, &mut out_masked, &bytes[start..j]);
                 } else if !needs_norm {
@@ -4070,10 +4091,34 @@ fn preprocess_rust_source_impl(
         if !b.is_ascii_whitespace() {
             last_two_code_bytes = (last_two_code_bytes.1, b);
         }
+        if strip_cfg_test
+            && pending_cfg_test
+            && !in_cfg_test
+            && pending_item_kw == PendingItemKw::Unknown
+            && brace_depth == pending_depth
+            && paren_depth == pending_paren
+            && bracket_depth_code == pending_bracket
+            && angle_depth == pending_angle
+            && is_ident_start(b)
+            && !(i > 0 && is_ident_continue(bytes[i - 1]))
+            && !(i > 0 && bytes[i - 1] == b'\'')
+        {
+            if let Some((kw, kw_end)) = read_ident(bytes, i) {
+                let is_raw = kw == "r" && kw_end < len && bytes[kw_end] == b'#';
+                if !is_raw && matches!(kw, "pub" | "unsafe") {
+                    // Visibility (`pub`, `pub(...)`) and `unsafe` precede the item keyword.
+                } else if !is_raw && matches!(kw, "const" | "static" | "type" | "let") {
+                    pending_item_kw = PendingItemKw::SemiInit;
+                } else {
+                    pending_item_kw = PendingItemKw::Other;
+                }
+            }
+        }
         if b == b'='
             && strip_cfg_test
             && pending_cfg_test
             && !in_cfg_test
+            && pending_item_kw == PendingItemKw::SemiInit
             && brace_depth == pending_depth
             && paren_depth == pending_paren
             && bracket_depth_code == pending_bracket
@@ -4097,6 +4142,7 @@ fn preprocess_rust_source_impl(
                 in_cfg_test = true;
                 cfg_test_depth = brace_depth;
                 pending_cfg_test = false;
+                pending_item_kw = PendingItemKw::Unknown;
             }
             scope_stack.push((angle_depth, in_pipe_params));
             angle_depth = 0;
@@ -4121,6 +4167,7 @@ fn preprocess_rust_source_impl(
             if strip_cfg_test && pending_cfg_test && !in_cfg_test && brace_depth == pending_depth {
                 pending_cfg_test = false;
                 pending_semi_terminated = false;
+                pending_item_kw = PendingItemKw::Unknown;
             }
             if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                 angle_depth = prev_angle;
@@ -4178,6 +4225,7 @@ fn preprocess_rust_source_impl(
                         pending_angle = angle_depth;
                         pending_in_pipe = in_pipe_params;
                         pending_semi_terminated = false;
+                        pending_item_kw = PendingItemKw::Unknown;
                     }
                 }
             }
@@ -4204,6 +4252,7 @@ fn preprocess_rust_source_impl(
         {
             pending_cfg_test = false;
             pending_semi_terminated = false;
+            pending_item_kw = PendingItemKw::Unknown;
             if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                 angle_depth = prev_angle;
                 in_pipe_params = prev_pipe;
@@ -4223,6 +4272,7 @@ fn preprocess_rust_source_impl(
         {
             pending_cfg_test = false;
             pending_semi_terminated = false;
+            pending_item_kw = PendingItemKw::Unknown;
             if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
                 angle_depth = prev_angle;
                 in_pipe_params = prev_pipe;
@@ -4322,6 +4372,7 @@ fn preprocess_rust_source_impl(
         {
             pending_cfg_test = false;
             pending_semi_terminated = false;
+            pending_item_kw = PendingItemKw::Unknown;
             angle_depth = angle_depth.saturating_sub(1);
             push_byte_both(&mut out_unmasked, &mut out_masked, b);
             i += 1;
@@ -4339,6 +4390,7 @@ fn preprocess_rust_source_impl(
         {
             pending_cfg_test = false;
             pending_semi_terminated = false;
+            pending_item_kw = PendingItemKw::Unknown;
             in_pipe_params = false;
             push_byte_both(&mut out_unmasked, &mut out_masked, b);
             i += 1;
@@ -4458,6 +4510,7 @@ fn preprocess_rust_source_impl(
         {
             pending_cfg_test = false;
             pending_semi_terminated = false;
+            pending_item_kw = PendingItemKw::Unknown;
             push_byte_both(&mut out_unmasked, &mut out_masked, b' ');
             i += 1;
             continue;
@@ -11230,22 +11283,237 @@ pub const MAX_DEADMAN_MS: u32 = 60_000;
         );
 
         // Note: `crates/ucc-hardware/src/traits.rs` (outside xtask ownership zone)
-        // currently has 6 pre-existing `CLOCK_HYGIENE` violations in `RealProcessRunner`.
-        // Assert zero I/O errors and zero violations anywhere outside `traits.rs` so any
-        // new live-repo `CLOCK_HYGIENE` regression fails tests immediately.
+        // currently has 6 pre-existing `CLOCK_HYGIENE` violations in `RealProcessRunner`
+        // at exact lines 831, 863, 956, 960, 979, and 989.
+        // Assert zero I/O errors and zero violations anywhere outside that exact
+        // allowlist so any new live-repo `CLOCK_HYGIENE` regression (including any
+        // new violation in `traits.rs`) fails tests immediately.
+        const KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES: &[usize] = &[831, 863, 956, 960, 979, 989];
         let clock_report = check_clock_hygiene(repo_root);
         assert!(
             clock_report.error.is_none() && clock_report.files_scanned > 0,
             "live repo CLOCK_HYGIENE scan must succeed without I/O errors: {clock_report:?}"
         );
-        let non_traits_violations: Vec<_> = clock_report
+        let unexpected_violations: Vec<_> = clock_report
             .violations
             .iter()
-            .filter(|v| v.file != REAL_CLOCK_TRAITS_REL_PATH)
+            .filter(|v| {
+                !(v.file == REAL_CLOCK_TRAITS_REL_PATH
+                    && KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES.contains(&v.line))
+            })
             .collect();
         assert!(
-            non_traits_violations.is_empty(),
-            "live repo must have zero CLOCK_HYGIENE violations outside `{REAL_CLOCK_TRAITS_REL_PATH}`: {non_traits_violations:?}"
+            unexpected_violations.is_empty(),
+            "live repo must have zero unexpected CLOCK_HYGIENE violations outside the 6 known RealProcessRunner lines in `{REAL_CLOCK_TRAITS_REL_PATH}`: {unexpected_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round12_cfg_test_if_let_and_while_let_do_not_mask_following_prod_code() {
+        let if_let_src = r#"pub fn f(opt: Option<u32>) {
+    #[cfg(test)]
+    if let Some(_x) = opt {
+        let _ = std::time::Instant::now();
+    }
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/if_let.rs",
+            if_let_src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![6],
+            "#[cfg(test)] if let must not mask following production Instant::now(): {violations:?}"
+        );
+
+        let while_let_src = r#"pub fn g(mut opt: Option<u32>) {
+    #[cfg(test)]
+    while let Some(_x) = opt.take() {
+        let _ = std::time::Instant::now();
+    }
+    let _ = std::time::Instant::now();
+}
+"#;
+        let mut violations2 = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/while_let.rs",
+            while_let_src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations2,
+        );
+        let lines2: Vec<usize> = violations2.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines2,
+            vec![6],
+            "#[cfg(test)] while let must not mask following production Instant::now(): {violations2:?}"
+        );
+    }
+
+    #[test]
+    fn round12_type_alias_with_trailing_where_clause_is_tracked() {
+        assert!(matches!(
+            extract_type_rhs_target("std::time::Instant where T: Copy"),
+            Some(TypeRhsTarget::Simple("Instant"))
+        ));
+        assert!(extract_type_rhs_target("std::time::Instant r#where T: Copy").is_none());
+
+        let tmp = TempDir::new().unwrap();
+        write_file(
+            tmp.path(),
+            "crates/uccd/src/lib.rs",
+            r#"type ClockAlias<T> = std::time::Instant where T: Copy;
+pub fn bad() {
+    let _ = ClockAlias::<u8>::now();
+}
+"#,
+        );
+        let mut violations = Vec::new();
+        let report = check_clock_hygiene(tmp.path());
+        violations.extend(report.violations);
+        assert!(
+            violations.iter().any(|v| v.line == 3),
+            "type alias with trailing `where` clause must still be flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round12_parenthesized_instant_now_preserves_paren_depth() {
+        let src = r#"use std::time::Instant;
+
+fn helper() {
+    let _ = (Instant)::now(); // CLOCK_HYGIENE: test exemption
+}
+
+pub struct RealClock;
+pub trait Clock {
+    fn now(&self) -> Instant;
+}
+impl Clock for RealClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+"#;
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            REAL_CLOCK_TRAITS_REL_PATH,
+            src,
+            None,
+            &std::collections::BTreeSet::new(),
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![4],
+            "(Instant)::now() on line 4 must be caught without desyncing paren_depth for impl Clock for RealClock on line 13: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round12_preloaded_safety_contract_and_validation_gen_nonzero_exit() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("resolve repo root from CARGO_MANIFEST_DIR");
+
+        // 1. Live repo: preload_safety_contract_src returns Some(...) and Gates 1, 2, 4 pass with preloaded src.
+        let preloaded = preload_safety_contract_src(repo_root)
+            .expect("live repo preload_safety_contract_src must return Some");
+        assert!(
+            !preloaded.is_empty(),
+            "preloaded safety contract sources must be non-empty"
+        );
+        let g1 = check_safety_contract_isolation_with_preloaded(repo_root, Some(&preloaded));
+        assert!(
+            g1.passed,
+            "Gate 1 with preloaded contract src must pass on live repo: {g1:?}"
+        );
+        let g2 = check_safety_contract_citations_with_preloaded(repo_root, Some(&preloaded));
+        assert!(
+            g2.passed,
+            "Gate 2 with preloaded contract src must pass on live repo: {g2:?}"
+        );
+        let g4 = check_kernel_validation_bounds_with_preloaded(repo_root, Some(&preloaded));
+        assert!(
+            g4.passed,
+            "Gate 4 with preloaded contract src must pass on live repo: {g4:?}"
+        );
+
+        // 2. Fixture repo: preloaded paths also detect violations in Gates 1, 2, and 4.
+        let live_val = fs::read_to_string(repo_root.join(KERNEL_VALIDATION_REL_PATH))
+            .expect("read live validation.rs");
+        let live_gen = fs::read_to_string(repo_root.join(VALIDATION_GEN_REL_PATH))
+            .expect("read live validation_gen.rs");
+        let tmp_bad = TempDir::new().unwrap();
+        write_file(
+            tmp_bad.path(),
+            "tools/ucc-safety-contract/Cargo.toml",
+            "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            tmp_bad.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub const MIN_DEADMAN_MS: u32 = 5_000;\npub const MAX_DEADMAN_MS: u32 = 30_000;\npub const MAX_FAN_DUTY_RAW: u8 = 150;\npub const BAD_PATH: &str = \"crates/ucc-hardware\";\n",
+        );
+        write_file(tmp_bad.path(), KERNEL_VALIDATION_REL_PATH, &live_val);
+        write_file(tmp_bad.path(), VALIDATION_GEN_REL_PATH, &live_gen);
+        let bad_preloaded = preload_safety_contract_src(tmp_bad.path())
+            .expect("fixture preload_safety_contract_src must return Some");
+        assert_eq!(bad_preloaded.len(), 1);
+        let bad_g1 =
+            check_safety_contract_isolation_with_preloaded(tmp_bad.path(), Some(&bad_preloaded));
+        assert!(
+            !bad_g1.passed,
+            "Gate 1 preloaded path must flag forbidden path reference: {bad_g1:?}"
+        );
+        let bad_g2 =
+            check_safety_contract_citations_with_preloaded(tmp_bad.path(), Some(&bad_preloaded));
+        assert!(
+            !bad_g2.passed,
+            "Gate 2 preloaded path must flag missing hardware citations: {bad_g2:?}"
+        );
+        let bad_g4 =
+            check_kernel_validation_bounds_with_preloaded(tmp_bad.path(), Some(&bad_preloaded));
+        assert!(
+            !bad_g4.passed,
+            "Gate 4 preloaded path must flag tightened contract bound exceeded by validation: {bad_g4:?}"
+        );
+
+        // 3. check_validation_gen_zero_diff non-zero exit path (fast, no rebuild, isolated TempDir).
+        let tmp_drift = TempDir::new().unwrap();
+        write_file(
+            tmp_drift.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nmembers = []\n",
+        );
+        write_file(
+            tmp_drift.path(),
+            SPEC_GEN_MANIFEST_REL_PATH,
+            "[package]\nname = \"ucc-spec-gen\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            tmp_drift.path(),
+            VALIDATION_GEN_REL_PATH,
+            "// drifted generated file\n",
+        );
+        let drift_report = check_validation_gen_zero_diff(tmp_drift.path());
+        assert!(
+            !drift_report.passed
+                && drift_report.error.is_none()
+                && drift_report
+                    .violations
+                    .iter()
+                    .any(|v| v.contains("ucc-spec-gen --check failed")),
+            "non-zero exit from cargo run -p ucc-spec-gen must fail with violation: {drift_report:?}"
         );
     }
 }

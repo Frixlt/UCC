@@ -575,7 +575,12 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
 
             self._git(repo, "checkout", "main")
             self._git(repo, "merge", "--no-ff", "pr-bad-utf8", "-m", "merge pr-bad-utf8")
-            self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
+            with mock.patch(
+                "check_pkgbuild_sha_only.is_pkgbuild_sha_only_diff",
+                wraps=is_pkgbuild_sha_only_diff,
+            ) as spy_real_git_diff:
+                self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
+            spy_real_git_diff.assert_not_called()
 
         # Also verify UnicodeDecodeError on an otherwise valid sha-only diff
         # (invalid UTF-8 bytes only in the `@@` hunk header tail).
@@ -647,6 +652,7 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
             self.assertTrue(detect_pkgbuild_sha_only("pull_request", repo))
 
             out_file = repo / "github_output.txt"
+            out_file.write_text("prior=1\n", encoding="utf-8")
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
                 rc = main(
@@ -661,7 +667,10 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(stdout.getvalue(), "pkgbuild_sha_only=true\n")
-            self.assertEqual(out_file.read_text(encoding="utf-8"), "pkgbuild_sha_only=true\n")
+            self.assertEqual(
+                out_file.read_text(encoding="utf-8"),
+                "prior=1\npkgbuild_sha_only=true\n",
+            )
 
             # Non-PR event on the valid sha-only commit must still report false.
             out_file_push = repo / "github_output_push.txt"
@@ -922,6 +931,43 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
 
             self._git(repo, "checkout", "main")
             self._git(repo, "merge", "--no-ff", "pr-dkms-sha", "-m", "merge pr-dkms-sha")
+            self.assertTrue(detect_pkgbuild_sha_only("pull_request", repo))
+
+    def test_both_pkgbuilds_sha_only_merge_commit_returns_true(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.com")
+
+            root_pkgbuild = repo / "PKGBUILD"
+            root_pkgbuild.write_text(
+                "pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='SKIP'\n",
+                encoding="utf-8",
+            )
+            dkms_pkgbuild = repo / "kernel/uwcc-rs/packaging/arch/PKGBUILD"
+            dkms_pkgbuild.parent.mkdir(parents=True)
+            dkms_pkgbuild.write_text(
+                f"pkgname=uwcc-dkms\npkgver=1.1.3\n_release_sha256='{SHA_A}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "PKGBUILD", "kernel/uwcc-rs/packaging/arch/PKGBUILD")
+            self._git(repo, "commit", "-m", "init")
+
+            self._git(repo, "checkout", "-b", "pr-both-sha")
+            root_pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_B}'\n",
+                encoding="utf-8",
+            )
+            dkms_pkgbuild.write_text(
+                f"pkgname=uwcc-dkms\npkgver=1.1.3\n_release_sha256='{SHA_B}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "PKGBUILD", "kernel/uwcc-rs/packaging/arch/PKGBUILD")
+            self._git(repo, "commit", "-m", "chore(pkgbuild): update both _release_sha256")
+
+            self._git(repo, "checkout", "main")
+            self._git(repo, "merge", "--no-ff", "pr-both-sha", "-m", "merge pr-both-sha")
             self.assertTrue(detect_pkgbuild_sha_only("pull_request", repo))
 
     def test_pkgbuild_and_readme_merge_commit_returns_false(self) -> None:

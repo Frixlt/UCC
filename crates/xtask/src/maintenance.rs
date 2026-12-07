@@ -19,7 +19,7 @@ use ucc_config::{
 
 use crate::{create_unique_temp_file, sha256_reader};
 #[cfg(unix)]
-use crate::{o_nofollow_flag, o_nonblock_flag, unique_temp_path};
+use crate::{o_nofollow_flag, o_nonblock_flag};
 
 pub const OLD_UNITS: [&str; 3] = ["tccd-sleep.service", "tccd.service", "tuxedo-power.service"];
 pub const NEW_UNITS: [&str; 2] = ["uccd.service", "uccd-sleep.service"];
@@ -261,6 +261,8 @@ fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Restore replace failed for {}: {e}", dst.display()));
     }
+    crate::sync_parent_dir(dst)
+        .map_err(|e| format!("Failed syncing parent directory for {}: {e}", dst.display()))?;
     Ok(())
 }
 
@@ -313,6 +315,18 @@ fn set_path_mode(path: &Path, mode: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_dst_dir_not_symlink(dst: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dst) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(format!(
+            "Refusing to use non-directory or symlink destination {}",
+            dst.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Stat failed on {}: {e}", dst.display())),
+    }
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     let src_dir_meta =
         fs::symlink_metadata(src).map_err(|e| format!("Stat failed on {}: {e}", src.display()))?;
@@ -322,6 +336,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             src.display()
         ));
     }
+    ensure_dst_dir_not_symlink(dst)?;
     fs::create_dir_all(dst).map_err(|e| format!("Failed to create {}: {e}", dst.display()))?;
     for entry in fs::read_dir(src).map_err(|e| format!("Failed to read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| format!("Dir entry error in {}: {e}", src.display()))?;
@@ -334,27 +349,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             {
                 let target = fs::read_link(&src_path)
                     .map_err(|e| format!("read_link failed on {}: {e}", src_path.display()))?;
-                let mut tmp = unique_temp_path(&dst_path);
-                for attempt in 0..64usize {
-                    match std::os::unix::fs::symlink(&target, &tmp) {
-                        Ok(()) => break,
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt + 1 < 64 => {
-                            tmp = unique_temp_path(&dst_path);
-                        }
-                        Err(e) => {
-                            return Err(format!("symlink failed on {}: {e}", tmp.display()));
-                        }
-                    }
-                }
-                if let Err(e) = fs::rename(&tmp, &dst_path) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(format!(
-                        "symlink replace failed on {}: {e}",
-                        dst_path.display()
-                    ));
-                }
+                crate::atomic_symlink(&target, &dst_path).map_err(|e| {
+                    format!("symlink replace failed on {}: {e}", dst_path.display())
+                })?;
             }
         } else if meta.is_dir() {
+            ensure_dst_dir_not_symlink(&dst_path)?;
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if meta.is_file() {
             copy_regular_file_atomic(&src_path, &dst_path)?;
@@ -363,6 +363,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        ensure_dst_dir_not_symlink(dst)?;
         set_path_mode(dst, src_dir_meta.permissions().mode() & 0o777)?;
     }
     #[cfg(not(unix))]
@@ -437,6 +438,8 @@ fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("Failed replacing {}: {e}", dst.display()));
     }
+    crate::sync_parent_dir(dst)
+        .map_err(|e| format!("Failed syncing parent directory for {}: {e}", dst.display()))?;
     Ok(())
 }
 
@@ -474,6 +477,8 @@ fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<Strin
         let _ = fs::remove_file(&tmp);
         return Err(format!("Failed replacing {}: {e}", dst.display()));
     }
+    crate::sync_parent_dir(dst)
+        .map_err(|e| format!("Failed syncing parent directory for {}: {e}", dst.display()))?;
     Ok(digest)
 }
 
@@ -1186,7 +1191,7 @@ pub fn prepare_deployment(
         let runtime_out = run_checked(
             runner,
             &xtask_exe_str,
-            &["install-runtime", &stage_usr_str, &rust_bin_str],
+            &["install-runtime", "--", &stage_usr_str, &rust_bin_str],
             &[],
         )?;
         write_private_file(
@@ -2130,12 +2135,31 @@ impl<'a> DeploymentManager<'a> {
                                 let _ = fs::remove_dir_all(&retired_tmp);
                                 format!("Failed finalizing cross-device /etc/ucc backup: {e}")
                             })?;
+                            crate::sync_parent_dir(&retired).map_err(|e| {
+                                format!(
+                                    "Failed syncing parent directory for {}: {e}",
+                                    retired.display()
+                                )
+                            })?;
                             fs::remove_dir_all(&settings_dir).map_err(|e| {
                                 format!("Failed removing /etc/ucc after cross-device copy: {e}")
                             })?;
                         } else {
                             return Err(format!("Failed retiring /etc/ucc during rollback: {err}"));
                         }
+                    } else {
+                        crate::sync_parent_dir(&retired).map_err(|e| {
+                            format!(
+                                "Failed syncing parent directory for {}: {e}",
+                                retired.display()
+                            )
+                        })?;
+                        crate::sync_parent_dir(&settings_dir).map_err(|e| {
+                            format!(
+                                "Failed syncing parent directory for {}: {e}",
+                                settings_dir.display()
+                            )
+                        })?;
                     }
                 } else {
                     fs::remove_dir_all(&settings_dir)
@@ -3706,5 +3730,46 @@ mod tests {
             0o700,
             "deployments_root must have mode 0o700"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_rejects_symlinked_destination_directories() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("top.txt"), b"top").unwrap();
+        fs::write(src.join("sub/nested.txt"), b"nested").unwrap();
+
+        // Top-level symlinked destination directory.
+        let target_top = tmp.path().join("target_top");
+        fs::create_dir_all(&target_top).unwrap();
+        let dst_symlink = tmp.path().join("dst_symlink");
+        symlink(&target_top, &dst_symlink).unwrap();
+
+        let err = copy_dir_recursive(&src, &dst_symlink)
+            .expect_err("symlinked destination directory must be rejected");
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection error, got: {err}"
+        );
+        assert!(!target_top.join("top.txt").exists());
+
+        // Nested symlinked destination subdirectory.
+        let target_nested = tmp.path().join("target_nested");
+        fs::create_dir_all(&target_nested).unwrap();
+        let dst_real = tmp.path().join("dst_real");
+        fs::create_dir_all(&dst_real).unwrap();
+        symlink(&target_nested, dst_real.join("sub")).unwrap();
+
+        let err_nested = copy_dir_recursive(&src, &dst_real)
+            .expect_err("nested symlinked destination directory must be rejected");
+        assert!(
+            err_nested.contains("symlink"),
+            "expected nested symlink rejection error, got: {err_nested}"
+        );
+        assert!(!target_nested.join("nested.txt").exists());
     }
 }

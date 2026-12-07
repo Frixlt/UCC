@@ -573,7 +573,11 @@ impl InteractiveGuiServer {
                     let _ = writeln!(io::stderr(), "GUI accept transient error (ignored): {err}");
                     continue;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    drop(slot);
+                    limiter.wait_until_idle();
+                    return Err(err);
+                }
             };
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 drop(stream);
@@ -3065,5 +3069,43 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "Expect: 100-continue stalled instead of returning 417 immediately: elapsed={elapsed:?}"
         );
+    }
+
+    #[test]
+    fn gui_server_connection_limiter_saturation_and_backpressure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let guard = TestServerGuard::spawn_with_timeout(listener, ctrl, Duration::from_millis(300));
+        let addr = guard.addr();
+        let port = addr.port();
+
+        // Saturate all MAX_CONCURRENT_CONNECTIONS worker slots with stalled TCP clients.
+        let mut stalled: Vec<TcpStream> = (0..MAX_CONCURRENT_CONNECTIONS)
+            .map(|_| TcpStream::connect(addr).unwrap())
+            .collect();
+        thread::sleep(Duration::from_millis(30));
+
+        // Issue a (MAX_CONCURRENT_CONNECTIONS + 1)-th request that must queue behind the limiter.
+        let queued = thread::spawn(move || {
+            http_request(
+                addr,
+                &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            )
+        });
+        thread::sleep(Duration::from_millis(30));
+
+        // Release one stalled client so a ConnectionSlot frees up for the queued request.
+        drop(stalled.pop());
+
+        let (head, body) = queued.join().unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "expected queued GET /api/state to return 200 OK, got: {head}"
+        );
+        let state: InteractiveGuiState = serde_json::from_str(&body).unwrap();
+        assert_eq!(state.fixture, StandFixturePreset::ModeABaseline);
+
+        drop(stalled);
+        drop(guard);
     }
 }

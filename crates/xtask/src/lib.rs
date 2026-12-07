@@ -498,6 +498,7 @@ pub fn atomic_symlink(target: impl AsRef<Path>, link: &Path) -> io::Result<()> {
                     let _ = fs::remove_file(&tmp);
                     return Err(err);
                 }
+                sync_parent_dir(link)?;
                 return Ok(());
             }
             Err(err)

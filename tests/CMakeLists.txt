@@ -41,7 +41,7 @@ endif()
 
 # ---------- Python tests (deployment, migration, packaging, Rust ucc-import-check) ----------
 
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 find_program(BASH_EXECUTABLE bash REQUIRED)
 add_test(
   NAME test_import_check
@@ -56,6 +56,13 @@ add_test(NAME test_pkgbuild_sha_only COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CU
 
 # ---------- GNOME Shell extension tests ----------
 
+option(UCC_STRICT_TEST_DEPS "Fail if optional test runners are missing" OFF)
+if(UCC_STRICT_TEST_DEPS)
+  set(_UCC_MISSING_TEST_DEP_LEVEL FATAL_ERROR)
+else()
+  set(_UCC_MISSING_TEST_DEP_LEVEL WARNING)
+endif()
+
 find_program(GJS_EXECUTABLE gjs)
 find_program(DBUS_RUN_SESSION_EXECUTABLE dbus-run-session)
 find_program(NODE_EXECUTABLE node)
@@ -63,7 +70,7 @@ find_program(NODE_EXECUTABLE node)
 if(GJS_EXECUTABLE AND DBUS_RUN_SESSION_EXECUTABLE)
   add_test(NAME test_gnome_async COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_gnome_async_test.sh ${GJS_EXECUTABLE})
 else()
-  message(WARNING "Skipping test_gnome_async: gjs or dbus-run-session not found")
+  message(${_UCC_MISSING_TEST_DEP_LEVEL} "Skipping test_gnome_async: gjs or dbus-run-session not found")
 endif()
 
 if(NODE_EXECUTABLE)
@@ -71,7 +78,7 @@ if(NODE_EXECUTABLE)
   add_test(NAME test_gnome_refresh COMMAND ${NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_gnome_refresh.cjs)
   add_test(NAME test_gnome_extension_contracts COMMAND ${NODE_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_gnome_extension_contracts.cjs)
 else()
-  message(WARNING "Skipping GNOME Node.js extension tests (test_gnome_launch, test_gnome_refresh, test_gnome_extension_contracts): node not found")
+  message(${_UCC_MISSING_TEST_DEP_LEVEL} "Skipping GNOME Node.js extension tests (test_gnome_launch, test_gnome_refresh, test_gnome_extension_contracts): node not found")
 endif()
 
 # ---------- Qt6 GUI & Rust interop tests ----------
@@ -249,7 +256,7 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
     add_test(NAME test_system_monitor COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_private_system_bus.sh $<TARGET_FILE:test_system_monitor>)
   endif()
 elseif(BUILD_GUI)
-  message(WARNING "Skipping Qt6 GUI D-Bus tests: dbus-run-session not found")
+  message(${_UCC_MISSING_TEST_DEP_LEVEL} "Skipping Qt6 GUI D-Bus tests: dbus-run-session not found")
 endif()
 
 if(BUILD_GUI)
@@ -283,5 +290,5 @@ if(TARGET ucc-dbus AND DBUS_RUN_SESSION_EXECUTABLE)
     )
   endif()
 elseif(TARGET ucc-dbus)
-  message(WARNING "Skipping test_rust_uccd_interop: dbus-run-session not found")
+  message(${_UCC_MISSING_TEST_DEP_LEVEL} "Skipping test_rust_uccd_interop: dbus-run-session not found")
 endif()

@@ -608,6 +608,7 @@ fn check_uccd_facade_struct_with_aliases(
             let mut angle = 0usize;
             let mut paren = 0usize;
             let mut bracket = 0usize;
+            let mut brace = 0usize;
             let mut in_where = false;
             let mut open_brace = None;
             let mut open_tuple_paren = None;
@@ -621,7 +622,7 @@ fn check_uccd_facade_struct_with_aliases(
                     j += 2;
                     continue;
                 }
-                if angle == 0 && paren == 0 && bracket == 0 && is_ident_start(b) {
+                if angle == 0 && paren == 0 && bracket == 0 && brace == 0 && is_ident_start(b) {
                     if let Some((kw, kw_end)) = read_ident(bytes, j) {
                         let kw_prev_is_ident = j > 0 && is_ident_continue(bytes[j - 1]);
                         if !kw_prev_is_ident && kw == "where" {
@@ -632,10 +633,12 @@ fn check_uccd_facade_struct_with_aliases(
                     }
                 }
                 match b {
-                    b'<' if paren == 0 && bracket == 0 => angle += 1,
-                    b'>' if paren == 0 && bracket == 0 => angle = angle.saturating_sub(1),
+                    b'<' if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
+                    b'>' if paren == 0 && bracket == 0 && brace == 0 => {
+                        angle = angle.saturating_sub(1);
+                    }
                     b'(' => {
-                        if !in_where && angle == 0 && paren == 0 && bracket == 0 {
+                        if !in_where && angle == 0 && paren == 0 && bracket == 0 && brace == 0 {
                             // Tuple struct `struct UccdFacade(...)`
                             open_tuple_paren = Some(j);
                             break;
@@ -645,11 +648,15 @@ fn check_uccd_facade_struct_with_aliases(
                     b')' => paren = paren.saturating_sub(1),
                     b'[' => bracket += 1,
                     b']' => bracket = bracket.saturating_sub(1),
-                    b'{' if angle == 0 && paren == 0 && bracket == 0 => {
-                        open_brace = Some(j);
-                        break;
+                    b'{' => {
+                        if angle == 0 && paren == 0 && bracket == 0 && brace == 0 {
+                            open_brace = Some(j);
+                            break;
+                        }
+                        brace += 1;
                     }
-                    b';' if angle == 0 && paren == 0 && bracket == 0 => break,
+                    b'}' => brace = brace.saturating_sub(1),
+                    b';' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => break,
                     _ => {}
                 }
                 j += 1;
@@ -988,8 +995,30 @@ fn scan_tools_hygiene_tokens(cleaned: &str) -> (bool, bool) {
     let mut i = 0usize;
     let mut has_hash_collection = false;
     let mut has_allow_override = false;
+    let mut attr_bracket_depth = 0usize;
 
     while i < len {
+        if attr_bracket_depth == 0 && bytes[i] == b'#' {
+            let mut k = skip_ws(bytes, i + 1);
+            if k < len && bytes[k] == b'!' {
+                k = skip_ws(bytes, k + 1);
+            }
+            if k < len && bytes[k] == b'[' {
+                attr_bracket_depth = 1;
+                i = k + 1;
+                continue;
+            }
+        } else if attr_bracket_depth > 0 {
+            if bytes[i] == b'[' {
+                attr_bracket_depth += 1;
+                i += 1;
+                continue;
+            } else if bytes[i] == b']' {
+                attr_bracket_depth -= 1;
+                i += 1;
+                continue;
+            }
+        }
         if is_ident_start(bytes[i]) {
             let start = i;
             if let Some((ident, end)) = read_rust_ident(bytes, start) {
@@ -997,7 +1026,9 @@ fn scan_tools_hygiene_tokens(cleaned: &str) -> (bool, bool) {
                     "HashMap" | "HashSet" => {
                         has_hash_collection = true;
                     }
-                    "allow" | "expect" | "warn" if !has_allow_override => {
+                    "allow" | "expect" | "warn"
+                        if !has_allow_override && attr_bracket_depth > 0 =>
+                    {
                         let mut prev = start;
                         while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
                             prev -= 1;
@@ -1160,6 +1191,11 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
     };
     let mut section_segs: Vec<String> = Vec::new();
     let mut has_deny = false;
+    let mut disallowed_types_neg_priority = false;
+    let mut clippy_all_non_deny = false;
+    let mut clippy_all_neg_priority = false;
+    let mut clippy_style_non_deny = false;
+    let mut clippy_style_neg_priority = false;
     let mut members = Vec::new();
     for (_, stmt) in combine_multiline_toml_statements(&content) {
         if stmt.starts_with('[') && stmt.ends_with(']') {
@@ -1203,6 +1239,7 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
                             match e_refs.as_slice() {
                                 ["disallowed_types" | "disallowed-types"] => {
                                     if toml_lint_inline_has_negative_priority(ev) {
+                                        disallowed_types_neg_priority = true;
                                         violations.push(
                                             "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
                                                 .to_string(),
@@ -1221,25 +1258,52 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
                                 }
                                 ["disallowed_types" | "disallowed-types", "priority"] => {
                                     if parse_toml_i64(ev).is_some_and(|p| p < 0) {
+                                        disallowed_types_neg_priority = true;
                                         violations.push(
                                             "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
                                                 .to_string(),
                                         );
                                     }
                                 }
-                                [group @ ("all" | "style")] if !toml_lint_value_is_deny(ev) => {
-                                    violations.push(format!(
-                                        "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` must not override `disallowed_types` with a non-deny level"
-                                    ));
+                                [group @ ("all" | "style")] => {
+                                    let is_non_deny = !toml_lint_value_is_deny(ev);
+                                    let has_neg_prio = toml_lint_inline_has_negative_priority(ev);
+                                    if *group == "all" {
+                                        if is_non_deny {
+                                            clippy_all_non_deny = true;
+                                        }
+                                        if has_neg_prio {
+                                            clippy_all_neg_priority = true;
+                                        }
+                                    } else {
+                                        if is_non_deny {
+                                            clippy_style_non_deny = true;
+                                        }
+                                        if has_neg_prio {
+                                            clippy_style_neg_priority = true;
+                                        }
+                                    }
                                 }
-                                [group @ ("all" | "style"), "level"]
-                                    if !parse_toml_string_literal(ev).is_some_and(|val| {
-                                        matches!(val.as_str(), "deny" | "forbid")
-                                    }) =>
-                                {
-                                    violations.push(format!(
-                                        "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` must not override `disallowed_types` with a non-deny level"
-                                    ));
+                                [group @ ("all" | "style"), "level"] => {
+                                    let is_non_deny =
+                                        !parse_toml_string_literal(ev).is_some_and(|val| {
+                                            matches!(val.as_str(), "deny" | "forbid")
+                                        });
+                                    if is_non_deny {
+                                        if *group == "all" {
+                                            clippy_all_non_deny = true;
+                                        } else {
+                                            clippy_style_non_deny = true;
+                                        }
+                                    }
+                                }
+                                [group @ ("all" | "style"), "priority"] => {
+                                    let is_neg = parse_toml_i64(ev).is_some_and(|p| p < 0);
+                                    if *group == "all" {
+                                        clippy_all_neg_priority = is_neg;
+                                    } else {
+                                        clippy_style_neg_priority = is_neg;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1279,6 +1343,7 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
             }
             ["workspace", "lints", "clippy", "disallowed_types" | "disallowed-types"] => {
                 if toml_lint_inline_has_negative_priority(rhs) {
+                    disallowed_types_neg_priority = true;
                     violations.push(
                         "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
                             .to_string(),
@@ -1296,6 +1361,7 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
             }
             ["workspace", "lints", "clippy", "disallowed_types" | "disallowed-types", "priority"] => {
                 if parse_toml_i64(rhs).is_some_and(|p| p < 0) {
+                    disallowed_types_neg_priority = true;
                     violations.push(
                         "tools/Cargo.toml: `[workspace.lints.clippy]` `disallowed_types` must not set a negative `priority`"
                             .to_string(),
@@ -1303,19 +1369,41 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
                 }
             }
             ["workspace", "lints", "clippy", group @ ("all" | "style")] => {
-                if !toml_lint_value_is_deny(rhs) {
-                    violations.push(format!(
-                        "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` must not override `disallowed_types` with a non-deny level"
-                    ));
+                let is_non_deny = !toml_lint_value_is_deny(rhs);
+                let has_neg_prio = toml_lint_inline_has_negative_priority(rhs);
+                if *group == "all" {
+                    if is_non_deny {
+                        clippy_all_non_deny = true;
+                    }
+                    if has_neg_prio {
+                        clippy_all_neg_priority = true;
+                    }
+                } else {
+                    if is_non_deny {
+                        clippy_style_non_deny = true;
+                    }
+                    if has_neg_prio {
+                        clippy_style_neg_priority = true;
+                    }
                 }
             }
             ["workspace", "lints", "clippy", group @ ("all" | "style"), "level"] => {
-                if !parse_toml_string_literal(rhs)
-                    .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid"))
-                {
-                    violations.push(format!(
-                        "tools/Cargo.toml: `[workspace.lints.clippy]` `{group}` must not override `disallowed_types` with a non-deny level"
-                    ));
+                let is_non_deny = !parse_toml_string_literal(rhs)
+                    .is_some_and(|val| matches!(val.as_str(), "deny" | "forbid"));
+                if is_non_deny {
+                    if *group == "all" {
+                        clippy_all_non_deny = true;
+                    } else {
+                        clippy_style_non_deny = true;
+                    }
+                }
+            }
+            ["workspace", "lints", "clippy", group @ ("all" | "style"), "priority"] => {
+                let is_neg = parse_toml_i64(rhs).is_some_and(|p| p < 0);
+                if *group == "all" {
+                    clippy_all_neg_priority = is_neg;
+                } else {
+                    clippy_style_neg_priority = is_neg;
                 }
             }
             ["workspace", "lints", "rust", "warnings"] => {
@@ -1337,6 +1425,18 @@ fn check_tools_workspace_cargo_toml(tools_dir: &Path, violations: &mut Vec<Strin
             }
             _ => {}
         }
+    }
+    if clippy_all_non_deny && (!clippy_all_neg_priority || disallowed_types_neg_priority) {
+        violations.push(
+            "tools/Cargo.toml: `[workspace.lints.clippy]` `all` must not override `disallowed_types` with a non-deny level"
+                .to_string(),
+        );
+    }
+    if clippy_style_non_deny && (!clippy_style_neg_priority || disallowed_types_neg_priority) {
+        violations.push(
+            "tools/Cargo.toml: `[workspace.lints.clippy]` `style` must not override `disallowed_types` with a non-deny level"
+                .to_string(),
+        );
     }
     if !has_deny {
         violations.push(
@@ -1718,7 +1818,8 @@ fn validate_explicit_crate_target(cdir: &Path, rel: &str) -> Result<Option<PathB
     if rel.is_empty() {
         return Ok(None);
     }
-    let rel_path = Path::new(rel);
+    let normalized = rel.replace('\\', "/");
+    let rel_path = Path::new(&normalized);
     if rel_path.components().any(|c| {
         matches!(
             c,
@@ -4046,6 +4147,151 @@ where
             dirs,
             vec![sub_crate],
             "backslash-separated subdir member must normalize and resolve"
+        );
+    }
+
+    #[test]
+    fn round12_validate_explicit_crate_target_backslash_normalization() {
+        let tmp = TempDir::new().unwrap();
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let custom_rs = src_dir.join("custom.rs");
+        fs::write(&custom_rs, "pub fn ok() {}\n").unwrap();
+
+        let err_escape = validate_explicit_crate_target(tmp.path(), r"..\outside.rs")
+            .expect_err("backslash parent traversal must be rejected");
+        assert!(
+            err_escape.contains("escapes crate directory"),
+            "unexpected escape error: {err_escape}"
+        );
+
+        let err_target = validate_explicit_crate_target(tmp.path(), r"target\sneak.rs")
+            .expect_err("backslash target/ path must be rejected");
+        assert!(
+            err_target.contains("target/"),
+            "unexpected target error: {err_target}"
+        );
+
+        let resolved = validate_explicit_crate_target(tmp.path(), r"src\custom.rs")
+            .expect("backslash src\\custom.rs must succeed");
+        assert_eq!(
+            resolved,
+            Some(custom_rs),
+            "src\\custom.rs must resolve to <crate>/src/custom.rs"
+        );
+    }
+
+    #[test]
+    fn round12_uccd_facade_const_generic_block_with_gt_operator() {
+        let src = r#"
+pub struct UccdFacade<const N: usize = { if 2 > 1 { 1 } else { 0 } }> {
+    pub lock: std::sync::Mutex<u8>,
+}
+"#;
+        let aliases = BTreeMap::new();
+        let (count, violations) =
+            check_uccd_facade_struct_with_aliases("crates/uccd/src/lib.rs", src, &aliases)
+                .expect("UccdFacade with const generic block must be found");
+        assert_eq!(count, 1);
+        assert!(
+            !violations.is_empty(),
+            "Mutex field inside UccdFacade with const generic block must be flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round12_tools_workspace_cargo_toml_allows_negative_priority_clippy_groups() {
+        // Inline table form: all / style with priority = -1 alongside disallowed_types = "deny".
+        let tmp_ok = TempDir::new().unwrap();
+        fs::write(
+            tmp_ok.path().join("Cargo.toml"),
+            r#"[workspace]
+members = []
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+style = { level = "allow", priority = -2 }
+disallowed_types = "deny"
+"#,
+        )
+        .unwrap();
+        let mut violations = Vec::new();
+        check_tools_workspace_cargo_toml(tmp_ok.path(), &mut violations);
+        assert!(
+            violations.is_empty(),
+            "clippy all/style with explicit priority < 0 must be allowed: {violations:?}"
+        );
+
+        // Subtable form: [workspace.lints.clippy.all] with level = "warn" and priority = -1.
+        let tmp_sub_ok = TempDir::new().unwrap();
+        fs::write(
+            tmp_sub_ok.path().join("Cargo.toml"),
+            r#"[workspace]
+members = []
+
+[workspace.lints.clippy]
+disallowed_types = { level = "deny", priority = 0 }
+
+[workspace.lints.clippy.all]
+level = "warn"
+priority = -1
+"#,
+        )
+        .unwrap();
+        let mut sub_violations = Vec::new();
+        check_tools_workspace_cargo_toml(tmp_sub_ok.path(), &mut sub_violations);
+        assert!(
+            sub_violations.is_empty(),
+            "subtable clippy.all with priority = -1 must be allowed: {sub_violations:?}"
+        );
+
+        // Non-negative priority (priority = 0) on `all` must still be rejected.
+        let tmp_bad = TempDir::new().unwrap();
+        fs::write(
+            tmp_bad.path().join("Cargo.toml"),
+            r#"[workspace]
+members = []
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = 0 }
+disallowed_types = "deny"
+"#,
+        )
+        .unwrap();
+        let mut bad_violations = Vec::new();
+        check_tools_workspace_cargo_toml(tmp_bad.path(), &mut bad_violations);
+        assert!(
+            bad_violations.iter().any(|v| v.contains("`all`")),
+            "clippy all with priority = 0 must still be rejected: {bad_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round12_scan_tools_hygiene_ignores_normal_warn_and_allow_calls() {
+        let src = r#"
+fn warn(_msg: &str) {}
+fn allow(_msg: &str) {}
+fn expect(_msg: &str) {}
+
+pub fn f(warnings: &str) {
+    warn(warnings);
+    allow(warnings);
+    expect(warnings);
+}
+"#;
+        let cleaned = preprocess_rust_source(src, false, true);
+        let (has_hash, has_override) = scan_tools_hygiene_tokens(&cleaned);
+        assert!(!has_hash);
+        assert!(
+            !has_override,
+            "normal function calls warn(warnings)/allow(warnings)/expect(warnings) must not false-positive"
+        );
+
+        let attr_src = "#[allow(warnings)]\npub fn g() {}\n";
+        let attr_cleaned = preprocess_rust_source(attr_src, false, true);
+        assert!(
+            scan_tools_hygiene_tokens(&attr_cleaned).1,
+            "#[allow(warnings)] attribute must still be flagged"
         );
     }
 }

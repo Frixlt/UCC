@@ -102,7 +102,7 @@ def _jp2_codestream(
     return b"\xff\x4f\xff\x51" + siz_body + markers + extra + b"\xff\xd9"
 
 
-def _copy_minimal_repo_fixture(dst_root: Path) -> None:
+def _copy_minimal_repo_fixture(dst_root: Path, *, include_evidence: bool = True) -> None:
     """Copy the files needed by check_repo_consistency into a temporary repo root."""
     rel_files = (
         *check_arch_docs.MANDATORY_FILES,
@@ -117,6 +117,8 @@ def _copy_minimal_repo_fixture(dst_root: Path) -> None:
         dst = dst_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel, dst)
+    if include_evidence and (REPO_ROOT / "evidence").is_dir():
+        shutil.copytree(REPO_ROOT / "evidence", dst_root / "evidence")
 
 
 class ArchDocsConsistencyTests(unittest.TestCase):
@@ -2737,7 +2739,6 @@ acceptance_tests = ["test_x"]
         with tempfile.TemporaryDirectory() as td:
             copy_root = Path(td) / "design_ev_repo"
             _copy_minimal_repo_fixture(copy_root)
-            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
             # Valid copy (non-git, so release_revision != HEAD) must pass design mode
             errs_ok = check_arch_docs.check_repo_consistency(copy_root, mode="design")
             self.assertEqual(errs_ok, [], errs_ok)
@@ -2990,7 +2991,6 @@ acceptance_tests = ["test_x"]
         with tempfile.TemporaryDirectory() as td:
             copy_root = Path(td) / "design_broken_ev"
             _copy_minimal_repo_fixture(copy_root)
-            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
             toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
             toml_text = toml_path.read_text(encoding="utf-8")
             toml_path.write_text(
@@ -3252,7 +3252,7 @@ UNBLOCKED only here
         if os.name != "nt":
             with tempfile.TemporaryDirectory() as td:
                 copy_root = Path(td) / "design_broken_ta"
-                _copy_minimal_repo_fixture(copy_root)
+                _copy_minimal_repo_fixture(copy_root, include_evidence=False)
                 (copy_root / "evidence").mkdir()
                 (copy_root / check_arch_docs.TRUST_ANCHORS_REL).symlink_to(
                     copy_root / "evidence" / "nonexistent_target.json"
@@ -3267,7 +3267,6 @@ UNBLOCKED only here
         with tempfile.TemporaryDirectory() as td:
             copy_root = Path(td) / "design_bad_suffix"
             _copy_minimal_repo_fixture(copy_root)
-            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
             toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
             toml_text = toml_path.read_text(encoding="utf-8")
             stand_block_old = 'id = "STAND.DRIVER"\n'
@@ -3614,7 +3613,6 @@ UNBLOCKED only here
         with tempfile.TemporaryDirectory() as td:
             copy_root = Path(td) / "design_missing_ta"
             _copy_minimal_repo_fixture(copy_root)
-            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
             (copy_root / check_arch_docs.TRUST_ANCHORS_REL).unlink()
             errs_missing_ta = check_arch_docs.check_repo_consistency(copy_root, mode="design")
             self.assertTrue(
@@ -3626,7 +3624,6 @@ UNBLOCKED only here
         with tempfile.TemporaryDirectory() as td:
             copy_root = Path(td) / "design_bad_suffix_no_prefix"
             _copy_minimal_repo_fixture(copy_root)
-            shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
             toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
             toml_text = toml_path.read_text(encoding="utf-8")
             stand_block_old = 'id = "STAND.DRIVER"\n'
@@ -3668,7 +3665,6 @@ UNBLOCKED only here
             with self.subTest(design_evidence=case_name), tempfile.TemporaryDirectory() as td:
                 copy_root = Path(td) / f"design_{case_name}"
                 _copy_minimal_repo_fixture(copy_root)
-                shutil.copytree(REPO_ROOT / "evidence", copy_root / "evidence")
                 toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
                 toml_text = toml_path.read_text(encoding="utf-8")
                 stand_block_old = 'id = "STAND.DRIVER"\n'
@@ -3819,6 +3815,259 @@ UNBLOCKED only here
                 errs_dup,
             )
 
+
+    def test_round12_audit_regressions(self) -> None:
+        """Round 12 audit regressions:
+        (1) Cross-container JPEG/WebP/ICO/ICNS + embedded PNG share a single LEAK_GUARD_MAX_BINARY_BYTES metadata cap;
+        (2) _normalize_asl_bytes secondary fallback strips // line comments even after an unpaired quote;
+        (3) mode="design" rejects malformed `evidence:` entries on unverified requirements;
+        (4) Negative tests for < 13 contracts, < 20 roadmap gates, and missing/contradictory v1.1 ADR docs;
+        (5) main() safely prints stderr diagnostics containing lone surrogates via backslashreplace.
+        """
+        # (1) Shared outer-container + embedded-PNG metadata budget
+        ihdr_1x1 = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+        idat_1x1 = zlib.compress(b"\x00\x10\x20\x30", level=9)
+        inner_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_1x1)
+            + _png_chunk(b"zTXt", b"note\x00\x00" + zlib.compress(b"A" * (40 * 1024)))
+            + _png_chunk(b"IDAT", idat_1x1)
+            + _png_chunk(b"IEND", b"")
+        )
+        self.assertIsNone(check_arch_docs._scan_png_compressed_metadata_for_leaks(inner_png))
+
+        # (1a) JPEG with ~30 KiB COM metadata + embedded PNG (40 KiB zTXt) + valid scan data >= 64 KiB
+        com_payload = (b"J" * (30 * 1024)) + inner_png
+        com_seg = b"\xff\xfe" + struct.pack(">H", len(com_payload) + 2) + com_payload
+        jpeg_data = (
+            b"\xff\xd8"
+            + com_seg
+            + _jpeg_sof0(height=256, width=256, nf=1)
+            + _jpeg_sos(ns=1)
+            + (b"\x11" * (40 * 1024))
+            + b"\xff\xd9"
+        )
+        self.assertGreaterEqual(len(jpeg_data), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        jpeg_budget = [0]
+        self.assertTrue(
+            check_arch_docs._is_valid_jpeg_structure(jpeg_data, check_acpi=False, metadata_budget=jpeg_budget)
+        )
+        self.assertGreaterEqual(jpeg_budget[0], 30 * 1024)
+
+        # (1b) WebP with ~30 KiB EXIF metadata + embedded PNG (40 KiB zTXt) + valid VP8 bitstream >= 64 KiB
+        exif_payload = (b"W" * (30 * 1024)) + inner_png
+        exif_pad = b"\x00" if (len(exif_payload) & 1) else b""
+        exif_chunk = b"EXIF" + struct.pack("<I", len(exif_payload)) + exif_payload + exif_pad
+        vp8_payload = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", 256, 256) + (b"\x22" * (40 * 1024))
+        vp8_pad = b"\x00" if (len(vp8_payload) & 1) else b""
+        vp8_chunk = b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload + vp8_pad
+        webp_body = b"WEBP" + exif_chunk + vp8_chunk
+        webp_data = b"RIFF" + struct.pack("<I", len(webp_body)) + webp_body
+        self.assertGreaterEqual(len(webp_data), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        webp_budget = [0]
+        self.assertTrue(
+            check_arch_docs._is_valid_webp_structure(webp_data, check_acpi=False, metadata_budget=webp_budget)
+        )
+        self.assertGreaterEqual(webp_budget[0], 30 * 1024)
+
+        # (1c) ICO with valid PNG entry (30 KiB tEXt) + valid 128x128 32bpp DIB entry embedding inner_png
+        ico_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _png_chunk(b"IHDR", ihdr_1x1)
+            + _png_chunk(b"tEXt", b"k\x00" + (b"I" * (30 * 1024)))
+            + _png_chunk(b"IDAT", idat_1x1)
+            + _png_chunk(b"IEND", b"")
+        )
+        dib_w, dib_h = 128, 128
+        dib_hdr = struct.pack("<IiiHHIIiiII", 40, dib_w, dib_h * 2, 1, 32, 0, 0, 0, 0, 0, 0)
+        xor_size = dib_w * dib_h * 4
+        and_size = ((dib_w + 31) // 32) * 4 * dib_h
+        dib_pixels = inner_png + (b"\x00" * (xor_size - len(inner_png))) + (b"\x00" * and_size)
+        ico_dib = dib_hdr + dib_pixels
+        dir_end = 6 + 2 * 16
+        ico_entry1 = struct.pack("<BBBBHHII", 1, 1, 0, 0, 1, 32, len(ico_png), dir_end)
+        ico_entry2 = struct.pack("<BBBBHHII", dib_w, dib_h, 0, 0, 1, 32, len(ico_dib), dir_end + len(ico_png))
+        ico_data = b"\x00\x00\x01\x00" + struct.pack("<H", 2) + ico_entry1 + ico_entry2 + ico_png + ico_dib
+        self.assertGreaterEqual(len(ico_data), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        ico_budget = [0]
+        self.assertTrue(
+            check_arch_docs._is_valid_ico_structure(ico_data, check_acpi=False, metadata_budget=ico_budget)
+        )
+        self.assertGreaterEqual(ico_budget[0], 30 * 1024)
+
+        # (1d) ICNS with 32 KiB ih32 legacy element (embedding inner_png) + valid 256x256 ic07 PNG >= 64 KiB
+        ih32_payload = inner_png + (b"\x33" * (32 * 1024 - len(inner_png)))
+        ih32_elem = b"ih32" + struct.pack(">I", 8 + len(ih32_payload)) + ih32_payload
+        ic07_png = _make_valid_png(128, 128, compress_level=0)
+        ic07_elem = b"ic07" + struct.pack(">I", 8 + len(ic07_png)) + ic07_png
+        icns_body = ih32_elem + ic07_elem
+        icns_data = b"icns" + struct.pack(">I", 8 + len(icns_body)) + icns_body
+        self.assertGreaterEqual(len(icns_data), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
+        icns_budget = [0]
+        self.assertTrue(
+            check_arch_docs._is_valid_icns_structure(icns_data, check_acpi=False, metadata_budget=icns_budget)
+        )
+        self.assertGreaterEqual(icns_budget[0], 32 * 1024)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "assets").mkdir()
+            cases = (
+                ("assets/cross.jpg", jpeg_data),
+                ("assets/cross.webp", webp_data),
+                ("assets/cross.ico", ico_data),
+                ("assets/cross.icns", icns_data),
+            )
+            for rel, blob in cases:
+                (repo / rel).write_bytes(blob)
+            errs_cross = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=[rel for rel, _ in cases],
+            )
+            for rel, _ in cases:
+                self.assertTrue(
+                    any(rel in e and "metadata" in e for e in errs_cross),
+                    (rel, errs_cross),
+                )
+
+        # (2) _normalize_asl_bytes secondary fallback strips // comments even after unpaired quote
+        unpaired_line_def = (
+            b'"unpaired ' + b"Definition" + b'Block // comment "\n("dsdt.aml", 2, "OEM", "TBL", 1)\n'
+        )
+        unpaired_line_ec = (
+            b'"unpaired ' + b"Operation" + b'Region // comment "\n(EC0, EmbeddedControl, 0x00, 0xFF)\n'
+        )
+        self.assertTrue(
+            check_arch_docs._has_asl_definition_block(*check_arch_docs._normalize_asl_bytes(unpaired_line_def))
+        )
+        self.assertTrue(
+            check_arch_docs._has_asl_operation_region_ec(*check_arch_docs._normalize_asl_bytes(unpaired_line_ec))
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "unpaired_line_def.txt").write_bytes(unpaired_line_def)
+            (repo / "unpaired_line_ec.txt").write_bytes(unpaired_line_ec)
+            errs_line = check_arch_docs.check_firmware_leak_guard(
+                repo,
+                tracked_files=["unpaired_line_def.txt", "unpaired_line_ec.txt"],
+            )
+            self.assertTrue(
+                any("DefinitionBlock" in e and "unpaired_line_def.txt" in e for e in errs_line),
+                errs_line,
+            )
+            self.assertTrue(
+                any("EmbeddedControl" in e and "unpaired_line_ec.txt" in e for e in errs_line),
+                errs_line,
+            )
+
+        # (3) mode="design" rejects malformed `evidence:` entry on an UNVERIFIED requirement
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "design_unverified_bad_ev"
+            _copy_minimal_repo_fixture(copy_root)
+            # Baseline minimal fixture (including copied evidence/) passes design mode
+            self.assertEqual(check_arch_docs.check_repo_consistency(copy_root, mode="design"), [])
+            toml_path = copy_root / check_arch_docs.TRACEABILITY_REL
+            toml_text = toml_path.read_text(encoding="utf-8")
+            stand_block_old = 'id = "STAND.DRIVER"\n'
+            self.assertIn(stand_block_old, toml_text)
+            head, tail = toml_text.split(stand_block_old, 1)
+            block, sep, rest = tail.partition("\n[[requirement]]")
+            self.assertIn('status = "open"', block)
+            self.assertIn('evidence_status = "required"', block)
+            block = block.replace(
+                "evidence:evidence/STAND.DRIVER.evidence.json",
+                "evidence:evidence/STAND.DRIVER.json",
+                1,
+            )
+            toml_path.write_text(head + stand_block_old + block + sep + rest, encoding="utf-8")
+            errs_unverified = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any(
+                    "Design evidence check" in e
+                    and "STAND.DRIVER" in e
+                    and "must end with `.evidence.json`" in e
+                    for e in errs_unverified
+                ),
+                errs_unverified,
+            )
+
+        # (4a) Negative test: < 13 contracts in ARCHITECTURE_CONTRACTS.md
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "few_contracts"
+            _copy_minimal_repo_fixture(copy_root)
+            contracts_path = copy_root / check_arch_docs.CONTRACTS_REL
+            contracts_path.write_text(
+                "## C01 Contract One\n## C02 Contract Two\n",
+                encoding="utf-8",
+            )
+            errs_contracts = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("expected >= 13 contracts" in e for e in errs_contracts),
+                errs_contracts,
+            )
+
+        # (4b) Negative test: < 20 roadmap gates in FINAL_ROADMAP.md
+        with tempfile.TemporaryDirectory() as td:
+            copy_root = Path(td) / "few_gates"
+            _copy_minimal_repo_fixture(copy_root)
+            roadmap_path = copy_root / check_arch_docs.ROADMAP_REL
+            roadmap_path.write_text(
+                "## G-0a Gate Zero\n## G-1 Gate One\n",
+                encoding="utf-8",
+            )
+            errs_gates = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("expected >= 20 gate headings" in e for e in errs_gates),
+                errs_gates,
+            )
+
+        # (4c) Negative tests: missing and contradictory v1.1 ADR / feasibility docs
+        v11_docs = (
+            "docs/rust/execution/decisions/ADR-15a-clock-boot-id-and-execution-ports.md",
+            "docs/rust/execution/decisions/ADR-15b-sim-runtime-numerics-and-world-snapshot.md",
+            "docs/rust/execution/decisions/ADR-16-kernel-deadman-switch-and-os-isolation.md",
+            "docs/architecture/PHASE_0B_FEASIBILITY_REPORT.md",
+        )
+        forbidden_phrase = check_arch_docs.FORBIDDEN_CONTRADICTION_PHRASES[0]
+        for rel in v11_docs:
+            with self.subTest(v11_missing=rel), tempfile.TemporaryDirectory() as td:
+                copy_root = Path(td) / "missing_v11"
+                _copy_minimal_repo_fixture(copy_root)
+                (copy_root / rel).unlink()
+                errs_missing = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+                self.assertTrue(
+                    any("Missing required v1.1 architecture doc" in e and rel in e for e in errs_missing),
+                    (rel, errs_missing),
+                )
+            with self.subTest(v11_contradiction=rel), tempfile.TemporaryDirectory() as td:
+                copy_root = Path(td) / "contradict_v11"
+                _copy_minimal_repo_fixture(copy_root)
+                doc_path = copy_root / rel
+                doc_path.write_text(
+                    doc_path.read_text(encoding="utf-8") + f"\n{forbidden_phrase}\n",
+                    encoding="utf-8",
+                )
+                errs_contra = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+                self.assertTrue(
+                    any("contains forbidden contradiction phrase" in e and rel in e for e in errs_contra),
+                    (rel, errs_contra),
+                )
+
+        # (5) main() safely prints stderr diagnostics containing lone surrogates
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                check_arch_docs,
+                "check_repo_consistency",
+                return_value=["Leak-Guard (B5): invalid path `bad\udcffname.bin`."],
+            ),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc = check_arch_docs.main(["--repo-root", str(REPO_ROOT)])
+        self.assertEqual(rc, 1)
+        stderr_out = stderr_buf.getvalue()
+        self.assertIn("\\udcff", stderr_out)
+        stderr_out.encode("utf-8")
 
 if __name__ == "__main__":
     unittest.main()

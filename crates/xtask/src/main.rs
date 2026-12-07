@@ -191,7 +191,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         "release" => {
-            let rest: Vec<String> = args.map(|s| s.to_string_lossy().into_owned()).collect();
+            let rest: Vec<String> = args
+                .map(|s| {
+                    s.into_string().map_err(|raw| {
+                        format!(
+                            "Non-UTF-8 argument not supported: {}",
+                            raw.to_string_lossy()
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let parsed = release::parse_release_args(&rest)?;
             validate_semver(&parsed.version)?;
             let root = repo_root();
@@ -325,7 +334,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "import-offline" => {
-            let rest: Vec<String> = args.map(|s| s.to_string_lossy().into_owned()).collect();
+            let rest: Vec<String> = args
+                .map(|s| {
+                    s.into_string().map_err(|raw| {
+                        format!(
+                            "Non-UTF-8 argument not supported: {}",
+                            raw.to_string_lossy()
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let parsed = maintenance::parse_import_offline_args(&rest)?;
             let report = maintenance::run_import_offline(&parsed)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -333,11 +351,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "maintenance" => {
             let sub = args
                 .next()
-                .map(|s| s.to_string_lossy().into_owned())
                 .ok_or(
-                "Usage: cargo xtask maintenance <prepare-deployment|deploy|desktop-transition> ...",
-            )?;
-            let rest: Vec<String> = args.map(|s| s.to_string_lossy().into_owned()).collect();
+                    "Usage: cargo xtask maintenance <prepare-deployment|deploy|desktop-transition> ...",
+                )?
+                .into_string()
+                .map_err(|raw| {
+                    format!(
+                        "Non-UTF-8 argument not supported: {}",
+                        raw.to_string_lossy()
+                    )
+                })?;
+            let rest: Vec<String> = args
+                .map(|s| {
+                    s.into_string().map_err(|raw| {
+                        format!(
+                            "Non-UTF-8 argument not supported: {}",
+                            raw.to_string_lossy()
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let runner = SystemCommandRunner;
             let root = repo_root();
             match sub.as_str() {
@@ -358,7 +391,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         "capture-gallery" => {
-            let rest: Vec<String> = args.map(|s| s.to_string_lossy().into_owned()).collect();
+            let rest: Vec<String> = args
+                .map(|s| {
+                    s.into_string().map_err(|raw| {
+                        format!(
+                            "Non-UTF-8 argument not supported: {}",
+                            raw.to_string_lossy()
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let root = repo_root();
             let parsed = parse_capture_gallery_args(&rest, &root)?;
             let runner = SystemCommandRunner;

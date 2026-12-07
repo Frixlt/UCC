@@ -178,6 +178,8 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 timeout=30,
             )
             self.assertTrue(preserved.is_file())
+            self.assertEqual(preserved.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(preserved.stat().st_mode & 0o777, 0o600)
             self.assertEqual(preserved.read_text(), original)
             self.assertTrue(pending.is_file())
             # Simulate pacman's retirement of the old backup-marked package file.
@@ -220,6 +222,8 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
                 timeout=30,
             )
             self.assertTrue(preserved.is_file())
+            self.assertEqual(preserved.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(preserved.stat().st_mode & 0o777, 0o600)
             self.assertTrue(pending.is_file())
             settings.unlink()
             subprocess.run(
@@ -232,6 +236,44 @@ class PackageSettingsUpgradeTest(unittest.TestCase):
             self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
             self.assertFalse(os.path.lexists(pending))
             self.assertFalse(os.path.lexists(preserved))
+
+    def test_restore_keeps_backup_when_install_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = root / 'etc/ucc/settings'
+            preserved = root / 'var/lib/ucc/package-upgrade/settings'
+            pending = root / 'var/lib/ucc/package-upgrade/pending'
+            settings.parent.mkdir(parents=True)
+            original = '{"profiles":{"personal":{"name":"Keep backup"}}}\n'
+            settings.write_text(original)
+            subprocess.run(
+                ['bash', '-c', 'set -e; source "$1"; ucc_preserve_settings "$2"',
+                 'test', str(SOURCE / 'ucc.install'), str(root)],
+                check=True,
+                timeout=30,
+            )
+            self.assertEqual(preserved.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(preserved.stat().st_mode & 0o777, 0o600)
+            settings.unlink()
+
+            result = subprocess.run(
+                [
+                    'bash', '-c',
+                    'set -e; source "$1"; '
+                    'install() { if [[ "$1" == "-d" ]]; then command install "$@"; else return 1; fi; }; '
+                    'ucc_restore_settings "$2"',
+                    'test', str(SOURCE / 'ucc.install'), str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            self.assertIn('failed to restore /etc/ucc/settings', result.stderr)
+            self.assertFalse(os.path.lexists(settings))
+            self.assertTrue(preserved.is_file())
+            self.assertEqual(preserved.read_text(), original)
+            self.assertTrue(pending.is_file())
 
     def test_preserve_and_restore_refuse_symlinks(self):
         with self.subTest(case='preserve_symlinked_settings'):

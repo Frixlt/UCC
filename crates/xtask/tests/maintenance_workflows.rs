@@ -14,9 +14,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use xtask::maintenance::{
     capture_gallery, find_duplicate_json_keys, prepare_deployment, verify_cyclonedx_sbom_json,
-    verify_gallery_output, CaptureGalleryArgs, CmdOutput, CommandRunner, DeploymentManager,
-    DesktopTransition, PrepareDeploymentArgs, DESKTOP_ACTIVATE_UNITS, DESKTOP_STOP_UNITS,
-    GALLERY_PAGES, NEW_UNITS, OLD_UNITS, PACKAGE_NAME,
+    verify_gallery_output, verify_junit_report, CaptureGalleryArgs, CmdOutput, CommandRunner,
+    DeploymentManager, DesktopTransition, PrepareDeploymentArgs, DESKTOP_ACTIVATE_UNITS,
+    DESKTOP_STOP_UNITS, GALLERY_PAGES, NEW_UNITS, OLD_UNITS, PACKAGE_NAME,
 };
 use xtask::sha256_hex;
 
@@ -323,6 +323,18 @@ fn prepare_deployment_stages_package_and_validates_junit() {
         ..args
     };
     assert!(prepare_deployment(&allowed_args, &repo_root, &runner, true).is_ok());
+
+    let mixed_failing_xml = tmp.path().join("mixed-failing.xml");
+    fs::write(
+        &mixed_failing_xml,
+        "<testsuite><testcase name=\"test_gui_audit\"><failure message=\"boom\"/></testcase><testcase name=\"test_power_policy\"><failure message=\"policy boom\"/></testcase></testsuite>",
+    )
+    .unwrap();
+    assert!(verify_junit_report(&mixed_failing_xml, true).is_err());
+
+    let empty_xml = tmp.path().join("empty.xml");
+    fs::write(&empty_xml, "<testsuite/>").unwrap();
+    assert!(verify_junit_report(&empty_xml, true).is_err());
 }
 
 #[test]
@@ -1242,7 +1254,7 @@ fn prepare_deployment_uses_offline_manifest_and_rust_import_check_fallback() {
         runtime_call.0,
         std::env::current_exe().unwrap().display().to_string()
     );
-    assert_eq!(runtime_call.1.len(), 3);
+    assert_eq!(runtime_call.1.len(), 4);
 
     let pkginfo = fs::read_to_string(args.output_dir.join("stage/.PKGINFO"))
         .expect("stage/.PKGINFO must be written");

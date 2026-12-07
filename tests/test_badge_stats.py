@@ -1443,6 +1443,29 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             self.assertIn("merge-base", stderr_text)
             self.assertIn("128", stderr_text)
 
+            stale_stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stale_stderr_buf):
+                stale_rc = badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(meta_path),
+                        "--repo-root",
+                        str(shallow_repo),
+                        "--commit-sha",
+                        head_sha,
+                        "--commit-timestamp",
+                        "1700000050",
+                        "--run-number",
+                        "11",
+                    ]
+                )
+            self.assertEqual(stale_rc, badge_stats.EXIT_STALE)
+            stale_stderr_text = stale_stderr_buf.getvalue()
+            self.assertIn("shallow", stale_stderr_text.lower())
+            self.assertIn("merge-base", stale_stderr_text)
+            self.assertIn("128", stale_stderr_text)
+
             # Invalid non-git --repo-root should exit 1 cleanly.
             not_a_repo = tmp_dir / "not_a_repo"
             not_a_repo.mkdir()
@@ -1603,6 +1626,54 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             self.assertTrue((ok_dir / "meta.json").is_file())
+
+    def test_cmd_check_freshness_rejects_invalid_metadata_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            missing_meta = tmp_dir / "does-not-exist.json"
+            invalid_cases = [
+                ("bad-sha-nonhex", "zzzzzzzzzz", "1700000500", "1"),
+                ("bad-sha-short", "123456", "1700000500", "1"),
+                ("bad-sha-long", "a" * 41, "1700000500", "1"),
+                ("bad-ts-zero", "abcdef1", "0", "1"),
+                ("bad-ts-negative", "abcdef1", "-5", "1"),
+                ("bad-run-negative", "abcdef1", "1700000500", "-1"),
+            ]
+            for label, sha, ts, run_num in invalid_cases:
+                with self.subTest(case=label):
+                    stderr_buf = io.StringIO()
+                    with contextlib.redirect_stderr(stderr_buf):
+                        rc = badge_stats.main(
+                            [
+                                "check-freshness",
+                                "--existing-meta",
+                                str(missing_meta),
+                                "--commit-sha",
+                                sha,
+                                "--commit-timestamp",
+                                ts,
+                                "--run-number",
+                                run_num,
+                            ]
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertIn("error:", stderr_buf.getvalue())
+
+            # Boundary valid values (7-char hex SHA, timestamp=1, run_number=0)
+            rc = badge_stats.main(
+                [
+                    "check-freshness",
+                    "--existing-meta",
+                    str(missing_meta),
+                    "--commit-sha",
+                    "AbCdEf1",
+                    "--commit-timestamp",
+                    "1",
+                    "--run-number",
+                    "0",
+                ]
+            )
+            self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

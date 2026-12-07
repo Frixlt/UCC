@@ -244,7 +244,7 @@ _IASL_COMMENT_RE = re.compile(
     rb'"(?:\\.|[^"\\\r\n])*"|\'(?:\\.|[^\'\\\r\n])\'|//[^\r\n]*|/\*.*?\*/',
     re.DOTALL,
 )
-_IASL_BLOCK_COMMENT_RE = re.compile(rb"/\*.*?\*/", re.DOTALL)
+_IASL_RAW_COMMENT_RE = re.compile(rb"//[^\r\n]*|/\*.*?\*/", re.DOTALL)
 _DEFINITION_BLOCK_LOWER_RE = re.compile(rb"\bdefinitionblock\s*\(")
 _OPERATION_REGION_EC_LOWER_RE = re.compile(
     rb"\boperationregion\s*\([^,)]*,\s*(?:embeddedcontrol|0x0*3|0*3)\b"
@@ -1254,22 +1254,19 @@ def _normalize_asl_bytes(data: bytes, has_nul: bool | None = None) -> tuple[byte
             lambda m: m.group(0) if m.group(0)[:1] in (b'"', b"'") else b" ",
             asl_raw,
         )
-        if b"/*" in asl_raw and (
-            (
-                b"definitionblock" in asl_raw
-                and not _has_asl_definition_block(asl_raw, asl_stripped)
-            )
-            or (
-                b"operationregion" in asl_raw
-                and not _has_asl_operation_region_ec(asl_raw, asl_stripped)
-            )
+        if (
+            b"definitionblock" in asl_raw
+            and not _has_asl_definition_block(asl_raw, asl_stripped)
+        ) or (
+            b"operationregion" in asl_raw
+            and not _has_asl_operation_region_ec(asl_raw, asl_stripped)
         ):
-            asl_block_stripped = _IASL_BLOCK_COMMENT_RE.sub(b" ", asl_raw)
+            asl_raw_stripped = _IASL_RAW_COMMENT_RE.sub(b" ", asl_raw)
             if (
-                _DEFINITION_BLOCK_LOWER_RE.search(asl_block_stripped) is not None
-                or _OPERATION_REGION_EC_LOWER_RE.search(asl_block_stripped) is not None
+                _DEFINITION_BLOCK_LOWER_RE.search(asl_raw_stripped) is not None
+                or _OPERATION_REGION_EC_LOWER_RE.search(asl_raw_stripped) is not None
             ):
-                asl_stripped = asl_stripped + b"\n" + asl_block_stripped
+                asl_stripped = asl_stripped + b"\n" + asl_raw_stripped
         return asl_raw, asl_stripped
     return asl_raw, asl_raw
 
@@ -1575,7 +1572,12 @@ ICNS_LEGACY_MAX_PAYLOAD: dict[bytes, int] = {
 }
 
 
-def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
+def _is_valid_jpeg_structure(
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    metadata_budget: list[int] | None = None,
+) -> bool:
     """Walk allowlisted JPEG markers from SOI and require valid SOF, bounded APPn/COM, SOS, and EOI at exact EOF."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
@@ -1590,7 +1592,7 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
     saw_sos = False
     saw_dnl = False
     sos_count = 0
-    metadata_bytes = 0
+    metadata_bytes = metadata_budget[0] if metadata_budget is not None else 0
     table_bytes = 0
     bitstream_bytes = 0
     while offset < total:
@@ -1611,7 +1613,11 @@ def _is_valid_jpeg_structure(data: bytes, check_acpi: bool = True) -> bool:
         if marker == 0x00 or marker == 0xD8:
             return False
         if marker == 0xD9:  # EOI
-            return offset == total and saw_sof and saw_sos
+            if offset == total and saw_sof and saw_sos:
+                if metadata_budget is not None:
+                    metadata_budget[0] = metadata_bytes + table_bytes
+                return True
+            return False
         if marker not in JPEG_ALLOWED_SEGMENT_MARKERS:
             return False
         if offset + 2 > total:
@@ -1727,7 +1733,12 @@ def _is_valid_ico_dib(data: bytes, img_offset: int, size: int) -> bool:
     return (xor_only <= size <= xor_only + 16) or (full_expected <= size <= full_expected + 64)
 
 
-def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
+def _is_valid_ico_structure(
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    metadata_budget: list[int] | None = None,
+) -> bool:
     """Validate ICONDIR header, entry bounds, entry payloads (PNG or DIB), non-overlapping spans, and EOF coverage."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
@@ -1758,7 +1769,7 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
     if (total - covered_bytes) > 64:
         return False
     decomp_budget = [PNG_MAX_DECOMPRESSED_BYTES]
-    meta_budget = [0]
+    meta_budget = [metadata_budget[0]] if metadata_budget is not None else [0]
     for start, end in spans:
         size = end - start
         if data.startswith(b"\x89PNG\r\n\x1a\n", start, end):
@@ -1774,10 +1785,17 @@ def _is_valid_ico_structure(data: bytes, check_acpi: bool = True) -> bool:
             if size > decomp_budget[0] or not _is_valid_ico_dib(data, start, size):
                 return False
             decomp_budget[0] -= size
+    if metadata_budget is not None:
+        metadata_budget[0] = meta_budget[0]
     return True
 
 
-def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
+def _is_valid_webp_structure(
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    metadata_budget: list[int] | None = None,
+) -> bool:
     """Walk WebP RIFF chunks to exact EOF, requiring allowlisted FourCCs, bounded metadata/ALPH, and valid bitstreams."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
@@ -1793,7 +1811,7 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
     anmf_count = 0
     total_anmf_bitstream = 0
     total_anmf_pixels = 0
-    metadata_bytes = 0
+    metadata_bytes = metadata_budget[0] if metadata_budget is not None else 0
     alph_bytes = 0
     seen_unique_chunks: set[bytes] = set()
     while offset < total:
@@ -1932,7 +1950,11 @@ def _is_valid_webp_structure(data: bytes, check_acpi: bool = True) -> bool:
             saw_anmf = True
             saw_bitstream = True
         offset = chunk_end
-    return saw_bitstream and offset == total
+    if not (saw_bitstream and offset == total):
+        return False
+    if metadata_budget is not None:
+        metadata_budget[0] = metadata_bytes + alph_bytes
+    return True
 
 
 JP2_ALLOWED_BOXES = frozenset({b"jP  ", b"ftyp", b"jp2h", b"jp2c"})
@@ -2122,7 +2144,12 @@ def _is_valid_jp2_structure(
     return True
 
 
-def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
+def _is_valid_icns_structure(
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    metadata_budget: list[int] | None = None,
+) -> bool:
     """Walk ICNS elements to exact EOF, requiring allowlisted Apple OSTypes and valid payloads."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
@@ -2136,7 +2163,7 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
     saw_image = False
     legacy_mask_bytes = 0
     decomp_budget = [PNG_MAX_DECOMPRESSED_BYTES]
-    meta_budget = [0]
+    meta_budget = [metadata_budget[0]] if metadata_budget is not None else [0]
     seen_ostypes: set[bytes] = set()
     while offset < total:
         if offset + 8 > total:
@@ -2200,23 +2227,33 @@ def _is_valid_icns_structure(data: bytes, check_acpi: bool = True) -> bool:
             return False
         offset = payload_end
         elem_count += 1
-    return saw_image and elem_count >= 1 and offset == total
+    if not (saw_image and elem_count >= 1 and offset == total):
+        return False
+    if metadata_budget is not None:
+        metadata_budget[0] = meta_budget[0]
+    return True
 
 
-def _has_valid_image_magic(suffix: str, data: bytes, check_acpi: bool = True) -> bool:
+def _has_valid_image_magic(
+    suffix: str,
+    data: bytes,
+    check_acpi: bool = True,
+    *,
+    metadata_budget: list[int] | None = None,
+) -> bool:
     """Validate magic bytes and structural integrity for allowlisted image extensions."""
     if check_acpi and _find_acpi_binary_signature(data) is not None:
         return False
     if suffix == ".png":
-        return _is_valid_png_structure(data, check_acpi=False)
+        return _is_valid_png_structure(data, check_acpi=False, metadata_budget=metadata_budget)
     if suffix in (".jpg", ".jpeg"):
-        return _is_valid_jpeg_structure(data, check_acpi=False)
+        return _is_valid_jpeg_structure(data, check_acpi=False, metadata_budget=metadata_budget)
     if suffix == ".webp":
-        return _is_valid_webp_structure(data, check_acpi=False)
+        return _is_valid_webp_structure(data, check_acpi=False, metadata_budget=metadata_budget)
     if suffix == ".ico":
-        return _is_valid_ico_structure(data, check_acpi=False)
+        return _is_valid_ico_structure(data, check_acpi=False, metadata_budget=metadata_budget)
     if suffix == ".icns":
-        return _is_valid_icns_structure(data, check_acpi=False)
+        return _is_valid_icns_structure(data, check_acpi=False, metadata_budget=metadata_budget)
     return False
 
 
@@ -2385,13 +2422,14 @@ def check_firmware_leak_guard(
                     f"Leak-Guard (B5): ACPI `DSDT`/`SSDT` token forbidden in cleanroom stubs: `{rel_posix}`."
                 )
         outer_png_validated = False
+        outer_meta_budget = [0]
         if is_binary and len(data) >= LEAK_GUARD_MAX_BINARY_BYTES:
             if not rel_posix.startswith(LEAK_GUARD_ALLOWED_BINARY_DIRS):
                 errors.append(
                     f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) outside allowed directories: `{rel_posix}`."
                 )
             elif suffix not in LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS or not _has_valid_image_magic(
-                suffix, data, check_acpi=False
+                suffix, data, check_acpi=False, metadata_budget=outer_meta_budget
             ):
                 errors.append(
                     f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) in allowed directory lacks allowlisted image extension/magic bytes: `{rel_posix}`."
@@ -2410,7 +2448,7 @@ def check_firmware_leak_guard(
             if png_pos != -1:
                 if outer_png_validated:
                     png_pos = 0
-                png_meta_budget = [0]
+                png_meta_budget = [0] if outer_png_validated else outer_meta_budget
                 while png_pos != -1:
                     png_meta_err = _scan_png_compressed_metadata_for_leaks(
                         data,
@@ -2623,7 +2661,7 @@ def check_repo_consistency(
                                     item_stripped = item.strip()
                                     ev_rel = _extract_signed_evidence_rel(item_stripped)
                                     if ev_rel is None:
-                                        if req_is_verified:
+                                        if req_is_verified or item_stripped.startswith("evidence:"):
                                             raw_ev = (
                                                 item_stripped[len("evidence:") :].strip()
                                                 if item_stripped.startswith("evidence:")
@@ -2888,7 +2926,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if errors:
         for err in errors:
-            print(f"error: {err}", file=sys.stderr)
+            print(
+                f"error: {err}".encode("utf-8", errors="backslashreplace").decode("utf-8"),
+                file=sys.stderr,
+            )
         return 1
     if effective_mode == "release-gate":
         print(f"Release evidence gate ({effective_target}): PASS")

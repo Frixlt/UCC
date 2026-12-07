@@ -135,8 +135,12 @@ WORK_DIR=""
 GPG_TMP=""
 PASS_FILE=""
 GPG_FPR=""
+ACTIVE_TMP_FILE=""
 
 cleanup() {
+  if [[ -n "$ACTIVE_TMP_FILE" && -f "$ACTIVE_TMP_FILE" ]]; then
+    rm -f "$ACTIVE_TMP_FILE"
+  fi
   if [[ -n "$PASS_FILE" && -f "$PASS_FILE" ]]; then
     rm -f "$PASS_FILE"
   fi
@@ -238,14 +242,18 @@ gpg_detach_sign() {
   local dir tmp_file
   dir="$(dirname "$target_file")"
   tmp_file="$(mktemp "${dir}/.tmp.XXXXXX")"
+  ACTIVE_TMP_FILE="$tmp_file"
   if ! gpg "${gpg_args[@]}" --output "$tmp_file" "$target_file"; then
     rm -f "$tmp_file"
+    ACTIVE_TMP_FILE=""
     return 1
   fi
   if ! chmod 0644 "$tmp_file" || ! mv -f "$tmp_file" "${target_file}.sig"; then
     rm -f "$tmp_file"
+    ACTIVE_TMP_FILE=""
     return 1
   fi
+  ACTIVE_TMP_FILE=""
 }
 
 atomic_write_cmd() {
@@ -255,14 +263,18 @@ atomic_write_cmd() {
   dir="$(dirname "$dest")"
   mkdir -p "$dir"
   tmp_file="$(mktemp "${dir}/.tmp.XXXXXX")"
+  ACTIVE_TMP_FILE="$tmp_file"
   if ! "$@" > "$tmp_file"; then
     rm -f "$tmp_file"
+    ACTIVE_TMP_FILE=""
     return 1
   fi
   if ! chmod 0644 "$tmp_file" || ! mv -f "$tmp_file" "$dest"; then
     rm -f "$tmp_file"
+    ACTIVE_TMP_FILE=""
     return 1
   fi
+  ACTIVE_TMP_FILE=""
 }
 
 export_public_key() {
