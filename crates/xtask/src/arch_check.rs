@@ -1070,7 +1070,7 @@ fn is_cfg_pred_test_only(pred: &str) -> bool {
     false
 }
 
-fn is_cfg_test_attribute(attr_body: &str) -> bool {
+pub(crate) fn is_cfg_test_attribute(attr_body: &str) -> bool {
     let compact: String = attr_body.chars().filter(|c| !c.is_whitespace()).collect();
     compact
         .strip_prefix("cfg(")
@@ -3635,7 +3635,8 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
     }
     match root.get("workspace_counts").and_then(Value::as_object) {
         Some(counts) if !counts.is_empty() => {
-            match counts.get("workspace_crates").and_then(Value::as_u64) {
+            let declared_workspace_crates = counts.get("workspace_crates").and_then(Value::as_u64);
+            match declared_workspace_crates {
                 Some(n) if n >= MIN_WORKSPACE_CRATES as u64 => {}
                 Some(n) => errors.push(format!(
                     "Invalid `workspace_counts.workspace_crates`: {n} < {MIN_WORKSPACE_CRATES}"
@@ -3655,6 +3656,14 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
             if let Some(crates_val) = counts.get("crates") {
                 match crates_val.as_object() {
                     Some(crates_map) if !crates_map.is_empty() => {
+                        if let Some(declared_crates) = declared_workspace_crates {
+                            let actual_crates = crates_map.len() as u64;
+                            if actual_crates != declared_crates {
+                                errors.push(format!(
+                                    "Arithmetic mismatch in `workspace_counts.workspace_crates`: declared {declared_crates} != crates.len() {actual_crates}"
+                                ));
+                            }
+                        }
                         let mut sum_rs_files = 0u64;
                         let mut sum_loc = 0u64;
                         let mut sum_tests = 0u64;
@@ -13439,27 +13448,34 @@ impl Default for SafetyLimits {
 
     #[test]
     fn r18_validate_perf_baseline_schema_checks_crate_sum_arithmetic_consistency() {
-        let consistent: Value = serde_json::from_str(
-            &valid_baseline_json().replace(
-                r#""rust_source_files": 274"#,
-                r#""rust_source_files": 5, "rust_loc": 300, "rust_tests": 12, "crates": { "a": { "rs_files": 2, "loc": 100, "tests": 5 }, "b": { "rs_files": 3, "loc": 200, "tests": 7 } }"#,
+        let ten_crates = r#"{ "c0": { "rs_files": 1, "loc": 10, "tests": 1 }, "c1": { "rs_files": 1, "loc": 20, "tests": 1 }, "c2": { "rs_files": 1, "loc": 30, "tests": 1 }, "c3": { "rs_files": 1, "loc": 40, "tests": 1 }, "c4": { "rs_files": 1, "loc": 50, "tests": 1 }, "c5": { "rs_files": 1, "loc": 60, "tests": 2 }, "c6": { "rs_files": 1, "loc": 70, "tests": 2 }, "c7": { "rs_files": 1, "loc": 80, "tests": 2 }, "c8": { "rs_files": 1, "loc": 90, "tests": 2 }, "c9": { "rs_files": 2, "loc": 100, "tests": 3 } }"#;
+        let consistent: Value = serde_json::from_str(&valid_baseline_json().replace(
+            r#""rust_source_files": 274"#,
+            &format!(
+                r#""rust_source_files": 11, "rust_loc": 550, "rust_tests": 16, "crates": {ten_crates}"#
             ),
-        )
+        ))
         .unwrap();
         let ok_errs = validate_perf_baseline_schema(&consistent);
         assert!(
             ok_errs.is_empty(),
-            "expected consistent sums to pass: {ok_errs:?}"
+            "expected consistent sums and crates.len() to pass: {ok_errs:?}"
         );
 
-        let inconsistent: Value = serde_json::from_str(
-            &valid_baseline_json().replace(
-                r#""rust_source_files": 274"#,
-                r#""rust_source_files": 9, "rust_loc": 999, "rust_tests": 99, "crates": { "a": { "rs_files": 2, "loc": 100, "tests": 5 }, "b": { "rs_files": 3, "loc": 200, "tests": 7 } }"#,
-            ),
-        )
+        let inconsistent: Value = serde_json::from_str(&valid_baseline_json().replace(
+            r#""rust_source_files": 274"#,
+            r#""rust_source_files": 9, "rust_loc": 999, "rust_tests": 99, "crates": { "a": { "rs_files": 2, "loc": 100, "tests": 5 }, "b": { "rs_files": 3, "loc": 200, "tests": 7 } }"#,
+        ))
         .unwrap();
         let bad_errs = validate_perf_baseline_schema(&inconsistent);
+        assert!(
+            bad_errs.iter().any(|e| {
+                e.contains("workspace_counts.workspace_crates")
+                    && e.contains("10")
+                    && e.contains("2")
+            }),
+            "expected workspace_crates vs crates.len() mismatch: {bad_errs:?}"
+        );
         assert!(
             bad_errs.iter().any(|e| {
                 e.contains("workspace_counts.rust_source_files")
@@ -13479,6 +13495,25 @@ impl Default for SafetyLimits {
                 e.contains("workspace_counts.rust_tests") && e.contains("99") && e.contains("12")
             }),
             "expected rust_tests mismatch: {bad_errs:?}"
+        );
+    }
+
+    #[test]
+    fn r19_validate_perf_baseline_schema_rejects_crates_len_mismatch_even_when_sums_match() {
+        let mismatched_len: Value = serde_json::from_str(
+            &valid_baseline_json().replace(
+                r#""rust_source_files": 274"#,
+                r#""rust_source_files": 5, "rust_loc": 300, "rust_tests": 12, "crates": { "a": { "rs_files": 2, "loc": 100, "tests": 5 }, "b": { "rs_files": 3, "loc": 200, "tests": 7 } }"#,
+            ),
+        )
+        .unwrap();
+        let errs = validate_perf_baseline_schema(&mismatched_len);
+        assert_eq!(errs.len(), 1, "expected only crates.len() error: {errs:?}");
+        assert!(
+            errs[0].contains("workspace_counts.workspace_crates")
+                && errs[0].contains("10")
+                && errs[0].contains("2"),
+            "unexpected error: {errs:?}"
         );
     }
 }

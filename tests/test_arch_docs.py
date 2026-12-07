@@ -4900,18 +4900,19 @@ UNBLOCKED only here
             manifest_path = art_dir / "candidate-manifest.json"
             manifest_path.write_text(json.dumps(base_manifest, indent=2), encoding="utf-8")
 
-            # Positive mock release: MUST PASS with 0 errors
+            # Positive mock release: MUST PASS with 0 errors (non-git root requires explicit expected_revision)
             errs = check_arch_docs.check_candidate_manifest(
                 root,
                 manifest_path,
                 artifacts_dir=art_dir,
                 release_version="1.2.0",
+                expected_revision=source_tree_sha,
                 verify_bin=verifier_bin,
                 trust_anchors_path=anchors_path,
             )
             self.assertEqual(errs, [], f"Positive mock release candidate manifest must pass, got: {errs}")
 
-            # Positive CLI invocation: --mode release-gate --candidate-manifest --artifacts-dir
+            # Positive CLI invocation: --mode release-gate --candidate-manifest --artifacts-dir --expected-revision
             stdout = io.StringIO()
             stderr = io.StringIO()
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -4925,6 +4926,8 @@ UNBLOCKED only here
                         str(manifest_path),
                         "--artifacts-dir",
                         str(art_dir),
+                        "--expected-revision",
+                        source_tree_sha,
                         "--trust-anchors",
                         str(anchors_path),
                         "--pqc-verifier",
@@ -5192,6 +5195,7 @@ UNBLOCKED only here
                     mut_rc_path,
                     artifacts_dir=art_dir,
                     release_version="1.2.0-rc.1",
+                    expected_revision=source_tree_sha,
                     verify_bin=verifier_bin,
                     trust_anchors_path=anchors_path,
                 )
@@ -5259,6 +5263,7 @@ UNBLOCKED only here
                     mut_no_path_file,
                     artifacts_dir=art_dir,
                     release_version="1.2.0",
+                    expected_revision=source_tree_sha,
                     verify_bin=verifier_bin,
                     trust_anchors_path=anchors_path,
                 )
@@ -5322,6 +5327,7 @@ UNBLOCKED only here
                     mut_patch_file,
                     artifacts_dir=art_dir,
                     release_version="1.2.1",
+                    expected_revision=source_tree_sha,
                     verify_bin=verifier_bin,
                     trust_anchors_path=anchors_path,
                 )
@@ -5349,6 +5355,7 @@ UNBLOCKED only here
                     mut_v2_file,
                     artifacts_dir=art_dir,
                     release_version="2.0.0",
+                    expected_revision=source_tree_sha,
                     verify_bin=verifier_bin,
                     trust_anchors_path=anchors_path,
                 )
@@ -5407,6 +5414,7 @@ UNBLOCKED only here
                         mut_comp_path,
                         artifacts_dir=art_dir,
                         release_version="1.2.0",
+                        expected_revision=source_tree_sha,
                         verify_bin=verifier_bin,
                         trust_anchors_path=anchors_path,
                     )
@@ -5843,11 +5851,13 @@ UNBLOCKED only here
             art_dir = Path(td) / "dist"
             art_dir.mkdir(parents=True)
 
+            repo_ta_doc = json.loads((root / "evidence" / "trust_anchors.json").read_text(encoding="utf-8"))
             anchors_doc = {
                 "schema_version": 3,
-                "registry_epoch": 1,
-                "trust_floor_epoch": 1,
+                "registry_epoch": max(1, int(repo_ta_doc.get("registry_epoch", 1))),
+                "trust_floor_epoch": int(repo_ta_doc.get("trust_floor_epoch", 1)),
                 "signers": [
+                    *repo_ta_doc.get("signers", []),
                     {
                         "key_id": "rc-signer-v3",
                         "algorithm": "hybrid-ed25519-ml-dsa-87",
@@ -6729,6 +6739,426 @@ UNBLOCKED only here
                     with self.assertRaises(SystemExit) as cm:
                         check_arch_docs.main(["--mode", "design", "--evidence-dir", str(td_path)])
                 self.assertEqual(cm.exception.code, 2)
+
+    def test_round19_git_diff_evidence_dir_and_gate_hardening(self) -> None:
+        """Regression tests for Round 19 (R6 + R10) findings 1-6."""
+        clean_env = check_arch_docs._clean_git_env()
+        ed_pk = "a1" * 32
+        ml_pk = "b2" * 2592
+        fp = check_arch_docs.compute_hybrid_key_fingerprint(ed_pk, ml_pk)
+        ed_sig = "11" * 64
+        ml_sig = "22" * 4627
+
+        def make_anchors(signers: list[dict] | None = None) -> dict:
+            if signers is None:
+                signers = [
+                    {
+                        "key_id": "r19-signer",
+                        "algorithm": "hybrid-ed25519-ml-dsa-87",
+                        "status": "active",
+                        "created_at_epoch": 1,
+                        "expires_at_epoch": 9999999999,
+                        "ed25519_public_key_hex": ed_pk,
+                        "ml_dsa_87_public_key_hex": ml_pk,
+                        "key_fingerprint_sha256": fp,
+                        "allowed_workflows": [".github/workflows/release.yml"],
+                    }
+                ]
+            return {
+                "schema_version": 3,
+                "registry_epoch": 10,
+                "trust_floor_epoch": 1,
+                "signers": signers,
+            }
+
+        def make_ev(rev: str, art_path: str, art_sha: str, target_release: str = "1.2.0") -> dict:
+            return {
+                "schema_version": 3,
+                "requirement_id": "M16.CORE",
+                "target_release": target_release,
+                "workflow": ".github/workflows/release.yml",
+                "status": "passed",
+                "release_revision": rev,
+                "tested_source_tree_sha": rev,
+                "artifact_path": art_path,
+                "artifact_sha256": art_sha,
+                "signer_key_id": "r19-signer",
+                "signature_algorithm": "hybrid-ed25519-ml-dsa-87",
+                "ed25519_signature_hex": ed_sig,
+                "ml_dsa_87_signature_hex": ml_sig,
+            }
+
+        def make_manifest(
+            rv: str,
+            sha: str,
+            art_sha: str,
+            rep_sha: str,
+            evidence_refs: list[str],
+        ) -> dict:
+            return {
+                "schema_version": 1,
+                "release_version": rv,
+                "source_tree_sha": sha,
+                "target_triple": "x86_64-unknown-linux-gnu",
+                "features": ["default"],
+                "toolchain": {"rust": "rustc 1.99.1", "cmake_build_type": "RelWithDebInfo"},
+                "artifacts": [
+                    {
+                        "name": "uccd",
+                        "kind": "binary",
+                        "target": "x86_64-unknown-linux-gnu",
+                        "sha256": art_sha,
+                        "path": "uccd",
+                    },
+                    {
+                        "name": "suite-report.json",
+                        "kind": "report",
+                        "target": "x86_64-unknown-linux-gnu",
+                        "sha256": rep_sha,
+                        "path": "suite-report.json",
+                    },
+                ],
+                "required_suites": [
+                    {
+                        "suite": "workspace-tests",
+                        "executable": "cargo test",
+                        "runner": "ubuntu-24.04",
+                        "passed": 10,
+                        "failed": 0,
+                        "skipped": 0,
+                        "skip_reasons": [],
+                    }
+                ],
+                "suite_report_path": "suite-report.json",
+                "evidence_refs": evidence_refs,
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # --- 1. [P1] _verify_git_evidence_only_ancestor catches submodule gitlink changes even with ignore=all & diff.relative=true ---
+            with self.subTest("p1_git_diff_catches_submodule_gitlink_change_under_ignore_all"):
+                sub_src = td_path / "sub_src"
+                sub_src.mkdir()
+                subprocess.run(["git", "init", "-q", str(sub_src)], env=clean_env, check=True)
+                subprocess.run(["git", "-C", str(sub_src), "config", "user.email", "t@example.com"], env=clean_env, check=True)
+                subprocess.run(["git", "-C", str(sub_src), "config", "user.name", "T"], env=clean_env, check=True)
+                (sub_src / "lib.rs").write_text("pub fn v() -> u32 { 1 }\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(sub_src), "add", "."], env=clean_env, check=True)
+                subprocess.run(["git", "-C", str(sub_src), "commit", "-q", "-m", "sub c1"], env=clean_env, check=True)
+
+                parent = td_path / "parent_repo"
+                parent.mkdir()
+                subprocess.run(["git", "init", "-q", str(parent)], env=clean_env, check=True)
+                subprocess.run(["git", "-C", str(parent), "config", "user.email", "t@example.com"], env=clean_env, check=True)
+                subprocess.run(["git", "-C", str(parent), "config", "user.name", "T"], env=clean_env, check=True)
+                subprocess.run(
+                    ["git", "-C", str(parent), "-c", "protocol.file.allow=always", "submodule", "add", str(sub_src), "deps/sub"],
+                    env=clean_env,
+                    check=True,
+                    capture_output=True,
+                )
+                (parent / "evidence").mkdir(exist_ok=True)
+                (parent / "evidence" / "note.txt").write_text("v1\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(parent), "add", "."], env=clean_env, check=True)
+                subprocess.run(["git", "-C", str(parent), "commit", "-q", "-m", "c1 with submodule"], env=clean_env, check=True)
+                c1 = check_arch_docs._get_git_head_revision(parent)
+                self.assertIsNotNone(c1)
+
+                # Configure submodule ignore=all and diff.relative=true inside repo config
+                subprocess.run(["git", "-C", str(parent), "config", "submodule.deps/sub.ignore", "all"], env=clean_env, check=True)
+                subprocess.run(["git", "-C", str(parent), "config", "diff.relative", "true"], env=clean_env, check=True)
+
+                # Evidence-only commit still passes even with diff.relative=true
+                (parent / "evidence" / "note.txt").write_text("v2\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(parent), "add", "evidence/note.txt"], env=clean_env, check=True)
+                subprocess.run(["git", "-C", str(parent), "commit", "-q", "-m", "c1b evidence only"], env=clean_env, check=True)
+                c1b = check_arch_docs._get_git_head_revision(parent)
+                self.assertIsNotNone(c1b)
+                self.assertTrue(
+                    check_arch_docs._verify_git_evidence_only_ancestor(parent, c1, c1b)
+                )
+
+                # Advance submodule commit and update gitlink in parent (no other file changed)
+                (sub_src / "lib.rs").write_text("pub fn v() -> u32 { 2 }\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(sub_src), "add", "lib.rs"], env=clean_env, check=True)
+                subprocess.run(["git", "-C", str(sub_src), "commit", "-q", "-m", "sub c2"], env=clean_env, check=True)
+                subprocess.run(
+                    ["git", "-C", str(parent / "deps" / "sub"), "pull", "-q", "origin", "HEAD"],
+                    env=clean_env,
+                    check=True,
+                )
+                subprocess.run(["git", "-C", str(parent), "add", "deps/sub"], env=clean_env, check=True)
+                subprocess.run(["git", "-C", str(parent), "commit", "-q", "-m", "c2 submodule gitlink bump"], env=clean_env, check=True)
+                c2 = check_arch_docs._get_git_head_revision(parent)
+                self.assertIsNotNone(c2)
+                self.assertFalse(
+                    check_arch_docs._verify_git_evidence_only_ancestor(parent, c1, c2),
+                    "Submodule gitlink change must NOT be hidden by submodule.<name>.ignore=all",
+                )
+
+            # --- 2. [P3] _verify_git_evidence_only_ancestor fails closed cleanly on non-UTF-8 paths ---
+            with self.subTest("p3_git_diff_non_utf8_path_fails_closed_without_crash"):
+                fake_anc = subprocess.CompletedProcess(["git"], 0, stdout="", stderr="")
+                fake_diff = subprocess.CompletedProcess(["git"], 0, stdout=b"src/\xffbad.rs\x00", stderr=b"")
+                with mock.patch.object(check_arch_docs.subprocess, "run", side_effect=[fake_anc, fake_diff]):
+                    ok_bytes = check_arch_docs._verify_git_evidence_only_ancestor(
+                        td_path, "1" * 40, "2" * 40
+                    )
+                self.assertFalse(ok_bytes)
+
+                with mock.patch.object(
+                    check_arch_docs.subprocess,
+                    "run",
+                    side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+                ):
+                    ok_exc = check_arch_docs._verify_git_evidence_only_ancestor(
+                        td_path, "3" * 40, "4" * 40
+                    )
+                self.assertFalse(ok_exc)
+
+            # --- 3. [P1] --evidence-dir artifact precedence over stale in-repo artifact + flat layout + candidate manifest ---
+            rev = "a" * 40
+            repo_art = td_path / "repo_art"
+            (repo_art / "evidence" / "artifacts").mkdir(parents=True)
+            # Stale in-repo artifact with OLD bytes
+            (repo_art / "evidence" / "artifacts" / "run.log").write_bytes(b"STALE-IN-REPO-LOG\n")
+
+            fresh_log_bytes = b"FRESH-OUT-OF-BAND-LOG\n"
+            fresh_log_sha = hashlib.sha256(fresh_log_bytes).hexdigest()
+
+            art_dir = td_path / "dist_r19"
+            art_dir.mkdir()
+            bin_bytes = b"UCC-BIN-R19\n"
+            (art_dir / "uccd").write_bytes(bin_bytes)
+            bin_sha = hashlib.sha256(bin_bytes).hexdigest()
+            rep_bytes = (
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "suites": [{"name": "workspace-tests", "passed": 10, "failed": 0, "skipped": 0}],
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+            (art_dir / "suite-report.json").write_bytes(rep_bytes)
+            rep_sha = hashlib.sha256(rep_bytes).hexdigest()
+
+            ta_r19 = td_path / "ta_r19.json"
+            ta_r19.write_text(json.dumps(make_anchors()), encoding="utf-8")
+            anchors_map, a_errs = check_arch_docs._load_trust_anchors(ta_r19)
+            self.assertEqual(a_errs, [], a_errs)
+
+            ev_obj = make_ev(rev, "evidence/artifacts/run.log", fresh_log_sha, target_release="1.2.0")
+            m_r19 = make_manifest("1.2.0", rev, bin_sha, rep_sha, evidence_refs=["evidence/M16.CORE.evidence.json"])
+            m_r19_path = art_dir / "manifest_r19.json"
+            m_r19_path.write_text(json.dumps(m_r19), encoding="utf-8")
+
+            with mock.patch.object(
+                check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, None)
+            ):
+                # 3a. Nested evidence_dir layout takes precedence over stale in-repo artifact
+                with self.subTest("p1_evidence_dir_nested_artifact_precedence"):
+                    oob_nested = td_path / "oob_nested"
+                    (oob_nested / "evidence" / "artifacts").mkdir(parents=True)
+                    (oob_nested / "evidence" / "M16.CORE.evidence.json").write_text(
+                        json.dumps(ev_obj), encoding="utf-8"
+                    )
+                    (oob_nested / "evidence" / "artifacts" / "run.log").write_bytes(fresh_log_bytes)
+
+                    errs_signed = check_arch_docs._verify_signed_evidence_record(
+                        req_id="M16.CORE",
+                        req_rank=check_arch_docs.RELEASE_ORDER["1.2.0"],
+                        target_release="1.2.0",
+                        target_rank=check_arch_docs.RELEASE_ORDER["1.2.0"],
+                        evidence_rel="evidence/M16.CORE.evidence.json",
+                        repo_root=repo_art,
+                        anchors=anchors_map,
+                        expected_revision=rev,
+                        has_git=False,
+                        git_cache={},
+                        evidence_dir=oob_nested,
+                    )
+                    self.assertEqual(errs_signed, [], errs_signed)
+
+                    errs_cand = check_arch_docs.check_candidate_manifest(
+                        repo_art,
+                        m_r19_path,
+                        artifacts_dir=art_dir,
+                        release_version="1.2.0",
+                        expected_revision=rev,
+                        trust_anchors_path=ta_r19,
+                        gate_mode="release-gate",
+                        evidence_dir=oob_nested,
+                    )
+                    self.assertEqual(errs_cand, [], errs_cand)
+
+                # 3b. Flat evidence_dir layout (artifacts/run.log without leading evidence/)
+                with self.subTest("p1_evidence_dir_flat_artifact_layout"):
+                    oob_flat = td_path / "oob_flat"
+                    (oob_flat / "artifacts").mkdir(parents=True)
+                    (oob_flat / "M16.CORE.evidence.json").write_text(json.dumps(ev_obj), encoding="utf-8")
+                    (oob_flat / "artifacts" / "run.log").write_bytes(fresh_log_bytes)
+
+                    errs_signed_flat = check_arch_docs._verify_signed_evidence_record(
+                        req_id="M16.CORE",
+                        req_rank=check_arch_docs.RELEASE_ORDER["1.2.0"],
+                        target_release="1.2.0",
+                        target_rank=check_arch_docs.RELEASE_ORDER["1.2.0"],
+                        evidence_rel="evidence/M16.CORE.evidence.json",
+                        repo_root=repo_art,
+                        anchors=anchors_map,
+                        expected_revision=rev,
+                        has_git=False,
+                        git_cache={},
+                        evidence_dir=oob_flat,
+                    )
+                    self.assertEqual(errs_signed_flat, [], errs_signed_flat)
+
+                    errs_cand_flat = check_arch_docs.check_candidate_manifest(
+                        repo_art,
+                        m_r19_path,
+                        artifacts_dir=art_dir,
+                        release_version="1.2.0",
+                        expected_revision=rev,
+                        trust_anchors_path=ta_r19,
+                        gate_mode="release-gate",
+                        evidence_dir=oob_flat,
+                    )
+                    self.assertEqual(errs_cand_flat, [], errs_cand_flat)
+
+                # 3c. Symlinked artifact inside evidence_dir is rejected (disallow_symlink=True)
+                with self.subTest("p1_evidence_dir_symlink_artifact_rejected"):
+                    oob_sym = td_path / "oob_sym"
+                    (oob_sym / "artifacts").mkdir(parents=True)
+                    outside_log = td_path / "outside_run.log"
+                    outside_log.write_bytes(fresh_log_bytes)
+                    (oob_sym / "M16.CORE.evidence.json").write_text(json.dumps(ev_obj), encoding="utf-8")
+                    (oob_sym / "artifacts" / "run.log").symlink_to(outside_log)
+
+                    # Symlink in evidence_dir must not be followed; fallback hits stale repo file -> SHA mismatch
+                    errs_sym = check_arch_docs.check_candidate_manifest(
+                        repo_art,
+                        m_r19_path,
+                        artifacts_dir=art_dir,
+                        release_version="1.2.0",
+                        expected_revision=rev,
+                        trust_anchors_path=ta_r19,
+                        gate_mode="release-gate",
+                        evidence_dir=oob_sym,
+                    )
+                    self.assertTrue(
+                        any("SHA-256 mismatch" in e or "does not exist" in e for e in errs_sym),
+                        errs_sym,
+                    )
+
+                # --- 4. [P2] check_candidate_manifest fails closed without .git and without expected_revision ---
+                with self.subTest("p2_candidate_manifest_non_git_without_expected_revision_fails_closed"):
+                    self.assertFalse((repo_art / ".git").exists())
+                    errs_no_git_ga = check_arch_docs.check_candidate_manifest(
+                        repo_art,
+                        m_r19_path,
+                        artifacts_dir=art_dir,
+                        release_version="1.2.0",
+                        expected_revision=None,
+                        trust_anchors_path=ta_r19,
+                        gate_mode="release-gate",
+                        evidence_dir=td_path / "oob_nested",
+                    )
+                    self.assertTrue(
+                        any("without a Git repository or explicit `--expected-revision`" in e for e in errs_no_git_ga),
+                        errs_no_git_ga,
+                    )
+
+                    m_rc = make_manifest("1.2.0-rc.1", rev, bin_sha, rep_sha, evidence_refs=[])
+                    m_rc_path = art_dir / "manifest_rc_r19.json"
+                    m_rc_path.write_text(json.dumps(m_rc), encoding="utf-8")
+                    errs_no_git_rc = check_arch_docs.check_candidate_manifest(
+                        repo_art,
+                        m_rc_path,
+                        artifacts_dir=art_dir,
+                        release_version="1.2.0-rc.1",
+                        expected_revision=None,
+                        gate_mode="rc-gate",
+                    )
+                    self.assertTrue(
+                        any("without a Git repository or explicit `--expected-revision`" in e for e in errs_no_git_rc),
+                        errs_no_git_rc,
+                    )
+
+                # --- 5. [P2] --mode release-gate rejects prerelease manifest (even with empty evidence_refs) ---
+                with self.subTest("p2_release_gate_rejects_prerelease_manifest"):
+                    m_rc = make_manifest("1.2.0-rc.1", rev, bin_sha, rep_sha, evidence_refs=[])
+                    m_rc_path = art_dir / "manifest_rc_reject.json"
+                    m_rc_path.write_text(json.dumps(m_rc), encoding="utf-8")
+
+                    errs_pre_ga = check_arch_docs.check_candidate_manifest(
+                        repo_art,
+                        m_rc_path,
+                        artifacts_dir=art_dir,
+                        expected_revision=rev,
+                        gate_mode="release-gate",
+                    )
+                    self.assertTrue(
+                        any("prerelease" in e and "release-gate" in e and "rc-gate" in e for e in errs_pre_ga),
+                        errs_pre_ga,
+                    )
+
+                    # CLI --mode release-gate with prerelease manifest must also exit non-zero
+                    out_buf, err_buf = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                        rc_pre = check_arch_docs.main(
+                            [
+                                "--repo-root", str(repo_art),
+                                "--mode", "release-gate",
+                                "--candidate-manifest", str(m_rc_path),
+                                "--artifacts-dir", str(art_dir),
+                                "--expected-revision", rev,
+                            ]
+                        )
+                    self.assertNotEqual(rc_pre, 0)
+                    self.assertIn("prerelease", err_buf.getvalue())
+
+                    # Same prerelease manifest passes under rc-gate
+                    errs_pre_rc = check_arch_docs.check_candidate_manifest(
+                        repo_art,
+                        m_rc_path,
+                        artifacts_dir=art_dir,
+                        expected_revision=rev,
+                        gate_mode="rc-gate",
+                    )
+                    self.assertEqual(errs_pre_rc, [], errs_pre_rc)
+
+            # --- 6. [P2] check_repo_consistency honors trust_anchors_path in rc-gate ---
+            with self.subTest("p2_rc_gate_honors_trust_anchors_path"):
+                full_repo = td_path / "full_repo_ta"
+                _copy_minimal_repo_fixture(full_repo)
+                orig_ta_text = (full_repo / "evidence" / "trust_anchors.json").read_text(encoding="utf-8")
+                ext_valid_ta = td_path / "ext_valid_ta.json"
+                ext_valid_ta.write_text(orig_ta_text, encoding="utf-8")
+
+                # Break in-repo trust_anchors.json; passing valid external trust_anchors_path MUST succeed
+                (full_repo / "evidence" / "trust_anchors.json").write_text("{corrupt json", encoding="utf-8")
+                errs_with_ext = check_arch_docs.check_repo_consistency(
+                    full_repo,
+                    mode="rc-gate",
+                    trust_anchors_path=ext_valid_ta,
+                )
+                self.assertEqual(errs_with_ext, [], errs_with_ext)
+
+                # Restore valid in-repo trust_anchors.json; passing broken external trust_anchors_path MUST fail
+                (full_repo / "evidence" / "trust_anchors.json").write_text(orig_ta_text, encoding="utf-8")
+                ext_bad_ta = td_path / "ext_bad_ta.json"
+                ext_bad_ta.write_text("{corrupt external", encoding="utf-8")
+                errs_with_bad_ext = check_arch_docs.check_repo_consistency(
+                    full_repo,
+                    mode="rc-gate",
+                    trust_anchors_path=ext_bad_ta,
+                )
+                self.assertTrue(
+                    any("trust anchors" in e.lower() or "json" in e.lower() for e in errs_with_bad_ext),
+                    errs_with_bad_ext,
+                )
 
 if __name__ == "__main__":
     unittest.main()

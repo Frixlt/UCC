@@ -1359,6 +1359,19 @@ fn tokenize_rust_wiring(src: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
+        if i + 2 < len
+            && b == b'r'
+            && bytes[i + 1] == b'#'
+            && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
+        {
+            let start = i;
+            i += 3;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(&src[start + 2..i]);
+            continue;
+        }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             i += 1;
@@ -1498,6 +1511,394 @@ fn parse_traceability_v1_2_0(content: &str) -> TraceabilityReleaseSummary {
     summary
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_excluded_test_mod_path(
+    norm_path: &Path,
+    excluded_files: &BTreeSet<PathBuf>,
+    excluded_dirs: &BTreeSet<PathBuf>,
+) -> bool {
+    excluded_files.contains(norm_path) || excluded_dirs.iter().any(|dir| norm_path.starts_with(dir))
+}
+
+fn skip_rust_string_or_char(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if i >= len {
+        return None;
+    }
+    // Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+    let raw_start = if bytes[i] == b'r' {
+        Some(i + 1)
+    } else if matches!(bytes[i], b'b' | b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+        Some(i + 2)
+    } else {
+        None
+    };
+    if let Some(mut j) = raw_start {
+        let mut hashes = 0usize;
+        while j < len && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j < len && bytes[j] == b'"' {
+            j += 1;
+            while j < len {
+                if bytes[j] == b'"' {
+                    let mut k = j + 1;
+                    let mut h = 0usize;
+                    while h < hashes && k < len && bytes[k] == b'#' {
+                        h += 1;
+                        k += 1;
+                    }
+                    if h == hashes {
+                        return Some(k);
+                    }
+                }
+                j += 1;
+            }
+            return Some(len);
+        }
+    }
+    // Standard / byte / C string literals: "...", b"...", c"..."
+    let str_start = if bytes[i] == b'"' {
+        Some(i + 1)
+    } else if matches!(bytes[i], b'b' | b'c') && i + 1 < len && bytes[i + 1] == b'"' {
+        Some(i + 2)
+    } else {
+        None
+    };
+    if let Some(mut j) = str_start {
+        while j < len {
+            if bytes[j] == b'\\' {
+                j = (j + 2).min(len);
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return Some(len);
+    }
+    // Char / byte char literals (distinguishing lifetimes like `'a`)
+    let char_start = if bytes[i] == b'\'' {
+        Some(i + 1)
+    } else if bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
+        Some(i + 2)
+    } else {
+        None
+    };
+    if let Some(j) = char_start {
+        if j < len && bytes[j] == b'\\' {
+            let mut k = j + 2;
+            while k < len && bytes[k] != b'\'' && bytes[k] != b'\n' {
+                k += 1;
+            }
+            if k < len && bytes[k] == b'\'' {
+                return Some(k + 1);
+            }
+        } else if j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+            let mut k = j + 1;
+            while k < len && (bytes[k] & 0b1100_0000) == 0b1000_0000 {
+                k += 1;
+            }
+            if k < len && bytes[k] == b'\'' {
+                return Some(k + 1);
+            }
+        }
+    }
+    None
+}
+
+fn find_matching_bracket(bytes: &[u8], open_bracket: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut i = open_bracket + 1;
+    let mut depth = 1usize;
+    while i < len {
+        if let Some(next) = skip_rust_string_or_char(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_paren(bytes: &[u8], open_paren: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut i = open_paren + 1;
+    let mut depth = 1usize;
+    while i < len {
+        if let Some(next) = skip_rust_string_or_char(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_path_attr_value(attr_body: &str) -> Option<String> {
+    let trimmed = attr_body.trim();
+    let rest = trimmed.strip_prefix("path")?;
+    if rest
+        .as_bytes()
+        .first()
+        .is_some_and(|b| is_ident_continue(*b))
+    {
+        return None;
+    }
+    let val = rest.trim_start().strip_prefix('=')?.trim();
+    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    if let Some(raw_rest) = val.strip_prefix('r') {
+        let hashes = raw_rest.bytes().take_while(|&b| b == b'#').count();
+        let after_hashes = &raw_rest[hashes..];
+        if let Some(after_open) = after_hashes.strip_prefix('"') {
+            let suffix = format!("\"{}", "#".repeat(hashes));
+            if let Some(inner) = after_open.strip_suffix(&suffix) {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn collect_cfg_test_out_of_line_mod_targets(
+    parent_file: &Path,
+    comment_stripped: &str,
+    force_all_mods_test: bool,
+    excluded_files: &mut BTreeSet<PathBuf>,
+    excluded_dirs: &mut BTreeSet<PathBuf>,
+) -> bool {
+    let mut changed = false;
+    let file_base_dir = {
+        let parent_dir = parent_file.parent().unwrap_or_else(|| Path::new(""));
+        match parent_file.file_name().and_then(|s| s.to_str()) {
+            Some("lib.rs" | "main.rs" | "mod.rs") => parent_dir.to_path_buf(),
+            _ => parent_dir.join(parent_file.file_stem().unwrap_or_default()),
+        }
+    };
+
+    let bytes = comment_stripped.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut inline_mod_stack: Vec<(usize, String, bool)> = Vec::new();
+    let mut file_is_cfg_test = force_all_mods_test;
+    let mut pending_cfg_test = false;
+    let mut pending_path: Option<String> = None;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            let after_hash = skip_ws(bytes, i + 1);
+            if after_hash < len && bytes[after_hash] == b'!' {
+                let open = skip_ws(bytes, after_hash + 1);
+                if open < len && bytes[open] == b'[' {
+                    if let Some(close) = find_matching_bracket(bytes, open) {
+                        let attr_body = &comment_stripped[open + 1..close];
+                        if arch_check::is_cfg_test_attribute(attr_body.trim()) {
+                            if brace_depth == 0 {
+                                file_is_cfg_test = true;
+                            } else if let Some(top) = inline_mod_stack.last_mut() {
+                                if brace_depth == top.0 + 1 {
+                                    top.2 = true;
+                                }
+                            }
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            } else if after_hash < len && bytes[after_hash] == b'[' {
+                if let Some(close) = find_matching_bracket(bytes, after_hash) {
+                    let attr_body = &comment_stripped[after_hash + 1..close];
+                    if arch_check::is_cfg_test_attribute(attr_body.trim()) {
+                        pending_cfg_test = true;
+                    } else if let Some(p) = parse_path_attr_value(attr_body) {
+                        pending_path = Some(p);
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+            pending_cfg_test = false;
+            pending_path = None;
+            i += 1;
+            continue;
+        }
+        if let Some(next) = skip_rust_string_or_char(bytes, i) {
+            pending_cfg_test = false;
+            pending_path = None;
+            i = next;
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            pending_cfg_test = false;
+            pending_path = None;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            while inline_mod_stack
+                .last()
+                .is_some_and(|(d, _, _)| *d >= brace_depth)
+            {
+                inline_mod_stack.pop();
+            }
+            pending_cfg_test = false;
+            pending_path = None;
+            i += 1;
+            continue;
+        }
+        if is_ident_start(b) {
+            let is_raw =
+                i + 2 < len && b == b'r' && bytes[i + 1] == b'#' && is_ident_start(bytes[i + 2]);
+            if let Some((ident, end)) = read_rust_ident(bytes, i) {
+                if !is_raw && ident == "pub" {
+                    let p = skip_ws(bytes, end);
+                    if p < len && bytes[p] == b'(' {
+                        if let Some(close) = find_matching_paren(bytes, p) {
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+                if !is_raw && ident == "mod" {
+                    let p_name = skip_ws(bytes, end);
+                    if let Some((mod_name, after_name)) = read_rust_ident(bytes, p_name) {
+                        let p_after = skip_ws(bytes, after_name);
+                        if p_after < len && bytes[p_after] == b';' {
+                            let is_test = pending_cfg_test
+                                || file_is_cfg_test
+                                || inline_mod_stack.iter().any(|(_, _, t)| *t);
+                            if is_test {
+                                let mut dir = file_base_dir.clone();
+                                for (_, seg, _) in &inline_mod_stack {
+                                    dir.push(seg);
+                                }
+                                if let Some(path_attr) = pending_path.take() {
+                                    let target = normalize_lexical_path(&dir.join(path_attr));
+                                    changed |= excluded_files.insert(target.clone());
+                                    if target.file_name().and_then(|s| s.to_str()) == Some("mod.rs")
+                                    {
+                                        if let Some(p) = target.parent() {
+                                            changed |= excluded_dirs.insert(p.to_path_buf());
+                                        }
+                                    } else if target.extension().and_then(|s| s.to_str())
+                                        == Some("rs")
+                                    {
+                                        changed |= excluded_dirs.insert(target.with_extension(""));
+                                    }
+                                } else {
+                                    changed |= excluded_files.insert(normalize_lexical_path(
+                                        &dir.join(format!("{mod_name}.rs")),
+                                    ));
+                                    changed |= excluded_dirs
+                                        .insert(normalize_lexical_path(&dir.join(mod_name)));
+                                }
+                            }
+                            pending_cfg_test = false;
+                            pending_path = None;
+                            i = p_after + 1;
+                            continue;
+                        } else if p_after < len && bytes[p_after] == b'{' {
+                            inline_mod_stack.push((
+                                brace_depth,
+                                mod_name.to_string(),
+                                pending_cfg_test,
+                            ));
+                            brace_depth += 1;
+                            pending_cfg_test = false;
+                            pending_path = None;
+                            i = p_after + 1;
+                            continue;
+                        }
+                    }
+                }
+                pending_cfg_test = false;
+                pending_path = None;
+                i = end;
+                continue;
+            }
+        }
+        pending_cfg_test = false;
+        pending_path = None;
+        i += 1;
+    }
+
+    changed
+}
+
 /// Checks production wiring of M16/Windows subsystems in `crates/uccd/src/` and
 /// `v1.2.0` requirement closure in `docs/architecture/REQUIREMENTS_TRACEABILITY.toml` (F-30).
 pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
@@ -1516,7 +1917,7 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
     }
 
     files.sort();
-    let mut cleaned_files: Vec<(String, String)> = Vec::new();
+    let mut raw_files: Vec<(PathBuf, String, String)> = Vec::new();
     for file in &files {
         let rel = file
             .strip_prefix(repo_root)
@@ -1524,13 +1925,45 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
             .to_string_lossy()
             .replace('\\', "/");
         match fs::read_to_string(file) {
-            Ok(content) => {
-                // Strip comments, strings, and `#[cfg(test)]` blocks so only production callers count.
-                let cleaned = preprocess_rust_source(&content, true, true);
-                cleaned_files.push((rel, cleaned));
-            }
+            Ok(content) => raw_files.push((normalize_lexical_path(file), rel, content)),
             Err(err) => errors.push(format!("{rel}: failed reading file: {err}")),
         }
+    }
+
+    // Detect out-of-line `#[cfg(test)]` / `#[cfg(all(test, ...))]` `mod <name>;` declarations
+    // (including optional `#[path = "..."]`) and exclude their child files and directory trees.
+    let mut excluded_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut excluded_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let comment_stripped_files: Vec<String> = raw_files
+        .iter()
+        .map(|(_, _, content)| preprocess_rust_source(content, false, false))
+        .collect();
+    loop {
+        let mut changed = false;
+        for ((norm_path, _, _), stripped) in raw_files.iter().zip(comment_stripped_files.iter()) {
+            let already_excluded =
+                is_excluded_test_mod_path(norm_path, &excluded_files, &excluded_dirs);
+            changed |= collect_cfg_test_out_of_line_mod_targets(
+                norm_path,
+                stripped,
+                already_excluded,
+                &mut excluded_files,
+                &mut excluded_dirs,
+            );
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut cleaned_files: Vec<(String, String)> = Vec::new();
+    for (norm_path, rel, content) in &raw_files {
+        if is_excluded_test_mod_path(norm_path, &excluded_files, &excluded_dirs) {
+            continue;
+        }
+        // Strip comments, strings, and `#[cfg(test)]` blocks so only production callers count.
+        let cleaned = preprocess_rust_source(content, true, true);
+        cleaned_files.push((rel.clone(), cleaned));
     }
 
     // 1. ProfileTxEngine::execute in crates/uccd/src/
@@ -1541,8 +1974,8 @@ pub fn run_wiring_check(repo_root: &Path) -> WiringCheckReport {
             cleaned,
             &[
                 "ProfileTxEngine::execute",
-                "tx_engine.execute(",
-                "tx_engine().execute(",
+                "tx_engine.execute",
+                "tx_engine().execute",
             ],
         );
         if c > 0 {
@@ -5617,6 +6050,172 @@ pub fn wired(&self, tx: Tx) {
                 ],
             ),
             1
+        );
+    }
+
+    #[test]
+    fn r19_wiring_check_excludes_out_of_line_cfg_test_mod_files_and_dirs() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("crates/uccd/src/nested_tests")).unwrap();
+        fs::create_dir_all(tmp.path().join("docs/architecture")).unwrap();
+
+        fs::write(
+            tmp.path().join("crates/uccd/src/lib.rs"),
+            r#"
+#[cfg(test)]
+mod wiring_tests;
+
+#[cfg(all(test, unix))]
+mod nested_tests;
+
+#[path = "custom_path_tests.rs"]
+#[cfg(test)]
+pub(crate) mod custom_mod;
+
+pub fn prod_noop() {}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("crates/uccd/src/wiring_tests.rs"),
+            r#"
+fn test_tx() {
+    let _ = ProfileTxEngine::execute;
+    let _ = tx_engine.execute(plan);
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("crates/uccd/src/nested_tests/mod.rs"),
+            r#"
+mod sub;
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("crates/uccd/src/nested_tests/sub.rs"),
+            r#"
+fn helper() {
+    let _ = controllers::CoolingController::new();
+    let _ = HardwareArbiter::execute_sync;
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("crates/uccd/src/custom_path_tests.rs"),
+            r#"
+fn custom_helper() {
+    let _ = ProfileTxEngine::execute;
+}
+"#,
+        )
+        .unwrap();
+        fs::write(tmp.path().join("crates/uccd/src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            tmp.path().join(REQUIREMENTS_TRACEABILITY_REL_PATH),
+            r#"
+[[requirement]]
+id = "M16.CORE"
+release = "1.2.0"
+status = "verified"
+"#,
+        )
+        .unwrap();
+
+        let rep = run_wiring_check(tmp.path());
+        assert!(
+            !rep.passed,
+            "test-only out-of-line modules must not satisfy wiring: {rep:#?}"
+        );
+        assert_eq!(rep.status, "INTEGRATION_BLOCKED");
+        assert!(
+            rep.targets.iter().all(|t| t.production_callers == 0),
+            "expected 0 production callers across all targets: {:#?}",
+            rep.targets
+        );
+    }
+
+    #[test]
+    fn r19_wiring_check_target1_matches_turbofish_and_rejects_execute_other() {
+        let turbofish_code = r#"
+pub fn wired(&self, tx: Tx) {
+    let _ = self.tx_engine.execute::<Plan>(tx);
+    let _ = self.tx_engine().execute::<Plan>(tx);
+    let _ = self.tx_engine.execute_other(tx);
+    let _ = self.tx_engine().execute_other(tx);
+}
+"#;
+        assert_eq!(
+            count_pattern_occurrences(
+                turbofish_code,
+                &[
+                    "ProfileTxEngine::execute",
+                    "tx_engine.execute",
+                    "tx_engine().execute",
+                ],
+            ),
+            2,
+            "turbofish execute::<Plan> calls must match while execute_other must be rejected"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("crates/uccd/src")).unwrap();
+        fs::create_dir_all(tmp.path().join("docs/architecture")).unwrap();
+        fs::write(
+            tmp.path().join("crates/uccd/src/facade.rs"),
+            r#"
+pub fn apply(&self, tx: Tx) {
+    let _ = self.tx_engine.execute::<Plan>(tx);
+    let _ = self.tx_engine.execute_other(tx);
+}
+"#,
+        )
+        .unwrap();
+        fs::write(tmp.path().join("crates/uccd/src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            tmp.path().join(REQUIREMENTS_TRACEABILITY_REL_PATH),
+            r#"
+[[requirement]]
+id = "M16.CORE"
+release = "1.2.0"
+status = "verified"
+"#,
+        )
+        .unwrap();
+
+        let rep = run_wiring_check(tmp.path());
+        assert_eq!(rep.targets[0].symbol, "ProfileTxEngine::execute");
+        assert_eq!(rep.targets[0].production_callers, 1);
+        assert!(rep.targets[0].wired);
+    }
+
+    #[test]
+    fn r19_tokenize_rust_wiring_supports_raw_identifiers() {
+        assert_eq!(
+            tokenize_rust_wiring("self.r#tx_engine.r#execute::<Plan>(tx)"),
+            vec![
+                "self",
+                ".",
+                "tx_engine",
+                ".",
+                "execute",
+                "::",
+                "<",
+                "Plan",
+                ">",
+                "(",
+                "tx",
+                ")"
+            ]
+        );
+        assert_eq!(
+            count_pattern_occurrences(
+                "let _ = self.r#tx_engine.r#execute(tx); let _ = r#controllers::CoolingController::new();",
+                &["tx_engine.execute", "controllers::"],
+            ),
+            2
         );
     }
 }

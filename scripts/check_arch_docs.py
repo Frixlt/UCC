@@ -1019,6 +1019,63 @@ def _resolve_evidence_file(
     return in_repo, False
 
 
+def _resolve_evidence_artifact_file(
+    repo_root: Path,
+    art_rel: str,
+    *,
+    evidence_dir: Path | None,
+    from_evidence_dir: bool,
+    artifacts_dir: Path | None = None,
+    prefer_artifacts_dir: bool = False,
+) -> Path | None:
+    """Resolve an artifact referenced by a signed evidence record.
+
+    When the evidence record came from out-of-band `evidence_dir`, check `evidence_dir`
+    FIRST (trying both `art_rel` and `art_rel.removeprefix("evidence/")`, always with
+    `disallow_symlink=True`) so out-of-band artifacts take precedence over stale in-repo
+    files. Otherwise (or if not found in `evidence_dir`), fall back to `artifacts_dir`
+    and `repo_root` matching existing precedence and symlink checks.
+    """
+    if from_evidence_dir and evidence_dir is not None:
+        oob = _resolve_repo_relative_file(evidence_dir, art_rel, disallow_symlink=True)
+        if oob is not None:
+            return oob
+        if art_rel.startswith("evidence/"):
+            oob_flat = _resolve_repo_relative_file(
+                evidence_dir, art_rel.removeprefix("evidence/"), disallow_symlink=True
+            )
+            if oob_flat is not None:
+                return oob_flat
+
+    if prefer_artifacts_dir and artifacts_dir is not None:
+        art_path = _resolve_repo_relative_file(artifacts_dir, art_rel)
+        if art_path is not None:
+            return art_path
+        art_path = _resolve_repo_relative_file(repo_root, art_rel)
+        if art_path is not None:
+            return art_path
+    else:
+        art_path = _resolve_repo_relative_file(repo_root, art_rel)
+        if art_path is not None:
+            return art_path
+        if artifacts_dir is not None:
+            art_path = _resolve_repo_relative_file(artifacts_dir, art_rel)
+            if art_path is not None:
+                return art_path
+
+    if not from_evidence_dir and evidence_dir is not None:
+        oob = _resolve_repo_relative_file(evidence_dir, art_rel, disallow_symlink=True)
+        if oob is not None:
+            return oob
+        if art_rel.startswith("evidence/"):
+            oob_flat = _resolve_repo_relative_file(
+                evidence_dir, art_rel.removeprefix("evidence/"), disallow_symlink=True
+            )
+            if oob_flat is not None:
+                return oob_flat
+    return None
+
+
 def _normalize_rel_path(rel_path: str) -> str | None:
     """Normalize a repo/artifact-relative POSIX path, rejecting NUL, backslashes, absolute paths, and `..`."""
     if (
@@ -1129,17 +1186,24 @@ def _verify_git_evidence_only_ancestor(
                     "diff",
                     "--name-only",
                     "--no-renames",
+                    "--ignore-submodules=none",
+                    "--no-relative",
                     "-z",
                     f"{ev_sha}..{target_rev}",
                 ],
                 capture_output=True,
-                text=True,
                 check=False,
                 timeout=30,
                 env=git_env,
             )
             if diff_proc.returncode == 0:
-                changed = [item for item in diff_proc.stdout.split("\x00") if item]
+                raw_out = diff_proc.stdout
+                decoded = (
+                    raw_out.decode("utf-8", errors="surrogateescape")
+                    if isinstance(raw_out, bytes)
+                    else raw_out
+                )
+                changed = [item for item in decoded.split("\x00") if item]
                 ok = True
                 for rel in changed:
                     if rel.startswith("/") or ".." in PurePosixPath(rel).parts:
@@ -1148,7 +1212,7 @@ def _verify_git_evidence_only_ancestor(
                     if not (rel.startswith("evidence/") or rel == TRACEABILITY_REL):
                         ok = False
                         break
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
         ok = False
     if cache is not None:
         cache[key] = ok
@@ -1259,9 +1323,12 @@ def _verify_signed_evidence_record(
     if not isinstance(art_rel, str) or not isinstance(art_sha, str) or not HEX_64_RE.match(art_sha):
         errs.append(f"{prefix}: missing valid `artifact_path` / 64-hex `artifact_sha256`.")
     else:
-        art_path = _resolve_repo_relative_file(repo_root, art_rel)
-        if art_path is None and evidence_dir is not None:
-            art_path = _resolve_repo_relative_file(evidence_dir, art_rel)
+        art_path = _resolve_evidence_artifact_file(
+            repo_root,
+            art_rel,
+            evidence_dir=evidence_dir,
+            from_evidence_dir=from_evidence_dir,
+        )
         if art_path is None:
             errs.append(f"{prefix}: artifact `{art_rel}` does not resolve inside repo root.")
         else:
@@ -1657,14 +1724,14 @@ def _verify_candidate_evidence_ref(
         elif artifact_by_name is not None and art_rel in artifact_by_name:
             matched_art = artifact_by_name[art_rel]
 
-        if matched_art is not None and artifacts_dir is not None:
-            art_path = _resolve_repo_relative_file(artifacts_dir, art_rel)
-            if art_path is None:
-                art_path = _resolve_repo_relative_file(repo_root, art_rel)
-        else:
-            art_path = _resolve_repo_relative_file(repo_root, art_rel)
-            if art_path is None and artifacts_dir is not None:
-                art_path = _resolve_repo_relative_file(artifacts_dir, art_rel)
+        art_path = _resolve_evidence_artifact_file(
+            repo_root,
+            art_rel,
+            evidence_dir=evidence_dir,
+            from_evidence_dir=from_evidence_dir,
+            artifacts_dir=artifacts_dir,
+            prefer_artifacts_dir=matched_art is not None,
+        )
         if art_path is None:
             errs.append(f"{prefix}: artifact `{art_rel}` does not exist or escapes root.")
         else:
@@ -2052,6 +2119,10 @@ def check_candidate_manifest(
             routed_pre = False
 
     effective_gate_mode = gate_mode if gate_mode is not None else (routed_mode_from_rv or "release-gate")
+    if gate_mode == "release-gate" and routed_pre:
+        errors.append(
+            f"candidate manifest prerelease `release_version` `{effective_rv}` is not allowed under `--mode release-gate` (must use `--mode rc-gate`)."
+        )
     is_ga_release = (
         effective_gate_mode != "rc-gate"
         and routed_mode_from_rv == "release-gate"
@@ -2063,11 +2134,15 @@ def check_candidate_manifest(
         effective_gate_mode in ("rc-gate", "release-gate")
         and expected_revision is None
         and source_sha_valid is not None
-        and has_git
     ):
-        if not _verify_git_head_revision(repo_root, source_sha_valid, {}):
+        if has_git:
+            if not _verify_git_head_revision(repo_root, source_sha_valid, {}):
+                errors.append(
+                    f"candidate manifest `source_tree_sha` `{source_sha_valid}` != Git HEAD (exact HEAD revision required in {effective_gate_mode})."
+                )
+        elif not has_git:
             errors.append(
-                f"candidate manifest `source_tree_sha` `{source_sha_valid}` != Git HEAD (exact HEAD revision required in {effective_gate_mode})."
+                f"candidate manifest cannot verify `source_tree_sha` `{source_sha_valid}` in {effective_gate_mode} without a Git repository or explicit `--expected-revision`."
             )
 
     if "suite_report_path" not in manifest or manifest.get("suite_report_path") is None:
@@ -3775,81 +3850,87 @@ def check_repo_consistency(
                                 break
                     if has_evidence_refs:
                         break
-            ta_candidate = repo_root / TRUST_ANCHORS_REL
-            if not (ta_candidate.exists() or ta_candidate.is_symlink()):
-                if has_evidence_refs:
-                    errors.append(
-                        f"Design evidence check: missing trust anchors `{TRUST_ANCHORS_REL}` required to verify referenced evidence."
-                    )
+            resolved_ta: Path | None = None
+            if trust_anchors_path is not None:
+                resolved_ta = trust_anchors_path
             else:
-                resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
-                if resolved_ta is None:
-                    errors.append(f"Design evidence check: trust anchors `{TRUST_ANCHORS_REL}` does not resolve inside repo root.")
+                ta_candidate = repo_root / TRUST_ANCHORS_REL
+                if not (ta_candidate.exists() or ta_candidate.is_symlink()):
+                    if has_evidence_refs:
+                        errors.append(
+                            f"Design evidence check: missing trust anchors `{TRUST_ANCHORS_REL}` required to verify referenced evidence."
+                        )
                 else:
-                    design_anchors, design_anchor_errs = _load_trust_anchors(resolved_ta)
-                    if design_anchor_errs:
-                        errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)
-                    else:
-                        max_rank = max(RELEASE_ORDER.values())
-                        design_sha_cache: dict[Path, str] = {}
-                        if isinstance(reqs, list):
-                            for req in reqs:
-                                if not isinstance(req, dict):
-                                    continue
-                                req_id = req.get("id", "<unknown>")
-                                req_rel = req.get("release")
-                                if not isinstance(req_rel, str) or req_rel not in RELEASE_ORDER:
-                                    continue
-                                req_is_verified = (
-                                    req.get("status") == "verified"
-                                    or req.get("evidence_status") == "verified"
-                                )
-                                evidence = req.get("evidence")
-                                if not isinstance(evidence, list) or not evidence:
+                    resolved_ta = _resolve_repo_relative_file(repo_root, TRUST_ANCHORS_REL)
+                    if resolved_ta is None:
+                        errors.append(
+                            f"Design evidence check: trust anchors `{TRUST_ANCHORS_REL}` does not resolve inside repo root."
+                        )
+            if resolved_ta is not None:
+                design_anchors, design_anchor_errs = _load_trust_anchors(resolved_ta)
+                if design_anchor_errs:
+                    errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)
+                else:
+                    max_rank = max(RELEASE_ORDER.values())
+                    design_sha_cache: dict[Path, str] = {}
+                    if isinstance(reqs, list):
+                        for req in reqs:
+                            if not isinstance(req, dict):
+                                continue
+                            req_id = req.get("id", "<unknown>")
+                            req_rel = req.get("release")
+                            if not isinstance(req_rel, str) or req_rel not in RELEASE_ORDER:
+                                continue
+                            req_is_verified = (
+                                req.get("status") == "verified"
+                                or req.get("evidence_status") == "verified"
+                            )
+                            evidence = req.get("evidence")
+                            if not isinstance(evidence, list) or not evidence:
+                                if req_is_verified:
+                                    errors.append(
+                                        f"Design evidence check `{req_id}`: verified requirement must declare a non-empty `evidence` list."
+                                    )
+                                continue
+                            for item in evidence:
+                                if not isinstance(item, str) or not item.strip():
                                     if req_is_verified:
                                         errors.append(
-                                            f"Design evidence check `{req_id}`: verified requirement must declare a non-empty `evidence` list."
+                                            f"Design evidence check `{req_id}`: evidence entries must be non-empty strings."
                                         )
                                     continue
-                                for item in evidence:
-                                    if not isinstance(item, str) or not item.strip():
-                                        if req_is_verified:
-                                            errors.append(
-                                                f"Design evidence check `{req_id}`: evidence entries must be non-empty strings."
-                                            )
-                                        continue
-                                    item_stripped = item.strip()
-                                    ev_rel = _extract_signed_evidence_rel(item_stripped)
-                                    if ev_rel is None:
-                                        if req_is_verified or item_stripped.startswith("evidence:"):
-                                            raw_ev = (
-                                                item_stripped[len("evidence:") :].strip()
-                                                if item_stripped.startswith("evidence:")
-                                                else item_stripped
-                                            )
-                                            errors.append(
-                                                f"Design evidence check `{req_id}` (`{raw_ev}`): evidence path must end with `.evidence.json` and resolve inside repo root."
-                                            )
-                                        continue
-                                    errors.extend(
-                                        _verify_signed_evidence_record(
-                                            req_id=req_id,
-                                            req_rank=RELEASE_ORDER[req_rel],
-                                            target_release=req_rel,
-                                            target_rank=max_rank,
-                                            evidence_rel=ev_rel,
-                                            repo_root=repo_root,
-                                            anchors=design_anchors,
-                                            expected_revision=None,
-                                            has_git=False,
-                                            git_cache={},
-                                            artifact_sha_cache=design_sha_cache,
-                                            verify_revision=False,
-                                            verify_signature=False,
-                                            prefix_label="Design evidence check",
-                                            evidence_dir=evidence_dir,
+                                item_stripped = item.strip()
+                                ev_rel = _extract_signed_evidence_rel(item_stripped)
+                                if ev_rel is None:
+                                    if req_is_verified or item_stripped.startswith("evidence:"):
+                                        raw_ev = (
+                                            item_stripped[len("evidence:") :].strip()
+                                            if item_stripped.startswith("evidence:")
+                                            else item_stripped
                                         )
+                                        errors.append(
+                                            f"Design evidence check `{req_id}` (`{raw_ev}`): evidence path must end with `.evidence.json` and resolve inside repo root."
+                                        )
+                                    continue
+                                errors.extend(
+                                    _verify_signed_evidence_record(
+                                        req_id=req_id,
+                                        req_rank=RELEASE_ORDER[req_rel],
+                                        target_release=req_rel,
+                                        target_rank=max_rank,
+                                        evidence_rel=ev_rel,
+                                        repo_root=repo_root,
+                                        anchors=design_anchors,
+                                        expected_revision=None,
+                                        has_git=False,
+                                        git_cache={},
+                                        artifact_sha_cache=design_sha_cache,
+                                        verify_revision=False,
+                                        verify_signature=False,
+                                        prefix_label="Design evidence check",
+                                        evidence_dir=evidence_dir,
                                     )
+                                )
 
     # 4. Verify all gate IDs referenced in Master Plan, Migration Plan & v1.1 ADRs/Feasibility exist in FINAL_ROADMAP.md
     migration_text = _read_utf8_text(repo_root / MIGRATION_REL, MIGRATION_REL, errors)
