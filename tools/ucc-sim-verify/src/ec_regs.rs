@@ -15,6 +15,7 @@ pub mod reg {
     pub const CTGP_DB_CTRL: u16 = 0x0743;
     pub const BATTERY_CHARGE_MODE: u16 = 0x07A6;
     pub const CHARGE_END_THRESHOLD: u16 = 0x07B9;
+    pub const CHARGE_START_THRESHOLD: u16 = 0x07D0;
     pub const OEM_BYTE5: u16 = 0x07C5;
 }
 
@@ -43,6 +44,8 @@ pub mod mask {
 pub mod limits {
     pub const CHARGE_END_MIN_NONZERO: u8 = 20;
     pub const CHARGE_END_MAX: u8 = 100;
+    pub const CHARGE_START_MIN_NONZERO: u8 = 20;
+    pub const CHARGE_START_MAX: u8 = 95;
     /// `300 W * 8 = 2400` in `1/8 W` units.
     pub const PWBT_MAX_EIGHTH_WATTS: u16 = 2400;
     /// `100 W * 8 = 800` in `1/8 W` units.
@@ -82,6 +85,8 @@ pub enum EcValidationError {
     InvalidChargeMode07A6 { old: u8, new: u8 },
     /// `0x07B9` charge end threshold not in `0 | 20..=100` or attempted to set `BIT(7)`.
     InvalidChargeEnd07B9(u8),
+    /// `0x07D0` charge start threshold not in `0 | 20..=95`.
+    InvalidChargeStart07D0(u8),
     /// Attempted to set `0x07C5 BIT(4)` (hardware thermal protection disable).
     ThermalDisableForbidden(u8),
     /// Invalid `0x0743` cTGP/DB control write (e.g. reserved bits or `0x05` on cTGP-only).
@@ -124,6 +129,17 @@ pub const fn validate_charge_end_07b9(raw_value: u8) -> Result<u8, EcValidationE
         Ok(raw_value)
     } else {
         Err(EcValidationError::InvalidChargeEnd07B9(raw_value))
+    }
+}
+
+/// Validates a raw byte write to `0x07D0` (`0 | 20..=95`).
+pub const fn validate_charge_start_07d0(raw_value: u8) -> Result<u8, EcValidationError> {
+    if raw_value == 0
+        || (raw_value >= limits::CHARGE_START_MIN_NONZERO && raw_value <= limits::CHARGE_START_MAX)
+    {
+        Ok(raw_value)
+    } else {
+        Err(EcValidationError::InvalidChargeStart07D0(raw_value))
     }
 }
 

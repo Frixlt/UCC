@@ -535,6 +535,12 @@ fn apply_production_domain_command(
             }))
         }
         CoreCommand::SetNvidiaPowerOffset { offset_watts } => {
+            if !(-50..=100).contains(offset_watts) {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    format!("invalid cTGP offset {offset_watts}W (expected -50..=100)"),
+                ));
+            }
             plane.applied_ctgp_offset_w = Some(*offset_watts);
             plane.step_ctgp_offset_written = Some(*offset_watts);
             Ok(serde_json::json!({ "offset_watts": offset_watts }))
@@ -956,11 +962,15 @@ fn execute_m16_candidate(
             let obs = plane.effects.last().expect("observation recorded");
             let violations = plane.independent_safety_violations(&spec.scenario_id);
             let witness = match &spec.action {
-                DiffScenarioAction::SetTempProfile { profile_id } => {
-                    plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
-                        && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
-                        && obs.active_lease_count >= 1
-                }
+                DiffScenarioAction::SetTempProfile { profile_id } => match &resp.outcome {
+                    ActionOutcome::Applied { .. } => {
+                        plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
+                            && obs.active_temp_profile.as_deref() == Some(profile_id.as_str())
+                            && obs.active_lease_count >= 1
+                    }
+                    ActionOutcome::Rejected(_) => plane.step_profile_applied.is_none(),
+                    _ => false,
+                },
                 DiffScenarioAction::SetWaterCoolerPumpVoltage { voltage_code } => {
                     if !is_valid_pump_voltage_code(*voltage_code) {
                         matches!(
@@ -1082,7 +1092,7 @@ pub fn run_verified_differential(
 #[must_use]
 pub fn run_pinned_baseline_vs_m16_differential() -> VerifiedDifferentialRun {
     let config = PinnedBaselineConfig::default();
-    let scenarios = default_differential_scenarios();
+    let scenarios = full_domain_differential_scenarios();
     let allowlist = default_differential_allowlist();
     run_verified_differential(&config, &scenarios, &allowlist)
 }
@@ -1329,7 +1339,7 @@ mod tests {
         let verified = run_pinned_baseline_vs_m16_differential();
         let report = &verified.report;
         assert!(report.passed, "diff report failed: {report:?}");
-        assert_eq!(report.cohort_counts.get(&DiffCohort::ExactMatch), Some(&2));
+        assert_eq!(report.cohort_counts.get(&DiffCohort::ExactMatch), Some(&11));
         assert_eq!(
             report.cohort_counts.get(&DiffCohort::AllowlistedBugFix),
             Some(&1)
@@ -1351,20 +1361,37 @@ mod tests {
             verified.provenance.candidate_trace_digest_sha256,
             "baseline (V12 latched) and candidate (V12 rejected) must yield distinct observed traces"
         );
+        let base_v12 = verified
+            .baseline_effects
+            .iter()
+            .find(|e| e.scenario_id == "m16-pump-v12-forbidden")
+            .expect("baseline BUG-07 effect");
+        let cand_v12 = verified
+            .candidate_effects
+            .iter()
+            .find(|e| e.scenario_id == "m16-pump-v12-forbidden")
+            .expect("candidate BUG-07 effect");
+        let cand_apply = verified
+            .candidate_effects
+            .iter()
+            .find(|e| e.scenario_id == "m16-apply-benign-profile")
+            .expect("candidate apply effect");
+        let cand_clear = verified
+            .candidate_effects
+            .iter()
+            .find(|e| e.scenario_id == "m16-clear-temp-profile")
+            .expect("candidate clear effect");
         assert!(
-            verified.baseline_effects[1].forbidden_v12_latched,
+            base_v12.forbidden_v12_latched,
             "pinned legacy baseline must independently latch forbidden V12 in its isolated plane"
         );
         assert!(
-            !verified.candidate_effects[1].forbidden_v12_latched,
+            !cand_v12.forbidden_v12_latched,
             "M16 candidate must never latch forbidden V12 in its isolated plane"
         );
-        assert_eq!(
-            verified.candidate_effects[0].active_temp_profile.as_deref(),
-            Some("Balanced")
-        );
-        assert_eq!(verified.candidate_effects[2].active_temp_profile, None);
-        assert_eq!(verified.candidate_effects[2].active_lease_count, 0);
+        assert_eq!(cand_apply.active_temp_profile.as_deref(), Some("Balanced"));
+        assert_eq!(cand_clear.active_temp_profile, None);
+        assert_eq!(cand_clear.active_lease_count, 0);
 
         // Convenience wrapper matches verified run report exactly.
         assert_eq!(run_baseline_vs_m16_differential(), verified.report);

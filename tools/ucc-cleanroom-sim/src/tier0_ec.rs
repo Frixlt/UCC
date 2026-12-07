@@ -508,7 +508,7 @@ pub const fn validate_charge_start_pct(start_pct: u8, end_pct: u8) -> Result<(),
     if start_pct < EC_CHARGE_START_MIN_PCT || start_pct > EC_CHARGE_START_MAX_PCT {
         return Err(EcModelError::InvalidChargeStartThreshold { start_pct, end_pct });
     }
-    if end_pct != 0 && start_pct >= end_pct {
+    if end_pct == 0 || start_pct >= end_pct {
         return Err(EcModelError::InvalidChargeStartThreshold { start_pct, end_pct });
     }
     Ok(())
@@ -818,6 +818,8 @@ impl Tier0EcModel {
         validate_charge_end_pct(pct)?;
         validate_charge_start_pct(self.charging.start_threshold_pct, pct)?;
         self.charging.end_threshold_pct = pct;
+        // Hardware 0x07B9 write mask force-clears BIT(7) (CHARGE_CTRL_REACHED) before EC recomputes.
+        self.charging.limit_reached = false;
         self.recompute_charge_inhibit();
         Ok(())
     }

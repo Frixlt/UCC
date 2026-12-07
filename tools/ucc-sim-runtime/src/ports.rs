@@ -1062,8 +1062,25 @@ impl SimExecutionPorts {
         self.hardware.cpu_temp_c = canonicalize_f64(temp_c);
     }
 
-    /// Returns current fan duty percentage (clamped `0..=100`).
+    /// Returns current effective fan duty percentage (clamped `0..=100`).
+    ///
+    /// When `ResourceKey::FanMode` is explicitly `"auto"` (e.g. after safe-triad reset),
+    /// returns a deterministic safe auto-cooling curve driven by `cpu_temp_c` so restoring
+    /// auto mode causally restores cooling even if `FanDuty(0)` was previously `0`.
     pub fn current_fan_duty_pct(&self) -> u8 {
+        if let Some(mode_slot) = self.hardware.resources.get(&ResourceKey::FanMode) {
+            if matches!(&mode_slot.value, ResourceValue::Text(mode) if mode == "auto") {
+                let t = self.hardware.cpu_temp_c;
+                if !t.is_finite() || t >= 85.0 {
+                    return 100;
+                }
+                if t <= 50.0 {
+                    return 30;
+                }
+                let duty = 30.0 + ((t - 50.0) / 35.0) * 70.0;
+                return duty.round().clamp(30.0, 100.0) as u8;
+            }
+        }
         match self.hardware.resources.get(&ResourceKey::FanDuty(0)) {
             Some(slot) => match slot.value {
                 ResourceValue::Int(v) => v.clamp(0, 100) as u8,

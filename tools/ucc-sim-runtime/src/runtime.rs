@@ -55,13 +55,20 @@ impl SimRuntime {
         let mut active_principals = BTreeMap::new();
         active_principals.insert("ucc-sim-client".to_owned(), 1);
 
+        let plant = AdversarialPlantEnvelope::default();
+        let mut ports = SimExecutionPorts::default();
+        ports.set_cpu_temp(plant.cpu_temp_c);
+        ports.hardware.ambient_temp_c = plant.ambient_temp_c;
+        ports.hardware.r_th_base = plant.params.r_sink_to_amb_base_k_per_w;
+        ports.hardware.c_th = plant.params.c_cpu_j_per_k;
+
         Self {
             clock: SimClock::from_seed(seed, DEFAULT_INITIAL_CALENDAR_NS),
             scheduler: DeterministicScheduler::new(1024, RetroPolicy::Reject),
             solver: BackwardEulerSolver::default(),
-            plant: AdversarialPlantEnvelope::default(),
+            plant,
             faults: FaultEngine::new(),
-            ports: SimExecutionPorts::default(),
+            ports,
             controller: ProfileTxController::new(),
             session: SessionState {
                 seed,
@@ -136,7 +143,7 @@ impl SimRuntime {
                     current,
                     Verdict::Inconclusive { reason } if reason == "no oracle audits performed"
                 );
-                if is_initial_no_audit
+                if (is_initial_no_audit && Self::verdict_dominance_rank(incoming) >= 2)
                     || Self::verdict_dominance_rank(incoming)
                         > Self::verdict_dominance_rank(current)
                 {
@@ -171,9 +178,14 @@ impl SimRuntime {
                     || self.ports.hardware.r_th_base <= 0.0
                     || !self.ports.hardware.c_th.is_finite()
                     || self.ports.hardware.c_th <= 0.0
+                    || *dt_ns == 0
+                    || !power_w.is_finite()
+                    || *power_w < 0.0
+                    || !self.ports.hardware.cpu_temp_c.is_finite()
+                    || !self.ports.hardware.ambient_temp_c.is_finite()
                 {
                     let v = Verdict::from(SolverError::SolverNonConvergence {
-                        reason: "invalid hardware thermal RC parameters".to_owned(),
+                        reason: "invalid thermal step inputs or RC parameters".to_owned(),
                         iter: 0,
                         residual: None,
                     });
@@ -187,27 +199,37 @@ impl SimRuntime {
                     .get_mut("plant")
                     .map(|r| (r.next_unit_f64() - 0.5) * 0.1)
                     .unwrap_or(0.0);
-                self.plant.fan_duty_pct = self.ports.current_fan_duty_pct();
-                if !self
-                    .plant
+                // Stage updates on a clone so any solver failure leaves self.plant uncorrupted (R2-P1).
+                let mut next_plant = self.plant.clone();
+                next_plant.params.r_sink_to_amb_base_k_per_w =
+                    canonicalize_f64(self.ports.hardware.r_th_base);
+                next_plant.params.c_cpu_j_per_k = canonicalize_f64(self.ports.hardware.c_th);
+                next_plant.fan_duty_pct = self.ports.current_fan_duty_pct();
+                if !next_plant
                     .active_profiles
                     .contains_key("worst_case_ambient")
                 {
-                    self.plant.ambient_temp_c =
+                    next_plant.ambient_temp_c =
                         canonicalize_f64(self.ports.hardware.ambient_temp_c);
                 }
-                self.plant.cpu_temp_c = canonicalize_f64(self.ports.hardware.cpu_temp_c);
-                self.plant.cpu_power_w = if !power_w.is_finite() || *power_w < 0.0 {
-                    *power_w
-                } else {
-                    canonicalize_f64((*power_w + noise).max(0.0))
-                };
-                let out = self.plant.step_dt(&self.solver, dt_s).map_err(|err| {
+                next_plant.cpu_temp_c = canonicalize_f64(self.ports.hardware.cpu_temp_c);
+                next_plant.cpu_power_w = canonicalize_f64((*power_w + noise).max(0.0));
+                let out = next_plant.step_dt(&self.solver, dt_s).map_err(|err| {
                     let v = Verdict::from(err);
                     self.record_non_pass_verdict(&v);
                     v
                 })?;
+                next_plant.last_boot_ns = self.clock.boot_now().boot_ns;
+                self.plant = next_plant;
                 self.ports.set_cpu_temp(out.cpu_temp_c);
+                if self
+                    .plant
+                    .active_profiles
+                    .contains_key("worst_case_ambient")
+                {
+                    self.ports.hardware.ambient_temp_c =
+                        canonicalize_f64(self.plant.ambient_temp_c);
+                }
             }
             SimEventPayload::SensorSample => {
                 let t = canonicalize_f64(self.ports.hardware.cpu_temp_c);
@@ -523,10 +545,16 @@ mod tests {
         let run_with_fan_duty = |duty: i64| -> SimRuntime {
             let mut rt = SimRuntime::new(0x0F45_0001, format!("f45_fan_{duty}"));
             let tx = rt.execute_profile_tx(
-                &[ProfileTxStep {
-                    resource: ResourceKey::FanDuty(0),
-                    target_value: ResourceValue::Int(duty),
-                }],
+                &[
+                    ProfileTxStep {
+                        resource: ResourceKey::FanMode,
+                        target_value: ResourceValue::Text("manual".to_owned()),
+                    },
+                    ProfileTxStep {
+                        resource: ResourceKey::FanDuty(0),
+                        target_value: ResourceValue::Int(duty),
+                    },
+                ],
                 OpDeadline::Awake(AwakeInstant(1_000_000_000)),
             );
             assert_eq!(tx.outcome, crate::controller::TxOutcome::Committed);

@@ -420,7 +420,8 @@ pub fn default_ec_write_allowlist() -> BTreeMap<u16, EcRegisterSafetyRule> {
         (0x07E4, 0xFF, 0x00), // Lightbar battery green
         (0x07E5, 0xFF, 0x00), // Lightbar battery blue
         (0x07E8, 0x20, 0x00), // Custom mode AC shadow
-        (0x1804, 0xFF, 0x00), // Fan target duty
+        (0x1804, 0xFF, 0x00), // Fan 1 (CPU) target duty
+        (0x1809, 0xFF, 0x00), // Fan 2 (GPU) target duty
     ];
     let mut map = BTreeMap::new();
     for &(addr, write_mask, force_clear_mask) in ALLOWED_REGS {

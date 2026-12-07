@@ -419,9 +419,13 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         if mutant != FsmMutant::OwnershipTakeoverKeepsStaleDeadman {
             n.deadman = DeadmanState::Disarmed;
             n.hw_fan_mode = FanMode::Auto;
-            if matches!(n.tx, TxPhase::Applying | TxPhase::RollingBack) {
+            if n.tx == TxPhase::Applying {
                 n.tx = TxPhase::OutcomeUnknown;
                 n.write_state = CoreWriteState::OutcomeUnknown;
+                n.tx_had_uncertain = true;
+            } else if n.tx == TxPhase::RollingBack {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::CompensationUnknown;
                 n.tx_had_uncertain = true;
             }
         }
@@ -558,12 +562,9 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         out.push((FsmAction::TxTimeoutUnknown, n));
     }
 
-    // 10. TxBeginRollback (C04: OutcomeUnknown -> CompensationPending allowed after retire)
+    // 10. TxBeginRollback (C04: only retired Applied | OutcomeUnknown -> CompensationPending)
     if s.lifecycle == LifecyclePhase::Running
-        && matches!(
-            s.tx,
-            TxPhase::Applying | TxPhase::Applied | TxPhase::OutcomeUnknown
-        )
+        && matches!(s.tx, TxPhase::Applied | TxPhase::OutcomeUnknown)
     {
         let mut n = s;
         n.tx = TxPhase::RollingBack;
@@ -639,12 +640,16 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         let mut n = s;
         n.lifecycle = LifecyclePhase::Suspending;
         n.hw_fan_mode = FanMode::Auto;
-        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx
-            && matches!(n.tx, TxPhase::Applying | TxPhase::RollingBack)
-        {
-            n.tx = TxPhase::OutcomeUnknown;
-            n.write_state = CoreWriteState::OutcomeUnknown;
-            n.tx_had_uncertain = true;
+        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx {
+            if n.tx == TxPhase::Applying {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::OutcomeUnknown;
+                n.tx_had_uncertain = true;
+            } else if n.tx == TxPhase::RollingBack {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::CompensationUnknown;
+                n.tx_had_uncertain = true;
+            }
         }
         out.push((FsmAction::LifecycleSuspendBegin, n));
     }
@@ -654,12 +659,16 @@ pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction
         let mut n = s;
         n.lifecycle = LifecyclePhase::Suspended;
         n.hw_fan_mode = FanMode::Auto;
-        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx
-            && matches!(n.tx, TxPhase::Applying | TxPhase::RollingBack)
-        {
-            n.tx = TxPhase::OutcomeUnknown;
-            n.write_state = CoreWriteState::OutcomeUnknown;
-            n.tx_had_uncertain = true;
+        if mutant != FsmMutant::SuspendAllowsInflightApplyingTx {
+            if n.tx == TxPhase::Applying {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::OutcomeUnknown;
+                n.tx_had_uncertain = true;
+            } else if n.tx == TxPhase::RollingBack {
+                n.tx = TxPhase::OutcomeUnknown;
+                n.write_state = CoreWriteState::CompensationUnknown;
+                n.tx_had_uncertain = true;
+            }
         }
         out.push((FsmAction::LifecycleSuspendComplete, n));
     }

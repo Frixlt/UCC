@@ -453,23 +453,13 @@ fn ha3_12_accelerated_virtual_soak_bounded_memory_and_determinism() {
 fn a3_rc_001_full_checkpoint_legacy_inspection_duplicate_keys_missing_plant_and_chained_continuation(
 ) {
     // 1. Compound MF-01 verification in a single SimRuntime:
-    //    Step 1 (FanDuty(0)) commits, Step 2 (pl1) times out at BeforeStart, and LIFO compensation
-    //    on FanDuty(0) hits EcThermalOverride -> must report CompensationConflict, never Committed/RolledBack.
+    //    Step 1 (pl1) commits cleanly, Step 2 (FanDuty(0)) hits EcThermalOverride -> CompensationConflict,
+    //    and LIFO compensation rolls back Step 1 -> must report PartiallyApplied (never Committed/RolledBack).
     {
         let mut rt = SimRuntime::new(0xA301_0001, "a3_rc_001_mf01_compound");
         rt.faults.add_rule(
-            Some(
-                ResourceKey::Custom("pl1".to_owned())
-                    .canonical_label()
-                    .into_owned(),
-            ),
-            FaultPoint::BeforeStart,
-            FaultKind::Timeout,
-            Some(1),
-        );
-        rt.faults.add_rule(
             Some(ResourceKey::FanDuty(0).canonical_label().into_owned()),
-            FaultPoint::AfterEffectBeforeAck,
+            FaultPoint::AfterStartBeforeEffect,
             FaultKind::EcThermalOverride {
                 override_value: 100,
             },
@@ -477,19 +467,30 @@ fn a3_rc_001_full_checkpoint_legacy_inspection_duplicate_keys_missing_plant_and_
         );
         let steps = [
             ProfileTxStep {
-                resource: ResourceKey::FanDuty(0),
-                target_value: ResourceValue::Int(60),
-            },
-            ProfileTxStep {
                 resource: ResourceKey::Custom("pl1".to_owned()),
                 target_value: ResourceValue::Text("performance".to_owned()),
+            },
+            ProfileTxStep {
+                resource: ResourceKey::FanDuty(0),
+                target_value: ResourceValue::Int(60),
             },
         ];
         let deadline = OpDeadline::Awake(AwakeInstant(5_000_000_000));
         let outcome = rt.execute_profile_tx(&steps, deadline);
-        assert!(
-            !matches!(outcome.outcome, TxOutcome::Committed | TxOutcome::RolledBack),
-            "compound timeout + rollback EcThermalOverride must never claim Committed/RolledBack, got {outcome:?}"
+        assert_eq!(
+            outcome.entries[0].state,
+            ucc_sim_runtime::WriteState::Compensated,
+            "Step 1 (pl1) must commit and be compensated via LIFO rollback"
+        );
+        assert_eq!(
+            outcome.entries[1].state,
+            ucc_sim_runtime::WriteState::CompensationConflict,
+            "Step 2 (FanDuty(0)) must report CompensationConflict on EcThermalOverride"
+        );
+        assert_eq!(
+            outcome.outcome,
+            TxOutcome::PartiallyApplied,
+            "compound EcThermalOverride must report PartiallyApplied, never Committed/RolledBack"
         );
     }
 

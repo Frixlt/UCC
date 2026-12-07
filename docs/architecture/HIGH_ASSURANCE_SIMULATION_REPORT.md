@@ -39,7 +39,7 @@ To prevent **circular verification** (DO-330 TQL-4/5 tool-qualification principl
 
 | Invariant Domain | Formal Property | Verification Mechanism | Status |
 | :--- | :--- | :--- | :--- |
-| Causal Scheduler | Strictly monotonic `(t_ns, phase, microstep, source_id, seq)`; retro-events rejected atomically without mutating `same_time_count` or queue | Unit + mutation + `try_restore` frontier check | **VERIFIED (bounded)** |
+| Causal Scheduler | Strictly monotonic `(t_ns, phase, microstep, source_id, seq)`; retro-events rejected atomically without mutating `same_time_count` or queue | Unit + fault-injection + `try_restore` frontier check | **VERIFIED (bounded)** |
 | `WriteState` FSM (`C04`) | Closed 11-state graph; `RolledBack` forbidden if any entry is `OutcomeUnknown` / unresolved; no auto-retry on `CompensationConflict` | Exhaustive BFS in `ucc-sim-verify` + `FourWayOracle` | **VERIFIED (bounded model)** |
 | Ownership Fencing (`C01`) | At most one non-zero monotonic owner generation per physical domain; zero/stale/fenced writes rejected | `FourWayOracle` + `ucc-daemon-core` integration | **VERIFIED (unit & oracle; formal proof BLOCKED)** |
 | Dead-Man Safety (`C03`) | `T_deadman + latency_to_safe + uncertainty < thermal_margin`; manual fan forbidden unless `Armed` | `FourWayOracle` + `kernel/uwcc-rs/src/validation.rs` | **VERIFIED (model & unit)** |
@@ -114,7 +114,7 @@ Executed `cargo test --manifest-path tools/Cargo.toml --locked --offline -p ucc-
 - **Total Categories Covered**: **15 / 15** (`C01`–`C15`)
 - **Target Classes Covered**: **3 / 3** (`Production`: 9 fault scenarios, `Simulator`: 5 fault scenarios, `Oracle`: 1 compound fault scenario covering null-exec bypass & limit weakening)
 - **Detection Result**: **15 / 15 negative-input / fault-injection scenarios caught, 0 undetected** (explicitly a deterministic hand-authored fault-injection suite, **not** an automated AST mutation kill rate from `cargo-mutants`)
-- **Complement**: `bug_reintroduction.rs` (**17/17 PASS**, wired directly to production `ucc-core`/`ucc-contracts`/`ucc-hardware` SUTs), `exhaustive_fsm.rs` (**2/2 PASS**, aligned with canonical 11-state `WriteState`), `property_tests.rs` (**10/10 PASS**).
+- **Complement**: `bug_reintroduction.rs` (**17/17 PASS**, 9/16 cases wired directly to production `ucc-core`/`ucc-contracts`/`ucc-hardware`/`ucc-daemon-core` SUTs, 7/16 EC/shadow checks), `exhaustive_fsm.rs` (**2/2 PASS**, aligned with canonical 11-state `WriteState`), `property_tests.rs` (**11/11 PASS**).
 
 ---
 

@@ -559,9 +559,8 @@ fn initial_heatsink_temp_qss(
             "non-finite quasi-steady-state heatsink initial temperature".to_owned(),
         ));
     }
-    let max_die = first_cpu.max(first_gpu);
-    let lo = first_amb.min(max_die);
-    let hi = first_amb.max(max_die);
+    let lo = first_amb.min(first_cpu).min(first_gpu);
+    let hi = first_amb.max(first_cpu).max(first_gpu);
     Ok(canonicalize_f64(t_sink_qss.clamp(lo, hi)))
 }
 

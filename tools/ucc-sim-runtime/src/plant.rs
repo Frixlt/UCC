@@ -1239,7 +1239,16 @@ impl AdversarialPlantEnvelope {
         let min_tau = (p.r_cpu_to_sink_k_per_w * p.c_cpu_j_per_k)
             .min(p.r_gpu_to_sink_k_per_w * p.c_gpu_j_per_k)
             .min(p.c_sink_j_per_k / (g_cs + g_gs + g_sa));
-        let eff_step_s = step_s.min((0.05 * min_tau).max(1e-3));
+        if !min_tau.is_finite() || min_tau <= 0.0 {
+            return Err(SolverError::SolverNonConvergence {
+                reason: format!(
+                    "non-positive or non-finite thermal time constant (min_tau={min_tau})"
+                ),
+                iter: 0,
+                residual: None,
+            });
+        }
+        let eff_step_s = step_s.min(0.05 * min_tau);
         let needed_steps = (max_horizon_s / eff_step_s).ceil();
         if !needed_steps.is_finite() || needed_steps > 1_000_000.0 {
             return Err(SolverError::SolverNonConvergence {
@@ -1326,7 +1335,15 @@ impl AdversarialPlantEnvelope {
                 }
                 let t_lo = elapsed_s + lo;
                 let ratio = eff_step_s / min_tau;
-                let rk4_guard_s = (t_lo * ratio * ratio * ratio * ratio).max(1e-6);
+                let raw_guard = t_lo * ratio * ratio * ratio * ratio;
+                if !t_lo.is_finite() || !ratio.is_finite() || !raw_guard.is_finite() {
+                    return Err(SolverError::SolverNonConvergence {
+                        reason: "non-finite RK4 thermal margin guard".to_owned(),
+                        iter: 0,
+                        residual: None,
+                    });
+                }
+                let rk4_guard_s = raw_guard.max(1e-6);
                 let next_elapsed_hit = canonicalize_f64((t_lo - rk4_guard_s).max(0.0));
                 if !next_elapsed_hit.is_finite() {
                     return Err(SolverError::SolverNonConvergence {

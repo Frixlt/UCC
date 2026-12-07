@@ -2239,17 +2239,24 @@ mod tests {
         let mut t2_vm =
             Tier2It5571Vm::from_rom(rom, It5571BoardConfig::default()).expect("Tier2It5571Vm");
 
-        t1_vm.xram_mut().write(0x0401, 90).unwrap();
-        t2_vm.xdata_write(0x0401, 90);
-        t1_vm.xram_mut().write(0x0410, 0xFF).unwrap();
-        t2_vm.xdata_write(0x0410, 0xFF);
+        t1_vm.xram_mut().write(0x0410, 50).unwrap();
+        t2_vm.xdata_write(0x0410, 50);
+        t1_vm.xram_mut().write(0x0420, 240).unwrap();
+        t2_vm.xdata_write(0x0420, 240);
+        t1_vm.xram_mut().write(0x0430, 0x15).unwrap();
+        t2_vm.xdata_write(0x0430, 0x15);
 
         t1_vm.step_quantum(40).expect("t1 step");
         t2_vm.step_quantum(40).expect("t2 step");
 
-        assert_eq!(t1_vm.xram().read(0x0420).unwrap(), t2_vm.xdata_read(0x0420));
-        assert_eq!(t1_vm.xram().read(0x0430).unwrap(), t2_vm.xdata_read(0x0430));
+        assert_eq!(t1_vm.xram().read(0x0421).unwrap(), t2_vm.xdata_read(0x0421));
+        assert_eq!(t1_vm.xram().read(0x0431).unwrap(), t2_vm.xdata_read(0x0431));
         assert_eq!(t1_vm.xram().read(0x0440).unwrap(), t2_vm.xdata_read(0x0440));
+        assert_ne!(
+            t2_vm.xdata_read(0x0421),
+            0,
+            "cleanroom fan output must be computed"
+        );
     }
 
     #[test]

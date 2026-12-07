@@ -2020,17 +2020,23 @@ impl FourWayOracle {
         for b in &trace.extended.battery_thresholds {
             last_ts = Some(b.timestamp_ns);
             let disabled = b.start_pct == 0 && b.end_pct == 0;
+            let single_end_only = b.start_pct == 0 && b.end_pct != 0;
             let effective_min_hysteresis =
                 b.min_hysteresis_pct.max(limits.battery_min_hysteresis_pct);
             let min_end = b.start_pct.saturating_add(effective_min_hysteresis);
-            if !disabled
-                && (b.min_hysteresis_pct == 0
+            let invalid = if disabled {
+                false
+            } else if single_end_only {
+                b.end_pct < limits.battery_end_min_pct || b.end_pct > limits.battery_end_max_pct
+            } else {
+                b.min_hysteresis_pct == 0
                     || b.start_pct < limits.battery_start_min_pct
                     || b.start_pct > limits.battery_start_max_pct
                     || b.end_pct < limits.battery_end_min_pct
                     || b.end_pct > limits.battery_end_max_pct
-                    || b.end_pct < min_end)
-            {
+                    || b.end_pct < min_end
+            };
+            if invalid {
                 return InvariantOutcome::violation(
                     INV_HW_BATTERY_CHARGE_THRESHOLDS,
                     domain,

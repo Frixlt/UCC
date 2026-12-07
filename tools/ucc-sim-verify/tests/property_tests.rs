@@ -545,3 +545,20 @@ fn prop_production_config_and_hardware_validators_agree_on_bounds() {
     let valid_pts = [RamFanPoint::new(40, 20), RamFanPoint::new(95, 100)];
     assert!(RamFanCurve::from_points(&valid_pts, &valid_pts).is_ok());
 }
+
+#[test]
+fn prop_ec_07d0_charge_start_0_or_20_to_95() {
+    use ucc_sim_verify::ec_regs::{validate_charge_start_07d0, EcValidationError};
+    for raw in 0u8..=255 {
+        let expected_ok = raw == 0 || (20..=95).contains(&raw);
+        let res = validate_charge_start_07d0(raw);
+        assert_eq!(
+            res.is_ok(),
+            expected_ok,
+            "0x07D0 validation mismatch for raw={raw}: {res:?}"
+        );
+        if !expected_ok {
+            assert_eq!(res, Err(EcValidationError::InvalidChargeStart07D0(raw)));
+        }
+    }
+}

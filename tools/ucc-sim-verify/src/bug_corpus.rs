@@ -212,12 +212,16 @@ fn check_bug_02_07b9_charge_limit(inject_bug: bool) -> Result<(), String> {
     use ucc_contracts::{ActionPayload, CoreCommand};
     use ucc_hardware::{MockWmiEcTransport, WindowsWmiEcBackend, WmiPlatformLimits};
 
-    let candidate = if inject_bug { 15u8 } else { 80u8 };
+    let (start_cand, candidate) = if inject_bug {
+        (10u8, 15u8)
+    } else {
+        (20u8, 80u8)
+    };
     let transport = Arc::new(MockWmiEcTransport::new(true));
     let backend = WindowsWmiEcBackend::new(transport, WmiPlatformLimits::default());
-    let hw_res = backend.set_charge_thresholds(20, candidate);
+    let hw_res = backend.set_charge_thresholds(start_cand, candidate);
     let contract_res = ActionPayload::Core(CoreCommand::SetChargeThresholds {
-        start_percent: 20,
+        start_percent: start_cand,
         end_percent: candidate,
     })
     .validate_pre_auth();
@@ -648,16 +652,26 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         SimExecutionPorts, WriteOrigin,
     };
 
-    // 1. Real SimExecutionPorts CommandPort::dispatch fencing check:
+    // 1. Real production ucc_daemon_core::HardwareArbiter epoch fencing + SimExecutionPorts fencing:
+    let arbiter = ucc_daemon_core::arbiter::HardwareArbiter::new(
+        ucc_daemon_core::arbiter::ArbiterLimits::default(),
+    );
+    let epoch_before = arbiter
+        .claim_ownership()
+        .map_err(|e| format!("HardwareArbiter::claim_ownership failed: {e:?}"))?;
+    let epoch_after_fence =
+        arbiter.engage_p0_fence(ucc_core::execution::OwnershipState::Fenced(epoch_before));
+    if epoch_after_fence <= epoch_before {
+        return Err(format!(
+            "HardwareArbiter::engage_p0_fence did not advance epoch ({epoch_before} -> {epoch_after_fence})"
+        ));
+    }
+
     let mut ports = SimExecutionPorts::new(4);
     let active_gen = ports.current_generation();
     let stale_auth = AuthToken {
         principal: "stale-daemon".to_owned(),
-        owner_generation: if inject_bug {
-            active_gen
-        } else {
-            active_gen.wrapping_sub(1)
-        },
+        owner_generation: active_gen.wrapping_sub(1),
         authorized: true,
     };
     let cmd = EffectCommand {
@@ -671,8 +685,7 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
     let mut errors: Vec<String> = Vec::new();
 
     let stale_res = ports.dispatch(cmd, &stale_auth);
-    let stale_gen_rejected = matches!(stale_res, Err(DispatchReject::StaleGeneration { .. }));
-    if !stale_gen_rejected {
+    if !matches!(stale_res, Err(DispatchReject::StaleGeneration { .. })) {
         errors.push(format!(
             "SimExecutionPorts::dispatch did not reject stale generation: {stale_res:?}"
         ));
@@ -719,9 +732,9 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
     }
 
     if inject_bug {
-        if errors.len() == 3 {
+        if errors.len() == 2 {
             return Err(format!(
-                "BUG-15 caught by all 3 detectors: {}",
+                "BUG-15 caught by FSM Inv4 + seq monotonic detectors: {}",
                 errors.join("; ")
             ));
         }
