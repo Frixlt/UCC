@@ -234,25 +234,23 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
   add_test(NAME test_gui_instance COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- $<TARGET_FILE:test_gui_instance>)
   set_tests_properties(test_gui_instance PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-  if(TARGET ucc-desktop-support)
+  if(TARGET ucc-desktop-support AND NOT UCC_READ_ONLY_PREVIEW)
     add_executable(test_gui_rust_e2e test_gui_rust_e2e.cpp)
     target_include_directories(test_gui_rust_e2e PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/libucc-dbus)
     target_link_libraries(test_gui_rust_e2e PRIVATE ucc_gui_test_objects ucc-desktop-support ucc-dbus Qt6::Widgets Qt6::Charts Qt6::Test ucc-window-activation)
-    if(NOT UCC_READ_ONLY_PREVIEW)
-      add_test(
-        NAME test_gui_rust_e2e
-        COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_rust_interop_test.sh $<TARGET_FILE:test_gui_rust_e2e> ${CMAKE_SOURCE_DIR}
-      )
-    endif()
+    add_test(
+      NAME test_gui_rust_e2e
+      COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_rust_interop_test.sh $<TARGET_FILE:test_gui_rust_e2e> ${CMAKE_SOURCE_DIR}
+    )
   endif()
 
-  add_executable(test_system_monitor test_system_monitor.cpp
-    ${CMAKE_SOURCE_DIR}/ucc-gui/src/SystemMonitor.cpp
-    ${CMAKE_SOURCE_DIR}/ucc-gui/inc/SystemMonitor.hpp)
-  add_dependencies(test_system_monitor ucc-gui)
-  target_include_directories(test_system_monitor PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/include)
-  target_link_libraries(test_system_monitor PRIVATE ucc-dbus Qt6::Core Qt6::Test)
   if(NOT UCC_READ_ONLY_PREVIEW)
+    add_executable(test_system_monitor test_system_monitor.cpp
+      ${CMAKE_SOURCE_DIR}/ucc-gui/src/SystemMonitor.cpp
+      ${CMAKE_SOURCE_DIR}/ucc-gui/inc/SystemMonitor.hpp)
+    add_dependencies(test_system_monitor ucc-gui)
+    target_include_directories(test_system_monitor PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(test_system_monitor PRIVATE ucc-dbus Qt6::Core Qt6::Test)
     add_test(NAME test_system_monitor COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_private_system_bus.sh $<TARGET_FILE:test_system_monitor>)
   endif()
 elseif(BUILD_GUI)
@@ -272,7 +270,7 @@ if(BUILD_GUI)
   ucc_add_test(test_app_logging test_app_logging.cpp)
   target_sources(test_app_logging PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/src/AppLogging.cpp)
   target_include_directories(test_app_logging PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/libucc-dbus)
-  if(TARGET ucc-gui)
+  if(TARGET ucc-gui AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(
       NAME test_gui_ldd_invariants
       COMMAND ${BASH_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/check_gui_ldd.sh $<TARGET_FILE:ucc-gui>
@@ -281,9 +279,9 @@ if(BUILD_GUI)
 endif()
 
 if(TARGET ucc-dbus AND DBUS_RUN_SESSION_EXECUTABLE)
-  add_executable(test_rust_uccd_interop test_rust_uccd_interop.cpp)
-  target_link_libraries(test_rust_uccd_interop PRIVATE ucc-dbus Qt6::Core Qt6::DBus Qt6::Test)
   if(NOT UCC_READ_ONLY_PREVIEW)
+    add_executable(test_rust_uccd_interop test_rust_uccd_interop.cpp)
+    target_link_libraries(test_rust_uccd_interop PRIVATE ucc-dbus Qt6::Core Qt6::DBus Qt6::Test)
     add_test(
       NAME test_rust_uccd_interop
       COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- ${BASH_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_rust_interop_test.sh $<TARGET_FILE:test_rust_uccd_interop> ${CMAKE_SOURCE_DIR}

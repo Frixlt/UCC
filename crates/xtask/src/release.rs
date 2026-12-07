@@ -673,11 +673,19 @@ prepare() {
 
     #[test]
     fn rewrite_pkgbuild_works_on_live_repo_pkgbuild() {
-        let pkgbuild_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../PKGBUILD");
-        let content = fs::read_to_string(&pkgbuild_path).unwrap();
-        let updated = rewrite_pkgbuild_sha256(&content, SAMPLE_HASH_A).unwrap();
-        assert_ne!(updated, content);
-        assert!(updated.contains(&format!("_release_sha256='{SAMPLE_HASH_A}'")));
+        for rel in [
+            "../../PKGBUILD",
+            "../../kernel/uwcc-rs/packaging/arch/PKGBUILD",
+        ] {
+            let pkgbuild_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+            let content = fs::read_to_string(&pkgbuild_path).unwrap();
+            let updated = rewrite_pkgbuild_sha256(&content, SAMPLE_HASH_A).unwrap();
+            assert_ne!(updated, content, "expected {rel} to be updated");
+            assert!(
+                updated.contains(&format!("_release_sha256='{SAMPLE_HASH_A}'")),
+                "expected updated _release_sha256 in {rel}"
+            );
+        }
     }
 
     #[test]

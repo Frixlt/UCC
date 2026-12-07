@@ -370,6 +370,84 @@ class TestPkgbuildShaOnlyDiff(unittest.TestCase):
                     )
                 )
 
+    def test_rejects_noncanonical_sha_line_syntax(self) -> None:
+        cases = (
+            ("double_quoted_new", f"-_release_sha256='{SHA_A}'", f'+_release_sha256="{SHA_B}"'),
+            ("double_quoted_both", f'-_release_sha256="{SHA_A}"', f'+_release_sha256="{SHA_B}"'),
+            ("unquoted_new", f"-_release_sha256='{SHA_A}'", f"+_release_sha256={SHA_B}"),
+            ("unquoted_both", f"-_release_sha256={SHA_A}", f"+_release_sha256={SHA_B}"),
+            ("inline_comment_new", f"-_release_sha256='{SHA_A}'", f"+_release_sha256='{SHA_B}' # comment"),
+            ("inline_comment_old", f"-_release_sha256='{SHA_A}' # comment", f"+_release_sha256='{SHA_B}'"),
+            ("trailing_space_new", f"-_release_sha256='{SHA_A}'", f"+_release_sha256='{SHA_B}' "),
+            ("trailing_tab_new", f"-_release_sha256='{SHA_A}'", f"+_release_sha256='{SHA_B}'\t"),
+            ("trailing_space_old", f"-_release_sha256='{SHA_A}' ", f"+_release_sha256='{SHA_B}'"),
+        )
+        for case_name, old_line, new_line in cases:
+            with self.subTest(case=case_name):
+                self.assertFalse(
+                    is_pkgbuild_sha_only_diff(
+                        "M\tPKGBUILD\n",
+                        ":100644 100644 1111111 2222222 M\tPKGBUILD\n",
+                        _make_unified(old_line, new_line),
+                    )
+                )
+
+    def test_rejects_context_lines_inside_hunk(self) -> None:
+        header = (
+            "diff --git a/PKGBUILD b/PKGBUILD\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/PKGBUILD\n"
+            "+++ b/PKGBUILD\n"
+            "@@ -28 +28 @@\n"
+        )
+        cases = (
+            (
+                "leading_context",
+                f"{header} pkgver=1.1.3\n-_release_sha256='{SHA_A}'\n+_release_sha256='{SHA_B}'\n",
+            ),
+            (
+                "interleaved_context",
+                f"{header}-_release_sha256='{SHA_A}'\n pkgver=1.1.3\n+_release_sha256='{SHA_B}'\n",
+            ),
+            (
+                "trailing_context",
+                _make_unified(
+                    f"-_release_sha256='{SHA_A}'",
+                    f"+_release_sha256='{SHA_B}'",
+                    extra_lines=[" pkgver=1.1.3"],
+                ),
+            ),
+        )
+        for case_name, unified in cases:
+            with self.subTest(case=case_name):
+                self.assertFalse(
+                    is_pkgbuild_sha_only_diff(
+                        "M\tPKGBUILD\n",
+                        ":100644 100644 1111111 2222222 M\tPKGBUILD\n",
+                        unified,
+                    )
+                )
+
+    def test_rejects_duplicate_diff_git_sections_for_same_path(self) -> None:
+        for path in ("PKGBUILD", "kernel/uwcc-rs/packaging/arch/PKGBUILD"):
+            section = (
+                f"diff --git a/{path} b/{path}\n"
+                "index 1111111..2222222 100644\n"
+                f"--- a/{path}\n"
+                f"+++ b/{path}\n"
+                "@@ -28 +28 @@\n"
+                f"-_release_sha256='{SHA_A}'\n"
+                f"+_release_sha256='{SHA_B}'\n"
+            )
+            with self.subTest(path=path):
+                self.assertFalse(
+                    is_pkgbuild_sha_only_diff(
+                        f"M\t{path}\n",
+                        f":100644 100644 1111111 2222222 M\t{path}\n",
+                        section + section,
+                    )
+                )
+
     def test_rejects_extra_changed_file(self) -> None:
         self.assertFalse(
             is_pkgbuild_sha_only_diff(
@@ -999,6 +1077,73 @@ class TestGitMergeCommitIntegration(unittest.TestCase):
             self._git(repo, "checkout", "main")
             self._git(repo, "merge", "--no-ff", "pr-pkgbuild-readme", "-m", "merge pr-pkgbuild-readme")
             self.assertFalse(detect_pkgbuild_sha_only("pull_request", repo))
+
+    def test_stdin_script_invocation_via_python_dash(self) -> None:
+        script_source = (REPO_ROOT / "scripts" / "check_pkgbuild_sha_only.py").read_text(
+            encoding="utf-8"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            self._git(repo, "init", "-b", "main")
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.com")
+
+            pkgbuild = repo / "PKGBUILD"
+            pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_A}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "commit", "-m", "init")
+
+            self._git(repo, "checkout", "-b", "pr-sha")
+            pkgbuild.write_text(
+                f"pkgname=ucc-rusted\npkgver=1.1.3\n_release_sha256='{SHA_B}'\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", "PKGBUILD")
+            self._git(repo, "commit", "-m", "update sha")
+
+            self._git(repo, "checkout", "main")
+            self._git(repo, "merge", "--no-ff", "pr-sha", "-m", "merge pr-sha")
+
+            out_file = repo / "github_output.txt"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-",
+                    "--event-name",
+                    "pull_request",
+                    "--repo-root",
+                    str(repo),
+                    "--github-output",
+                    str(out_file),
+                ],
+                input=script_source,
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.stdout, "pkgbuild_sha_only=true\n")
+            self.assertEqual(out_file.read_text(encoding="utf-8"), "pkgbuild_sha_only=true\n")
+
+            proc_push = subprocess.run(
+                [
+                    sys.executable,
+                    "-",
+                    "--event-name",
+                    "push",
+                    "--repo-root",
+                    str(repo),
+                ],
+                input=script_source,
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=30,
+            )
+            self.assertEqual(proc_push.stdout, "pkgbuild_sha_only=false\n")
 
 
 if __name__ == "__main__":

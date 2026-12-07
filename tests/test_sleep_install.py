@@ -64,9 +64,11 @@ class SleepInstallTest(unittest.TestCase):
         if migrate:
             lines.append('ucc_migrate_sleep_hook "$UCC_SLEEP_TEST_ROOT"')
             lines.append('state=$(ucc_sleep_hook_state "$UCC_SLEEP_TEST_ROOT"); printf "AFTER=%s\\n" "$state"')
+        env = {k: v for k, v in os.environ.items() if k not in {'BASH_ENV', 'ENV'}}
+        env['UCC_SLEEP_TEST_ROOT'] = str(self.root)
         result = subprocess.run(
             ['bash', '-c', '\n'.join(lines), 'test', str(SOURCE / 'ucc.install')],
-            env={**os.environ, 'UCC_SLEEP_TEST_ROOT': str(self.root)},
+            env=env,
             capture_output=True,
             text=True,
             check=True,
@@ -485,12 +487,16 @@ class PkgbuildParallelismTest(unittest.TestCase):
     def setUp(self):
         _require_tools(self, 'bash', 'nproc', reason='bash and nproc required')
 
+    def _host_nproc(self) -> str:
+        clean_env = {k: v for k, v in os.environ.items() if k not in {'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT'}}
+        return subprocess.check_output(['nproc'], env=clean_env, text=True, timeout=30).strip()
+
     def _resolve_jobs_batch(self, cases: list[dict[str, str]]) -> list[tuple[str, str]]:
         import shlex
 
         env = {k: v for k, v in os.environ.items() if k not in {
             'CMAKE_BUILD_PARALLEL_LEVEL', 'MAKEFLAGS', 'CARGO_BUILD_JOBS',
-            'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT',
+            'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT', 'BASH_ENV', 'ENV',
         }}
         lines = ['set -e', 'source "$1"']
         for overrides in cases:
@@ -515,24 +521,40 @@ class PkgbuildParallelismTest(unittest.TestCase):
         return [tuple(line.split(None, 1)) for line in out_lines]
 
     def test_makeflags_limits_both_cargo_and_cmake_stages(self):
-        flags = ('-j2', '-j 2', '--jobs=2', '--jobs 2', '-l4 -j2', '-j4 -j2', '-j -j2', '-j --jobs=2')
+        host_nproc = int(self._host_nproc())
+        n1 = str(host_nproc + 1)
+        n2 = str(host_nproc + 2)
+        flags = (
+            f'-j{n1}',
+            f'-j {n1}',
+            f'--jobs={n1}',
+            f'--jobs {n1}',
+            f'-l{n2} -j{n1}',
+            f'-j{n2} -j{n1}',
+            f'-j -j{n1}',
+            f'-j --jobs={n1}',
+        )
         results = self._resolve_jobs_batch([{'MAKEFLAGS': mf} for mf in flags])
         for mf, pair in zip(flags, results):
-            self.assertEqual(pair, ('2', '2'), f'failed for MAKEFLAGS={mf!r}')
+            self.assertEqual(pair, (n1, n1), f'failed for MAKEFLAGS={mf!r}')
 
     def test_cargo_build_jobs_limits_cmake_stage_too(self):
-        self.assertEqual(self._resolve_jobs_batch([{'CARGO_BUILD_JOBS': '2'}]), [('2', '2')])
+        n1 = str(int(self._host_nproc()) + 1)
+        self.assertEqual(self._resolve_jobs_batch([{'CARGO_BUILD_JOBS': n1}]), [(n1, n1)])
 
     def test_cmake_parallel_level_takes_precedence_for_cmake(self):
+        host_nproc = int(self._host_nproc())
+        n1 = str(host_nproc + 1)
+        n2 = str(host_nproc + 2)
+        n3 = str(host_nproc + 3)
         results = self._resolve_jobs_batch([
-            {'CMAKE_BUILD_PARALLEL_LEVEL': '3', 'CARGO_BUILD_JOBS': '2'},
-            {'CMAKE_BUILD_PARALLEL_LEVEL': '2', 'MAKEFLAGS': '-j8'},
+            {'CMAKE_BUILD_PARALLEL_LEVEL': n2, 'CARGO_BUILD_JOBS': n1},
+            {'CMAKE_BUILD_PARALLEL_LEVEL': n1, 'MAKEFLAGS': f'-j{n3}'},
         ])
-        self.assertEqual(results, [('2', '3'), ('2', '2')])
+        self.assertEqual(results, [(n1, n2), (n1, n1)])
 
     def test_invalid_or_empty_settings_fall_back_to_nproc(self):
-        clean_env = {k: v for k, v in os.environ.items() if k not in {'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT'}}
-        expected = subprocess.check_output(['nproc'], env=clean_env, text=True, timeout=30).strip()
+        expected = self._host_nproc()
         cases = [
             {},
             {'MAKEFLAGS': '-j'},

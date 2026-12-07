@@ -1253,6 +1253,12 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             self.assertEqual(repo_data["spdx"]["total"], 2)
             self.assertEqual(repo_data["spdx"]["missing_count"], 1)
 
+    def test_coerce_meta_int_rejects_float(self) -> None:
+        for bad_value in (1.5, 1.0, float("inf"), float("nan")):
+            with self.subTest(value=bad_value):
+                with self.assertRaisesRegex(ValueError, "float is not a valid integer"):
+                    badge_stats._coerce_meta_int(bad_value, "commit_timestamp")
+
     def test_malformed_existing_meta_types(self) -> None:
         with self.assertRaises(ValueError):
             badge_stats.is_stale_publish(
@@ -1267,6 +1273,8 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
             {"commit_sha": "aaaa", "commit_timestamp": True, "run_number": 1},
             {"commit_sha": "aaaa", "commit_timestamp": "not-an-int", "run_number": 1},
             {"commit_sha": "aaaa", "commit_timestamp": 1700000200, "run_number": False},
+            {"commit_sha": "aaaa", "commit_timestamp": 1700000200.5, "run_number": 1},
+            {"commit_sha": "aaaa", "commit_timestamp": 1700000200, "run_number": 1.0},
         ):
             with self.assertRaises(ValueError):
                 badge_stats.is_stale_publish(

@@ -454,6 +454,7 @@ refresh().finally(() => {
 </html>
 "#;
 
+#[derive(Clone)]
 struct ConnectionLimiter {
     state: Arc<(Mutex<usize>, Condvar)>,
     max_concurrent: usize,
@@ -480,6 +481,8 @@ impl ConnectionLimiter {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         *active += 1;
+        #[cfg(test)]
+        cvar.notify_all();
         ConnectionSlot {
             state: Arc::clone(&self.state),
         }
@@ -493,6 +496,29 @@ impl ConnectionLimiter {
                 .wait(active)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+    }
+
+    #[cfg(test)]
+    fn wait_until_active_at_least(&self, target: usize, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.state;
+        let deadline = Instant::now() + timeout;
+        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active < target {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, wait_res) = cvar
+                .wait_timeout(active, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active = guard;
+            if wait_res.timed_out() && *active < target {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -555,12 +581,26 @@ impl InteractiveGuiServer {
 
     fn serve_loop(&self, stop: Option<&AtomicBool>, timeout: Duration) -> io::Result<()> {
         let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
+        self.serve_loop_with_limiter(stop, timeout, &limiter)
+    }
+
+    fn serve_loop_with_limiter(
+        &self,
+        stop: Option<&AtomicBool>,
+        timeout: Duration,
+        limiter: &ConnectionLimiter,
+    ) -> io::Result<()> {
         loop {
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 limiter.wait_until_idle();
                 return Ok(());
             }
             let slot = limiter.acquire();
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                drop(slot);
+                limiter.wait_until_idle();
+                return Ok(());
+            }
             let stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(err)
@@ -1533,6 +1573,7 @@ mod tests {
     struct TestServerGuard {
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
+        limiter: ConnectionLimiter,
         handle: Option<thread::JoinHandle<()>>,
     }
 
@@ -1541,12 +1582,16 @@ mod tests {
             let addr = server.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
+            let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
+            let limiter_bg = limiter.clone();
             let handle = thread::spawn(move || {
-                let _ = server.serve_loop(Some(&stop_bg), SOCKET_IO_TIMEOUT);
+                let _ =
+                    server.serve_loop_with_limiter(Some(&stop_bg), SOCKET_IO_TIMEOUT, &limiter_bg);
             });
             Self {
                 addr,
                 stop,
+                limiter,
                 handle: Some(handle),
             }
         }
@@ -1564,18 +1609,25 @@ mod tests {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = Arc::clone(&stop);
+            let limiter = ConnectionLimiter::new(MAX_CONCURRENT_CONNECTIONS);
+            let limiter_bg = limiter.clone();
             let handle = thread::spawn(move || {
-                let _ = server.serve_loop(Some(&stop_bg), timeout);
+                let _ = server.serve_loop_with_limiter(Some(&stop_bg), timeout, &limiter_bg);
             });
             Self {
                 addr,
                 stop,
+                limiter,
                 handle: Some(handle),
             }
         }
 
         fn addr(&self) -> SocketAddr {
             self.addr
+        }
+
+        fn limiter(&self) -> &ConnectionLimiter {
+            &self.limiter
         }
     }
 
@@ -2459,7 +2511,14 @@ mod tests {
         let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
         let server = match InteractiveGuiServer::bind("[::1]:0".parse().unwrap(), ctrl) {
             Ok(server) => server,
-            Err(err) if err.kind() == io::ErrorKind::AddrNotAvailable => return,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+                ) =>
+            {
+                return;
+            }
             Err(err) => panic!("unexpected IPv6 loopback bind error: {err}"),
         };
         let guard = TestServerGuard::spawn(server);
@@ -3081,7 +3140,7 @@ mod tests {
     fn gui_server_connection_limiter_saturation_and_backpressure() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
-        let guard = TestServerGuard::spawn_with_timeout(listener, ctrl, Duration::from_secs(2));
+        let guard = TestServerGuard::spawn_with_timeout(listener, ctrl, SOCKET_IO_TIMEOUT);
         let addr = guard.addr();
         let port = addr.port();
 
@@ -3089,7 +3148,12 @@ mod tests {
         let mut stalled: Vec<TcpStream> = (0..MAX_CONCURRENT_CONNECTIONS)
             .map(|_| TcpStream::connect(addr).unwrap())
             .collect();
-        thread::sleep(Duration::from_millis(60));
+        assert!(
+            guard
+                .limiter()
+                .wait_until_active_at_least(MAX_CONCURRENT_CONNECTIONS, Duration::from_secs(2)),
+            "server did not saturate all {MAX_CONCURRENT_CONNECTIONS} connection slots in time"
+        );
 
         // Issue a (MAX_CONCURRENT_CONNECTIONS + 1)-th request that must queue behind the limiter.
         let (tx, rx) = std::sync::mpsc::channel();

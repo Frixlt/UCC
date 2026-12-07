@@ -375,8 +375,10 @@ def _require_int(value: object, field: str, *, min_value: int | None = None) -> 
 def _coerce_meta_int(value: object, field: str) -> int:
     if value is None:
         return 0
-    if isinstance(value, bool):
-        raise ValueError(f"Invalid metadata field '{field}': boolean is not a valid integer")
+    if isinstance(value, (bool, float)):
+        raise ValueError(
+            f"Invalid metadata field '{field}': {type(value).__name__} is not a valid integer"
+        )
     try:
         return int(value)
     except (TypeError, ValueError) as exc:

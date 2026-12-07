@@ -234,7 +234,13 @@ def detect_pkgbuild_sha_only(
             repo_root,
             [*diff_base, "--unified=0", base_oid, head_oid, "--", *allowed_args],
         )
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
+    except (
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+    ):
         return False
 
     return is_pkgbuild_sha_only_diff(name_status, raw_diff, unified_diff)

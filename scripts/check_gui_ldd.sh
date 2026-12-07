@@ -149,7 +149,7 @@ if [ "$violations" -gt 0 ]; then
 fi
 
 has_resolved_lib=0
-resolved_pattern='(=>|\.so(\.[0-9]+)*([[:space:]]|$))'
+resolved_pattern='=>[[:space:]]+/[^[:space:]]+\.so(\.[0-9]+)*([[:space:]]|$)'
 while IFS= read -r line || [ -n "$line" ]; do
   if [[ "$line" =~ $resolved_pattern ]]; then
     has_resolved_lib=1

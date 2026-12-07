@@ -193,7 +193,7 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     let mut alias_pairs: Vec<(String, String)> = Vec::new();
     let mut transparent_generics: std::collections::BTreeMap<
         String,
-        std::collections::BTreeSet<usize>,
+        std::collections::BTreeMap<usize, Option<String>>,
     > = std::collections::BTreeMap::new();
     let mut generic_apps: Vec<GenericAliasApp> = Vec::new();
     for path in &rs_files {
@@ -490,7 +490,7 @@ fn split_top_level_generic_args(s: &str) -> Vec<&str> {
     args
 }
 
-fn extract_type_param_names(header: &str) -> Vec<String> {
+fn extract_type_param_names(header: &str) -> Vec<(String, Option<String>)> {
     let trimmed = header.trim();
     let Some(open) = trimmed.find('<') else {
         return Vec::new();
@@ -535,11 +535,43 @@ fn extract_type_param_names(header: &str) -> Vec<String> {
         if p.starts_with('\'') {
             continue;
         }
-        if let Some((first, _)) = read_rust_ident(p.as_bytes(), 0) {
+        if let Some((first, first_end)) = read_rust_ident(p.as_bytes(), 0) {
             if first == "const" {
-                params.push(String::new());
+                params.push((String::new(), None));
             } else {
-                params.push(first.to_string());
+                let pbytes = p.as_bytes();
+                let mut k = first_end;
+                let mut p_angle = 0usize;
+                let mut p_paren = 0usize;
+                let mut p_bracket = 0usize;
+                let mut p_brace = 0usize;
+                let mut default_ty = None;
+                while k < pbytes.len() {
+                    if pbytes[k] == b'-' && k + 1 < pbytes.len() && pbytes[k + 1] == b'>' {
+                        k += 2;
+                        continue;
+                    }
+                    match pbytes[k] {
+                        b'<' if p_brace == 0 => p_angle += 1,
+                        b'>' if p_brace == 0 => p_angle = p_angle.saturating_sub(1),
+                        b'(' => p_paren += 1,
+                        b')' => p_paren = p_paren.saturating_sub(1),
+                        b'[' => p_bracket += 1,
+                        b']' => p_bracket = p_bracket.saturating_sub(1),
+                        b'{' => p_brace += 1,
+                        b'}' => p_brace = p_brace.saturating_sub(1),
+                        b'=' if p_angle == 0 && p_paren == 0 && p_bracket == 0 && p_brace == 0 => {
+                            let def = p[k + 1..].trim();
+                            if !def.is_empty() {
+                                default_ty = Some(def.to_string());
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                params.push((first.to_string(), default_ty));
             }
         }
     }
@@ -671,20 +703,20 @@ fn extract_type_rhs_target(raw_rhs: &str) -> Option<TypeRhsTarget<'_>> {
 
 struct GenericAliasApp {
     alias_name: String,
-    type_params: Vec<String>,
+    type_params: Vec<(String, Option<String>)>,
     ctor: String,
     args: Vec<String>,
 }
 
 fn record_type_alias_rhs(
     alias_name: &str,
-    type_params: &[String],
+    type_params: &[(String, Option<String>)],
     rhs: &str,
     active_impl_target: Option<&str>,
     pairs: &mut Vec<(String, String)>,
     transparent_generics: &mut std::collections::BTreeMap<
         String,
-        std::collections::BTreeSet<usize>,
+        std::collections::BTreeMap<usize, Option<String>>,
     >,
     generic_apps: &mut Vec<GenericAliasApp>,
 ) {
@@ -705,13 +737,34 @@ fn record_type_alias_rhs(
                         generic_apps,
                     );
                 }
-            } else if let Some(param_idx) =
-                type_params.iter().position(|p| !p.is_empty() && p == tok)
+            } else if let Some(param_idx) = type_params
+                .iter()
+                .position(|(p, _)| !p.is_empty() && p == tok)
             {
-                transparent_generics
+                let default_ty = type_params[param_idx].1.clone();
+                let entry = transparent_generics
                     .entry(alias_name.to_string())
-                    .or_default()
-                    .insert(param_idx);
+                    .or_default();
+                match entry.get_mut(&param_idx) {
+                    None => {
+                        entry.insert(param_idx, default_ty.clone());
+                    }
+                    Some(existing @ None) if default_ty.is_some() => {
+                        *existing = default_ty.clone();
+                    }
+                    _ => {}
+                }
+                if let Some(def_ty) = default_ty {
+                    record_type_alias_rhs(
+                        alias_name,
+                        &[],
+                        &def_ty,
+                        active_impl_target,
+                        pairs,
+                        transparent_generics,
+                        generic_apps,
+                    );
+                }
             } else if !tok.is_empty() && tok != alias_name {
                 pairs.push((alias_name.to_string(), tok.to_string()));
             }
@@ -741,7 +794,7 @@ fn finalize_generic_alias_apps(
     pairs: &mut Vec<(String, String)>,
     transparent_generics: &mut std::collections::BTreeMap<
         String,
-        std::collections::BTreeSet<usize>,
+        std::collections::BTreeMap<usize, Option<String>>,
     >,
     generic_apps: &[GenericAliasApp],
 ) {
@@ -754,9 +807,17 @@ fn finalize_generic_alias_apps(
         for (alias, target) in pairs.iter() {
             if let Some(indices) = transparent_generics.get(target).cloned() {
                 let entry = transparent_generics.entry(alias.clone()).or_default();
-                for idx in indices {
-                    if entry.insert(idx) {
-                        changed = true;
+                for (idx, def_ty) in indices {
+                    match entry.get_mut(&idx) {
+                        None => {
+                            entry.insert(idx, def_ty);
+                            changed = true;
+                        }
+                        Some(existing @ None) if def_ty.is_some() => {
+                            *existing = def_ty;
+                            changed = true;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -774,8 +835,8 @@ fn finalize_generic_alias_apps(
                 let Some(indices) = transparent_generics.get(&cur_ctor).cloned() else {
                     continue;
                 };
-                for param_idx in indices {
-                    let Some(arg_str) = cur_args.get(param_idx) else {
+                for (param_idx, default_ty) in indices {
+                    let Some(arg_str) = cur_args.get(param_idx).or(default_ty.as_ref()) else {
                         continue;
                     };
                     let Some(parsed) = extract_type_rhs_target(arg_str) else {
@@ -786,14 +847,22 @@ fn finalize_generic_alias_apps(
                             if let Some(outer_idx) = app
                                 .type_params
                                 .iter()
-                                .position(|p| !p.is_empty() && p == tok)
+                                .position(|(p, _)| !p.is_empty() && p == tok)
                             {
-                                if transparent_generics
+                                let outer_def = app.type_params[outer_idx].1.clone();
+                                let entry = transparent_generics
                                     .entry(app.alias_name.clone())
-                                    .or_default()
-                                    .insert(outer_idx)
-                                {
-                                    changed = true;
+                                    .or_default();
+                                match entry.get_mut(&outer_idx) {
+                                    None => {
+                                        entry.insert(outer_idx, outer_def);
+                                        changed = true;
+                                    }
+                                    Some(existing @ None) if outer_def.is_some() => {
+                                        *existing = outer_def;
+                                        changed = true;
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -810,10 +879,46 @@ fn finalize_generic_alias_apps(
         }
     }
 
+    // Propagate any default type arguments of transparent generic aliases as fallback targets.
+    for (alias_name, indices) in transparent_generics.iter() {
+        for default_ty in indices.values().flatten() {
+            let mut worklist: Vec<(String, usize)> = vec![(default_ty.clone(), 0)];
+            while let Some((ty_str, depth)) = worklist.pop() {
+                if depth >= 16 {
+                    continue;
+                }
+                let Some(parsed) = extract_type_rhs_target(&ty_str) else {
+                    continue;
+                };
+                match parsed {
+                    TypeRhsTarget::Simple(tok) => {
+                        if !tok.is_empty() && tok != alias_name {
+                            pairs.push((alias_name.clone(), tok.to_string()));
+                        }
+                    }
+                    TypeRhsTarget::Applied(next_ctor, next_args) => {
+                        if !next_ctor.is_empty() && next_ctor != alias_name {
+                            pairs.push((alias_name.clone(), next_ctor.to_string()));
+                        }
+                        if let Some(inner_indices) = transparent_generics.get(next_ctor) {
+                            for (&p_idx, inner_def) in inner_indices {
+                                if let Some(arg) =
+                                    next_args.get(p_idx).copied().or(inner_def.as_deref())
+                                {
+                                    worklist.push((arg.to_string(), depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for app in generic_apps {
         if !app.ctor.is_empty()
             && app.ctor != app.alias_name
-            && !app.type_params.iter().any(|p| p == &app.ctor)
+            && !app.type_params.iter().any(|(p, _)| p == &app.ctor)
         {
             pairs.push((app.alias_name.clone(), app.ctor.clone()));
         }
@@ -826,8 +931,8 @@ fn finalize_generic_alias_apps(
             let Some(indices) = transparent_generics.get(&cur_ctor) else {
                 continue;
             };
-            for &param_idx in indices {
-                let Some(arg_str) = cur_args.get(param_idx) else {
+            for (&param_idx, default_ty) in indices {
+                let Some(arg_str) = cur_args.get(param_idx).or(default_ty.as_ref()) else {
                     continue;
                 };
                 let Some(parsed) = extract_type_rhs_target(arg_str) else {
@@ -837,7 +942,7 @@ fn finalize_generic_alias_apps(
                     TypeRhsTarget::Simple(tok) => {
                         if !tok.is_empty()
                             && tok != app.alias_name
-                            && !app.type_params.iter().any(|p| p == tok)
+                            && !app.type_params.iter().any(|(p, _)| p == tok)
                         {
                             pairs.push((app.alias_name.clone(), tok.to_string()));
                         }
@@ -845,7 +950,7 @@ fn finalize_generic_alias_apps(
                     TypeRhsTarget::Applied(next_ctor, next_args) => {
                         if !next_ctor.is_empty()
                             && next_ctor != app.alias_name
-                            && !app.type_params.iter().any(|p| p == next_ctor)
+                            && !app.type_params.iter().any(|(p, _)| p == next_ctor)
                         {
                             pairs.push((app.alias_name.clone(), next_ctor.to_string()));
                         }
@@ -879,7 +984,7 @@ fn collect_instant_alias_info(
     pairs: &mut Vec<(String, String)>,
     transparent_generics: &mut std::collections::BTreeMap<
         String,
-        std::collections::BTreeSet<usize>,
+        std::collections::BTreeMap<usize, Option<String>>,
     >,
     generic_apps: &mut Vec<GenericAliasApp>,
 ) {
@@ -2618,6 +2723,17 @@ fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
     let mut dirs = Vec::new();
     for member in parse_workspace_members_from_toml(&raw) {
         let normalized = member.replace('\\', "/");
+        if Path::new(&normalized).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(format!(
+                "invalid workspace member path `{member}` in {}: parent/root path components are forbidden",
+                cargo_toml_path.display()
+            ));
+        }
         let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
         if !segments.is_empty() {
             expand_workspace_member_pattern(ws_root, &segments, &mut dirs)?;
@@ -2626,6 +2742,17 @@ fn count_workspace_crates(cargo_toml_path: &Path) -> Result<usize, String> {
     let mut excluded_dirs = Vec::new();
     for excl in parse_workspace_exclude_from_toml(&raw) {
         let normalized = excl.replace('\\', "/");
+        if Path::new(&normalized).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(format!(
+                "invalid workspace exclude path `{excl}` in {}: parent/root path components are forbidden",
+                cargo_toml_path.display()
+            ));
+        }
         let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
         if segments.is_empty() {
             continue;
@@ -6217,6 +6344,175 @@ fn is_in_type_decl_or_fn_param_context(prod_masked: &str, abs: usize) -> bool {
     false
 }
 
+fn is_struct_literal_field_shorthand_context(prod_masked: &str, abs: usize) -> bool {
+    let bytes = prod_masked.as_bytes();
+    let mut i = abs;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut enclosing: Option<(u8, usize)> = None;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'}' => brace_depth += 1,
+            b'{' => {
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    enclosing = Some((b'{', i));
+                    break;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            b')' => paren_depth += 1,
+            b'(' => {
+                if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 {
+                    enclosing = Some((b'(', i));
+                    break;
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            b']' => bracket_depth += 1,
+            b'[' => {
+                if bracket_depth == 0 && brace_depth == 0 && paren_depth == 0 {
+                    enclosing = Some((b'[', i));
+                    break;
+                }
+                bracket_depth = bracket_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    let Some((b'{', brace_pos)) = enclosing else {
+        return false;
+    };
+
+    // Check if the struct `{ ... }` sits in a `let`, `if let`, `while let`, `for`, or `fn`
+    // parameter pattern context (walking out of enclosing `(`/`[` pattern wrappers, but
+    // stopping at `{`, `}`, `;`, `=`, `=>`, or `in`).
+    {
+        let mut scan = brace_pos;
+        let mut p_depth = 0usize;
+        let mut b_depth = 0usize;
+        let mut angle = 0usize;
+        while scan > 0 {
+            let b = bytes[scan - 1];
+            if b == b')' {
+                p_depth += 1;
+                scan -= 1;
+            } else if b == b'(' {
+                p_depth = p_depth.saturating_sub(1);
+                scan -= 1;
+            } else if b == b']' {
+                b_depth += 1;
+                scan -= 1;
+            } else if b == b'[' {
+                b_depth = b_depth.saturating_sub(1);
+                scan -= 1;
+            } else if b == b'>' {
+                if scan >= 2 && bytes[scan - 2] == b'=' {
+                    // `=>` separates match arm pattern from expression body
+                    if p_depth == 0 && b_depth == 0 && angle == 0 {
+                        break;
+                    }
+                    scan -= 2;
+                } else if scan >= 2 && bytes[scan - 2] == b'-' {
+                    scan -= 2;
+                } else {
+                    angle += 1;
+                    scan -= 1;
+                }
+            } else if b == b'<' {
+                angle = angle.saturating_sub(1);
+                scan -= 1;
+            } else if p_depth == 0 && b_depth == 0 && angle == 0 {
+                if matches!(b, b';' | b'{' | b'}' | b'=') {
+                    break;
+                }
+                if is_ident_continue(b) {
+                    let end = scan;
+                    while scan > 0 && is_ident_continue(bytes[scan - 1]) {
+                        scan -= 1;
+                    }
+                    let word = &prod_masked[scan..end];
+                    if matches!(word, "let" | "for" | "fn") {
+                        return false;
+                    }
+                    if word == "in" {
+                        break;
+                    }
+                } else {
+                    scan -= 1;
+                }
+            } else {
+                scan -= 1;
+            }
+        }
+    }
+
+    // Check if the struct `{ ... }` is a `match` arm pattern (inside a `match ... { ... }`
+    // block, before `=>`, and not inside a guard expression after `if`).
+    if let Some(outer_brace) = find_enclosing_brace(bytes, brace_pos) {
+        if header_has_keyword(prod_masked, outer_brace, "match") {
+            let mut scan = brace_pos;
+            let mut p_depth = 0usize;
+            let mut b_depth = 0usize;
+            let mut c_depth = 0usize;
+            let mut saw_fat_arrow_or_if = false;
+            while scan > outer_brace + 1 {
+                let b = bytes[scan - 1];
+                if b == b')' {
+                    p_depth += 1;
+                    scan -= 1;
+                } else if b == b'(' {
+                    p_depth = p_depth.saturating_sub(1);
+                    scan -= 1;
+                } else if b == b']' {
+                    b_depth += 1;
+                    scan -= 1;
+                } else if b == b'[' {
+                    b_depth = b_depth.saturating_sub(1);
+                    scan -= 1;
+                } else if b == b'}' {
+                    if p_depth == 0 && b_depth == 0 && c_depth == 0 {
+                        break;
+                    }
+                    c_depth += 1;
+                    scan -= 1;
+                } else if b == b'{' {
+                    c_depth = c_depth.saturating_sub(1);
+                    scan -= 1;
+                } else if p_depth == 0 && b_depth == 0 && c_depth == 0 {
+                    if b == b'>' && scan >= 2 && bytes[scan - 2] == b'=' {
+                        saw_fat_arrow_or_if = true;
+                        break;
+                    }
+                    if b == b',' {
+                        break;
+                    }
+                    if is_ident_continue(b) {
+                        let end = scan;
+                        while scan > 0 && is_ident_continue(bytes[scan - 1]) {
+                            scan -= 1;
+                        }
+                        if &prod_masked[scan..end] == "if" {
+                            saw_fat_arrow_or_if = true;
+                            break;
+                        }
+                    } else {
+                        scan -= 1;
+                    }
+                } else {
+                    scan -= 1;
+                }
+            }
+            if !saw_fat_arrow_or_if {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
 fn code_contains_ident_pair(code: &str, first: &str, second: &str) -> bool {
     let bytes = code.as_bytes();
     let len = bytes.len();
@@ -6449,7 +6745,8 @@ fn scan_safety_contract_source_preprocessed(
         // including `r#citation` and `#[allow(...)] citation`.
         if mbytes[next_pos] == b',' || mbytes[next_pos] == b'}' {
             let preceded_by_field_sep = prefix.ends_with(',') || prefix.ends_with('{');
-            if preceded_by_field_sep {
+            if preceded_by_field_sep && is_struct_literal_field_shorthand_context(prod_masked, abs)
+            {
                 citation_count += 1;
                 violations.push(format!(
                     "{rel_path}:{line_no}: non-literal field-init shorthand for `citation`"
@@ -6524,6 +6821,14 @@ pub fn compare_validation_gen_bytes(expected: &[u8], actual: &[u8]) -> Result<()
 
 /// Gate 3: Zero-diff verification of `kernel/uwcc-rs/src/validation_gen.rs` against `tools/ucc-spec-gen`.
 pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+    check_validation_gen_zero_diff_with_program(repo_root, &cargo)
+}
+
+fn check_validation_gen_zero_diff_with_program(
+    repo_root: &Path,
+    program: &std::ffi::OsStr,
+) -> Phase2GateReport {
     let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
 
     let mut missing = Vec::new();
@@ -6547,9 +6852,8 @@ pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
         };
     }
 
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
     let tools_manifest = canonical_root.join("tools/Cargo.toml");
-    let output = std::process::Command::new(cargo)
+    let output = std::process::Command::new(program)
         .arg("run")
         .arg("--quiet")
         .arg("--locked")
@@ -11344,14 +11648,23 @@ pub const MAX_DEADMAN_MS: u32 = 60_000;
         let unexpected_violations: Vec<_> = clock_report
             .violations
             .iter()
-            .filter(|v| {
-                !(v.file == REAL_CLOCK_TRAITS_REL_PATH
-                    && KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES.contains(&v.line))
-            })
+            .filter(|v| v.file != REAL_CLOCK_TRAITS_REL_PATH)
             .collect();
         assert!(
             unexpected_violations.is_empty(),
-            "live repo must have zero unexpected CLOCK_HYGIENE violations outside the 6 known RealProcessRunner lines in `{REAL_CLOCK_TRAITS_REL_PATH}`: {unexpected_violations:?}"
+            "live repo must have zero CLOCK_HYGIENE violations outside `{REAL_CLOCK_TRAITS_REL_PATH}`: {unexpected_violations:?}"
+        );
+        let mut observed_traits_lines: Vec<usize> = clock_report
+            .violations
+            .iter()
+            .filter(|v| v.file == REAL_CLOCK_TRAITS_REL_PATH)
+            .map(|v| v.line)
+            .collect();
+        observed_traits_lines.sort_unstable();
+        assert_eq!(
+            observed_traits_lines.as_slice(),
+            KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES,
+            "observed CLOCK_HYGIENE violation lines in `{REAL_CLOCK_TRAITS_REL_PATH}` must exactly match KNOWN_TRAITS_REAL_PROCESS_RUNNER_LINES"
         );
     }
 
@@ -11696,6 +12009,209 @@ pub const INV: SafetyInvariant = SafetyInvariant {
         assert!(
             err_root.contains("parent/root path components"),
             "unexpected error for root-dir member: {err_root}"
+        );
+    }
+
+    #[test]
+    fn round14_defaulted_type_param_transparent_instant_aliases() {
+        let src = r#"
+type Sneaky<T = std::time::Instant> = T;
+type MyClock = Sneaky;
+type Sneaky2<U, T = std::time::Instant> = T;
+type MyClock2 = Sneaky2<()>;
+
+pub fn bad_clocks() {
+    let _ = MyClock::now();
+    let _ = MyClock2::now();
+}
+"#;
+        let preprocessed = preprocess_rust_source(src, true, true);
+        let mut pairs = Vec::new();
+        collect_instant_alias_pairs(&preprocessed, &mut pairs);
+        let aliases = resolve_instant_aliases(&pairs);
+        assert!(
+            aliases.contains("MyClock"),
+            "defaulted transparent alias `MyClock = Sneaky` must resolve to Instant: {aliases:?}"
+        );
+        assert!(
+            aliases.contains("MyClock2"),
+            "defaulted transparent alias `MyClock2 = Sneaky2<()>` must resolve to Instant: {aliases:?}"
+        );
+
+        let mut violations = Vec::new();
+        scan_rust_source_for_instant_now(
+            "crates/uccd/src/defaulted_clock.rs",
+            src,
+            Some(&preprocessed),
+            &aliases,
+            &mut violations,
+        );
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(
+            lines,
+            vec![8, 9],
+            "both MyClock::now() and MyClock2::now() must be flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn round14_safety_contract_citation_shorthand_allows_calls_and_patterns() {
+        let src = r#"
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant {
+    pub id: &'static str,
+    pub source: SafetySource,
+    pub citation: &'static str,
+}
+
+fn helper(_id: &str, _citation: &str, _source: SafetySource) {}
+
+pub fn inspect(inv: SafetyInvariant, list: Vec<SafetyInvariant>, opt: Option<SafetyInvariant>) {
+    let SafetyInvariant { id, citation, source } = inv;
+    helper(id, citation, source);
+    if let SafetyInvariant { id, citation, .. } = inv {
+        helper(id, citation, SafetySource::PhysicalLimit);
+    }
+    while let Some(SafetyInvariant { id, citation, .. }) = opt {
+        helper(id, citation, SafetySource::PhysicalLimit);
+        break;
+    }
+    for SafetyInvariant { id, citation, .. } in list {
+        helper(id, citation, SafetySource::PhysicalLimit);
+    }
+    match inv {
+        SafetyInvariant { id, citation, .. } => {
+            helper(id, citation, SafetySource::PhysicalLimit);
+        }
+    }
+}
+
+pub fn destructure_param(SafetyInvariant { id, citation, .. }: SafetyInvariant) {
+    helper(id, citation, SafetySource::PhysicalLimit);
+}
+"#;
+        let mut violations = Vec::new();
+        scan_safety_contract_source("tools/ucc-safety-contract/src/lib.rs", src, &mut violations);
+        assert!(
+            violations.is_empty(),
+            "function calls and pattern destructuring of `citation` must not be flagged as shorthand violations: {violations:?}"
+        );
+
+        let bad_src = r#"
+pub fn construct(citation: &'static str) -> SafetyInvariant {
+    SafetyInvariant { id: "x", citation }
+}
+"#;
+        let mut bad_violations = Vec::new();
+        scan_safety_contract_source(
+            "tools/ucc-safety-contract/src/lib.rs",
+            bad_src,
+            &mut bad_violations,
+        );
+        assert!(
+            bad_violations
+                .iter()
+                .any(|v| v.contains("non-literal field-init shorthand for `citation`")),
+            "struct literal field-init shorthand must still be flagged: {bad_violations:?}"
+        );
+    }
+
+    #[test]
+    fn round14_check_validation_gen_zero_diff_pass_path() {
+        let tmp = TempDir::new().expect("tempdir");
+        write_file(
+            tmp.path(),
+            SPEC_GEN_MANIFEST_REL_PATH,
+            "[package]\nname = \"ucc-spec-gen\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            tmp.path(),
+            VALIDATION_GEN_REL_PATH,
+            "// generated validation\n",
+        );
+        write_file(
+            tmp.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nmembers = [\"ucc-spec-gen\"]\n",
+        );
+        let report =
+            check_validation_gen_zero_diff_with_program(tmp.path(), std::ffi::OsStr::new("true"));
+        assert!(
+            report.passed,
+            "zero-diff pass path must report passed == true: {report:?}"
+        );
+        assert!(
+            report.error.is_none(),
+            "zero-diff pass path must report error.is_none(): {report:?}"
+        );
+        assert!(
+            report.violations.is_empty(),
+            "zero-diff pass path must report empty violations: {report:?}"
+        );
+    }
+
+    #[test]
+    fn round14_count_workspace_crates_rejects_parent_and_root_members_and_excludes() {
+        let tmp_parent_member = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_parent_member.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"../outside\"]\n",
+        );
+        let err = count_workspace_crates(&tmp_parent_member.path().join("Cargo.toml"))
+            .expect_err("parent-dir member must return Err");
+        assert!(
+            err.contains("parent/root path components"),
+            "unexpected error for parent-dir member: {err}"
+        );
+
+        let tmp_root_member = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_root_member.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"/abs/member\"]\n",
+        );
+        let err = count_workspace_crates(&tmp_root_member.path().join("Cargo.toml"))
+            .expect_err("root-dir member must return Err");
+        assert!(
+            err.contains("parent/root path components"),
+            "unexpected error for root-dir member: {err}"
+        );
+
+        let tmp_parent_excl = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_parent_excl.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"../outside\"]\n",
+        );
+        write_file(
+            tmp_parent_excl.path(),
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        );
+        let err = count_workspace_crates(&tmp_parent_excl.path().join("Cargo.toml"))
+            .expect_err("parent-dir exclude must return Err");
+        assert!(
+            err.contains("parent/root path components"),
+            "unexpected error for parent-dir exclude: {err}"
+        );
+
+        let tmp_root_excl = TempDir::new().expect("tempdir");
+        write_file(
+            tmp_root_excl.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"/abs/exclude\"]\n",
+        );
+        write_file(
+            tmp_root_excl.path(),
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        );
+        let err = count_workspace_crates(&tmp_root_excl.path().join("Cargo.toml"))
+            .expect_err("root-dir exclude must return Err");
+        assert!(
+            err.contains("parent/root path components"),
+            "unexpected error for root-dir exclude: {err}"
         );
     }
 }

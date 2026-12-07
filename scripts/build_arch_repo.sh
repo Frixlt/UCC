@@ -398,6 +398,7 @@ run_build_only() {
   pushd "$ARCH_OUT_DIR" >/dev/null
   atomic_write_cmd "./SHA256SUMS" sha256sum ./*.pkg.tar.zst
   popd >/dev/null
+  verify_expected_packages
   chmod -R a+rX "$OUT_DIR"
   ls -la "$ARCH_OUT_DIR"
 }
@@ -882,6 +883,9 @@ case "$MODE" in
     else
       echo "::warning::Assembling unsigned pacman repository (--allow-unsigned)"
       run_index_db
+      pushd "$ARCH_OUT_DIR" >/dev/null
+      verify_pacman_db_contents
+      popd >/dev/null
       render_site_html 0
       chmod -R a+rX "$OUT_DIR"
     fi

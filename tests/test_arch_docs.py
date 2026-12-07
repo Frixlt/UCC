@@ -717,10 +717,11 @@ BLOCKED
             # 10. Path traversal & symlink escape FAIL
             outside_file = Path(tmp) / "outside.log"
             outside_file.write_bytes(b"outside")
-            escape_link = ev_dir / "escape.log"
-            escape_link.symlink_to(outside_file)
             self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "../outside.log"))
-            self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
+            if os.name != "nt":
+                escape_link = ev_dir / "escape.log"
+                escape_link.symlink_to(outside_file)
+                self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
 
             # 11. Real Git fixture: HEAD ancestor passes, nonexistent commit fails
             clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -1464,10 +1465,11 @@ BLOCKED
             ev_dir.mkdir(parents=True)
             outside = Path(tmp) / "outside.log"
             outside.write_bytes(b"outside")
-            escape_link = ev_dir / "escape.log"
-            escape_link.symlink_to(outside)
             self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "../outside.log"))
-            self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
+            if os.name != "nt":
+                escape_link = ev_dir / "escape.log"
+                escape_link.symlink_to(outside)
+                self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
 
             for legacy_ver in (1, 2):
                 anchors_path = ev_dir / f"anchors_v{legacy_ver}.json"
@@ -1871,16 +1873,17 @@ acceptance_tests = ["test_x"]
             self.assertIn("exec format error", err2)
 
         # 9. Symlinks skipped by check_firmware_leak_guard
-        with tempfile.TemporaryDirectory(prefix="ucc-symlink-") as td:
-            outside = Path(td) / "outside_secret.txt"
-            outside.write_bytes(b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "LEAK", 1) {}\n')
-            repo = Path(td) / "repo"
-            repo.mkdir()
-            link = repo / "docs" / "link.txt"
-            link.parent.mkdir(parents=True)
-            link.symlink_to(outside)
-            errors = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["docs/link.txt"])
-            self.assertEqual(errors, [])
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory(prefix="ucc-symlink-") as td:
+                outside = Path(td) / "outside_secret.txt"
+                outside.write_bytes(b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "LEAK", 1) {}\n')
+                repo = Path(td) / "repo"
+                repo.mkdir()
+                link = repo / "docs" / "link.txt"
+                link.parent.mkdir(parents=True)
+                link.symlink_to(outside)
+                errors = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["docs/link.txt"])
+                self.assertEqual(errors, [])
 
 
     def test_r6_round3_fixes(self) -> None:
@@ -2619,9 +2622,10 @@ acceptance_tests = ["test_x"]
             (outside / "secret.txt").write_bytes(b"ok")
             repo = Path(td) / "repo"
             repo.mkdir()
-            (repo / "linkdir").symlink_to(outside, target_is_directory=True)
-            errs_symdir = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["linkdir/secret.txt"])
-            self.assertTrue(any("outside repository root" in e for e in errs_symdir), errs_symdir)
+            if os.name != "nt":
+                (repo / "linkdir").symlink_to(outside, target_is_directory=True)
+                errs_symdir = check_arch_docs.check_firmware_leak_guard(repo, tracked_files=["linkdir/secret.txt"])
+                self.assertTrue(any("outside repository root" in e for e in errs_symdir), errs_symdir)
 
             (repo / "ok.txt").write_text("ok", encoding="utf-8")
             self.assertIsNone(check_arch_docs._resolve_repo_relative_file(repo, str(repo / "ok.txt")))
@@ -4112,17 +4116,343 @@ UNBLOCKED only here
             self.assertEqual(errs, [])
 
         # Dangling symlink at docs/architecture/OLD_PLAN_NAME is also caught
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as td:
+                copy_root = Path(td) / "old_plan_symlink"
+                _copy_minimal_repo_fixture(copy_root)
+                old_link = copy_root / "docs/architecture" / check_arch_docs.OLD_PLAN_NAME
+                old_link.symlink_to("nonexistent_target.md")
+                self.assertFalse(old_link.exists())
+                self.assertTrue(old_link.is_symlink())
+                errs_link = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+                self.assertTrue(
+                    any("Old versioned plan file still exists" in e for e in errs_link),
+                    errs_link,
+                )
+
+
+    def test_round14_nested_png_in_ztxt_asl_oversized_and_depth_limit(self) -> None:
+        def _png_with_ztxt(ztxt_payload: bytes) -> bytes:
+            base = _make_valid_png(1, 1)
+            iend = _png_chunk(b"IEND", b"")
+            assert base.endswith(iend)
+            ztxt = _png_chunk(b"zTXt", b"k\x00\x00" + zlib.compress(ztxt_payload, level=9))
+            return base[:-len(iend)] + ztxt + iend
+
+        # 1. Nested PNG inside zTXt carrying ASL signature is rejected
+        asl_payload = b"Definition" + b'Block ("dsdt.aml", "DSDT", 2, "OEM", "LEAK", 1) {}\n'
+        inner_asl_png = _png_with_ztxt(asl_payload)
+        outer_asl_png = _png_with_ztxt(inner_asl_png)
+        err_asl = check_arch_docs._scan_png_compressed_metadata_for_leaks(outer_asl_png)
+        self.assertIsNotNone(err_asl)
+        self.assertIn("ACPI/ASL", err_asl or "")
+        self.assertFalse(check_arch_docs._is_valid_png_structure(outer_asl_png))
+
+        # 2. Nested PNG inside zTXt carrying >64 KiB decompressed metadata is rejected
+        inner_big_png = _png_with_ztxt(b"A" * (check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES + 1024))
+        outer_big_png = _png_with_ztxt(inner_big_png)
+        self.assertLess(len(inner_big_png), 1024)
+        err_big = check_arch_docs._scan_png_compressed_metadata_for_leaks(outer_big_png)
+        self.assertIsNotNone(err_big)
+        self.assertFalse(check_arch_docs._is_valid_png_structure(outer_big_png))
+
+        # 3. Exceeding max_depth=4 fails closed
+        nested = _make_valid_png(1, 1)
+        for _ in range(5):
+            nested = _png_with_ztxt(nested)
+        err_depth = check_arch_docs._scan_png_compressed_metadata_for_leaks(nested)
+        self.assertIsNotNone(err_depth)
+        self.assertIn("recursion depth", err_depth or "")
+        self.assertFalse(check_arch_docs._is_valid_png_structure(nested))
+
+        # 4. Benign depth-1 nested PNG passes
+        benign_outer = _png_with_ztxt(_png_with_ztxt(b"harmless nested note"))
+        self.assertIsNone(check_arch_docs._scan_png_compressed_metadata_for_leaks(benign_outer))
+        self.assertTrue(check_arch_docs._is_valid_png_structure(benign_outer))
+
+    def test_round14_dod_arithmetic_duplicate_headings(self) -> None:
+        base_plan = (
+            "### 5.1. Definition of Done (2 пунктов)\n"
+            "1. **Group A (2):** items\n"
+            "#### 5.1.1. Gate policy\n"
+            "Status must remain BLOCKED until verified.\n"
+        )
+        self.assertEqual(check_arch_docs.check_dod_arithmetic(base_plan), [])
+
+        dup_s51 = base_plan + "\n### 5.1. Duplicate Section (2 пунктов)\n"
+        errs_s51 = check_arch_docs.check_dod_arithmetic(dup_s51)
+        self.assertTrue(any("Duplicate §5.1 heading" in e for e in errs_s51), errs_s51)
+
+        dup_s511 = base_plan + "\n#### 5.1.1. Duplicate Gate Policy\nBLOCKED\n"
+        errs_s511 = check_arch_docs.check_dod_arithmetic(dup_s511)
+        self.assertTrue(any("Duplicate §5.1.1 heading" in e for e in errs_s511), errs_s511)
+
+    def test_round14_untested_failure_branches(self) -> None:
+        # 1. parse_writestate_variants missing enum & missing required variants
+        with self.assertRaises(ValueError):
+            check_arch_docs.parse_writestate_variants("# No enum here\n")
+
         with tempfile.TemporaryDirectory() as td:
-            copy_root = Path(td) / "old_plan_symlink"
+            copy_root = Path(td) / "missing_enum"
             _copy_minimal_repo_fixture(copy_root)
-            old_link = copy_root / "docs/architecture" / check_arch_docs.OLD_PLAN_NAME
-            old_link.symlink_to("nonexistent_target.md")
-            self.assertFalse(old_link.exists())
-            self.assertTrue(old_link.is_symlink())
-            errs_link = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            plan_path = copy_root / check_arch_docs.PLAN_REL
+            plan_orig = plan_path.read_text(encoding="utf-8")
+            plan_path.write_text(plan_orig.replace("pub enum WriteState", "pub enum OtherState"), encoding="utf-8")
+            errs_missing_enum = check_arch_docs.check_repo_consistency(copy_root, mode="design")
             self.assertTrue(
-                any("Old versioned plan file still exists" in e for e in errs_link),
-                errs_link,
+                any("Could not locate `pub enum WriteState`" in e for e in errs_missing_enum),
+                errs_missing_enum,
+            )
+
+            copy_root2 = Path(td) / "missing_variant"
+            _copy_minimal_repo_fixture(copy_root2)
+            plan_path2 = copy_root2 / check_arch_docs.PLAN_REL
+            plan_path2.write_text(
+                plan_orig.replace("CompensationConflict,", "// removed"),
+                encoding="utf-8",
+            )
+            errs_missing_var = check_arch_docs.check_repo_consistency(copy_root2, mode="design")
+            self.assertTrue(
+                any("WriteState missing required variants" in e and "CompensationConflict" in e for e in errs_missing_var),
+                errs_missing_var,
+            )
+
+        # 2. check_traceability_graph: duplicate id, non-table entry, missing string id
+        valid_contracts, valid_gates = self._valid_contracts_and_gates()
+        live_toml = self._load_live_toml()
+        first_req = copy.deepcopy(live_toml["requirement"][0])
+        bad_reqs = [
+            "not-a-table",
+            {"id": ""},
+            {"id": 123},
+            first_req,
+            copy.deepcopy(first_req),
+        ]
+        errs_trace = check_arch_docs.check_traceability_graph(
+            {"requirement": bad_reqs}, valid_contracts, valid_gates
+        )
+        self.assertTrue(any("is not a table" in e for e in errs_trace), errs_trace)
+        self.assertTrue(any("missing string `id`" in e for e in errs_trace), errs_trace)
+        self.assertTrue(any(f"duplicate requirement id `{first_req['id']}`" in e for e in errs_trace), errs_trace)
+
+        # 3. check_repo_consistency: malformed TOML, invalid trust_anchors.json in design mode,
+        #    missing crates/xtask/src/main.rs, parse_versioned_manifests_count missing constant,
+        #    MIGRATION_REL manifest-count mismatch
+        with self.assertRaises(ValueError):
+            check_arch_docs.parse_versioned_manifests_count("fn main() {}")
+
+        with tempfile.TemporaryDirectory() as td:
+            # 3a. Malformed TOML
+            r_toml = Path(td) / "bad_toml"
+            _copy_minimal_repo_fixture(r_toml)
+            (r_toml / check_arch_docs.TRACEABILITY_REL).write_text("[[requirement]\n broken =", encoding="utf-8")
+            errs_toml = check_arch_docs.check_repo_consistency(r_toml, mode="design")
+            self.assertTrue(any("Failed to parse" in e for e in errs_toml), errs_toml)
+
+            # 3b. Invalid trust_anchors.json in mode="design"
+            r_ta = Path(td) / "bad_ta"
+            _copy_minimal_repo_fixture(r_ta)
+            (r_ta / check_arch_docs.TRUST_ANCHORS_REL).write_text("{not valid json", encoding="utf-8")
+            errs_ta = check_arch_docs.check_repo_consistency(r_ta, mode="design")
+            self.assertTrue(any("Design evidence check:" in e and "invalid trust anchors JSON" in e for e in errs_ta), errs_ta)
+
+            # 3c. Missing crates/xtask/src/main.rs
+            r_xtask = Path(td) / "missing_xtask"
+            _copy_minimal_repo_fixture(r_xtask)
+            (r_xtask / check_arch_docs.XTASK_MAIN_REL).unlink()
+            errs_xtask = check_arch_docs.check_repo_consistency(r_xtask, mode="design")
+            self.assertTrue(
+                any(f"Missing {check_arch_docs.XTASK_MAIN_REL}" in e for e in errs_xtask),
+                errs_xtask,
+            )
+
+            # 3d. Missing VERSIONED_MANIFESTS constant in crates/xtask/src/main.rs
+            r_const = Path(td) / "missing_const"
+            _copy_minimal_repo_fixture(r_const)
+            (r_const / check_arch_docs.XTASK_MAIN_REL).write_text("fn main() {}\n", encoding="utf-8")
+            errs_const = check_arch_docs.check_repo_consistency(r_const, mode="design")
+            self.assertTrue(
+                any("Could not locate `const VERSIONED_MANIFESTS`" in e for e in errs_const),
+                errs_const,
+            )
+
+            # 3e. MIGRATION_REL manifest-count mismatch
+            r_mig = Path(td) / "mig_mismatch"
+            _copy_minimal_repo_fixture(r_mig)
+            mig_path = r_mig / check_arch_docs.MIGRATION_REL
+            mig_text = mig_path.read_text(encoding="utf-8")
+            live_count = check_arch_docs.parse_versioned_manifests_count(
+                (r_mig / check_arch_docs.XTASK_MAIN_REL).read_text(encoding="utf-8")
+            )
+            mig_path.write_text(
+                mig_text.replace(f"{live_count} версионируемых манифестов", "999 версионируемых манифестов")
+                .replace(f"{live_count} манифестов", "999 манифестов")
+                .replace(f"`{live_count}` манифестов", "`999` манифестов"),
+                encoding="utf-8",
+            )
+            errs_mig = check_arch_docs.check_repo_consistency(r_mig, mode="design")
+            self.assertTrue(
+                any(check_arch_docs.MIGRATION_REL in e and f"missing `{live_count} манифестов` reference" in e for e in errs_mig),
+                errs_mig,
+            )
+
+        # 4. check_release_evidence_gate: unsupported target_release, repo_root=None with valid .evidence.json,
+        #    explicit trust_anchors_path
+        minimal_verified_toml = {
+            "requirement": [
+                {
+                    "id": "A01-01",
+                    "release": "1.2.0",
+                    "status": "verified",
+                    "evidence_status": "verified",
+                    "evidence": ["evidence/a01.evidence.json"],
+                }
+            ]
+        }
+        errs_unsup = check_arch_docs.check_release_evidence_gate(minimal_verified_toml, "9.9.9")
+        self.assertTrue(any("Unsupported target release `9.9.9`" in e for e in errs_unsup), errs_unsup)
+
+        errs_no_root = check_arch_docs.check_release_evidence_gate(
+            minimal_verified_toml, "1.2.0", repo_root=None
+        )
+        self.assertTrue(
+            any("`repo_root` is required to verify signed evidence artifacts" in e for e in errs_no_root),
+            errs_no_root,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td) / "repo"
+            (tmp_root / "evidence").mkdir(parents=True)
+            custom_ta = Path(td) / "custom_trust_anchors.json"
+            custom_ta.write_text(json.dumps({"schema_version": 2, "signers": []}), encoding="utf-8")
+            errs_explicit_ta = check_arch_docs.check_release_evidence_gate(
+                minimal_verified_toml,
+                "1.2.0",
+                repo_root=tmp_root,
+                trust_anchors_path=custom_ta,
+            )
+            self.assertTrue(
+                any("unsupported trust anchors schema_version" in e and str(custom_ta) in e for e in errs_explicit_ta),
+                errs_explicit_ta,
+            )
+
+        # 5. _verify_signed_evidence_record: malformed JSON, non-object JSON, missing workflow,
+        #    invalid release_revision, unresolvable artifact_path
+        with tempfile.TemporaryDirectory() as td:
+            tmp_root = Path(td) / "ev_repo"
+            ev_dir = tmp_root / "evidence"
+            ev_dir.mkdir(parents=True)
+
+            bad_json = ev_dir / "bad.evidence.json"
+            bad_json.write_text("{broken", encoding="utf-8")
+            errs_bad_json = check_arch_docs._verify_signed_evidence_record(
+                req_id="A01-01",
+                req_rank=1,
+                target_release="1.2.0",
+                target_rank=1,
+                evidence_rel="evidence/bad.evidence.json",
+                repo_root=tmp_root,
+                anchors={},
+                expected_revision="a" * 40,
+                has_git=False,
+                git_cache={},
+            )
+            self.assertTrue(any("invalid evidence JSON" in e for e in errs_bad_json), errs_bad_json)
+
+            non_obj = ev_dir / "list.evidence.json"
+            non_obj.write_text("[1, 2, 3]", encoding="utf-8")
+            errs_non_obj = check_arch_docs._verify_signed_evidence_record(
+                req_id="A01-01",
+                req_rank=1,
+                target_release="1.2.0",
+                target_rank=1,
+                evidence_rel="evidence/list.evidence.json",
+                repo_root=tmp_root,
+                anchors={},
+                expected_revision="a" * 40,
+                has_git=False,
+                git_cache={},
+            )
+            self.assertTrue(any("evidence record must be a JSON object" in e for e in errs_non_obj), errs_non_obj)
+
+            bad_fields = ev_dir / "fields.evidence.json"
+            bad_fields.write_text(
+                json.dumps(
+                    {
+                        "schema_version": check_arch_docs.EVIDENCE_SCHEMA_VERSION,
+                        "requirement_id": "A01-01",
+                        "target_release": "1.2.0",
+                        "workflow": "   ",
+                        "status": "passed",
+                        "release_revision": "not-a-40-hex-sha",
+                        "artifact_path": "../outside.log",
+                        "artifact_sha256": "0" * 64,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs_fields = check_arch_docs._verify_signed_evidence_record(
+                req_id="A01-01",
+                req_rank=1,
+                target_release="1.2.0",
+                target_rank=1,
+                evidence_rel="evidence/fields.evidence.json",
+                repo_root=tmp_root,
+                anchors={},
+                expected_revision="a" * 40,
+                has_git=False,
+                git_cache={},
+            )
+            self.assertTrue(any("missing producing `workflow`" in e for e in errs_fields), errs_fields)
+            self.assertTrue(any("invalid 40-hex `release_revision`" in e for e in errs_fields), errs_fields)
+            self.assertTrue(any("does not resolve inside repo root" in e for e in errs_fields), errs_fields)
+
+    def test_round14_verify_hybrid_pqc_signature_positive_and_negative(self) -> None:
+        # Unit test wrapper behavior directly (always runs)
+        with mock.patch.object(
+            check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, None)
+        ) as m_ok:
+            self.assertTrue(
+                check_arch_docs.verify_hybrid_pqc_signature(
+                    "11" * 32, "22" * 2592, b"payload", "33" * 64, "44" * 4627
+                )
+            )
+            m_ok.assert_called_once()
+
+        with mock.patch.object(
+            check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(False, "bad sig")
+        ) as m_fail:
+            self.assertFalse(
+                check_arch_docs.verify_hybrid_pqc_signature(
+                    "11" * 32, "22" * 2592, b"payload", "33" * 64, "44" * 4627
+                )
+            )
+            m_fail.assert_called_once()
+
+        # Real cryptographic positive/negative check when ucc-e6-verify binary is available
+        verifier_bin = self._resolve_ucc_e6_verify_bin()
+        if verifier_bin is not None:
+            payload = b"ucc-round14-hybrid-pqc-test-payload"
+            signed = self._sign_hybrid_via_cli(verifier_bin, "42" * 32, "a4" * 32, payload)
+            self.assertTrue(
+                check_arch_docs.verify_hybrid_pqc_signature(
+                    signed["ed25519_public_key_hex"],
+                    signed["ml_dsa_87_public_key_hex"],
+                    payload,
+                    signed["ed25519_signature_hex"],
+                    signed["ml_dsa_87_signature_hex"],
+                    pqc_verifier_bin=verifier_bin,
+                )
+            )
+            self.assertFalse(
+                check_arch_docs.verify_hybrid_pqc_signature(
+                    signed["ed25519_public_key_hex"],
+                    signed["ml_dsa_87_public_key_hex"],
+                    payload + b"-tampered",
+                    signed["ed25519_signature_hex"],
+                    signed["ml_dsa_87_signature_hex"],
+                    pqc_verifier_bin=verifier_bin,
+                )
             )
 
 

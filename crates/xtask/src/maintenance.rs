@@ -2767,7 +2767,11 @@ fn read_build_version(version_h: &Path) -> Result<String, String> {
     let text = fs::read_to_string(version_h)
         .map_err(|e| format!("Failed reading {}: {e}", version_h.display()))?;
     for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("#define UCC_VERSION_FULL") {
+        if let Some(rest) = line
+            .trim()
+            .strip_prefix("#define UCC_VERSION_FULL")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
             let trimmed = rest.trim().trim_matches('"');
             if !trimmed.is_empty() {
                 return Ok(trimmed.to_string());
@@ -2826,6 +2830,7 @@ pub fn capture_gallery(
             &[
                 "--",
                 "bash",
+                "--",
                 &audit_script,
                 &audit_bin,
                 "renderReleaseGallery",

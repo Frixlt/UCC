@@ -445,6 +445,16 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
 
 def check_dod_arithmetic(plan_text: str) -> list[str]:
     errors: list[str] = []
+    s51_headings = re.findall(r"^### 5\.1\.", plan_text, flags=re.MULTILINE)
+    if len(s51_headings) > 1:
+        errors.append(
+            f"Duplicate §5.1 heading detected in Master Plan (found {len(s51_headings)}, expected 1)."
+        )
+    s511_headings = re.findall(r"^#### 5\.1\.1\.", plan_text, flags=re.MULTILINE)
+    if len(s511_headings) > 1:
+        errors.append(
+            f"Duplicate §5.1.1 heading detected in Master Plan (found {len(s511_headings)}, expected 1)."
+        )
     heading = re.search(r"^### 5\.1\..*?\((\d+) пунктов", plan_text, flags=re.MULTILINE)
     declared_total: int | None = None
     if not heading:
@@ -1341,9 +1351,16 @@ def _decompress_png_metadata_chunk(
 
 
 def _scan_png_compressed_metadata_for_leaks(
-    data: bytes, *, metadata_budget: list[int] | None = None, start_offset: int = 0
+    data: bytes,
+    *,
+    metadata_budget: list[int] | None = None,
+    start_offset: int = 0,
+    _depth: int = 0,
+    max_depth: int = 4,
 ) -> str | None:
     """Scan PNG zTXt/iCCP/compressed iTXt chunks for ACPI/ASL leaks or oversized uncompressed metadata."""
+    if _depth > max_depth:
+        return f"nested PNG metadata recursion depth exceeded (max {max_depth})"
     total = len(data)
     if start_offset < 0 or total - start_offset < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n", start_offset):
         return None
@@ -1370,6 +1387,21 @@ def _scan_png_compressed_metadata_for_leaks(
                     return f"uncompressed PNG `{chunk_type.decode('ascii')}` metadata exceeds {LEAK_GUARD_MAX_BINARY_BYTES} bytes"
                 if _has_acpi_or_asl_signature(decompressed):
                     return f"ACPI/ASL signature detected in compressed PNG `{chunk_type.decode('ascii')}` metadata"
+                if b"\x89PNG\r\n\x1a\n" in decompressed:
+                    nested_budget = [metadata_bytes]
+                    emb_pos = decompressed.find(b"\x89PNG\r\n\x1a\n", 0)
+                    while emb_pos != -1:
+                        nested_err = _scan_png_compressed_metadata_for_leaks(
+                            decompressed,
+                            metadata_budget=nested_budget,
+                            start_offset=emb_pos,
+                            _depth=_depth + 1,
+                            max_depth=max_depth,
+                        )
+                        if nested_err is not None:
+                            return nested_err
+                        emb_pos = decompressed.find(b"\x89PNG\r\n\x1a\n", emb_pos + 8)
+                    metadata_bytes = nested_budget[0]
             else:
                 metadata_bytes += length
                 if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
@@ -1484,6 +1516,23 @@ def _is_valid_png_structure(
                         return False
                     if _has_acpi_or_asl_signature(decompressed):
                         return False
+                    if b"\x89PNG\r\n\x1a\n" in decompressed:
+                        nested_budget = [metadata_bytes]
+                        emb_pos = decompressed.find(b"\x89PNG\r\n\x1a\n", 0)
+                        while emb_pos != -1:
+                            if (
+                                _scan_png_compressed_metadata_for_leaks(
+                                    decompressed,
+                                    metadata_budget=nested_budget,
+                                    start_offset=emb_pos,
+                                    _depth=1,
+                                    max_depth=4,
+                                )
+                                is not None
+                            ):
+                                return False
+                            emb_pos = decompressed.find(b"\x89PNG\r\n\x1a\n", emb_pos + 8)
+                        metadata_bytes = nested_budget[0]
                 else:
                     metadata_bytes += length
                     if metadata_bytes >= LEAK_GUARD_MAX_BINARY_BYTES:
@@ -2350,11 +2399,7 @@ def _list_tracked_files(repo_root: Path) -> list[str]:
             full = os.path.join(dirpath, fname)
             if os.path.isfile(full):
                 rel = f"{rel_dir_prefix}{fname}"
-                if (
-                    not rel.startswith(_fallback_skip_prefixes)
-                    and not rel.startswith("build-")
-                    and not rel.startswith("cmake-build-")
-                ):
+                if not rel.startswith("build-"):
                     rels.append(rel)
     return rels
 
