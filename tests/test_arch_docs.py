@@ -487,18 +487,21 @@ BLOCKED
         )
         return json.loads(proc.stdout.decode("utf-8"))
 
-    def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
+    def _require_ucc_e6_verify_bin(self) -> Path:
         verifier_bin = self._resolve_ucc_e6_verify_bin()
         if verifier_bin is None:
             if os.environ.get("UCC_E6_VERIFY_BIN", "").strip():
-                self.fail("UCC_E6_VERIFY_BIN set but binary not found")
-            if os.environ.get("CI"):
-                if os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
-                    self.fail(
-                        "ucc-e6-verify binary not found in CI "
-                        "(set UCC_E6_VERIFY_BIN or explicit opt-out UCC_ALLOW_SKIP_E6_VERIFY=1)"
-                    )
+                self.fail("UCC_E6_VERIFY_BIN set but binary not found or not executable")
+            if os.environ.get("CI") and os.environ.get("UCC_ALLOW_SKIP_E6_VERIFY") != "1":
+                self.fail(
+                    "ucc-e6-verify binary not found in CI "
+                    "(set UCC_E6_VERIFY_BIN or explicit opt-out UCC_ALLOW_SKIP_E6_VERIFY=1)"
+                )
             self.skipTest("ucc-e6-verify binary not prebuilt (set UCC_E6_VERIFY_BIN)")
+        return verifier_bin
+
+    def test_release_gate_cryptographic_signed_evidence_positive_and_negative(self) -> None:
+        verifier_bin = self._require_ucc_e6_verify_bin()
 
         ed_seed = "42" * 32
         ml_seed = "a4" * 32
@@ -4429,30 +4432,197 @@ UNBLOCKED only here
             )
             m_fail.assert_called_once()
 
-        # Real cryptographic positive/negative check when ucc-e6-verify binary is available
-        verifier_bin = self._resolve_ucc_e6_verify_bin()
-        if verifier_bin is not None:
-            payload = b"ucc-round14-hybrid-pqc-test-payload"
-            signed = self._sign_hybrid_via_cli(verifier_bin, "42" * 32, "a4" * 32, payload)
-            self.assertTrue(
-                check_arch_docs.verify_hybrid_pqc_signature(
-                    signed["ed25519_public_key_hex"],
-                    signed["ml_dsa_87_public_key_hex"],
-                    payload,
-                    signed["ed25519_signature_hex"],
-                    signed["ml_dsa_87_signature_hex"],
-                    pqc_verifier_bin=verifier_bin,
-                )
+        # Real cryptographic positive/negative check (fails closed in CI if ucc-e6-verify is missing)
+        verifier_bin = self._require_ucc_e6_verify_bin()
+        payload = b"ucc-round14-hybrid-pqc-test-payload"
+        signed = self._sign_hybrid_via_cli(verifier_bin, "42" * 32, "a4" * 32, payload)
+        self.assertTrue(
+            check_arch_docs.verify_hybrid_pqc_signature(
+                signed["ed25519_public_key_hex"],
+                signed["ml_dsa_87_public_key_hex"],
+                payload,
+                signed["ed25519_signature_hex"],
+                signed["ml_dsa_87_signature_hex"],
+                pqc_verifier_bin=verifier_bin,
             )
-            self.assertFalse(
-                check_arch_docs.verify_hybrid_pqc_signature(
-                    signed["ed25519_public_key_hex"],
-                    signed["ml_dsa_87_public_key_hex"],
-                    payload + b"-tampered",
-                    signed["ed25519_signature_hex"],
-                    signed["ml_dsa_87_signature_hex"],
-                    pqc_verifier_bin=verifier_bin,
+        )
+        self.assertFalse(
+            check_arch_docs.verify_hybrid_pqc_signature(
+                signed["ed25519_public_key_hex"],
+                signed["ml_dsa_87_public_key_hex"],
+                payload + b"-tampered",
+                signed["ed25519_signature_hex"],
+                signed["ml_dsa_87_signature_hex"],
+                pqc_verifier_bin=verifier_bin,
+            )
+        )
+
+    def test_round15_transition_closure_markdown_formatted_label(self) -> None:
+        declared = {"Prepared", "Committed"}
+        bold_plan = "- **Transition**: Running → GhostState\n"
+        errs_bold = check_arch_docs.check_transition_closure(bold_plan, declared)
+        self.assertTrue(any("`GhostState`" in e for e in errs_bold), errs_bold)
+
+        code_plan = "- `Transition`: Running → PhantomState\n"
+        errs_code = check_arch_docs.check_transition_closure(code_plan, declared)
+        self.assertTrue(any("`PhantomState`" in e for e in errs_code), errs_code)
+
+    def test_round15_fail_closed_branches(self) -> None:
+        # 1. _verify_hybrid_pqc_signature_detailed (:750 invalid hex length, :753 missing binary)
+        with self.subTest("hybrid_pqc_invalid_hex_length"):
+            ok, err = check_arch_docs._verify_hybrid_pqc_signature_detailed(
+                "abcd", "22" * 2592, b"payload", "33" * 64, "44" * 4627
+            )
+            self.assertFalse(ok)
+            self.assertIn("invalid hex length", err or "")
+
+        with self.subTest("hybrid_pqc_missing_verifier_bin"):
+            with mock.patch.object(check_arch_docs, "_resolve_pqc_verifier_cmd", return_value=None):
+                ok, err = check_arch_docs._verify_hybrid_pqc_signature_detailed(
+                    "11" * 32, "22" * 2592, b"payload", "33" * 64, "44" * 4627
                 )
+            self.assertFalse(ok)
+            self.assertIn("`ucc-e6-verify` not found", err or "")
+
+        # 2. _load_trust_anchors (:805, :815, :820, :829, :843)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            with self.subTest("trust_anchors_not_found"):
+                anchors, errs = check_arch_docs._load_trust_anchors(td_path / "missing.json")
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("trust anchors file not found" in e for e in errs), errs)
+
+            with self.subTest("trust_anchors_empty_signers"):
+                ta_empty = td_path / "empty_signers.json"
+                ta_empty.write_text(
+                    json.dumps({"schema_version": check_arch_docs.EVIDENCE_SCHEMA_VERSION, "signers": []}),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_empty)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("must contain a non-empty `signers` list" in e for e in errs), errs)
+
+            with self.subTest("trust_anchors_bad_entries"):
+                ta_entries = td_path / "bad_entries.json"
+                ta_entries.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": check_arch_docs.EVIDENCE_SCHEMA_VERSION,
+                            "signers": [
+                                "not-an-object",
+                                {"key_id": "   "},
+                                {
+                                    "key_id": "bad-composite-key",
+                                    "algorithm": check_arch_docs.EVIDENCE_SIGNATURE_ALGORITHM,
+                                    "ed25519_public_key_hex": "deadbeef",
+                                    "ml_dsa_87_public_key_hex": "22" * 2592,
+                                    "key_fingerprint_sha256": "33" * 32,
+                                    "status": "active",
+                                },
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                anchors, errs = check_arch_docs._load_trust_anchors(ta_entries)
+                self.assertEqual(anchors, {})
+                self.assertTrue(any("entry #0 must be an object" in e for e in errs), errs)
+                self.assertTrue(any("entry #1 missing valid `key_id`" in e for e in errs), errs)
+                self.assertTrue(
+                    any("signer `bad-composite-key` has invalid" in e and "composite public key or fingerprint" in e for e in errs),
+                    errs,
+                )
+
+        # 3. check_release_evidence_gate (:1137, :1143, :1179)
+        with self.subTest("release_gate_missing_evidence_list"):
+            toml_empty_ev = {
+                "requirement": [
+                    {
+                        "id": "A01-01",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": [],
+                    }
+                ]
+            }
+            errs = check_arch_docs.check_release_evidence_gate(toml_empty_ev, "1.2.0")
+            self.assertTrue(any("missing evidence entries" in e for e in errs), errs)
+
+        with self.subTest("release_gate_empty_evidence_entry"):
+            toml_blank_item = {
+                "requirement": [
+                    {
+                        "id": "A01-01",
+                        "release": "1.2.0",
+                        "status": "verified",
+                        "evidence_status": "verified",
+                        "evidence": ["   "],
+                    }
+                ]
+            }
+            errs = check_arch_docs.check_release_evidence_gate(toml_blank_item, "1.2.0")
+            self.assertTrue(any("empty evidence entry" in e for e in errs), errs)
+
+        with self.subTest("release_gate_unresolvable_default_trust_anchors"):
+            with tempfile.TemporaryDirectory() as td:
+                tmp_root = Path(td) / "repo"
+                (tmp_root / "evidence").mkdir(parents=True)
+                toml_signed = {
+                    "requirement": [
+                        {
+                            "id": "A01-01",
+                            "release": "1.2.0",
+                            "status": "verified",
+                            "evidence_status": "verified",
+                            "evidence": ["evidence/a01.evidence.json"],
+                        }
+                    ]
+                }
+                errs = check_arch_docs.check_release_evidence_gate(
+                    toml_signed, "1.2.0", repo_root=tmp_root, trust_anchors_path=None
+                )
+                self.assertTrue(
+                    any(
+                        f"trust anchors file `{check_arch_docs.TRUST_ANCHORS_REL}` does not resolve inside repo root"
+                        in e
+                        for e in errs
+                    ),
+                    errs,
+                )
+
+    def test_round15_additional_branch_coverage(self) -> None:
+        with self.subTest("dod_arithmetic_ungrouped_s51_body"):
+            ungrouped_plan = (
+                "### 5.1. Definition of Done (2 пунктов)\n"
+                "Plain prose body without numbered bold DoD groups.\n"
+                "#### 5.1.1. Gate policy\n"
+                "Status must remain BLOCKED until verified.\n"
+            )
+            errs = check_arch_docs.check_dod_arithmetic(ungrouped_plan)
+            self.assertTrue(any("No numbered DoD groups found in §5.1." in e for e in errs), errs)
+
+        with self.subTest("ico_dib_paletted_8bpp_and_invalid_bi_clr_used"):
+            # 4x4 8-bpp paletted DIB: biHeight=8 (2*4), xor_stride=4, and_stride=4
+            hdr_default_palette = struct.pack("<IiiHHIIiiII", 40, 4, 8, 1, 8, 0, 0, 0, 0, 0, 0)
+            dib_default = hdr_default_palette + b"\x00" * (256 * 4 + 4 * 4 + 4 * 4)
+            self.assertTrue(check_arch_docs._is_valid_ico_dib(dib_default, 0, len(dib_default)))
+
+            hdr_16_colors = struct.pack("<IiiHHIIiiII", 40, 4, 8, 1, 8, 0, 0, 0, 0, 16, 0)
+            dib_16 = hdr_16_colors + b"\x00" * (16 * 4 + 4 * 4 + 4 * 4)
+            self.assertTrue(check_arch_docs._is_valid_ico_dib(dib_16, 0, len(dib_16)))
+
+            hdr_invalid_clr_used = struct.pack("<IiiHHIIiiII", 40, 4, 8, 1, 8, 0, 0, 0, 0, 257, 0)
+            dib_invalid = hdr_invalid_clr_used + b"\x00" * (257 * 4 + 4 * 4 + 4 * 4)
+            self.assertFalse(check_arch_docs._is_valid_ico_dib(dib_invalid, 0, len(dib_invalid)))
+
+        with self.subTest("check_repo_consistency_release_gate_missing_target_release"):
+            with self._cached_live_leak_guard():
+                errs = check_arch_docs.check_repo_consistency(REPO_ROOT, mode="release-gate")
+            self.assertTrue(
+                any("`--target-release` is required when `--mode release-gate` is selected." in e for e in errs),
+                errs,
             )
 
 

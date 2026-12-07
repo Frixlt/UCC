@@ -534,36 +534,66 @@ struct CmakeToken<'a> {
     is_quoted: bool,
 }
 
+struct CmakeBracket {
+    inner_start: usize,
+    inner_end: usize,
+    next_pos: usize,
+    closed: bool,
+}
+
+/// Matches a CMake bracket block (`[[...]]`, `[=[...]=]`, ...) starting at `start`.
+///
+/// Returns `None` if `bytes[start..]` does not begin with `[=*[`.
+fn scan_cmake_bracket(bytes: &[u8], start: usize) -> Option<CmakeBracket> {
+    let len = bytes.len();
+    if start >= len || bytes[start] != b'[' {
+        return None;
+    }
+    let mut eq_count = 0usize;
+    let mut j = start + 1;
+    while j < len && bytes[j] == b'=' {
+        eq_count += 1;
+        j += 1;
+    }
+    if j >= len || bytes[j] != b'[' {
+        return None;
+    }
+    let inner_start = j + 1;
+    let mut i = inner_start;
+    while i < len {
+        if bytes[i] == b']' {
+            let mut k = i + 1;
+            let mut matched_eq = 0usize;
+            while k < len && matched_eq < eq_count && bytes[k] == b'=' {
+                matched_eq += 1;
+                k += 1;
+            }
+            if matched_eq == eq_count && k < len && bytes[k] == b']' {
+                return Some(CmakeBracket {
+                    inner_start,
+                    inner_end: i,
+                    next_pos: k + 1,
+                    closed: true,
+                });
+            }
+        }
+        i += 1;
+    }
+    Some(CmakeBracket {
+        inner_start,
+        inner_end: len,
+        next_pos: len,
+        closed: false,
+    })
+}
+
 /// Advances `i` past a CMake line (`# ...`) or bracket (`#[[...]]`, `#[=[...]=]`) comment.
 fn skip_cmake_comment(bytes: &[u8], mut i: usize) -> usize {
     let len = bytes.len();
     debug_assert!(i < len && bytes[i] == b'#');
     i += 1;
-    if i < len && bytes[i] == b'[' {
-        let mut eq_count = 0usize;
-        let mut j = i + 1;
-        while j < len && bytes[j] == b'=' {
-            eq_count += 1;
-            j += 1;
-        }
-        if j < len && bytes[j] == b'[' {
-            i = j + 1;
-            while i < len {
-                if bytes[i] == b']' {
-                    let mut k = i + 1;
-                    let mut matched_eq = 0usize;
-                    while k < len && matched_eq < eq_count && bytes[k] == b'=' {
-                        matched_eq += 1;
-                        k += 1;
-                    }
-                    if matched_eq == eq_count && k < len && bytes[k] == b']' {
-                        return k + 1;
-                    }
-                }
-                i += 1;
-            }
-            return len;
-        }
+    if let Some(bracket) = scan_cmake_bracket(bytes, i) {
+        return bracket.next_pos;
     }
     while i < len && bytes[i] != b'\n' {
         i += 1;
@@ -573,9 +603,9 @@ fn skip_cmake_comment(bytes: &[u8], mut i: usize) -> usize {
 
 /// Shared CMake lexer for `project(... VERSION ...)` and `set(UCC_PRERELEASE ...)`.
 ///
-/// Properly tracks double-quoted strings (`"` and `\"` / `\\` escapes), `#` line and
-/// `#[[...]]` / `#[=[...]=]` bracket comments outside quotes, nested parentheses depth, and
-/// multi-line arguments such as `VERSION\n  1.2.0`.
+/// Properly tracks double-quoted strings (`"` and `\"` / `\\` escapes), bracket arguments
+/// (`[[...]]` / `[=[...]=]`), `#` line and `#[[...]]` / `#[=[...]=]` bracket comments outside
+/// quotes, nested parentheses depth, and multi-line arguments such as `VERSION\n  1.2.0`.
 pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
     let bytes = content.as_bytes();
     let len = bytes.len();
@@ -667,6 +697,22 @@ pub fn scan_cmake_version(content: &str) -> Result<CmakeVersionInfo, String> {
                             break;
                         }
                         continue;
+                    }
+                    if b == b'[' {
+                        if let Some(bracket) = scan_cmake_bracket(bytes, i) {
+                            i = bracket.next_pos;
+                            if !bracket.closed {
+                                break;
+                            }
+                            if depth == 1 {
+                                tokens.push(CmakeToken {
+                                    raw: &content[bracket.inner_start..bracket.inner_end],
+                                    inner_span: (bracket.inner_start, bracket.inner_end),
+                                    is_quoted: true,
+                                });
+                            }
+                            continue;
+                        }
                     }
                     // Unquoted argument token.
                     let tok_start = i;
@@ -1157,5 +1203,22 @@ mod tests {
         assert_eq!(info.base, "3.4.5");
         assert_eq!(&cmake[info.base_span.0..info.base_span.1], "3.4.5");
         assert_eq!(info.prerelease.as_deref(), Some("rc.2"));
+    }
+
+    #[test]
+    fn scan_cmake_version_handles_bracket_arguments() {
+        let cmake = concat!(
+            "project(ucc\n",
+            "  DESCRIPTION [[Uniwill Control Center ) VERSION 9.9.9]]\n",
+            "  HOMEPAGE_URL [=[https://example.invalid/]] ) \"unclosed]=]\n",
+            "  VERSION [[1.2.3]]\n",
+            ")\n",
+            "set(UCC_PRERELEASE [=[rc.4]=])\n",
+        );
+        let info = scan_cmake_version(cmake).unwrap();
+        assert_eq!(info.base, "1.2.3");
+        assert_eq!(&cmake[info.base_span.0..info.base_span.1], "1.2.3");
+        assert_eq!(info.prerelease.as_deref(), Some("rc.4"));
+        assert!(info.prerelease_stmt_span.is_some());
     }
 }

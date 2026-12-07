@@ -320,7 +320,7 @@ run_build_only() {
   local q_ucc_dir q_ucc_pkgdest
   printf -v q_ucc_dir '%q' "${WORK_DIR}/ucc-rusted"
   printf -v q_ucc_pkgdest '%q' "${WORK_DIR}/pkgs/ucc-rusted"
-  su -s /bin/bash builder -c \
+  env -u ARCH_REPO_GPG_KEY -u ARCH_REPO_GPG_PASSPHRASE su -s /bin/bash builder -c \
     "cd ${q_ucc_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_ucc_pkgdest} BUILDDIR=${q_ucc_dir} SRCDEST=${q_ucc_dir} PKGEXT='.pkg.tar.zst' makepkg ${makepkg_flags[*]}"
 
   if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
@@ -333,7 +333,7 @@ run_build_only() {
     local q_ldd_script q_built_gui
     printf -v q_ldd_script '%q' "$ldd_script"
     printf -v q_built_gui '%q' "$built_gui"
-    su -s /bin/bash builder -c "bash ${q_ldd_script} ${q_built_gui}"
+    env -u ARCH_REPO_GPG_KEY -u ARCH_REPO_GPG_PASSPHRASE su -s /bin/bash builder -c "bash ${q_ldd_script} ${q_built_gui}"
   fi
 
   local dkms_dir="${WORK_DIR}/ucc-rusted/src/ucc-${VERSION}/kernel/uwcc-rs/packaging/arch"
@@ -346,7 +346,7 @@ run_build_only() {
   local q_dkms_dir q_dkms_pkgdest
   printf -v q_dkms_dir '%q' "$dkms_dir"
   printf -v q_dkms_pkgdest '%q' "${WORK_DIR}/pkgs/uwcc-dkms"
-  su -s /bin/bash builder -c \
+  env -u ARCH_REPO_GPG_KEY -u ARCH_REPO_GPG_PASSPHRASE su -s /bin/bash builder -c \
     "cd ${q_dkms_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_dkms_pkgdest} BUILDDIR=${q_dkms_dir} PKGEXT='.pkg.tar.zst' makepkg --noconfirm --nodeps"
 
   mkdir -p "$ARCH_OUT_DIR"

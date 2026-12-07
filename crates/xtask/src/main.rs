@@ -1454,7 +1454,7 @@ pub fn validate_semver(version: &str) -> Result<(), String> {
     if let Some(pre_tag) = pre {
         let valid_pre = !pre_tag.is_empty()
             && pre_tag.split('.').all(|seg| {
-                if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric()) {
                     return false;
                 }
                 let is_numeric = seg.bytes().all(|b| b.is_ascii_digit());
@@ -1883,7 +1883,7 @@ fn format_arch_pkgver(semver: &str) -> String {
 fn format_tilde_version(semver: &str) -> String {
     let (base, pre) = split_semver_prerelease(semver);
     match pre {
-        Some(p) => format!("{base}~{}", p.replace('-', ".")),
+        Some(p) => format!("{base}~{p}"),
         None => base.to_string(),
     }
 }
@@ -2253,16 +2253,9 @@ pub fn check_versions_in_root(
 ) -> Result<Vec<(&'static str, String)>, Box<dyn std::error::Error>> {
     let versions = read_versions_in_root(root)?;
     let expected = &versions[0].1;
-    let expected_tilde = format_tilde_version(expected);
     let mismatches: Vec<String> = versions
         .iter()
-        .filter(|(file, v)| {
-            if *file == "debian/changelog" {
-                v != expected && format_tilde_version(v) != expected_tilde
-            } else {
-                v != expected
-            }
-        })
+        .filter(|(_, v)| v != expected)
         .map(|(file, v)| format!("{file}={v}"))
         .collect();
     if !mismatches.is_empty() {
@@ -2348,9 +2341,10 @@ mod tests {
         assert!(validate_semver("0.3.0").is_ok());
         assert!(validate_semver("1.0.0").is_ok());
         assert!(validate_semver("0.4.0-rc.1").is_ok());
-        assert!(validate_semver("1.0.0-rc-1").is_ok());
-        assert!(validate_semver("1.2.0-rc-1").is_ok());
+        assert!(validate_semver("1.2.0-rc.1").is_ok());
         assert!(validate_semver("1.2.0-rc.0").is_ok());
+        assert!(validate_semver("1.0.0-rc-1").is_err());
+        assert!(validate_semver("1.2.0-rc-1").is_err());
         assert!(validate_semver("1.2.0-0a").is_ok());
         assert!(validate_semver("1.2.0-rc.01").is_err());
         assert!(validate_semver("1.2.0-01").is_err());
@@ -2682,8 +2676,9 @@ mod tests {
     }
 
     #[test]
-    fn bump_and_check_versions_handle_hyphenated_prerelease_1_2_0_rc_1() {
-        assert_eq!(format_tilde_version("1.2.0-rc-1"), "1.2.0~rc.1");
+    fn bump_and_check_versions_handle_prerelease_and_reject_inner_hyphens() {
+        assert!(validate_semver("1.2.0-rc-1").is_err());
+        assert_eq!(format_tilde_version("1.2.0-rc.1"), "1.2.0~rc.1");
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -2742,36 +2737,39 @@ mod tests {
         )
         .unwrap();
 
-        let changed = bump_versions_in_root(root, "1.2.0-rc-1", false).unwrap();
+        assert!(bump_versions_in_root(root, "1.2.0-rc-1", false).is_err());
+
+        let changed = bump_versions_in_root(root, "1.2.0-rc.1", false).unwrap();
         assert_eq!(changed.len(), 10);
         assert!(fs::read_to_string(root.join("ucc.spec"))
             .unwrap()
             .contains("Version:        1.2.0~rc.1"));
         assert!(fs::read_to_string(root.join("ucc.spec"))
             .unwrap()
-            .contains("%global dist_version 1.2.0-rc-1"));
+            .contains("%global dist_version 1.2.0-rc.1"));
         assert!(fs::read_to_string(root.join("debian/changelog"))
             .unwrap()
             .starts_with("ucc (1:1.2.0~rc.1)"));
 
         let checked = check_versions_in_root(root).unwrap();
         assert_eq!(checked.len(), 10);
+        assert!(checked.iter().all(|(_, v)| v == "1.2.0-rc.1"));
 
         // Idempotent re-bump does not prepend a duplicate changelog entry.
-        let second = bump_versions_in_root(root, "1.2.0-rc-1", false).unwrap();
+        let second = bump_versions_in_root(root, "1.2.0-rc.1", false).unwrap();
         assert!(second.is_empty());
 
-        // ucc.spec %global dist_version must match exact SemVer (not lossy tilde equivalence).
+        // ucc.spec %global dist_version drift must be rejected.
         fs::write(
             root.join("ucc.spec"),
-            "%global dist_version 1.2.0-rc.1\nName:           ucc\nVersion:        1.2.0~rc.1\nRelease:        1%{?dist}\n",
+            "%global dist_version 1.2.0-rc.2\nName:           ucc\nVersion:        1.2.0~rc.2\nRelease:        1%{?dist}\n",
         )
         .unwrap();
         let mismatch_err = check_versions_in_root(root)
             .expect_err("ucc.spec dist_version drift must be rejected")
             .to_string();
         assert!(
-            mismatch_err.contains("ucc.spec=1.2.0-rc.1"),
+            mismatch_err.contains("ucc.spec=1.2.0-rc.2"),
             "expected ucc.spec mismatch error, got: {mismatch_err}"
         );
     }
@@ -2990,15 +2988,15 @@ mod tests {
             "Version:        9.9.9\n",
         );
         let rewritten_pre =
-            rewrite_manifest_version(ManifestKind::RpmSpec, spec_no_dist_ver, "1.3.0-rc-1")
+            rewrite_manifest_version(ManifestKind::RpmSpec, spec_no_dist_ver, "1.3.0-rc.1")
                 .unwrap();
         assert!(rewritten_pre.contains(
-            "Name:           ucc\n%global dist_version 1.3.0-rc-1\nVersion:        1.3.0~rc.1\nRelease:        1%{?dist}\n"
+            "Name:           ucc\n%global dist_version 1.3.0-rc.1\nVersion:        1.3.0~rc.1\nRelease:        1%{?dist}\n"
         ));
         assert!(rewritten_pre.contains("%build\nVersion:        9.9.9\n"));
         assert_eq!(
             parse_manifest_version(ManifestKind::RpmSpec, &rewritten_pre).unwrap(),
-            "1.3.0-rc-1"
+            "1.3.0-rc.1"
         );
 
         let rewritten_stable =

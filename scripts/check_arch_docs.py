@@ -409,15 +409,14 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
             if next_paren == cleaned_paren:
                 break
             cleaned_paren = next_paren
-        is_explicit_transition = EXPLICIT_TRANSITION_RE.search(line) is not None
+        cleaned = cleaned_paren.replace("`", "").replace("*", "")
+        is_explicit_transition = EXPLICIT_TRANSITION_RE.search(cleaned) is not None
         if not is_explicit_transition:
             if writestate_re is None or not (
                 writestate_re.search(line) is not None
                 and TRANSITION_RHS_CHECK_RE.search(cleaned_paren) is not None
             ):
                 continue
-
-        cleaned = cleaned_paren.replace("`", "").replace("*", "")
 
         seen_bad_states: set[str] = set()
 

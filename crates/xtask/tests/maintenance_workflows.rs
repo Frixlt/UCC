@@ -232,6 +232,29 @@ fn cli_import_offline_creates_private_bundle_without_python() {
     )
     .unwrap();
     assert_eq!(prefs, json!({ "theme": "auto", "startMinimized": false }));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&out_dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "import-offline output directory must have mode 0o700"
+        );
+        for name in [
+            "settings",
+            "report.json",
+            "pending.json",
+            "desktop-preferences.json",
+        ] {
+            let path = out_dir.join(name);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{name} must have mode 0o600"
+            );
+        }
+    }
 }
 
 #[test]

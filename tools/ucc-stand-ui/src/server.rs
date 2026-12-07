@@ -454,56 +454,75 @@ refresh().finally(() => {
 </html>
 "#;
 
+struct ConnectionLimiterState {
+    reserved: usize,
+    accepted: usize,
+}
+
 #[derive(Clone)]
 struct ConnectionLimiter {
-    state: Arc<(Mutex<usize>, Condvar)>,
+    state: Arc<(Mutex<ConnectionLimiterState>, Condvar)>,
     max_concurrent: usize,
 }
 
 struct ConnectionSlot {
-    state: Arc<(Mutex<usize>, Condvar)>,
+    state: Arc<(Mutex<ConnectionLimiterState>, Condvar)>,
+    accepted: bool,
 }
 
 impl ConnectionLimiter {
     fn new(max_concurrent: usize) -> Self {
         Self {
-            state: Arc::new((Mutex::new(0), Condvar::new())),
+            state: Arc::new((
+                Mutex::new(ConnectionLimiterState {
+                    reserved: 0,
+                    accepted: 0,
+                }),
+                Condvar::new(),
+            )),
             max_concurrent: max_concurrent.max(1),
         }
     }
 
     fn acquire(&self) -> ConnectionSlot {
         let (lock, cvar) = &*self.state;
-        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active >= self.max_concurrent {
-            active = cvar
-                .wait(active)
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.reserved >= self.max_concurrent {
+            state = cvar
+                .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        *active += 1;
-        #[cfg(test)]
-        cvar.notify_all();
+        state.reserved += 1;
         ConnectionSlot {
             state: Arc::clone(&self.state),
+            accepted: false,
         }
     }
 
     fn wait_until_idle(&self) {
         let (lock, cvar) = &*self.state;
-        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active > 0 {
-            active = cvar
-                .wait(active)
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.reserved > 0 || state.accepted > 0 {
+            state = cvar
+                .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        let (lock, _) = &*self.state;
+        lock.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accepted
     }
 
     #[cfg(test)]
     fn wait_until_active_at_least(&self, target: usize, timeout: Duration) -> bool {
         let (lock, cvar) = &*self.state;
         let deadline = Instant::now() + timeout;
-        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *active < target {
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.accepted < target {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
@@ -511,10 +530,10 @@ impl ConnectionLimiter {
                 return false;
             }
             let (guard, wait_res) = cvar
-                .wait_timeout(active, remaining)
+                .wait_timeout(state, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            active = guard;
-            if wait_res.timed_out() && *active < target {
+            state = guard;
+            if wait_res.timed_out() && state.accepted < target {
                 return false;
             }
         }
@@ -522,11 +541,28 @@ impl ConnectionLimiter {
     }
 }
 
+impl ConnectionSlot {
+    fn mark_accepted(&mut self) {
+        if self.accepted {
+            return;
+        }
+        let (lock, _cvar) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.accepted += 1;
+        self.accepted = true;
+        #[cfg(test)]
+        _cvar.notify_all();
+    }
+}
+
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.state;
-        let mut active = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *active = active.saturating_sub(1);
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.reserved = state.reserved.saturating_sub(1);
+        if self.accepted {
+            state.accepted = state.accepted.saturating_sub(1);
+        }
         cvar.notify_all();
     }
 }
@@ -590,12 +626,27 @@ impl InteractiveGuiServer {
         timeout: Duration,
         limiter: &ConnectionLimiter,
     ) -> io::Result<()> {
+        struct NonblockingResetGuard<'a>(&'a TcpListener);
+
+        impl Drop for NonblockingResetGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.set_nonblocking(false);
+            }
+        }
+
+        let _nonblocking_guard = if stop.is_some() {
+            self.listener.set_nonblocking(true)?;
+            Some(NonblockingResetGuard(&self.listener))
+        } else {
+            None
+        };
+
         loop {
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 limiter.wait_until_idle();
                 return Ok(());
             }
-            let slot = limiter.acquire();
+            let mut slot = limiter.acquire();
             if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 drop(slot);
                 limiter.wait_until_idle();
@@ -603,19 +654,20 @@ impl InteractiveGuiServer {
             }
             let stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    drop(slot);
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
                 Err(err)
                     if matches!(
                         err.kind(),
                         io::ErrorKind::Interrupted
                             | io::ErrorKind::ConnectionAborted
                             | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::WouldBlock
                     ) =>
                 {
                     drop(slot);
-                    if err.kind() == io::ErrorKind::WouldBlock {
-                        thread::sleep(Duration::from_millis(5));
-                    }
                     let _ = writeln!(io::stderr(), "GUI accept transient error (ignored): {err}");
                     continue;
                 }
@@ -631,6 +683,10 @@ impl InteractiveGuiServer {
                 limiter.wait_until_idle();
                 return Ok(());
             }
+            if stop.is_some() {
+                let _ = stream.set_nonblocking(false);
+            }
+            slot.mark_accepted();
             let controller = Arc::clone(&self.controller);
             let bound_addr = self.bound_addr;
             if let Err(err) = thread::Builder::new()
@@ -1791,8 +1847,8 @@ mod tests {
         let guard = TestServerGuard::spawn_with_timeout(listener, ctrl, Duration::from_millis(160));
         let addr = guard.addr();
 
-        // 1. Real slow-drip request-line (1 byte every 30ms < 160ms timeout) MUST still hit
-        // the overall 160ms deadline well before the 900ms drip stream finishes.
+        // 1. Real slow-drip request-line (1 byte every 60ms < 160ms timeout) MUST still hit
+        // the overall 160ms deadline well before the 1800ms drip stream finishes.
         let mut s1 = TcpStream::connect(addr).unwrap();
         s1.set_nodelay(true).unwrap();
         s1.set_read_timeout(Some(SOCKET_IO_TIMEOUT)).unwrap();
@@ -1809,7 +1865,7 @@ mod tests {
                 if stop1_w.load(Ordering::Relaxed) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(30));
+                thread::sleep(Duration::from_millis(60));
                 if w1.write_all(b"a").is_err() || w1.flush().is_err() {
                     break;
                 }
@@ -1835,7 +1891,7 @@ mod tests {
             "slow-drip head bypassed overall deadline: elapsed={elapsed1:?}"
         );
 
-        // 2. Real slow-drip POST body (1 byte every 30ms < 160ms timeout) MUST hit 408
+        // 2. Real slow-drip POST body (1 byte every 60ms < 160ms timeout) MUST hit 408
         // Request Timeout (not 400 Bad Request) under the overall 160ms deadline.
         let mut s2 = TcpStream::connect(addr).unwrap();
         s2.set_nodelay(true).unwrap();
@@ -1857,7 +1913,7 @@ mod tests {
                 if stop2_w.load(Ordering::Relaxed) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(30));
+                thread::sleep(Duration::from_millis(60));
                 if w2.write_all(b" ").is_err() || w2.flush().is_err() {
                     break;
                 }
@@ -3193,6 +3249,35 @@ mod tests {
     }
 
     #[test]
+    fn connection_limiter_idle_accept_loop_does_not_inflate_active_count() {
+        // 1. Pre-accept slot reservation must not count toward accepted active workers.
+        let limiter = ConnectionLimiter::new(4);
+        let mut slot = limiter.acquire();
+        assert_eq!(limiter.active_count(), 0);
+        assert!(
+            !limiter.wait_until_active_at_least(1, Duration::from_millis(25)),
+            "pre-accept slot reservation must not unblock wait_until_active_at_least"
+        );
+        slot.mark_accepted();
+        assert_eq!(limiter.active_count(), 1);
+        assert!(limiter.wait_until_active_at_least(1, Duration::from_millis(25)));
+        drop(slot);
+        assert_eq!(limiter.active_count(), 0);
+
+        // 2. An idle server accept loop with zero connected clients must report 0 active workers.
+        let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
+        let server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
+        let guard = TestServerGuard::spawn(server);
+        assert!(
+            !guard
+                .limiter()
+                .wait_until_active_at_least(1, Duration::from_millis(80)),
+            "idle accept loop inflated active worker count"
+        );
+        assert_eq!(guard.limiter().active_count(), 0);
+    }
+
+    #[test]
     fn gui_server_serve_until_stops_cooperatively() {
         let ctrl = InteractiveGuiController::new(StandFixturePreset::ModeABaseline);
         let mut server = InteractiveGuiServer::bind("127.0.0.1:0".parse().unwrap(), ctrl).unwrap();
@@ -3214,10 +3299,18 @@ mod tests {
         let state: InteractiveGuiState = serde_json::from_str(&body).unwrap();
         assert_eq!(state.fixture, StandFixturePreset::ModeABaseline);
 
+        // Wait briefly so the server is completely idle in its accept loop, then stop without
+        // opening any dummy TCP connection.
+        thread::sleep(Duration::from_millis(40));
+        let stop_started = Instant::now();
         stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
 
         let res = handle.join().expect("serve_until thread panicked");
+        let stop_elapsed = stop_started.elapsed();
         assert!(res.is_ok(), "serve_until returned error: {res:?}");
+        assert!(
+            stop_elapsed < Duration::from_secs(2),
+            "serve_until did not stop promptly while idle: elapsed={stop_elapsed:?}"
+        );
     }
 }
