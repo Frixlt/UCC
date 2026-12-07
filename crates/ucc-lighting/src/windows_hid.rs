@@ -867,12 +867,12 @@ mod win_hid_ffi {
             let mut remaining = byte_len;
             'decode: for &word in detail_buf.get(1..).unwrap_or(&[]) {
                 let bytes = word.to_ne_bytes();
-                for pair in bytes.chunks_exact(2) {
+                for &pair in bytes.as_chunks::<2>().0 {
                     if remaining < 2 {
                         break 'decode;
                     }
                     remaining -= 2;
-                    let code_unit = u16::from_ne_bytes([pair[0], pair[1]]);
+                    let code_unit = u16::from_ne_bytes(pair);
                     if code_unit == 0 {
                         break 'decode;
                     }
