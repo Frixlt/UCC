@@ -1318,7 +1318,7 @@ impl MockClock {
                 system_time: SystemTime::now(),
                 awake_ns: 0,
                 boot_time_ns: 0,
-                boot_id: [0u8; 16],
+                boot_id: [1u8; 16],
             }),
         }
     }
@@ -1585,6 +1585,11 @@ mod tests {
     #[test]
     fn mock_clock_advance_duration_max_does_not_panic() {
         let clock = MockClock::new();
+        assert_ne!(
+            clock.boot_id(),
+            [0u8; 16],
+            "MockClock::new() must default to a non-zero boot_id"
+        );
         clock.advance(Duration::MAX);
         assert_eq!(clock.awake_now(), u64::MAX);
         assert_eq!(clock.boot_time_ns(), u64::MAX);

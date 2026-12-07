@@ -43,6 +43,7 @@ pub struct FanController {
     write_failsafe_active: bool,
     write_failsafe_retry_after_ms: Option<i64>,
     thermal_cycle_seq: u64,
+    last_deadman_owner_gen: Option<u64>,
     write_failsafe_backoff_level: u32,
 }
 
@@ -99,6 +100,7 @@ impl FanController {
             write_failsafe_active: false,
             write_failsafe_retry_after_ms: None,
             thermal_cycle_seq: 0,
+            last_deadman_owner_gen: None,
             write_failsafe_backoff_level: 0,
         }
     }
@@ -409,11 +411,20 @@ impl FanController {
             self.reset_write_failsafe();
             if !is_cancelled() {
                 if let Some(owner_gen) = backend.deadman_owner_generation() {
-                    self.thermal_cycle_seq = self.thermal_cycle_seq.saturating_add(1);
-                    if let Some(proof) =
-                        crate::platform::ThermalCycleProof::issue(owner_gen, self.thermal_cycle_seq)
-                    {
-                        let _ = backend.heartbeat_deadman_with_proof(proof);
+                    if self.last_deadman_owner_gen != Some(owner_gen) {
+                        self.thermal_cycle_seq = 0;
+                        self.last_deadman_owner_gen = Some(owner_gen);
+                    }
+                    let base_seq = self
+                        .thermal_cycle_seq
+                        .max(backend.deadman_last_proof_cycle_seq());
+                    if let Some(next_seq) = base_seq.checked_add(1) {
+                        self.thermal_cycle_seq = next_seq;
+                        if let Some(proof) =
+                            crate::platform::ThermalCycleProof::issue(owner_gen, next_seq)
+                        {
+                            let _ = backend.heartbeat_deadman_with_proof(proof);
+                        }
                     }
                 }
             }

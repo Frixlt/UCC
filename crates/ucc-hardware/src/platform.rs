@@ -335,6 +335,12 @@ pub trait PlatformBackend: Send + Sync {
         None
     }
 
+    /// Returns the highest `ThermalCycleProof` `cycle_seq` already consumed for the currently
+    /// claimed dead-man `owner_generation` (`0` if none consumed or unclaimed) (`R2-W3-1`).
+    fn deadman_last_proof_cycle_seq(&self) -> u64 {
+        0
+    }
+
     /// Sends a periodic kernel dead-man watchdog heartbeat when fan ownership is claimed.
     fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
         Ok(())
@@ -1724,6 +1730,14 @@ impl PlatformBackend for MockPlatformBackend {
         }
         self.heartbeat_count.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn deadman_last_proof_cycle_seq(&self) -> u64 {
+        if self.deadman_lease_claimed.load(Ordering::SeqCst) {
+            self.last_proof_cycle_seq.load(Ordering::SeqCst)
+        } else {
+            0
+        }
     }
 
     fn heartbeat_deadman_with_proof(&self, proof: ThermalCycleProof) -> Result<(), PlatformError> {

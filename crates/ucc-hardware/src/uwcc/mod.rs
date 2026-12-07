@@ -3001,6 +3001,18 @@ impl PlatformBackend for UwccBackend {
         (lease.claimed && lease.owner_generation != 0).then_some(lease.owner_generation)
     }
 
+    fn deadman_last_proof_cycle_seq(&self) -> u64 {
+        if (self.info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) == 0 {
+            return 0;
+        }
+        let lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+        if lease.claimed && lease.owner_generation != 0 {
+            lease.last_proof_cycle_seq
+        } else {
+            0
+        }
+    }
+
     fn heartbeat_deadman_with_proof(
         &self,
         proof: crate::platform::ThermalCycleProof,

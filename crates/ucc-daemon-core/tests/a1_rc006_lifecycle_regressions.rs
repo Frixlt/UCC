@@ -734,6 +734,23 @@ fn f13_mark_running_preserves_unknown_partial_degraded_and_enforces_c02_resume_p
     );
     lc.mark_reconciled().expect("reconcile after resume");
     assert_eq!(store.load().transition_status, TransitionStatus::Converged);
+    assert!(!lc.startup_degraded());
+
+    // 3. Degraded startup sets startup_degraded=true; mark_reconciled() clears it to false.
+    let store2 = Arc::new(StateStore::new(StateSnapshot::default()));
+    let arbiter2 = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let lc2 = LifecycleCoordinator::new(
+        Arc::clone(&arbiter2),
+        Arc::clone(&store2),
+        Duration::from_millis(200),
+    );
+    lc2.mark_running(true)
+        .expect("degraded Starting -> Running");
+    assert!(lc2.startup_degraded());
+    lc2.mark_reconciled()
+        .expect("reconcile clears startup_degraded");
+    assert!(!lc2.startup_degraded());
+    assert_eq!(store2.load().transition_status, TransitionStatus::Converged);
 }
 
 // ---------------------------------------------------------------------------

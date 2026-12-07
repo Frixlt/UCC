@@ -366,7 +366,7 @@ impl LifecycleCoordinator {
     /// confirms clean journal durability, no pending mode reapply, healthy thermal safety, and
     /// no poisoned/degraded hardware domains (`F-13`).
     pub fn mark_reconciled(&self) -> Result<(), LifecycleError> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.phase != LifecycleState::Running {
             return Err(LifecycleError::ReconciliationBlocked {
                 reason: format!("lifecycle phase is {:?} (must be Running)", inner.phase),
@@ -415,6 +415,7 @@ impl LifecycleCoordinator {
         if let Some(reason) = blocked_reason {
             return Err(LifecycleError::ReconciliationBlocked { reason });
         }
+        inner.startup_degraded = false;
         Ok(())
     }
 

@@ -162,3 +162,45 @@ fn a1_rc_005_bounded_eintr_retry_never_exceeds_limit() {
     assert_eq!(eio.kind(), io::ErrorKind::Other);
     assert_eq!(calls3.load(Ordering::SeqCst), 1);
 }
+
+/// R2-W3-1: FanController::thermal_cycle_seq synchronizes with backend deadman_last_proof_cycle_seq
+/// and resets cleanly on owner_generation rollover so interleaved callers never trigger stale-seq rejection.
+#[test]
+fn r2_w3_1_fan_controller_thermal_cycle_seq_tracks_backend_and_owner_gen() {
+    let backend = MockPlatformBackend::uniwill_default();
+    backend.set_mock_deadman_lease_claimed(true);
+    backend.set_fan_temp(0, 60);
+    backend.set_fan_temp(1, 55);
+    let gen1 = backend
+        .deadman_owner_generation()
+        .expect("deadman generation claimed");
+
+    // Simulate another caller (e.g. uccd while manual fan control was disabled) consuming cycle_seq = 10.
+    backend
+        .heartbeat_deadman_with_proof(ThermalCycleProof::issue(gen1, 10).unwrap())
+        .expect("external proof seq=10 accepted");
+    assert_eq!(backend.mock_heartbeat_count(), 1);
+    assert_eq!(backend.deadman_last_proof_cycle_seq(), 10);
+
+    // Fresh FanController starting at thermal_cycle_seq=0 MUST immediately sync past 10 -> 11.
+    let mut profile = FanProfile::new("balanced", "Balanced");
+    profile.table_cpu = vec![FanPoint::new(30, 30), FanPoint::new(80, 80)];
+    profile.table_gpu = profile.table_cpu.clone();
+    let mut controller = FanController::new(&backend, profile, false);
+    controller.tick(&backend, true, 1_000);
+    assert_eq!(
+        backend.mock_heartbeat_count(),
+        2,
+        "FanController must renew deadman using seq > backend.deadman_last_proof_cycle_seq()"
+    );
+    assert_eq!(backend.deadman_last_proof_cycle_seq(), 11);
+
+    // Owner generation rollover resets backend last_proof_cycle_seq -> next tick succeeds with seq = 1.
+    backend.reset_deadman_lease();
+    backend.set_mock_deadman_lease_claimed(true);
+    let gen2 = backend.deadman_owner_generation().unwrap();
+    assert_ne!(gen1, gen2);
+    controller.tick(&backend, true, 2_000);
+    assert_eq!(backend.mock_heartbeat_count(), 3);
+    assert_eq!(backend.deadman_last_proof_cycle_seq(), 1);
+}
