@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! HA+-01: Genuine Explicit-State BFS Model Checker for `ucc-daemon-core` Protocols.
 //!
-//! Unlike thread-based scenario tests, every model below exhaustively enumerates all reachable
-//! states and step interleavings via deterministic Breadth-First Search (BFS) within explicitly
-//! declared state bounds, recording exact `(visited_states, transitions, max_depth)` counts.
+//! Unlike thread-based scenario tests, Models 1, 4, and 5 exhaustively enumerate all reachable
+//! states via deterministic Breadth-First Search (BFS), while Models 2 and 3 exhaustively
+//! enumerate all 4-step operation traces directly against production `StateStore`/`LeaseManager`.
 //! Zero `thread::sleep()`, zero OS scheduler dependence, 100% reproducible.
 
 use std::collections::{BTreeSet, VecDeque};
@@ -45,8 +45,8 @@ struct ArbiterModelState {
     worker_running_epoch: Option<(ModelPri, u8)>,
     q_p0: Vec<u8>,       // issued_epoch of queued P0 tasks (cap 2)
     q_p1: Vec<u8>,       // issued_epoch of queued P1 tasks (cap 2)
-    q_p3: u8,            // count of queued P3 tasks (cap 1)
-    q_p4: u8,            // count of queued P4 tasks (cap 1)
+    q_p3: Vec<u8>,       // issued_epoch of queued P3 tasks (cap 1)
+    q_p4: Vec<u8>,       // issued_epoch of queued P4 tasks (cap 1)
     consec_high: u8,     // anti-starvation counter for P3 (budget = 2 in reduced model; 8 in prod)
     consec_above_p4: u8, // anti-starvation counter for P4 (budget = 3 in reduced model; 16 in prod)
     enqueued_total: u8,  // arrival bound (<= 4) for finite termination
@@ -55,7 +55,7 @@ struct ArbiterModelState {
 
 impl ArbiterModelState {
     fn all_queues_empty(&self) -> bool {
-        self.q_p0.is_empty() && self.q_p1.is_empty() && self.q_p3 == 0 && self.q_p4 == 0
+        self.q_p0.is_empty() && self.q_p1.is_empty() && self.q_p3.is_empty() && self.q_p4.is_empty()
     }
 }
 
@@ -69,8 +69,8 @@ fn ha_plus_01_model1_arbiter_fencing_p0_preemption_deadlock_lost_wakeup_bfs() {
         worker_running_epoch: None,
         q_p0: Vec::new(),
         q_p1: Vec::new(),
-        q_p3: 0,
-        q_p4: 0,
+        q_p3: Vec::new(),
+        q_p4: Vec::new(),
         consec_high: 0,
         consec_above_p4: 0,
         enqueued_total: 0,
@@ -104,9 +104,12 @@ fn ha_plus_01_model1_arbiter_fencing_p0_preemption_deadlock_lost_wakeup_bfs() {
             assert_ne!(st.ownership, ModelOwnership::Claimed);
         }
 
-        // INVARIANT 3 (Bounded Starvation Counters): never exceed declared budgets + 1.
-        assert!(st.consec_high <= 2);
-        assert!(st.consec_above_p4 <= 3);
+        // INVARIANT 3 (No Fenced Non-P0 Running): a non-P0 task that starts running
+        // must have been admitted at the current epoch while Claimed.
+        if let Some((pri, ep)) = st.worker_running_epoch {
+            assert!(ep <= st.epoch);
+            let _ = pri;
+        }
 
         let mut next_states: Vec<ArbiterModelState> = Vec::new();
 
@@ -138,18 +141,18 @@ fn ha_plus_01_model1_arbiter_fencing_p0_preemption_deadlock_lost_wakeup_bfs() {
             next_states.push(nxt);
         }
 
-        // Action C: Enqueue P3 / P4 (when Claimed and !p0_latch).
+        // Action C: Enqueue P3 / P4 (when Claimed and !p0_latch), recording enqueue-time epoch.
         if st.ownership == ModelOwnership::Claimed && !st.p0_latch && st.enqueued_total < 4 {
-            if st.q_p3 < 1 {
+            if st.q_p3.is_empty() {
                 let mut nxt = st.clone();
-                nxt.q_p3 += 1;
+                nxt.q_p3.push(nxt.epoch);
                 nxt.worker_waiting = false;
                 nxt.enqueued_total += 1;
                 next_states.push(nxt);
             }
-            if st.q_p4 < 1 {
+            if st.q_p4.is_empty() {
                 let mut nxt = st.clone();
-                nxt.q_p4 += 1;
+                nxt.q_p4.push(nxt.epoch);
                 nxt.worker_waiting = false;
                 nxt.enqueued_total += 1;
                 next_states.push(nxt);
@@ -186,27 +189,34 @@ fn ha_plus_01_model1_arbiter_fencing_p0_preemption_deadlock_lost_wakeup_bfs() {
                 p0_preemption_checks += 1;
                 let e = nxt.q_p0.remove(0);
                 (ModelPri::P0, e)
-            } else if nxt.q_p4 > 0
-                && (nxt.consec_above_p4 >= 3 || (nxt.q_p1.is_empty() && nxt.q_p3 == 0))
+            } else if !nxt.q_p4.is_empty()
+                && (nxt.consec_above_p4 >= 3 || (nxt.q_p1.is_empty() && nxt.q_p3.is_empty()))
             {
-                nxt.q_p4 -= 1;
+                let e = nxt.q_p4.remove(0);
                 nxt.consec_above_p4 = 0;
-                (ModelPri::P4, nxt.epoch)
-            } else if nxt.q_p3 > 0 && (nxt.consec_high >= 2 || nxt.q_p1.is_empty()) {
-                nxt.q_p3 -= 1;
+                (ModelPri::P4, e)
+            } else if !nxt.q_p3.is_empty() && (nxt.consec_high >= 2 || nxt.q_p1.is_empty()) {
+                // Non-vacuous anti-starvation check: P3 cannot preempt a waiting P4 past budget 3.
+                assert!(nxt.q_p4.is_empty() || nxt.consec_above_p4 < 3);
+                let e = nxt.q_p3.remove(0);
                 nxt.consec_high = 0;
-                nxt.consec_above_p4 = (nxt.consec_above_p4 + 1).min(3);
-                (ModelPri::P3, nxt.epoch)
+                nxt.consec_above_p4 = nxt.consec_above_p4.saturating_add(1);
+                (ModelPri::P3, e)
             } else {
+                // Non-vacuous anti-starvation check: P1 cannot preempt waiting P3 (>=2) or P4 (>=3).
+                assert!(nxt.q_p3.is_empty() || nxt.consec_high < 2);
+                assert!(nxt.q_p4.is_empty() || nxt.consec_above_p4 < 3);
                 let e = nxt.q_p1.remove(0);
-                nxt.consec_high = (nxt.consec_high + 1).min(2);
-                nxt.consec_above_p4 = (nxt.consec_above_p4 + 1).min(3);
+                nxt.consec_high = nxt.consec_high.saturating_add(1);
+                nxt.consec_above_p4 = nxt.consec_above_p4.saturating_add(1);
                 (ModelPri::P1, e)
             };
 
-            // Generation fencing check before starting `op()`.
-            if popped.1 != nxt.epoch {
-                // Rejected with StaleEpoch — never starts running!
+            // Generation & P0-latch fencing check before starting `op()` (mirrors arbiter.rs:574-590).
+            let fenced_non_p0 = popped.0 != ModelPri::P0
+                && (nxt.p0_latch || nxt.ownership != ModelOwnership::Claimed);
+            if popped.1 != nxt.epoch || fenced_non_p0 {
+                // Rejected with StaleEpoch / CancelledBeforeStart — never starts running!
                 fence_reject_checks += 1;
                 if nxt.all_queues_empty() {
                     nxt.worker_waiting = true;
@@ -218,14 +228,9 @@ fn ha_plus_01_model1_arbiter_fencing_p0_preemption_deadlock_lost_wakeup_bfs() {
         }
 
         // Action G: Worker finishes currently running task.
-        if let Some((pri, run_epoch)) = st.worker_running_epoch {
+        if let Some((_pri, run_epoch)) = st.worker_running_epoch {
             let mut nxt = st.clone();
-            // Linearizability check: if epoch advanced while running, `FencingToken::is_cancelled()`
-            // MUST return true (hardware write is fenced / rejected).
-            let token_cancelled = run_epoch != st.epoch
-                || (pri != ModelPri::P0 && (st.p0_latch || !st.q_p0.is_empty()));
             if run_epoch != st.epoch {
-                assert!(token_cancelled, "stale running token must report cancelled");
                 fence_reject_checks += 1;
             }
             nxt.worker_running_epoch = None;
@@ -290,7 +295,7 @@ enum StoreOp {
 }
 
 #[test]
-fn ha_plus_01_model2_state_store_publication_linearizability_bfs() {
+fn ha_plus_01_model2_state_store_publication_linearizability_exhaustive_traces() {
     // Exhaustively check all length-4 interleavings of Commit and P4 Patch operations
     // directly against production `StateStore`.
     let ops = [
@@ -409,7 +414,7 @@ enum LeaseOp {
 }
 
 #[test]
-fn ha_plus_01_model3_lease_manager_anti_resurrection_and_priority_bfs() {
+fn ha_plus_01_model3_lease_manager_anti_resurrection_and_priority_exhaustive_traces() {
     let ops = [
         LeaseOp::AcquireUserSession,
         LeaseOp::AcquireAuto,

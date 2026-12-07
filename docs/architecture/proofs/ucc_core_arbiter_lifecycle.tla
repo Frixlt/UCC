@@ -133,6 +133,10 @@ ShutdownComplete ==
     /\ worker_waiting' = FALSE
     /\ UNCHANGED <<epoch, p0_latch, running_pri, running_epoch, q_p0, q_p1, enqueued_total>>
 
+StoppedStutter ==
+    /\ ownership = "Stopped"
+    /\ UNCHANGED vars
+
 Next ==
     \/ EnqueueP0
     \/ EnqueueP1
@@ -142,6 +146,7 @@ Next ==
     \/ WorkerPopP1
     \/ WorkerFinish
     \/ ShutdownComplete
+    \/ StoppedStutter
 
 Spec == Init /\ [][Next]_vars
 

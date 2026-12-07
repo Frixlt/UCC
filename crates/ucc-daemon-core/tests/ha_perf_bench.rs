@@ -58,11 +58,78 @@ fn percentiles(samples_ns: &mut [u64]) -> (u64, u64, u64, u64, u64) {
     samples_ns.sort_unstable();
     let n = samples_ns.len();
     let p = |num: usize, den: usize| -> u64 {
-        let idx = ((n.saturating_sub(1)) * num) / den;
+        let rank = (n * num).div_ceil(den);
+        let idx = rank.saturating_sub(1).min(n.saturating_sub(1));
         samples_ns[idx]
     };
     let max = *samples_ns.last().unwrap_or(&0);
     (p(50, 100), p(95, 100), p(99, 100), p(999, 1000), max)
+}
+
+fn summarize_runs(
+    name: &str,
+    scope: &str,
+    iters: usize,
+    run_p50s: &[f64],
+    tails: (u64, u64, u64, u64),
+) {
+    let (worst_p95, worst_p99, worst_p999, worst_max) = tails;
+    let runs = run_p50s.len();
+    let mean = run_p50s.iter().sum::<f64>() / (runs as f64);
+    let var = run_p50s
+        .iter()
+        .map(|x| (x - mean) * (x - mean))
+        .sum::<f64>()
+        / ((runs - 1) as f64);
+    let stddev = var.sqrt();
+    // t_0.975,df=4 = 2.776 for 95% confidence interval across 5 independent runs.
+    let ci95 = 2.776 * stddev / (runs as f64).sqrt();
+    println!(
+        "QBENCH|{name}|scope={scope}|runs={runs}|n={iters}|p50_mean_ns={mean:.1}|p50_sd_ns={stddev:.1}|p50_ci95_ns={ci95:.1}|worst_p95_ns={worst_p95}|worst_p99_ns={worst_p99}|worst_p999_ns={worst_p999}|max_ns={worst_max}"
+    );
+}
+
+fn run_qualified_with_setup<T, S: FnMut() -> T, F: FnMut(T)>(
+    name: &str,
+    scope: &str,
+    warmup: usize,
+    iters: usize,
+    mut setup: S,
+    mut f: F,
+) {
+    const RUNS: usize = 5;
+    for _ in 0..warmup {
+        let state = setup();
+        f(state);
+    }
+    let mut run_p50s = Vec::with_capacity(RUNS);
+    let mut worst_p95 = 0u64;
+    let mut worst_p99 = 0u64;
+    let mut worst_p999 = 0u64;
+    let mut worst_max = 0u64;
+    let mut samples = Vec::with_capacity(iters);
+    for _ in 0..RUNS {
+        samples.clear();
+        for _ in 0..iters {
+            let state = setup();
+            let t0 = Instant::now();
+            f(state);
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let (p50, p95, p99, p999, max) = percentiles(&mut samples);
+        run_p50s.push(p50 as f64);
+        worst_p95 = worst_p95.max(p95);
+        worst_p99 = worst_p99.max(p99);
+        worst_p999 = worst_p999.max(p999);
+        worst_max = worst_max.max(max);
+    }
+    summarize_runs(
+        name,
+        scope,
+        iters,
+        &run_p50s,
+        (worst_p95, worst_p99, worst_p999, worst_max),
+    );
 }
 
 /// Runs `warmup` unmeasured iterations, then `RUNS` independent series of `iters` samples each,
@@ -296,9 +363,9 @@ fn ha08_reproducible_core_benchmarks() {
     });
     let _ = std::fs::remove_dir_all(&jdir);
 
-    // 7. Software-only Safe-State Shutdown (NoopP0Port — excludes physical EC/I2C latency)
+    // 7. Software-only Safe-State Shutdown (NoopP0Port — untimed setup isolates lc.shutdown())
     let noop = Arc::new(NoopP0Port);
-    run_qualified(
+    run_qualified_with_setup(
         "lifecycle_safe_state_shutdown",
         "SOFTWARE_ONLY_NOOP_PORT",
         3,
@@ -308,40 +375,68 @@ fn ha08_reproducible_core_benchmarks() {
             let s = Arc::new(StateStore::new(StateSnapshot::default()));
             let lc = LifecycleCoordinator::new(a, s, Duration::from_millis(200));
             lc.mark_running(false).expect("mark running");
+            lc
+        },
+        |lc| {
             let rep = lc.shutdown(Arc::clone(&noop));
             assert!(rep.fans_auto_ok);
         },
     );
 
-    // 8. 4-Thread Concurrent Contention on HardwareArbiter (P2 interactive under 4 callers)
-    let mut conc_samples = Vec::with_capacity(2_000);
-    let mut handles = Vec::new();
-    for _ in 0..4 {
-        let a = Arc::clone(&arbiter);
-        handles.push(std::thread::spawn(move || {
-            let mut local = Vec::with_capacity(500);
-            for _ in 0..500 {
-                let t0 = Instant::now();
-                let r = a.execute_sync(
-                    HardwareDomain::Ec,
-                    ArbiterPriority::P2Interactive,
-                    None,
-                    Duration::from_secs(1),
-                    |_| 1u8,
-                );
-                std::hint::black_box(r.unwrap());
-                local.push(t0.elapsed().as_nanos() as u64);
-            }
-            local
-        }));
+    // 8. Barrier-synchronized 5-run 4-Thread Concurrent Contention on HardwareArbiter
+    let mut conc_p50s = Vec::with_capacity(5);
+    let (mut cw95, mut cw99, mut cw999, mut cwmax) = (0u64, 0u64, 0u64, 0u64);
+    for _ in 0..5 {
+        let start_barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let a = Arc::clone(&arbiter);
+            let b = Arc::clone(&start_barrier);
+            handles.push(std::thread::spawn(move || {
+                // Per-thread warm-up before synchronized barrier release
+                for _ in 0..25 {
+                    let _ = a.execute_sync(
+                        HardwareDomain::Ec,
+                        ArbiterPriority::P2Interactive,
+                        None,
+                        Duration::from_secs(1),
+                        |_| 1u8,
+                    );
+                }
+                b.wait();
+                let mut local = Vec::with_capacity(500);
+                for _ in 0..500 {
+                    let t0 = Instant::now();
+                    let r = a.execute_sync(
+                        HardwareDomain::Ec,
+                        ArbiterPriority::P2Interactive,
+                        None,
+                        Duration::from_secs(1),
+                        |_| 1u8,
+                    );
+                    std::hint::black_box(r.unwrap());
+                    local.push(t0.elapsed().as_nanos() as u64);
+                }
+                local
+            }));
+        }
+        let mut conc_samples = Vec::with_capacity(2_000);
+        for h in handles {
+            conc_samples.extend(h.join().unwrap());
+        }
+        let (p50, p95, p99, p999, max) = percentiles(&mut conc_samples);
+        conc_p50s.push(p50 as f64);
+        cw95 = cw95.max(p95);
+        cw99 = cw99.max(p99);
+        cw999 = cw999.max(p999);
+        cwmax = cwmax.max(max);
     }
-    for h in handles {
-        conc_samples.extend(h.join().unwrap());
-    }
-    let (cp50, cp95, cp99, cp999, cmax) = percentiles(&mut conc_samples);
-    println!(
-        "QBENCH_CONC|arbiter_p2_4threads|scope=SOFTWARE_ONLY_CONTENDED|n={}|p50_ns={cp50}|p95_ns={cp95}|p99_ns={cp99}|p999_ns={cp999}|max_ns={cmax}",
-        conc_samples.len()
+    summarize_runs(
+        "arbiter_p2_4threads",
+        "SOFTWARE_ONLY_CONTENDED",
+        2_000,
+        &conc_p50s,
+        (cw95, cw99, cw999, cwmax),
     );
 
     let rss_end = read_vm_rss_kib().unwrap_or(0);

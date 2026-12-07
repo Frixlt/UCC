@@ -354,7 +354,6 @@ impl HardwareArbiter {
         self.fence.ownership_epoch.load(Ordering::Acquire) & EPOCH_MASK
     }
 
-    /// Returns current `OwnershipState`.
     /// Returns the instantaneous number of queued tasks in `(domain, priority)`.
     #[must_use]
     pub fn queued_len(&self, domain: HardwareDomain, priority: ArbiterPriority) -> usize {
@@ -364,6 +363,8 @@ impl HardwareArbiter {
             .lane_len(priority)
     }
 
+    /// Returns current `OwnershipState`.
+    #[must_use]
     pub fn ownership(&self) -> OwnershipState {
         self.ownership_and_epoch().0
     }

@@ -116,10 +116,13 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
 
     // Wait until shutdown has BOTH fenced AND evicted stale P0s to enqueue its new-epoch P0
     // while `hold_thr` is STILL holding the Ec worker (proves `prune_stale_p0` prevents QueueFull!).
-    while matches!(
-        arbiter.ownership(),
-        ucc_contracts::OwnershipState::Claimed(_)
-    ) || arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) != 1
+    let spin_start = std::time::Instant::now();
+    while !shutdown_thr.is_finished()
+        && spin_start.elapsed() < Duration::from_secs(2)
+        && (matches!(
+            arbiter.ownership(),
+            ucc_contracts::OwnershipState::Claimed(_)
+        ) || arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) != 1)
     {
         std::thread::yield_now();
     }
